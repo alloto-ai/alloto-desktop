@@ -1,0 +1,67 @@
+{
+  "schema": "alloto-desktop-update-catalog/v1",
+  "generation": 3,
+  "releases": [
+    {
+      "version": "0.3.0",
+      "artifacts": [
+        {
+          "os": "macos",
+          "arch": "aarch64",
+          "minimum_os": {
+            "major": 12,
+            "minor": 0,
+            "patch": 0,
+            "build": 0
+          },
+          "path": "v0.3.0/macos/aarch64/Alloto-macos-aarch64.dmg",
+          "size": 40,
+          "sha256": "50f9109437bfadbbc03fc1f2b709879a7be52bddefc0b6b1da00298592f798e3",
+          "signature": "+EupGLUsujXog4djQ62zChEA5XCz0kcRPmkAcMBwQLi3TaQdIYMHXOvHf1rIswrpkBzQoGFt7hJFwVI0qo2xDg=="
+        },
+        {
+          "os": "macos",
+          "arch": "x86_64",
+          "minimum_os": {
+            "major": 12,
+            "minor": 0,
+            "patch": 0,
+            "build": 0
+          },
+          "path": "v0.3.0/macos/x86_64/Alloto-macos-x86_64.dmg",
+          "size": 40,
+          "sha256": "50f9109437bfadbbc03fc1f2b709879a7be52bddefc0b6b1da00298592f798e3",
+          "signature": "+EupGLUsujXog4djQ62zChEA5XCz0kcRPmkAcMBwQLi3TaQdIYMHXOvHf1rIswrpkBzQoGFt7hJFwVI0qo2xDg=="
+        },
+        {
+          "os": "windows",
+          "arch": "x86_64",
+          "minimum_os": {
+            "major": 10,
+            "minor": 0,
+            "patch": 18362,
+            "build": 0
+          },
+          "path": "v0.3.0/windows/x86_64/Alloto-windows-x86_64.exe",
+          "size": 40,
+          "sha256": "50f9109437bfadbbc03fc1f2b709879a7be52bddefc0b6b1da00298592f798e3",
+          "signature": "+EupGLUsujXog4djQ62zChEA5XCz0kcRPmkAcMBwQLi3TaQdIYMHXOvHf1rIswrpkBzQoGFt7hJFwVI0qo2xDg=="
+        },
+        {
+          "os": "windows",
+          "arch": "aarch64",
+          "minimum_os": {
+            "major": 10,
+            "minor": 0,
+            "patch": 18362,
+            "build": 0
+          },
+          "path": "v0.3.0/windows/aarch64/Alloto-windows-aarch64.exe",
+          "size": 40,
+          "sha256": "50f9109437bfadbbc03fc1f2b709879a7be52bddefc0b6b1da00298592f798e3",
+          "signature": "+EupGLUsujXog4djQ62zChEA5XCz0kcRPmkAcMBwQLi3TaQdIYMHXOvHf1rIswrpkBzQoGFt7hJFwVI0qo2xDg=="
+        }
+      ]
+    }
+  ]
+}
