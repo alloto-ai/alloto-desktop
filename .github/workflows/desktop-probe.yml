@@ -5,12 +5,13 @@
 #   trial screenshot:    macos-15-intel, macos-26-intel, windows-11-arm
 #
 # Every call runs the whole platform gate on that image: formatting, clippy with
-# -D warnings, nextest, a build of the actual app binary, the embedded
-# OS-minimum check for that binary, and (by default) a real GPUI probe window
-# capture. The screenshot must pass the Rust PNG validator (probe background
-# plus three product-owned marker blocks in order) before it is uploaded. The
-# uploaded artifact URL is returned as a workflow output so ci.yml can require
-# it and label it by the exact image name.
+# -D warnings, nextest, the updater crate tests, an explicitly opted-in
+# hosted-only native proxy/OS-trust harness, a build of the actual app binary,
+# the embedded OS-minimum check for that binary, and (by default) a real GPUI
+# probe window capture. The screenshot must pass the Rust PNG validator (probe
+# background plus three product-owned marker blocks in order) before it is
+# uploaded. The uploaded artifact URL is returned as a workflow output so
+# ci.yml can require it and label it by the exact image name.
 #
 # `screenshot_required` defaults to true. Only the three trial calls pass false:
 # their fmt/clippy/nextest/build/executable-minimum checks remain strict, while
@@ -48,6 +49,14 @@ on:
         required: false
         type: boolean
         default: true
+      native_platform_tests:
+        description: >-
+          Run the hosted-only native proxy and OS trust harness. It still refuses
+          to mutate anything unless GITHUB_ACTIONS=true and
+          RUNNER_ENVIRONMENT=github-hosted.
+        required: false
+        type: boolean
+        default: false
     outputs:
       artifact-url:
         description: Download URL for the uploaded screenshot artifact.
@@ -72,6 +81,11 @@ on:
         required: false
         type: boolean
         default: true
+      native_platform_tests:
+        description: Run the hosted-only native proxy and OS trust harness.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -206,6 +220,19 @@ jobs:
       # including the loopback-only proxy/TLS integration test, on every image.
       - name: Run updater crate tests
         run: cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
+
+      # Hosted-only native harness. This step opts the process in explicitly;
+      # the test entry point independently requires GITHUB_ACTIONS=true and
+      # RUNNER_ENVIRONMENT=github-hosted before it snapshots or mutates any
+      # proxy, keychain, trust, or registry value. On a normal developer
+      # machine the test returns before touching the host.
+      - name: Run native updater platform trust and proxy tests
+        if: inputs.native_platform_tests
+        env:
+          ALLOTO_NATIVE_PLATFORM_TEST: "1"
+        run: >-
+          cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
+          native_platform_tests -- --nocapture --test-threads=1
 
       # Builds the app binary and the screenshot validator. The minimum check
       # and the capture both inspect this same executable.

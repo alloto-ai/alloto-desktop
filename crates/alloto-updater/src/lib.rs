@@ -16,10 +16,11 @@
 //! * trusted URL construction for `dl.alloto.ai` and GitHub Releases, and
 //!   mirror-only retry of the same selected artifact;
 //! * bounded, inert HTTPS transport for the catalog and the selected artifact,
-//!   with explicit redirect allowlists, fresh no-auth origin headers, the
-//!   platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps enforced
-//!   on the bytes actually read, and a separate 128 MiB trial in-memory budget
-//!   below the 4 GiB wire maximum;
+//!   with explicit redirect allowlists, fresh no-auth origin headers, platform
+//!   TLS trust (macOS Keychain trust settings and Windows certificate stores),
+//!   the platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps
+//!   enforced on the bytes actually read, and a separate 128 MiB trial
+//!   in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on.
 //!
 //! It deliberately does not contain installer invocation, app/UI integration,
@@ -41,8 +42,10 @@
 //!
 //! This crate is a standalone trial workspace so the in-flight D1/D2 changes do
 //! not collide with the repository root manifest. It is not yet a member of the
-//! root Cargo workspace, not wired into `alloto-desktop`, and not yet exercised
-//! by CI. Integration is a separate step after D1.
+//! root Cargo workspace and is not wired into `alloto-desktop`. The desktop
+//! workflow runs its locked tests inside this workspace, including the
+//! hosted-only native platform harness. Integration is a separate step after
+//! D1.
 
 mod catalog;
 mod digest;

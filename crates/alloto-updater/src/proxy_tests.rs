@@ -322,6 +322,7 @@ impl CertMaterial {
 struct World {
     proxy_addr: SocketAddr,
     direct_port: u16,
+    dl_addr: SocketAddr,
     records: Arc<Mutex<Records>>,
     stop: Arc<AtomicBool>,
     accept_handles: Vec<JoinHandle<()>>,
@@ -339,6 +340,7 @@ impl World {
 
         let proxy_addr = proxy.local_addr()?;
         let direct_port = direct.local_addr()?.port();
+        let dl_addr = dl.local_addr()?;
 
         let routes = BTreeMap::from([
             ("dl.alloto.ai".to_owned(), dl.local_addr()?),
@@ -399,6 +401,7 @@ impl World {
         Ok(Self {
             proxy_addr,
             direct_port,
+            dl_addr,
             records,
             stop,
             accept_handles,
@@ -1433,3 +1436,5 @@ fn check_fixture_redirect(
 fn fixture_key() -> Result<UpdateKey, String> {
     UpdateKey::from_base64(PUBLIC_KEY.trim()).map_err(|error| format!("fixture key: {error}"))
 }
+
+mod native_platform_tests;

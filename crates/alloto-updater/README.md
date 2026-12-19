@@ -2,8 +2,9 @@
 
 Deterministic, signed update-catalog verification, bounded read-only transport,
 and artifact selection for Alloto Desktop. This is the D3 updater logic and
-transport slice; it is **not** yet wired into the app, packaging, release
-workflow, or CI, and it never installs or activates a release.
+transport slice; it is **not** yet wired into the app, packaging, or release
+workflow, though the desktop workflow runs its locked tests in the standalone
+workspace. It never installs or activates a release.
 
 ## What is implemented
 
@@ -39,7 +40,12 @@ workflow, or CI, and it never installs or activates a release.
   `release-assets.githubusercontent.com`.
 - HTTP is a small injectable `HttpTransport` trait. The real `ReqwestTransport`
   uses the project's established `reqwest` client with automatic redirects and
-  compression disabled and HTTPS-only enforcement. Proxy selection is a narrow
+  compression disabled and HTTPS-only enforcement. TLS trust is the operating
+  system's decision through `rustls-platform-verifier` 0.7.1 on the same
+  rustls 0.23.49/ring stack reqwest resolves: macOS Security framework and
+  keychain trust settings, and the Windows certificate stores. There is no
+  bundled Mozilla root snapshot, no homegrown chain validator, and no
+  certificate/hostname bypass on the production path. Proxy selection is a narrow
   resolver in `src/proxy.rs`: `HTTP_PROXY`/`HTTPS_PROXY`, then `ALL_PROXY`, then
   the native value for that scheme, with `NO_PROXY` always directing. In a
   CGI-like process `HTTP_PROXY` is ignored, including lowercase `http_proxy`
@@ -190,20 +196,35 @@ Known limitations of this trial slice:
   implemented.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
-- The real `ReqwestTransport` proxy and TLS behavior is proven only against a
-  local loopback `CONNECT` proxy with an ephemeral test CA. The tests cover the
-  environment proxy path, a simulated native system proxy (including a full
+- The real `ReqwestTransport` proxy and TLS behavior is covered by two layers.
+  Inert/loopback tests use a local `CONNECT` proxy and an ephemeral test CA for
+  the environment proxy path, a simulated native system proxy (including a full
   catalog-and-artifact download), `NO_PROXY` from both environment and the
   platform-shaped value, proxy authentication on `CONNECT` only, separate
   HTTP/HTTPS credential pairs, environment precedence, CGI scoping, an invalid
   proxy's redacted error, native bypass exact/wildcard semantics, and a
   redirect to a distinct allowlisted TLS origin. A test-only deny-all DNS
   resolver makes a proxy regression fail closed instead of reaching any public
-  hostname. They never read a live production host, a real proxy, or the
-  machine's actual macOS/Windows settings; discovery is exercised through the
-  same resolver by injecting the native-shaped value. Production TLS validation
-  is never disabled; the test CA is an additional trust anchor, not a
-  replacement.
+  hostname. Production TLS validation is never disabled; the test CA is an
+  additional trust anchor for that loopback seam only.
+- The native harness runs only when the workflow explicitly opts in and the
+  process is a GitHub-hosted runner (`GITHUB_ACTIONS=true`,
+  `RUNNER_ENVIRONMENT=github-hosted`); normal local tests skip it before any
+  snapshot or command. When the seven D0 calls opt in, it snapshots and
+  temporarily changes the active macOS HTTPS proxy/bypass list through
+  `sudo -n networksetup`, or the Windows CurrentUser Internet Settings values.
+  It also installs the ephemeral fixture CA only into a temporary macOS
+  keychain/user trust entry (`security add-trusted-cert`, with the documented
+  `com.apple.trust-settings.user` authorization workaround) or the Windows
+  CurrentUser Root store (`certutil -user`). The same child then proves the
+  fixture is rejected by TLS verification while untrusted, accepted for a
+  signed catalog-and-artifact download over `CONNECT`, accepted directly when
+  the native bypass matches (with no `CONNECT`), and rejected again in a fresh
+  process after the trust entry is removed. Every touched value, including
+  absent values and registry types plus the prior keychain search list, is
+  restored and checked; the harness refuses to overwrite authenticated proxy
+  settings it cannot restore. PAC/WPAD, saved credentials, and credential
+  stores are unused.
 - Native discovery is intentionally narrow. macOS reads the HTTP/HTTPS
   enable/host/port, the manual `ExceptionsList`, and `ExcludeSimpleHostnames`
   from the `SystemConfiguration` proxy dictionary. Windows reads `ProxyEnable`,
@@ -231,14 +252,15 @@ Known limitations of this trial slice:
 
 ## Reuse for future HTTP calls
 
-The proxy, TLS, timeout, and inert-header policy is owned by
+The proxy, system TLS trust, timeout, and inert-header policy is owned by
 `ReqwestTransport`. A future call such as the UI contract's `GET /v1/models`
-must reuse this transport (or the same client construction) rather than create
-an independent `reqwest::Client`, so it inherits the same macOS/Windows and
-environment proxy handling, `NO_PROXY`, HTTPS-only enforcement, and per-request
-headers. That endpoint is not implemented by this slice; D1 owns its request
-and response contract, and any request-specific credential is its caller's
-responsibility.
+must reuse this transport (or the same `rustls-platform-verifier` + ring client
+construction) rather than create an independent `reqwest::Client`, so it
+inherits the same macOS Keychain/Windows certificate-store trust, macOS/Windows
+and environment proxy handling, `NO_PROXY`, HTTPS-only enforcement, and
+per-request headers. That endpoint is not implemented by this slice; D1 owns
+its request and response contract, and any request-specific credential is its
+caller's responsibility.
 
 ## Trial workspace and integration after D1
 

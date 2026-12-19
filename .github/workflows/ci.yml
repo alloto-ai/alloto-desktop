@@ -12,9 +12,11 @@
 #                 screenshot capture is temporarily nonblocking.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
-#     image: fmt, clippy with -D warnings, nextest, the embedded OS-minimum
-#     check of the actual executable, and (on five proven images) a real-window
-#     screenshot that the PNG validator accepts before it is uploaded.
+#     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
+#     explicitly opted-in hosted-only native proxy/OS-trust harness, the
+#     embedded OS-minimum check of the actual executable, and (on five proven
+#     images) a real-window screenshot that the PNG validator accepts before it
+#     is uploaded.
 #
 # The temporary 5+2 split is deliberately narrow: only the screenshot capture,
 # its upload and its summary are nonblocking on macos-26-intel and
@@ -200,6 +202,7 @@ jobs:
     with:
       os: macos-15
       screenshot_required: true
+      native_platform_tests: true
 
   screenshots-macos-15-intel:
     name: screenshots (macos-15-intel)
@@ -216,6 +219,7 @@ jobs:
     with:
       os: macos-15-intel
       screenshot_required: true
+      native_platform_tests: true
 
   screenshots-windows-2022:
     name: screenshots (windows-2022)
@@ -232,6 +236,7 @@ jobs:
     with:
       os: windows-2022
       screenshot_required: true
+      native_platform_tests: true
 
   # Newest Apple-chip image. GitHub exposes macOS 27 through the exact hosted
   # label `xcode-27` (macOS 27 ARM64, standard public hosted; not xlarge/paid),
@@ -253,6 +258,7 @@ jobs:
     with:
       os: xcode-27
       screenshot_required: true
+      native_platform_tests: true
 
   screenshots-macos-26-intel:
     name: screenshots (macos-26-intel)
@@ -269,6 +275,7 @@ jobs:
     with:
       os: macos-26-intel
       screenshot_required: false
+      native_platform_tests: true
 
   screenshots-windows-2025:
     name: screenshots (windows-2025)
@@ -285,6 +292,7 @@ jobs:
     with:
       os: windows-2025
       screenshot_required: true
+      native_platform_tests: true
 
   screenshots-windows-11-arm:
     name: screenshots (windows-11-arm)
@@ -301,6 +309,7 @@ jobs:
     with:
       os: windows-11-arm
       screenshot_required: false
+      native_platform_tests: true
 
   # The real fail-closed aggregate. It is not path-scoped itself: it always
   # inspects every upstream result. `always()` is essential; without it an
