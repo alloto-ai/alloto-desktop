@@ -6,21 +6,21 @@
 #                 passed.
 #   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
 #                 ended as success (the README parity check may be an explicit
-#                 out-of-scope skip on a pull request) and that the four proven
-#                 desktop images uploaded a validated screenshot. The three
+#                 out-of-scope skip on a pull request) and that the five proven
+#                 desktop images uploaded a validated screenshot. The two
 #                 trial images must pass the same platform checks but their
 #                 screenshot capture is temporarily nonblocking.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the embedded OS-minimum
-#     check of the actual executable, and (on four proven images) a real-window
+#     check of the actual executable, and (on five proven images) a real-window
 #     screenshot that the PNG validator accepts before it is uploaded.
 #
-# The temporary 4+3 split is deliberately narrow: only the screenshot capture,
-# its upload and its summary are nonblocking on macos-15-intel, macos-26-intel
-# and windows-11-arm. All seven images still require their compile/test/build
-# and actual-executable minimum checks. Re-enable all seven screenshots in a
-# follow-up once the three trials are proven.
+# The temporary 5+2 split is deliberately narrow: only the screenshot capture,
+# its upload and its summary are nonblocking on macos-26-intel and
+# windows-11-arm. All seven images still require their compile/test/build
+# and actual-executable minimum checks. Re-enable both remaining screenshots in
+# a follow-up once the two trials are proven.
 #
 # The seven images run on every pull request, including docs-only pull requests,
 # and on every queue-candidate push, scheduled run and manual run. Only the
@@ -215,7 +215,7 @@ jobs:
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15-intel
-      screenshot_required: false
+      screenshot_required: true
 
   screenshots-windows-2022:
     name: screenshots (windows-2022)
@@ -437,8 +437,8 @@ jobs:
             esac
           }
 
-          # Only the four proven images are required to publish a validated
-          # screenshot. The other three are explicit trials: a missing capture
+          # Only the five proven images are required to publish a validated
+          # screenshot. The other two are explicit trials: a missing capture
           # is reported but does not fail the gate.
           require_screenshot() {
             local job="$1"
@@ -452,6 +452,7 @@ jobs:
           }
 
           require_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
+          require_screenshot screenshots-macos-15-intel macos-15-intel "$MACOS_15_INTEL_URL"
           require_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
           require_screenshot screenshots-xcode-27 xcode-27 "$XCODE_27_URL"
           require_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
@@ -467,27 +468,25 @@ jobs:
             fi
           }
 
-          trial_macos_intel_cell=$(trial_cell "$MACOS_15_INTEL_URL")
           trial_macos_26_intel_cell=$(trial_cell "$MACOS_26_INTEL_URL")
           trial_windows_11_arm_cell=$(trial_cell "$WINDOWS_11_ARM_URL")
-          echo "screenshots-macos-15-intel trial-screenshot=$trial_macos_intel_cell"
           echo "screenshots-macos-26-intel trial-screenshot=$trial_macos_26_intel_cell"
           echo "screenshots-windows-11-arm trial-screenshot=$trial_windows_11_arm_cell"
 
           {
-            echo "### D0 desktop matrix (temporary 4 required + 3 screenshot trials)"
+            echo "### D0 desktop matrix (temporary 5 required + 2 screenshot trials)"
             echo ""
             echo "All seven hosted images ran fmt, clippy, nextest, the actual build, and the embedded executable minimum. The gate requires all seven jobs to succeed."
             echo ""
-            echo "Screenshot capture is required on macos-15, xcode-27, windows-2022, and windows-2025. On macos-15-intel, macos-26-intel, and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable all seven captures in a follow-up."
+            echo "Screenshot capture is required on macos-15, macos-15-intel, xcode-27, windows-2022, and windows-2025. On macos-26-intel and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable both remaining captures in a follow-up."
             echo ""
             echo "| Hosted image | Platform checks | Screenshot |"
             echo "| --- | --- | --- |"
             echo "| macos-15 | success | [validated artifact]($MACOS_15_URL) |"
+            echo "| macos-15-intel | success | [validated artifact]($MACOS_15_INTEL_URL) |"
             echo "| xcode-27 | success | [validated artifact]($XCODE_27_URL) |"
             echo "| windows-2022 | success | [validated artifact]($WINDOWS_2022_URL) |"
             echo "| windows-2025 | success | [validated artifact]($WINDOWS_2025_URL) |"
-            echo "| macos-15-intel | success | $trial_macos_intel_cell |"
             echo "| macos-26-intel | success | $trial_macos_26_intel_cell |"
             echo "| windows-11-arm | success | $trial_windows_11_arm_cell |"
           } >> "$GITHUB_STEP_SUMMARY"

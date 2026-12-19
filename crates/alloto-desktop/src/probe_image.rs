@@ -14,6 +14,11 @@ use alloto_core::{PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
 
 /// Per-channel tolerance for matching painted colors after screenshot capture.
 pub const COLOR_TOLERANCE: u8 = 12;
+/// The macOS 15 Intel hosted display profile paints the cyan marker as
+/// `[13, 229, 255]` instead of `[0, 229, 255]`. Accept that one extra red step
+/// only for the cyan marker; the background and the other markers keep
+/// `COLOR_TOLERANCE` unchanged.
+const CYAN_MARKER_RED_TOLERANCE: u8 = 13;
 /// Minimum exact-ish background pixels required from the probe window.
 pub const MIN_BACKGROUND_PIXELS: u64 = 5_000;
 /// Minimum pixels required for each marker block.
@@ -146,9 +151,17 @@ impl ProbeImage {
     }
 
     pub fn color_stats(&self, color: [u8; 3], tolerance: u8) -> ColorStats {
+        self.stats_matching(|pixel| color_matches(pixel, color, tolerance))
+    }
+
+    fn marker_color_stats(&self, marker_index: usize, color: [u8; 3]) -> ColorStats {
+        self.stats_matching(|pixel| marker_color_matches(pixel, marker_index, color))
+    }
+
+    fn stats_matching(&self, mut matches: impl FnMut([u8; 3]) -> bool) -> ColorStats {
         let mut stats = ColorStats::empty();
         for (index, pixel) in self.pixels.iter().enumerate() {
-            if color_matches(*pixel, color, tolerance) {
+            if matches(*pixel) {
                 let x = (index % self.width as usize) as u32;
                 let y = (index / self.width as usize) as u32;
                 stats.count += 1;
@@ -169,6 +182,21 @@ fn color_matches(pixel: [u8; 3], color: [u8; 3], tolerance: u8) -> bool {
         .all(|(&actual, expected)| actual.abs_diff(expected) <= tolerance)
 }
 
+fn marker_color_matches(pixel: [u8; 3], marker_index: usize, color: [u8; 3]) -> bool {
+    pixel
+        .iter()
+        .zip(color)
+        .enumerate()
+        .all(|(channel, (&actual, expected))| {
+            let tolerance = if marker_index == 0 && channel == 0 {
+                CYAN_MARKER_RED_TOLERANCE
+            } else {
+                COLOR_TOLERANCE
+            };
+            actual.abs_diff(expected) <= tolerance
+        })
+}
+
 /// Validate that the image shows the D0 probe window and its marker row.
 pub fn validate_probe_image(image: &ProbeImage) -> Result<(), String> {
     let background = image.color_stats(WINDOW_BACKGROUND_RGB, COLOR_TOLERANCE);
@@ -181,7 +209,7 @@ pub fn validate_probe_image(image: &ProbeImage) -> Result<(), String> {
 
     let mut markers = Vec::with_capacity(PROBE_MARKER_COLORS.len());
     for (index, color) in PROBE_MARKER_COLORS.iter().copied().enumerate() {
-        let stats = image.color_stats(color, COLOR_TOLERANCE);
+        let stats = image.marker_color_stats(index, color);
         if stats.count < MIN_MARKER_PIXELS {
             return Err(format!(
                 "marker color {index} {color:?} not found: {} pixels, need at least {MIN_MARKER_PIXELS}",
@@ -296,18 +324,50 @@ mod tests {
         }
     }
 
-    fn probe_image() -> ProbeImage {
+    fn probe_image_with_markers(colors: [[u8; 3]; 3]) -> ProbeImage {
         let mut pixels = background();
-        for (index, color) in PROBE_MARKER_COLORS.iter().copied().enumerate() {
+        for (index, color) in colors.into_iter().enumerate() {
             paint_block(&mut pixels, 40 + (index as u32) * 48, 80, 48, 32, color);
         }
         ProbeImage::decode_png(Cursor::new(encode_rgb(TEST_WIDTH, TEST_HEIGHT, &pixels)))
             .expect("decode synthetic probe image")
     }
 
+    fn probe_image() -> ProbeImage {
+        probe_image_with_markers(PROBE_MARKER_COLORS)
+    }
+
     #[test]
     fn marker_row_passes() {
         validate_probe_image(&probe_image()).expect("marker row should pass");
+    }
+
+    // Exact marker centers sampled from the macOS 15 Intel hosted screenshot:
+    // only the cyan marker's red channel is shifted, by 13.
+    #[test]
+    fn intel_cyan_red_shift_passes() {
+        let mut colors = PROBE_MARKER_COLORS;
+        colors[0] = [13, 229, 255];
+        validate_probe_image(&probe_image_with_markers(colors))
+            .expect("the observed macOS 15 Intel marker row should pass");
+    }
+
+    #[test]
+    fn intel_cyan_red_shift_is_bounded() {
+        let mut colors = PROBE_MARKER_COLORS;
+        colors[0] = [14, 229, 255];
+        let error = validate_probe_image(&probe_image_with_markers(colors))
+            .expect_err("a red shift beyond the observed cyan delta must fail");
+        assert!(error.contains("marker color 0"), "{error}");
+    }
+
+    #[test]
+    fn intel_cyan_red_tolerance_is_scoped_to_cyan() {
+        let mut colors = PROBE_MARKER_COLORS;
+        colors[2] = [13, 255, 102];
+        let error = validate_probe_image(&probe_image_with_markers(colors))
+            .expect_err("the wider red tolerance must not apply to the green marker");
+        assert!(error.contains("marker color 2"), "{error}");
     }
 
     #[test]
