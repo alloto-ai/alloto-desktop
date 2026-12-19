@@ -48,6 +48,7 @@ mod catalog;
 mod digest;
 mod error;
 mod key;
+mod proxy;
 mod select;
 mod sources;
 mod transport;

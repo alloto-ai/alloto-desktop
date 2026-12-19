@@ -21,17 +21,16 @@ ed25519-dalek = "2.2.0"
 # without credentials. Compression is deliberately not enabled: response bytes
 # must be the exact artifact bytes, never a decompressed stream.
 #
-# `system-proxy` enables hyper-util's native proxy discovery: the macOS system
-# proxy configuration and the Windows Internet Settings registry values, in
-# addition to the `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` environment
-# variables reqwest already reads. It is discovery only; this crate never scans
-# credential stores. Proxy Basic credentials are taken from a configured proxy
-# URL (for example `HTTPS_PROXY=http://user:...@proxy:port`), because the native
-# macOS/Windows settings expose only host and port.
+# Proxy discovery is implemented narrowly in `src/proxy.rs`: standard
+# environment variables first, then the mature platform backend for each scheme.
+# reqwest's own automatic system-proxy work is disabled so that resolver is the
+# single source of truth and can be fed native-shaped values in tests. Proxy
+# Basic credentials are taken only from an explicitly configured proxy value
+# (for example `HTTPS_PROXY=http://user:...@proxy:port`); no keychain or OS
+# credential store is read.
 reqwest = { version = "0.12.28", default-features = false, features = [
     "blocking",
     "rustls-tls-webpki-roots",
-    "system-proxy",
 ] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -54,7 +53,12 @@ rustls = { version = "0.23.49", default-features = false, features = [
 ] }
 
 # Secure private-key handling is macOS-only. Keeping these target-specific
-# avoids claiming or requiring it on other platforms.
+# avoids claiming or requiring it on other platforms. The same platform split
+# carries the narrow native proxy readers; no other OS dependency is added.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.191"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

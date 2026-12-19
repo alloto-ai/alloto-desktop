@@ -17,8 +17,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "system-configuration",
  "thiserror",
  "url",
+ "windows-registry",
 ]
 
 [[package]]
@@ -517,11 +519,9 @@ dependencies = [
  "percent-encoding",
  "pin-project-lite",
  "socket2",
- "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
- "windows-registry",
 ]
 
 [[package]]

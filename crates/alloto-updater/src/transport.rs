@@ -162,57 +162,61 @@ pub trait HttpTransport {
 ///
 /// Uses the project's established `reqwest` dependency, configured without
 /// automatic redirects and without compression, with HTTPS-only enforcement,
-/// with the configured connect and request timeouts, and with the reqwest
-/// `system-proxy` policy enabled. That policy follows, in order, the standard
-/// proxy environment variables and then the native macOS/Windows system proxy
-/// settings, and it honors `NO_PROXY`. Proxy Basic credentials are honored when
-/// they are part of a configured proxy URL; the native system settings expose
-/// only a proxy host and port.
+/// and with the configured connect and request timeouts. Proxy selection is the
+/// narrow resolver in [`crate::proxy`]: standard proxy environment variables
+/// first, then the native macOS/Windows setting for each scheme, with
+/// `NO_PROXY` always directing. Both environment and platform values are fed to
+/// reqwest's own `Proxy`/`NoProxy` handling, so Basic credentials in a
+/// configured value become proxy `CONNECT` authentication, never an origin
+/// `Authorization` header. Only an explicitly supplied value can carry a
+/// credential; no keychain or OS secret store is read.
 pub struct ReqwestTransport {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestTransport {
     pub fn new(config: &TransportConfig) -> Result<Self, TransportFailure> {
-        Self::build(config, None)
+        Self::build(config, None, crate::proxy::discover_platform_settings())
     }
 
     /// Test-only constructor that adds an extra trust anchor on top of the
-    /// production webpki roots.
+    /// production webpki roots and injects native-shaped platform settings.
     ///
     /// Production [`ReqwestTransport::new`] is unchanged: it always validates
     /// against the built-in roots and never disables certificate or hostname
     /// checks. The loopback proxy integration test needs its ephemeral test CA
-    /// to be trusted; adding that anchor is the only difference from the
-    /// production configuration, and this constructor is not compiled outside
-    /// tests.
+    /// to be trusted and needs to feed the same resolver that production feeds
+    /// from the platform; this constructor is not compiled outside tests.
     #[cfg(test)]
-    pub(crate) fn new_with_extra_root(
+    pub(crate) fn new_with_extra_root_and_platform(
         config: &TransportConfig,
         root_der: &[u8],
+        platform: crate::proxy::PlatformProxySettings,
     ) -> Result<Self, TransportFailure> {
         let root = reqwest::Certificate::from_der(root_der).map_err(reqwest_failure)?;
-        Self::build(config, Some(root))
+        Self::build(config, Some(root), platform)
     }
 
     fn build(
         config: &TransportConfig,
         extra_root: Option<reqwest::Certificate>,
+        platform: crate::proxy::PlatformProxySettings,
     ) -> Result<Self, TransportFailure> {
+        let resolved = crate::proxy::resolve_proxy(platform);
         let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
-            // Follow the platform proxy configuration and the standard
-            // `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` variables, as
-            // reqwest with its `system-proxy` feature does by default. Each
-            // redirect hop is still a fresh request built by this module, so
-            // proxy credentials only ever accompany the proxy `CONNECT` and
-            // are never origin `Authorization`/`Cookie` headers.
+            // Disable reqwest's own automatic system-proxy work: the resolver
+            // below is the single source of truth for environment and platform
+            // settings, and every redirect hop remains a fresh request built
+            // by this module.
+            .no_proxy()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout);
         if let Some(root) = extra_root {
             builder = builder.add_root_certificate(root);
         }
+        builder = crate::proxy::apply_proxies(builder, &resolved);
         let client = builder.build().map_err(reqwest_failure)?;
         Ok(Self { client })
     }

@@ -19,10 +19,12 @@
 //! environment of a multi-threaded test runner is unsound. The parent sets the
 //! environment with `Command` instead.
 //!
-//! Native macOS/Windows system proxy discovery is provided by
-//! `reqwest`/`hyper-util` (`system-proxy`); it is not reimplemented or mocked
-//! here. These tests cover the environment path, `NO_PROXY`, proxy
-//! authentication on `CONNECT` only, and redirect header isolation.
+//! Native macOS/Windows proxy discovery is the narrow resolver in
+//! `src/proxy.rs`, built on the mature OS backends. The parent injects
+//! native-shaped platform values into that same resolver through the test-only
+//! transport constructor, so the system path, `NO_PROXY`, environment
+//! precedence, proxy authentication on `CONNECT` only, and redirect header
+//! isolation are exercised without reading the machine's real settings.
 
 use std::{
     collections::BTreeMap,
@@ -41,7 +43,7 @@ use std::{
 use crate::{
     Arch, HttpRequest, HttpTransport, MACOS_MINIMUM, Os, ReleaseSources, ReqwestTransport, Target,
     TransportConfig, UpdateKey, UpdateTrust, check_and_download_update, fetch_verified_artifact,
-    select_update, verify_catalog,
+    proxy::PlatformProxySettings, select_update, verify_catalog,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rcgen::{
@@ -58,6 +60,12 @@ const CHILD_ENV: &str = "ALLOTO_PROXY_TEST_CHILD";
 const SCENARIO_ENV: &str = "ALLOTO_PROXY_TEST_SCENARIO";
 const CA_ENV: &str = "ALLOTO_PROXY_TEST_CA_B64";
 const DIRECT_PORT_ENV: &str = "ALLOTO_PROXY_TEST_DIRECT_PORT";
+const PROXY_PORT_ENV: &str = "ALLOTO_PROXY_TEST_PROXY_PORT";
+
+/// A reserved `.invalid` name (RFC 2606) that never resolves. Only the local
+/// proxy maps it to the direct origin, so a missing proxy fails before any
+/// public hostname is touched.
+const SYSTEM_HOST: &str = "system-proxy.invalid";
 
 const CHILD_TEST_NAME: &str = "proxy_tests::child_harness";
 const SENTINEL: &str = "ALLOTO_PROXY_TEST_CHILD_OK";
@@ -92,6 +100,11 @@ enum Scenario {
     Tunnel,
     Redirect,
     NoProxy,
+    SystemProxy,
+    SystemNoProxy,
+    SystemEnvNoProxy,
+    EnvOverSystem,
+    AllProxyOverSystem,
 }
 
 impl Scenario {
@@ -101,6 +114,11 @@ impl Scenario {
             Self::Tunnel => "tunnel",
             Self::Redirect => "redirect",
             Self::NoProxy => "no-proxy",
+            Self::SystemProxy => "system-proxy",
+            Self::SystemNoProxy => "system-no-proxy",
+            Self::SystemEnvNoProxy => "system-env-no-proxy",
+            Self::EnvOverSystem => "env-over-system",
+            Self::AllProxyOverSystem => "all-proxy-over-system",
         }
     }
 
@@ -110,12 +128,17 @@ impl Scenario {
             "tunnel" => Some(Self::Tunnel),
             "redirect" => Some(Self::Redirect),
             "no-proxy" => Some(Self::NoProxy),
+            "system-proxy" => Some(Self::SystemProxy),
+            "system-no-proxy" => Some(Self::SystemNoProxy),
+            "system-env-no-proxy" => Some(Self::SystemEnvNoProxy),
+            "env-over-system" => Some(Self::EnvOverSystem),
+            "all-proxy-over-system" => Some(Self::AllProxyOverSystem),
             _ => None,
         }
     }
 
     fn needs_proxy_auth(self) -> bool {
-        matches!(self, Self::Tunnel | Self::Redirect | Self::NoProxy)
+        !matches!(self, Self::ProxyUsed)
     }
 }
 
@@ -199,8 +222,13 @@ impl CertMaterial {
             "objects.githubusercontent.com",
             "127.0.0.1",
         ] {
-            let mut params = CertificateParams::new(vec![host.to_string()])
-                .expect("leaf subject alternative name");
+            // The loopback origin also answers the reserved system-proxy name
+            // so the same listener can prove a simulated native proxy is used.
+            let mut names = vec![host.to_string()];
+            if host == "127.0.0.1" {
+                names.push(SYSTEM_HOST.to_owned());
+            }
+            let mut params = CertificateParams::new(names).expect("leaf subject alternative name");
             params.distinguished_name.push(DnType::CommonName, host);
             params.use_authority_key_identifier_extension = true;
             params
@@ -268,6 +296,7 @@ impl World {
                 obj.local_addr()?,
             ),
             ("127.0.0.1".to_owned(), direct.local_addr()?),
+            (SYSTEM_HOST.to_owned(), direct.local_addr()?),
         ]);
 
         let records = Arc::new(Mutex::new(Records::default()));
@@ -438,6 +467,66 @@ impl World {
                             .map(|c| c.authority.as_str())
                             .collect::<Vec<_>>()
                     ));
+                }
+                require_origin(&records.origins, "127.0.0.1", "/probe")?;
+            }
+            Scenario::SystemProxy => {
+                require_connect(&records.connects, &format!("{SYSTEM_HOST}:443"))?;
+                require_connect(&records.connects, "dl.alloto.ai:443")?;
+                if records.connects.len() < 3 {
+                    return Err(format!(
+                        "expected a system-proxy guard plus catalog and artifact CONNECTs, saw {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                for connect in &records.connects {
+                    if connect.proxy_authorization.as_deref() != Some(&self.expected_auth) {
+                        return Err(format!(
+                            "system CONNECT {} did not carry the configured Proxy-Authorization",
+                            connect.authority
+                        ));
+                    }
+                }
+                require_origin(&records.origins, "dl.alloto.ai", "/desktop/latest.json")?;
+                if !records
+                    .origins
+                    .iter()
+                    .any(|o| o.host == "dl.alloto.ai" && o.path != "/desktop/latest.json")
+                {
+                    return Err("artifact was not requested over the system proxy".into());
+                }
+            }
+            Scenario::SystemNoProxy | Scenario::SystemEnvNoProxy => {
+                if !records.connects.is_empty() {
+                    return Err(format!(
+                        "NO_PROXY did not bypass the system proxy: {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                require_origin(&records.origins, "127.0.0.1", "/probe")?;
+            }
+            Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => {
+                if records.connects.len() != 1 {
+                    return Err(format!(
+                        "environment proxy did not override the system value, saw {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                require_connect(&records.connects, &format!("{SYSTEM_HOST}:443"))?;
+                if records.connects[0].proxy_authorization.as_deref() != Some(&self.expected_auth) {
+                    return Err("environment CONNECT did not carry the configured auth".into());
                 }
                 require_origin(&records.origins, "127.0.0.1", "/probe")?;
             }
@@ -775,6 +864,26 @@ fn real_transport_honours_configured_proxy_and_tls() {
 }
 
 #[test]
+fn simulated_native_system_proxy_download_and_bypass() {
+    if env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+
+    // The guard uses a reserved `.invalid` name that only the local proxy can
+    // map, so a resolver regression fails before any public hostname is used.
+    run_scenario(Scenario::SystemProxy)
+        .unwrap_or_else(|error| panic!("system-proxy scenario failed: {error}"));
+    run_scenario(Scenario::SystemNoProxy)
+        .unwrap_or_else(|error| panic!("system-no-proxy scenario failed: {error}"));
+    run_scenario(Scenario::SystemEnvNoProxy)
+        .unwrap_or_else(|error| panic!("system-env-no-proxy scenario failed: {error}"));
+    run_scenario(Scenario::EnvOverSystem)
+        .unwrap_or_else(|error| panic!("env-over-system scenario failed: {error}"));
+    run_scenario(Scenario::AllProxyOverSystem)
+        .unwrap_or_else(|error| panic!("all-proxy-over-system scenario failed: {error}"));
+}
+
+#[test]
 fn child_harness() {
     if env::var_os(CHILD_ENV).is_none() {
         return;
@@ -806,6 +915,7 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
     command.env(SCENARIO_ENV, scenario.as_str());
     command.env(CA_ENV, STANDARD.encode(material.ca_der.as_ref()));
     command.env(DIRECT_PORT_ENV, world.direct_port.to_string());
+    command.env(PROXY_PORT_ENV, world.proxy_addr.port().to_string());
 
     let proxy_url = format!(
         "http://{SYNTHETIC_USER}:{SYNTHETIC_PASS}@127.0.0.1:{}",
@@ -826,6 +936,21 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
         Scenario::NoProxy => {
             command.env("HTTPS_PROXY", proxy_url);
             command.env("NO_PROXY", "127.0.0.1");
+        }
+        // No proxy environment at all: the child injects the native-shaped
+        // platform value that the production resolver consumes.
+        Scenario::SystemProxy | Scenario::SystemNoProxy => {}
+        // An environment NO_PROXY must bypass an injected platform proxy.
+        Scenario::SystemEnvNoProxy => {
+            command.env("NO_PROXY", "127.0.0.1");
+        }
+        // An environment proxy must win over an injected platform proxy.
+        Scenario::EnvOverSystem => {
+            command.env("HTTPS_PROXY", &proxy_url);
+        }
+        // ALL_PROXY is the scheme fallback and must also beat the platform.
+        Scenario::AllProxyOverSystem => {
+            command.env("ALL_PROXY", &proxy_url);
         }
     }
 
@@ -887,97 +1012,167 @@ fn child_run(scenario: Scenario) -> Result<(), String> {
         request_timeout: Duration::from_secs(10),
         user_agent: "alloto-updater-proxy-test".to_owned(),
     };
-    let transport = ReqwestTransport::new_with_extra_root(&config, &ca)
+
+    let proxy_port: u16 = env::var(PROXY_PORT_ENV)
+        .map_err(|_| "missing proxy port".to_owned())?
+        .parse()
+        .map_err(|_| "proxy port is not a number".to_owned())?;
+    let platform = platform_settings(scenario, proxy_port);
+
+    let transport = ReqwestTransport::new_with_extra_root_and_platform(&config, &ca, platform)
         .map_err(|error| format!("transport: {error}"))?;
 
     match scenario {
-        Scenario::ProxyUsed | Scenario::NoProxy => {
-            let port: u16 = env::var(DIRECT_PORT_ENV)
-                .map_err(|_| "missing direct port".to_owned())?
-                .parse()
-                .map_err(|_| "direct port is not a number".to_owned())?;
-            let request = HttpRequest {
-                url: format!("https://127.0.0.1:{port}/probe"),
-                headers: Vec::new(),
-            };
-            let mut response = transport
-                .get(request)
-                .map_err(|error| format!("GET direct: {error}"))?;
-            if response.status != 200 {
-                return Err(format!("direct status {}", response.status));
-            }
-            let mut body = Vec::new();
-            response
-                .body
-                .read_to_end(&mut body)
-                .map_err(|error| format!("read direct body: {error}"))?;
-            if body != b"direct" {
-                return Err("unexpected direct body".to_owned());
-            }
+        Scenario::ProxyUsed
+        | Scenario::NoProxy
+        | Scenario::SystemNoProxy
+        | Scenario::SystemEnvNoProxy => {
+            probe(&transport, &direct_probe_url()?)?;
         }
-        Scenario::Tunnel => {
-            let key = fixture_key()?;
-            let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
-                .map_err(|error| format!("sources: {error}"))?;
-            let trust = UpdateTrust::new(
-                Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
-                None,
-            );
-            let outcome = check_and_download_update(
-                &transport,
-                &config,
-                &key,
-                &sources,
-                Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
-                &trust,
-                |_| Ok(()),
-            )
-            .map_err(|error| format!("update check: {error}"))?;
-
-            match outcome {
-                crate::CheckOutcome::ArtifactReady { bytes, .. } => {
-                    if bytes != ARTIFACT {
-                        return Err("tunneled artifact bytes differ from the fixture".to_owned());
-                    }
-                }
-                crate::CheckOutcome::NoUpdate => {
-                    return Err("tunneled update check found no update".to_owned());
-                }
-            }
+        Scenario::SystemProxy => {
+            // Guard: only the local proxy can resolve this reserved name, so a
+            // resolver regression fails before the update check runs.
+            probe(&transport, &format!("https://{SYSTEM_HOST}/probe"))?;
+            check_fixture_update(&transport, &config)?;
         }
-        Scenario::Redirect => {
-            let key = fixture_key()?;
-            let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
-                .map_err(|error| format!("sources: {error}"))?;
-            let catalog = verify_catalog(ENVELOPE, &key)
-                .map_err(|error| format!("fixture catalog: {error}"))?;
-            let trust = UpdateTrust::new(
-                Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
-                None,
-            );
-            let plan = select_update(
-                &catalog,
-                Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
-                &trust,
-            )
-            .map_err(|error| format!("selection: {error}"))?
-            .ok_or_else(|| "fixture has no update".to_owned())?;
-
-            match fetch_verified_artifact(&plan, &sources, &transport, &config, &key)
-                .map_err(|error| format!("redirected artifact: {error}"))?
-            {
-                crate::ArtifactDownload::Verified(bytes) => {
-                    if bytes != ARTIFACT {
-                        return Err("redirected artifact bytes differ from the fixture".to_owned());
-                    }
-                }
-                crate::ArtifactDownload::MissingFromBoth => {
-                    return Err("redirected artifact was missing from both hosts".to_owned());
-                }
-            }
+        Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => {
+            probe(&transport, &format!("https://{SYSTEM_HOST}/probe"))?;
         }
+        Scenario::Tunnel => check_fixture_update(&transport, &config)?,
+        Scenario::Redirect => check_fixture_redirect(&transport, &config)?,
     }
 
+    Ok(())
+}
+
+fn platform_settings(scenario: Scenario, proxy_port: u16) -> PlatformProxySettings {
+    let auth = format!("{SYNTHETIC_USER}:{SYNTHETIC_PASS}@127.0.0.1:{proxy_port}");
+    match scenario {
+        Scenario::SystemProxy => PlatformProxySettings {
+            http: None,
+            https: Some(auth),
+            no_proxy: Some("example.invalid".to_owned()),
+        },
+        Scenario::SystemNoProxy => PlatformProxySettings {
+            http: None,
+            https: Some(auth),
+            no_proxy: Some("127.0.0.1".to_owned()),
+        },
+        Scenario::SystemEnvNoProxy => PlatformProxySettings {
+            http: None,
+            https: Some(auth),
+            // The environment NO_PROXY must win over this non-matching native
+            // bypass list; otherwise the request would be proxied.
+            no_proxy: Some("example.invalid".to_owned()),
+        },
+        Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => PlatformProxySettings {
+            http: None,
+            // Deliberately dead: only the environment proxy makes this pass.
+            https: Some("127.0.0.1:1".to_owned()),
+            no_proxy: Some("example.invalid".to_owned()),
+        },
+        _ => PlatformProxySettings::default(),
+    }
+}
+
+fn direct_probe_url() -> Result<String, String> {
+    let port: u16 = env::var(DIRECT_PORT_ENV)
+        .map_err(|_| "missing direct port".to_owned())?
+        .parse()
+        .map_err(|_| "direct port is not a number".to_owned())?;
+    Ok(format!("https://127.0.0.1:{port}/probe"))
+}
+
+fn probe(transport: &ReqwestTransport, url: &str) -> Result<(), String> {
+    let request = HttpRequest {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    let mut response = transport
+        .get(request)
+        .map_err(|error| format!("GET {url}: {error}"))?;
+    if response.status != 200 {
+        return Err(format!("{url} status {}", response.status));
+    }
+    let mut body = Vec::new();
+    response
+        .body
+        .read_to_end(&mut body)
+        .map_err(|error| format!("read {url} body: {error}"))?;
+    if body != b"direct" {
+        return Err(format!("unexpected body from {url}"));
+    }
+    Ok(())
+}
+
+fn check_fixture_update(
+    transport: &ReqwestTransport,
+    config: &TransportConfig,
+) -> Result<(), String> {
+    let key = fixture_key()?;
+    let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
+        .map_err(|error| format!("sources: {error}"))?;
+    let trust = UpdateTrust::new(
+        Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
+        None,
+    );
+    let outcome = check_and_download_update(
+        transport,
+        config,
+        &key,
+        &sources,
+        Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+        &trust,
+        |_| Ok(()),
+    )
+    .map_err(|error| format!("update check: {error}"))?;
+
+    match outcome {
+        crate::CheckOutcome::ArtifactReady { bytes, .. } => {
+            if bytes != ARTIFACT {
+                return Err("tunneled artifact bytes differ from the fixture".to_owned());
+            }
+        }
+        crate::CheckOutcome::NoUpdate => {
+            return Err("tunneled update check found no update".to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn check_fixture_redirect(
+    transport: &ReqwestTransport,
+    config: &TransportConfig,
+) -> Result<(), String> {
+    let key = fixture_key()?;
+    let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
+        .map_err(|error| format!("sources: {error}"))?;
+    let catalog =
+        verify_catalog(ENVELOPE, &key).map_err(|error| format!("fixture catalog: {error}"))?;
+    let trust = UpdateTrust::new(
+        Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
+        None,
+    );
+    let plan = select_update(
+        &catalog,
+        Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+        &trust,
+    )
+    .map_err(|error| format!("selection: {error}"))?
+    .ok_or_else(|| "fixture has no update".to_owned())?;
+
+    match fetch_verified_artifact(&plan, &sources, transport, config, &key)
+        .map_err(|error| format!("redirected artifact: {error}"))?
+    {
+        crate::ArtifactDownload::Verified(bytes) => {
+            if bytes != ARTIFACT {
+                return Err("redirected artifact bytes differ from the fixture".to_owned());
+            }
+        }
+        crate::ArtifactDownload::MissingFromBoth => {
+            return Err("redirected artifact was missing from both hosts".to_owned());
+        }
+    }
     Ok(())
 }
 

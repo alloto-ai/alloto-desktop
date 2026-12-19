@@ -6,8 +6,8 @@ the app or release pipeline. The transport is trial/inactive: it never
 schedules a check, installs, elevates privileges, or activates a release. Most
 transport tests inject responses; a loopback-only integration test also runs
 the real `ReqwestTransport` through a local `CONNECT` proxy to local TLS origins
-so the environment proxy, `NO_PROXY`, and proxy-authentication behavior are
-proven without contacting a production host.
+so the environment proxy, a simulated native system proxy, `NO_PROXY`, and
+proxy-authentication behavior are proven without contacting a production host.
 
 This document is the contract for the packaging/release owner and the later
 integration slice. The checked-in inert fixtures are the executable examples:
@@ -211,14 +211,18 @@ alphanumeric, with no `..`.
   credentials, cookies, or `Authorization` are added to any download host, and
   none are forwarded on redirects. Each redirect request is rebuilt from the
   new URL; response headers are never reused.
-- The real client follows reqwest's `system-proxy` policy:
-  `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` first, then the native macOS
-  system proxy or Windows Internet Settings registry values, with `NO_PROXY`
-  forcing a direct connection. A proxy `CONNECT` may carry
-  `Proxy-Authorization` derived from credentials in the configured proxy URL;
-  that header belongs only to the proxy hop and is never sent to an origin or
-  reused across redirects. Native platform settings expose only a proxy host and
-  port, so they cannot supply a credential on their own.
+- The real client uses a narrow resolver: `HTTP_PROXY`/`HTTPS_PROXY`, then
+  `ALL_PROXY`, then the native value for that scheme. macOS reads the
+  `SystemConfiguration` proxy dictionary; Windows reads the Internet Settings
+  registry and splits a per-protocol `ProxyServer` value (for example
+  `http=proxy:80;https=secure:443`) so HTTPS uses its own entry. `NO_PROXY`
+  (environment or Windows `ProxyOverride`) always forces a direct connection.
+- A proxy `CONNECT` may carry `Proxy-Authorization` derived from userinfo
+  explicitly present in the configured proxy value; that header belongs only to
+  the proxy hop and is never sent to an origin or reused across redirects. No
+  keychain, credential store, PAC/WPAD script, SOCKS provider, or integrated
+  authentication is read, and separately stored OS proxy credentials are not
+  exposed.
 - No arbitrary redirects. The primary request must stay on the exact
   `https://dl.alloto.ai` origin (a redirect off it is an error), with at most 5
   redirects.
