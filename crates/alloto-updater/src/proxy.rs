@@ -160,6 +160,27 @@ fn first_env(names: &[&str]) -> Option<String> {
         .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
 }
 
+/// Resolve only the supplied platform values, never the process environment.
+///
+/// Test-only: the loopback routing check must not let a developer's
+/// `HTTPS_PROXY` turn an in-process fixture into real egress. Production always
+/// uses [`resolve_proxy`], which keeps environment precedence.
+/// Test-only semantic check for the native harness: does the discovered
+/// platform exception match this host, including `<local>` and wildcard rules?
+#[cfg(test)]
+pub(crate) fn native_bypass_matches(value: &str, host: &str) -> bool {
+    NativeBypass::parse(value).matches(host)
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_platform_only(platform: PlatformProxySettings) -> ResolvedProxy {
+    ResolvedProxy {
+        http: platform.http,
+        https: platform.https,
+        no_proxy: platform.no_proxy.map(NoProxySource::Platform),
+    }
+}
+
 /// Add the resolved proxies to a client builder.
 ///
 /// Callers must disable reqwest's own automatic system-proxy work first; this

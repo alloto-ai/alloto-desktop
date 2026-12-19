@@ -227,6 +227,10 @@ impl Response {
 struct ConnectRecord {
     authority: String,
     proxy_authorization: Option<String>,
+    /// The response status the loopback proxy actually returned, or `None` if
+    /// the client disconnected before a response could be written. The native
+    /// harness prints only the authority and this status, never headers.
+    response_status: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -240,6 +244,16 @@ struct OriginRecord {
 struct Records {
     connects: Vec<ConnectRecord>,
     origins: Vec<OriginRecord>,
+    first_connect_id: usize,
+}
+
+impl Records {
+    fn clear(&mut self) {
+        // In-flight writes may finish after a clear. Never reuse their IDs.
+        self.first_connect_id += self.connects.len();
+        self.connects.clear();
+        self.origins.clear();
+    }
 }
 
 struct CertMaterial {
@@ -313,15 +327,23 @@ impl CertMaterial {
             .with_safe_default_protocol_versions()
             .expect("safe protocol versions")
             .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
+            // The ephemeral issuer may not be discoverable by a native chain
+            // builder. Sending it makes it a candidate, not a trust anchor.
+            .with_single_cert(vec![cert.clone(), self.ca_der.clone()], key)
             .expect("valid server certificate and key");
         Arc::new(config)
+    }
+
+    /// The exact leaf certificate the loopback TLS server presents for `host`.
+    fn leaf_der(&self, host: &str) -> Option<&CertificateDer<'static>> {
+        self.leaves.get(host).map(|(cert, _)| cert)
     }
 }
 
 struct World {
     proxy_addr: SocketAddr,
     direct_port: u16,
+    dl_addr: SocketAddr,
     records: Arc<Mutex<Records>>,
     stop: Arc<AtomicBool>,
     accept_handles: Vec<JoinHandle<()>>,
@@ -331,6 +353,22 @@ struct World {
 
 impl World {
     fn start(scenario: Scenario, material: &CertMaterial) -> io::Result<Self> {
+        Self::start_scoped(scenario, material, false)
+    }
+
+    /// The native harness changes the host-wide system proxy, so unrelated
+    /// runner processes also reach this loopback proxy. Route only the fixture
+    /// catalog host there; every other target keeps the proxy's 502 denial and
+    /// can never become ambient tunnel evidence.
+    fn start_native(scenario: Scenario, material: &CertMaterial) -> io::Result<Self> {
+        Self::start_scoped(scenario, material, true)
+    }
+
+    fn start_scoped(
+        scenario: Scenario,
+        material: &CertMaterial,
+        fixture_only: bool,
+    ) -> io::Result<Self> {
         let dl = TcpListener::bind("127.0.0.1:0")?;
         let gh = TcpListener::bind("127.0.0.1:0")?;
         let obj = TcpListener::bind("127.0.0.1:0")?;
@@ -339,9 +377,11 @@ impl World {
 
         let proxy_addr = proxy.local_addr()?;
         let direct_port = direct.local_addr()?.port();
+        let dl_addr = dl.local_addr()?;
 
-        let routes = BTreeMap::from([
-            ("dl.alloto.ai".to_owned(), dl.local_addr()?),
+        let fixture_host = "dl.alloto.ai";
+        let mut routes = BTreeMap::from([
+            (fixture_host.to_owned(), dl.local_addr()?),
             ("github.com".to_owned(), gh.local_addr()?),
             (
                 "objects.githubusercontent.com".to_owned(),
@@ -350,6 +390,9 @@ impl World {
             ("127.0.0.1".to_owned(), direct.local_addr()?),
             (SYSTEM_HOST.to_owned(), direct.local_addr()?),
         ]);
+        if fixture_only {
+            routes.retain(|host, _| host == fixture_host);
+        }
 
         let records = Arc::new(Mutex::new(Records::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -399,6 +442,7 @@ impl World {
         Ok(Self {
             proxy_addr,
             direct_port,
+            dl_addr,
             records,
             stop,
             accept_handles,
@@ -810,22 +854,26 @@ fn handle_proxy(
     let authority = parts.next().unwrap_or_default().to_owned();
     let proxy_authorization = header_value(&headers, "proxy-authorization");
 
-    records
-        .lock()
-        .expect("records")
-        .connects
-        .push(ConnectRecord {
+    let record_id = record_connect(
+        records,
+        ConnectRecord {
             authority: authority.clone(),
             proxy_authorization: proxy_authorization.clone(),
-        });
+            response_status: None,
+        },
+    );
 
     if method != "CONNECT" {
-        write_status(&mut client, 405, "Method Not Allowed");
+        if write_status(&mut client, 405, "Method Not Allowed") {
+            set_connect_status(records, record_id, 405);
+        }
         return;
     }
 
     if require_auth && proxy_authorization.as_deref() != Some(expected_auth) {
-        write_status(&mut client, 407, "Proxy Authentication Required");
+        if write_status(&mut client, 407, "Proxy Authentication Required") {
+            set_connect_status(records, record_id, 407);
+        }
         return;
     }
 
@@ -833,23 +881,30 @@ fn handle_proxy(
         .rsplit_once(':')
         .map_or(authority.as_str(), |(host, _)| host);
     let Some(target) = routes.get(host) else {
-        write_status(&mut client, 502, "Bad Gateway");
+        if write_status(&mut client, 502, "Bad Gateway") {
+            set_connect_status(records, record_id, 502);
+        }
         return;
     };
 
     let Ok(mut upstream) = TcpStream::connect(target) else {
-        write_status(&mut client, 502, "Bad Gateway");
+        if write_status(&mut client, 502, "Bad Gateway") {
+            set_connect_status(records, record_id, 502);
+        }
         return;
     };
     let _ = upstream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = upstream.set_write_timeout(Some(READ_TIMEOUT));
 
+    // Record `200` only after the proxy actually wrote the established
+    // response. A recorded code is routing evidence, never TLS evidence.
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .is_err()
     {
         return;
     }
+    set_connect_status(records, record_id, 200);
 
     let (mut client_reader, mut upstream_writer) = match (client.try_clone(), upstream.try_clone())
     {
@@ -865,11 +920,48 @@ fn handle_proxy(
     let _ = reader.join();
 }
 
-fn write_status(stream: &mut TcpStream, status: u16, reason: &str) {
-    let _ = stream.write_all(
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
+fn record_connect(records: &Mutex<Records>, record: ConnectRecord) -> usize {
+    let mut records = records.lock().expect("records");
+    records.connects.push(record);
+    records.first_connect_id + records.connects.len() - 1
+}
+
+fn set_connect_status(records: &Mutex<Records>, id: usize, status: u16) {
+    let mut records = records.lock().expect("records");
+    if let Some(index) = id.checked_sub(records.first_connect_id)
+        && let Some(record) = records.connects.get_mut(index)
+    {
+        record.response_status = Some(status);
+    }
+}
+
+#[test]
+fn late_connect_status_does_not_update_a_reused_slot() {
+    let records = Arc::new(Mutex::new(Records::default()));
+    let record = || ConnectRecord {
+        authority: "fixture.invalid:443".to_owned(),
+        proxy_authorization: None,
+        response_status: None,
+    };
+    let old = record_connect(&records, record());
+    records.lock().unwrap().clear();
+    let current = record_connect(&records, record());
+    set_connect_status(&records, old, 200);
+    assert_eq!(records.lock().unwrap().connects[0].response_status, None);
+    set_connect_status(&records, current, 502);
+    assert_eq!(
+        records.lock().unwrap().connects[0].response_status,
+        Some(502)
     );
+}
+
+fn write_status(stream: &mut TcpStream, status: u16, reason: &str) -> bool {
+    stream
+        .write_all(
+            format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .is_ok()
 }
 
 fn read_head(reader: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -917,6 +1009,58 @@ fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
         .iter()
         .find(|(header, _)| header == name)
         .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn fixture_origin_sends_the_ephemeral_issuer_on_the_wire() {
+    let material = CertMaterial::generate();
+    let mut world = World::start(Scenario::ProxyUsed, &material).expect("start loopback origin");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let connect = |root: Option<CertificateDer<'static>>| {
+        // This wire test uses an in-memory store, never the local OS trust settings.
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(root) = root {
+            roots.add(root).expect("add in-memory trust anchor");
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("safe protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(config),
+            "dl.alloto.ai".try_into().expect("valid server name"),
+        )
+        .expect("create TLS client");
+        let mut stream = TcpStream::connect(world.dl_addr).expect("connect to loopback origin");
+        stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(READ_TIMEOUT)).unwrap();
+        client.complete_io(&mut stream)?;
+        Ok::<_, io::Error>(client)
+    };
+
+    let client =
+        connect(Some(material.ca_der.clone())).expect("handshake with the trusted fixture");
+    let chain = client
+        .peer_certificates()
+        .expect("server certificate chain");
+    assert_eq!(chain.len(), 2, "the origin must send its leaf and issuer");
+    assert_eq!(chain.first(), material.leaf_der("dl.alloto.ai"));
+    assert_eq!(chain.get(1), Some(&material.ca_der));
+
+    let error =
+        connect(None).expect_err("receiving the issuer on the wire must not make it trusted");
+    assert!(
+        matches!(
+            error.get_ref().and_then(|error| error.downcast_ref()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ),
+        "expected an unknown issuer, got {error:?}"
+    );
+    world.stop();
 }
 
 #[test]
@@ -1359,8 +1503,8 @@ fn probe(transport: &ReqwestTransport, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_fixture_update(
-    transport: &ReqwestTransport,
+fn check_fixture_update<T: HttpTransport + ?Sized>(
+    transport: &T,
     config: &TransportConfig,
 ) -> Result<(), String> {
     let key = fixture_key()?;
@@ -1433,3 +1577,5 @@ fn check_fixture_redirect(
 fn fixture_key() -> Result<UpdateKey, String> {
     UpdateKey::from_base64(PUBLIC_KEY.trim()).map_err(|error| format!("fixture key: {error}"))
 }
+
+mod native_platform_tests;

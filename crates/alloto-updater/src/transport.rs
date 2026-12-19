@@ -27,9 +27,20 @@ use std::{
     error::Error as StdError,
     fmt,
     io::{self, Read},
+    sync::Arc,
     time::Duration,
 };
 
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        verify_server_name,
+    },
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    server::ParsedCertificate,
+};
+use rustls_platform_verifier::Verifier;
 use thiserror::Error;
 use url::Url;
 
@@ -159,6 +170,9 @@ pub enum TransportSetupError {
     #[error("proxy configuration is invalid")]
     Proxy,
 
+    #[error("could not initialize system TLS trust")]
+    Trust,
+
     #[error(transparent)]
     Transport(#[from] TransportFailure),
 }
@@ -173,12 +187,83 @@ pub trait HttpTransport {
     fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure>;
 }
 
+/// Platform chain trust with rustls's independent hostname verification.
+///
+/// Apple's platform verifier can accept a chain because an explicit Keychain
+/// trust exception was configured for the certificate; that exception is not
+/// guaranteed to include the DNS-name policy. Rustls's own webpki name check
+/// is therefore applied unconditionally after the platform verifier accepts the
+/// chain. Signature verification, schemes, raw-key requirements, and root hints
+/// are forwarded so the platform verifier keeps its own non-default behavior.
+#[derive(Debug)]
+struct PlatformTrustWithHostname<V> {
+    inner: Arc<V>,
+}
+
+impl<V> ServerCertVerifier for PlatformTrustWithHostname<V>
+where
+    V: ServerCertVerifier + 'static,
+{
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, TlsError> {
+        self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+        let parsed = ParsedCertificate::try_from(end_entity)?;
+        verify_server_name(&parsed, server_name)?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, TlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn requires_raw_public_keys(&self) -> bool {
+        self.inner.requires_raw_public_keys()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[DistinguishedName]> {
+        self.inner.root_hint_subjects()
+    }
+}
+
 /// The real blocking HTTPS transport.
 ///
 /// Uses the project's established `reqwest` dependency, configured without
 /// automatic redirects and without compression, with HTTPS-only enforcement,
-/// and with the configured connect and request timeouts. Proxy selection is the
-/// narrow resolver in [`crate::proxy`]: standard proxy environment variables
+/// and with the configured connect and request timeouts. Certificate and
+/// hostname trust is delegated to the operating system through
+/// `rustls-platform-verifier` on the same rustls/ring stack reqwest resolves;
+/// there is no bundled root snapshot or verifier bypass on this path. Proxy
+/// selection is the narrow resolver in [`crate::proxy`]: standard proxy environment variables
 /// first, then the native macOS/Windows setting for each scheme, with
 /// `NO_PROXY` always directing. Both environment and platform values are fed to
 /// reqwest's own `Proxy`/`NoProxy` handling, so Basic credentials in a
@@ -191,44 +276,86 @@ pub struct ReqwestTransport {
 
 impl ReqwestTransport {
     pub fn new(config: &TransportConfig) -> Result<Self, TransportSetupError> {
-        Self::build(config, None, crate::proxy::discover_platform_settings())
+        Self::build(
+            config,
+            None,
+            crate::proxy::resolve_proxy(crate::proxy::discover_platform_settings()),
+            None,
+        )
     }
 
-    /// Test-only constructor that adds an extra trust anchor on top of the
-    /// production webpki roots, injects native-shaped platform settings, and
-    /// denies every DNS name so a direct connection cannot leave loopback.
+    /// Test-only constructor that keeps the production platform verifier but
+    /// adds one ephemeral loopback fixture CA and injects native-shaped
+    /// platform proxy values. It also denies every DNS name so a direct
+    /// connection cannot leave loopback.
     ///
-    /// Production [`ReqwestTransport::new`] is unchanged: it always validates
-    /// against the built-in roots and never disables certificate or hostname
-    /// checks. The loopback proxy integration test needs its ephemeral test CA
-    /// to be trusted and needs to feed the same resolver that production feeds
-    /// from the platform. The DNS denials are test-only and make a proxy
-    /// regression fail closed instead of reaching a public host. This
-    /// constructor is not compiled outside tests.
+    /// Production [`ReqwestTransport::new`] never adds a root and never
+    /// disables certificate or hostname checks. This constructor exists only
+    /// for the loopback proxy tests, which need the local `CONNECT` proxy and
+    /// origin. It is not compiled outside tests.
     #[cfg(test)]
     pub(crate) fn new_with_extra_root_and_platform(
         config: &TransportConfig,
         root_der: &[u8],
         platform: crate::proxy::PlatformProxySettings,
     ) -> Result<Self, TransportSetupError> {
-        let root = reqwest::Certificate::from_der(root_der).map_err(reqwest_failure)?;
-        let builder = Self::builder(config, Some(root), platform)?;
-        // Deny every DNS name in tests, independent of the selected proxy or
-        // route. The proxy host and the direct fixture probe are IP literals,
-        // so they never use DNS; a fixed hostname that bypasses the proxy fails
-        // closed instead of reaching a public address.
-        let builder = builder.dns_resolver(std::sync::Arc::new(DenyAllDns));
-        let client = builder.build().map_err(reqwest_failure)?;
-        Ok(Self { client })
+        Self::build(
+            config,
+            Some(root_der),
+            crate::proxy::resolve_proxy(platform),
+            Some(Arc::new(DnsOverride(Arc::new(DenyAllDns)))),
+        )
+    }
+
+    /// Test-only constructor for the loopback routing check: the production
+    /// verifier plus an ephemeral fixture CA, injected native-shaped settings,
+    /// and an explicit allowlisted loopback resolver.
+    #[cfg(test)]
+    pub(crate) fn new_with_extra_root_platform_and_dns(
+        config: &TransportConfig,
+        root_der: &[u8],
+        platform: crate::proxy::PlatformProxySettings,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Result<Self, TransportSetupError> {
+        Self::build(
+            config,
+            Some(root_der),
+            crate::proxy::resolve_platform_only(platform),
+            Some(Arc::new(DnsOverride(resolver))),
+        )
+    }
+
+    /// Test-only constructor for the native platform harness.
+    ///
+    /// `resolved` must come from `resolve_proxy(discover_platform_settings())`
+    /// in the calling process; the caller validates it before this point. The
+    /// only additional seam is DNS: the supplied resolver maps a fixed fixture
+    /// host to loopback and denies every other name. No native proxy value,
+    /// PAC/WPAD script, credential-store entry, or extra trust root is
+    /// injected.
+    #[cfg(test)]
+    pub(crate) fn new_with_resolved_proxy_and_loopback(
+        config: &TransportConfig,
+        resolved: crate::proxy::ResolvedProxy,
+        resolver: Arc<dyn reqwest::dns::Resolve>,
+    ) -> Result<Self, TransportSetupError> {
+        Self::build(
+            config,
+            None,
+            resolved,
+            Some(Arc::new(DnsOverride(resolver))),
+        )
     }
 
     fn builder(
         config: &TransportConfig,
-        extra_root: Option<reqwest::Certificate>,
-        platform: crate::proxy::PlatformProxySettings,
+        extra_root: Option<&[u8]>,
+        resolved: crate::proxy::ResolvedProxy,
+        resolver: Option<Arc<DnsOverride>>,
     ) -> Result<reqwest::blocking::ClientBuilder, TransportSetupError> {
-        let resolved = crate::proxy::resolve_proxy(platform);
+        let tls = Self::tls_config(extra_root)?;
         let mut builder = reqwest::blocking::Client::builder()
+            .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
             // Disable reqwest's own automatic system-proxy work: the resolver
@@ -238,21 +365,94 @@ impl ReqwestTransport {
             .no_proxy()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout);
-        if let Some(root) = extra_root {
-            builder = builder.add_root_certificate(root);
+        if let Some(resolver) = resolver {
+            builder = builder.dns_resolver(resolver);
         }
         crate::proxy::apply_proxies(builder, &resolved)
     }
 
+    /// Build the rustls configuration used for every request and redirect hop.
+    ///
+    /// The ring provider is explicit and is the same provider reqwest resolves
+    /// for this build. Without a test root, validation is entirely delegated to
+    /// the operating system through `rustls-platform-verifier`, which honors macOS
+    /// keychain trust settings and Windows certificate stores. Only the
+    /// test-only loopback proxy constructor adds a fixture root.
+    #[allow(deprecated)] // ring is the provider reqwest selects for this build.
+    fn tls_config(extra_root: Option<&[u8]>) -> Result<rustls::ClientConfig, TransportSetupError> {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TransportSetupError::Trust)?;
+        let platform = match extra_root {
+            Some(root) => {
+                Verifier::new_with_extra_roots([CertificateDer::from(root.to_vec())], provider)
+                    .map_err(|_| TransportSetupError::Trust)?
+            }
+            None => Verifier::new(provider).map_err(|_| TransportSetupError::Trust)?,
+        };
+        let verifier = Arc::new(PlatformTrustWithHostname {
+            inner: Arc::new(platform),
+        });
+        let mut tls = builder
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(tls)
+    }
+
     fn build(
         config: &TransportConfig,
-        extra_root: Option<reqwest::Certificate>,
-        platform: crate::proxy::PlatformProxySettings,
+        extra_root: Option<&[u8]>,
+        resolved: crate::proxy::ResolvedProxy,
+        resolver: Option<Arc<DnsOverride>>,
     ) -> Result<Self, TransportSetupError> {
-        let client = Self::builder(config, extra_root, platform)?
+        let client = Self::builder(config, extra_root, resolved, resolver)?
             .build()
             .map_err(reqwest_failure)?;
         Ok(Self { client })
+    }
+
+    fn send(&self, request: HttpRequest) -> Result<HttpResponse, reqwest::Error> {
+        let mut builder = self.client.get(&request.url);
+        for (name, value) in &request.headers {
+            builder = builder.header(name, value);
+        }
+
+        let response = builder.send()?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        Ok(HttpResponse {
+            status,
+            location,
+            body: Box::new(response),
+        })
+    }
+
+    /// Test-only diagnostic path for the native trust harness. The production
+    /// [`HttpTransport::get`] still returns the redacted [`TransportFailure`].
+    #[cfg(test)]
+    pub(crate) fn get_with_error_chain(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, reqwest::Error> {
+        self.send(request).map_err(reqwest::Error::without_url)
+    }
+}
+
+/// A concrete resolver wrapper so production and test code can share the same
+/// client builder signature without naming a test-only DNS type.
+struct DnsOverride(Arc<dyn reqwest::dns::Resolve>);
+
+impl reqwest::dns::Resolve for DnsOverride {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        self.0.resolve(name)
     }
 }
 
@@ -276,24 +476,7 @@ impl reqwest::dns::Resolve for DenyAllDns {
 
 impl HttpTransport for ReqwestTransport {
     fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        let mut builder = self.client.get(&request.url);
-        for (name, value) in &request.headers {
-            builder = builder.header(name, value);
-        }
-
-        let response = builder.send().map_err(reqwest_failure)?;
-        let status = response.status().as_u16();
-        let location = response
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
-
-        Ok(HttpResponse {
-            status,
-            location,
-            body: Box::new(response),
-        })
+        self.send(request).map_err(reqwest_failure)
     }
 }
 
@@ -758,6 +941,100 @@ mod tests {
             body.position(),
             0,
             "the budget must be checked before consuming body bytes"
+        );
+    }
+}
+
+#[cfg(test)]
+mod hostname_tests {
+    use super::*;
+    use rustls::{CertificateError, pki_types::ServerName};
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct AcceptChain;
+
+    impl ServerCertVerifier for AcceptChain {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, TlsError> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &CertificateDer<'_>,
+            _dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            Ok(HandshakeSignatureValid::assertion())
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            vec![SignatureScheme::RSA_PKCS1_SHA256]
+        }
+    }
+
+    #[test]
+    fn hostname_is_checked_even_when_platform_trust_accepts_the_chain() {
+        let params = rcgen::CertificateParams::new(vec!["dl.alloto.ai".to_owned()])
+            .expect("leaf subject alternative name");
+        let key = rcgen::KeyPair::generate().expect("leaf key");
+        let cert = params
+            .self_signed(&key)
+            .expect("self-sign leaf")
+            .der()
+            .clone();
+        let verifier = PlatformTrustWithHostname {
+            inner: Arc::new(AcceptChain),
+        };
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_800_000_000));
+        assert_eq!(
+            verifier.supported_verify_schemes(),
+            vec![SignatureScheme::RSA_PKCS1_SHA256]
+        );
+        assert!(!verifier.requires_raw_public_keys());
+        assert!(verifier.root_hint_subjects().is_none());
+
+        let accepted = verifier.verify_server_cert(
+            &cert,
+            &[],
+            &ServerName::try_from("dl.alloto.ai").expect("valid dns name"),
+            &[],
+            now,
+        );
+        assert!(accepted.is_ok());
+
+        let rejected = verifier.verify_server_cert(
+            &cert,
+            &[],
+            &ServerName::try_from("wrong.example").expect("valid dns name"),
+            &[],
+            now,
+        );
+        assert!(
+            matches!(
+                rejected,
+                Err(TlsError::InvalidCertificate(
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                ))
+            ),
+            "unexpected wrong-hostname error: {rejected:?}"
         );
     }
 }

@@ -26,6 +26,15 @@ percent-encoding = "2.3.2"
 # without credentials. Compression is deliberately not enabled: response bytes
 # must be the exact artifact bytes, never a decompressed stream.
 #
+# TLS trust is the operating system's decision, not a bundled Mozilla snapshot.
+# `rustls-platform-verifier` delegates chain and hostname validation to the
+# macOS Security framework/keychain trust settings and the Windows certificate
+# stores. `rustls-tls-manual-roots` enables reqwest's rustls backend and ring
+# provider without enabling webpki's static roots; the transport supplies a
+# preconfigured ClientConfig built with that same ring provider and the platform
+# verifier. A test-only constructor can add the loopback fixture CA, never the
+# production path.
+#
 # Proxy discovery is implemented narrowly in `src/proxy.rs`: standard
 # environment variables first, then the mature platform backend for each scheme.
 # reqwest's own automatic system-proxy work is disabled so that resolver is the
@@ -36,8 +45,17 @@ percent-encoding = "2.3.2"
 # error, never a silent direct fallback.
 reqwest = { version = "0.12.28", default-features = false, features = [
     "blocking",
-    "rustls-tls-webpki-roots",
+    "rustls-tls-manual-roots",
 ] }
+# Pin the rustls client and platform verifier exactly. reqwest 0.12.28 already
+# resolves rustls 0.23.49 with ring; keeping the same exact version here avoids
+# compiling a second crypto provider or silently changing the TLS stack.
+rustls = { version = "=0.23.49", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+rustls-platform-verifier = "=0.7.1"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -45,18 +63,15 @@ sha2 = "0.10.9"
 thiserror = "2.0.21"
 url = "2.5.9"
 
-# Test-only TLS fixtures for the loopback proxy/CONNECT integration test.
-# `rcgen` mints an ephemeral CA and leaf certificates at test time; `rustls`
-# serves them. Both use the ring provider already selected by reqwest, so no
-# extra crypto backend is compiled in. These are dev-dependencies only and
-# never affect a production build.
+# Test-only TLS fixtures for the loopback proxy/CONNECT and native-platform
+# tests. `rcgen` mints an ephemeral CA and leaf certificates at test time; the
+# same production rustls/ring stack serves them, so no extra crypto backend is
+# compiled in. These are dev-dependencies only and never affect a production
+# build. `sha1` is only for the Windows certificate-store thumbprint used to
+# check exact presence and absence of the ephemeral test root.
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
-rustls = { version = "0.23.49", default-features = false, features = [
-    "ring",
-    "std",
-    "tls12",
-] }
+sha1 = "0.10.6"
 
 # Secure private-key handling is macOS-only. Keeping these target-specific
 # avoids claiming or requiring it on other platforms. The same platform split
@@ -68,3 +83,12 @@ system-configuration = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
+# Exact LocalMachine Root enumeration and name-only registry enumeration for the
+# hosted-only Windows test. Cleanup must distinguish a missing certificate from
+# a failed store call, and credential-key presence must be checked without
+# reading registry values.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+] }
