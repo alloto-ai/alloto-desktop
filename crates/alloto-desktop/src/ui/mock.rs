@@ -1,0 +1,396 @@
+//! Deterministic fake core used by the D2 UI trial, examples, and tests.
+//!
+//! The fake never reads a real key from disk, never persists one, never opens a
+//! socket, and never writes user configuration. It exists to exercise the UI
+//! state machine and the frozen D1 call shape.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::contract::{
+    ApiKey, Backup, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi, ErrorCode, Issue,
+    Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome,
+};
+use super::copy::{LanguageSetting, detect_system_language};
+use super::model::{Screen, UiSession};
+
+pub const DEMO_TOKEN: &str = "alloto-demo-token-invalid";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scenario {
+    /// Eight clients installed, online, and a healthy catalog.
+    Full,
+    /// No client installed; the list must explain what to do next.
+    EmptyMachine,
+    /// Key validation fails with `network`.
+    NoNetwork,
+    /// Key validation fails with `invalid_key`.
+    InvalidKey,
+    /// Key validation fails with `no_models`.
+    NoModels,
+    /// Some targets fail with structured issues after a successful fetch.
+    PartialFailure,
+}
+
+impl Scenario {
+    pub const ALL: [Scenario; 6] = [
+        Scenario::Full,
+        Scenario::EmptyMachine,
+        Scenario::NoNetwork,
+        Scenario::InvalidKey,
+        Scenario::NoModels,
+        Scenario::PartialFailure,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::EmptyMachine => "empty",
+            Self::NoNetwork => "offline",
+            Self::InvalidKey => "invalid-key",
+            Self::NoModels => "no-models",
+            Self::PartialFailure => "partial-failure",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|scenario| scenario.name() == value)
+    }
+
+    pub const fn installed_ids(self) -> &'static [&'static str] {
+        match self {
+            Self::EmptyMachine => &[],
+            _ => &[
+                "claude-code",
+                "claude-desktop",
+                "codex",
+                "opencode",
+                "kilo-code",
+                "cursor",
+                "cline",
+                "cherry-studio",
+            ],
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeStats {
+    pub status_calls: usize,
+    pub fetch_calls: usize,
+    pub configure_calls: usize,
+    pub undo_calls: usize,
+    pub last_configure_catalog_model_ids: Vec<String>,
+    pub last_configure_targets: Vec<Target>,
+    pub last_undo_targets: Vec<Target>,
+    pub recorded_targets: Vec<Target>,
+}
+
+pub fn fake_catalog() -> Catalog {
+    Catalog {
+        models: vec![
+            Model {
+                id: "claude-sonnet-4-5".to_owned(),
+                display_name: "Claude Sonnet 4.5".to_owned(),
+            },
+            Model {
+                id: "claude-opus-4-1".to_owned(),
+                display_name: "Claude Opus 4.1".to_owned(),
+            },
+            Model {
+                id: "gpt-5.1-codex".to_owned(),
+                display_name: "GPT-5.1 Codex".to_owned(),
+            },
+            Model {
+                id: "gemini-2.5-pro".to_owned(),
+                display_name: "Gemini 2.5 Pro".to_owned(),
+            },
+            Model {
+                id: "qwen3-coder".to_owned(),
+                display_name: "Qwen3 Coder".to_owned(),
+            },
+        ],
+    }
+}
+
+/// The D1 plan's method per client. The real status report will provide this;
+/// the fake uses it so the UI can be built before D1 lands.
+pub fn expected_method(client: ClientId) -> ConfigureMethod {
+    match client.as_str() {
+        "claude-desktop" => ConfigureMethod::AutomaticRestart,
+        "cherry-studio" => ConfigureMethod::Confirm,
+        "cursor" | "cline" => ConfigureMethod::Steps,
+        _ => ConfigureMethod::Automatic,
+    }
+}
+
+fn fake_backups() -> Vec<Backup> {
+    vec![
+        Backup {
+            id: "backup-codex-20261219-1012".to_owned(),
+            client: ClientId::from_static("codex"),
+            path: "~/.alloto/backups/codex/2026-12-19T10-12-00.toml".to_owned(),
+            created_at: "2026-12-19 10:12".to_owned(),
+        },
+        Backup {
+            id: "backup-claude-code-20261219-1012".to_owned(),
+            client: ClientId::from_static("claude-code"),
+            path: "~/.alloto/backups/claude-code/2026-12-19T10-12-00.json".to_owned(),
+            created_at: "2026-12-19 10:12".to_owned(),
+        },
+    ]
+}
+
+pub fn fake_status(scenario: Scenario) -> Report {
+    let mut clients = Vec::new();
+    for client in ClientId::all() {
+        let installed = scenario.installed_ids().contains(&client.as_str());
+        let mut scopes = vec![Scope::Native];
+        if installed && matches!(client.as_str(), "claude-code" | "codex") {
+            scopes.push(Scope::wsl("Ubuntu-22.04"));
+            if client.as_str() == "claude-code" {
+                scopes.push(Scope::wsl("Debian"));
+            }
+        }
+        clients.push(ClientStatus {
+            client,
+            installed,
+            method: expected_method(client),
+            scopes,
+            configured: false,
+        });
+    }
+
+    Report {
+        key_present: false,
+        network: if scenario == Scenario::NoNetwork {
+            NetworkState::Offline
+        } else {
+            NetworkState::Online
+        },
+        clients,
+        outcomes: Vec::new(),
+        backups: fake_backups(),
+        issue: None,
+    }
+}
+
+pub struct FakeCore {
+    scenario: Scenario,
+    status: Report,
+    catalog: Catalog,
+    stats: Rc<RefCell<FakeStats>>,
+}
+
+impl FakeCore {
+    pub fn new(scenario: Scenario) -> Self {
+        Self::with_stats(scenario, Rc::new(RefCell::new(FakeStats::default())))
+    }
+
+    pub fn with_stats(scenario: Scenario, stats: Rc<RefCell<FakeStats>>) -> Self {
+        Self {
+            scenario,
+            status: fake_status(scenario),
+            catalog: fake_catalog(),
+            stats,
+        }
+    }
+
+    pub fn stats(&self) -> Rc<RefCell<FakeStats>> {
+        self.stats.clone()
+    }
+
+    fn backup_for(target: &Target) -> Backup {
+        let scope = match &target.scope {
+            Scope::Native => "native".to_owned(),
+            Scope::Wsl { distro } => format!("wsl-{distro}"),
+        };
+        Backup {
+            id: format!("backup-{}-{scope}", target.client.as_str()),
+            client: target.client,
+            path: format!(
+                "~/.alloto/backups/{}/{scope}/2026-12-19T10-12-00.bak",
+                target.client.as_str()
+            ),
+            created_at: "2026-12-19 10:12".to_owned(),
+        }
+    }
+}
+
+impl CoreApi for FakeCore {
+    fn status(&self) -> Report {
+        self.stats.borrow_mut().status_calls += 1;
+        self.status.clone()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+        self.stats.borrow_mut().fetch_calls += 1;
+        match self.scenario {
+            Scenario::NoNetwork => {
+                Err(Issue::new(ErrorCode::Network).with_detail("simulated offline scenario"))
+            }
+            Scenario::InvalidKey => Err(Issue::new(ErrorCode::InvalidKey)),
+            Scenario::NoModels => Err(Issue::new(ErrorCode::NoModels)),
+            _ => {
+                let value = key.expose().trim();
+                if value.is_empty() || value.eq_ignore_ascii_case("invalid") {
+                    Err(Issue::new(ErrorCode::InvalidKey))
+                } else {
+                    Ok(self.catalog.clone())
+                }
+            }
+        }
+    }
+
+    fn configure(&mut self, _key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        let mut stats = self.stats.borrow_mut();
+        stats.configure_calls += 1;
+        stats.last_configure_catalog_model_ids = catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        stats.last_configure_targets = targets.to_vec();
+
+        let outcomes = targets
+            .iter()
+            .map(|target| {
+                let method = expected_method(target.client);
+                let failure = match self.scenario {
+                    Scenario::PartialFailure if target.client.as_str() == "codex" => {
+                        Some(Issue::new(ErrorCode::PermissionDenied).with_file(
+                            "~/.codex/config.toml",
+                            None,
+                        ))
+                    }
+                    Scenario::PartialFailure if target.client.as_str() == "kilo-code" => {
+                        Some(
+                            Issue::new(ErrorCode::InvalidConfig)
+                                .with_file("~/Library/Application Support/Code/User/globalStorage/kilo.kilo-code/settings.json", Some(12)),
+                        )
+                    }
+                    _ => None,
+                };
+
+                if let Some(issue) = failure {
+                    return TargetOutcome {
+                        target: target.clone(),
+                        status: OutcomeStatus::Failed,
+                        issue: Some(issue),
+                        backup: None,
+                        note: None,
+                        can_undo: false,
+                    };
+                }
+
+                let (status, backup) = match method {
+                    ConfigureMethod::Automatic => {
+                        (OutcomeStatus::Configured, Some(Self::backup_for(target)))
+                    }
+                    ConfigureMethod::AutomaticRestart => {
+                        (OutcomeStatus::NeedsRestart, Some(Self::backup_for(target)))
+                    }
+                    ConfigureMethod::Confirm => (OutcomeStatus::AwaitingConfirmation, None),
+                    ConfigureMethod::Steps => (OutcomeStatus::ManualSteps, None),
+                };
+
+                let note = match &target.scope {
+                    Scope::Native => None,
+                    Scope::Wsl { distro } => Some(format!("WSL · {distro}")),
+                };
+
+                let can_undo = matches!(
+                    status,
+                    OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+                );
+                if can_undo && !stats.recorded_targets.contains(target) {
+                    stats.recorded_targets.push(target.clone());
+                }
+                TargetOutcome {
+                    target: target.clone(),
+                    status,
+                    issue: None,
+                    backup,
+                    note,
+                    can_undo,
+                }
+            })
+            .collect();
+
+        Report {
+            key_present: true,
+            network: self.status.network,
+            clients: self.status.clients.clone(),
+            outcomes,
+            backups: self.status.backups.clone(),
+            issue: None,
+        }
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let effective_targets = {
+            let mut stats = self.stats.borrow_mut();
+            stats.undo_calls += 1;
+            let targets = if selection.all_recorded_changes {
+                stats.recorded_targets.clone()
+            } else {
+                selection.targets.clone()
+            };
+            stats.last_undo_targets = targets.clone();
+            if selection.all_recorded_changes {
+                stats.recorded_targets.clear();
+            } else {
+                stats
+                    .recorded_targets
+                    .retain(|recorded| !targets.contains(recorded));
+            }
+            targets
+        };
+        let outcomes = effective_targets
+            .iter()
+            .map(|target| TargetOutcome {
+                target: target.clone(),
+                status: OutcomeStatus::Undone,
+                issue: None,
+                backup: Some(Self::backup_for(target)),
+                note: None,
+                can_undo: false,
+            })
+            .collect();
+
+        Report {
+            key_present: true,
+            network: self.status.network,
+            clients: self.status.clients.clone(),
+            outcomes,
+            backups: self.status.backups.clone(),
+            issue: None,
+        }
+    }
+}
+
+/// Build a session already positioned on a screen for the preview example.
+pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSetting) -> UiSession {
+    let core = FakeCore::new(scenario);
+    let mut session = UiSession::new(Box::new(core), detect_system_language());
+    session.set_language_setting(setting);
+    session.mark_preview(scenario == Scenario::NoNetwork);
+
+    if screen != Screen::Key {
+        let validated = session.use_demo_token().is_ok();
+        if validated {
+            if matches!(screen, Screen::Results | Screen::Steps) {
+                let _ = session.configure();
+            }
+            if screen == Screen::Steps {
+                session.open_steps(ClientId::from_static("cursor"));
+            } else {
+                session.set_screen(screen);
+            }
+        }
+    }
+
+    session
+}
