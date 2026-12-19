@@ -8,18 +8,25 @@ wired into the app, packaging, release workflow, or CI.
 
 - Bounded, signed envelope (`latest.json`) with exact-payload-bytes Ed25519
   verification before parsing.
-- Strict schema, monotonic-generation/replay checks, stable ascending SemVer
-  releases.
-- Per-artifact target (`macos`/`windows`, `x86_64`/`aarch64`), numeric minimum
-  OS, immutable relative path, size, lowercase SHA-256, and detached Ed25519
-  signature validation.
+- Strict object-only V1 schema (no positional arrays) and idempotent replay
+  tracking over the last accepted `(generation, authenticated payload SHA-256)`:
+  equal generation plus exact payload is accepted; older and same-generation
+  different-payload catalogs are rejected.
+- Stable ascending SemVer releases.
+- Per-artifact target (`macos`/`windows`, `x86_64`/`aarch64`), lexicographic
+  numeric OS component tuple (for example Windows `10.0.19045.4046`), immutable
+  relative path, size, lowercase SHA-256, and detached Ed25519 signature
+  validation.
 - Selection of the highest compatible **strictly newer** release. Old systems
   stop at the newest release they can run; if nothing qualifies the client
   stays.
 - Trusted URL construction only for `https://dl.alloto.ai/desktop/` and the
-  configured GitHub Releases fallback. Mirror-only retry of the same selected
-  artifact; no downgrade or substitution API.
+  configured GitHub Releases fallback. Primary transport/404 uses the same-plan
+  mirror; if both hosts lack the artifact, stay. Mirror-only retry; no downgrade
+  or substitution API.
 - Download verification against the selected plan (size, SHA-256, signature).
+  Signature/digest failure is terminal: keep the old version, never install and
+  never substitute an older release.
 
 The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`
 (transport is not implemented here). Wire contract:
@@ -29,13 +36,13 @@ The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`
 
 These remain unclaimed and must be done by the packaging/integration slices:
 
-- HTTP transport, redirect policy, timeouts, body caps, disk streaming, retry
-  scheduling;
+- HTTP transport, redirect enforcement, timeouts, body caps, disk streaming,
+  retry scheduling, credential stripping;
 - installer invocation, silent install, relaunch, rollback;
 - app/UI integration, settings, progress, user prompts;
 - catalog/artifact signing tool and production key generation;
 - packaging, R2/GitHub upload, release workflow;
-- persistence of the accepted generation and selected plan;
+- persistence of the accepted catalog identity and selected plan;
 - root-workspace/CI integration.
 
 ## Trial workspace and integration after D1
@@ -56,8 +63,10 @@ To integrate after D1:
    --all-targets`, and `cargo nextest run --locked --workspace` then cover this
    crate automatically.
 6. Wire the app: load the public key from trusted configuration, persist
-   `last_seen_generation`, perform bounded HTTPS downloads, call
-   `verify_artifact`, hand only verified bytes to the installer, and relaunch.
+   `catalog.acceptance()` (generation plus authenticated payload SHA-256),
+   perform bounded HTTPS downloads with the documented redirect/credential
+   rules, call `verify_artifact`, hand only verified bytes to the installer, and
+   relaunch.
 
 Do not load a public key or download URL from the catalog itself.
 
@@ -72,7 +81,7 @@ use alloto_updater::{
 let key = UpdateKey::from_base64(trusted_public_key_base64)?;
 let catalog = verify_catalog(&envelope_bytes, &key)?; // verifies before parsing
 
-let trust = UpdateTrust::new(installed_version, persisted_generation);
+let trust = UpdateTrust::new(installed_version, persisted_last_accepted);
 let target = Target::new(Os::Macos, Arch::Aarch64, OsVersion::new(12, 0, 0, 0));
 if let Some(plan) = select_update(&catalog, target, &trust)? {
     let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
@@ -80,7 +89,7 @@ if let Some(plan) = select_update(&catalog, target, &trust)? {
         // bounded HTTPS GET of download.url
         let bytes = download_bounded(&download.url, plan.artifact().size)?;
         verify_artifact(&plan, &bytes, &key)?;
-        // install(bytes) and persist what the WIRE_FORMAT.md requires
+        // install(bytes), then persist catalog.acceptance() as documented
         break;
     }
 }
@@ -102,12 +111,15 @@ cargo fmt --all --check
 Coverage includes:
 
 - valid catalogs for macOS/Windows and both architectures;
-- exact-payload tampering, wrong key, tampered signature, wrong schema, unknown
-  fields, malformed JSON, oversized envelope;
-- generation 0 and replay (equal and lower);
+- exact-payload tampering, wrong key, tampered signature, wrong schema,
+  positional arrays, unknown/duplicate fields, malformed JSON, oversized
+  envelope;
+- generation 0; equal-generation exact payload accepted; equal-generation
+  different payload and lower generation rejected;
 - unstable/duplicate/descending versions, release/artifact bounds;
 - duplicate targets, paths, and fallback file names;
-- minimum-OS floor and exact-floor compatibility for all four targets;
+- minimum-OS floor and exact-floor compatibility for all four targets, plus
+  ordinary Windows revisions such as 10.0.19045.4046;
 - unsafe/traversal/absolute/Unicode/over-length paths;
 - size, SHA-256, and signature format rejection;
 - highest-newer selection, stay-on-none, old-OS stop, arch/OS skips, no

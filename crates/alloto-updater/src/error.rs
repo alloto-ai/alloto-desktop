@@ -45,9 +45,14 @@ pub enum Error {
     GenerationZero,
 
     #[error(
-        "catalog replay rejected: generation {generation} is not newer than last seen {last_seen}"
+        "catalog replay rejected: generation {generation} is older than last accepted {last_accepted}"
     )]
-    Replay { generation: u64, last_seen: u64 },
+    Replay { generation: u64, last_accepted: u64 },
+
+    #[error(
+        "catalog replay conflict: generation {generation} was already accepted with a different authenticated payload"
+    )]
+    ReplayConflict { generation: u64 },
 
     #[error("catalog must contain between 1 and {limit} releases")]
     ReleaseCount { limit: usize },
@@ -108,9 +113,6 @@ pub enum Error {
 
     #[error("invalid GitHub fallback repository: {reason}")]
     InvalidGitHubRepo { reason: &'static str },
-
-    #[error("OS version component is out of range")]
-    OsVersionRange,
 
     #[error("downloaded artifact size mismatch: expected {expected}, got {actual}")]
     ArtifactSizeMismatch { expected: u64, actual: u64 },

@@ -9,9 +9,11 @@ use std::collections::HashSet;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use semver::Version;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Arch, Error, Os, OsVersion, UpdateKey};
+use crate::{
+    Arch, Error, Os, OsVersion, UpdateKey, digest::Sha256Digest, wire::deserialize_object,
+};
 
 /// Exact schema string required in the outer envelope.
 pub const ENVELOPE_SCHEMA: &str = "alloto-desktop-update-envelope/v1";
@@ -43,25 +45,65 @@ pub const MAX_ARTIFACT_PATH_BYTES: usize = 256;
 pub const MAX_ARTIFACT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// The signed payload.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CatalogPayload {
     pub schema: String,
     pub generation: u64,
     pub releases: Vec<Release>,
 }
 
+impl<'de> Deserialize<'de> for CatalogPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            schema: String,
+            generation: u64,
+            releases: Vec<Release>,
+        }
+
+        let Wire {
+            schema,
+            generation,
+            releases,
+        } = deserialize_object(deserializer)?;
+        Ok(Self {
+            schema,
+            generation,
+            releases,
+        })
+    }
+}
+
 /// One stable product release.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Release {
     pub version: Version,
     pub artifacts: Vec<Artifact>,
 }
 
+impl<'de> Deserialize<'de> for Release {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            version: Version,
+            artifacts: Vec<Artifact>,
+        }
+
+        let Wire { version, artifacts } = deserialize_object(deserializer)?;
+        Ok(Self { version, artifacts })
+    }
+}
+
 /// One downloadable installer for a release and target.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Artifact {
     pub os: Os,
     pub arch: Arch,
@@ -76,6 +118,44 @@ pub struct Artifact {
     pub signature: String,
 }
 
+impl<'de> Deserialize<'de> for Artifact {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            os: Os,
+            arch: Arch,
+            minimum_os: OsVersion,
+            path: String,
+            size: u64,
+            sha256: String,
+            signature: String,
+        }
+
+        let Wire {
+            os,
+            arch,
+            minimum_os,
+            path,
+            size,
+            sha256,
+            signature,
+        } = deserialize_object(deserializer)?;
+        Ok(Self {
+            os,
+            arch,
+            minimum_os,
+            path,
+            size,
+            sha256,
+            signature,
+        })
+    }
+}
+
 /// A catalog whose envelope signature and payload schema have been verified.
 ///
 /// Values of this type cannot be constructed outside this crate, so selection
@@ -83,12 +163,22 @@ pub struct Artifact {
 #[derive(Clone, Debug)]
 pub struct VerifiedCatalog {
     payload: CatalogPayload,
+    payload_sha256: Sha256Digest,
 }
 
 impl VerifiedCatalog {
     /// Monotonic catalog generation.
     pub fn generation(&self) -> u64 {
         self.payload.generation
+    }
+
+    /// SHA-256 of the exact authenticated payload bytes that were signed.
+    ///
+    /// This is not a re-serialization of the parsed types. It is the identity
+    /// that must be persisted alongside the generation for idempotent replay
+    /// tracking.
+    pub fn payload_sha256(&self) -> Sha256Digest {
+        self.payload_sha256
     }
 
     /// Releases in strictly ascending SemVer order.
@@ -100,14 +190,68 @@ impl VerifiedCatalog {
     pub fn payload(&self) -> &CatalogPayload {
         &self.payload
     }
+
+    /// The replay-tracking record to persist after accepting this catalog.
+    pub fn acceptance(&self) -> LastAcceptedCatalog {
+        LastAcceptedCatalog {
+            generation: self.generation(),
+            payload_sha256: self.payload_sha256,
+        }
+    }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+/// The last accepted catalog identity, persisted by the application.
+///
+/// Equal generations are accepted idempotently only when the authenticated
+/// payload SHA-256 also matches. An older generation, or the same generation
+/// with different authenticated bytes, is rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastAcceptedCatalog {
+    /// Accepted catalog generation.
+    pub generation: u64,
+    /// SHA-256 of the exact authenticated payload bytes.
+    pub payload_sha256: Sha256Digest,
+}
+
+impl LastAcceptedCatalog {
+    pub const fn new(generation: u64, payload_sha256: Sha256Digest) -> Self {
+        Self {
+            generation,
+            payload_sha256,
+        }
+    }
+}
+
 struct EnvelopeWire {
     schema: String,
     payload: String,
     signature: String,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeWire {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            schema: String,
+            payload: String,
+            signature: String,
+        }
+
+        let Wire {
+            schema,
+            payload,
+            signature,
+        } = deserialize_object(deserializer)?;
+        Ok(Self {
+            schema,
+            payload,
+            signature,
+        })
+    }
 }
 
 /// Verify a bounded signed catalog envelope and parse its payload.
@@ -152,10 +296,14 @@ pub fn verify_catalog(envelope: &[u8], key: &UpdateKey) -> Result<VerifiedCatalo
 
     key.verify_catalog(&payload, &signature)?;
 
+    let payload_sha256 = Sha256Digest::of(&payload);
     let payload: CatalogPayload = serde_json::from_slice(&payload).map_err(Error::PayloadJson)?;
     validate_payload(&payload)?;
 
-    Ok(VerifiedCatalog { payload })
+    Ok(VerifiedCatalog {
+        payload,
+        payload_sha256,
+    })
 }
 
 /// Validate a payload that has already been signature-verified.

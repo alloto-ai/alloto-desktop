@@ -7,9 +7,10 @@
 //!
 //! * a bounded, signed catalog envelope;
 //! * exact-payload-bytes Ed25519 verification before parsing;
-//! * strict schema, monotonic generation, stable SemVer release, target,
-//!   minimum-OS, immutable-path, size, SHA-256, and detached-signature
-//!   validation;
+//! * strict object-only V1 schema, idempotent replay tracking over the last
+//!   accepted `(generation, authenticated payload SHA-256)`, stable SemVer
+//!   releases, target, numeric OS components, immutable path, size, SHA-256,
+//!   and detached-signature validation;
 //! * selection of the highest compatible strictly newer release, with no
 //!   downgrade fallback;
 //! * trusted URL construction for `dl.alloto.ai` and GitHub Releases, and
@@ -24,8 +25,11 @@
 //! # Trust
 //!
 //! Load [`UpdateKey`] from trusted application configuration, never from a
-//! catalog, response, or user file. Persist [`UpdateTrust::last_seen_generation`]
-//! after each accepted catalog so replay protection is effective.
+//! catalog, response, or user file. Persist [`VerifiedCatalog::acceptance`] (the
+//! generation and authenticated payload SHA-256) after each accepted catalog so
+//! replay protection is effective. Re-fetching the same generation and exact
+//! payload is idempotent; a different payload under the same generation is
+//! rejected.
 //!
 //! # Integration status
 //!
@@ -35,22 +39,25 @@
 //! by CI. Integration is a separate step after D1.
 
 mod catalog;
+mod digest;
 mod error;
 mod key;
 mod select;
 mod sources;
 mod version;
+mod wire;
 
 pub use catalog::{
     Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, ENVELOPE_SCHEMA,
-    MAX_ARTIFACT_BYTES, MAX_ARTIFACT_PATH_BYTES, MAX_ARTIFACTS_PER_RELEASE, MAX_ENVELOPE_BYTES,
-    MAX_PAYLOAD_BYTES, MAX_RELEASES, Release, VerifiedCatalog, validate_payload, verify_catalog,
+    LastAcceptedCatalog, MAX_ARTIFACT_BYTES, MAX_ARTIFACT_PATH_BYTES, MAX_ARTIFACTS_PER_RELEASE,
+    MAX_ENVELOPE_BYTES, MAX_PAYLOAD_BYTES, MAX_RELEASES, Release, VerifiedCatalog,
+    validate_payload, verify_catalog,
 };
+pub use digest::Sha256Digest;
 pub use error::Error;
 pub use key::UpdateKey;
 pub use select::{
-    DetachedSignature, PlannedArtifact, Sha256Digest, UpdatePlan, UpdateTrust, select_update,
-    verify_artifact,
+    DetachedSignature, PlannedArtifact, UpdatePlan, UpdateTrust, select_update, verify_artifact,
 };
 pub use sources::{
     CATALOG_URL, DownloadSource, DownloadTarget, GITHUB_BASE, PRIMARY_BASE, ReleaseSources,

@@ -17,6 +17,11 @@ Regenerate them with:
 cargo test --offline --test fixtures -- --ignored regenerate_inert_fixtures
 ```
 
+V1 is **object-only**. Every named object below must be a JSON object; positional
+arrays are rejected. Unknown and duplicate fields are rejected at every level.
+The Ed25519 byte/signature format in this document is unchanged from the
+initially verified v1 fixtures.
+
 ## 1. Envelope
 
 The catalog is served at `https://dl.alloto.ai/desktop/latest.json` and is a
@@ -33,8 +38,8 @@ JSON object:
 Rules:
 
 - The raw response body is limited to **768 KiB** (`MAX_ENVELOPE_BYTES`).
-- JSON object fields are exactly `schema`, `payload`, `signature`; unknown
-  fields are rejected.
+- The envelope must be an object with exactly `schema`, `payload`, and
+  `signature`; arrays, unknown fields, and duplicate fields are rejected.
 - `schema` must be exactly `alloto-desktop-update-envelope/v1`.
 - `payload` uses standard base64 with padding, no whitespace.
 - The decoded payload is limited to **512 KiB** (`MAX_PAYLOAD_BYTES`).
@@ -57,6 +62,10 @@ alloto-desktop-update-catalog/v1\0
 The client verifies those exact decoded payload bytes **before** parsing them.
 The publisher must sign the same bytes it base64-encodes. Re-serializing the
 payload after signing changes the bytes and invalidates the signature.
+
+The client also records `SHA-256(exact authenticated payload bytes)`. This is
+the payload identity used for idempotent replay tracking; it is not a hash of a
+re-serialization of the parsed types.
 
 ## 2. Payload
 
@@ -85,8 +94,10 @@ payload after signing changes the bytes and invalidates the signature.
 
 Rules:
 
+- The payload, each release, each artifact, and `minimum_os` must be **objects**.
+  Positional arrays are rejected.
 - `schema` must be exactly `alloto-desktop-update-catalog/v1`; unknown fields at
-  every level are rejected.
+  every level are rejected. Duplicate fields are rejected.
 - `generation` is a `u64` and must be **at least 1**. The publisher increments it
   on every catalog publication.
 - `releases` has **1 to 64** entries, in **strictly ascending SemVer order**.
@@ -96,21 +107,20 @@ Rules:
 - An artifact's `(os, arch)` pair is unique within its release.
 - `os` is `macos` or `windows`.
 - `arch` is `x86_64` or `aarch64`.
-- `minimum_os` has exactly the four numeric fields shown. No version strings are
-  parsed at selection time. The client packs them internally as:
-
-  ```text
-  major * 1_000_000_000_000 + minor * 1_000_000_000 + patch * 1_000 + build
-  ```
-
-  Allowed ranges: `major <= 999`, `minor <= 999`, `patch <= 999_999`,
-  `build <= 999`. Examples:
+- `minimum_os` is an object with exactly four **`u32`** numeric fields:
+  `major`, `minor`, `patch`, `build`. No version strings are parsed at selection
+  time. The client stores and compares the tuple
+  `(major, minor, patch, build)` lexicographically; there is no decimal packing
+  and no constructor limit on normal Windows revisions. `patch` is the third
+  component (the Windows build number), and `build` is the optional fourth
+  component (0 when absent). Examples:
 
   | OS version | Wire value |
   | --- | --- |
   | macOS 12.0 | `{ "major": 12, "minor": 0, "patch": 0, "build": 0 }` |
   | macOS 12.1 | `{ "major": 12, "minor": 1, "patch": 0, "build": 0 }` |
   | Windows 10.0.18362 | `{ "major": 10, "minor": 0, "patch": 18362, "build": 0 }` |
+  | Windows 10.0.19045.4046 | `{ "major": 10, "minor": 0, "patch": 19045, "build": 4046 }` |
 
 - An artifact's `minimum_os` must be at least the platform floor enforced by
   this app: macOS **12.0.0**, Windows **10.0.18362.0**. Declaring a lower value
@@ -145,7 +155,7 @@ Rules:
   in `.dmg`/`.app.tar.gz`. This crate validates safety and uniqueness, not the
   extension.
 
-## 3. Download URLs
+## 3. Download URLs and transport rules
 
 The catalog contains **no absolute URLs**. The client derives both URLs from
 trusted constants and the validated path:
@@ -160,71 +170,101 @@ ASCII alphanumerics/hyphens (no leading/trailing or consecutive hyphen). `repo`
 is 1–100 ASCII alphanumerics, `.`, `_`, or `-`, starting and ending
 alphanumeric, with no `..`.
 
-Retry policy:
+### Availability and retry
 
 1. Try the primary URL.
-2. On failure, try the GitHub fallback for the **same selected artifact**.
-3. Never select another version, another path, or an older release after a
-   failure.
+2. On a transport availability failure or a 404 from the primary, try the GitHub
+   fallback for the **same selected artifact** (same version, path, size,
+   SHA-256, signature).
+3. If both hosts lack the artifact (404 from both), report no update and stay on
+   the installed version. Do not select an older release, another path, or a
+   different artifact.
 4. Pass every downloaded body to the same plan's artifact check before
    installation.
+5. A size, SHA-256, or signature mismatch is a **terminal tamper/error**: close
+   the attempt, keep the old version installed, and never substitute an older
+   release or unsigned bytes. Only fully verified signed bytes may be handed to
+   an installer.
 
-The transport must:
+### HTTPS and redirects
 
-- enforce timeouts and a maximum body size derived from `size` (reject a body
-  larger than `size` without buffering it all);
-- use HTTPS;
-- not send credentials or cookies;
-- either disable redirects or re-validate that the final origin is still the
-  trusted `dl.alloto.ai`/`github.com` origin.
+Transport is not implemented in this slice, but the integration must enforce:
 
-The transport is **not** part of this crate yet.
+- HTTPS only, with no HTTP downgrade, userinfo, or non-default port.
+- Timeouts and a maximum body size derived from `size`; reject a body larger
+  than `size` without buffering it all.
+- No credentials, cookies, `Authorization`, or `Proxy-Authorization` sent to any
+  download host, and none forwarded on redirects.
+- No arbitrary redirects. The primary request must stay on the exact
+  `https://dl.alloto.ai` origin (a redirect off it is an error).
+- The GitHub fallback may follow only a bounded redirect chain (at most 5) to
+  the **exact official GitHub release-asset hosts** currently used by GitHub:
+  `github.com`, `objects.githubusercontent.com`, and
+  `release-assets.githubusercontent.com`. Any other host, scheme, or port is an
+  error and must not be followed.
+- Re-check the final host against the allowlist before reading the body; a
+  redirect never authorizes a previously untrusted host.
 
-## 4. Trust inputs and selection
+Do not make live network requests from this slice or its tests.
+
+## 4. Trust inputs, idempotent replay, and selection
 
 The app supplies:
 
 - the trusted Ed25519 public key, loaded from app configuration/build and never
   from the catalog or network;
 - the installed app version;
-- the highest catalog generation already accepted (`None` on first run);
+- the last accepted catalog identity `(generation, authenticated payload
+  SHA-256)`, or `None` on first run;
 - the host target: OS, architecture, and exact host OS version.
+
+Replay/idempotency rules, checked before selection:
+
+1. **Older generation**: reject (`Replay`).
+2. **Equal generation with the exact same authenticated payload SHA-256**:
+   accept idempotently and continue selection. Re-fetching the same catalog
+   bytes is not a replay.
+3. **Equal generation with a different authenticated payload SHA-256**: reject
+   (`ReplayConflict`). The publisher must increment the generation for any
+   payload change.
+4. **Newer generation**: accept and continue.
 
 Selection algorithm:
 
-1. Reject the catalog if its generation is not strictly greater than the last
-   accepted generation (`Replay`), unless no generation has been accepted yet.
-2. Consider releases strictly newer than the installed version, highest first.
-3. Choose the first release with an artifact for the exact host `(os, arch)`
+1. Consider releases strictly newer than the installed version, highest first.
+2. Choose the first release with an artifact for the exact host `(os, arch)`
    whose `minimum_os <= host OS version`.
-4. If none qualifies, return “stay”; never select an older release.
+3. If none qualifies, return “stay”; never select an older release.
 
 Consequences:
 
 - macOS 12.0 hosts stop at the newest release whose macOS artifact requires at
   most 12.0, even if newer releases exist for newer macOS.
-- Windows 10.0.18362 hosts do the same at the Windows floor.
+- Windows 10.0.18362 hosts do the same at the Windows floor; ordinary later
+  Windows builds/revisions compare correctly.
 - Missing architecture or OS artifacts are skipped, not substituted.
 - The installed version is never downgraded.
 
-Persistence note: persist the accepted generation only after the catalog has
-been accepted and the update plan is durable. A failed download must be retried
-with the same plan (primary then mirror), not by re-fetching and re-accepting
-the same generation. If the process restarts after a failed download, staying
-until the next published generation is safe and preferred over weakening the
-replay rule.
+Persistence note: persistence itself is out of scope for this slice. After the
+catalog is accepted, the app should persist `VerifiedCatalog::acceptance()`
+(generation plus authenticated payload SHA-256). A failed transport can retry
+the same plan (primary, then mirror). A cryptographic failure is terminal. If
+both hosts lack the artifact, stay on the old version; do not weaken replay
+checks or substitute an older release.
 
 ## 5. Rejection matrix
 
 The client rejects the envelope/catalog when any of these hold:
 
-- envelope/payload too large, malformed JSON, unknown fields, wrong schema;
+- envelope/payload too large, malformed JSON, positional arrays, unknown
+  fields, duplicate fields, or wrong schema;
 - payload or signature is not valid standard base64;
 - signature is not 64 bytes or fails Ed25519 verification;
-- generation is 0 or not newer than the persisted generation;
+- generation is 0, older than the last accepted generation, or equal with a
+  different authenticated payload SHA-256;
 - release count, artifact count, ordering, or stability rules fail;
 - duplicate target, duplicate path, or duplicate fallback file name;
-- minimum OS is below the platform floor or a component is out of range;
+- minimum OS is below the platform floor;
 - artifact path is absolute, traversal-like, hidden, Unicode, over length, or
   not under `v<version>/`;
 - size is 0/out of bounds, SHA-256 is not 64 lowercase hex, or the artifact
@@ -252,10 +292,11 @@ All errors are structured variants in `alloto_updater::Error`.
 
 This slice deliberately leaves these unclaimed:
 
-- HTTP transport, redirects, timeouts, size caps, retry scheduling, disk writes;
+- HTTP transport, redirect enforcement, timeouts, size caps, retry scheduling,
+  disk writes;
 - installer invocation, silent install, app relaunch, rollback-on-failure;
 - app/UI integration, settings, progress, and user prompts;
 - catalog/artifact signing tool and key generation script;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
-- persistence of `last_seen_generation` and the selected plan;
+- persistence of the accepted catalog identity and the selected plan;
 - CI wiring (the crate is a standalone trial workspace until D1 integration).

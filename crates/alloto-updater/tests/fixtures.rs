@@ -18,6 +18,10 @@ fn checked_in_inert_fixtures_verify_end_to_end() {
     let catalog = verify_catalog(ENVELOPE, &key).expect("fixture envelope verifies");
 
     assert_eq!(catalog.generation(), 3);
+    assert_eq!(
+        catalog.payload_sha256().to_hex(),
+        support::sha256_hex(PAYLOAD)
+    );
     assert_eq!(catalog.releases().len(), 1);
     assert_eq!(
         catalog.releases()[0].version,

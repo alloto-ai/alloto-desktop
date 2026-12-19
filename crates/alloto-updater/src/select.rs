@@ -2,61 +2,41 @@
 //! artifact verification.
 //!
 //! Selection is a pure function of a verified catalog, the current version,
-//! the last accepted catalog generation, and the host target. A successful
+//! the last accepted catalog identity, and the host target. A successful
 //! selection produces one opaque [`UpdatePlan`]; retries must reuse that plan
 //! and re-verify the same bytes. There is intentionally no API that selects a
 //! different (including older) release after a download failure.
 
-use std::fmt;
+use std::cmp::Ordering;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use semver::Version;
-use sha2::{Digest as _, Sha256};
 
-use crate::{Arch, Error, Os, OsVersion, Target, UpdateKey, catalog::VerifiedCatalog};
+use crate::{
+    Arch, Error, Os, OsVersion, Target, UpdateKey,
+    catalog::{LastAcceptedCatalog, VerifiedCatalog},
+    digest::Sha256Digest,
+};
 
 /// Persisted trust inputs supplied by the application.
 #[derive(Clone, Debug)]
 pub struct UpdateTrust {
     /// The version currently installed on this machine.
     pub current_version: Version,
-    /// Highest catalog generation this installation has already accepted.
-    /// `None` on first run. The application must persist this value after a
-    /// successful catalog verification.
-    pub last_seen_generation: Option<u64>,
+    /// The last accepted catalog identity, or `None` on first run.
+    ///
+    /// Persist [`VerifiedCatalog::acceptance`] after accepting a catalog. Equal
+    /// generations are idempotent only for the exact authenticated payload;
+    /// older generations and same-generation conflicts are rejected.
+    pub last_accepted: Option<LastAcceptedCatalog>,
 }
 
 impl UpdateTrust {
-    pub fn new(current_version: Version, last_seen_generation: Option<u64>) -> Self {
+    pub fn new(current_version: Version, last_accepted: Option<LastAcceptedCatalog>) -> Self {
         Self {
             current_version,
-            last_seen_generation,
+            last_accepted,
         }
-    }
-}
-
-/// A SHA-256 digest in catalog wire form: 64 lowercase hexadecimal characters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sha256Digest([u8; 32]);
-
-impl Sha256Digest {
-    pub fn from_hex(value: &str) -> Result<Self, Error> {
-        let bytes = hex_decode(value).ok_or(Error::ArtifactSha256)?;
-        Ok(Self(bytes))
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub fn to_hex(self) -> String {
-        hex_encode(&self.0)
-    }
-}
-
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&hex_encode(&self.0))
     }
 }
 
@@ -142,20 +122,32 @@ impl UpdatePlan {
 ///   to the host OS version.
 /// * If no release qualifies, returns `Ok(None)`; the caller stays on the
 ///   installed version. Older catalog releases are never selected.
-/// * A catalog generation that is not strictly newer than
-///   `trust.last_seen_generation` is rejected as a replay.
+/// * Replay handling uses `(generation, authenticated payload SHA-256)`:
+///   older generations are rejected; an equal generation is accepted
+///   idempotently only when the exact authenticated payload digest matches;
+///   an equal generation with different bytes is rejected as a conflict.
 pub fn select_update(
     catalog: &VerifiedCatalog,
     target: Target,
     trust: &UpdateTrust,
 ) -> Result<Option<UpdatePlan>, Error> {
-    if let Some(last_seen) = trust.last_seen_generation
-        && catalog.generation() <= last_seen
-    {
-        return Err(Error::Replay {
-            generation: catalog.generation(),
-            last_seen,
-        });
+    if let Some(last) = trust.last_accepted {
+        match catalog.generation().cmp(&last.generation) {
+            Ordering::Less => {
+                return Err(Error::Replay {
+                    generation: catalog.generation(),
+                    last_accepted: last.generation,
+                });
+            }
+            Ordering::Equal => {
+                if catalog.payload_sha256() != last.payload_sha256 {
+                    return Err(Error::ReplayConflict {
+                        generation: catalog.generation(),
+                    });
+                }
+            }
+            Ordering::Greater => {}
+        }
     }
 
     for release in catalog.releases().iter().rev() {
@@ -222,41 +214,9 @@ pub fn verify_artifact(plan: &UpdatePlan, artifact: &[u8], key: &UpdateKey) -> R
         });
     }
 
-    let digest = Sha256::digest(artifact);
-    if digest[..] != expected.sha256.as_bytes()[..] {
+    if Sha256Digest::of(artifact) != expected.sha256 {
         return Err(Error::ArtifactDigestMismatch);
     }
 
     key.verify_artifact(artifact, expected.signature.as_bytes())
-}
-
-fn hex_decode(value: &str) -> Option<[u8; 32]> {
-    if value.len() != 64 {
-        return None;
-    }
-
-    let bytes = value.as_bytes();
-    let mut output = [0_u8; 32];
-    for (index, byte) in output.iter_mut().enumerate() {
-        *byte = (nibble(bytes[index * 2])? << 4) | nibble(bytes[index * 2 + 1])?;
-    }
-    Some(output)
-}
-
-fn nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        _ => None,
-    }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        output.push(HEX[(byte >> 4) as usize] as char);
-        output.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    output
 }

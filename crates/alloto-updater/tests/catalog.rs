@@ -125,6 +125,13 @@ fn rejects_unknown_payload_fields() {
     let error = verify_catalog(&envelope_from_bytes(&bytes), &update_key())
         .expect_err("unknown payload field must fail");
     assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
+
+    let mut value = serde_json::to_value(valid_payload()).expect("payload value");
+    value["releases"][0]["artifacts"][0]["unexpected"] = serde_json::json!(true);
+    let bytes = serde_json::to_vec(&value).expect("payload bytes");
+    let error = verify_catalog(&envelope_from_bytes(&bytes), &update_key())
+        .expect_err("unknown nested field must fail");
+    assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
 }
 
 #[test]
@@ -448,24 +455,31 @@ fn payload_schema_matches_the_public_constant() {
 }
 
 #[test]
-fn numeric_os_version_wire_round_trips_and_rejects_out_of_range_parts() {
+fn numeric_os_version_wire_round_trips_windows_revision_and_orders_lexicographically() {
     let wire = serde_json::json!({
         "major": 10,
         "minor": 0,
-        "patch": 18362,
-        "build": 0,
+        "patch": 19045,
+        "build": 4046,
     });
     let parsed: OsVersion = serde_json::from_value(wire.clone()).expect("valid numeric version");
-    assert_eq!(parsed, WINDOWS_MINIMUM);
-    assert_eq!(parsed.raw(), 10_000_018_362_000);
+    let revision = OsVersion::new(10, 0, 19045, 4046);
+
+    assert_eq!(parsed, revision);
+    assert_eq!(parsed.parts(), (10, 0, 19045, 4046));
+    assert_eq!(parsed.to_string(), "10.0.19045.4046");
     assert_eq!(serde_json::to_value(parsed).expect("serialize"), wire);
+    assert!(parsed > WINDOWS_MINIMUM);
+    assert!(OsVersion::new(10, 0, 18362, 0) < OsVersion::new(10, 0, 19045, 4046));
+    assert!(OsVersion::new(10, 0, 19045, 4046) < OsVersion::new(10, 1, 0, 0));
+
+    let max = OsVersion::new(u32::MAX, u32::MAX, u32::MAX, u32::MAX);
+    assert_eq!(max.parts(), (u32::MAX, u32::MAX, u32::MAX, u32::MAX));
 
     for invalid in [
-        serde_json::json!({"major": 1_000, "minor": 0, "patch": 0, "build": 0}),
-        serde_json::json!({"major": 1, "minor": 1_000, "patch": 0, "build": 0}),
-        serde_json::json!({"major": 1, "minor": 0, "patch": 1_000_000, "build": 0}),
-        serde_json::json!({"major": 1, "minor": 0, "patch": 0, "build": 1_000}),
-        serde_json::json!({"major": 1, "minor": 0, "patch": 0, "build": 0, "extra": 1}),
+        serde_json::json!({"major": 4_294_967_296_u64, "minor": 0, "patch": 0, "build": 0}),
+        serde_json::json!({"major": 10, "minor": 0, "patch": 19045, "build": 4046, "extra": 1}),
+        serde_json::json!([10, 0, 19045, 4046]),
     ] {
         assert!(
             serde_json::from_value::<OsVersion>(invalid.clone()).is_err(),
@@ -527,4 +541,99 @@ fn rejects_malformed_envelope_encodings() {
             "{error:?}"
         );
     }
+}
+
+#[test]
+fn records_the_authenticated_payload_digest() {
+    let payload = valid_payload();
+    let exact_payload_bytes = payload_bytes(&payload);
+    let catalog = verify_catalog(&envelope(&payload), &update_key()).expect("valid catalog");
+
+    assert_eq!(
+        catalog.payload_sha256().to_hex(),
+        sha256_hex(&exact_payload_bytes)
+    );
+    assert_eq!(catalog.acceptance().generation, 7);
+    assert_eq!(
+        catalog.acceptance().payload_sha256,
+        catalog.payload_sha256()
+    );
+}
+
+#[test]
+fn rejects_positional_array_wire_shapes() {
+    let error = verify_catalog(
+        br#"["alloto-desktop-update-envelope/v1","",""]"#,
+        &update_key(),
+    )
+    .expect_err("array envelope must fail");
+    assert!(matches!(error, Error::EnvelopeJson(_)), "{error:?}");
+
+    let error = verify_catalog(&envelope_from_bytes(b"[1,2,3]"), &update_key())
+        .expect_err("array payload must fail");
+    assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
+
+    let mut value = serde_json::to_value(valid_payload()).expect("payload value");
+    value["releases"][0]["artifacts"][0]["minimum_os"] = serde_json::json!([12, 0, 0, 0]);
+    let bytes = serde_json::to_vec(&value).expect("payload bytes");
+    let error = verify_catalog(&envelope_from_bytes(&bytes), &update_key())
+        .expect_err("array minimum_os must fail");
+    assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
+
+    let mut value = serde_json::to_value(valid_payload()).expect("payload value");
+    value["releases"][0]["artifacts"][0] = serde_json::json!(["macos", "aarch64"]);
+    let bytes = serde_json::to_vec(&value).expect("payload bytes");
+    let error = verify_catalog(&envelope_from_bytes(&bytes), &update_key())
+        .expect_err("array artifact must fail");
+    assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
+}
+
+#[test]
+fn rejects_duplicate_wire_fields() {
+    let payload = payload_bytes(&valid_payload());
+    let signature = sign_catalog(&payload, &signing_key());
+    let duplicate_envelope = format!(
+        r#"{{"schema":"{ENVELOPE_SCHEMA}","schema":"{ENVELOPE_SCHEMA}","payload":"{}","signature":"{}"}}"#,
+        STANDARD.encode(&payload),
+        STANDARD.encode(signature)
+    );
+    let error = verify_catalog(duplicate_envelope.as_bytes(), &update_key())
+        .expect_err("duplicate envelope field must fail");
+    assert!(matches!(error, Error::EnvelopeJson(_)), "{error:?}");
+
+    let compact = String::from_utf8(payload_bytes(&valid_payload())).expect("UTF-8 payload");
+    let duplicate_payload =
+        compact.replacen("\"generation\":7", "\"generation\":7,\"generation\":7", 1);
+    assert!(duplicate_payload.contains("\"generation\":7,\"generation\":7"));
+    let error = verify_catalog(
+        &envelope_from_bytes(duplicate_payload.as_bytes()),
+        &update_key(),
+    )
+    .expect_err("duplicate payload field must fail");
+    assert!(matches!(error, Error::PayloadJson(_)), "{error:?}");
+}
+
+#[test]
+fn public_wire_objects_reject_positional_arrays() {
+    assert!(
+        serde_json::from_value::<alloto_updater::CatalogPayload>(serde_json::json!([
+            "alloto-desktop-update-catalog/v1",
+            1,
+            []
+        ]))
+        .is_err()
+    );
+    assert!(serde_json::from_value::<Release>(serde_json::json!(["0.1.0", []])).is_err());
+    assert!(
+        serde_json::from_value::<Artifact>(serde_json::json!([
+            "macos",
+            "aarch64",
+            {"major": 12, "minor": 0, "patch": 0, "build": 0},
+            "v0.1.0/macos/aarch64/Alloto.dmg",
+            1,
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            "AAAA"
+        ]))
+        .is_err()
+    );
 }

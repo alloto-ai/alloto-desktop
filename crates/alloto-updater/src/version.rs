@@ -1,11 +1,11 @@
 //! Operating-system and architecture targets, plus the numeric OS version
-//! encoding used in the signed catalog.
+//! components used in the signed catalog.
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::Error;
+use crate::wire::deserialize_object;
 
 /// Lowest macOS version Alloto Desktop can run on (D0 baseline).
 pub const MACOS_MINIMUM: OsVersion = OsVersion::new(12, 0, 0, 0);
@@ -15,68 +15,56 @@ pub const WINDOWS_MINIMUM: OsVersion = OsVersion::new(10, 0, 18362, 0);
 
 /// A numeric OS version.
 ///
-/// The wire form is `{ "major": u32, "minor": u32, "patch": u32, "build": u32 }`.
-/// Internally the components are packed as
-/// `major * 1_000_000_000_000 + minor * 1_000_000_000 + patch * 1_000 + build`,
-/// so the value is a single totally ordered integer and no string parsing is
-/// needed during selection. `patch` may hold a Windows build number (for example
-/// 18362); `build` is the optional fourth component (0 means absent).
+/// The wire form is an object with four numeric fields:
+/// `{ "major": u32, "minor": u32, "patch": u32, "build": u32 }`. The value is
+/// stored and compared as the tuple `(major, minor, patch, build)` in ordinary
+/// lexicographic order. No decimal packing is involved, so normal Windows build
+/// revisions such as `10.0.19045.4046` are valid, comparable, and never panic a
+/// constructor.
+///
+/// `build` is the fourth Windows component (0 when absent). `patch` is the
+/// third component, which on Windows is the build number (for example 18362).
 ///
 /// Examples:
 /// * macOS 12.0 -> `{ "major": 12, "minor": 0, "patch": 0, "build": 0 }`
 /// * Windows 10.0.18362 -> `{ "major": 10, "minor": 0, "patch": 18362, "build": 0 }`
+/// * Windows 10.0.19045.4046 -> `{ "major": 10, "minor": 0, "patch": 19045, "build": 4046 }`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct OsVersion(u64);
+pub struct OsVersion {
+    major: u32,
+    minor: u32,
+    patch: u32,
+    build: u32,
+}
 
 impl OsVersion {
     /// Build a version from numeric components.
     ///
-    /// # Panics
-    ///
-    /// Panics when a component cannot be represented unambiguously:
-    /// `major > 999`, `minor > 999`, `patch > 999_999`, or `build > 999`.
-    /// Catalog input is checked and returns [`Error::OsVersionRange`] instead.
+    /// Every `u32` component is accepted; this function cannot panic.
     pub const fn new(major: u32, minor: u32, patch: u32, build: u32) -> Self {
-        assert!(major <= 999, "OS major version out of range");
-        assert!(minor <= 999, "OS minor version out of range");
-        assert!(patch <= 999_999, "OS patch/build version out of range");
-        assert!(build <= 999, "OS build version out of range");
-        Self(pack(major, minor, patch, build))
-    }
-
-    /// The packed numeric value.
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-
-    /// Unpack into `(major, minor, patch, build)`.
-    pub const fn parts(self) -> (u32, u32, u32, u32) {
-        let major = (self.0 / 1_000_000_000_000) as u32;
-        let minor = ((self.0 % 1_000_000_000_000) / 1_000_000_000) as u32;
-        let patch = ((self.0 % 1_000_000_000) / 1_000) as u32;
-        let build = (self.0 % 1_000) as u32;
-        (major, minor, patch, build)
-    }
-
-    fn checked(major: u32, minor: u32, patch: u32, build: u32) -> Result<Self, Error> {
-        if major > 999 || minor > 999 || patch > 999_999 || build > 999 {
-            return Err(Error::OsVersionRange);
+        Self {
+            major,
+            minor,
+            patch,
+            build,
         }
-        Ok(Self(pack(major, minor, patch, build)))
     }
-}
 
-const fn pack(major: u32, minor: u32, patch: u32, build: u32) -> u64 {
-    major as u64 * 1_000_000_000_000
-        + minor as u64 * 1_000_000_000
-        + patch as u64 * 1_000
-        + build as u64
+    /// Return `(major, minor, patch, build)`.
+    pub const fn parts(self) -> (u32, u32, u32, u32) {
+        (self.major, self.minor, self.patch, self.build)
+    }
 }
 
 impl fmt::Display for OsVersion {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (major, minor, patch, build) = self.parts();
-        if build == 0 {
+        let Self {
+            major,
+            minor,
+            patch,
+            build,
+        } = self;
+        if *build == 0 {
             write!(formatter, "{major}.{minor}.{patch}")
         } else {
             write!(formatter, "{major}.{minor}.{patch}.{build}")
@@ -84,8 +72,7 @@ impl fmt::Display for OsVersion {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct OsVersionWire {
     major: u32,
     minor: u32,
@@ -98,12 +85,11 @@ impl Serialize for OsVersion {
     where
         S: Serializer,
     {
-        let (major, minor, patch, build) = self.parts();
         OsVersionWire {
-            major,
-            minor,
-            patch,
-            build,
+            major: self.major,
+            minor: self.minor,
+            patch: self.patch,
+            build: self.build,
         }
         .serialize(serializer)
     }
@@ -114,8 +100,22 @@ impl<'de> Deserialize<'de> for OsVersion {
     where
         D: Deserializer<'de>,
     {
-        let wire = OsVersionWire::deserialize(deserializer)?;
-        Self::checked(wire.major, wire.minor, wire.patch, wire.build).map_err(de::Error::custom)
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            major: u32,
+            minor: u32,
+            patch: u32,
+            build: u32,
+        }
+
+        let Wire {
+            major,
+            minor,
+            patch,
+            build,
+        } = deserialize_object(deserializer)?;
+        Ok(Self::new(major, minor, patch, build))
     }
 }
 

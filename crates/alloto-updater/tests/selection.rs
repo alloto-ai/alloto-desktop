@@ -270,31 +270,63 @@ fn selects_windows_arm64() {
 }
 
 #[test]
-fn rejects_replayed_generations() {
+fn equal_generation_with_exact_payload_is_idempotent() {
     let catalog = catalog(7, vec![mac_release("0.2.0", MACOS_MINIMUM)]);
-    let target = mac_target(MACOS_MINIMUM);
+    let trust = UpdateTrust::new(version("0.1.0"), Some(catalog.acceptance()));
 
-    for last_seen in [7, 8] {
-        let trust = UpdateTrust::new(version("0.1.0"), Some(last_seen));
-        let error =
-            select_update(&catalog, target, &trust).expect_err("replayed generation must fail");
-        assert!(
-            matches!(
-                error,
-                Error::Replay {
-                    generation: 7,
-                    last_seen: seen
-                } if seen == last_seen
-            ),
-            "{error:?}"
-        );
-    }
+    let plan = select_update(&catalog, mac_target(MACOS_MINIMUM), &trust)
+        .expect("the same accepted catalog is idempotent")
+        .expect("an update exists");
+    assert_eq!(plan.version(), &version("0.2.0"));
+    assert_eq!(plan.generation(), 7);
 }
 
 #[test]
-fn accepts_a_generation_newer_than_last_seen() {
+fn equal_generation_with_different_payload_is_rejected() {
+    let first = catalog(7, vec![mac_release("0.2.0", MACOS_MINIMUM)]);
+    let second = catalog(
+        7,
+        vec![
+            mac_release("0.2.0", MACOS_MINIMUM),
+            mac_release("0.2.1", MACOS_MINIMUM),
+        ],
+    );
+    let trust = UpdateTrust::new(version("0.1.0"), Some(first.acceptance()));
+
+    let error = select_update(&second, mac_target(MACOS_MINIMUM), &trust)
+        .expect_err("same generation with different bytes must fail");
+    assert!(
+        matches!(error, Error::ReplayConflict { generation: 7 }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn older_generation_is_rejected() {
+    let catalog = catalog(7, vec![mac_release("0.2.0", MACOS_MINIMUM)]);
+    let mut accepted = catalog.acceptance();
+    accepted.generation = 8;
+    let trust = UpdateTrust::new(version("0.1.0"), Some(accepted));
+
+    let error = select_update(&catalog, mac_target(MACOS_MINIMUM), &trust)
+        .expect_err("older generation must fail");
+    assert!(
+        matches!(
+            error,
+            Error::Replay {
+                generation: 7,
+                last_accepted: 8
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn accepts_a_generation_newer_than_last_accepted() {
+    let previous = catalog(7, vec![mac_release("0.2.0", MACOS_MINIMUM)]);
     let catalog = catalog(8, vec![mac_release("0.2.0", MACOS_MINIMUM)]);
-    let trust = UpdateTrust::new(version("0.1.0"), Some(7));
+    let trust = UpdateTrust::new(version("0.1.0"), Some(previous.acceptance()));
 
     assert!(
         select_update(&catalog, mac_target(MACOS_MINIMUM), &trust)
