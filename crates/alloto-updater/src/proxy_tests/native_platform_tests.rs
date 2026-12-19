@@ -215,73 +215,134 @@ struct CertutilStoreEntry {
     thumbprint: String,
 }
 
-/// Parse every certificate block in `certutil -store` output. Each block must
-/// carry exactly one serial and one SHA-1 hash; any partial or unrecognized
-/// block is an error so callers never mistake a truncated view for an empty or
-/// unique store result.
+/// Allow only the English `certutil -store Root` response shapes we recognize.
+/// This is human-readable output, not a stable API: reject other layouts,
+/// including all CRL/CTL records, rather than risk treating them as no match.
 #[cfg(any(windows, test))]
 fn parse_certutil_store_output(
     stdout: &[u8],
     stderr: &[u8],
-    truncated: bool,
+    incomplete: bool,
+    exit_code: Option<i32>,
 ) -> Result<Vec<CertutilStoreEntry>, String> {
-    if truncated {
-        return Err("certutil -store output was truncated".to_owned());
+    if incomplete {
+        return Err("certutil -store output was truncated or did not reach clean EOF".to_owned());
     }
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(stderr));
+    let stdout = certutil_store_lines(stdout)?;
+    let stderr = certutil_store_lines(stderr)?;
+    let Some((header, body)) = stdout.split_first() else {
+        return Err("certutil -store did not report the Root store header".to_owned());
+    };
+    if !header.eq_ignore_ascii_case("Root \"Trusted Root Certification Authorities\"") {
+        return Err("certutil -store did not report the Root store header".to_owned());
+    }
 
-    let mut entries = Vec::new();
-    let mut current: Option<(Option<String>, Option<String>)> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if is_certutil_store_entry_start(line) {
-            if let Some(entry) = current.take() {
-                entries.push(finish_store_entry(entry)?);
-            }
-            current = Some((None, None));
-            continue;
-        }
-        let Some((serial, thumbprint)) = current.as_mut() else {
-            continue;
-        };
-        if let Some(value) = output_value(line, "Serial Number:") {
-            if serial.is_some() {
-                return Err("certutil -store entry has duplicate serial lines".to_owned());
-            }
-            *serial = Some(normalize_store_hex(value, None)?);
-        } else if let Some(value) = output_value(line, "Cert Hash(sha1):") {
-            if thumbprint.is_some() {
-                return Err("certutil -store entry has duplicate SHA-1 lines".to_owned());
-            }
-            *thumbprint = Some(normalize_store_hex(value, Some(40))?);
-        }
-    }
-    if let Some(entry) = current.take() {
-        entries.push(finish_store_entry(entry)?);
-    }
-    if entries.is_empty() {
-        let lower = text.to_ascii_lowercase();
-        if text.trim().is_empty()
-            || lower.contains("certutil: -store command completed successfully")
+    if exit_code != Some(0) {
+        const NOT_FOUND: i32 = 0x80090011_u32 as i32; // NTE_NOT_FOUND
+        const NO_MATCH: [&str; 2] = [
+            "CertUtil: -store command FAILED: 0x80090011 (-2146893807 NTE_NOT_FOUND)",
+            "CertUtil: Object was not found.",
+        ];
+        if exit_code == Some(NOT_FOUND)
+            && ((body == NO_MATCH && stderr.is_empty()) || (body.is_empty() && stderr == NO_MATCH))
         {
             return Ok(Vec::new());
         }
-        return Err("certutil -store did not report a recognized empty result".to_owned());
+        return Err(format!(
+            "unrecognized certutil -store failure (exit code {exit_code:?})"
+        ));
+    }
+
+    let Some((&"CertUtil: -store command completed successfully.", mut records)) = body.split_last()
+    else {
+        return Err("certutil -store did not report its success footer".to_owned());
+    };
+    if !stderr.is_empty() {
+        return Err("certutil -store reported unexpected stderr".to_owned());
+    }
+
+    let mut entries = Vec::new();
+    while !records.is_empty() {
+        let [
+            header,
+            serial,
+            issuer,
+            not_before,
+            not_after,
+            subject,
+            "Signature matches Public Key",
+            "Root Certificate: Subject matches Issuer",
+            thumbprint,
+            rest @ ..,
+        ] = records
+        else {
+            return Err("certutil -store returned an incomplete or unrecognized record".to_owned());
+        };
+        if !is_certutil_store_entry_start(header)
+            || [
+                (issuer, "Issuer:"),
+                (not_before, "NotBefore:"),
+                (not_after, "NotAfter:"),
+                (subject, "Subject:"),
+            ]
+            .iter()
+            .any(|(line, label)| output_value(line, label).is_none())
+        {
+            return Err("certutil -store returned an unrecognized certificate record".to_owned());
+        }
+        let (Some(serial), Some(thumbprint)) = (
+            output_value(serial, "Serial Number:"),
+            output_value(thumbprint, "Cert Hash(sha1):"),
+        ) else {
+            return Err("certutil -store record is missing its serial or SHA-1 hash".to_owned());
+        };
+        entries.push(CertutilStoreEntry {
+            serial: normalize_store_hex(serial, None)?,
+            thumbprint: normalize_store_hex(thumbprint, Some(40))?,
+        });
+        records = match rest {
+            [
+                "No key provider information",
+                "Cannot find the certificate and private key for decryption.",
+                rest @ ..,
+            ]
+            | ["No key provider information", rest @ ..] => rest,
+            _ => rest,
+        };
     }
     Ok(entries)
 }
 
 #[cfg(any(windows, test))]
+fn certutil_store_lines(bytes: &[u8]) -> Result<Vec<&str>, String> {
+    if (!bytes.is_empty() && !bytes.ends_with(b"\n"))
+        || !bytes
+            .iter()
+            .all(|byte| matches!(byte, b' '..=b'~' | b'\t' | b'\r' | b'\n'))
+    {
+        return Err("certutil -store output is not a complete English text listing".to_owned());
+    }
+    let text = std::str::from_utf8(bytes).expect("checked ASCII");
+    Ok(text
+        .lines()
+        .map(|line| line.trim_matches([' ', '\t']))
+        .filter(|line| !line.is_empty())
+        .collect())
+}
+
+#[cfg(any(windows, test))]
 fn is_certutil_store_entry_start(line: &str) -> bool {
-    line.starts_with("================ Certificate ") && line.ends_with("================")
+    line.strip_prefix("================ Certificate ")
+        .and_then(|line| line.strip_suffix(" ================"))
+        .is_some_and(|index| !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 #[cfg(any(windows, test))]
 fn output_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
     let (head, rest) = line.split_at_checked(label.len())?;
-    head.eq_ignore_ascii_case(label).then(|| rest.trim())
+    let value = rest.trim_matches([' ', '\t']);
+    (head.eq_ignore_ascii_case(label) && !value.is_empty() && !value.contains('\r'))
+        .then_some(value)
 }
 
 #[cfg(any(windows, test))]
@@ -305,21 +366,12 @@ fn normalize_store_hex(value: &str, expected_len: Option<usize>) -> Result<Strin
     Ok(hex)
 }
 
-#[cfg(any(windows, test))]
-fn finish_store_entry(
-    (serial, thumbprint): (Option<String>, Option<String>),
-) -> Result<CertutilStoreEntry, String> {
-    match (serial, thumbprint) {
-        (Some(serial), Some(thumbprint)) => Ok(CertutilStoreEntry { serial, thumbprint }),
-        _ => Err("certutil -store entry is missing its serial or SHA-1 hash".to_owned()),
-    }
-}
-
 /// Deletion is allowed only when the same selector/store view contains exactly
 /// one certificate and that certificate is the fixture.
 #[cfg(any(windows, test))]
 fn require_unique_fixture_match(
     entries: &[CertutilStoreEntry],
+    fixture_serial: &str,
     fixture_thumbprint: &str,
 ) -> Result<(), String> {
     if entries.len() != 1 {
@@ -328,9 +380,8 @@ fn require_unique_fixture_match(
             entries.len()
         ));
     }
-    if !entries[0]
-        .thumbprint
-        .eq_ignore_ascii_case(fixture_thumbprint)
+    if entries[0].serial != fixture_serial
+        || !entries[0].thumbprint.eq_ignore_ascii_case(fixture_thumbprint)
     {
         return Err(
             "the sole certutil serial selector match is not the fixture; refusing serial deletion"
@@ -350,21 +401,6 @@ fn require_empty_selector_match(entries: &[CertutilStoreEntry]) -> Result<(), St
             entries.len()
         ))
     }
-}
-
-/// `certutil -store` exits nonzero when a selector has no match on some
-/// Windows versions. Only the documented not-found status is treated as an
-/// empty selector; every other failure remains a lookup error.
-#[cfg(any(windows, test))]
-fn certutil_reports_not_found(stdout: &[u8], stderr: &[u8]) -> bool {
-    let mut text = String::from_utf8_lossy(stdout).into_owned();
-    text.push('\n');
-    text.push_str(&String::from_utf8_lossy(stderr));
-    let lower = text.to_ascii_lowercase();
-    lower.contains("0x80092004")
-        || lower.contains("crypt_e_not_found")
-        || lower.contains("cannot find the certificate or crl matching the criteria")
-        || lower.contains("cannot find object or property")
 }
 
 /// Extract the certificate's actual serial number as certutil's contiguous
@@ -1799,17 +1835,17 @@ impl BoundedCapture {
     }
 }
 
-fn drain_pipe<R: Read>(mut pipe: R, capture: &Mutex<BoundedCapture>) {
+fn drain_pipe<R: Read>(mut pipe: R, capture: &Mutex<BoundedCapture>) -> bool {
     let mut buffer = [0u8; 8192];
     loop {
         match pipe.read(&mut buffer) {
-            Ok(0) => break,
+            Ok(0) => return true,
             Ok(read) => capture
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(&buffer[..read]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(_) => return false,
         }
     }
 }
@@ -1817,14 +1853,14 @@ fn drain_pipe<R: Read>(mut pipe: R, capture: &Mutex<BoundedCapture>) {
 /// Join a reader only while it is already finished or until the deadline.
 /// Dropping the handle otherwise detaches the thread; it keeps reading so the
 /// child and any pipe holder are never blocked by an unread buffer.
-fn stop_draining(handle: thread::JoinHandle<()>, deadline: Instant) {
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            return;
+fn stop_draining(handle: thread::JoinHandle<bool>, deadline: Instant) -> bool {
+    while Instant::now() < deadline {
+        if handle.is_finished() {
+            return handle.join().unwrap_or(false);
         }
         thread::sleep(Duration::from_millis(10));
     }
-    let _ = handle.join();
+    false
 }
 
 fn captured_bytes(capture: &Mutex<BoundedCapture>) -> (Vec<u8>, bool) {
@@ -1857,18 +1893,18 @@ fn run_command_with_timeout(
     timeout: Duration,
 ) -> Result<Output, String> {
     run_command_with_timeout_capture(program, args, input, timeout)
-        .map(|(output, _truncated)| output)
+        .map(|(output, _incomplete)| output)
 }
 
-/// Like `run_command_with_timeout`, but also reports whether either captured
-/// stream hit the retention bound. Callers that parse command output must fail
-/// closed instead of treating a truncated result as complete.
+/// The second result is true if either pipe was truncated or failed to reach
+/// clean EOF within the drain deadline. A retained prefix is not a full result.
 fn run_command_with_timeout_capture(
     program: &str,
     args: &[&str],
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(Output, bool), String> {
+    let selector_lookup = program == "certutil" && args.first() == Some(&"-store");
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() {
@@ -1915,7 +1951,9 @@ fn run_command_with_timeout_capture(
     loop {
         match child.try_wait() {
             Ok(Some(exit)) => {
-                status = Some(exit);
+                if !selector_lookup || Instant::now() < deadline {
+                    status = Some(exit);
+                }
                 break;
             }
             Ok(None) => {
@@ -1952,8 +1990,8 @@ fn run_command_with_timeout_capture(
     } else {
         Instant::now() + COMMAND_TIMEOUT_DRAIN_GRACE
     };
-    stop_draining(stdout_thread, drain_deadline);
-    stop_draining(stderr_thread, drain_deadline);
+    let stdout_eof = stop_draining(stdout_thread, drain_deadline);
+    let stderr_eof = stop_draining(stderr_thread, drain_deadline);
     let (stdout, stdout_truncated) = captured_bytes(&stdout_capture);
     let (stderr, stderr_truncated) = captured_bytes(&stderr_capture);
     let truncated = stdout_truncated || stderr_truncated;
@@ -1965,8 +2003,9 @@ fn run_command_with_timeout_capture(
                 stdout,
                 stderr,
             },
-            truncated,
+            truncated || !stdout_eof || !stderr_eof,
         )),
+        None if selector_lookup => Err(format!("{program} timed out after {timeout:?}")),
         None => Err(command_timeout_failure(
             program, timeout, &stdout, &stderr, truncated,
         )),
@@ -3478,21 +3517,20 @@ mod windows {
     /// identifier types, so the caller must gate mutation on every returned
     /// block, not on the first one.
     fn selector_store_matches(serial: &str) -> Result<Vec<CertutilStoreEntry>, String> {
-        let (output, truncated) = run_command_with_timeout_capture(
+        let (output, incomplete) = run_command_with_timeout_capture(
             "certutil",
             &windows_store_args(serial),
             None,
             COMMAND_TIMEOUT,
         )
         .map_err(|error| format!("certutil -store Root selector lookup failed: {error}"))?;
-        if !output.status.success() {
-            if certutil_reports_not_found(&output.stdout, &output.stderr) {
-                return Ok(Vec::new());
-            }
-            return Err(command_failure("certutil", &output));
-        }
-        parse_certutil_store_output(&output.stdout, &output.stderr, truncated)
-            .map_err(|error| format!("certutil -store Root selector lookup failed: {error}"))
+        parse_certutil_store_output(
+            &output.stdout,
+            &output.stderr,
+            incomplete,
+            output.status.code(),
+        )
+        .map_err(|error| format!("certutil -store Root selector lookup failed: {error}"))
     }
 
     impl Drop for WinTrustState {
@@ -3587,6 +3625,7 @@ mod windows {
             // view. Exactly one match, and that match must be the fixture.
             require_unique_fixture_match(
                 &selector_store_matches(&state.serial)?,
+                &state.serial,
                 &state.thumbprint,
             )?;
             if let Err(error) = run_checked("certutil", &windows_delstore_args(&state.serial)) {
@@ -3706,6 +3745,20 @@ mod parser_tests {
     }
 
     #[test]
+    fn read_error_after_a_prefix_is_not_clean_eof() {
+        struct FailedRead;
+        impl Read for FailedRead {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("synthetic pipe failure"))
+            }
+        }
+        let capture = Mutex::new(BoundedCapture::new());
+        assert!(!drain_pipe(b"prefix".as_slice().chain(FailedRead), &capture));
+        assert_eq!(captured_bytes(&capture), (b"prefix".to_vec(), false));
+        assert!(drain_pipe(io::empty(), &capture));
+    }
+
+    #[test]
     fn certutil_diagnostic_keeps_status_without_paths_or_targets() {
         let output = b"CertUtil: -addstore command FAILED: 0x80070005 (WIN32: 5 ACCESS_DENIED)\n\
                        C:\\runner\\work\\native-ca.der\n\
@@ -3733,7 +3786,7 @@ mod parser_tests {
     #[cfg(unix)]
     #[test]
     fn command_runner_drains_output_larger_than_a_pipe_buffer() {
-        let output = run_command_with_timeout(
+        let (output, incomplete) = run_command_with_timeout_capture(
             "/bin/sh",
             &[
                 "-c",
@@ -3744,6 +3797,7 @@ mod parser_tests {
         )
         .expect("drain child output");
         assert!(output.status.success());
+        assert!(incomplete);
         assert_eq!(output.stdout.len(), COMMAND_CAPTURE_LIMIT);
         assert!(output.stderr.is_empty());
     }
@@ -3764,6 +3818,24 @@ mod parser_tests {
             "timeout waited for a pipe holder: {error}"
         );
         assert!(error.contains("timed out after"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_capture_marks_either_held_pipe_incomplete() {
+        for redirect in ["2>/dev/null", ">/dev/null"] {
+            let script = format!("sleep 7 {redirect} & printf complete-looking-prefix");
+            let (output, incomplete) = run_command_with_timeout_capture(
+                "/bin/sh",
+                &["-c", &script],
+                None,
+                Duration::from_secs(2),
+            )
+            .expect("shell exits before the pipe holder");
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"complete-looking-prefix");
+            assert!(incomplete, "pipe holder using {redirect} was ignored");
+        }
     }
 
     #[test]
@@ -3798,6 +3870,11 @@ mod parser_tests {
         assert!(!remove.contains(&"-user"));
     }
 
+    const STORE_ROOT_HEADER: &str = "Root \"Trusted Root Certification Authorities\"\n";
+    const STORE_SUCCESS: &str = "CertUtil: -store command completed successfully.\n";
+    const STORE_NOT_FOUND: &[u8] = b"CertUtil: -store command FAILED: 0x80090011 (-2146893807 NTE_NOT_FOUND)\n\
+        CertUtil: Object was not found.\n";
+
     fn synthetic_store_entry(number: usize, serial: &str, thumbprint: &str) -> String {
         format!(
             "================ Certificate {number} ================\n\
@@ -3806,7 +3883,11 @@ mod parser_tests {
              NotBefore: 1/1/2026 12:00 AM\n\
              NotAfter: 1/1/2027 12:00 AM\n\
              Subject: CN=alloto loopback test CA\n\
-             Cert Hash(sha1): {thumbprint}\n"
+             Signature matches Public Key\n\
+             Root Certificate: Subject matches Issuer\n\
+             Cert Hash(sha1): {thumbprint}\n\
+             No key provider information\n\
+             Cannot find the certificate and private key for decryption.\n"
         )
     }
 
@@ -3814,18 +3895,80 @@ mod parser_tests {
     fn certutil_store_parser_detects_every_match_not_only_the_first() {
         let fixture = "aa".repeat(20);
         let collision = "bb".repeat(20);
-        let output = [
-            synthetic_store_entry(0, "0123", &fixture.to_ascii_uppercase()),
-            synthetic_store_entry(1, "0123", &collision),
-        ]
-        .concat();
-
-        let entries =
-            parse_certutil_store_output(output.as_bytes(), b"", false).expect("parsed entries");
+        let output = format!(
+            "{STORE_ROOT_HEADER}{}{}{STORE_SUCCESS}",
+            synthetic_store_entry(3, "0123", &fixture.to_ascii_uppercase()),
+            synthetic_store_entry(6, "0123", &collision),
+        )
+        .replace('\n', "\r\n");
+        let entries = parse_certutil_store_output(output.as_bytes(), b"", false, Some(0))
+            .expect("parsed entries");
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].serial, "0123");
         assert_eq!(entries[0].thumbprint, fixture);
         assert_eq!(entries[1].thumbprint, collision);
+    }
+
+    #[test]
+    fn certutil_store_parser_rejects_crl_or_stray_records_with_or_without_a_match() {
+        let fixture = synthetic_store_entry(0, "0123", &"aa".repeat(20));
+        for stray in [
+            "================ CRL 0 ================\nCRL Hash(sha1): 0123\n",
+            "================ CTL 0 ================\n",
+            "================ Certificate x ================\n",
+            "unrecognized record\n",
+            "Serial Number: 4567\n",
+            "Cannot find the certificate or CRL matching the criteria\n",
+        ] {
+            for match_record in ["", fixture.as_str()] {
+                let stdout = format!("{STORE_ROOT_HEADER}{match_record}{stray}{STORE_SUCCESS}");
+                assert!(
+                    parse_certutil_store_output(stdout.as_bytes(), b"", false, Some(0)).is_err(),
+                    "accepted stray record: {stray}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn certutil_store_parser_rejects_partial_or_contaminated_success() {
+        let fixture = synthetic_store_entry(0, "0123", &"aa".repeat(20));
+        for stdout in [
+            String::new(),
+            STORE_SUCCESS.to_owned(),
+            format!("{STORE_ROOT_HEADER}{fixture}"),
+            format!("{STORE_ROOT_HEADER}{fixture}{}", STORE_SUCCESS.trim_end()),
+            format!("{STORE_ROOT_HEADER}{fixture}{STORE_SUCCESS}unrecognized trailing text\n"),
+        ] {
+            assert!(parse_certutil_store_output(stdout.as_bytes(), b"", false, Some(0)).is_err());
+        }
+        let valid = format!("{STORE_ROOT_HEADER}{fixture}{STORE_SUCCESS}");
+        assert!(
+            parse_certutil_store_output(valid.as_bytes(), b"unexpected stderr\n", false, Some(0))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn certutil_store_parser_rejects_not_found_substrings_and_mixed_results() {
+        let fixture = synthetic_store_entry(0, "0123", &"aa".repeat(20));
+        for (stdout, stderr) in [
+            (
+                STORE_ROOT_HEADER.to_owned(),
+                b"unexpected output mentioning 0x80090011 NTE_NOT_FOUND\n".as_slice(),
+            ),
+            (
+                STORE_ROOT_HEADER.to_owned(),
+                b"CertUtil: Object was not found.\n".as_slice(),
+            ),
+            (format!("{STORE_ROOT_HEADER}{fixture}"), STORE_NOT_FOUND),
+            (format!("{STORE_ROOT_HEADER}{STORE_SUCCESS}"), STORE_NOT_FOUND),
+        ] {
+            assert!(
+                parse_certutil_store_output(stdout.as_bytes(), stderr, false, Some(-2146893807))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -3841,11 +3984,17 @@ mod parser_tests {
             thumbprint: other.clone(),
         };
 
-        assert!(require_unique_fixture_match(&[exact.clone()], &fixture).is_ok());
-        assert!(require_unique_fixture_match(&[], &fixture).is_err());
-        assert!(require_unique_fixture_match(&[collision.clone()], &fixture).is_err());
-        assert!(require_unique_fixture_match(&[exact.clone(), collision], &fixture).is_err());
-        assert!(require_unique_fixture_match(&[exact.clone(), exact], &fixture).is_err());
+        assert!(require_unique_fixture_match(std::slice::from_ref(&exact), "0123", &fixture).is_ok());
+        assert!(require_unique_fixture_match(std::slice::from_ref(&exact), "4567", &fixture).is_err());
+        assert!(require_unique_fixture_match(&[], "0123", &fixture).is_err());
+        assert!(
+            require_unique_fixture_match(std::slice::from_ref(&collision), "0123", &fixture)
+                .is_err()
+        );
+        assert!(
+            require_unique_fixture_match(&[exact.clone(), collision], "0123", &fixture).is_err()
+        );
+        assert!(require_unique_fixture_match(&[exact.clone(), exact], "0123", &fixture).is_err());
     }
 
     #[test]
@@ -3862,68 +4011,72 @@ mod parser_tests {
     #[test]
     fn certutil_store_parser_fails_closed_on_truncation_unknown_or_incomplete_output() {
         let fixture = "aa".repeat(20);
-        let valid = synthetic_store_entry(0, "0123", &fixture);
+        let record = synthetic_store_entry(0, "0123", &fixture);
+        let valid = format!("{STORE_ROOT_HEADER}{record}{STORE_SUCCESS}");
         assert!(
-            parse_certutil_store_output(valid.as_bytes(), b"", true).is_err(),
+            parse_certutil_store_output(valid.as_bytes(), b"", true, Some(0)).is_err(),
             "truncated output must be rejected"
         );
         assert!(
             parse_certutil_store_output(
                 b"Certificate 0 looks sort of like a certificate",
                 b"",
-                false
+                false,
+                Some(0),
             )
             .is_err(),
             "unrecognized output must be rejected"
         );
 
         let missing_hash = valid.replace(&format!("Cert Hash(sha1): {fixture}\n"), "");
-        let error = parse_certutil_store_output(missing_hash.as_bytes(), b"", false)
+        let error = parse_certutil_store_output(missing_hash.as_bytes(), b"", false, Some(0))
             .expect_err("an entry without a SHA-1 hash must be rejected");
         assert!(
             !error.contains("0123") && !error.contains(&fixture),
             "{error}"
         );
 
-        let duplicate_hash = format!("{valid}Cert Hash(sha1): {}\n", "cc".repeat(20));
+        let duplicate_hash = valid.replace(
+            STORE_SUCCESS,
+            &format!("Cert Hash(sha1): {}\n{STORE_SUCCESS}", "cc".repeat(20)),
+        );
         assert!(
-            parse_certutil_store_output(duplicate_hash.as_bytes(), b"", false).is_err(),
+            parse_certutil_store_output(duplicate_hash.as_bytes(), b"", false, Some(0)).is_err(),
             "duplicate hash lines must be rejected"
         );
 
-        let lower_label =
-            synthetic_store_entry(0, "0123", &fixture).replace("Serial Number:", "Serial number:");
-        let entries = parse_certutil_store_output(lower_label.as_bytes(), b"", false)
+        let lower_label = valid.replace("Serial Number:", "Serial number:");
+        let entries = parse_certutil_store_output(lower_label.as_bytes(), b"", false, Some(0))
             .expect("lowercase label");
-        assert_eq!(entries.len(), 1);
-
-        let empty = parse_certutil_store_output(
-            b"my\nCertUtil: -store command completed successfully.\n",
-            b"",
-            false,
-        )
-        .expect("recognized empty store output");
-        assert!(empty.is_empty());
+        assert!(require_unique_fixture_match(&entries, "0123", &fixture).is_ok());
     }
 
     #[test]
-    fn certutil_not_found_is_recognized_without_treating_other_errors_as_empty() {
-        assert!(certutil_reports_not_found(
-            b"",
-            b"CertUtil: -store command FAILED: 0x80092004 (-2146885628 CRYPT_E_NOT_FOUND)\n"
-        ));
-        assert!(certutil_reports_not_found(
-            b"Cannot find the certificate or CRL matching the criteria\n",
-            b""
-        ));
-        assert!(!certutil_reports_not_found(
-            b"",
-            b"CertUtil: -store command FAILED: 0x80070005 (E_ACCESSDENIED)\n"
-        ));
-        assert!(!certutil_reports_not_found(
-            b"Cannot find the certificate and private key for decryption.\n",
-            b""
-        ));
+    fn certutil_store_preflight_requires_complete_no_match_and_consistent_status() {
+        let empty = format!("{STORE_ROOT_HEADER}{STORE_SUCCESS}");
+        let not_found = [STORE_ROOT_HEADER.as_bytes(), STORE_NOT_FOUND].concat();
+        for (stdout, stderr, code) in [
+            (empty.as_bytes(), b"".as_slice(), 0),
+            (not_found.as_slice(), b"".as_slice(), -2146893807),
+            (STORE_ROOT_HEADER.as_bytes(), STORE_NOT_FOUND, -2146893807),
+        ] {
+            let entries = parse_certutil_store_output(stdout, stderr, false, Some(code)).unwrap();
+            assert!(require_empty_selector_match(&entries).is_ok());
+            assert!(parse_certutil_store_output(stdout, stderr, true, Some(code)).is_err());
+        }
+        for (stdout, stderr, code) in [
+            (empty.as_bytes(), b"".as_slice(), -2146893807),
+            (not_found.as_slice(), b"".as_slice(), 0),
+            (not_found.as_slice(), b"".as_slice(), 1),
+            (STORE_NOT_FOUND, b"".as_slice(), -2146893807),
+            (
+                STORE_ROOT_HEADER.as_bytes(),
+                b"CertUtil: -store command FAILED: 0x80070005 (E_ACCESSDENIED)\n".as_slice(),
+                -2147024891,
+            ),
+        ] {
+            assert!(parse_certutil_store_output(stdout, stderr, false, Some(code)).is_err());
+        }
     }
 
     #[test]
