@@ -1,0 +1,10 @@
+{
+  "models": [
+    {
+      "id": "alloto-sample-model",
+      "name": "Alloto sample model",
+      "url": "https://api.example.invalid/v1",
+      "apiKey": "SYNTHETIC-NOT-A-KEY"
+    }
+  ]
+}

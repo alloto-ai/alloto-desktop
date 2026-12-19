@@ -1,0 +1,640 @@
+{
+  "schema_version": 1,
+  "slice": 1,
+  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. Slice 1 never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed.",
+  "safety": {
+    "executes_client_binaries": false,
+    "installs_packages": false,
+    "reads_config_contents": false,
+    "writes_client_config": false,
+    "launches_desktop_gui": false,
+    "uses_login_or_credentials": false,
+    "sends_client_api_traffic": false,
+    "wsl": "Runs one fixed `wsl.exe --list --quiet` on Windows. Counts usable list entries only; failure or blank output is unknown with no count. Never creates, imports, starts, or writes a distribution. Provisioned is always unknown."
+  },
+  "clients": [
+    {
+      "id": "claude-code",
+      "display_name": "Claude Code",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "claude"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.claude/settings.json",
+          "~/.claude/settings.local.json",
+          "~/.claude.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "claude"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.claude\\settings.json",
+          "%USERPROFILE%\\.claude\\settings.local.json",
+          "%USERPROFILE%\\.claude.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/claude-settings.json",
+        "note": "settings.json is expected to hold an env object. The sample is synthetic and does not prove the installed client writes this shape."
+      },
+      "reload_expectation": {
+        "text": "New terminals and sessions read settings.json; already-running sessions are expected to keep the old environment.",
+        "source": "D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "A real GET /v1/models and model selection require a valid API key; this slice sends no client API traffic.",
+        "Switching a live Claude Code session and checking old conversation visibility requires a login/session and is not exercised here."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@anthropic-ai/claude-code",
+        "source": "https://code.claude.com/docs (official npm package)"
+      }
+    },
+    {
+      "id": "claude-desktop",
+      "display_name": "Claude 桌面端",
+      "kind": "desktop",
+      "macos": {
+        "commands": [],
+        "app_bundles": [
+          "/Applications/Claude.app",
+          "~/Applications/Claude.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.config/Claude-3p/configLibrary",
+          "~/Library/Application Support/Claude/claude_desktop_config.json"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [
+          "%LOCALAPPDATA%\\AnthropicClaude\\*.exe",
+          "%LOCALAPPDATA%\\Programs\\Claude\\*.exe"
+        ],
+        "registry_names": [
+          "Claude"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%APPDATA%\\Claude-3p\\configLibrary",
+          "%APPDATA%\\Claude\\claude_desktop_config.json"
+        ]
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "The third-party-inference configLibrary shape is not copied or guessed here. Format verification is deferred until a real install produces it in a later slice."
+      },
+      "reload_expectation": {
+        "text": "Third-party inference changes end in a Save & Restart prompt; the app relaunches to apply them.",
+        "source": "Prior public GUI check in reports/Alloto-KS-V-Claude桌面端核对-2026-12-15.md; not re-verified by this slice"
+      },
+      "interactive_gaps": [
+        "Developer Mode, Configure Third-Party Inference, Apply Changes and Save & Restart require GUI interaction.",
+        "Whether the app requests GET /v1/models immediately on launch requires a configured gateway and a running app; not exercised here.",
+        "Session visibility and continuation after switching to Alloto and back require a logged-in account; not exercised here."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop installer; this slice does not install or launch desktop apps."
+      }
+    },
+    {
+      "id": "codex",
+      "display_name": "Codex",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "codex"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.codex/config.toml",
+          "~/.codex/auth.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "codex"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.codex\\config.toml",
+          "%USERPROFILE%\\.codex\\auth.json"
+        ]
+      },
+      "format": {
+        "parser": "toml",
+        "sample": "fixtures/formats/codex-config.toml",
+        "note": "auth.json is checked for existence only and is never opened by this verifier."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read config.toml per invocation; a running session is not expected to reload it.",
+        "source": "D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "auth.json login/API-key setup and a real Responses request require credentials; not exercised here.",
+        "Old-session visibility before and after switching requires a real logged-in Codex state; not exercised here."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@openai/codex",
+        "source": "https://developers.openai.com/codex (official npm package)"
+      }
+    },
+    {
+      "id": "opencode",
+      "display_name": "OpenCode",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "opencode"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.config/opencode/opencode.json",
+          "~/.config/opencode/opencode.jsonc"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "opencode"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.config\\opencode\\opencode.json",
+          "%USERPROFILE%\\.config\\opencode\\opencode.jsonc"
+        ]
+      },
+      "format": {
+        "parser": "jsonc",
+        "sample": "fixtures/formats/opencode.jsonc",
+        "note": "Synthetic JSONC sample with comments and a trailing comma; it does not prove the installed client writes this shape."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read its config at launch; a running TUI is expected to need a restart.",
+        "source": "D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Provider login/API-key setup and a real model request are not exercised here.",
+        "Whether the CLI rewrites or normalizes JSONC on save is not observed without a configured run."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "opencode-ai",
+        "source": "https://opencode.ai/docs (official npm package)"
+      }
+    },
+    {
+      "id": "kilo-code",
+      "display_name": "Kilo Code",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "kilo"
+        ],
+        "app_bundles": [],
+        "extension_globs": [
+          "~/.vscode/extensions/kilocode.kilo-code-*",
+          "~/.cursor/extensions/kilocode.kilo-code-*"
+        ],
+        "config_candidates": [
+          "~/.config/kilo/kilo.jsonc",
+          "~/.config/kilo/kilo.json",
+          "~/.config/kilo/opencode.json",
+          "~/.config/kilo/opencode.jsonc"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "kilo"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [
+          "%USERPROFILE%\\.vscode\\extensions\\kilocode.kilo-code-*",
+          "%USERPROFILE%\\.cursor\\extensions\\kilocode.kilo-code-*"
+        ],
+        "config_candidates": [
+          "%USERPROFILE%\\.config\\kilo\\kilo.jsonc",
+          "%USERPROFILE%\\.config\\kilo\\kilo.json",
+          "%USERPROFILE%\\.config\\kilo\\opencode.json",
+          "%USERPROFILE%\\.config\\kilo\\opencode.jsonc"
+        ]
+      },
+      "format": {
+        "parser": "jsonc",
+        "sample": "fixtures/formats/kilo.jsonc",
+        "note": "Official docs place the global config at ~/.config/kilo/kilo.json[c]; the sample is synthetic."
+      },
+      "reload_expectation": {
+        "text": "CLI and extension are expected to read the same global file; a running session or VS Code window is expected to need a restart or reload.",
+        "source": "Official docs and D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "The exact VS Code extension settings that point at kilo.jsonc are not observed by this slice.",
+        "Kilo account/provider login and a real request are not exercised here."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@kilocode/cli",
+        "source": "https://kilo.ai/docs/code-with-ai/platforms/cli (official npm package)"
+      }
+    },
+    {
+      "id": "cline",
+      "display_name": "Cline",
+      "kind": "extension",
+      "macos": {
+        "commands": [],
+        "app_bundles": [],
+        "extension_globs": [
+          "~/.vscode/extensions/saoudrizwan.claude-dev-*",
+          "~/.cursor/extensions/saoudrizwan.claude-dev-*"
+        ],
+        "config_candidates": [
+          "~/Library/Application Support/Code/User/settings.json",
+          "~/Library/Application Support/Code/User/globalStorage/saoudrizwan.claude-dev",
+          "~/Library/Application Support/Cursor/User/settings.json",
+          "~/Library/Application Support/Cursor/User/globalStorage/saoudrizwan.claude-dev"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [
+          "%USERPROFILE%\\.vscode\\extensions\\saoudrizwan.claude-dev-*",
+          "%USERPROFILE%\\.cursor\\extensions\\saoudrizwan.claude-dev-*"
+        ],
+        "config_candidates": [
+          "%APPDATA%\\Code\\User\\settings.json",
+          "%APPDATA%\\Code\\User\\globalStorage\\saoudrizwan.claude-dev",
+          "%APPDATA%\\Cursor\\User\\settings.json",
+          "%APPDATA%\\Cursor\\User\\globalStorage\\saoudrizwan.claude-dev"
+        ]
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "Cline state is not a plain settings.json contract; this slice does not read its globalStorage database."
+      },
+      "reload_expectation": {
+        "text": "A VS Code window reload is expected after settings changes.",
+        "source": "D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Whether Alloto can write Cline automatically (versus steps-only) is not settled; it needs a real extension run.",
+        "The Cline model/provider screen and reload behavior require GUI interaction; not attempted."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "VS Code-family extension; this slice does not install editor extensions."
+      }
+    },
+    {
+      "id": "roo-code",
+      "display_name": "Roo Code",
+      "kind": "extension",
+      "macos": {
+        "commands": [],
+        "app_bundles": [],
+        "extension_globs": [
+          "~/.vscode/extensions/rooveterinaryinc.roo-cline-*",
+          "~/.cursor/extensions/rooveterinaryinc.roo-cline-*"
+        ],
+        "config_candidates": [
+          "~/Library/Application Support/Code/User/settings.json",
+          "~/Library/Application Support/Cursor/User/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [
+          "%USERPROFILE%\\.vscode\\extensions\\rooveterinaryinc.roo-cline-*",
+          "%USERPROFILE%\\.cursor\\extensions\\rooveterinaryinc.roo-cline-*"
+        ],
+        "config_candidates": [
+          "%APPDATA%\\Code\\User\\settings.json",
+          "%APPDATA%\\Cursor\\User\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": "jsonc",
+        "sample": "fixtures/formats/roo-settings.json",
+        "note": "Only the VS Code settings key roo-cline.autoImportSettingsPath is represented; the imported file shape is not guessed."
+      },
+      "reload_expectation": {
+        "text": "The plan writes a settings file and points roo-cline.autoImportSettingsPath at it; a VS Code window reload is expected.",
+        "source": "D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "The exact imported settings-file schema and the extension's import prompt require a real Roo Code run.",
+        "Whether a reload (not a full restart) is enough is not observed."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "VS Code-family extension; this slice does not install editor extensions."
+      }
+    },
+    {
+      "id": "cursor",
+      "display_name": "Cursor",
+      "kind": "desktop",
+      "macos": {
+        "commands": [],
+        "app_bundles": [
+          "/Applications/Cursor.app",
+          "~/Applications/Cursor.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/Library/Application Support/Cursor/User/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [
+          "%LOCALAPPDATA%\\Programs\\cursor\\*.exe",
+          "%LOCALAPPDATA%\\Programs\\Cursor\\*.exe"
+        ],
+        "registry_names": [
+          "Cursor"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%APPDATA%\\Cursor\\User\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": "jsonc",
+        "sample": "fixtures/formats/cursor-settings.jsonc",
+        "note": "Cursor settings.json is JSONC. state.vscdb is explicitly out of scope and is neither opened nor listed as a candidate."
+      },
+      "reload_expectation": {
+        "text": "The plan provides steps and values only; Cursor is not auto-written.",
+        "source": "D1 plan; exact settings-page wording still needs GUI observation"
+      },
+      "interactive_gaps": [
+        "The exact settings page button text and field labels require GUI observation.",
+        "No automatic write is attempted, and Cursor's state database is off-limits."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "cherry-studio",
+      "display_name": "Cherry Studio",
+      "kind": "desktop",
+      "macos": {
+        "commands": [],
+        "app_bundles": [
+          "/Applications/Cherry Studio.app",
+          "~/Applications/Cherry Studio.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/Library/Application Support/CherryStudio"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [
+          "%LOCALAPPDATA%\\Programs\\Cherry Studio\\*.exe",
+          "%LOCALAPPDATA%\\CherryStudio\\*.exe"
+        ],
+        "registry_names": [
+          "Cherry Studio"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%APPDATA%\\CherryStudio"
+        ]
+      },
+      "format": {
+        "parser": null,
+        "sample": null,
+        "note": "Cherry Studio is configured through a deep link plus its own confirmation UI; no file format is asserted here."
+      },
+      "reload_expectation": {
+        "text": "The plan uses a deep link and asks the user to confirm in Cherry Studio.",
+        "source": "D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "The deep-link confirmation dialog text and resulting provider state require GUI/user confirmation.",
+        "Whether a restart is needed after confirmation is not observed."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app; this slice does not install or launch it."
+      }
+    },
+    {
+      "id": "openclaw",
+      "display_name": "OpenClaw",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "openclaw"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.openclaw/openclaw.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "openclaw"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.openclaw\\openclaw.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/openclaw.json",
+        "note": "Synthetic JSON shape only; real provider keys are not copied."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read openclaw.json at launch; a running gateway/daemon may need a restart.",
+        "source": "D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Onboarding/login and a real model request require credentials and are not exercised here.",
+        "Gateway daemon restart behavior is not observed."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "openclaw",
+        "source": "https://docs.openclaw.ai/install (official npm package)"
+      }
+    },
+    {
+      "id": "hermes-agent",
+      "display_name": "Hermes Agent",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "hermes"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.hermes/config.yaml"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "hermes"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%LOCALAPPDATA%\\hermes\\config.yaml",
+          "%USERPROFILE%\\.hermes\\config.yaml"
+        ]
+      },
+      "format": {
+        "parser": "yaml",
+        "sample": "fixtures/formats/hermes-config.yaml",
+        "note": "Parsed only if the runner's Python already has PyYAML; otherwise the synthetic parse is reported as skipped."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read config.yaml at start.",
+        "source": "Official docs and D1 plan starting point; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Installing Hermes and completing onboarding require the official installer, credentials, and on Windows WSL2; not attempted.",
+        "A real provider/model request is not exercised."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "Official install is a shell/source installer rather than a plain npm package; Windows also needs WSL2. This slice only detects an existing install."
+      }
+    },
+    {
+      "id": "codebuddy",
+      "display_name": "CodeBuddy",
+      "kind": "cli",
+      "macos": {
+        "commands": [
+          "codebuddy"
+        ],
+        "app_bundles": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.codebuddy/models.json",
+          "~/.codebuddy/settings.json"
+        ]
+      },
+      "windows": {
+        "commands": [
+          "codebuddy"
+        ],
+        "app_globs": [],
+        "registry_names": [],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.codebuddy\\models.json",
+          "%USERPROFILE%\\.codebuddy\\settings.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/codebuddy-models.json",
+        "note": "Synthetic models.json/availableModels shape from the public docs; not a copy of a real file."
+      },
+      "reload_expectation": {
+        "text": "The CLI is expected to read models.json at launch; a running model picker/session may need a restart.",
+        "source": "Public CodeBuddy docs and D1 plan; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Whether CodeBuddy CLI can be used without login is not tested; no credentials are used.",
+        "The actual availableModels filtering and model picker refresh are not observed."
+      ],
+      "install_reference": {
+        "manager": "npm",
+        "package": "@tencent-ai/codebuddy-code",
+        "source": "https://codebuddy.ai/docs/cli/installation (official npm package)"
+      }
+    },
+    {
+      "id": "workbuddy",
+      "display_name": "WorkBuddy",
+      "kind": "desktop",
+      "macos": {
+        "commands": [],
+        "app_bundles": [
+          "/Applications/WorkBuddy.app",
+          "~/Applications/WorkBuddy.app",
+          "/Applications/WorkBuddy AI.app",
+          "~/Applications/WorkBuddy AI.app"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "~/.workbuddy/models.json",
+          "~/.workbuddy-ai/models.json"
+        ]
+      },
+      "windows": {
+        "commands": [],
+        "app_globs": [
+          "%LOCALAPPDATA%\\Programs\\WorkBuddy\\*.exe",
+          "%LOCALAPPDATA%\\Programs\\WorkBuddy AI\\*.exe"
+        ],
+        "registry_names": [
+          "WorkBuddy"
+        ],
+        "extension_globs": [],
+        "config_candidates": [
+          "%USERPROFILE%\\.workbuddy\\models.json",
+          "%USERPROFILE%\\.workbuddy-ai\\models.json"
+        ]
+      },
+      "format": {
+        "parser": "json",
+        "sample": "fixtures/formats/workbuddy-models.json",
+        "note": "Synthetic models.json shape; the CN and global editions are separate directories."
+      },
+      "reload_expectation": {
+        "text": "The app is expected to read models.json at launch; a running model picker may need a restart.",
+        "source": "D1 plan and public WorkBuddy docs; not verified by this slice"
+      },
+      "interactive_gaps": [
+        "Edition detection (CN ~/.workbuddy versus global ~/.workbuddy-ai), login, and model-picker refresh require GUI observation.",
+        "No desktop app is installed or launched by this slice."
+      ],
+      "install_reference": {
+        "manager": "none",
+        "reason": "GUI desktop app; this slice does not install or launch it."
+      }
+    }
+  ]
+}
