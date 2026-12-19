@@ -1,10 +1,7 @@
 # cargo-packager 0.11.8 configuration for the Windows payload.
 #
-# The packager changes its working directory to this file's directory before
-# packaging, so every relative path below is resolved from packaging/windows/.
-# Run it from the repository root:
-#
-#   cargo packager --config packaging/windows/Packager.toml --formats nsis
+# Use only scripts/release/package-windows.ps1. It copies this template into a
+# fresh attempt directory, which becomes the base for the paths below.
 #
 # Builds natively on the target host: windows-2022 (x64) produces
 # alloto-desktop_<version>_x64-setup.exe and windows-11-arm (ARM64) produces
@@ -23,8 +20,8 @@ name = "alloto-desktop"
 
 binaries = [{ path = "alloto-desktop", main = true }]
 
-outDir = "../../target/packager/windows"
-binariesDir = "../../target/release"
+outDir = "out"
+binariesDir = "bin"
 formats = ["nsis"]
 
 [nsis]

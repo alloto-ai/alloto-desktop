@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Static/offline tests for the dry-run packaging entry points.
 #
-# No build, package, sign, network, or upload happens. A fake cargo reports a
+# No build, package, sign, network, or upload happens. A fake executable reports a
 # missing, exact, pre-release, and failing cargo-packager so the pin check and
 # the inherited-signing refusal can be exercised without the real tool.
 set -euo pipefail
@@ -26,25 +26,28 @@ python_dir=$(dirname "$(command -v python3)")
 # Keep the real Python (tomllib) and coreutils, but not the user's cargo dir.
 base_path="$python_dir:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
-write_fake_cargo() {
+write_fake_packager() {
   local mode=$1
-  cat >"$fake_bin/cargo" <<FAKE_CARGO
+  cat >"$fake_bin/cargo-packager" <<FAKE_PACKAGER
 #!/usr/bin/env bash
-if [ "\${1:-}" = "packager" ] && [ "\${2:-}" = "--version" ]; then
+if [ "\$#" -eq 1 ] && [ "\$1" = "--version" ]; then
   case "$mode" in
-    exact) echo "cargo packager 0.11.8"; exit 0 ;;
-    rc) echo "cargo packager 0.11.8-rc.1"; exit 0 ;;
-    exact-but-fail) echo "cargo packager 0.11.8"; exit 1 ;;
+    exact) echo "cargo-packager 0.11.8"; exit 0 ;;
+    rc) echo "cargo-packager 0.11.8-rc.1"; exit 0 ;;
+    exact-but-fail) echo "cargo-packager 0.11.8"; exit 1 ;;
     missing) echo "error: no such command: packager" >&2; exit 1 ;;
   esac
 fi
 exit 1
-FAKE_CARGO
-  chmod +x "$fake_bin/cargo"
+FAKE_PACKAGER
+  chmod +x "$fake_bin/cargo-packager"
 }
 
 fake_bin="$work/bin"
 mkdir -p "$fake_bin"
+# A Cargo alias could print the right version while dispatching elsewhere.
+printf '#!/bin/sh\necho "cargo packager 0.11.8"\n' >"$fake_bin/cargo"
+chmod +x "$fake_bin/cargo"
 
 # 1. Happy-path dry run prints the plan and creates nothing.
 bash scripts/release/dry-run-packaging.sh >"$work/dry.txt" 2>&1
@@ -58,26 +61,26 @@ if [ "$had_out" = false ] && [ -e target/packager ]; then
 fi
 
 # 2. Exact tool probe: missing, exact, rc, and a failing exact-looking command.
-write_fake_cargo missing
+write_fake_packager missing
 if PATH="$fake_bin:$base_path" \
   bash scripts/release/dry-run-packaging.sh --require-tool >"$work/notool.txt" 2>&1; then
   fail "--require-tool passed without cargo-packager"
 fi
 grep -q 'exactly cargo-packager 0.11.8' "$work/notool.txt" || fail "missing exact tool-pin error"
 
-write_fake_cargo exact
+write_fake_packager exact
 PATH="$fake_bin:$base_path" \
   bash scripts/release/dry-run-packaging.sh --require-tool >"$work/exact.txt" 2>&1 \
   || fail "exact cargo-packager 0.11.8 was rejected"
 
-write_fake_cargo rc
+write_fake_packager rc
 if PATH="$fake_bin:$base_path" \
   bash scripts/release/dry-run-packaging.sh --require-tool >"$work/rc.txt" 2>&1; then
   fail "a pre-release cargo-packager was accepted"
 fi
 grep -q '0.11.8-rc.1' "$work/rc.txt" || fail "no pre-release diagnostic"
 
-write_fake_cargo exact-but-fail
+write_fake_packager exact-but-fail
 if PATH="$fake_bin:$base_path" \
   bash scripts/release/dry-run-packaging.sh --require-tool >"$work/fail.txt" 2>&1; then
   fail "a nonzero cargo packager --version exit was accepted"

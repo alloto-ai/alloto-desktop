@@ -19,7 +19,7 @@ contract 定稿并经过协调者复核。
 ```text
 packaging/macos/Packager.toml             cargo-packager 0.11.8 的 macOS 配置
 packaging/windows/Packager.toml           cargo-packager 0.11.8 的 Windows 配置
-scripts/release/check-packaging-config.py 静态配置契约检查（不运行 cargo）
+scripts/release/check-packaging-config.py 共享静态检查与受保护的打包入口（无参数仅检查）
 scripts/release/dry-run-packaging.sh      只打印命令和产物名，不构建、不打包
 scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存 .app.tar.gz
 scripts/release/package-windows.ps1       Windows 实际构建、per-user NSIS
@@ -29,21 +29,19 @@ scripts/release/tests/                    以上工具的静态/离线测试
 
 ## 固定版本与产物名
 
-- 打包工具：`cargo-packager` **0.11.8**（`cargo install cargo-packager --version 0.11.8 --locked`）。
-  脚本要求 `cargo packager --version` 成功且版本**恰好**是 `0.11.8`，不接受
-  `0.11.8-rc/beta/alpha`。配置按 0.11.8 的 camelCase schema 写；静态检查会拒绝未知键。
+- 打包工具：`cargo-packager` **0.11.8**（`cargo install cargo-packager --version '=0.11.8' --locked`）。
+  脚本从 PATH 查找独立的 `cargo-packager` 可执行文件，要求其版本**恰好**是 `0.11.8`，
+  并直接使用同一路径打包（不通过 Cargo 别名）。配置按 0.11.8 的 camelCase schema 写。
 - 两个配置都显式写 `name = "alloto-desktop"`，静态检查会核对。
 - 应用版本：当前配置固定为 `0.1.0`，必须与根 `Cargo.toml` 的
   `[workspace.package].version` 一致。未来发布工具会在不提交的临时副本里注入 tag
   版本；本切片不实现该注入。
-- macOS（Apple 芯片或 Intel 原生构建，**未签名**）：
-  - `target/packager/macos/Alloto.app`
-  - `target/packager/macos/Alloto_<version>_aarch64.dmg`（Apple 芯片）
-  - `target/packager/macos/Alloto_<version>_x64.dmg`（Intel）
-  - `target/packager/macos/Alloto.app.tar.gz`（更新包载荷，本切片只暂存，不签名）
-- Windows（原生 x64 或 ARM64 构建，**未签名**）：
-  - `target/packager/windows/alloto-desktop_<version>_x64-setup.exe`
-  - `target/packager/windows/alloto-desktop_<version>_arm64-setup.exe`
+- macOS（Apple 芯片或 Intel 原生构建，**未签名**），在 `target/packager/macos-<随机>/out/`：
+  - `Alloto.app`
+  - `Alloto_<version>_aarch64.dmg`（Apple 芯片）或 `Alloto_<version>_x64.dmg`（Intel）
+  - `Alloto.app.tar.gz`（更新包载荷，本切片只暂存，不签名）
+- Windows（原生 x64 或 ARM64 构建，**未签名**），在 `target/packager/windows-<随机>/out/`：
+  - `alloto-desktop_<version>_x64-setup.exe` 或 `alloto-desktop_<version>_arm64-setup.exe`
   - `installMode = "currentUser"`：per-user 安装，不要求管理员权限。
 
 macOS 的 `minimumSystemVersion` 固定为 `12.0`，与 D0 的编译最低系统一致。Windows
@@ -57,11 +55,9 @@ bash scripts/release/dry-run-packaging.sh
 ```
 
 预期：第一条输出 `PASS  packaging configs are safe for cargo-packager 0.11.8 ...`；
-第二条打印所有计划命令后输出 `ok    dry run complete; nothing was built...`。
-`--require-tool` 要求成功执行且版本恰好是 `0.11.8`（拒绝 rc/beta/alpha），
-`--require-binary` 要求 release 二进制存在。两者都不会触发构建、签名或上传。
-静态检查同时拒绝：嵌套表里 schema 合法但本原型不需要的键、`targetTriple`、绝对或
-逃出 `target/` 的路径、缺少显式 `name`、以及看起来像密钥的值。
+第二条打印打包计划后输出 `ok    dry run complete; nothing was built...`。
+`--require-tool` 只探测独立可执行文件的版本，不触发构建、签名或上传。静态检查拒绝原型
+不需要的键、`targetTriple`、偏离暂存布局的路径、重定向的配置路径，以及看起来像密钥的值。
 
 离线测试：
 
@@ -74,39 +70,45 @@ bash scripts/release/tests/test_dry_run.sh
 
 ## 本地实际打包
 
-macOS（需要 Xcode 命令行工具，未签名）：
+请从受信任的本地检出目录运行，并使用受信任的 PATH 和 Rust 工具链。
+
+macOS（需要 Xcode 命令行工具和 Python 3.11+，未签名）：
 
 ```sh
-cargo install cargo-packager --version 0.11.8 --locked   # 只需一次
+cargo install cargo-packager --version '=0.11.8' --locked   # 只需一次
 bash scripts/release/package-macos.sh
-# 或者 --skip-build / --dry-run
+# 或者 --dry-run
 ```
 
-Windows（PowerShell 7 + Python 3.11+，未签名）：
+Windows（PowerShell 7 + Python 3.12.4+，未签名）：
 
 ```powershell
-cargo install cargo-packager --version 0.11.8 --locked
+cargo install cargo-packager --version '=0.11.8' --locked
 pwsh -NoProfile -File scripts/release/package-windows.ps1
-# 或者 -SkipBuild / -DryRun
+# 或者 -DryRun
 ```
 
 两个脚本在打包前都会：
 
-- 运行同一个 `scripts/release/check-packaging-config.py`（Windows 由 PowerShell 调用
-  `python`，需要 3.11+ 的 `tomllib`）；
+- 使用同一个 `scripts/release/check-packaging-config.py` 验证配置并执行打包；不要直接
+  运行配置模板；
 - 拒绝任何继承来的 `CARGO_PACKAGER_SIGN_PRIVATE_KEY` /
   `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`（0.11.8 会把它们当成签名配置），也拒绝
   `CARGO_BUILD_TARGET`；
-- 把 `CARGO_TARGET_DIR` 固定到仓库的 `target/`，保证配置里的 `binariesDir`/`outDir`
-  与实际产物一致；
-- 先用 D0 的 `scripts/check-macos-minimum.sh` 或
-  `scripts/check-windows-manifest.ps1` 检查**实际 release 二进制**；
-- 先清空 `target/packager/<os>/`，打包后要求 `.app`、DMG、`.app.tar.gz`（或 NSIS
-  setup.exe）全部存在；缺少 DMG/安装包直接失败，不接受静默省略；
-- 打包后若出现任何 `.sig` 文件直接失败，证明没有意外签名。
+- 在私有的全新暂存目录中以显式的原生 Rust target 构建，不打包以前的二进制。打包同一份
+  已经通过 D0 的 macOS 最低版本检查及 Mach-O 架构检查，或 Windows 清单及原生 PE 检查
+  的二进制；
+- 构建后复制已验证的配置，按 cargo-packager 实际使用的规范路径再次检查配置、二进制
+  和空输出目录；拒绝符号链接、Windows 重解析点和重定向路径；
+- 要求 `.app`、DMG、`.app.tar.gz`（或 NSIS setup.exe）全部存在；若出现 `.sig` 则失败。
 
-两个脚本都只写入 `target/packager/<os>/`，打印 SHA-256，**不读密钥、不签名、不上传、
-不创建 Release**。macOS 脚本用标准 `tar` 把 `Alloto.app` 暂存为 `Alloto.app.tar.gz`，
+脚本保留暂存目录（包括构建中间产物）；不递归删除以前的输出。Windows 上游工具使用
+系统 LocalAppData 下的 `.cargo-packager`，可能重建 NSIS 缓存。脚本只允许使用本次新建
+的空缓存；若已有该目录（包括本次运行后），请先检查并手动移走，再运行。macOS 将工具
+缓存隔离在本次暂存目录中。首次打包时上游工具可能下载 DMG/NSIS 辅助工具。
+
+脚本打印 SHA-256，**不读密钥、不签名、不上传、不创建 Release**。macOS 脚本用标准 `tar`
+把 `Alloto.app` 暂存为 `Alloto.app.tar.gz`，
 作为未来更新器签名的唯一载荷；签名 helper 由独立切片提供。
 
 ## 签名与密钥（不在本切片）
@@ -132,8 +134,8 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
 
 不使用 `xlarge`/付费镜像、不用 self-hosted、不读 secrets、没有 environment、没有
 artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置（不添加 Defender 排除项）。
-Windows job 用 `actions/setup-python` 装 Python 3.12，运行与 macOS
-完全相同的静态检查；产物只留在 runner 上，summary 只写说明。
+各 job 用 `actions/setup-python` 装 Python 3.12，并运行同一配置检查；产物只留在 runner 上，
+summary 只写说明。
 这是原型验证；真正发版 workflow 必须是 tag-only，且在本切片里**不创建**。
 本切片没有手动触发过它；首次手动运行若在某个 ARM/Intel 镜像上暴露工具链差异，
 按实际输出记录并在后续切片修正，不影响主 CI 的 `ci-gate`。

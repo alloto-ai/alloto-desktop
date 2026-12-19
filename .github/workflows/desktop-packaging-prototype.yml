@@ -28,7 +28,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
   # The prototype is unsigned and not shipped; skip DWARF to keep disk use down.
   CARGO_PROFILE_RELEASE_DEBUG: 0
 
@@ -113,15 +112,14 @@ jobs:
         shell: bash
         run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
 
-      - name: Cache Rust dependencies
+      - name: Cache Rust dependencies, not build outputs
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: ". -> target"
+          cache-targets: false
           shared-key: alloto-desktop-packaging
           save-if: false
 
-      - name: Setup Python for the Windows static contract
-        if: runner.os == 'Windows'
+      - name: Setup Python for the guarded packaging scripts
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
@@ -141,32 +139,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install cargo-packager --version 0.11.8 --locked
-          installed=$(cargo packager --version)
-          echo "$installed"
-          normalized=$(printf '%s' "$installed" | tr -s '[:space:]' ' ')
-          case "$normalized" in
-            "cargo packager 0.11.8" | "cargo-packager 0.11.8" | "cargo-packager-cli 0.11.8") ;;
-            *)
-              echo "::error::exactly cargo-packager 0.11.8 (no rc/beta/alpha) is required; got: $normalized"
-              exit 1
-              ;;
-          esac
+          cargo install cargo-packager --version =0.11.8 --locked
 
       - name: Install pinned cargo-packager (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo install cargo-packager --version 0.11.8 --locked
+          cargo install cargo-packager --version '=0.11.8' --locked
           if ($LASTEXITCODE -ne 0) {
             throw "cargo install cargo-packager failed"
-          }
-          $installed = (& cargo packager --version) -join "`n"
-          Write-Host $installed
-          $normalized = ($installed.Trim() -replace '\s+', ' ')
-          if ($normalized -notmatch '^(cargo packager|cargo-packager|cargo-packager-cli) 0\.11\.8$') {
-            throw "exactly cargo-packager 0.11.8 (no rc/beta/alpha) is required; got: $normalized"
           }
 
       - name: Static config contract (Unix)

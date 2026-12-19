@@ -1,15 +1,11 @@
 # cargo-packager 0.11.8 configuration for the macOS payloads.
 #
-# The packager changes its working directory to this file's directory before
-# packaging, so every relative path below is resolved from packaging/macos/.
-# Run it from the repository root:
-#
-#   cargo packager --config packaging/macos/Packager.toml --formats app,dmg
+# Use only scripts/release/package-macos.sh. It copies this template into a
+# fresh attempt directory, which becomes the base for the paths below.
 #
 # `app` produces Alloto.app and `dmg` wraps it as Alloto_<version>_<arch>.dmg.
 # scripts/release/package-macos.sh then derives the updater payload
-# Alloto.app.tar.gz from the same Alloto.app (and signs it only when a key is
-# supplied through the environment). No signing identity, notarization
+# Alloto.app.tar.gz from the same Alloto.app, unsigned. No signing identity, notarization
 # credentials, icons, hooks, or resources are configured in this prototype.
 #
 # `version` must stay identical to [workspace.package].version in the root
@@ -25,8 +21,8 @@ name = "alloto-desktop"
 
 binaries = [{ path = "alloto-desktop", main = true }]
 
-outDir = "../../target/packager/macos"
-binariesDir = "../../target/release"
+outDir = "out"
+binariesDir = "bin"
 formats = ["app", "dmg"]
 
 [macos]
