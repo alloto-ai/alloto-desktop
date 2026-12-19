@@ -1,0 +1,1138 @@
+//! Inert transport integration tests.
+//!
+//! Every request is served by an injected in-memory transport. No test opens a
+//! socket, resolves a real host, reads a key file, writes user state, or calls
+//! a production or GitHub release URL.
+
+mod support;
+
+use std::{
+    collections::HashMap,
+    io::{self, Cursor, Read},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use alloto_updater::{
+    AcceptanceError, Arch, Artifact, CATALOG_URL, CheckError, CheckOutcome, DownloadError,
+    Error as VerifyError, HttpRequest, HttpResponse, HttpTransport, LastAcceptedCatalog,
+    MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
+    TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure, UpdatePlan, UpdateTrust,
+    check_and_download_update, fetch_verified_catalog, select_update, verify_catalog,
+};
+use support::{
+    ARTIFACT_BYTES, artifact_signed_with, envelope, other_signing_key, payload, release,
+    signing_key, update_key, version,
+};
+
+const REPO_OWNER: &str = "alloto-labs";
+const REPO_NAME: &str = "alloto-desktop";
+const ARTIFACT_NAME: &str = "Alloto-0.3.0.dmg";
+
+#[derive(Clone)]
+enum Reply {
+    Response {
+        status: u16,
+        location: Option<String>,
+        body: Vec<u8>,
+    },
+    CountingResponse {
+        body: Vec<u8>,
+        consumed: Arc<AtomicUsize>,
+    },
+    Failure,
+}
+
+fn ok(body: impl Into<Vec<u8>>) -> Reply {
+    Reply::Response {
+        status: 200,
+        location: None,
+        body: body.into(),
+    }
+}
+
+fn counting_ok(body: impl Into<Vec<u8>>, consumed: Arc<AtomicUsize>) -> Reply {
+    Reply::CountingResponse {
+        body: body.into(),
+        consumed,
+    }
+}
+
+fn status(status: u16) -> Reply {
+    Reply::Response {
+        status,
+        location: None,
+        body: Vec::new(),
+    }
+}
+
+fn redirect(location: &str) -> Reply {
+    Reply::Response {
+        status: 302,
+        location: Some(location.to_owned()),
+        body: Vec::new(),
+    }
+}
+
+fn redirect_without_location() -> Reply {
+    Reply::Response {
+        status: 302,
+        location: None,
+        body: Vec::new(),
+    }
+}
+
+fn failure() -> Reply {
+    Reply::Failure
+}
+
+/// Counts bytes actually handed to the transport reader, so a test can prove
+/// an oversize body was not consumed past the cap plus one probe byte.
+struct CountingReader {
+    inner: Cursor<Vec<u8>>,
+    consumed: Arc<AtomicUsize>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.consumed.fetch_add(read, Ordering::SeqCst);
+        Ok(read)
+    }
+}
+
+#[derive(Default)]
+struct FakeTransport {
+    replies: Mutex<HashMap<String, Reply>>,
+    requests: Mutex<Vec<HttpRequest>>,
+}
+
+impl FakeTransport {
+    fn reply(&self, url: &str, reply: Reply) {
+        self.replies
+            .lock()
+            .expect("reply map mutex")
+            .insert(url.to_owned(), reply);
+    }
+
+    fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().expect("request mutex").clone()
+    }
+
+    fn urls(&self) -> Vec<String> {
+        self.requests()
+            .into_iter()
+            .map(|request| request.url)
+            .collect()
+    }
+}
+
+impl HttpTransport for FakeTransport {
+    fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        self.requests
+            .lock()
+            .expect("request mutex")
+            .push(request.clone());
+
+        match self
+            .replies
+            .lock()
+            .expect("reply map mutex")
+            .remove(&request.url)
+        {
+            Some(Reply::Response {
+                status,
+                location,
+                body,
+            }) => Ok(HttpResponse {
+                status,
+                location,
+                body: Box::new(Cursor::new(body)),
+            }),
+            Some(Reply::CountingResponse { body, consumed }) => Ok(HttpResponse {
+                status: 200,
+                location: None,
+                body: Box::new(CountingReader {
+                    inner: Cursor::new(body),
+                    consumed,
+                }),
+            }),
+            Some(Reply::Failure) => Err(TransportFailure::new("inert transport unavailable")),
+            None => panic!("unexpected request in inert transport: {}", request.url),
+        }
+    }
+}
+
+fn assert_inert_headers(requests: &[HttpRequest]) {
+    for request in requests {
+        let mut names: Vec<String> = request
+            .headers
+            .iter()
+            .map(|(name, _)| name.to_ascii_lowercase())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["accept".to_owned(), "user-agent".to_owned()],
+            "a request carried an unexpected header: {:?}",
+            request.headers
+        );
+    }
+}
+
+fn target() -> Target {
+    Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM)
+}
+
+fn trust() -> UpdateTrust {
+    UpdateTrust::new(version("0.1.0"), None)
+}
+
+fn sources() -> ReleaseSources {
+    ReleaseSources::new(REPO_OWNER, REPO_NAME).expect("valid inert repository")
+}
+
+fn release_for(
+    version_text: &str,
+    minimum_os: OsVersion,
+    bytes: &[u8],
+    key: &ed25519_dalek::SigningKey,
+) -> Release {
+    let release_version = version(version_text);
+    let artifact: Artifact = artifact_signed_with(
+        Os::Macos,
+        Arch::Aarch64,
+        minimum_os,
+        &release_version,
+        &format!("Alloto-{version_text}.dmg"),
+        bytes,
+        key,
+    );
+    release(release_version, vec![artifact])
+}
+
+fn catalog_envelope(releases: Vec<Release>) -> Vec<u8> {
+    envelope(&payload(7, releases))
+}
+
+fn default_catalog() -> Vec<u8> {
+    catalog_envelope(vec![release_for(
+        "0.3.0",
+        MACOS_MINIMUM,
+        ARTIFACT_BYTES,
+        &signing_key(),
+    )])
+}
+
+fn catalog_verified(envelope: &[u8]) -> alloto_updater::VerifiedCatalog {
+    verify_catalog(envelope, &update_key()).expect("valid inert catalog")
+}
+
+fn plan_for(catalog: &[u8]) -> UpdatePlan {
+    select_update(&catalog_verified(catalog), target(), &trust())
+        .expect("selection succeeds")
+        .expect("an update exists")
+}
+
+#[derive(Default)]
+struct RecordedAcceptance {
+    values: Mutex<Vec<LastAcceptedCatalog>>,
+}
+
+impl RecordedAcceptance {
+    fn callback(&self) -> impl FnOnce(LastAcceptedCatalog) -> Result<(), AcceptanceError> + '_ {
+        |acceptance| {
+            self.values
+                .lock()
+                .expect("acceptance mutex")
+                .push(acceptance);
+            Ok(())
+        }
+    }
+
+    fn values(&self) -> Vec<LastAcceptedCatalog> {
+        self.values.lock().expect("acceptance mutex").clone()
+    }
+}
+
+fn artifact_urls(plan: &UpdatePlan) -> (String, String) {
+    let [primary, fallback] = sources().download_targets(plan);
+    (primary.url, fallback.url)
+}
+
+#[test]
+fn catalog_body_cap_is_enforced_on_actual_bytes() {
+    let transport = FakeTransport::default();
+    transport.reply(
+        CATALOG_URL,
+        ok(vec![b'{'; MAX_ENVELOPE_BYTES.saturating_add(1)]),
+    );
+
+    let error = fetch_verified_catalog(&transport, &TransportConfig::default(), &update_key())
+        .expect_err("oversized catalog body must fail");
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::BodyTooLarge { limit })
+                if limit == MAX_ENVELOPE_BYTES as u64
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn verifies_the_catalog_over_the_injected_transport() {
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let catalog = fetch_verified_catalog(&transport, &TransportConfig::default(), &update_key())
+        .expect("catalog verifies");
+
+    assert_eq!(catalog.generation(), 7);
+    assert_eq!(catalog.releases().len(), 1);
+    assert_eq!(catalog.releases()[0].version, version("0.3.0"));
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn downloads_the_selected_artifact_from_the_primary() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("read-only check succeeds");
+
+    match outcome {
+        CheckOutcome::ArtifactReady { plan, bytes } => {
+            assert_eq!(plan.version(), &version("0.3.0"));
+            assert_eq!(bytes, ARTIFACT_BYTES);
+        }
+        other => panic!("expected verified artifact, got {other:?}"),
+    }
+
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+    assert_eq!(acceptance.values().len(), 1);
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn primary_404_retries_only_the_same_artifact_on_the_mirror() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    assert!(fallback_url.contains(plan.artifact().file_name.as_str()));
+    assert_eq!(
+        plan.artifact().path,
+        format!(
+            "v0.3.0/{}/aarch64/{}",
+            plan.artifact().os.as_str(),
+            ARTIFACT_NAME
+        )
+    );
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(404));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("mirror retry succeeds");
+
+    match outcome {
+        CheckOutcome::ArtifactReady { plan, bytes } => {
+            assert_eq!(plan.version(), &version("0.3.0"));
+            assert_eq!(bytes, ARTIFACT_BYTES);
+        }
+        other => panic!("expected verified artifact, got {other:?}"),
+    }
+
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned(), primary_url, fallback_url]
+    );
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn primary_transport_failure_retries_the_mirror() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, failure());
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("availability fallback succeeds");
+
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned(), primary_url, fallback_url]
+    );
+}
+
+#[test]
+fn retryable_primary_status_retries_the_mirror() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(503));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect("503 is an availability failure");
+}
+
+#[test]
+fn non_availability_primary_status_does_not_retry() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(403));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("403 is terminal");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::UnexpectedStatus { status: 403 })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn both_hosts_missing_means_stay_on_the_installed_version() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(404));
+    transport.reply(&fallback_url, status(404));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("both 404 is a normal no-update result");
+
+    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned(), primary_url, fallback_url]
+    );
+    assert_eq!(acceptance.values().len(), 1);
+}
+
+#[test]
+fn artifact_body_cap_uses_the_selected_size_and_does_not_retry() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    let mut oversized = ARTIFACT_BYTES.to_vec();
+    oversized.push(0);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(oversized));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("oversized artifact must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::BodyTooLarge { limit })
+                if limit == ARTIFACT_BYTES.len() as u64
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn oversize_body_is_not_consumed_past_the_one_byte_probe() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let consumed = Arc::new(AtomicUsize::new(0));
+
+    let mut oversized = ARTIFACT_BYTES.to_vec();
+    oversized.resize(ARTIFACT_BYTES.len() + 1024 * 1024, 0x7f);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, counting_ok(oversized, Arc::clone(&consumed)));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("oversized artifact must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::BodyTooLarge { limit })
+                if limit == ARTIFACT_BYTES.len() as u64
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        consumed.load(Ordering::SeqCst),
+        ARTIFACT_BYTES.len() + 1,
+        "the oversize probe must read at most one byte past the cap"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn trial_in_memory_budget_is_terminal_before_any_artifact_request() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let release_version = version("0.3.0");
+    let mut artifact = artifact_signed_with(
+        Os::Macos,
+        Arch::Aarch64,
+        MACOS_MINIMUM,
+        &release_version,
+        ARTIFACT_NAME,
+        ARTIFACT_BYTES,
+        &signing_key(),
+    );
+    artifact.size = TRIAL_MAX_IN_MEMORY_BYTES + 1;
+    let catalog = catalog_envelope(vec![release(release_version, vec![artifact])]);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect_err("an artifact above the trial in-memory budget must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::InMemoryBudgetExceeded { requested, limit })
+                if requested == TRIAL_MAX_IN_MEMORY_BYTES + 1
+                    && limit == TRIAL_MAX_IN_MEMORY_BYTES
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "no artifact request may be issued for an over-budget artifact"
+    );
+    assert_eq!(
+        acceptance.values().len(),
+        1,
+        "the accepted catalog is still persisted before the terminal budget check"
+    );
+}
+
+#[test]
+fn truncated_artifact_is_terminal_and_does_not_retry() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+    let truncated = &ARTIFACT_BYTES[..ARTIFACT_BYTES.len() - 1];
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(truncated));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("truncated artifact must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ArtifactSizeMismatch { expected, actual })
+                if expected == ARTIFACT_BYTES.len() as u64 && actual == expected - 1
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn primary_redirect_within_the_primary_origin_is_followed_with_fresh_headers() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let redirected = "https://dl.alloto.ai/desktop/redirected/Alloto-0.3.0.dmg";
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, redirect(redirected));
+    transport.reply(redirected, ok(ARTIFACT_BYTES));
+
+    check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect("same-origin redirect succeeds");
+
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned(), primary_url, redirected.to_owned()]
+    );
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn primary_redirect_off_the_origin_is_terminal_and_not_requested() {
+    for (location, reason) in [
+        (
+            "https://evil.example/Alloto-0.3.0.dmg",
+            "host is not on the permitted allowlist",
+        ),
+        ("http://dl.alloto.ai/desktop/x", "scheme must be https"),
+        (
+            "https://user@dl.alloto.ai/desktop/x",
+            "userinfo is not permitted",
+        ),
+        (
+            "https://dl.alloto.ai:8443/desktop/x",
+            "only the default HTTPS port is permitted",
+        ),
+    ] {
+        let transport = FakeTransport::default();
+        let catalog = default_catalog();
+        let plan = plan_for(&catalog);
+        let (primary_url, fallback_url) = artifact_urls(&plan);
+
+        transport.reply(CATALOG_URL, ok(catalog));
+        transport.reply(&primary_url, redirect(location));
+        transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+        let error = check_and_download_update(
+            &transport,
+            &TransportConfig::default(),
+            &update_key(),
+            &sources(),
+            target(),
+            &trust(),
+            |_| Ok(()),
+        )
+        .expect_err("rejected redirect must fail the attempt");
+
+        assert!(
+            matches!(
+                error,
+                CheckError::Download(DownloadError::Redirect { reason: actual }) if actual == reason
+            ),
+            "{location}: {error:?}"
+        );
+        assert_eq!(
+            transport.urls(),
+            vec![CATALOG_URL.to_owned(), primary_url.clone()],
+            "{location} must not be requested and the mirror must not run"
+        );
+    }
+}
+
+#[test]
+fn redirect_without_a_usable_location_is_terminal() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, redirect_without_location());
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("missing Location must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::Redirect {
+                reason: "redirect response has no usable Location header"
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn github_redirect_chain_is_host_allowlisted_and_bounded() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    let hops = [
+        "https://github.com/alloto-labs/alloto-desktop/releases/download-asset/one",
+        "https://objects.githubusercontent.com/two",
+        "https://release-assets.githubusercontent.com/three",
+        "https://github.com/four",
+        "https://objects.githubusercontent.com/five",
+    ];
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(404));
+    transport.reply(&fallback_url, redirect(hops[0]));
+    for pair in hops.windows(2) {
+        transport.reply(pair[0], redirect(pair[1]));
+    }
+    transport.reply(hops[4], ok(ARTIFACT_BYTES));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect("five allowed redirects succeed");
+
+    assert!(matches!(outcome, CheckOutcome::ArtifactReady { .. }));
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn a_sixth_github_redirect_is_rejected() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    let hops: Vec<String> = (0..MAX_REDIRECTS)
+        .map(|index| format!("https://objects.githubusercontent.com/step-{index}"))
+        .collect();
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(404));
+    transport.reply(&fallback_url, redirect(&hops[0]));
+    for pair in hops.windows(2) {
+        transport.reply(&pair[0], redirect(&pair[1]));
+    }
+    // The final hop answers with one more redirect. Following it would exceed
+    // the bound, so it must never be requested.
+    transport.reply(
+        &hops[hops.len() - 1],
+        redirect("https://github.com/too-far"),
+    );
+    transport.reply("https://github.com/too-far", ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("redirect bound must be enforced");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::TooManyRedirects { max }) if max == MAX_REDIRECTS
+        ),
+        "{error:?}"
+    );
+    assert!(
+        !transport
+            .urls()
+            .iter()
+            .any(|url| url == "https://github.com/too-far")
+    );
+}
+
+#[test]
+fn mirror_redirect_to_a_non_github_host_is_terminal() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, status(404));
+    transport.reply(
+        &fallback_url,
+        redirect("https://release-assets.githubusercontent.com.evil.example/x"),
+    );
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("lookalike host must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::Redirect {
+                reason: "host is not on the permitted allowlist"
+            })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn same_length_tamper_is_terminal_and_never_tries_the_mirror() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    let mut tampered = ARTIFACT_BYTES.to_vec();
+    tampered[0] ^= 0x01;
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(tampered));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect_err("tampered bytes must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ArtifactDigestMismatch)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+    assert_eq!(
+        acceptance.values().len(),
+        1,
+        "the accepted catalog is persisted before the artifact attempt"
+    );
+}
+
+#[test]
+fn a_bad_artifact_signature_is_terminal_and_never_tries_the_mirror() {
+    let transport = FakeTransport::default();
+    let release = release_for("0.3.0", MACOS_MINIMUM, ARTIFACT_BYTES, &other_signing_key());
+    let catalog = catalog_envelope(vec![release]);
+
+    // The plan's size and SHA-256 describe the correct bytes; only the key is
+    // wrong, so this reaches signature verification.
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("wrong signature must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ArtifactSignatureInvalid)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn a_bad_catalog_signature_is_terminal_before_persistence_or_download() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let envelope = support::envelope_signed_by(
+        &support::payload_bytes(&payload(
+            7,
+            vec![release_for(
+                "0.3.0",
+                MACOS_MINIMUM,
+                ARTIFACT_BYTES,
+                &signing_key(),
+            )],
+        )),
+        &other_signing_key(),
+    );
+
+    transport.reply(CATALOG_URL, ok(envelope));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect_err("wrong catalog key must be rejected");
+
+    assert!(
+        matches!(error, CheckError::Verify(VerifyError::SignatureInvalid)),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+    assert!(acceptance.values().is_empty());
+}
+
+#[test]
+fn persistence_failure_aborts_before_any_artifact_request() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let (primary_url, _) = artifact_urls(&plan_for(&catalog));
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_: LastAcceptedCatalog| -> Result<(), AcceptanceError> {
+            Err(Box::new(std::io::Error::other(
+                "injected persistence failure",
+            )))
+        },
+    )
+    .expect_err("persistence failure must abort");
+
+    assert!(matches!(error, CheckError::Persist(_)), "{error:?}");
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+}
+
+#[test]
+fn minimum_os_selects_the_newest_compatible_release() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let compatible_bytes = b"inert macOS 12 compatible release";
+    let too_new_bytes = b"inert macOS 13 only release";
+    let catalog = catalog_envelope(vec![
+        release_for("0.2.0", MACOS_MINIMUM, compatible_bytes, &signing_key()),
+        release_for(
+            "0.3.0",
+            OsVersion::new(13, 0, 0, 0),
+            too_new_bytes,
+            &signing_key(),
+        ),
+    ]);
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+
+    assert_eq!(plan.version(), &version("0.2.0"));
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(compatible_bytes));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("compatible release downloads");
+
+    match outcome {
+        CheckOutcome::ArtifactReady { plan, bytes } => {
+            assert_eq!(plan.version(), &version("0.2.0"));
+            assert_eq!(bytes, compatible_bytes);
+        }
+        other => panic!("expected compatible artifact, got {other:?}"),
+    }
+
+    assert!(transport.urls().iter().all(|url| !url.contains("v0.3.0")));
+}
+
+#[test]
+fn minimum_os_leaves_an_old_host_on_the_installed_version() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = catalog_envelope(vec![release_for(
+        "0.3.0",
+        OsVersion::new(13, 0, 0, 0),
+        ARTIFACT_BYTES,
+        &signing_key(),
+    )]);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect("an incompatible release is not an error");
+
+    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "no artifact is requested when nothing is compatible"
+    );
+    assert_eq!(acceptance.values().len(), 1);
+}
+
+#[test]
+fn catalog_redirect_off_the_primary_origin_is_terminal() {
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, redirect("https://evil.example/latest.json"));
+
+    let error = fetch_verified_catalog(&transport, &TransportConfig::default(), &update_key())
+        .expect_err("catalog redirect must stay on dl.alloto.ai");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::Redirect {
+                reason: "host is not on the permitted allowlist"
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+}

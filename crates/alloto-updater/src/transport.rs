@@ -1,0 +1,674 @@
+//! Bounded HTTPS transport for the signed catalog and one selected artifact.
+//!
+//! This is the trial/inactive D3 transport slice. It never checks for updates
+//! on its own, never installs, never elevates privileges, and never persists
+//! anything itself. The caller supplies the trust inputs and, for the catalog
+//! acceptance record, an injectable persistence callback. Tests use an inert
+//! [`HttpTransport`] implementation and never open a socket.
+//!
+//! The transport contract is the one in `WIRE_FORMAT.md`:
+//!
+//! * HTTPS only, the default port, and no userinfo;
+//! * the primary request stays on `dl.alloto.ai`;
+//! * the GitHub fallback may follow at most [`MAX_REDIRECTS`] redirects, and
+//!   only to the official GitHub release-asset hosts;
+//! * every redirect is rebuilt from scratch with inert headers, so no
+//!   `Authorization`, `Cookie`, `Proxy-Authorization`, or other credential is
+//!   ever forwarded;
+//! * timeouts and a hard cap on the bytes actually read from the body;
+//! * `Content-Length` is never trusted or used to size a buffer.
+//!
+//! A transport availability failure or a `404` from the primary may retry the
+//! GitHub mirror for the *same* [`UpdatePlan`]. No other failure retries:
+//! status errors, rejected redirects, oversized bodies, catalog/trust failures,
+//! size or SHA-256 mismatches, and signature failures are terminal.
+
+use std::{
+    error::Error as StdError,
+    fmt,
+    io::{self, Read},
+    time::Duration,
+};
+
+use thiserror::Error;
+use url::Url;
+
+use crate::{
+    CATALOG_URL, Error as VerifyError, LastAcceptedCatalog, MAX_ENVELOPE_BYTES, ReleaseSources,
+    Target, UpdateKey, UpdatePlan, UpdateTrust, VerifiedCatalog, select_update,
+    sources::DownloadSource, verify_artifact, verify_catalog,
+};
+
+/// Maximum redirects per download for both the primary and the GitHub fallback.
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Conservative in-memory budget for this trial transport (128 MiB).
+///
+/// The signed wire format permits artifacts up to 4 GiB, but this slice buffers
+/// a whole body in memory. Artifacts larger than this budget are rejected as a
+/// terminal error before any artifact request is made, until a disk-streaming
+/// transport exists. This limit is independent of the wire maximum.
+pub const TRIAL_MAX_IN_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum bytes read from a response body at once while enforcing a cap.
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Timeouts and request identity for the real HTTP client.
+///
+/// The catalog and artifact paths use the same configuration. The body cap is
+/// not configurable: the catalog uses [`MAX_ENVELOPE_BYTES`] and an artifact
+/// uses the size from the selected plan.
+#[derive(Clone, Debug)]
+pub struct TransportConfig {
+    /// TCP/TLS connection timeout.
+    pub connect_timeout: Duration,
+    /// Connect/read/write operation timeout for the blocking client.
+    ///
+    /// The blocking client applies it to each read, so it bounds a stalled
+    /// connection rather than the aggregate duration of a transfer. See the
+    /// README for the explicit limitation.
+    pub request_timeout: Duration,
+    /// User-Agent sent on every hop. It contains no credentials.
+    pub user_agent: String,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(60),
+            user_agent: format!("alloto-desktop/{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+/// One HTTP GET request built by the transport.
+///
+/// `headers` is deliberately small and inert. The transport never reads
+/// credentials from the environment or from a previous response, and rebuilds
+/// this request for every redirect hop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+/// One HTTP response, before redirect handling.
+///
+/// Returning the body as a stream lets the caller enforce the cap on the bytes
+/// actually read. `status` is the raw status code; a `3xx` response is not
+/// followed by an [`HttpTransport`] implementation.
+pub struct HttpResponse {
+    pub status: u16,
+    /// The raw `Location` header, when it is valid text.
+    pub location: Option<String>,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("location", &self.location)
+            .field("body", &"<stream>")
+            .finish()
+    }
+}
+
+/// A failure to complete one HTTP request.
+///
+/// Any value of this type is an availability failure: the mirror may be tried
+/// for the same selected artifact. It is not used for status codes, redirect
+/// policy, body caps, or cryptographic verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransportFailure {
+    message: String,
+}
+
+impl TransportFailure {
+    /// Record an availability failure. Do not include URLs with signed query
+    /// strings or other secrets in `message`.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for TransportFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl StdError for TransportFailure {}
+
+/// A single-hop HTTP client.
+///
+/// Implementations must not follow redirects. [`ReqwestTransport`] creates a
+/// client with redirects disabled; an injected test implementation returns
+/// scripted responses. The transport above this trait owns redirect policy,
+/// header rebuilding, timeouts at the client level, and body caps.
+pub trait HttpTransport {
+    fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure>;
+}
+
+/// The real blocking HTTPS transport.
+///
+/// Uses the project's established `reqwest` dependency, configured without
+/// automatic redirects, without compression, without ambient proxies, with
+/// HTTPS-only enforcement, and with the configured connect and request
+/// timeouts.
+pub struct ReqwestTransport {
+    client: reqwest::blocking::Client,
+}
+
+impl ReqwestTransport {
+    pub fn new(config: &TransportConfig) -> Result<Self, TransportFailure> {
+        let client = reqwest::blocking::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .https_only(true)
+            // Do not inherit `http_proxy`/`https_proxy` or their credentials.
+            // Requests go directly to the allowlisted HTTPS host; redirects are
+            // handled manually above and never carry proxy or auth headers.
+            .no_proxy()
+            .connect_timeout(config.connect_timeout)
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(reqwest_failure)?;
+        Ok(Self { client })
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        let mut builder = self.client.get(&request.url);
+        for (name, value) in &request.headers {
+            builder = builder.header(name, value);
+        }
+
+        let response = builder.send().map_err(reqwest_failure)?;
+        let status = response.status().as_u16();
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+
+        Ok(HttpResponse {
+            status,
+            location,
+            body: Box::new(response),
+        })
+    }
+}
+
+fn reqwest_failure(error: reqwest::Error) -> TransportFailure {
+    // `without_url` keeps signed query strings out of logs and error text.
+    TransportFailure::new(error.without_url().to_string())
+}
+
+/// A failure while downloading catalog or artifact bytes.
+#[derive(Debug, Error)]
+pub enum DownloadError {
+    #[error("transport unavailable: {0}")]
+    Transport(#[from] TransportFailure),
+
+    #[error("resource was not found (HTTP 404)")]
+    NotFound,
+
+    #[error("remote host reported a retryable HTTP {status}")]
+    UnavailableStatus { status: u16 },
+
+    #[error("unexpected HTTP status {status}")]
+    UnexpectedStatus { status: u16 },
+
+    #[error("redirect rejected: {reason}")]
+    Redirect { reason: &'static str },
+
+    #[error("too many redirects (maximum {max})")]
+    TooManyRedirects { max: usize },
+
+    #[error("response body exceeds the {limit}-byte limit")]
+    BodyTooLarge { limit: u64 },
+
+    #[error(
+        "download requires a {requested}-byte in-memory buffer, above the {limit}-byte trial limit"
+    )]
+    InMemoryBudgetExceeded { requested: u64, limit: u64 },
+
+    #[error("could not reserve {requested} bytes for the response body")]
+    BufferAllocation { requested: u64 },
+
+    #[error("invalid download URL: {reason}")]
+    InvalidUrl { reason: &'static str },
+
+    #[error("failed to read the response body")]
+    BodyRead(#[source] io::Error),
+}
+
+impl DownloadError {
+    /// Whether the GitHub mirror may be tried for the same selected artifact.
+    ///
+    /// `NotFound` is handled separately by [`fetch_verified_artifact`] because
+    /// a missing primary is eligible, while both hosts missing means "stay".
+    pub fn is_availability_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Transport(_) | Self::UnavailableStatus { .. } | Self::BodyRead(_)
+        )
+    }
+}
+
+/// A verified-catalog or verified-artifact fetch failed.
+#[derive(Debug, Error)]
+pub enum CheckError {
+    #[error(transparent)]
+    Download(#[from] DownloadError),
+
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
+
+    #[error("failed to persist catalog acceptance: {0}")]
+    Persist(#[source] Box<dyn StdError + Send + Sync>),
+}
+
+/// Error type returned by the injectable acceptance callback.
+pub type AcceptanceError = Box<dyn StdError + Send + Sync>;
+
+/// Result of fetching one selected artifact after checking every downloaded
+/// body against the plan.
+#[derive(Debug)]
+pub enum ArtifactDownload {
+    /// Exact, verified bytes for the selected plan.
+    Verified(Vec<u8>),
+    /// Both trusted hosts returned 404. Stay on the installed version.
+    MissingFromBoth,
+}
+
+/// A completed read-only update check.
+#[derive(Debug)]
+pub enum CheckOutcome {
+    /// Nothing newer is compatible, or both hosts lack the artifact. Keep the
+    /// installed version.
+    NoUpdate,
+    /// The selected artifact bytes passed size, SHA-256, and signature checks.
+    /// No installer has run.
+    ArtifactReady {
+        plan: Box<UpdatePlan>,
+        bytes: Vec<u8>,
+    },
+}
+
+/// Download the catalog envelope with the fixed catalog URL and byte cap.
+pub fn download_catalog_bytes<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+) -> Result<Vec<u8>, DownloadError> {
+    fetch_bounded(
+        transport,
+        config,
+        CATALOG_URL,
+        Route::Primary,
+        "application/json",
+        MAX_ENVELOPE_BYTES as u64,
+    )
+}
+
+/// Download and verify the signed catalog. Persistence is the caller's job;
+/// use [`check_and_download_update`] when the acceptance record must be written
+/// before any artifact is fetched.
+pub fn fetch_verified_catalog<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+) -> Result<VerifiedCatalog, CheckError> {
+    let bytes = download_catalog_bytes(transport, config)?;
+    Ok(verify_catalog(&bytes, key)?)
+}
+
+/// Fetch the selected artifact, retrying only the same plan on the GitHub
+/// mirror, then verify its exact bytes.
+///
+/// Fallback eligibility is exact:
+///
+/// * a transport availability failure from the primary, or a `404` from the
+///   primary;
+/// * a non-default port, non-HTTPS scheme, userinfo, missing `Location`,
+///   disallowed host, unexpected status, oversized body, or any verification
+///   failure is terminal and never rerouted.
+///
+/// A `404` from both hosts is [`ArtifactDownload::MissingFromBoth`]: stay on
+/// the installed version. The mirror always uses the same version, path, size,
+/// SHA-256, and signature as the primary plan.
+pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
+    plan: &UpdatePlan,
+    sources: &ReleaseSources,
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+) -> Result<ArtifactDownload, CheckError> {
+    let limit = plan.artifact().size;
+    if limit > TRIAL_MAX_IN_MEMORY_BYTES {
+        // Terminal before any artifact request: this is a trial in-memory
+        // transport, not a signed-wire size rejection. Never fall back.
+        return Err(DownloadError::InMemoryBudgetExceeded {
+            requested: limit,
+            limit: TRIAL_MAX_IN_MEMORY_BYTES,
+        }
+        .into());
+    }
+    let [primary, fallback] = sources.download_targets(plan);
+
+    let primary_error = match fetch_bounded(
+        transport,
+        config,
+        &primary.url,
+        route_for(primary.source),
+        "application/octet-stream",
+        limit,
+    ) {
+        Ok(bytes) => return verify(plan, bytes, key),
+        Err(error)
+            if error.is_availability_failure() || matches!(error, DownloadError::NotFound) =>
+        {
+            error
+        }
+        Err(error) => return Err(error.into()),
+    };
+
+    match fetch_bounded(
+        transport,
+        config,
+        &fallback.url,
+        route_for(fallback.source),
+        "application/octet-stream",
+        limit,
+    ) {
+        Ok(bytes) => verify(plan, bytes, key),
+        Err(DownloadError::NotFound) if matches!(primary_error, DownloadError::NotFound) => {
+            Ok(ArtifactDownload::MissingFromBoth)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Fetch the catalog, select an update, persist the accepted catalog identity,
+/// then download and verify the selected artifact.
+///
+/// Ordering matters: the catalog is verified and replay-checked first, then
+/// `persist_acceptance` is called before any artifact request. A persistence
+/// failure aborts the check without downloading anything, so the rollback floor
+/// is never silently advanced. The callback is the only place this slice
+/// touches durable state, and it must report real write success or failure.
+///
+/// No installer, activation, or automatic scheduler is involved. The returned
+/// bytes are inert until the caller decides to install them.
+pub fn check_and_download_update<T, P>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    sources: &ReleaseSources,
+    target: Target,
+    trust: &UpdateTrust,
+    persist_acceptance: P,
+) -> Result<CheckOutcome, CheckError>
+where
+    T: HttpTransport + ?Sized,
+    P: FnOnce(LastAcceptedCatalog) -> Result<(), AcceptanceError>,
+{
+    let catalog = fetch_verified_catalog(transport, config, key)?;
+    let selection = select_update(&catalog, target, trust)?;
+
+    persist_acceptance(catalog.acceptance()).map_err(CheckError::Persist)?;
+
+    let Some(plan) = selection else {
+        return Ok(CheckOutcome::NoUpdate);
+    };
+
+    match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+        ArtifactDownload::Verified(bytes) => Ok(CheckOutcome::ArtifactReady {
+            plan: Box::new(plan),
+            bytes,
+        }),
+        ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::NoUpdate),
+    }
+}
+
+fn verify(
+    plan: &UpdatePlan,
+    bytes: Vec<u8>,
+    key: &UpdateKey,
+) -> Result<ArtifactDownload, CheckError> {
+    verify_artifact(plan, &bytes, key)?;
+    Ok(ArtifactDownload::Verified(bytes))
+}
+
+fn route_for(source: DownloadSource) -> Route {
+    match source {
+        DownloadSource::Primary => Route::Primary,
+        DownloadSource::GitHubFallback => Route::GitHub,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Route {
+    Primary,
+    GitHub,
+}
+
+impl Route {
+    fn rejects(self, url: &Url) -> Option<&'static str> {
+        if url.scheme() != "https" {
+            return Some("scheme must be https");
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            return Some("userinfo is not permitted");
+        }
+        if url.port().is_some() {
+            return Some("only the default HTTPS port is permitted");
+        }
+
+        let Some(host) = url.host_str() else {
+            return Some("URL has no host");
+        };
+
+        let allowed = match self {
+            Self::Primary => host.eq_ignore_ascii_case("dl.alloto.ai"),
+            Self::GitHub => {
+                host.eq_ignore_ascii_case("github.com")
+                    || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+                    || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+            }
+        };
+
+        if allowed {
+            None
+        } else {
+            Some("host is not on the permitted allowlist")
+        }
+    }
+}
+
+fn fetch_bounded<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+    initial_url: &str,
+    route: Route,
+    accept: &'static str,
+    limit: u64,
+) -> Result<Vec<u8>, DownloadError> {
+    let mut url = Url::parse(initial_url).map_err(|_| DownloadError::InvalidUrl {
+        reason: "URL could not be parsed",
+    })?;
+
+    if let Some(reason) = route.rejects(&url) {
+        return Err(DownloadError::InvalidUrl { reason });
+    }
+
+    let mut redirects = 0_usize;
+    loop {
+        // Re-validate before sending, even though every URL was checked when it
+        // was accepted. The request is freshly built from this exact URL.
+        if let Some(reason) = route.rejects(&url) {
+            return Err(redirect_or_invalid(reason, redirects));
+        }
+
+        let request = build_request(&url, accept, &config.user_agent);
+        let response = transport.get(request)?;
+        let status = response.status;
+
+        if is_redirect(status) {
+            if redirects >= MAX_REDIRECTS {
+                return Err(DownloadError::TooManyRedirects { max: MAX_REDIRECTS });
+            }
+
+            let location = response.location.ok_or(DownloadError::Redirect {
+                reason: "redirect response has no usable Location header",
+            })?;
+            let next = url.join(&location).map_err(|_| DownloadError::Redirect {
+                reason: "redirect Location could not be resolved",
+            })?;
+            if let Some(reason) = route.rejects(&next) {
+                return Err(DownloadError::Redirect { reason });
+            }
+
+            // The previous body is dropped unread. Every redirect hop gets a
+            // fresh no-auth header set and no response data is reused.
+            url = next;
+            redirects += 1;
+            continue;
+        }
+
+        if status == 404 {
+            return Err(DownloadError::NotFound);
+        }
+        if status == 408 || status == 429 || (500..=599).contains(&status) {
+            return Err(DownloadError::UnavailableStatus { status });
+        }
+        if !(200..=299).contains(&status) {
+            return Err(DownloadError::UnexpectedStatus { status });
+        }
+
+        // WIRE_FORMAT.md: re-check the final host against the allowlist before
+        // reading the body.
+        if let Some(reason) = route.rejects(&url) {
+            return Err(redirect_or_invalid(reason, redirects));
+        }
+
+        let mut body = response.body;
+        return read_capped(&mut *body, limit);
+    }
+}
+
+fn redirect_or_invalid(reason: &'static str, redirects: usize) -> DownloadError {
+    if redirects == 0 {
+        DownloadError::InvalidUrl { reason }
+    } else {
+        DownloadError::Redirect { reason }
+    }
+}
+
+fn build_request(url: &Url, accept: &'static str, user_agent: &str) -> HttpRequest {
+    HttpRequest {
+        url: url.to_string(),
+        headers: vec![
+            ("Accept".to_owned(), accept.to_owned()),
+            ("User-Agent".to_owned(), user_agent.to_owned()),
+        ],
+    }
+}
+
+fn is_redirect(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Read at most `limit` actual bytes from `reader`.
+///
+/// The read size is clamped to the remaining budget plus one byte, so an
+/// oversized response is rejected after buffering at most one byte beyond the
+/// cap. The extra probe byte is read into the fixed stack buffer only; it is
+/// never appended. No content length is read or trusted.
+///
+/// All buffer reservation is fallible and bounded by [`TRIAL_MAX_IN_MEMORY_BYTES`].
+/// There is no `read_to_end`, no infallible capacity growth, and no disk
+/// streaming in this trial slice.
+fn read_capped(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, DownloadError> {
+    if limit > TRIAL_MAX_IN_MEMORY_BYTES {
+        return Err(DownloadError::InMemoryBudgetExceeded {
+            requested: limit,
+            limit: TRIAL_MAX_IN_MEMORY_BYTES,
+        });
+    }
+
+    // Reserve the whole cap fallibly up front. The cap comes from the signed
+    // plan (or the fixed catalog limit), never from Content-Length. This keeps
+    // the buffer bounded by the trial budget and means the copy below cannot
+    // grow the allocation.
+    let limit_usize =
+        usize::try_from(limit).map_err(|_| DownloadError::BufferAllocation { requested: limit })?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(limit_usize)
+        .map_err(|_| DownloadError::BufferAllocation { requested: limit })?;
+    let mut buffer = [0_u8; READ_CHUNK_BYTES];
+
+    loop {
+        let remaining = limit.saturating_sub(bytes.len() as u64);
+        let budget = remaining.saturating_add(1);
+        let read_len = buffer
+            .len()
+            .min(usize::try_from(budget).unwrap_or(usize::MAX));
+        if read_len == 0 {
+            return Err(DownloadError::BodyTooLarge { limit });
+        }
+
+        match reader.read(&mut buffer[..read_len]) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => {
+                if read as u64 > remaining {
+                    return Err(DownloadError::BodyTooLarge { limit });
+                }
+                // Capacity was reserved above, so this copy cannot allocate.
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(DownloadError::BodyRead(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn read_capped_rejects_a_cap_above_the_trial_budget_without_reading() {
+        let mut body = Cursor::new(vec![0_u8; 32]);
+
+        let error = read_capped(&mut body, TRIAL_MAX_IN_MEMORY_BYTES + 1)
+            .expect_err("an over-budget cap must be rejected");
+
+        assert!(
+            matches!(
+                error,
+                DownloadError::InMemoryBudgetExceeded { requested, limit }
+                    if requested == TRIAL_MAX_IN_MEMORY_BYTES + 1
+                        && limit == TRIAL_MAX_IN_MEMORY_BYTES
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            body.position(),
+            0,
+            "the budget must be checked before consuming body bytes"
+        );
+    }
+}
