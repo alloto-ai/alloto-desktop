@@ -51,7 +51,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1354,6 +1354,13 @@ fn run_checked_stdout(program: &str, args: &[&str]) -> Result<String, String> {
 }
 
 fn command_failure(program: &str, output: &Output) -> String {
+    if program == "certutil" {
+        return format!(
+            "{program} exited with {}; {}",
+            output.status,
+            certutil_diagnostic(&output.stdout, &output.stderr, false)
+        );
+    }
     format!(
         "{program} exited with {}\nstdout:\n{}\nstderr:\n{}",
         output.status,
@@ -1362,12 +1369,215 @@ fn command_failure(program: &str, output: &Output) -> String {
     )
 }
 
+/// `certutil` output can contain the fixture CA path or unrelated environment
+/// text. Report only documented status classes and HRESULT-shaped tokens.
+fn certutil_diagnostic(stdout: &[u8], stderr: &[u8], truncated: bool) -> String {
+    const SUMMARY_LIMIT: usize = 512;
+
+    let mut combined = String::from_utf8_lossy(stdout).into_owned();
+    combined.push('\n');
+    combined.push_str(&String::from_utf8_lossy(stderr));
+    let lower = combined.to_ascii_lowercase();
+
+    let mut observations: Vec<String> = Vec::new();
+
+    if lower.contains("the operation completed successfully") {
+        push_observation(&mut observations, "operation-completed");
+    }
+    if lower.contains("certutil: -addstore command failed") {
+        push_observation(&mut observations, "addstore-command-failed");
+    }
+    if lower.contains("certutil: -delstore command failed") {
+        push_observation(&mut observations, "delstore-command-failed");
+    }
+    if lower.contains("failed") {
+        push_observation(&mut observations, "reported-failed");
+    }
+    if lower.contains("the certificate is already installed") {
+        push_observation(&mut observations, "already-installed");
+    }
+    if lower.contains("access is denied") || lower.contains("access_denied") {
+        push_observation(&mut observations, "access-denied");
+    }
+    if lower.contains("the system cannot find the file specified") {
+        push_observation(&mut observations, "file-not-found");
+    }
+    if lower.contains("the system cannot find the path specified") {
+        push_observation(&mut observations, "path-not-found");
+    }
+    if lower.contains("the specified file could not be found") {
+        push_observation(&mut observations, "file-missing");
+    }
+    if lower.contains("the parameter is incorrect") {
+        push_observation(&mut observations, "parameter-incorrect");
+    }
+    if lower.contains("a certificate chain could not be built") {
+        push_observation(&mut observations, "chain-incomplete");
+    }
+    if lower.contains("the revocation function was unable to check revocation") {
+        push_observation(&mut observations, "revocation-unavailable");
+    }
+    if lower.contains("cannot find the certificate") {
+        push_observation(&mut observations, "certificate-missing");
+    }
+    if lower.contains("the trust relationship") {
+        push_observation(&mut observations, "trust-failure");
+    }
+    if lower.contains("signature ok") {
+        push_observation(&mut observations, "signature-ok");
+    }
+    if truncated {
+        push_observation(&mut observations, "output-truncated");
+    }
+    for token in hresult_tokens(&combined).into_iter().take(6) {
+        push_observation(&mut observations, &format!("hresult={token}"));
+    }
+    if !observations
+        .iter()
+        .any(|seen| seen.as_str() != "output-truncated")
+    {
+        push_observation(&mut observations, "no-recognized-status");
+    }
+
+    let mut summary = observations.join(",");
+    if summary.len() > SUMMARY_LIMIT {
+        summary.truncate(SUMMARY_LIMIT);
+        summary.push_str("...");
+    }
+    format!("certutil status: {summary}")
+}
+
+fn push_observation(observations: &mut Vec<String>, observation: &str) {
+    if !observations
+        .iter()
+        .any(|seen| seen.as_str() == observation)
+    {
+        observations.push(observation.to_owned());
+    }
+}
+
+/// Extract only `0x`-prefixed, 8-digit Windows status tokens. This deliberately
+/// ignores arbitrary hex-like text so no path or URL fragment is echoed.
+fn hresult_tokens(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    let mut index = 0;
+    while index + 10 <= bytes.len() {
+        let candidate = &bytes[index..index + 10];
+        let looks_like_status = candidate[0] == b'0'
+            && matches!(candidate[1], b'x' | b'X')
+            && matches!(candidate[2], b'8' | b'0')
+            && candidate[2..].iter().all(u8::is_ascii_hexdigit);
+        if looks_like_status {
+            let digits = String::from_utf8_lossy(&candidate[2..]).to_ascii_uppercase();
+            let token = format!("0x{digits}");
+            if !tokens.contains(&token) && tokens.len() < 6 {
+                tokens.push(token);
+            }
+            index += 10;
+        } else {
+            index += 1;
+        }
+    }
+    tokens
+}
+
 fn run_command_with_input(
     program: &str,
     args: &[&str],
     input: Option<&[u8]>,
 ) -> Result<Output, String> {
     run_command_with_timeout(program, args, input, COMMAND_TIMEOUT)
+}
+
+/// Per-stream retention bound for external commands. Both pipes are drained
+/// from the moment the child is spawned; bytes beyond this cap are read and
+/// discarded so a verbose child can never block on a full pipe.
+const COMMAND_CAPTURE_LIMIT: usize = 64 * 1024;
+/// A normally exited child closes its pipes at once. Allow a short grace for
+/// the reader threads to reach EOF before taking the retained snapshot.
+const COMMAND_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+/// On the deadline, the child is killed first. Do not wait long for a
+/// grandchild that may still hold the pipe: the readers are detached and keep
+/// discarding later bytes.
+const COMMAND_TIMEOUT_DRAIN_GRACE: Duration = Duration::from_millis(500);
+/// Even reaping after `kill` stays bounded so the deadline cannot turn into an
+/// unbounded wait of our own.
+const COMMAND_REAP_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+impl BoundedCapture {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        let remaining = COMMAND_CAPTURE_LIMIT.saturating_sub(self.bytes.len());
+        if chunk.len() <= remaining {
+            self.bytes.extend_from_slice(chunk);
+        } else {
+            self.bytes.extend_from_slice(&chunk[..remaining]);
+            self.truncated = true;
+        }
+    }
+}
+
+fn drain_pipe<R: Read>(mut pipe: R, capture: &Mutex<BoundedCapture>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(&buffer[..read]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Join a reader only while it is already finished or until the deadline.
+/// Dropping the handle otherwise detaches the thread; it keeps reading so the
+/// child and any pipe holder are never blocked by an unread buffer.
+fn stop_draining(handle: thread::JoinHandle<()>, deadline: Instant) {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
+}
+
+fn captured_bytes(capture: &Mutex<BoundedCapture>) -> (Vec<u8>, bool) {
+    let capture = capture
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    (capture.bytes.clone(), capture.truncated)
+}
+
+fn command_timeout_failure(
+    program: &str,
+    timeout: Duration,
+    stdout: &[u8],
+    stderr: &[u8],
+    truncated: bool,
+) -> String {
+    if program == "certutil" {
+        return format!(
+            "{program} timed out after {timeout:?}; {}",
+            certutil_diagnostic(stdout, stderr, truncated)
+        );
+    }
+    format!("{program} timed out after {timeout:?}")
 }
 
 fn run_command_with_timeout(
@@ -1398,25 +1608,83 @@ fn run_command_with_timeout(
             .map_err(|error| format!("{program} stdin: {error}"))?;
     }
 
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{program} stdout unavailable"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("{program} stderr unavailable"))?;
+    let stdout_capture = Arc::new(Mutex::new(BoundedCapture::new()));
+    let stderr_capture = Arc::new(Mutex::new(BoundedCapture::new()));
+    let stdout_thread = {
+        let capture = Arc::clone(&stdout_capture);
+        thread::spawn(move || drain_pipe(stdout_pipe, &capture))
+    };
+    let stderr_thread = {
+        let capture = Arc::clone(&stderr_capture);
+        thread::spawn(move || drain_pipe(stderr_pipe, &capture))
+    };
+
     let deadline = Instant::now() + timeout;
+    let mut status = None;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(exit)) => {
+                status = Some(exit);
+                break;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("{program} timed out"));
+                    let reap_deadline = Instant::now() + COMMAND_REAP_TIMEOUT;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => break,
+                            Ok(None) => {
+                                if Instant::now() >= reap_deadline {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                    break;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
-            Err(error) => return Err(format!("wait {program}: {error}")),
+            Err(error) => {
+                let _ = child.kill();
+                let drain_deadline = Instant::now() + COMMAND_TIMEOUT_DRAIN_GRACE;
+                stop_draining(stdout_thread, drain_deadline);
+                stop_draining(stderr_thread, drain_deadline);
+                return Err(format!("wait {program}: {error}"));
+            }
         }
     }
 
-    child
-        .wait_with_output()
-        .map_err(|error| format!("{program} output: {error}"))
+    let drain_deadline = if status.is_some() {
+        Instant::now() + COMMAND_DRAIN_TIMEOUT
+    } else {
+        Instant::now() + COMMAND_TIMEOUT_DRAIN_GRACE
+    };
+    stop_draining(stdout_thread, drain_deadline);
+    stop_draining(stderr_thread, drain_deadline);
+    let (stdout, stdout_truncated) = captured_bytes(&stdout_capture);
+    let (stderr, stderr_truncated) = captured_bytes(&stderr_capture);
+    let truncated = stdout_truncated || stderr_truncated;
+
+    match status {
+        Some(status) => Ok(Output {
+            status,
+            stdout,
+            stderr,
+        }),
+        None => Err(command_timeout_failure(
+            program, timeout, &stdout, &stderr, truncated,
+        )),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2960,6 +3228,18 @@ mod windows {
         );
         if let Err(error) = run_checked("certutil", &["-f", "-user", "-addstore", "Root", &ca_path])
         {
+            // The command may have installed the root and then stalled, or the
+            // deadline may have fired during an authorization prompt. Ask the
+            // exact store before rolling anything back and report the answer
+            // honestly; removal still runs either way.
+            let observed = match certificate_present(&state.sha1) {
+                Ok(true) => "present".to_owned(),
+                Ok(false) => "absent".to_owned(),
+                Err(query) => format!("query failed ({query})"),
+            };
+            eprintln!(
+                "certutil import did not report success; fixture thumbprint in CurrentUser Root is {observed}"
+            );
             return Err(combine_rollback(
                 format!("certutil -f -user -addstore Root failed: {error}"),
                 remove_trust(&mut state),
@@ -3076,6 +3356,77 @@ mod parser_tests {
             native_tls_error(&io::Error::other("invalid peer certificate: UnknownIssuer"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn bounded_capture_keeps_a_prefix_and_marks_truncation() {
+        let capture = Mutex::new(BoundedCapture::new());
+        capture
+            .lock()
+            .expect("capture")
+            .push(&vec![b'a'; COMMAND_CAPTURE_LIMIT + 32]);
+        let (bytes, truncated) = captured_bytes(&capture);
+        assert_eq!(bytes.len(), COMMAND_CAPTURE_LIMIT);
+        assert!(truncated);
+        assert!(bytes.iter().all(|byte| *byte == b'a'));
+    }
+
+    #[test]
+    fn certutil_diagnostic_keeps_status_without_paths_or_targets() {
+        let output = b"CertUtil: -addstore command FAILED: 0x80070005 (WIN32: 5 ACCESS_DENIED)\n\
+                       C:\\runner\\work\\native-ca.der\n\
+                       https://dl.alloto.ai/desktop/v0.3.0/macos/aarch64/fixture.dmg";
+        let diagnostic = certutil_diagnostic(output, b"", false);
+        assert!(diagnostic.contains("addstore-command-failed"), "{diagnostic}");
+        assert!(diagnostic.contains("access-denied"), "{diagnostic}");
+        assert!(diagnostic.contains("hresult=0x80070005"), "{diagnostic}");
+        assert!(!diagnostic.contains("native-ca.der"), "{diagnostic}");
+        assert!(!diagnostic.contains("dl.alloto.ai"), "{diagnostic}");
+        assert!(!diagnostic.contains('\\'), "{diagnostic}");
+    }
+
+    #[test]
+    fn certutil_diagnostic_is_bounded_and_reports_no_status() {
+        let diagnostic = certutil_diagnostic(&[b'z'; 4096], b"", true);
+        assert!(diagnostic.len() < 1024, "{diagnostic}");
+        assert!(diagnostic.contains("no-recognized-status"), "{diagnostic}");
+        assert!(diagnostic.contains("output-truncated"), "{diagnostic}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_runner_drains_output_larger_than_a_pipe_buffer() {
+        let output = run_command_with_timeout(
+            "/bin/sh",
+            &[
+                "-c",
+                "i=0; while [ \"$i\" -lt 8000 ]; do printf '0123456789abcdef'; i=$((i+1)); done",
+            ],
+            None,
+            Duration::from_secs(30),
+        )
+        .expect("drain child output");
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), COMMAND_CAPTURE_LIMIT);
+        assert!(output.stderr.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_timeout_does_not_wait_for_a_detached_pipe() {
+        let started = Instant::now();
+        let error = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 10 & wait"],
+            None,
+            Duration::from_millis(100),
+        )
+        .expect_err("sleep must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "timeout waited for a pipe holder: {error}"
+        );
+        assert!(error.contains("timed out after"), "{error}");
     }
 
     #[test]
