@@ -6,14 +6,21 @@
 
 mod support;
 
-use std::{collections::HashMap, io::Cursor, sync::Mutex};
+use std::{
+    collections::HashMap,
+    io::{self, Cursor, Read},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use alloto_updater::{
     AcceptanceError, Arch, Artifact, CATALOG_URL, CheckError, CheckOutcome, DownloadError,
     Error as VerifyError, HttpRequest, HttpResponse, HttpTransport, LastAcceptedCatalog,
     MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
-    Target, TransportConfig, TransportFailure, UpdatePlan, UpdateTrust, check_and_download_update,
-    fetch_verified_catalog, select_update, verify_catalog,
+    TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure, UpdatePlan, UpdateTrust,
+    check_and_download_update, fetch_verified_catalog, select_update, verify_catalog,
 };
 use support::{
     ARTIFACT_BYTES, artifact_signed_with, envelope, other_signing_key, payload, release,
@@ -31,6 +38,10 @@ enum Reply {
         location: Option<String>,
         body: Vec<u8>,
     },
+    CountingResponse {
+        body: Vec<u8>,
+        consumed: Arc<AtomicUsize>,
+    },
     Failure,
 }
 
@@ -39,6 +50,13 @@ fn ok(body: impl Into<Vec<u8>>) -> Reply {
         status: 200,
         location: None,
         body: body.into(),
+    }
+}
+
+fn counting_ok(body: impl Into<Vec<u8>>, consumed: Arc<AtomicUsize>) -> Reply {
+    Reply::CountingResponse {
+        body: body.into(),
+        consumed,
     }
 }
 
@@ -68,6 +86,21 @@ fn redirect_without_location() -> Reply {
 
 fn failure() -> Reply {
     Reply::Failure
+}
+
+/// Counts bytes actually handed to the transport reader, so a test can prove
+/// an oversize body was not consumed past the cap plus one probe byte.
+struct CountingReader {
+    inner: Cursor<Vec<u8>>,
+    consumed: Arc<AtomicUsize>,
+}
+
+impl Read for CountingReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.consumed.fetch_add(read, Ordering::SeqCst);
+        Ok(read)
+    }
 }
 
 #[derive(Default)]
@@ -117,6 +150,14 @@ impl HttpTransport for FakeTransport {
                 status,
                 location,
                 body: Box::new(Cursor::new(body)),
+            }),
+            Some(Reply::CountingResponse { body, consumed }) => Ok(HttpResponse {
+                status: 200,
+                location: None,
+                body: Box::new(CountingReader {
+                    inner: Cursor::new(body),
+                    consumed,
+                }),
             }),
             Some(Reply::Failure) => Err(TransportFailure::new("inert transport unavailable")),
             None => panic!("unexpected request in inert transport: {}", request.url),
@@ -488,6 +529,98 @@ fn artifact_body_cap_uses_the_selected_size_and_does_not_retry() {
         "{error:?}"
     );
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn oversize_body_is_not_consumed_past_the_one_byte_probe() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let consumed = Arc::new(AtomicUsize::new(0));
+
+    let mut oversized = ARTIFACT_BYTES.to_vec();
+    oversized.resize(ARTIFACT_BYTES.len() + 1024 * 1024, 0x7f);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, counting_ok(oversized, Arc::clone(&consumed)));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        |_| Ok(()),
+    )
+    .expect_err("oversized artifact must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::BodyTooLarge { limit })
+                if limit == ARTIFACT_BYTES.len() as u64
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        consumed.load(Ordering::SeqCst),
+        ARTIFACT_BYTES.len() + 1,
+        "the oversize probe must read at most one byte past the cap"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn trial_in_memory_budget_is_terminal_before_any_artifact_request() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let release_version = version("0.3.0");
+    let mut artifact = artifact_signed_with(
+        Os::Macos,
+        Arch::Aarch64,
+        MACOS_MINIMUM,
+        &release_version,
+        ARTIFACT_NAME,
+        ARTIFACT_BYTES,
+        &signing_key(),
+    );
+    artifact.size = TRIAL_MAX_IN_MEMORY_BYTES + 1;
+    let catalog = catalog_envelope(vec![release(release_version, vec![artifact])]);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect_err("an artifact above the trial in-memory budget must fail");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::InMemoryBudgetExceeded { requested, limit })
+                if requested == TRIAL_MAX_IN_MEMORY_BYTES + 1
+                    && limit == TRIAL_MAX_IN_MEMORY_BYTES
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "no artifact request may be issued for an over-budget artifact"
+    );
+    assert_eq!(
+        acceptance.values().len(),
+        1,
+        "the accepted catalog is still persisted before the terminal budget check"
+    );
 }
 
 #[test]

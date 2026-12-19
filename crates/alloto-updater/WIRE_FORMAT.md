@@ -3,7 +3,9 @@
 Status: verification, selection, and the bounded read-only transport are
 implemented and tested by `alloto-updater` in this worktree. Not yet wired into
 the app, CI, or release pipeline. The transport is trial/inactive: it never
-schedules a check, installs, elevates privileges, or activates a release.
+schedules a check, installs, elevates privileges, or activates a release. The
+real `ReqwestTransport` is compiled but real HTTPS and proxy-environment proof
+is still pending; all transport tests inject responses.
 
 This document is the contract for the packaging/release owner and the later
 integration slice. The checked-in inert fixtures are the executable examples:
@@ -206,7 +208,9 @@ alphanumeric, with no `..`.
 - Exactly an inert `Accept` and `User-Agent` header on every hop. No credentials,
   cookies, `Authorization`, or `Proxy-Authorization` are added to any download
   host, and none are forwarded on redirects. Each redirect request is rebuilt
-  from the new URL; response headers are never reused.
+  from the new URL; response headers are never reused. The real client sets
+  `.no_proxy()`, so ambient `http_proxy`/`https_proxy` and CONNECT credentials
+  are not inherited.
 - No arbitrary redirects. The primary request must stay on the exact
   `https://dl.alloto.ai` origin (a redirect off it is an error), with at most 5
   redirects.
@@ -219,9 +223,16 @@ alphanumeric, with no `..`.
   redirect never authorizes a previously untrusted host. The same check runs
   before every request.
 
+Trial memory budget: because this slice buffers whole bodies in memory, it has
+a separate `TRIAL_MAX_IN_MEMORY_BYTES` budget of **128 MiB**, independent of the
+4 GiB wire maximum. An artifact larger than that budget is a terminal error
+before any artifact request, with no mirror retry. This is a temporary transport
+limit, not a wire-format or signed-catalog change. Buffer reservation is
+fallible and bounded; there is no `read_to_end` or infallible capacity growth.
+
 The transport is a single-hop `HttpTransport` trait. `ReqwestTransport` disables
-automatic redirects and compression; tests inject scripted responses. Do not
-make live network requests from this slice or its tests.
+automatic redirects, compression, and ambient proxies; tests inject scripted
+responses. Do not make live network requests from this slice or its tests.
 
 ## 4. Trust inputs, idempotent replay, and selection
 
@@ -296,7 +307,10 @@ The client rejects the envelope/catalog or the download when any of these hold:
 - a redirect has no usable `Location`, leaves the allowed hosts, or exceeds the
   5-redirect bound;
 - a response has an unexpected non-2xx status or a body larger than the cap on
-  actual bytes.
+  actual bytes;
+- the selected artifact exceeds the trial 128 MiB in-memory budget (terminal
+  before any artifact request, no mirror);
+- a fallible in-memory buffer reservation fails (terminal, no mirror).
 
 Catalog, selection, and artifact errors are structured variants in
 `alloto_updater::Error`. Transport failures are `DownloadError`; the combined
@@ -347,7 +361,8 @@ read-only flow returns `CheckError` (`Download`, `Verify`, or `Persist`).
 This slice deliberately leaves these unclaimed:
 
 - streaming a verified body to disk and retry scheduling; the trial transport
-  keeps at most the selected plan's size cap plus one byte in memory;
+  keeps at most the selected plan's size cap plus one byte in memory and rejects
+  artifacts above its 128 MiB budget before requesting them;
 - installer invocation, silent install, privilege elevation, app relaunch,
   rollback-on-failure, and any automatic update check;
 - app/UI integration, settings, progress, user prompts, and release activation;

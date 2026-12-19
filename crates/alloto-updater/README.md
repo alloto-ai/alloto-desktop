@@ -38,9 +38,16 @@ workflow, or CI, and it never installs or activates a release.
   `github.com`, `objects.githubusercontent.com`, or
   `release-assets.githubusercontent.com`.
 - HTTP is a small injectable `HttpTransport` trait. The real `ReqwestTransport`
-  uses the project's established `reqwest` client with automatic redirects and
-  compression disabled. Inert tests script every response and never open a
-  socket.
+  uses the project's established `reqwest` client with automatic redirects,
+  compression, and ambient proxies disabled, so no environment proxy or CONNECT
+  credentials are inherited. It still sends only the inert per-hop headers.
+  Inert tests script every response and never open a socket.
+- This trial transport buffers whole bodies in memory under a separate
+  `TRIAL_MAX_IN_MEMORY_BYTES` budget of **128 MiB**, independent of the 4 GiB
+  signed-wire maximum. An artifact larger than the budget is rejected as a
+  terminal error before any artifact request, with no mirror retry. Buffer
+  reservation is fallible and bounded; there is no `read_to_end` or infallible
+  capacity growth.
 - A read-only `check_and_download_update` flow verifies the catalog, checks
   replay, calls an injectable acceptance callback **before** any artifact
   request, downloads only the selected plan, and returns verified artifact bytes
@@ -135,7 +142,8 @@ secret.
 These remain unclaimed and must be done by the packaging/integration slices:
 
 - streaming a verified body to disk and retry scheduling; the trial transport
-  holds at most the selected plan's size cap plus one byte in memory;
+  holds at most the selected plan's size cap plus one byte in memory and
+  rejects artifacts above its 128 MiB budget before requesting them;
 - installer invocation, silent install, privilege elevation, relaunch,
   rollback, and any automatic update check;
 - app/UI integration, settings, progress, user prompts, and release activation;
@@ -149,12 +157,15 @@ These remain unclaimed and must be done by the packaging/integration slices:
 
 Known limitations of this trial slice:
 
-- A downloaded body is held in memory (at most the chosen cap plus one byte).
-  Disk streaming and resumable transfer are not implemented.
+- A downloaded body is held in memory (at most the chosen cap plus one byte)
+  under a separate 128 MiB trial budget. Artifacts above that budget are
+  rejected before any request. Disk streaming and resumable transfer are not
+  implemented.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
-- The real `ReqwestTransport` is compiled but not exercised against a live host.
-  All tests inject an inert transport, as the wire contract requires.
+- The real `ReqwestTransport` and its `.no_proxy()`/HTTPS behavior are compiled
+  but not proven against a live host or proxy environment. All tests inject an
+  inert transport, as the wire contract requires; real HTTPS proof is pending.
 - No scheduler, no automatic check, no installer, no privilege elevation, and
   no release activation. Calling `check_and_download_update` is an explicit
   caller action.
@@ -269,14 +280,16 @@ Coverage includes:
 - artifact size/digest/signature rejection, including a same-length tamper and
   an artifact signed by the wrong key;
 - inert transport tests over scripted responses: catalog and artifact byte caps
-  on actual bytes, primary-origin and GitHub host allowlists, five allowed
-  redirects, a rejected sixth redirect, rejected scheme/userinfo/port/lookalike
-  hosts, fresh no-auth headers on every hop, transport/404/`408`/`429`/`5xx`
-  fallback, non-availability status and oversized-body terminal errors,
-  both-host `404` staying put, terminal digest/signature/catalog-trust failures
-  with no mirror attempt, acceptance-before-artifact ordering, persistence
-  failure aborting before download, and minimum-OS selection staying on the
-  newest compatible release;
+  on actual bytes, an oversize probe that consumes at most one byte past the
+  cap, the terminal 128 MiB in-memory budget rejecting before any artifact
+  request and without a mirror attempt, primary-origin and GitHub host
+  allowlists, five allowed redirects, a rejected sixth redirect, rejected
+  scheme/userinfo/port/lookalike hosts, fresh no-auth headers on every hop,
+  transport/404/`408`/`429`/`5xx` fallback, non-availability status and
+  oversized-body terminal errors, both-host `404` staying put, terminal
+  digest/signature/catalog-trust failures with no mirror attempt,
+  acceptance-before-artifact ordering, persistence failure aborting before
+  download, and minimum-OS selection staying on the newest compatible release;
 - a checked-in inert fixture verified end to end, with an ignored regeneration
   test;
 - the local signing CLI: macOS-only fail-closed behavior, padded key and

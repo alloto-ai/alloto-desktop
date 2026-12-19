@@ -42,6 +42,14 @@ use crate::{
 /// Maximum redirects per download for both the primary and the GitHub fallback.
 pub const MAX_REDIRECTS: usize = 5;
 
+/// Conservative in-memory budget for this trial transport (128 MiB).
+///
+/// The signed wire format permits artifacts up to 4 GiB, but this slice buffers
+/// a whole body in memory. Artifacts larger than this budget are rejected as a
+/// terminal error before any artifact request is made, until a disk-streaming
+/// transport exists. This limit is independent of the wire maximum.
+pub const TRIAL_MAX_IN_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Maximum bytes read from a response body at once while enforcing a cap.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
@@ -153,8 +161,9 @@ pub trait HttpTransport {
 /// The real blocking HTTPS transport.
 ///
 /// Uses the project's established `reqwest` dependency, configured without
-/// automatic redirects, without compression, with HTTPS-only enforcement, and
-/// with the configured connect and request timeouts.
+/// automatic redirects, without compression, without ambient proxies, with
+/// HTTPS-only enforcement, and with the configured connect and request
+/// timeouts.
 pub struct ReqwestTransport {
     client: reqwest::blocking::Client,
 }
@@ -164,6 +173,10 @@ impl ReqwestTransport {
         let client = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
+            // Do not inherit `http_proxy`/`https_proxy` or their credentials.
+            // Requests go directly to the allowlisted HTTPS host; redirects are
+            // handled manually above and never carry proxy or auth headers.
+            .no_proxy()
             .connect_timeout(config.connect_timeout)
             .timeout(config.request_timeout)
             .build()
@@ -223,6 +236,14 @@ pub enum DownloadError {
 
     #[error("response body exceeds the {limit}-byte limit")]
     BodyTooLarge { limit: u64 },
+
+    #[error(
+        "download requires a {requested}-byte in-memory buffer, above the {limit}-byte trial limit"
+    )]
+    InMemoryBudgetExceeded { requested: u64, limit: u64 },
+
+    #[error("could not reserve {requested} bytes for the response body")]
+    BufferAllocation { requested: u64 },
 
     #[error("invalid download URL: {reason}")]
     InvalidUrl { reason: &'static str },
@@ -333,6 +354,15 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
     key: &UpdateKey,
 ) -> Result<ArtifactDownload, CheckError> {
     let limit = plan.artifact().size;
+    if limit > TRIAL_MAX_IN_MEMORY_BYTES {
+        // Terminal before any artifact request: this is a trial in-memory
+        // transport, not a signed-wire size rejection. Never fall back.
+        return Err(DownloadError::InMemoryBudgetExceeded {
+            requested: limit,
+            limit: TRIAL_MAX_IN_MEMORY_BYTES,
+        }
+        .into());
+    }
     let [primary, fallback] = sources.download_targets(plan);
 
     let primary_error = match fetch_bounded(
@@ -562,9 +592,30 @@ fn is_redirect(status: u16) -> bool {
 ///
 /// The read size is clamped to the remaining budget plus one byte, so an
 /// oversized response is rejected after buffering at most one byte beyond the
-/// cap. No content length is read or trusted.
+/// cap. The extra probe byte is read into the fixed stack buffer only; it is
+/// never appended. No content length is read or trusted.
+///
+/// All buffer reservation is fallible and bounded by [`TRIAL_MAX_IN_MEMORY_BYTES`].
+/// There is no `read_to_end`, no infallible capacity growth, and no disk
+/// streaming in this trial slice.
 fn read_capped(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, DownloadError> {
+    if limit > TRIAL_MAX_IN_MEMORY_BYTES {
+        return Err(DownloadError::InMemoryBudgetExceeded {
+            requested: limit,
+            limit: TRIAL_MAX_IN_MEMORY_BYTES,
+        });
+    }
+
+    // Reserve the whole cap fallibly up front. The cap comes from the signed
+    // plan (or the fixed catalog limit), never from Content-Length. This keeps
+    // the buffer bounded by the trial budget and means the copy below cannot
+    // grow the allocation.
+    let limit_usize =
+        usize::try_from(limit).map_err(|_| DownloadError::BufferAllocation { requested: limit })?;
     let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(limit_usize)
+        .map_err(|_| DownloadError::BufferAllocation { requested: limit })?;
     let mut buffer = [0_u8; READ_CHUNK_BYTES];
 
     loop {
@@ -583,10 +634,41 @@ fn read_capped(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, DownloadErr
                 if read as u64 > remaining {
                     return Err(DownloadError::BodyTooLarge { limit });
                 }
+                // Capacity was reserved above, so this copy cannot allocate.
                 bytes.extend_from_slice(&buffer[..read]);
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(DownloadError::BodyRead(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    #[test]
+    fn read_capped_rejects_a_cap_above_the_trial_budget_without_reading() {
+        let mut body = Cursor::new(vec![0_u8; 32]);
+
+        let error = read_capped(&mut body, TRIAL_MAX_IN_MEMORY_BYTES + 1)
+            .expect_err("an over-budget cap must be rejected");
+
+        assert!(
+            matches!(
+                error,
+                DownloadError::InMemoryBudgetExceeded { requested, limit }
+                    if requested == TRIAL_MAX_IN_MEMORY_BYTES + 1
+                        && limit == TRIAL_MAX_IN_MEMORY_BYTES
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            body.position(),
+            0,
+            "the budget must be checked before consuming body bytes"
+        );
     }
 }

@@ -16,8 +16,9 @@
 //! * trusted URL construction for `dl.alloto.ai` and GitHub Releases, and
 //!   mirror-only retry of the same selected artifact;
 //! * bounded, inert HTTPS transport for the catalog and the selected artifact,
-//!   with explicit redirect allowlists, fresh no-auth headers, timeouts, and
-//!   byte caps enforced on the bytes actually read;
+//!   with explicit redirect allowlists, fresh no-auth headers, no ambient
+//!   proxies, timeouts, byte caps enforced on the bytes actually read, and a
+//!   separate 128 MiB trial in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on.
 //!
 //! It deliberately does not contain installer invocation, app/UI integration,
@@ -69,8 +70,8 @@ pub use sources::{
 };
 pub use transport::{
     AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
-    HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TransportConfig,
-    TransportFailure, check_and_download_update, download_catalog_bytes, fetch_verified_artifact,
-    fetch_verified_catalog,
+    HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
+    TransportConfig, TransportFailure, check_and_download_update, download_catalog_bytes,
+    fetch_verified_artifact, fetch_verified_catalog,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};
