@@ -3,6 +3,9 @@ name = "alloto-desktop"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+# The package also ships the screenshot validator binary; keep
+# `cargo run -p alloto-desktop` resolving to the app window.
+default-run = "alloto-desktop"
 
 [[bin]]
 name = "alloto-desktop"

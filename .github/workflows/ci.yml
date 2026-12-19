@@ -46,6 +46,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep every job and cache path on the checked-out workspace target directory,
+  # independent of any repo-level Cargo config.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   changes:
@@ -84,6 +87,8 @@ jobs:
               - "Cargo.lock"
               - "rust-toolchain.toml"
               - ".config/nextest.toml"
+              - ".cargo/config.toml"
+              - ".cargo/config"
               - ".github/workflows/ci.yml"
             readme:
               - "README*.md"
@@ -91,6 +96,8 @@ jobs:
               - "Cargo.toml"
               - "Cargo.lock"
               - "rust-toolchain.toml"
+              - ".cargo/config.toml"
+              - ".cargo/config"
               - ".github/workflows/ci.yml"
             screenshots:
               - "crates/**"
@@ -98,6 +105,8 @@ jobs:
               - "Cargo.lock"
               - "rust-toolchain.toml"
               - ".config/nextest.toml"
+              - ".cargo/config.toml"
+              - ".cargo/config"
               - ".github/workflows/ci.yml"
               - ".github/workflows/desktop-probe.yml"
 
@@ -276,15 +285,15 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace --profile ci
 
-  # Real hosted-runner screenshot capture on all three platforms. The reusable
-  # workflow launches the GPUI probe window, captures the screen with the
-  # commands proven by the D0 experiment, validates the marker row in the PNG,
-  # uploads the artifact and links it in the job summary. Pull requests run it
-  # only when desktop-relevant paths change; queue candidates, schedules and
-  # manual runs always run it. ci-gate treats a failure or missing result as a
-  # failure, so a candidate cannot pass without the capture.
-  screenshots:
-    name: screenshots
+  # Real hosted-runner screenshot capture. Each OS is a separately named
+  # reusable call so the aggregate below can require every capture and every
+  # uploaded artifact explicitly instead of trusting one matrix result.
+  # Pull requests run these only when desktop-relevant paths change; queue
+  # candidates, schedules and manual runs always run all three. ci-gate accepts
+  # a skipped call only for an explicit out-of-scope pull request whose scope
+  # resolution succeeded.
+  screenshots-ubuntu:
+    name: screenshots (ubuntu-22.04)
     needs: changes
     if: >-
       always() &&
@@ -298,6 +307,44 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: ubuntu-22.04
+
+  screenshots-windows:
+    name: screenshots (windows-2025)
+    needs: changes
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.screenshots == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: windows-2025
+
+  screenshots-macos:
+    name: screenshots (macos-15)
+    needs: changes
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.screenshots == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-15
 
   # The real fail-closed aggregate. It is not path-scoped itself: it always
   # inspects every upstream result. `always()` is essential; without it an
@@ -305,7 +352,14 @@ jobs:
   # check as passing.
   ci-gate:
     name: ci-gate
-    needs: [changes, actionlint, readme-parity, rust, screenshots]
+    needs:
+      - changes
+      - actionlint
+      - readme-parity
+      - rust
+      - screenshots-ubuntu
+      - screenshots-windows
+      - screenshots-macos
     if: >-
       always() &&
       ((github.event_name == 'push' &&
@@ -322,20 +376,30 @@ jobs:
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          SCREENSHOTS_SCOPE: ${{ needs.changes.outputs.screenshots }}
+          UBUNTU_URL: ${{ needs.screenshots-ubuntu.outputs.artifact-url }}
+          WINDOWS_URL: ${{ needs.screenshots-windows.outputs.artifact-url }}
+          MACOS_URL: ${{ needs.screenshots-macos.outputs.artifact-url }}
         run: |
           set -euo pipefail
           echo "$NEEDS" | jq -S .
 
-          expected=(changes actionlint readme-parity rust screenshots)
+          expected=(changes actionlint readme-parity rust screenshots-ubuntu screenshots-windows screenshots-macos)
           actual_count=$(jq 'length' <<< "$NEEDS")
           if [ "$actual_count" -ne "${#expected[@]}" ]; then
             echo "::error::expected ${#expected[@]} upstream jobs, got $actual_count"
             exit 1
           fi
 
-          for job in "${expected[@]}"; do
-            result=$(jq -r --arg job "$job" \
-              'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS")
+          result_of() {
+            jq -r --arg job "$1" \
+              'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
+          }
+
+          for job in changes actionlint readme-parity rust; do
+            result=$(result_of "$job")
             echo "$job=$result"
             case "$result" in
               success|skipped) ;;
@@ -345,6 +409,37 @@ jobs:
                 ;;
             esac
           done
+
+          out_of_scope=false
+          if [ "$EVENT_NAME" = "pull_request" ] &&
+             [ "$CHANGES_RESULT" = "success" ] &&
+             [ "$SCREENSHOTS_SCOPE" = "false" ]; then
+            out_of_scope=true
+            echo "screenshots: explicit out-of-scope pull request (scope resolved successfully with screenshots=false)"
+          fi
+
+          check_screenshot() {
+            local job="$1"
+            local url="$2"
+            local result
+            result=$(result_of "$job")
+            echo "$job=$result artifact-url=${url:-<empty>}"
+            if [ "$result" = "success" ]; then
+              if [ -z "$url" ]; then
+                echo "::error::required screenshot job '$job' succeeded without an uploaded artifact URL"
+                exit 1
+              fi
+            elif [ "$result" = "skipped" ] && [ "$out_of_scope" = "true" ]; then
+              echo "$job: skipped as an explicit out-of-scope pull request"
+            else
+              echo "::error::required screenshot job '$job' ended as '$result' (out_of_scope=$out_of_scope)"
+              exit 1
+            fi
+          }
+
+          check_screenshot screenshots-ubuntu "$UBUNTU_URL"
+          check_screenshot screenshots-windows "$WINDOWS_URL"
+          check_screenshot screenshots-macos "$MACOS_URL"
 
   # Required by main's ruleset and the MergeSpan queue. It exists only to
   # mirror ci-gate: success here means ci-gate succeeded, and every other

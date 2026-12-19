@@ -1,43 +1,67 @@
-# Required D0 screenshot job, called by ci.yml for pull requests that touch the
-# desktop build and for every MergeSpan queue candidate. It can also be run
-# directly with workflow_dispatch for debugging.
+# Required D0 screenshot job, called once per OS by ci.yml for pull requests
+# that touch the desktop build and for every MergeSpan queue candidate. It can
+# also be run directly with workflow_dispatch for debugging.
 #
-# Each hosted runner launches the real GPUI probe window, captures the screen
-# with the same commands validated by the D0 experiment, and then runs a small
-# Rust validator over the PNG. The validator fails closed unless it finds the
-# probe window background and the three product-owned marker blocks, in order,
-# on one row. A blank or unrelated desktop screenshot therefore cannot pass.
+# Each call launches the real GPUI probe window on the requested hosted runner,
+# captures the screen with the same commands validated by the D0 experiment, and
+# then runs a small Rust validator over the PNG. The validator fails closed
+# unless it finds the probe window background and the three product-owned marker
+# blocks, in order, on one row. A blank or unrelated desktop screenshot
+# therefore cannot pass.
 #
 # There is deliberately no `pull_request` trigger here: ci.yml owns the PR
-# trigger and calls this workflow, so a PR never runs the capture twice.
+# trigger and calls this workflow three times with an explicit OS, so a PR never
+# runs the capture twice. Manual dispatch runs one explicitly chosen OS.
 #
 # The job uses pull_request (never pull_request_target), contents: read only, no
 # secrets, hosted runners only, and never reads or writes client/user config.
-# The uploaded artifact and its link are added to the workflow summary, which is
-# visible from the PR's checks page.
+# The uploaded artifact URL is returned as a workflow output and added to the
+# workflow summary, which is visible from the PR's checks page.
 
 name: desktop-probe
 
 on:
   workflow_call:
+    inputs:
+      os:
+        description: Hosted runner image to capture on.
+        required: true
+        type: string
+    outputs:
+      artifact-url:
+        description: Download URL for the uploaded screenshot artifact.
+        value: ${{ jobs.probe.outputs.artifact-url }}
   workflow_dispatch:
+    inputs:
+      os:
+        description: Hosted runner image to capture on.
+        required: true
+        type: choice
+        default: ubuntu-22.04
+        options:
+          - ubuntu-22.04
+          - windows-2025
+          - macos-15
 
 permissions:
   contents: read
 
+env:
+  # Use the same explicit target directory on every runner so the capture
+  # commands never depend on a repo-level Cargo config.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
 concurrency:
-  group: desktop-probe-${{ github.event.pull_request.number || github.run_id }}
+  group: desktop-probe-${{ inputs.os }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   probe:
-    name: screenshot (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: screenshot (${{ inputs.os }})
+    runs-on: ${{ inputs.os }}
     timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-22.04, windows-2025, macos-15]
+    outputs:
+      artifact-url: ${{ steps.upload.outputs.artifact-url }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -99,7 +123,7 @@ jobs:
 
           export WGPU_BACKEND=gl
           export LIBGL_ALWAYS_SOFTWARE=1
-          ./target/debug/alloto-desktop \
+          "$CARGO_TARGET_DIR/debug/alloto-desktop" \
             --probe-ready-file "$marker" \
             --probe-hold-seconds 25 >"$log" 2>&1 &
           app_pid=$!
@@ -122,7 +146,7 @@ jobs:
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
           cat "$marker" "$log"
-          ./target/debug/check-probe-screenshot "$shot"
+          "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
 
       - name: Capture and validate the desktop (macOS)
         if: runner.os == 'macOS'
@@ -133,7 +157,7 @@ jobs:
           shot="$RUNNER_TEMP/alloto-probe-macos-15.png"
           log="$RUNNER_TEMP/alloto-probe.log"
 
-          ./target/debug/alloto-desktop \
+          "$CARGO_TARGET_DIR/debug/alloto-desktop" \
             --probe-ready-file "$marker" \
             --probe-hold-seconds 25 >"$log" 2>&1 &
           app_pid=$!
@@ -156,7 +180,7 @@ jobs:
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
           cat "$marker" "$log"
-          ./target/debug/check-probe-screenshot "$shot"
+          "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
 
       - name: Capture and validate the desktop (Windows)
         if: runner.os == 'Windows'
@@ -167,7 +191,9 @@ jobs:
           $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-windows-2025.png"
           $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
-          $exe = Resolve-Path "target/debug/alloto-desktop.exe"
+          $targetDir = Join-Path $env:CARGO_TARGET_DIR "debug"
+          $exe = Resolve-Path (Join-Path $targetDir "alloto-desktop.exe")
+          $validator = Join-Path $targetDir "check-probe-screenshot.exe"
 
           $process = Start-Process -FilePath $exe -PassThru `
             -ArgumentList @("--probe-ready-file", "`"$marker`"", "--probe-hold-seconds", "25") `
@@ -214,7 +240,7 @@ jobs:
           Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
           Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
 
-          cargo run --quiet -p alloto-desktop --bin check-probe-screenshot -- $shot
+          & $validator $shot
           if ($LASTEXITCODE -ne 0) {
             throw "screenshot validation failed"
           }
@@ -224,7 +250,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: alloto-desktop-screenshot-${{ matrix.os }}
+          name: alloto-desktop-screenshot-${{ inputs.os }}
           path: |
             ${{ runner.temp }}/alloto-probe*.png
             ${{ runner.temp }}/alloto-probe*.log
@@ -240,7 +266,7 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo "### D0 screenshot: ${{ matrix.os }}"
+            echo "### D0 screenshot: ${{ inputs.os }}"
             echo ""
             if [ -n "${ARTIFACT_URL:-}" ]; then
               echo "- [Download screenshot artifact]($ARTIFACT_URL)"

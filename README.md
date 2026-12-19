@@ -78,17 +78,21 @@ D0 只做构建和纯逻辑测试；真实窗口只在 CI 的截图 job 和手�
 `ci-gate`。`ci` 只在 `ci-gate` 成功时通过，所以队列仍然经由 `ci` 间接执行全部检查。
 
 - `changes`：PR 按改动路径决定检查范围；队列候选 push、定时和手动运行一律全量，
-  不依赖候选 push 的 diff；
+  不依赖候选 push 的 diff。路径范围包含 `.cargo/config.toml` 和 `.cargo/config`，
+  避免 Cargo 配置改动绕过构建或截图检查；
 - `actionlint`：保留原有的 workflow 语法检查；
 - `rust`：`ubuntu-22.04`、`windows-2025`、`macos-15` 三平台各跑
   `cargo fmt --all --check`、
   `cargo clippy --workspace --all-targets -- -D warnings` 和
   `cargo nextest run --workspace --profile ci`；
 - `readme-parity`：只编译 `alloto-core`，运行 README 与代码注册表的对照测试；
-- `screenshots`：调用可复用的 `desktop-probe.yml`，在三个平台启动真实 GPUI 探针窗口、
-  抓屏、校验 PNG 里的产品标记，并上传截图 artifact。PR 只在桌面相关路径改动时运行，
-  队列候选 push、定时和手动运行一律运行；
-- `ci-gate`：`always()` 汇总，逐个确认上游 job 是 `success` 或 `skipped`，其余结果（失败、取消、缺失）都失败；
+- `screenshots-ubuntu`、`screenshots-windows`、`screenshots-macos`：分别调用可复用的
+  `desktop-probe.yml`，在对应平台启动真实 GPUI 探针窗口、抓屏、校验 PNG 里的产品标记，
+  并上传截图 artifact。PR 只在桌面相关路径改动时运行，队列候选 push、定时和手动运行
+  一律运行三个调用；
+- `ci-gate`：`always()` 汇总。普通 job 允许 `success` 或 `skipped`；三个截图 job 必须是
+  `success` 且带有非空 artifact URL，唯一例外是作用域解析成功且明确判定为范围外的 PR；
+  失败、取消、缺失或没有上传都会失败；
 - `ci`：`needs: ci-gate`，复核 `ci-gate.result == success`，作为 MergeSpan 和分支保护要求的检查。
 
 Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改用户级
@@ -99,14 +103,15 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 
 ## 托管 runner 自动截图与窗口校验（必需检查）
 
-`.github/workflows/desktop-probe.yml` 是 `ci.yml` 里的 `screenshots` job 调用的可复用
-工作流，用来证明三个托管 runner 都能运行真实 GPUI 窗口并把它画进截图。它：
+`.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用三个具名 job
+（Ubuntu、Windows、macOS）各调用一次，用来证明三个托管 runner 都能运行真实 GPUI
+窗口并把它画进截图。它：
 
 - 由 `ci.yml` 在桌面相关路径改动的 PR 上调用；MergeSpan 队列候选 push、定时和手动
-  运行都会执行，因此候选不依赖 diff 也会抓图；
-- 也可直接 `workflow_dispatch` 手动运行，用于排查；工作流本身不再监听
-  `pull_request`，避免 PR 和可复用调用重复跑两遍；
-- 三个平台各自启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`，
+  运行都会执行三次，因此候选不依赖 diff 也会抓图；
+- 也可直接 `workflow_dispatch` 手动运行，并在输入里选择要排查的单个平台；工作流本身
+  不再监听 `pull_request`，避免 PR 和可复用调用重复跑两遍；
+- 每个平台各自启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`，
   探针窗口除原有内容外还会画出一排三个产品自有颜色的标记块；
 - 用 D0 实验验证过的系统命令抓屏（Linux/Xvfb + `import`、macOS `screencapture`、
   Windows `CopyFromScreen`），随后运行 `check-probe-screenshot` 校验 PNG：必须找到
