@@ -1,0 +1,13 @@
+# Workspace-wide build configuration.
+#
+# Lock the macOS deployment target for every Rust build. Cargo sets these
+# variables for the compiler and for build scripts, and `force = true` means an
+# inherited value (a developer shell, a runner image, a wrapper) cannot raise or
+# lower the target by accident. `MACOSX_DEPLOYMENT_TARGET` is ignored by
+# non-Apple targets.
+#
+# The environment is not the source of truth: the built binary is checked by
+# `scripts/check-macos-minimum.sh`, which reads the Mach-O `LC_BUILD_VERSION`
+# `minos` field. CI fails when that field is anything other than 12.0.0.
+[env]
+MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = true }
