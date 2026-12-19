@@ -12,8 +12,8 @@
 //!   Windows (`certutil -user`, with exact presence checked through Crypt32).
 //!
 //! The macOS proxy values are snapshotted as typed SystemConfiguration
-//! preferences and rolled back through the same SCPreferences schema with
-//! `sudo -n scutil --prefs`; `networksetup` is retained only for applying the
+//! preferences and rolled back through SCPreferences in a guarded `sudo -n`
+//! child; `networksetup` is retained only for applying the
 //! actual test proxy and exceptions. Windows stores the untouched raw registry
 //! value type and bytes.
 //!
@@ -30,6 +30,8 @@
 //! it never snapshots or changes the developer's proxy, keychain,
 //! certificate-store, authorization, or registry state.
 
+#[cfg(target_os = "macos")]
+use std::rc::Rc;
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -59,6 +61,8 @@ const DL_PORT_ENV: &str = "ALLOTO_NATIVE_PLATFORM_DL_PORT";
 const PROXY_PORT_ENV: &str = "ALLOTO_NATIVE_PLATFORM_PROXY_PORT";
 const CHILD_TEST_NAME: &str = "proxy_tests::native_platform_tests::native_child";
 const SENTINEL: &str = "ALLOTO_NATIVE_PLATFORM_CHILD_OK";
+#[cfg(target_os = "macos")]
+const MAC_PROXY_HELPER_ENV: &str = "ALLOTO_NATIVE_MAC_PROXY_HELPER";
 
 const NATIVE_HOST: &str = "dl.alloto.ai";
 const NATIVE_PROBE: &str = "https://dl.alloto.ai/probe";
@@ -233,6 +237,8 @@ fn run_hosted() -> Result<(), String> {
         .map_err(|error| format!("could not start loopback proxy/origin: {error}"))?;
 
     let temp = TempDir::new()?;
+    #[cfg(target_os = "macos")]
+    let temp = Rc::new(temp);
     let mut proxy = ProxyMutation::snapshot()?;
     let mut trust: Option<TrustMutation> = None;
 
@@ -531,10 +537,7 @@ fn validate_native_proxy(
         .as_ref()
         .ok_or_else(|| "the native HTTPS proxy was not discovered".to_owned())?;
     if https.url != expected_url {
-        return Err(format!(
-            "the native HTTPS proxy is not the fixture loopback endpoint: {}",
-            https.url
-        ));
+        return Err("the native HTTPS proxy is not the fixture loopback endpoint".to_owned());
     }
     if https.username.is_some() || https.password.is_some() {
         return Err("the native HTTPS proxy carried credentials".to_owned());
@@ -557,9 +560,9 @@ fn validate_native_proxy(
         Phase::Untrusted | Phase::Bypass | Phase::HostnameMismatch | Phase::PostDelete
     );
     if crate::proxy::native_bypass_matches(value, NATIVE_HOST) != should_bypass {
-        return Err(format!(
-            "the native proxy exception does not have the expected routing semantics: {value}"
-        ));
+        return Err(
+            "the native proxy exception does not have the expected routing semantics".to_owned(),
+        );
     }
     if phase == Phase::Bypass
         && !value
@@ -567,9 +570,7 @@ fn validate_native_proxy(
             .map(str::trim)
             .any(|entry| entry.eq_ignore_ascii_case(NATIVE_HOST))
     {
-        return Err(format!(
-            "the native proxy exception does not contain the fixture host: {value}"
-        ));
+        return Err("the native proxy exception does not contain the fixture host".to_owned());
     }
     Ok(())
 }
@@ -615,7 +616,7 @@ impl reqwest::dns::Resolve for LoopbackDns {
 #[cfg(target_os = "macos")]
 struct ProxyMutation {
     state: macos::MacProxyState,
-    restored: bool,
+    dirty: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -623,21 +624,26 @@ impl ProxyMutation {
     fn snapshot() -> Result<Self, String> {
         Ok(Self {
             state: macos::snapshot()?,
-            restored: false,
+            dirty: false,
         })
     }
 
     fn set(&mut self, port: u16, bypass: &[&str]) -> Result<(), String> {
         require_hosted_opt_in()?;
-        macos::set(self.state.service(), port, bypass)
+        self.state.check_service_identity()?;
+        let first_change = !self.dirty;
+        self.dirty = true; // networksetup may fail after a partial write.
+        if first_change {
+            macos::prepare_to_set(&self.state)?;
+        }
+        macos::set(&self.state, port, bypass)
     }
 
     fn restore(&mut self) -> Result<(), String> {
-        if self.restored {
-            return Ok(());
+        if self.dirty {
+            macos::restore(&self.state)?;
+            self.dirty = false;
         }
-        macos::restore(&self.state)?;
-        self.restored = true;
         Ok(())
     }
 }
@@ -645,9 +651,7 @@ impl ProxyMutation {
 #[cfg(target_os = "macos")]
 impl Drop for ProxyMutation {
     fn drop(&mut self) {
-        if !self.restored
-            && let Err(error) = macos::restore(&self.state)
-        {
+        if let Err(error) = self.restore() {
             eprintln!("native proxy cleanup failed: {error}");
         }
     }
@@ -713,53 +717,7 @@ impl ProxyMutation {
 }
 
 #[cfg(target_os = "macos")]
-struct TrustMutation {
-    state: macos::MacTrustState,
-    removed: bool,
-    cleaned: bool,
-}
-
-#[cfg(target_os = "macos")]
-impl TrustMutation {
-    fn install(ca_der: &[u8], temp: &TempDir) -> Result<Self, String> {
-        require_hosted_opt_in()?;
-        Ok(Self {
-            state: macos::install_trust(ca_der, temp)?,
-            removed: false,
-            cleaned: false,
-        })
-    }
-
-    fn remove(&mut self) -> Result<(), String> {
-        if self.removed {
-            return Ok(());
-        }
-        macos::remove_trust(&mut self.state)?;
-        self.removed = true;
-        Ok(())
-    }
-
-    fn cleanup(&mut self) -> Result<(), String> {
-        if self.cleaned {
-            return Ok(());
-        }
-        macos::cleanup_installed_trust(&mut self.state)?;
-        self.removed = true;
-        self.cleaned = true;
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for TrustMutation {
-    fn drop(&mut self) {
-        if !self.cleaned
-            && let Err(error) = self.cleanup()
-        {
-            eprintln!("native trust cleanup failed: {error}");
-        }
-    }
-}
+type TrustMutation = macos::MacTrustState;
 
 #[cfg(windows)]
 struct TrustMutation {
@@ -829,6 +787,8 @@ impl TrustMutation {
 
 struct TempDir {
     path: PathBuf,
+    #[cfg(target_os = "macos")]
+    keep: std::cell::Cell<bool>,
 }
 
 impl TempDir {
@@ -844,8 +804,19 @@ impl TempDir {
             "alloto-native-platform-{}-{unique}",
             std::process::id()
         ));
-        fs::create_dir(&path).map_err(|error| format!("create {}: {error}", path.display()))?;
-        Ok(Self { path })
+        #[cfg(target_os = "macos")]
+        let created = {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new().mode(0o700).create(&path)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let created = fs::create_dir(&path);
+        created.map_err(|error| format!("create {}: {error}", path.display()))?;
+        Ok(Self {
+            path,
+            #[cfg(target_os = "macos")]
+            keep: std::cell::Cell::new(false),
+        })
     }
 
     fn path(&self) -> &Path {
@@ -855,6 +826,10 @@ impl TempDir {
 
 impl Drop for TempDir {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.keep.get() {
+            return;
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
@@ -872,19 +847,11 @@ fn run_checked(program: &str, args: &[&str]) -> Result<Output, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn run_checked_stdout(program: &str, args: &[&str]) -> Result<String, String> {
     let output = run_checked(program, args)?;
     String::from_utf8(output.stdout)
         .map_err(|error| format!("{program} output is not UTF-8: {error}"))
-}
-
-fn run_checked_with_input(program: &str, args: &[&str], input: &[u8]) -> Result<Output, String> {
-    let output = run_command_with_input(program, args, Some(input))?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(command_failure(program, &output))
-    }
 }
 
 fn command_failure(program: &str, output: &Output) -> String {
@@ -946,12 +913,16 @@ fn run_command_with_input(
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use serde::{Deserialize, Serialize};
     use system_configuration::core_foundation::{
-        array::CFArray,
-        base::{CFType, CFTypeRef, TCFType},
+        array::{CFArray, CFArrayRef},
+        base::{Boolean, CFAllocatorRef, CFType, CFTypeRef, TCFType},
         boolean::CFBoolean,
-        dictionary::{CFDictionary, CFDictionaryRef},
-        number::CFNumber,
+        data::{CFData, CFDataRef},
+        dictionary::{
+            CFDictionary, CFDictionaryCreateMutableCopy, CFDictionaryRef, CFMutableDictionary,
+        },
+        number::{CFNumber, CFNumberIsFloatType},
         string::{CFString, CFStringRef},
     };
     use system_configuration::{
@@ -959,18 +930,30 @@ mod macos {
         preferences::SCPreferences,
         sys::{
             network_configuration::SCNetworkServiceGetName,
-            preferences::{SCPreferencesGetValue, SCPreferencesSynchronize},
+            preferences::{
+                SCPreferencesApplyChanges, SCPreferencesCommitChanges, SCPreferencesCreate,
+                SCPreferencesGetValue, SCPreferencesLock, SCPreferencesRef, SCPreferencesUnlock,
+            },
             schema_definitions::{
-                kSCEntNetProxies, kSCPrefNetworkServices, kSCPropNetProxiesExceptionsList,
-                kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSPort,
-                kSCPropNetProxiesHTTPSProxy,
+                kSCEntNetProxies, kSCPrefNetworkServices, kSCPropNetProxiesHTTPSProxy,
             },
         },
     };
 
     use super::*;
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    // Public SDK functions not bound by system-configuration 0.7.
+    unsafe extern "C" {
+        fn SCPreferencesPathSetValue(
+            prefs: SCPreferencesRef,
+            path: CFStringRef,
+            value: CFDictionaryRef,
+        ) -> Boolean;
+        fn SCPreferencesPathRemoveValue(prefs: SCPreferencesRef, path: CFStringRef) -> Boolean;
+        fn SCError() -> i32;
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
     enum MacProxyValue {
         Absent,
         String(String),
@@ -979,8 +962,18 @@ mod macos {
         StringArray(Vec<String>),
     }
 
-    type ServiceProxies = (String, bool, Option<CFDictionary<CFString, CFType>>);
+    type ProxyDict = CFDictionary<CFString, CFType>;
+    const PROXY_KEYS: [&str; 5] = [
+        "HTTPSEnable",
+        "HTTPSProxy",
+        "HTTPSPort",
+        "HTTPSProxyAuthenticated",
+        "ExceptionsList",
+    ];
+    const MAX_PROXY_SNAPSHOT_BYTES: usize = 4096;
 
+    #[derive(PartialEq, Eq, Deserialize, Serialize)]
+    #[serde(deny_unknown_fields)]
     pub(super) struct MacProxyState {
         service: String,
         service_id: String,
@@ -993,17 +986,24 @@ mod macos {
     }
 
     impl MacProxyState {
-        pub(super) fn service(&self) -> &str {
-            &self.service
+        fn values(&self) -> [&MacProxyValue; 5] {
+            [
+                &self.https_enable,
+                &self.https_host,
+                &self.https_port,
+                &self.https_authenticated,
+                &self.exceptions,
+            ]
         }
 
-        fn same_proxy_state(&self, other: &Self) -> bool {
-            self.proxies_present == other.proxies_present
-                && self.https_enable == other.https_enable
-                && self.https_host == other.https_host
-                && self.https_port == other.https_port
-                && self.https_authenticated == other.https_authenticated
-                && self.exceptions == other.exceptions
+        pub(super) fn check_service_identity(&self) -> Result<(), String> {
+            if service_id_for_name(&open_preferences()?, &self.service)? != self.service_id {
+                return Err(
+                    "the active service name no longer identifies the snapshotted service"
+                        .to_owned(),
+                );
+            }
+            Ok(())
         }
     }
 
@@ -1016,65 +1016,76 @@ mod macos {
             }
         }
 
-        fn scutil_lines(&self, key: &str) -> Result<String, String> {
-            let mut lines = String::new();
+        fn as_cf_value(&self) -> Option<CFType> {
             match self {
-                Self::Absent => {}
-                Self::String(value) => {
-                    lines.push_str(&format!("d.add {key} - {}\n", scutil_quote(value)?));
-                }
-                Self::Integer(value) => {
-                    lines.push_str(&format!("d.add {key} # {value}\n"));
-                }
-                Self::Boolean(value) => {
-                    lines.push_str(&format!("d.add {key} ? {value}\n"));
-                }
-                Self::StringArray(values) => {
-                    lines.push_str(&format!("d.add {key} *"));
-                    for value in values {
-                        lines.push(' ');
-                        lines.push_str(&scutil_quote(value)?);
-                    }
-                    lines.push('\n');
-                }
+                Self::Absent => None,
+                Self::String(value) => Some(CFString::new(value).as_CFType()),
+                Self::Integer(value) => Some(CFNumber::from(*value).as_CFType()),
+                Self::Boolean(value) => Some(CFBoolean::from(*value).as_CFType()),
+                Self::StringArray(values) => Some(
+                    CFArray::from_CFTypes(
+                        &values
+                            .iter()
+                            .map(|value| CFString::new(value))
+                            .collect::<Vec<_>>(),
+                    )
+                    .as_CFType(),
+                ),
             }
-            Ok(lines)
         }
     }
 
     pub(super) fn snapshot() -> Result<MacProxyState, String> {
+        require_hosted_opt_in()?;
         let service = active_service()?;
-        snapshot_service(&service)
-    }
-
-    fn snapshot_service(service: &str) -> Result<MacProxyState, String> {
-        let (service_id, proxies_present, proxies) = read_service_proxies(service)?;
+        let preferences = open_preferences()?;
+        let service_id = service_id_for_name(&preferences, &service)?;
+        let proxies = read_service_proxies(&preferences, &service_id)?;
         if let Some(proxies) = &proxies {
             refuse_unsafe_auth(proxies)?;
         }
-        let https_enable = read_value(proxies.as_ref(), unsafe { kSCPropNetProxiesHTTPSEnable })?;
-        let https_host = read_value(proxies.as_ref(), unsafe { kSCPropNetProxiesHTTPSProxy })?;
-        let https_port = read_value(proxies.as_ref(), unsafe { kSCPropNetProxiesHTTPSPort })?;
-        let https_authenticated = read_named_value(proxies.as_ref(), "HTTPSProxyAuthenticated")?;
-        let exceptions = read_value(proxies.as_ref(), unsafe { kSCPropNetProxiesExceptionsList })?;
+        let state = snapshot_values(&service, &service_id, proxies.as_ref())?;
+        run_proxy_helper(&state, "preflight")?;
+        Ok(state)
+    }
+
+    fn snapshot_values(
+        service: &str,
+        service_id: &str,
+        proxies: Option<&ProxyDict>,
+    ) -> Result<MacProxyState, String> {
+        let [enable, host, port, auth, exceptions] = PROXY_KEYS;
         Ok(MacProxyState {
             service: service.to_owned(),
-            service_id,
-            proxies_present,
-            https_enable,
-            https_host,
-            https_port,
-            https_authenticated,
-            exceptions,
+            service_id: service_id.to_owned(),
+            proxies_present: proxies.is_some(),
+            https_enable: read_named_value(proxies, enable)?,
+            https_host: read_named_value(proxies, host)?,
+            https_port: read_named_value(proxies, port)?,
+            https_authenticated: read_named_value(proxies, auth)?,
+            exceptions: read_named_value(proxies, exceptions)?,
         })
     }
 
-    fn read_service_proxies(service: &str) -> Result<ServiceProxies, String> {
-        let preferences = SCPreferences::default(&CFString::new("alloto-native-platform-test"));
-        unsafe {
-            SCPreferencesSynchronize(preferences.as_concrete_TypeRef());
+    fn open_preferences() -> Result<SCPreferences, String> {
+        let name = CFString::new("alloto-native-platform-test");
+        let raw = unsafe {
+            SCPreferencesCreate(
+                std::ptr::null(),
+                name.as_concrete_TypeRef(),
+                std::ptr::null(),
+            )
+        };
+        if raw.is_null() {
+            return Err(sc_error("open SCPreferences"));
         }
-        let service_id = service_id_for_name(&preferences, service)?;
+        Ok(unsafe { SCPreferences::wrap_under_create_rule(raw) })
+    }
+
+    fn read_service_proxies(
+        preferences: &SCPreferences,
+        service_id: &str,
+    ) -> Result<Option<ProxyDict>, String> {
         let services_ref = unsafe {
             SCPreferencesGetValue(preferences.as_concrete_TypeRef(), kSCPrefNetworkServices)
         };
@@ -1082,19 +1093,19 @@ mod macos {
             return Err("SystemConfiguration NetworkServices preferences are absent".to_owned());
         }
         let services = wrap_dictionary(services_ref as CFDictionaryRef)?;
-        let service_key = CFString::new(&service_id);
+        let service_key = CFString::new(service_id);
         let Some(service_value) = services.find(service_key.as_concrete_TypeRef()) else {
-            return Ok((service_id, false, None));
+            return Err("the snapshotted network service is absent".to_owned());
         };
         let service_dict = wrap_dictionary(service_value.as_CFTypeRef() as CFDictionaryRef)?;
         let Some(proxies_value) = service_dict.find(unsafe { kSCEntNetProxies }) else {
-            return Ok((service_id, false, None));
+            return Ok(None);
         };
-        let proxies = wrap_dictionary(proxies_value.as_CFTypeRef() as CFDictionaryRef)?;
-        Ok((service_id, true, Some(proxies)))
+        wrap_dictionary(proxies_value.as_CFTypeRef() as CFDictionaryRef).map(Some)
     }
 
     fn service_id_for_name(preferences: &SCPreferences, wanted: &str) -> Result<String, String> {
+        let mut matches = None;
         for service in SCNetworkService::get_services(preferences).iter() {
             let name_ref = unsafe { SCNetworkServiceGetName(service.as_concrete_TypeRef()) };
             if name_ref.is_null() {
@@ -1102,15 +1113,20 @@ mod macos {
             }
             let name = unsafe { CFString::wrap_under_get_rule(name_ref) };
             if name == wanted {
-                return service
-                    .id()
-                    .map(|id| id.to_string())
-                    .ok_or_else(|| format!("network service {wanted} has no service ID"));
+                if matches.is_some() {
+                    return Err("the network service name is ambiguous".to_owned());
+                }
+                matches = Some(
+                    service
+                        .id()
+                        .map(|id| id.to_string())
+                        .ok_or_else(|| format!("network service {wanted} has no service ID"))?,
+                );
             }
         }
-        Err(format!(
-            "could not find network service {wanted} in SystemConfiguration"
-        ))
+        matches.ok_or_else(|| {
+            format!("could not find network service {wanted} in SystemConfiguration")
+        })
     }
 
     fn wrap_dictionary(
@@ -1145,9 +1161,12 @@ mod macos {
             return Ok(MacProxyValue::Absent);
         };
         if let Some(value) = value.downcast::<CFString>() {
-            return Ok(MacProxyValue::String(value.to_string()));
+            return checked_cf_string(&value).map(MacProxyValue::String);
         }
         if let Some(value) = value.downcast::<CFNumber>() {
+            if unsafe { CFNumberIsFloatType(value.as_concrete_TypeRef()) } != 0 {
+                return Err("proxy preference number is not an integer".to_owned());
+            }
             return value
                 .to_i64()
                 .map(MacProxyValue::Integer)
@@ -1163,11 +1182,19 @@ mod macos {
                 let Some(value) = value.downcast::<CFString>() else {
                     return Err("proxy exception list contains a non-string value".to_owned());
                 };
-                result.push(value.to_string());
+                result.push(checked_cf_string(&value)?);
             }
             return Ok(MacProxyValue::StringArray(result));
         }
         Err("proxy preference has an unsupported native type".to_owned())
+    }
+
+    fn checked_cf_string(value: &CFString) -> Result<String, String> {
+        let string = value.to_string();
+        if CFString::new(&string) != *value {
+            return Err("proxy preference string cannot round-trip as UTF-8".to_owned());
+        }
+        Ok(string)
     }
 
     fn refuse_unsafe_auth(proxies: &CFDictionary<CFString, CFType>) -> Result<(), String> {
@@ -1182,9 +1209,9 @@ mod macos {
                 .iter()
                 .any(|needle| key.contains(needle))
             {
-                return Err(format!(
-                    "refusing to replace proxy settings containing credential key {key}"
-                ));
+                return Err(
+                    "refusing to replace proxy settings containing a credential key".to_owned(),
+                );
             }
         }
 
@@ -1261,7 +1288,8 @@ mod macos {
         ))
     }
 
-    pub(super) fn set(service: &str, port: u16, bypass: &[&str]) -> Result<(), String> {
+    pub(super) fn set(original: &MacProxyState, port: u16, bypass: &[&str]) -> Result<(), String> {
+        let service = original.service.as_str();
         sudo_networksetup(&[
             "-setsecurewebproxy",
             service,
@@ -1270,7 +1298,11 @@ mod macos {
         ])?;
         sudo_networksetup(&["-setsecurewebproxystate", service, "on"])?;
         set_bypass(service, bypass)?;
-        let state = snapshot_service(service)?;
+        let proxies = read_service_proxies(&open_preferences()?, &original.service_id)?;
+        if let Some(proxies) = &proxies {
+            refuse_unsafe_auth(proxies)?;
+        }
+        let state = snapshot_values(service, &original.service_id, proxies.as_ref())?;
         if !state.https_enable.is_enabled()
             || state.https_host != MacProxyValue::String("127.0.0.1".to_owned())
             || state.https_port != MacProxyValue::Integer(i64::from(port))
@@ -1295,257 +1327,467 @@ mod macos {
     }
 
     pub(super) fn restore(state: &MacProxyState) -> Result<(), String> {
-        let current_present = read_service_proxies(&state.service)?.1;
-        if state.proxies_present && !current_present {
-            return Err(
-                "the original SystemConfiguration Proxies dictionary disappeared before rollback"
-                    .to_owned(),
-            );
+        run_proxy_helper(state, "restore")
+    }
+
+    pub(super) fn prepare_to_set(state: &MacProxyState) -> Result<(), String> {
+        // Proxies protocol creation can seed defaults such as FTPPassive. Start
+        // with an empty entity when absent so networksetup only adds test keys.
+        if state.proxies_present {
+            Ok(())
+        } else {
+            run_proxy_helper(state, "prepare")
         }
-        if state.proxies_present || current_present {
-            let script = rollback_script(state)?;
-            let output =
-                run_checked_with_input("sudo", &["-n", "scutil", "--prefs"], script.as_bytes())?;
-            let reported = String::from_utf8_lossy(&output.stdout);
-            if !reported.trim().is_empty() {
-                return Err(format!(
-                    "scutil --prefs reported an error: {}",
-                    reported.trim()
-                ));
+    }
+
+    fn proxy_path(id: &str) -> Result<CFString, String> {
+        if id.is_empty() || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+            return Err("refusing an unsafe SystemConfiguration service ID".to_owned());
+        }
+        Ok(CFString::new(&format!("/NetworkServices/{id}/Proxies")))
+    }
+
+    fn restored_proxies(
+        state: &MacProxyState,
+        current: Option<&ProxyDict>,
+    ) -> Result<Option<ProxyDict>, String> {
+        let mut patched = match current {
+            Some(current) => {
+                // Copy opaque unrelated values in place; do not decode or serialize them.
+                let raw = unsafe {
+                    CFDictionaryCreateMutableCopy(
+                        std::ptr::null(),
+                        0,
+                        current.as_concrete_TypeRef(),
+                    )
+                };
+                if raw.is_null() {
+                    return Err("could not copy the Proxies dictionary".to_owned());
+                }
+                unsafe { CFMutableDictionary::wrap_under_create_rule(raw) }
+            }
+            None => CFMutableDictionary::new(),
+        };
+        for (key, value) in PROXY_KEYS.into_iter().zip(state.values()) {
+            let key = CFString::new(key);
+            match value.as_cf_value() {
+                Some(value) => patched.set(key, value),
+                None => patched.remove(key),
             }
         }
-        let observed = snapshot_service(&state.service)?;
-        if !observed.same_proxy_state(state) {
-            return Err(format!(
-                "could not restore the prior typed HTTPS proxy state on {}",
-                state.service
-            ));
+        // If unrelated keys have appeared since a missing Proxies snapshot, keep
+        // them. The fresh exact-state check reports the conflict, not success.
+        Ok((state.proxies_present || !patched.is_empty()).then(|| patched.to_immutable()))
+    }
+
+    const PROXY_HELPER_TEST: &str =
+        "proxy_tests::native_platform_tests::macos::proxy_rollback_child";
+    const PROXY_HELPER_OK: &str = "ALLOTO_NATIVE_MAC_PROXY_HELPER_OK";
+
+    fn run_proxy_helper(state: &MacProxyState, mode: &str) -> Result<(), String> {
+        require_hosted_opt_in()?;
+        let input =
+            serde_json::to_vec(state).map_err(|_| "could not encode proxy snapshot".to_owned())?;
+        if input.len() > MAX_PROXY_SNAPSHOT_BYTES {
+            return Err("proxy snapshot exceeds the in-memory helper limit".to_owned());
+        }
+        let executable = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
+        let executable = executable
+            .to_str()
+            .ok_or("test executable path is not UTF-8")?;
+        // Forward only the opt-in and helper mode across sudo's environment reset.
+        let marker = format!("{MAC_PROXY_HELPER_ENV}={mode}");
+        let output = run_command_with_input(
+            "/usr/bin/sudo",
+            &[
+                "-n",
+                "/usr/bin/env",
+                "GITHUB_ACTIONS=true",
+                "RUNNER_ENVIRONMENT=github-hosted",
+                "ALLOTO_NATIVE_PLATFORM_TEST=1",
+                &marker,
+                executable,
+                "--exact",
+                PROXY_HELPER_TEST,
+                "--nocapture",
+                "--test-threads=1",
+            ],
+            Some(&input),
+        )?;
+        if !output.status.success()
+            || !String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .any(|line| line.contains(PROXY_HELPER_OK))
+        {
+            return Err(command_failure("macOS proxy rollback helper", &output));
         }
         Ok(())
     }
 
-    fn rollback_script(state: &MacProxyState) -> Result<String, String> {
-        if state.service_id.is_empty()
-            || state
-                .service_id
-                .chars()
-                .any(|c| !c.is_ascii_hexdigit() && c != '-')
-        {
-            return Err("refusing an unsafe SystemConfiguration service ID".to_owned());
-        }
-        let path = format!("/NetworkServices/{}/Proxies", state.service_id);
-        let mut script = String::from("lock\n");
-        if state.proxies_present {
-            script.push_str(&format!("get {path}\n"));
-            for (key, value) in [
-                ("HTTPSEnable", &state.https_enable),
-                ("HTTPSProxy", &state.https_host),
-                ("HTTPSPort", &state.https_port),
-                ("HTTPSProxyAuthenticated", &state.https_authenticated),
-                ("ExceptionsList", &state.exceptions),
-            ] {
-                script.push_str(&format!("d.remove {key}\n"));
-                script.push_str(&value.scutil_lines(key)?);
-            }
-            script.push_str(&format!("set {path}\n"));
-        } else {
-            script.push_str(&format!("remove {path}\n"));
-        }
-        script.push_str("commit\napply\nunlock\nquit\n");
-        Ok(script)
+    #[test]
+    fn proxy_rollback_child() {
+        let Some(mode) = env::var_os(MAC_PROXY_HELPER_ENV) else {
+            return;
+        };
+        require_hosted_opt_in().unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            unsafe { libc::geteuid() },
+            0,
+            "proxy rollback helper requires sudo"
+        );
+        let mode = mode.to_str().unwrap_or_default();
+        assert!(
+            matches!(mode, "preflight" | "prepare" | "restore"),
+            "invalid proxy helper mode"
+        );
+        let mut input = Vec::new();
+        io::stdin()
+            .take((MAX_PROXY_SNAPSHOT_BYTES + 1) as u64)
+            .read_to_end(&mut input)
+            .expect("read proxy snapshot");
+        assert!(
+            input.len() <= MAX_PROXY_SNAPSHOT_BYTES,
+            "oversized proxy snapshot"
+        );
+        let state: MacProxyState =
+            serde_json::from_slice(&input).unwrap_or_else(|_| panic!("invalid proxy snapshot"));
+        change_preferences(&state, mode).unwrap_or_else(|error| panic!("{error}"));
+        println!("{PROXY_HELPER_OK}");
     }
 
-    fn scutil_quote(value: &str) -> Result<String, String> {
-        if value
-            .chars()
-            .any(|c| c == '"' || c == '\\' || c.is_control())
-        {
-            return Err("refusing a proxy value that cannot round-trip through scutil".to_owned());
+    fn sc_error(operation: &str) -> String {
+        format!("{operation} failed (SCError {})", unsafe { SCError() })
+    }
+
+    fn change_preferences(state: &MacProxyState, mode: &str) -> Result<(), String> {
+        require_hosted_opt_in()?;
+        let path = proxy_path(&state.service_id)?;
+        let prefs = open_preferences()?;
+        let raw = prefs.as_concrete_TypeRef();
+        if unsafe { SCPreferencesLock(raw, 0) } == 0 {
+            return Err(sc_error("lock SCPreferences"));
         }
-        Ok(format!("\"{value}\""))
+        let operation = (|| {
+            let current = read_service_proxies(&prefs, &state.service_id)?;
+            let expected = if mode == "restore" {
+                restored_proxies(state, current.as_ref())?
+            } else {
+                if let Some(current) = &current {
+                    refuse_unsafe_auth(current)?;
+                }
+                let roundtrip = restored_proxies(state, current.as_ref())?;
+                if snapshot_values(&state.service, &state.service_id, current.as_ref())? != *state
+                    || snapshot_values(&state.service, &state.service_id, roundtrip.as_ref())?
+                        != *state
+                {
+                    return Err(
+                        "proxy settings changed or cannot round-trip before mutation".to_owned(),
+                    );
+                }
+                if mode == "preflight" {
+                    return Ok(());
+                }
+                if state.proxies_present {
+                    return Err(
+                        "refusing to prepare over an existing Proxies dictionary".to_owned()
+                    );
+                }
+                Some(CFDictionary::from_CFType_pairs(&[]))
+            };
+            if current.is_some() || expected.is_some() {
+                let changed = unsafe {
+                    match &expected {
+                        Some(dict) => SCPreferencesPathSetValue(
+                            raw,
+                            path.as_concrete_TypeRef(),
+                            dict.as_concrete_TypeRef(),
+                        ),
+                        None => SCPreferencesPathRemoveValue(raw, path.as_concrete_TypeRef()),
+                    }
+                };
+                if changed == 0 || unsafe { SCPreferencesCommitChanges(raw) } == 0 {
+                    return Err(sc_error("commit single-service Proxies change"));
+                }
+            }
+            // Even if a previous attempt committed, retry an apply that failed.
+            if unsafe { SCPreferencesApplyChanges(raw) } == 0 {
+                return Err(sc_error("apply single-service Proxies change"));
+            }
+            let observed = read_service_proxies(&open_preferences()?, &state.service_id)?;
+            let verified = if mode == "prepare" {
+                observed.as_ref().is_some_and(ProxyDict::is_empty)
+            } else {
+                snapshot_values(&state.service, &state.service_id, observed.as_ref())? == *state
+            };
+            if !verified {
+                return Err(
+                    "could not verify the exact SystemConfiguration Proxies state".to_owned(),
+                );
+            }
+            Ok(())
+        })();
+        let unlock = if unsafe { SCPreferencesUnlock(raw) } == 0 {
+            Err(sc_error("unlock SCPreferences"))
+        } else {
+            Ok(())
+        };
+        match (operation, unlock) {
+            (Err(error), unlock) => Err(combine_rollback(error, unlock)),
+            (Ok(()), unlock) => unlock,
+        }
     }
 
     fn sudo_networksetup(args: &[&str]) -> Result<(), String> {
+        require_hosted_opt_in()?;
         let mut command = vec!["-n", "networksetup"];
         command.extend_from_slice(args);
         run_checked("sudo", &command).map(|_| ())
     }
 
-    pub(super) struct MacTrustState {
-        keychain: PathBuf,
-        prior_search: Vec<String>,
-        cert_file: PathBuf,
-        installed: bool,
-        keychain_created: bool,
-        search_list_modified: bool,
-        armed: bool,
-        cleaned: bool,
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecCertificateCreateWithData(allocator: CFAllocatorRef, data: CFDataRef) -> CFTypeRef;
+        fn SecTrustSettingsCopyTrustSettings(
+            cert: CFTypeRef,
+            domain: u32,
+            settings: *mut CFArrayRef,
+        ) -> i32;
     }
 
-    impl Drop for MacTrustState {
-        fn drop(&mut self) {
-            if self.armed
-                && !self.cleaned
-                && let Err(error) = cleanup_installed_trust(self)
-            {
-                eprintln!("native trust cleanup failed during drop: {error}");
-            }
-        }
-    }
-
-    pub(super) fn install_trust(ca_der: &[u8], temp: &TempDir) -> Result<MacTrustState, String> {
-        let keychain = temp.path().join("native-trust.keychain-db");
-        let cert_file = temp.path().join("native-ca.der");
-        fs::write(&cert_file, ca_der)
-            .map_err(|error| format!("write {}: {error}", cert_file.display()))?;
-        let prior_search = read_search_list()?;
-        let keychain_password = format!(
-            "alloto-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|error| format!("system clock: {error}"))?
-                .as_nanos()
-        );
-
-        // Arm rollback before the first mutation. Each flag is set before its
-        // command so a command that partially succeeds still gets cleaned up.
-        let mut state = MacTrustState {
-            keychain,
-            prior_search,
-            cert_file,
-            installed: false,
-            keychain_created: false,
-            search_list_modified: false,
-            armed: true,
-            cleaned: false,
+    fn admin_trust_present(cert: &CFType) -> Result<bool, String> {
+        const ADMIN_DOMAIN: u32 = 1; // kSecTrustSettingsDomainAdmin
+        let mut settings = std::ptr::null();
+        // The API keys the lookup by the supplied DER certificate, not by a
+        // keychain search. Even an empty settings array is a present record.
+        let status = unsafe {
+            SecTrustSettingsCopyTrustSettings(cert.as_CFTypeRef(), ADMIN_DOMAIN, &mut settings)
         };
-        let keychain_path = state.keychain.to_string_lossy().into_owned();
-        let cert_path = state.cert_file.to_string_lossy().into_owned();
+        let returned_settings = (!settings.is_null())
+            .then(|| unsafe { CFArray::<CFType>::wrap_under_create_rule(settings) });
+        admin_trust_lookup_status(status, returned_settings.is_some())
+    }
 
-        let result = (|| -> Result<(), String> {
-            state.keychain_created = true;
-            run_checked(
-                "security",
-                &["create-keychain", "-p", &keychain_password, &keychain_path],
-            )?;
-            run_checked(
-                "security",
-                &["set-keychain-settings", "-lut", "3600", &keychain_path],
-            )?;
-            run_checked(
-                "security",
-                &["unlock-keychain", "-p", &keychain_password, &keychain_path],
-            )?;
-
-            state.search_list_modified = true;
-            set_search_list(&keychain_path, &state.prior_search)?;
-            let current_search = read_search_list()?;
-            if !current_search
-                .iter()
-                .any(|keychain| keychain == &keychain_path)
-            {
-                return Err("the temporary keychain is not in the user search list".to_owned());
-            }
-
-            state.installed = true;
-            run_checked(
-                "sudo",
-                &[
-                    "-n",
-                    "security",
-                    "add-trusted-cert",
-                    "-d",
-                    "-r",
-                    "trustRoot",
-                    "-k",
-                    &keychain_path,
-                    &cert_path,
-                ],
-            )?;
-            if !keychain_contains_cert(&state)? {
-                return Err("the temporary keychain did not contain the test CA".to_owned());
-            }
-            Ok(())
-        })();
-
-        match result {
-            Ok(()) => Ok(state),
-            Err(error) => Err(combine_rollback(
-                format!("temporary admin-trust install failed: {error}"),
-                cleanup_installed_trust(&mut state),
+    fn admin_trust_lookup_status(status: i32, has_settings: bool) -> Result<bool, String> {
+        const ITEM_NOT_FOUND: i32 = -25300; // errSecItemNotFound (SecTrustSettings.h)
+        match (status, has_settings) {
+            (0, true) => Ok(true),
+            (ITEM_NOT_FOUND, false) => Ok(false),
+            _ => Err(format!(
+                "could not look up the exact Admin trust setting (OSStatus {status})"
             )),
         }
     }
 
-    pub(super) fn remove_trust(state: &mut MacTrustState) -> Result<(), String> {
-        if !state.installed {
-            return Ok(());
-        }
-        let cert_path = state.cert_file.to_string_lossy().into_owned();
-        run_checked(
-            "sudo",
-            &["-n", "security", "remove-trusted-cert", "-d", &cert_path],
-        )?;
-        state.installed = false;
-        Ok(())
+    pub(super) struct MacTrustState {
+        temp: Rc<TempDir>,
+        keychain: PathBuf,
+        prior_search: Vec<String>,
+        cert_file: PathBuf,
+        cert: CFType,
+        trust_may_exist: bool,
+        keychain_created: bool,
+        search_list_modified: bool,
     }
 
-    pub(super) fn cleanup_installed_trust(state: &mut MacTrustState) -> Result<(), String> {
-        let keychain_path = state.keychain.to_string_lossy().into_owned();
-        let mut errors = Vec::new();
+    impl Drop for MacTrustState {
+        fn drop(&mut self) {
+            if let Err(error) = self.cleanup() {
+                self.temp.keep.set(true);
+                eprintln!(
+                    "native trust cleanup failed during drop; retained {}: {error}",
+                    self.temp.path().display()
+                );
+            }
+        }
+    }
 
-        if state.installed {
-            match keychain_contains_cert(state) {
-                Ok(true) => {
-                    if let Err(error) = remove_trust(state) {
-                        errors.push(error);
-                    }
+    impl MacTrustState {
+        pub(super) fn install(ca_der: &[u8], temp: &Rc<TempDir>) -> Result<Self, String> {
+            require_hosted_opt_in()?;
+            let der = CFData::from_buffer(ca_der);
+            let cert = unsafe {
+                SecCertificateCreateWithData(std::ptr::null(), der.as_concrete_TypeRef())
+            };
+            if cert.is_null() {
+                return Err("Security could not decode the fixture certificate".to_owned());
+            }
+            let cert = unsafe { CFType::wrap_under_create_rule(cert) };
+            if admin_trust_present(&cert)? {
+                return Err(
+                    "refusing to replace a preexisting Admin trust record for the fixture CA"
+                        .to_owned(),
+                );
+            }
+            let keychain = temp.path().join("native-trust.keychain-db");
+            let cert_file = temp.path().join("native-ca.der");
+            fs::write(&cert_file, ca_der)
+                .map_err(|error| format!("write {}: {error}", cert_file.display()))?;
+            let prior_search = read_search_list()?;
+            let keychain_password = format!(
+                "alloto-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_err(|error| format!("system clock: {error}"))?
+                    .as_nanos()
+            );
+
+            // Arm rollback before the first mutation. Each flag is set before its
+            // command so a command that partially succeeds still gets cleaned up.
+            let mut state = MacTrustState {
+                temp: Rc::clone(temp),
+                keychain,
+                prior_search,
+                cert_file,
+                cert,
+                trust_may_exist: false,
+                keychain_created: false,
+                search_list_modified: false,
+            };
+            let keychain_path = state.keychain.to_string_lossy().into_owned();
+            let cert_path = state.cert_file.to_string_lossy().into_owned();
+
+            let result = (|| -> Result<(), String> {
+                state.keychain_created = true;
+                state.search_list_modified = true;
+                run_checked(
+                    "security",
+                    &["create-keychain", "-p", &keychain_password, &keychain_path],
+                )?;
+                run_checked(
+                    "security",
+                    &["set-keychain-settings", "-lut", "3600", &keychain_path],
+                )?;
+                run_checked(
+                    "security",
+                    &["unlock-keychain", "-p", &keychain_password, &keychain_path],
+                )?;
+
+                set_search_list(&keychain_path, &state.prior_search)?;
+                let current_search = read_search_list()?;
+                if !current_search
+                    .iter()
+                    .any(|keychain| keychain == &keychain_path)
+                {
+                    return Err("the temporary keychain is not in the user search list".to_owned());
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    errors.push(format!("could not inspect the temporary keychain: {error}"));
-                    if let Err(error) = remove_trust(state) {
-                        errors.push(error);
-                    }
+
+                state.trust_may_exist = true;
+                run_checked(
+                    "sudo",
+                    &[
+                        "-n",
+                        "security",
+                        "add-trusted-cert",
+                        "-d",
+                        "-r",
+                        "trustRoot",
+                        "-k",
+                        &keychain_path,
+                        &cert_path,
+                    ],
+                )?;
+                if !admin_trust_present(&state.cert)? {
+                    return Err("the Admin trust domain did not contain the test CA".to_owned());
                 }
+                Ok(())
+            })();
+
+            match result {
+                Ok(()) => Ok(state),
+                Err(error) => Err(combine_rollback(
+                    format!("temporary admin-trust install failed: {error}"),
+                    state.cleanup(),
+                )),
             }
         }
 
-        if state.search_list_modified
-            && let Err(error) = set_search_list_exact(&state.prior_search)
-        {
-            errors.push(error);
-        }
-
-        if state.keychain_created
-            && state.keychain.exists()
-            && let Err(error) = run_checked(
-                "sudo",
-                &["-n", "security", "delete-keychain", &keychain_path],
-            )
-        {
-            errors.push(error);
-        }
-
-        state.cleaned = errors.is_empty();
-        if errors.is_empty() {
+        pub(super) fn remove(&mut self) -> Result<(), String> {
+            if !self.trust_may_exist {
+                return Ok(());
+            }
+            require_hosted_opt_in()?;
+            clear_admin_trust(
+                || admin_trust_present(&self.cert),
+                || {
+                    let cert_path = self
+                        .cert_file
+                        .to_str()
+                        .ok_or("fixture certificate path is not UTF-8")?;
+                    run_checked(
+                        "sudo",
+                        &["-n", "security", "remove-trusted-cert", "-d", cert_path],
+                    )
+                    .map(|_| ())
+                },
+            )?;
+            self.trust_may_exist = false;
             Ok(())
-        } else {
-            Err(errors.join("; "))
+        }
+
+        pub(super) fn cleanup(&mut self) -> Result<(), String> {
+            if !self.trust_may_exist && !self.search_list_modified && !self.keychain_created {
+                return Ok(());
+            }
+            require_hosted_opt_in()?;
+            let trust = self.remove();
+            let search = if self.search_list_modified {
+                set_search_list_exact(&self.prior_search)
+                    .map(|()| self.search_list_modified = false)
+            } else {
+                Ok(())
+            };
+            match (trust, search) {
+                (Err(error), search) => return Err(combine_rollback(error, search)),
+                (Ok(()), search) => search?,
+            }
+
+            if self.keychain_created {
+                let exists = || {
+                    self.keychain.try_exists().map_err(|error| {
+                        format!("could not inspect temporary keychain path: {error}")
+                    })
+                };
+                if exists()? {
+                    let keychain_path = self.keychain.to_string_lossy();
+                    run_checked(
+                        "sudo",
+                        &["-n", "security", "delete-keychain", &keychain_path],
+                    )?;
+                    if exists()? {
+                        return Err("the temporary keychain still exists after deletion".to_owned());
+                    }
+                }
+                self.keychain_created = false;
+            }
+            Ok(())
         }
     }
 
-    fn keychain_contains_cert(state: &MacTrustState) -> Result<bool, String> {
-        if !state.keychain.exists() {
-            return Ok(false);
+    fn clear_admin_trust(
+        mut lookup: impl FnMut() -> Result<bool, String>,
+        remove: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let initial = lookup();
+        if initial == Ok(false) {
+            return Ok(());
         }
-        let keychain_path = state.keychain.to_string_lossy().into_owned();
-        let output = run_checked_stdout(
-            "security",
-            &["find-certificate", "-a", "-p", &keychain_path],
-        )?;
-        Ok(output.contains("BEGIN CERTIFICATE"))
+        // Attempt exact removal even after an inconclusive lookup. Preserve all
+        // errors and leave cleanup armed unless the result is verified.
+        let removal = remove();
+        let verified = lookup().and_then(|present| {
+            if present {
+                Err("the fixture Admin trust record is still present".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        [initial.map(|_| ()), removal, verified]
+            .into_iter()
+            .fold(Ok(()), |result, next| match result {
+                Err(error) => Err(combine_rollback(error, next)),
+                Ok(()) => next,
+            })
     }
 
     fn combine_rollback(error: String, rollback: Result<(), String>) -> String {
@@ -1604,6 +1846,124 @@ mod macos {
     mod tests {
         use super::*;
 
+        #[test]
+        fn rollback_keeps_a_wildcard_as_an_array_element() {
+            let mut original = state();
+            original.https_host = MacProxyValue::Absent;
+            original.exceptions = MacProxyValue::StringArray(vec!["*".to_owned()]);
+            let current = CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::new("HTTPSProxy"),
+                    CFString::new("127.0.0.1").as_CFType(),
+                ),
+                (
+                    CFString::new("HTTPProxy"),
+                    CFString::new("unrelated.example").as_CFType(),
+                ),
+            ]);
+            let original: MacProxyState =
+                serde_json::from_slice(&serde_json::to_vec(&original).unwrap()).unwrap();
+            let restored = restored_proxies(&original, Some(&current))
+                .unwrap()
+                .unwrap();
+            let expected = CFDictionary::from_CFType_pairs(&[
+                (
+                    CFString::new("HTTPSEnable"),
+                    CFBoolean::true_value().as_CFType(),
+                ),
+                (
+                    CFString::new("HTTPProxy"),
+                    CFString::new("unrelated.example").as_CFType(),
+                ),
+                (CFString::new("HTTPSPort"), CFNumber::from(8080).as_CFType()),
+                (
+                    CFString::new("HTTPSProxyAuthenticated"),
+                    CFBoolean::false_value().as_CFType(),
+                ),
+                (
+                    CFString::new("ExceptionsList"),
+                    CFArray::from_CFTypes(&[CFString::new("*")]).as_CFType(),
+                ),
+            ]);
+            assert_eq!(restored.as_CFType(), expected.as_CFType());
+            assert_eq!(
+                read_named_value(Some(&restored), "HTTPSEnable").unwrap(),
+                MacProxyValue::Boolean(true)
+            );
+            assert_eq!(
+                read_named_value(Some(&restored), "HTTPSProxy").unwrap(),
+                MacProxyValue::Absent
+            );
+        }
+
+        #[test]
+        fn rollback_distinguishes_missing_proxies_from_an_empty_dictionary() {
+            let current = CFDictionary::from_CFType_pairs(&[(
+                CFString::new("ExceptionsList"),
+                CFArray::from_CFTypes(&[CFString::new("*")]).as_CFType(),
+            )]);
+            let absent = snapshot_values("Wi-Fi", "A1B2-C3D4", None).unwrap();
+            assert!(restored_proxies(&absent, Some(&current)).unwrap().is_none());
+            let empty = CFDictionary::from_CFType_pairs(&[]);
+            let original_empty = snapshot_values("Wi-Fi", "A1B2-C3D4", Some(&empty)).unwrap();
+            assert!(
+                restored_proxies(&original_empty, None)
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+            let unrelated = CFDictionary::from_CFType_pairs(&[(
+                CFString::new("FTPPassive"),
+                CFNumber::from(1).as_CFType(),
+            )]);
+            assert_eq!(
+                restored_proxies(&absent, Some(&unrelated))
+                    .unwrap()
+                    .unwrap()
+                    .as_CFType(),
+                unrelated.as_CFType()
+            );
+        }
+
+        #[test]
+        fn admin_trust_removal_requires_verified_absence() {
+            let present = std::cell::Cell::new(true);
+            let lookup = || Ok(present.get());
+            assert!(clear_admin_trust(lookup, || Ok(())).is_err());
+            clear_admin_trust(lookup, || {
+                present.set(false);
+                Ok(())
+            })
+            .unwrap();
+            clear_admin_trust(lookup, || panic!("already absent")).unwrap();
+
+            let mut observations = [
+                Err("initial lookup failed".to_owned()),
+                Err("verification failed".to_owned()),
+            ]
+            .into_iter();
+            let error = clear_admin_trust(
+                || observations.next().unwrap(),
+                || Err("removal failed".to_owned()),
+            )
+            .unwrap_err();
+            for expected in [
+                "initial lookup failed",
+                "removal failed",
+                "verification failed",
+            ] {
+                assert!(error.contains(expected));
+            }
+        }
+
+        #[test]
+        fn admin_trust_lookup_distinguishes_absence_and_failure() {
+            assert_eq!(admin_trust_lookup_status(-25300, false), Ok(false));
+            assert_eq!(admin_trust_lookup_status(0, true), Ok(true));
+            assert!(admin_trust_lookup_status(0, false).is_err());
+            assert!(admin_trust_lookup_status(-25291, false).is_err());
+        }
+
         fn state() -> MacProxyState {
             MacProxyState {
                 service: "Wi-Fi".to_owned(),
@@ -1615,24 +1975,6 @@ mod macos {
                 https_authenticated: MacProxyValue::Boolean(false),
                 exceptions: MacProxyValue::StringArray(Vec::new()),
             }
-        }
-
-        #[test]
-        fn rollback_script_preserves_absent_and_typed_values() {
-            let script = rollback_script(&state()).expect("rollback script");
-            assert!(script.contains("d.add HTTPSEnable ? true\n"));
-            assert!(script.contains("d.add HTTPSProxy - \"proxy.example\"\n"));
-            assert!(script.contains("d.add HTTPSPort # 8080\n"));
-            assert!(script.contains("d.add HTTPSProxyAuthenticated ? false\n"));
-            assert!(script.contains("d.add ExceptionsList *\n"));
-            assert!(script.contains("set /NetworkServices/A1B2-C3D4/Proxies\n"));
-            assert!(script.contains("commit\napply\nunlock\nquit\n"));
-
-            let mut absent = state();
-            absent.https_host = MacProxyValue::Absent;
-            let script = rollback_script(&absent).expect("rollback script");
-            assert!(script.contains("d.remove HTTPSProxy\n"));
-            assert!(!script.contains("d.add HTTPSProxy -"));
         }
 
         #[test]
@@ -1699,18 +2041,8 @@ mod macos {
         }
 
         #[test]
-        fn scutil_values_reject_unroundtrippable_input() {
-            assert!(scutil_quote("proxy.example").is_ok());
-            assert_eq!(scutil_quote("").expect("empty string"), "\"\"");
-            assert!(scutil_quote("bad\"value").is_err());
-            assert!(scutil_quote("bad\\value").is_err());
-        }
-
-        #[test]
         fn unsafe_service_id_is_rejected() {
-            let mut state = state();
-            state.service_id = "../../bad".to_owned();
-            assert!(rollback_script(&state).is_err());
+            assert!(proxy_path("../../bad").is_err());
         }
     }
 }
@@ -2206,6 +2538,15 @@ mod parser_tests {
         let mut missing = resolved_proxy(3128, "*");
         missing.https = None;
         assert!(validate_native_proxy(&missing, Phase::Untrusted, 3128).is_err());
+    }
+
+    #[test]
+    fn rejected_malformed_native_endpoint_never_echoes_userinfo() {
+        let mut resolved = resolved_proxy(3128, "*");
+        resolved.https.as_mut().unwrap().url =
+            "http://synthetic-user:synthetic-secret@[malformed".to_owned();
+        let error = validate_native_proxy(&resolved, Phase::Untrusted, 3128).unwrap_err();
+        assert!(!error.contains("synthetic-user") && !error.contains("synthetic-secret"));
     }
 
     #[cfg(target_os = "macos")]
