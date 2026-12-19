@@ -8,8 +8,9 @@
 //! * `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 //!   `ProxyEnable`/`ProxyServer`/`ProxyOverride` on Windows;
 //! * one temporary keychain and admin trust entry on macOS
-//!   (`sudo -n security add-trusted-cert -d`), or the CurrentUser Root store on
-//!   Windows (`certutil -user`, with exact presence checked through Crypt32).
+//!   (`sudo -n security add-trusted-cert -d`), or the LocalMachine Root store
+//!   on Windows (`certutil -f -addstore Root`, with exact presence checked
+//!   through Crypt32; removal names the fixture's actual serial).
 //!
 //! The macOS proxy values are snapshotted as typed SystemConfiguration
 //! preferences and rolled back through SCPreferences in a guarded `sudo -n`
@@ -181,6 +182,91 @@ fn is_proxy_credential_value_name(name: &str) -> bool {
             | "proxycredential"
             | "proxycredentials"
     )
+}
+
+#[cfg(any(windows, test))]
+const WINDOWS_TRUST_STORE: &str = "Root";
+
+/// The hosted Windows runner owns the machine Root store for this ephemeral
+/// fixture. Both command builders intentionally omit `-user`.
+#[cfg(any(windows, test))]
+fn windows_addstore_args(ca_path: &str) -> [&str; 4] {
+    ["-f", "-addstore", WINDOWS_TRUST_STORE, ca_path]
+}
+
+#[cfg(any(windows, test))]
+fn windows_delstore_args(serial: &str) -> [&str; 3] {
+    ["-delstore", WINDOWS_TRUST_STORE, serial]
+}
+
+/// Extract the certificate's actual serial number as certutil's contiguous
+/// hexadecimal identifier (big-endian DER integer bytes, no separators). The
+/// fixture serial is unique per generated CA key, so deletion names exactly one
+/// certificate instead of removing anything by subject or store-wide pattern.
+#[cfg(any(windows, test))]
+fn certificate_serial_hex(cert_der: &[u8]) -> Result<String, String> {
+    let (tag, certificate, _) = der_element(cert_der)?;
+    if tag != 0x30 {
+        return Err("certificate is not a DER sequence".to_owned());
+    }
+    let (tag, tbs, _) = der_element(certificate)?;
+    if tag != 0x30 {
+        return Err("certificate body is not a DER sequence".to_owned());
+    }
+    let (tag, value, after) = der_element(tbs)?;
+    let (tag, serial) = if tag == 0xa0 {
+        let (tag, value, _) = der_element(after)?;
+        (tag, value)
+    } else {
+        (tag, value)
+    };
+    if tag != 0x02 || serial.is_empty() {
+        return Err("certificate serial is not a DER integer".to_owned());
+    }
+    let serial = match serial {
+        [0, rest @ ..] if !rest.is_empty() => rest,
+        _ => serial,
+    };
+    Ok(serial.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Split one definite-length DER element. X.509 certificates are DER, so
+/// indefinite lengths and multi-gigabyte length fields are rejected rather than
+/// guessed at.
+#[cfg(any(windows, test))]
+fn der_element(input: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
+    let Some((&tag, rest)) = input.split_first() else {
+        return Err("truncated DER element".to_owned());
+    };
+    let Some((&first, rest)) = rest.split_first() else {
+        return Err("truncated DER length".to_owned());
+    };
+    let (length, header) = if first < 0x80 {
+        (first as usize, 0)
+    } else {
+        let count = (first & 0x7f) as usize;
+        if count == 0 || count > std::mem::size_of::<usize>() {
+            return Err("unsupported DER length".to_owned());
+        }
+        let Some(length_bytes) = rest.get(..count) else {
+            return Err("truncated DER length".to_owned());
+        };
+        let mut length = 0usize;
+        for byte in length_bytes {
+            length = length
+                .checked_mul(256)
+                .and_then(|length| length.checked_add(*byte as usize))
+                .ok_or_else(|| "DER length overflows".to_owned())?;
+        }
+        (length, count)
+    };
+    let content = rest
+        .get(header..)
+        .ok_or_else(|| "truncated DER length".to_owned())?;
+    if content.len() < length {
+        return Err("truncated DER content".to_owned());
+    }
+    Ok((tag, &content[..length], &content[length..]))
 }
 
 #[test]
@@ -448,14 +534,25 @@ fn run_hosted() -> Result<(), String> {
         #[cfg(windows)]
         {
             let trust = trust.as_mut().expect("trust installed");
-            trust.remove()?;
+            let removal = trust.remove();
             settle();
-            run_child_with_evidence(
+            // Run this phase even after a removal error or timeout. If the
+            // fixture is still trusted, its fresh rejection fails honestly
+            // instead of being masked by the cleanup outcome.
+            let post_delete = run_child_with_evidence(
                 &world,
                 Phase::PostDelete,
                 world.dl_addr.port(),
                 world.proxy_addr.port(),
-            )?;
+            );
+            match (removal, post_delete) {
+                (Ok(()), Ok(())) => {}
+                (Ok(()), Err(error)) => return Err(error),
+                (Err(error), Ok(())) => return Err(error),
+                (Err(removal), Err(post_delete)) => {
+                    return Err(format!("{removal}; {post_delete}"));
+                }
+            }
         }
         Ok(())
     })();
@@ -1353,6 +1450,14 @@ fn run_checked_stdout(program: &str, args: &[&str]) -> Result<String, String> {
         .map_err(|error| format!("{program} output is not UTF-8: {error}"))
 }
 
+/// A bounded command that exceeded its own deadline. Only cleanup uses this to
+/// downgrade a stalled `certutil -delstore` to a warning; the fresh post-delete
+/// rejection still decides whether the fixture lost native trust.
+#[cfg(any(windows, test))]
+fn is_command_timeout(error: &str) -> bool {
+    error.starts_with("certutil timed out after ")
+}
+
 fn command_failure(program: &str, output: &Output) -> String {
     if program == "certutil" {
         return format!(
@@ -1448,10 +1553,7 @@ fn certutil_diagnostic(stdout: &[u8], stderr: &[u8], truncated: bool) -> String 
 }
 
 fn push_observation(observations: &mut Vec<String>, observation: &str) {
-    if !observations
-        .iter()
-        .any(|seen| seen.as_str() == observation)
-    {
+    if !observations.iter().any(|seen| seen.as_str() == observation) {
         observations.push(observation.to_owned());
     }
 }
@@ -2940,7 +3042,7 @@ mod windows {
     use windows_sys::Win32::{
         Foundation::{CRYPT_E_NOT_FOUND, ERROR_NO_MORE_ITEMS},
         Security::Cryptography::{
-            CERT_FIND_HASH, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_CURRENT_USER,
+            CERT_FIND_HASH, CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_LOCAL_MACHINE,
             CRYPT_INTEGER_BLOB, CertCloseStore, CertFindCertificateInStore,
             CertFreeCertificateContext, CertOpenStore, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
         },
@@ -3181,8 +3283,10 @@ mod windows {
 
     pub(super) struct WinTrustState {
         thumbprint: String,
+        serial: String,
         sha1: [u8; 20],
         installed: bool,
+        removal_attempted: bool,
     }
 
     impl Drop for WinTrustState {
@@ -3204,6 +3308,7 @@ mod windows {
             .iter()
             .map(|byte| format!("{byte:02X}"))
             .collect::<String>();
+        let serial = certificate_serial_hex(ca_der)?;
         if certificate_present(&sha1)? {
             return Err(
                 "refusing to install a test root whose thumbprint already exists".to_owned(),
@@ -3217,17 +3322,19 @@ mod windows {
         // Arm cleanup before certutil can touch the store.
         let mut state = WinTrustState {
             thumbprint,
+            serial,
             sha1,
             installed: true,
+            removal_attempted: false,
         };
-        // Microsoft documents -f for scripted Root imports. Keep this import
-        // in CurrentUser and verify the exact fixture thumbprint independently.
+        // Microsoft documents -f for scripted Root imports. This is the
+        // disposable GitHub-hosted VM's LocalMachine store; verify the exact
+        // fixture thumbprint independently.
         eprintln!(
-            "installing fixture CA {} via certutil -f -user -addstore Root",
+            "installing fixture CA {} via certutil -f -addstore Root",
             state.thumbprint
         );
-        if let Err(error) = run_checked("certutil", &["-f", "-user", "-addstore", "Root", &ca_path])
-        {
+        if let Err(error) = run_checked("certutil", &windows_addstore_args(&ca_path)) {
             // The command may have installed the root and then stalled, or the
             // deadline may have fired during an authorization prompt. Ask the
             // exact store before rolling anything back and report the answer
@@ -3238,38 +3345,49 @@ mod windows {
                 Err(query) => format!("query failed ({query})"),
             };
             eprintln!(
-                "certutil import did not report success; fixture thumbprint in CurrentUser Root is {observed}"
+                "certutil import did not report success; fixture thumbprint in LocalMachine Root is {observed}"
             );
             return Err(combine_rollback(
-                format!("certutil -f -user -addstore Root failed: {error}"),
+                format!("certutil -f -addstore Root failed: {error}"),
                 remove_trust(&mut state),
             ));
         }
         match certificate_present(&state.sha1) {
             Ok(true) => Ok(state),
             Ok(false) => Err(combine_rollback(
-                "certutil did not add the test root to CurrentUser Root".to_owned(),
+                "certutil did not add the test root to LocalMachine Root".to_owned(),
                 remove_trust(&mut state),
             )),
             Err(error) => Err(combine_rollback(
-                format!("could not verify the test root in CurrentUser Root: {error}"),
+                format!("could not verify the test root in LocalMachine Root: {error}"),
                 remove_trust(&mut state),
             )),
         }
     }
 
     pub(super) fn remove_trust(state: &mut WinTrustState) -> Result<(), String> {
-        if !state.installed {
+        if !state.installed || state.removal_attempted {
             return Ok(());
         }
+        // One bounded attempt only: a timeout must not grow into an unbounded,
+        // repeated cleanup at the end of the job.
+        state.removal_attempted = true;
         if certificate_present(&state.sha1)? {
-            run_checked(
-                "certutil",
-                &["-user", "-delstore", "Root", state.thumbprint.as_str()],
-            )?;
+            if let Err(error) = run_checked("certutil", &windows_delstore_args(&state.serial)) {
+                if is_command_timeout(&error) {
+                    // The fresh post-delete rejection below is the real
+                    // assertion. Report the stalled cleanup and let that phase
+                    // decide whether the certificate is still trusted.
+                    eprintln!(
+                        "native Windows trust removal timed out; post-delete verification still runs: {error}"
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
         if certificate_present(&state.sha1)? {
-            return Err("certutil did not remove the test root from CurrentUser Root".to_owned());
+            return Err("certutil did not remove the test root from LocalMachine Root".to_owned());
         }
         state.installed = false;
         Ok(())
@@ -3289,7 +3407,7 @@ mod windows {
                 CERT_STORE_PROV_SYSTEM_W,
                 0,
                 0,
-                CERT_SYSTEM_STORE_CURRENT_USER,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE,
                 store_name.as_ptr() as *const c_void,
             )
         };
@@ -3377,7 +3495,10 @@ mod parser_tests {
                        C:\\runner\\work\\native-ca.der\n\
                        https://dl.alloto.ai/desktop/v0.3.0/macos/aarch64/fixture.dmg";
         let diagnostic = certutil_diagnostic(output, b"", false);
-        assert!(diagnostic.contains("addstore-command-failed"), "{diagnostic}");
+        assert!(
+            diagnostic.contains("addstore-command-failed"),
+            "{diagnostic}"
+        );
         assert!(diagnostic.contains("access-denied"), "{diagnostic}");
         assert!(diagnostic.contains("hresult=0x80070005"), "{diagnostic}");
         assert!(!diagnostic.contains("native-ca.der"), "{diagnostic}");
@@ -3427,6 +3548,68 @@ mod parser_tests {
             "timeout waited for a pipe holder: {error}"
         );
         assert!(error.contains("timed out after"), "{error}");
+    }
+
+    #[test]
+    fn timeout_classification_requires_the_bounded_command_marker() {
+        assert!(is_command_timeout(
+            "certutil timed out after 60s; certutil status: output-truncated"
+        ));
+        assert!(!is_command_timeout(
+            "certutil exited with exit status: 1; certutil status: access-denied"
+        ));
+        assert!(!is_command_timeout(
+            "certutil output mentions timed out after"
+        ));
+    }
+
+    #[test]
+    fn windows_trust_commands_target_local_machine_root_without_user_scope() {
+        let add = windows_addstore_args(r"C:\fixture\native-ca.der");
+        assert_eq!(
+            add,
+            ["-f", "-addstore", "Root", r"C:\fixture\native-ca.der"]
+        );
+        assert!(!add.contains(&"-user"));
+
+        let serial = "0123abcd";
+        let remove = windows_delstore_args(serial);
+        assert_eq!(remove, ["-delstore", "Root", serial]);
+        assert!(!remove.contains(&"-user"));
+    }
+
+    #[test]
+    fn certificate_serial_uses_the_der_integer_not_the_thumbprint() {
+        // TBSCertificate(serial 0x0123) without an optional version field.
+        let plain = [0x30, 0x06, 0x30, 0x04, 0x02, 0x02, 0x01, 0x23];
+        assert_eq!(certificate_serial_hex(&plain).unwrap(), "0123");
+
+        // Same serial after the explicit v3 version wrapper.
+        let versioned = [
+            0x30, 0x0b, 0x30, 0x09, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x02, 0x01, 0x23,
+        ];
+        assert_eq!(certificate_serial_hex(&versioned).unwrap(), "0123");
+
+        // DER's necessary positive-sign padding is not part of the number.
+        let padded = [0x30, 0x07, 0x30, 0x05, 0x02, 0x03, 0x00, 0x80, 0x01];
+        assert_eq!(certificate_serial_hex(&padded).unwrap(), "8001");
+    }
+
+    #[test]
+    fn certificate_serial_rejects_malformed_or_truncated_input() {
+        assert!(certificate_serial_hex(&[]).is_err());
+        assert!(certificate_serial_hex(&[0x30, 0x01, 0x00]).is_err());
+        assert!(certificate_serial_hex(&[0x30, 0x06, 0x30, 0x04, 0x04, 0x02, 0x01, 0x23]).is_err());
+        assert!(certificate_serial_hex(&[0x30, 0x06, 0x30, 0x04, 0x02, 0x02, 0x00]).is_err());
+    }
+
+    #[test]
+    fn generated_fixture_serial_is_nonempty_lowercase_hex() {
+        let material = CertMaterial::generate();
+        let serial = certificate_serial_hex(&material.ca_der).expect("fixture CA serial");
+        assert!(!serial.is_empty());
+        assert!(serial.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!serial.chars().any(|c| c.is_ascii_uppercase()));
     }
 
     #[test]

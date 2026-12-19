@@ -68,7 +68,7 @@ url = "2.5.9"
 # same production rustls/ring stack serves them, so no extra crypto backend is
 # compiled in. These are dev-dependencies only and never affect a production
 # build. `sha1` is only for the Windows certificate-store thumbprint used to
-# remove the temporary test root.
+# check exact presence and absence of the ephemeral test root.
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 sha1 = "0.10.6"
@@ -83,7 +83,7 @@ system-configuration = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
-# Exact CurrentUser Root enumeration and name-only registry enumeration for the
+# Exact LocalMachine Root enumeration and name-only registry enumeration for the
 # hosted-only Windows test. Cleanup must distinguish a missing certificate from
 # a failed store call, and credential-key presence must be checked without
 # reading registry values.

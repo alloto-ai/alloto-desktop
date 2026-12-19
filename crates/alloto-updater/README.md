@@ -216,8 +216,10 @@ Known limitations of this trial slice:
   `sudo -n networksetup`, or the Windows CurrentUser Internet Settings values.
   It also installs the ephemeral fixture CA only into a temporary macOS
   keychain/admin trust entry (`sudo -n security add-trusted-cert -d`) or the
-  Windows CurrentUser Root store (`certutil -user`; exact presence is checked
-  through the Crypt32 store API). The macOS proxy snapshot and rollback are
+  Windows LocalMachine Root store (`certutil -f -addstore Root`; exact presence
+  is checked through the Crypt32 store API, and removal names the fixture's
+  actual serial with `certutil -delstore Root <serial>`). The macOS proxy
+  snapshot and rollback are
   typed `SystemConfiguration` preferences applied through
   `sudo -n scutil --prefs`; `networksetup` applies the actual test proxy and
   exceptions. Windows snapshots the untouched registry value type and raw
@@ -228,7 +230,9 @@ Known limitations of this trial slice:
   hostname. macOS also proves a direct positive `/probe` immediately after the
   temporary Admin trust entry is installed and treats removal as best-effort on
   the disposable hosted VM; Windows verifies removal and then rejects the
-  fixture again in a fresh process. Every touched value, including absent
+  fixture again in a fresh process. A bounded removal timeout is only a
+  warning: proxy restoration stays independent and the fresh post-delete
+  rejection still decides the result. Every touched value, including absent
   values and registry types plus the prior keychain search list, is restored and
   checked; the harness refuses to overwrite authenticated proxy settings it
   cannot restore. PAC/WPAD, saved credentials, and credential stores are unused.
