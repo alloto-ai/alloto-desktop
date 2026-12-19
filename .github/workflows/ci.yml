@@ -1,0 +1,50 @@
+# Pull-request and MergeSpan queue-candidate CI.
+#
+# The `ci` job is the required status check on main and the candidate check
+# the MergeSpan queue verifies. Keep that job name stable: when real build and
+# test jobs arrive, add them as separate jobs and make `ci` depend on them
+# instead of renaming it.
+#
+# The candidate push to `mergespan/queue/**` runs only for the update push
+# (`created == false`); the branch-creation push is skipped. `created` is part
+# of the concurrency group so a late creation run cannot cancel the candidate
+# run. Fork pull requests are skipped: the queue never merges them.
+
+name: ci
+
+on:
+  push:
+    branches:
+      - "mergespan/queue/**"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event.created }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: ci
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        run: >-
+          docker run --rm -v "$PWD:/repo" --workdir /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
