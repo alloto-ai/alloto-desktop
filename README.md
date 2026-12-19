@@ -59,9 +59,12 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
   1903 及以上（支持下限是 1903；应用清单声明 Windows 10/11 兼容，CI 再读实际可执行
   文件里嵌入的清单复核）。只有 64 位：x64 和 ARM64。
 - CI 实测的托管镜像：最老的是 `macos-15`（Apple 芯片）、`macos-15-intel`、
-  `windows-2022`（Windows Server 2022）；最新的是 `macos-26`、`macos-26-intel`、
-  `windows-2025`、`windows-11-arm`。标签写死具体版本，不用 `*-latest`；GitHub 下线最老镜像时，换成
-  下一个最老的托管镜像。
+  `windows-2022`（Windows Server 2022）；最新的是 `xcode-27`（macOS 27，Apple 芯片）、
+  `macos-26-intel`（macOS 26，Intel）、`windows-2025`、`windows-11-arm`。标签写死具体版本，
+  不用 `*-latest`；GitHub 下线最老镜像时，换成下一个最老的托管镜像。`xcode-27` 是当前
+  GitHub 公开托管提供的 macOS 27（Apple 芯片）镜像标签，所以不以 `macos-` 开头。
+- 维护者注意：等 GitHub 提供 `macos-27` 标签后，把 `xcode-27` 换成 `macos-27`。后续 D4
+  里程碑使用同一个 `xcode-27` 标签；D4 受依赖门控，本次不创建。
 - macOS 12 和 Windows 10 1903 本身没有在 CI 里启动测试；上面的实测范围是当前能拿到的
   最老托管镜像。CI 证明的是“按最低系统编译、并在这些托管镜像上真实运行”，不是“在
   macOS 12 / Windows 10 1903 真机上启动过”。
@@ -99,7 +102,7 @@ D0 只做构建和纯逻辑测试；真实窗口只在 CI 的七个平台 job �
 - `readme-parity`：只编译 `alloto-core`，运行 README 与代码注册表的对照测试；这是唯一
   按路径裁剪的检查，PR 明确判定为范围外时才允许跳过；
 - `screenshots-macos-15`、`screenshots-macos-15-intel`、`screenshots-windows-2022`、
-  `screenshots-macos-26`、`screenshots-macos-26-intel`、`screenshots-windows-2025`、
+  `screenshots-xcode-27`、`screenshots-macos-26-intel`、`screenshots-windows-2025`、
   `screenshots-windows-11-arm`：七个具名 job，各自调用一次可复用的
   `desktop-probe.yml`，镜像标签写死为真实托管镜像。**每个 PR 都跑全部七个镜像，包括
   只改文档的 PR。** 每个 job 在同一台 runner 上按顺序完成：
@@ -125,7 +128,7 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 ## 托管 runner 自动截图与窗口校验（必需检查）
 
 `.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用七个具名 job 各调用
-一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`macos-26`、
+一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`xcode-27`、
 `macos-26-intel`、`windows-2025`、`windows-11-arm`。它：
 
 - 由 `ci.yml` 在每个 PR、队列候选 push、定时和手动运行上调用，每次跑全部七个镜像；

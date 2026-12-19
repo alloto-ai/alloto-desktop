@@ -222,8 +222,13 @@ jobs:
     with:
       os: windows-2022
 
-  screenshots-macos-26:
-    name: screenshots (macos-26)
+  # Newest Apple-chip image. GitHub exposes macOS 27 through the exact hosted
+  # label `xcode-27` (macOS 27 ARM64, standard public hosted; not xlarge/paid),
+  # which is why this label does not begin with `macos-`. Replace it with
+  # `macos-27` once GitHub provides that label; the future D4 milestone uses the
+  # same `xcode-27` label and is dependency-gated, so it is not created here.
+  screenshots-xcode-27:
+    name: screenshots (xcode-27)
     if: >-
       (github.event_name == 'push' &&
        github.event.created == false &&
@@ -235,7 +240,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
-      os: macos-26
+      os: xcode-27
 
   screenshots-macos-26-intel:
     name: screenshots (macos-26-intel)
@@ -295,7 +300,7 @@ jobs:
       - screenshots-macos-15
       - screenshots-macos-15-intel
       - screenshots-windows-2022
-      - screenshots-macos-26
+      - screenshots-xcode-27
       - screenshots-macos-26-intel
       - screenshots-windows-2025
       - screenshots-windows-11-arm
@@ -321,7 +326,7 @@ jobs:
           MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
           MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
           WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
-          MACOS_26_URL: ${{ needs.screenshots-macos-26.outputs.artifact-url }}
+          XCODE_27_URL: ${{ needs.screenshots-xcode-27.outputs.artifact-url }}
           MACOS_26_INTEL_URL: ${{ needs.screenshots-macos-26-intel.outputs.artifact-url }}
           WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
           WINDOWS_11_ARM_URL: ${{ needs.screenshots-windows-11-arm.outputs.artifact-url }}
@@ -336,7 +341,7 @@ jobs:
             screenshots-macos-15
             screenshots-macos-15-intel
             screenshots-windows-2022
-            screenshots-macos-26
+            screenshots-xcode-27
             screenshots-macos-26-intel
             screenshots-windows-2025
             screenshots-windows-11-arm
@@ -405,7 +410,7 @@ jobs:
           check_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
           check_screenshot screenshots-macos-15-intel macos-15-intel "$MACOS_15_INTEL_URL"
           check_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
-          check_screenshot screenshots-macos-26 macos-26 "$MACOS_26_URL"
+          check_screenshot screenshots-xcode-27 xcode-27 "$XCODE_27_URL"
           check_screenshot screenshots-macos-26-intel macos-26-intel "$MACOS_26_INTEL_URL"
           check_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
           check_screenshot screenshots-windows-11-arm windows-11-arm "$WINDOWS_11_ARM_URL"
@@ -420,7 +425,7 @@ jobs:
             echo "| macos-15 | success | [download]($MACOS_15_URL) |"
             echo "| macos-15-intel | success | [download]($MACOS_15_INTEL_URL) |"
             echo "| windows-2022 | success | [download]($WINDOWS_2022_URL) |"
-            echo "| macos-26 | success | [download]($MACOS_26_URL) |"
+            echo "| xcode-27 | success | [download]($XCODE_27_URL) |"
             echo "| macos-26-intel | success | [download]($MACOS_26_INTEL_URL) |"
             echo "| windows-2025 | success | [download]($WINDOWS_2025_URL) |"
             echo "| windows-11-arm | success | [download]($WINDOWS_11_ARM_URL) |"

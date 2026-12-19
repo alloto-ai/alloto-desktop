@@ -2,7 +2,12 @@
 # exact hosted runner image:
 #
 #   macos-15, macos-15-intel, windows-2022,
-#   macos-26, macos-26-intel, windows-2025, windows-11-arm
+#   xcode-27, macos-26-intel, windows-2025, windows-11-arm
+#
+# `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
+# does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
+# that label; the future D4 milestone uses the same label and is
+# dependency-gated, so it is not created here.
 #
 # Each call runs the whole platform gate on that image: formatting, clippy with
 # -D warnings, nextest, a build of the actual app binary, the embedded
@@ -44,7 +49,7 @@ on:
           - macos-15
           - macos-15-intel
           - windows-2022
-          - macos-26
+          - xcode-27
           - macos-26-intel
           - windows-2025
           - windows-11-arm
