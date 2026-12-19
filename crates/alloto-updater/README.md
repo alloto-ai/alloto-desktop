@@ -217,10 +217,11 @@ Known limitations of this trial slice:
   It also installs the ephemeral fixture CA only into a temporary macOS
   keychain/admin trust entry (`sudo -n security add-trusted-cert -d`) or the
   Windows LocalMachine Root store (`certutil -f -addstore Root`; exact presence
-  is checked through the Crypt32 store API, and removal names the fixture's
-  actual serial with `certutil -delstore Root <serial>`). The macOS proxy
-  snapshot and rollback are
-  typed `SystemConfiguration` preferences applied through
+  is checked through the Crypt32 store API, and serial removal is gated by a
+  read-only `certutil -store Root <serial>` view that must contain exactly one
+  certificate with the fixture thumbprint before
+  `certutil -delstore Root <serial>` runs). The macOS proxy snapshot and
+  rollback are typed `SystemConfiguration` preferences applied through
   `sudo -n scutil --prefs`; `networksetup` applies the actual test proxy and
   exceptions. Windows snapshots the untouched registry value type and raw
   bytes. The same child then proves the fixture is rejected by TLS verification

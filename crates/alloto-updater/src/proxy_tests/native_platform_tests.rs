@@ -10,7 +10,8 @@
 //! * one temporary keychain and admin trust entry on macOS
 //!   (`sudo -n security add-trusted-cert -d`), or the LocalMachine Root store
 //!   on Windows (`certutil -f -addstore Root`, with exact presence checked
-//!   through Crypt32; removal names the fixture's actual serial).
+//!   through Crypt32; serial removal is gated by the same read-only
+//!   `certutil -store Root <serial>` view requiring exactly one fixture match).
 //!
 //! The macOS proxy values are snapshotted as typed SystemConfiguration
 //! preferences and rolled back through SCPreferences in a guarded `sudo -n`
@@ -197,6 +198,173 @@ fn windows_addstore_args(ca_path: &str) -> [&str; 4] {
 #[cfg(any(windows, test))]
 fn windows_delstore_args(serial: &str) -> [&str; 3] {
     ["-delstore", WINDOWS_TRUST_STORE, serial]
+}
+
+/// Microsoft documents that `-store`/`-delstore` `CertId` matching spans every
+/// listed identifier type and can produce multiple matches. This read-only
+/// lookup uses the exact store and selector that deletion will use.
+#[cfg(any(windows, test))]
+fn windows_store_args(serial: &str) -> [&str; 3] {
+    ["-store", WINDOWS_TRUST_STORE, serial]
+}
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CertutilStoreEntry {
+    serial: String,
+    thumbprint: String,
+}
+
+/// Parse every certificate block in `certutil -store` output. Each block must
+/// carry exactly one serial and one SHA-1 hash; any partial or unrecognized
+/// block is an error so callers never mistake a truncated view for an empty or
+/// unique store result.
+#[cfg(any(windows, test))]
+fn parse_certutil_store_output(
+    stdout: &[u8],
+    stderr: &[u8],
+    truncated: bool,
+) -> Result<Vec<CertutilStoreEntry>, String> {
+    if truncated {
+        return Err("certutil -store output was truncated".to_owned());
+    }
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(stderr));
+
+    let mut entries = Vec::new();
+    let mut current: Option<(Option<String>, Option<String>)> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if is_certutil_store_entry_start(line) {
+            if let Some(entry) = current.take() {
+                entries.push(finish_store_entry(entry)?);
+            }
+            current = Some((None, None));
+            continue;
+        }
+        let Some((serial, thumbprint)) = current.as_mut() else {
+            continue;
+        };
+        if let Some(value) = output_value(line, "Serial Number:") {
+            if serial.is_some() {
+                return Err("certutil -store entry has duplicate serial lines".to_owned());
+            }
+            *serial = Some(normalize_store_hex(value, None)?);
+        } else if let Some(value) = output_value(line, "Cert Hash(sha1):") {
+            if thumbprint.is_some() {
+                return Err("certutil -store entry has duplicate SHA-1 lines".to_owned());
+            }
+            *thumbprint = Some(normalize_store_hex(value, Some(40))?);
+        }
+    }
+    if let Some(entry) = current.take() {
+        entries.push(finish_store_entry(entry)?);
+    }
+    if entries.is_empty() {
+        let lower = text.to_ascii_lowercase();
+        if text.trim().is_empty()
+            || lower.contains("certutil: -store command completed successfully")
+        {
+            return Ok(Vec::new());
+        }
+        return Err("certutil -store did not report a recognized empty result".to_owned());
+    }
+    Ok(entries)
+}
+
+#[cfg(any(windows, test))]
+fn is_certutil_store_entry_start(line: &str) -> bool {
+    line.starts_with("================ Certificate ") && line.ends_with("================")
+}
+
+#[cfg(any(windows, test))]
+fn output_value<'a>(line: &'a str, label: &str) -> Option<&'a str> {
+    let (head, rest) = line.split_at_checked(label.len())?;
+    head.eq_ignore_ascii_case(label).then(|| rest.trim())
+}
+
+#[cfg(any(windows, test))]
+fn normalize_store_hex(value: &str, expected_len: Option<usize>) -> Result<String, String> {
+    let mut hex = String::new();
+    for character in value.chars() {
+        if character.is_ascii_hexdigit() {
+            hex.push(character.to_ascii_lowercase());
+        } else if !character.is_ascii_whitespace() {
+            return Err("certutil -store field is not hexadecimal".to_owned());
+        }
+    }
+    if hex.len() < 2 || !hex.len().is_multiple_of(2) {
+        return Err("certutil -store field is not a complete hexadecimal value".to_owned());
+    }
+    if let Some(expected) = expected_len
+        && hex.len() != expected
+    {
+        return Err("certutil -store SHA-1 value has an unexpected length".to_owned());
+    }
+    Ok(hex)
+}
+
+#[cfg(any(windows, test))]
+fn finish_store_entry(
+    (serial, thumbprint): (Option<String>, Option<String>),
+) -> Result<CertutilStoreEntry, String> {
+    match (serial, thumbprint) {
+        (Some(serial), Some(thumbprint)) => Ok(CertutilStoreEntry { serial, thumbprint }),
+        _ => Err("certutil -store entry is missing its serial or SHA-1 hash".to_owned()),
+    }
+}
+
+/// Deletion is allowed only when the same selector/store view contains exactly
+/// one certificate and that certificate is the fixture.
+#[cfg(any(windows, test))]
+fn require_unique_fixture_match(
+    entries: &[CertutilStoreEntry],
+    fixture_thumbprint: &str,
+) -> Result<(), String> {
+    if entries.len() != 1 {
+        return Err(format!(
+            "certutil serial selector matched {} LocalMachine Root entries; refusing serial deletion",
+            entries.len()
+        ));
+    }
+    if !entries[0]
+        .thumbprint
+        .eq_ignore_ascii_case(fixture_thumbprint)
+    {
+        return Err(
+            "the sole certutil serial selector match is not the fixture; refusing serial deletion"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn require_empty_selector_match(entries: &[CertutilStoreEntry]) -> Result<(), String> {
+    if entries.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "certutil serial selector already matches {} LocalMachine Root entries; refusing install",
+            entries.len()
+        ))
+    }
+}
+
+/// `certutil -store` exits nonzero when a selector has no match on some
+/// Windows versions. Only the documented not-found status is treated as an
+/// empty selector; every other failure remains a lookup error.
+#[cfg(any(windows, test))]
+fn certutil_reports_not_found(stdout: &[u8], stderr: &[u8]) -> bool {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(stderr));
+    let lower = text.to_ascii_lowercase();
+    lower.contains("0x80092004")
+        || lower.contains("crypt_e_not_found")
+        || lower.contains("cannot find the certificate or crl matching the criteria")
+        || lower.contains("cannot find object or property")
 }
 
 /// Extract the certificate's actual serial number as certutil's contiguous
@@ -1688,6 +1856,19 @@ fn run_command_with_timeout(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, String> {
+    run_command_with_timeout_capture(program, args, input, timeout)
+        .map(|(output, _truncated)| output)
+}
+
+/// Like `run_command_with_timeout`, but also reports whether either captured
+/// stream hit the retention bound. Callers that parse command output must fail
+/// closed instead of treating a truncated result as complete.
+fn run_command_with_timeout_capture(
+    program: &str,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<(Output, bool), String> {
     let mut child = Command::new(program)
         .args(args)
         .stdin(if input.is_some() {
@@ -1778,11 +1959,14 @@ fn run_command_with_timeout(
     let truncated = stdout_truncated || stderr_truncated;
 
     match status {
-        Some(status) => Ok(Output {
-            status,
-            stdout,
-            stderr,
-        }),
+        Some(status) => Ok((
+            Output {
+                status,
+                stdout,
+                stderr,
+            },
+            truncated,
+        )),
         None => Err(command_timeout_failure(
             program, timeout, &stdout, &stderr, truncated,
         )),
@@ -3289,6 +3473,28 @@ mod windows {
         removal_attempted: bool,
     }
 
+    /// Read-only view of the exact selector/store deletion will use. Microsoft
+    /// documents that a `CertId` can match multiple certificates and multiple
+    /// identifier types, so the caller must gate mutation on every returned
+    /// block, not on the first one.
+    fn selector_store_matches(serial: &str) -> Result<Vec<CertutilStoreEntry>, String> {
+        let (output, truncated) = run_command_with_timeout_capture(
+            "certutil",
+            &windows_store_args(serial),
+            None,
+            COMMAND_TIMEOUT,
+        )
+        .map_err(|error| format!("certutil -store Root selector lookup failed: {error}"))?;
+        if !output.status.success() {
+            if certutil_reports_not_found(&output.stdout, &output.stderr) {
+                return Ok(Vec::new());
+            }
+            return Err(command_failure("certutil", &output));
+        }
+        parse_certutil_store_output(&output.stdout, &output.stderr, truncated)
+            .map_err(|error| format!("certutil -store Root selector lookup failed: {error}"))
+    }
+
     impl Drop for WinTrustState {
         fn drop(&mut self) {
             if self.installed
@@ -3314,6 +3520,10 @@ mod windows {
                 "refusing to install a test root whose thumbprint already exists".to_owned(),
             );
         }
+        // The serial/serial-selector is also used by `-delstore`. Refuse an
+        // install if that read-only selector already matches anything, while
+        // still allowing the ordinary no-match result on a clean runner.
+        require_empty_selector_match(&selector_store_matches(&serial)?)?;
         let ca_path = temp.path().join(FIXTURE_CA_FILE);
         fs::write(&ca_path, ca_der)
             .map_err(|error| format!("write {}: {error}", ca_path.display()))?;
@@ -3373,6 +3583,12 @@ mod windows {
         // repeated cleanup at the end of the job.
         state.removal_attempted = true;
         if certificate_present(&state.sha1)? {
+            // Gate the serial deletion on the same read-only selector/store
+            // view. Exactly one match, and that match must be the fixture.
+            require_unique_fixture_match(
+                &selector_store_matches(&state.serial)?,
+                &state.thumbprint,
+            )?;
             if let Err(error) = run_checked("certutil", &windows_delstore_args(&state.serial)) {
                 if is_command_timeout(&error) {
                     // The fresh post-delete rejection below is the real
@@ -3573,9 +3789,141 @@ mod parser_tests {
         assert!(!add.contains(&"-user"));
 
         let serial = "0123abcd";
+        let store = windows_store_args(serial);
+        assert_eq!(store, ["-store", "Root", serial]);
+        assert!(!store.contains(&"-user"));
+
         let remove = windows_delstore_args(serial);
         assert_eq!(remove, ["-delstore", "Root", serial]);
         assert!(!remove.contains(&"-user"));
+    }
+
+    fn synthetic_store_entry(number: usize, serial: &str, thumbprint: &str) -> String {
+        format!(
+            "================ Certificate {number} ================\n\
+             Serial Number: {serial}\n\
+             Issuer: CN=alloto loopback test CA\n\
+             NotBefore: 1/1/2026 12:00 AM\n\
+             NotAfter: 1/1/2027 12:00 AM\n\
+             Subject: CN=alloto loopback test CA\n\
+             Cert Hash(sha1): {thumbprint}\n"
+        )
+    }
+
+    #[test]
+    fn certutil_store_parser_detects_every_match_not_only_the_first() {
+        let fixture = "aa".repeat(20);
+        let collision = "bb".repeat(20);
+        let output = [
+            synthetic_store_entry(0, "0123", &fixture.to_ascii_uppercase()),
+            synthetic_store_entry(1, "0123", &collision),
+        ]
+        .concat();
+
+        let entries =
+            parse_certutil_store_output(output.as_bytes(), b"", false).expect("parsed entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].serial, "0123");
+        assert_eq!(entries[0].thumbprint, fixture);
+        assert_eq!(entries[1].thumbprint, collision);
+    }
+
+    #[test]
+    fn certutil_store_gate_requires_exactly_one_fixture_thumbprint_match() {
+        let fixture = "aa".repeat(20);
+        let other = "bb".repeat(20);
+        let exact = CertutilStoreEntry {
+            serial: "0123".to_owned(),
+            thumbprint: fixture.clone(),
+        };
+        let collision = CertutilStoreEntry {
+            serial: "0123".to_owned(),
+            thumbprint: other.clone(),
+        };
+
+        assert!(require_unique_fixture_match(&[exact.clone()], &fixture).is_ok());
+        assert!(require_unique_fixture_match(&[], &fixture).is_err());
+        assert!(require_unique_fixture_match(&[collision.clone()], &fixture).is_err());
+        assert!(require_unique_fixture_match(&[exact.clone(), collision], &fixture).is_err());
+        assert!(require_unique_fixture_match(&[exact.clone(), exact], &fixture).is_err());
+    }
+
+    #[test]
+    fn certutil_store_preflight_allows_only_an_empty_selector_match() {
+        let fixture = "aa".repeat(20);
+        let entry = CertutilStoreEntry {
+            serial: "0123".to_owned(),
+            thumbprint: fixture,
+        };
+        assert!(require_empty_selector_match(&[]).is_ok());
+        assert!(require_empty_selector_match(&[entry]).is_err());
+    }
+
+    #[test]
+    fn certutil_store_parser_fails_closed_on_truncation_unknown_or_incomplete_output() {
+        let fixture = "aa".repeat(20);
+        let valid = synthetic_store_entry(0, "0123", &fixture);
+        assert!(
+            parse_certutil_store_output(valid.as_bytes(), b"", true).is_err(),
+            "truncated output must be rejected"
+        );
+        assert!(
+            parse_certutil_store_output(
+                b"Certificate 0 looks sort of like a certificate",
+                b"",
+                false
+            )
+            .is_err(),
+            "unrecognized output must be rejected"
+        );
+
+        let missing_hash = valid.replace(&format!("Cert Hash(sha1): {fixture}\n"), "");
+        let error = parse_certutil_store_output(missing_hash.as_bytes(), b"", false)
+            .expect_err("an entry without a SHA-1 hash must be rejected");
+        assert!(
+            !error.contains("0123") && !error.contains(&fixture),
+            "{error}"
+        );
+
+        let duplicate_hash = format!("{valid}Cert Hash(sha1): {}\n", "cc".repeat(20));
+        assert!(
+            parse_certutil_store_output(duplicate_hash.as_bytes(), b"", false).is_err(),
+            "duplicate hash lines must be rejected"
+        );
+
+        let lower_label =
+            synthetic_store_entry(0, "0123", &fixture).replace("Serial Number:", "Serial number:");
+        let entries = parse_certutil_store_output(lower_label.as_bytes(), b"", false)
+            .expect("lowercase label");
+        assert_eq!(entries.len(), 1);
+
+        let empty = parse_certutil_store_output(
+            b"my\nCertUtil: -store command completed successfully.\n",
+            b"",
+            false,
+        )
+        .expect("recognized empty store output");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn certutil_not_found_is_recognized_without_treating_other_errors_as_empty() {
+        assert!(certutil_reports_not_found(
+            b"",
+            b"CertUtil: -store command FAILED: 0x80092004 (-2146885628 CRYPT_E_NOT_FOUND)\n"
+        ));
+        assert!(certutil_reports_not_found(
+            b"Cannot find the certificate or CRL matching the criteria\n",
+            b""
+        ));
+        assert!(!certutil_reports_not_found(
+            b"",
+            b"CertUtil: -store command FAILED: 0x80070005 (E_ACCESSDENIED)\n"
+        ));
+        assert!(!certutil_reports_not_found(
+            b"Cannot find the certificate and private key for decryption.\n",
+            b""
+        ));
     }
 
     #[test]
