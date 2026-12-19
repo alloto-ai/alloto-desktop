@@ -1,7 +1,9 @@
 # Alloto Desktop update wire format (v1)
 
-Status: implemented and tested by `alloto-updater` in this worktree. Not yet
-wired into the app, CI, or release pipeline.
+Status: verification, selection, and the bounded read-only transport are
+implemented and tested by `alloto-updater` in this worktree. Not yet wired into
+the app, CI, or release pipeline. The transport is trial/inactive: it never
+schedules a check, installs, elevates privileges, or activates a release.
 
 This document is the contract for the packaging/release owner and the later
 integration slice. The checked-in inert fixtures are the executable examples:
@@ -173,9 +175,11 @@ alphanumeric, with no `..`.
 ### Availability and retry
 
 1. Try the primary URL.
-2. On a transport availability failure or a 404 from the primary, try the GitHub
-   fallback for the **same selected artifact** (same version, path, size,
-   SHA-256, signature).
+2. On a transport availability failure (connection, TLS, or body-read failure),
+   a `404`, `408`, `429`, or `5xx` from the primary, try the GitHub fallback for
+   the **same selected artifact** (same version, path, size, SHA-256,
+   signature). Any other status, a rejected redirect, or an oversized body is
+   terminal and is never retried on the mirror.
 3. If both hosts lack the artifact (404 from both), report no update and stay on
    the installed version. Do not select an older release, another path, or a
    different artifact.
@@ -183,29 +187,41 @@ alphanumeric, with no `..`.
    installation.
 5. A size, SHA-256, or signature mismatch is a **terminal tamper/error**: close
    the attempt, keep the old version installed, and never substitute an older
-   release or unsigned bytes. Only fully verified signed bytes may be handed to
-   an installer.
+   release or unsigned bytes. Verification happens after a successful download,
+   so a tamper failure never triggers the mirror. Only fully verified signed
+   bytes may be handed to an installer.
 
 ### HTTPS and redirects
 
-Transport is not implemented in this slice, but the integration must enforce:
+`alloto_updater::ReqwestTransport` and the transport trampoline enforce:
 
 - HTTPS only, with no HTTP downgrade, userinfo, or non-default port.
-- Timeouts and a maximum body size derived from `size`; reject a body larger
-  than `size` without buffering it all.
-- No credentials, cookies, `Authorization`, or `Proxy-Authorization` sent to any
-  download host, and none forwarded on redirects.
+- Connect and read/write operation timeouts. The blocking client resets the
+  operation timeout after each successful read; this slice does not add a
+  separate aggregate transfer deadline.
+- A maximum body size derived from `size` (768 KiB for the catalog); the cap is
+  enforced on the bytes actually read, and a body larger than the cap is
+  rejected without buffering it all. `Content-Length` is never used to size a
+  buffer or trusted as an upper bound.
+- Exactly an inert `Accept` and `User-Agent` header on every hop. No credentials,
+  cookies, `Authorization`, or `Proxy-Authorization` are added to any download
+  host, and none are forwarded on redirects. Each redirect request is rebuilt
+  from the new URL; response headers are never reused.
 - No arbitrary redirects. The primary request must stay on the exact
-  `https://dl.alloto.ai` origin (a redirect off it is an error).
+  `https://dl.alloto.ai` origin (a redirect off it is an error), with at most 5
+  redirects.
 - The GitHub fallback may follow only a bounded redirect chain (at most 5) to
   the **exact official GitHub release-asset hosts** currently used by GitHub:
   `github.com`, `objects.githubusercontent.com`, and
-  `release-assets.githubusercontent.com`. Any other host, scheme, or port is an
-  error and must not be followed.
+  `release-assets.githubusercontent.com`. Any other host, scheme, port, or
+  userinfo is an error and must not be followed.
 - Re-check the final host against the allowlist before reading the body; a
-  redirect never authorizes a previously untrusted host.
+  redirect never authorizes a previously untrusted host. The same check runs
+  before every request.
 
-Do not make live network requests from this slice or its tests.
+The transport is a single-hop `HttpTransport` trait. `ReqwestTransport` disables
+automatic redirects and compression; tests inject scripted responses. Do not
+make live network requests from this slice or its tests.
 
 ## 4. Trust inputs, idempotent replay, and selection
 
@@ -246,15 +262,18 @@ Consequences:
 - The installed version is never downgraded.
 
 Persistence note: persistence itself is out of scope for this slice. After the
-catalog is accepted, the app should persist `VerifiedCatalog::acceptance()`
-(generation plus authenticated payload SHA-256). A failed transport can retry
-the same plan (primary, then mirror). A cryptographic failure is terminal. If
-both hosts lack the artifact, stay on the old version; do not weaken replay
-checks or substitute an older release.
+catalog is verified and replay-checked, `check_and_download_update` calls the
+caller-supplied acceptance callback with `VerifiedCatalog::acceptance()`
+(generation plus authenticated payload SHA-256) **before** requesting any
+artifact. A callback error aborts the check; this crate does not fake a
+successful write. A failed transport can retry the same plan (primary, then
+mirror). A cryptographic failure is terminal. If both hosts lack the artifact,
+stay on the old version; do not weaken replay checks or substitute an older
+release.
 
 ## 5. Rejection matrix
 
-The client rejects the envelope/catalog when any of these hold:
+The client rejects the envelope/catalog or the download when any of these hold:
 
 - envelope/payload too large, malformed JSON, positional arrays, unknown
   fields, duplicate fields, or wrong schema;
@@ -271,9 +290,17 @@ The client rejects the envelope/catalog when any of these hold:
   signature is not 64 bytes;
 - a downloaded body's size, SHA-256, or detached signature does not match the
   selected plan;
-- GitHub fallback owner/repository is unsafe.
+- GitHub fallback owner/repository is unsafe;
+- a download URL is not HTTPS, has userinfo or a non-default port, or is not on
+  the allowlist for its source;
+- a redirect has no usable `Location`, leaves the allowed hosts, or exceeds the
+  5-redirect bound;
+- a response has an unexpected non-2xx status or a body larger than the cap on
+  actual bytes.
 
-All errors are structured variants in `alloto_updater::Error`.
+Catalog, selection, and artifact errors are structured variants in
+`alloto_updater::Error`. Transport failures are `DownloadError`; the combined
+read-only flow returns `CheckError` (`Download`, `Verify`, or `Persist`).
 
 ## 6. Key handling
 
@@ -319,12 +346,14 @@ All errors are structured variants in `alloto_updater::Error`.
 
 This slice deliberately leaves these unclaimed:
 
-- HTTP transport, redirect enforcement, timeouts, size caps, retry scheduling,
-  disk writes;
-- installer invocation, silent install, app relaunch, rollback-on-failure;
-- app/UI integration, settings, progress, and user prompts;
+- streaming a verified body to disk and retry scheduling; the trial transport
+  keeps at most the selected plan's size cap plus one byte in memory;
+- installer invocation, silent install, privilege elevation, app relaunch,
+  rollback-on-failure, and any automatic update check;
+- app/UI integration, settings, progress, user prompts, and release activation;
+- durable persistence of the accepted catalog identity and the selected plan;
+  the caller supplies the acceptance callback;
 - publish automation for the local signing helper, including release-workflow
   and CI wiring;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
-- persistence of the accepted catalog identity and the selected plan;
 - CI wiring (the crate is a standalone trial workspace until D1 integration).

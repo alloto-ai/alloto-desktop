@@ -1,8 +1,9 @@
 # alloto-updater (D3 updater slice)
 
-Deterministic, signed update-catalog verification and artifact selection for
-Alloto Desktop. This is the minimum D3 updater logic slice; it is **not** yet
-wired into the app, packaging, release workflow, or CI.
+Deterministic, signed update-catalog verification, bounded read-only transport,
+and artifact selection for Alloto Desktop. This is the D3 updater logic and
+transport slice; it is **not** yet wired into the app, packaging, release
+workflow, or CI, and it never installs or activates a release.
 
 ## What is implemented
 
@@ -27,10 +28,28 @@ wired into the app, packaging, release workflow, or CI.
 - Download verification against the selected plan (size, SHA-256, signature).
   Signature/digest failure is terminal: keep the old version, never install and
   never substitute an older release.
+- Bounded, inert HTTPS transport for the catalog and the selected artifact. It
+  is HTTPS-only with default ports and no userinfo; it enforces connect and
+  read/write operation timeouts; it caps the bytes actually read (768 KiB for
+  the catalog and the selected artifact's exact size for an artifact) without
+  trusting `Content-Length`; and it follows explicit redirect allowlists while
+  rebuilding every hop with fresh no-auth headers. The primary stays on
+  `dl.alloto.ai`; the GitHub fallback follows at most five redirects to
+  `github.com`, `objects.githubusercontent.com`, or
+  `release-assets.githubusercontent.com`.
+- HTTP is a small injectable `HttpTransport` trait. The real `ReqwestTransport`
+  uses the project's established `reqwest` client with automatic redirects and
+  compression disabled. Inert tests script every response and never open a
+  socket.
+- A read-only `check_and_download_update` flow verifies the catalog, checks
+  replay, calls an injectable acceptance callback **before** any artifact
+  request, downloads only the selected plan, and returns verified artifact bytes
+  without installing anything. A callback failure aborts the check; this crate
+  does not fake a durable write.
 
-The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`
-(transport is not implemented here). Wire contract:
-[`WIRE_FORMAT.md`](WIRE_FORMAT.md). Inert examples: [`fixtures/`](fixtures/).
+The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`.
+Wire contract: [`WIRE_FORMAT.md`](WIRE_FORMAT.md). Inert examples:
+[`fixtures/`](fixtures/).
 
 ## Local signing and key generation tool
 
@@ -115,16 +134,32 @@ secret.
 
 These remain unclaimed and must be done by the packaging/integration slices:
 
-- HTTP transport, redirect enforcement, timeouts, body caps, disk streaming,
-  retry scheduling, credential stripping;
-- installer invocation, silent install, relaunch, rollback;
-- app/UI integration, settings, progress, user prompts;
+- streaming a verified body to disk and retry scheduling; the trial transport
+  holds at most the selected plan's size cap plus one byte in memory;
+- installer invocation, silent install, privilege elevation, relaunch,
+  rollback, and any automatic update check;
+- app/UI integration, settings, progress, user prompts, and release activation;
+- durable persistence of the accepted catalog identity and selected plan; the
+  caller supplies the acceptance callback and decides the storage format;
 - production key custody and secret storage; the local CLI above only writes a
   seed at the owner's explicit path and never publishes;
 - packaging, R2/GitHub upload, release workflow, and CI wiring of the local
   signing tool (the user-run CLI above is non-activating);
-- persistence of the accepted catalog identity and selected plan;
 - root-workspace/CI integration.
+
+Known limitations of this trial slice:
+
+- A downloaded body is held in memory (at most the chosen cap plus one byte).
+  Disk streaming and resumable transfer are not implemented.
+- Timeouts are per connect/read/write operation; there is no separate aggregate
+  deadline for a whole redirect chain or slow-drip body.
+- The real `ReqwestTransport` is compiled but not exercised against a live host.
+  All tests inject an inert transport, as the wire contract requires.
+- No scheduler, no automatic check, no installer, no privilege elevation, and
+  no release activation. Calling `check_and_download_update` is an explicit
+  caller action.
+- The acceptance callback is the caller's durable storage boundary. This crate
+  never writes a catalog identity or artifact to disk.
 
 ## Trial workspace and integration after D1
 
@@ -143,67 +178,66 @@ To integrate after D1:
 5. CI's existing `cargo fmt --all --check`, `cargo clippy --locked --workspace
    --all-targets`, and `cargo nextest run --locked --workspace` then cover this
    crate automatically.
-6. Wire the app: load the public key from trusted configuration, persist
-   `catalog.acceptance()` (generation plus authenticated payload SHA-256),
-   perform bounded HTTPS downloads with the documented redirect/credential
-   rules, call `verify_artifact`, hand only verified bytes to the installer, and
-   relaunch.
+6. Wire the app: load the public key from trusted configuration, construct a
+   `ReqwestTransport`, call `check_and_download_update` with the trust inputs
+   and a real acceptance callback that writes the record durably, then hand only
+   the returned verified bytes to the installer and relaunch. The callback runs
+   before any artifact request; a write failure aborts the check.
 
 Do not load a public key or download URL from the catalog itself.
 
 ## API sketch
 
-Rust-like pseudocode: `persist_acceptance_durably`, `download_bounded`,
-`install`, `DownloadError`, and `CheckOutcome` are app-side placeholders, not
-crate APIs. `download_bounded` enforces the wire contract's transport rules:
-`TransportUnavailable` means an availability failure, and `NotFound` means
-HTTP 404 from a trusted endpoint. Size violations, rejected redirects, and
-other trust failures are terminal errors, not availability failures.
+Rust-like pseudocode: `persist_acceptance_durably` and `install` are
+app-side placeholders, not crate APIs. The crate supplies the verifier, the
+inert transport, and the read-only orchestration.
 
 ```rust
 use alloto_updater::{
-    Arch, Os, OsVersion, ReleaseSources, Target, UpdateKey, UpdateTrust,
-    select_update, verify_artifact, verify_catalog,
+    Arch, CheckOutcome, Os, OsVersion, ReleaseSources, ReqwestTransport, Target,
+    TransportConfig, UpdateKey, UpdateTrust, check_and_download_update,
 };
 
 let key = UpdateKey::from_base64(trusted_public_key_base64)?;
-let catalog = verify_catalog(&envelope_bytes, &key)?; // verifies before parsing
-
+let config = TransportConfig::default();
+let transport = ReqwestTransport::new(&config)?;
+let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
 let trust = UpdateTrust::new(installed_version, persisted_last_accepted);
 let target = Target::new(Os::Macos, Arch::Aarch64, OsVersion::new(12, 0, 0, 0));
-let selection = select_update(&catalog, target, &trust)?;
-// Keep the rollback floor even if there is no update or a later download fails.
-persist_acceptance_durably(catalog.acceptance())?;
 
-let Some(plan) = selection else {
-    return Ok(CheckOutcome::NoUpdate);
-};
+let outcome = check_and_download_update(
+    &transport,
+    &config,
+    &key,
+    &sources,
+    target,
+    &trust,
+    |acceptance| {
+        // Must be a real durable write. Returning Err aborts before any
+        // artifact request.
+        persist_acceptance_durably(acceptance)
+            .map_err(|error| Box::new(error) as alloto_updater::AcceptanceError)
+    },
+)?;
 
-let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
-let [primary, github_mirror] = sources.download_targets(&plan);
-let size = plan.artifact().size;
-let bytes = match download_bounded(&primary, size) {
-    Ok(bytes) => bytes,
-    Err(primary_error @ (DownloadError::TransportUnavailable | DownloadError::NotFound)) => {
-        match download_bounded(&github_mirror, size) {
-            Err(DownloadError::NotFound) if matches!(primary_error, DownloadError::NotFound) => {
-                return Ok(CheckOutcome::NoUpdate);
-            }
-            result => result?,
-        }
+match outcome {
+    CheckOutcome::NoUpdate => Ok(()),
+    CheckOutcome::ArtifactReady { plan, bytes } => {
+        // App-side step outside this slice. Only these verified bytes may be
+        // handed on; there is no downgrade or substitution path.
+        install(plan, bytes)?;
+        Ok(())
     }
-    Err(error) => return Err(error.into()),
-};
-
-verify_artifact(&plan, &bytes, &key)?;
-install(bytes)?;
-Ok(CheckOutcome::Installed)
+}
 ```
 
-No compatible update or a 404 from both hosts leaves the current installation
-in place. The mirror uses the same plan; never reselect another version. Every
-downloaded body is checked against that plan, regardless of its source. Any
-size, hash, or signature mismatch stops the check without a retry or install.
+The catalog is verified and replay-checked before the callback runs, and the
+callback runs before any artifact request. No compatible update, or a `404`
+from both hosts, leaves the installation in place. The mirror uses the same
+plan; it is never reselected. Fallback eligibility is limited to a transport
+availability failure, `404`, `408`, `429`, or a `5xx` from the primary. Any
+unexpected status, rejected redirect, oversized body, size/hash/signature
+mismatch, or catalog trust failure is terminal and never rerouted.
 
 ## Tests
 
@@ -234,6 +268,15 @@ Coverage includes:
 - primary and GitHub fallback URL derivation and mirror-only retry;
 - artifact size/digest/signature rejection, including a same-length tamper and
   an artifact signed by the wrong key;
+- inert transport tests over scripted responses: catalog and artifact byte caps
+  on actual bytes, primary-origin and GitHub host allowlists, five allowed
+  redirects, a rejected sixth redirect, rejected scheme/userinfo/port/lookalike
+  hosts, fresh no-auth headers on every hop, transport/404/`408`/`429`/`5xx`
+  fallback, non-availability status and oversized-body terminal errors,
+  both-host `404` staying put, terminal digest/signature/catalog-trust failures
+  with no mirror attempt, acceptance-before-artifact ordering, persistence
+  failure aborting before download, and minimum-OS selection staying on the
+  newest compatible release;
 - a checked-in inert fixture verified end to end, with an ignored regeneration
   test;
 - the local signing CLI: macOS-only fail-closed behavior, padded key and

@@ -15,12 +15,16 @@
 //!   downgrade fallback;
 //! * trusted URL construction for `dl.alloto.ai` and GitHub Releases, and
 //!   mirror-only retry of the same selected artifact;
-//! * verification of downloaded artifact bytes before installation.
+//! * bounded, inert HTTPS transport for the catalog and the selected artifact,
+//!   with explicit redirect allowlists, fresh no-auth headers, timeouts, and
+//!   byte caps enforced on the bytes actually read;
+//! * verification of downloaded artifact bytes before they are handed on.
 //!
-//! It deliberately does not contain HTTP transport, retry scheduling,
-//! installer invocation, app/UI integration, catalog generation, key
-//! generation, release packaging, or CI wiring. Those remain unclaimed by this
-//! slice. See `README.md` and `WIRE_FORMAT.md` in this crate.
+//! It deliberately does not contain installer invocation, app/UI integration,
+//! privilege elevation, automatic update checks, acceptance or download
+//! persistence, catalog generation, key generation, release packaging, or CI
+//! wiring. Those remain unclaimed by this slice. See `README.md` and
+//! `WIRE_FORMAT.md` in this crate.
 //!
 //! # Trust
 //!
@@ -44,6 +48,7 @@ mod error;
 mod key;
 mod select;
 mod sources;
+mod transport;
 mod version;
 mod wire;
 
@@ -61,5 +66,11 @@ pub use select::{
 };
 pub use sources::{
     CATALOG_URL, DownloadSource, DownloadTarget, GITHUB_BASE, PRIMARY_BASE, ReleaseSources,
+};
+pub use transport::{
+    AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
+    HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TransportConfig,
+    TransportFailure, check_and_download_update, download_catalog_bytes, fetch_verified_artifact,
+    fetch_verified_catalog,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};
