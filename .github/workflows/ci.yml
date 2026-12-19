@@ -1,25 +1,30 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# Three check names matter:
+# Two statuses and the per-image matrix matter:
 #   * `ci`        is required by main's ruleset and by the MergeSpan queue. It is
 #                 a thin job that passes only when the real aggregate `ci-gate`
 #                 passed.
 #   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
-#                 ended as success or skipped.
-#   * `screenshots` calls the reusable desktop-probe workflow. On pull requests
-#                 that touch the desktop build it captures and validates a real
-#                 window on all three hosted runners; queue candidates, scheduled
-#                 runs and manual runs always execute it. `ci-gate` requires it.
+#                 ended as success (the README parity check may be an explicit
+#                 out-of-scope skip on a pull request) and that every one of the
+#                 seven desktop jobs uploaded a validated screenshot.
+#   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
+#     once per exact hosted image. Each call runs the full platform gate on that
+#     image: fmt, clippy with -D warnings, nextest, the embedded OS-minimum
+#     check of the actual executable, and a real-window screenshot that the PNG
+#     validator accepts before it is uploaded.
 #
-# Path filtering applies to pull requests only. Queue candidate pushes,
-# scheduled runs and manual runs always execute the full matrix, so a candidate
-# never relies on a diff computed against another commit.
+# The seven images run on every pull request, including docs-only pull requests,
+# and on every queue-candidate push, scheduled run and manual run. Only the
+# README parity check stays path-scoped; an unknown or failed scope resolution
+# falls closed (it is treated as in scope, or fails the aggregate), never open.
 #
 # The workflow uses pull_request (never pull_request_target), contents: read,
 # no secrets and hosted runners only. Fork pull requests are not filtered out
 # here; GitHub's "Approve and run workflows" gate decides whether they execute.
 #
-# The CI shape is adapted from cc-switch (MIT, Copyright (c) 2025 Jason Young).
+# The CI shape is adapted from cc-switch (MIT, Copyright (c) 2025
+# Jason Young).
 # See THIRD_PARTY_NOTICES.md.
 
 name: ci
@@ -67,9 +72,7 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      rust: ${{ steps.scope.outputs.rust }}
       readme: ${{ steps.scope.outputs.readme }}
-      screenshots: ${{ steps.scope.outputs.screenshots }}
     steps:
       # Changed paths are only used for pull requests, where the action reads
       # the file list through the API and needs no checkout. Queue
@@ -81,15 +84,6 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
-            rust:
-              - "crates/**"
-              - "Cargo.toml"
-              - "Cargo.lock"
-              - "rust-toolchain.toml"
-              - ".config/nextest.toml"
-              - ".cargo/config.toml"
-              - ".cargo/config"
-              - ".github/workflows/ci.yml"
             readme:
               - "README*.md"
               - "crates/alloto-core/**"
@@ -99,45 +93,29 @@ jobs:
               - ".cargo/config.toml"
               - ".cargo/config"
               - ".github/workflows/ci.yml"
-            screenshots:
-              - "crates/**"
-              - "Cargo.toml"
-              - "Cargo.lock"
-              - "rust-toolchain.toml"
-              - ".config/nextest.toml"
-              - ".cargo/config.toml"
-              - ".cargo/config"
-              - ".github/workflows/ci.yml"
-              - ".github/workflows/desktop-probe.yml"
 
-      # Pull requests keep the changed-path scope. Everything else is full:
-      # queue candidate pushes, schedule and workflow_dispatch never depend on
-      # a diff. `:-true` preserves the string "false" when the filter reported it.
-      - name: Resolve check scope
+      # Pull requests keep the changed-path scope for README parity only.
+      # Everything else is full: queue candidate pushes, schedule and
+      # workflow_dispatch never depend on a diff. `:-true` makes an empty or
+      # filtered-out value fall closed as in scope; ci-gate also refuses a
+      # skipped README job unless the scope was explicitly resolved to false.
+      - name: Resolve README check scope
         id: scope
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          FILTER_RUST: ${{ steps.filter.outputs.rust }}
           FILTER_README: ${{ steps.filter.outputs.readme }}
-          FILTER_SCREENSHOTS: ${{ steps.filter.outputs.screenshots }}
         run: |
           set -euo pipefail
-          rust=true
           readme=true
-          screenshots=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            rust="${FILTER_RUST:-true}"
             readme="${FILTER_README:-true}"
-            screenshots="${FILTER_SCREENSHOTS:-true}"
           fi
           {
-            echo "rust=$rust"
             echo "readme=$readme"
-            echo "screenshots=$screenshots"
           } >> "$GITHUB_OUTPUT"
-          echo "scope: event=$EVENT_NAME ref=$REF rust=$rust readme=$readme screenshots=$screenshots"
+          echo "scope: event=$EVENT_NAME ref=$REF readme=$readme"
 
   actionlint:
     name: actionlint
@@ -163,17 +141,14 @@ jobs:
 
   readme-parity:
     name: README parity
-    runs-on: ubuntu-22.04
     needs: changes
+    # The only path-scoped check. An explicit pull-request scope of false skips
+    # this job and ci-gate accepts exactly that skip; any other skip or failure
+    # fails the aggregate.
     if: >-
-      always() &&
-      ((github.event_name == 'push' &&
-        github.event.created == false &&
-        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-       github.event_name == 'pull_request' ||
-       github.event_name == 'schedule' ||
-       github.event_name == 'workflow_dispatch') &&
+      needs.changes.result == 'success' &&
       needs.changes.outputs.readme == 'true'
+    runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:
       - name: Checkout
@@ -197,154 +172,115 @@ jobs:
       - name: Check README client names against the code registry
         run: cargo test -p alloto-core --test readme_clients
 
-  rust:
-    name: rust (${{ matrix.os }})
+  # Exactly one reusable call per required hosted image. Keeping them as seven
+  # explicitly named jobs (instead of one matrix) lets ci-gate require each job
+  # result and each non-empty artifact URL independently. Each call performs the
+  # full platform gate and uploads a validated screenshot, so the Rust checks
+  # and the capture never build twice in two separate jobs.
+  screenshots-macos-15:
+    name: screenshots (macos-15)
     if: >-
-      always() &&
-      ((github.event_name == 'push' &&
-        github.event.created == false &&
-        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-       github.event_name == 'pull_request' ||
-       github.event_name == 'schedule' ||
-       github.event_name == 'workflow_dispatch') &&
-      needs.changes.outputs.rust == 'true'
-    runs-on: ${{ matrix.os }}
-    needs: changes
-    timeout-minutes: 60
-    env:
-      # Skip DWARF generation in CI to reduce compile time and cache size.
-      CARGO_PROFILE_DEV_DEBUG: 0
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pinned images, matching the D0 plan.
-        os: [ubuntu-22.04, windows-2025, macos-15]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-          components: rustfmt, clippy
-
-      # Formatting is platform independent and cheap, so every matrix entry
-      # checks it before installing dependencies or restoring caches.
-      - name: Check Rust formatting
-        run: cargo fmt --all --check
-
-      # GPUI's Linux backends need native windowing, font and graphics headers.
-      - name: Install Linux system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config clang lld libssl-dev \
-            libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
-            libxkbcommon-x11-dev libvulkan1 libegl1-mesa-dev libgl1-mesa-dri
-          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
-
-      # Only the compilation directory is excluded. Do not touch the user-level
-      # Cargo home or any other path.
-      - name: Exclude the compilation directory from Windows Defender
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          try {
-            Add-MpPreference -ExclusionPath "${{ github.workspace }}\target"
-          } catch {
-            Write-Warning "Failed to configure the Windows Defender exclusion: $_"
-          }
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: ". -> target"
-          shared-key: alloto-desktop
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
-        with:
-          tool: cargo-nextest
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo nextest run --workspace --profile ci
-
-  # Real hosted-runner screenshot capture. Each OS is a separately named
-  # reusable call so the aggregate below can require every capture and every
-  # uploaded artifact explicitly instead of trusting one matrix result.
-  # Pull requests run these only when desktop-relevant paths change; queue
-  # candidates, schedules and manual runs always run all three. ci-gate accepts
-  # a skipped call only for an explicit out-of-scope pull request whose scope
-  # resolution succeeded.
-  screenshots-ubuntu:
-    name: screenshots (ubuntu-22.04)
-    needs: changes
-    if: >-
-      always() &&
-      ((github.event_name == 'push' &&
-        github.event.created == false &&
-        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-       github.event_name == 'pull_request' ||
-       github.event_name == 'schedule' ||
-       github.event_name == 'workflow_dispatch') &&
-      needs.changes.outputs.screenshots == 'true'
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
-      os: ubuntu-22.04
+      os: macos-15
 
-  screenshots-windows:
-    name: screenshots (windows-2025)
-    needs: changes
+  screenshots-macos-15-intel:
+    name: screenshots (macos-15-intel)
     if: >-
-      always() &&
-      ((github.event_name == 'push' &&
-        github.event.created == false &&
-        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-       github.event_name == 'pull_request' ||
-       github.event_name == 'schedule' ||
-       github.event_name == 'workflow_dispatch') &&
-      needs.changes.outputs.screenshots == 'true'
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-15-intel
+
+  screenshots-windows-2022:
+    name: screenshots (windows-2022)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: windows-2022
+
+  screenshots-macos-26:
+    name: screenshots (macos-26)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-26
+
+  screenshots-macos-26-intel:
+    name: screenshots (macos-26-intel)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-26-intel
+
+  screenshots-windows-2025:
+    name: screenshots (windows-2025)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-2025
 
-  screenshots-macos:
-    name: screenshots (macos-15)
-    needs: changes
+  screenshots-windows-11-arm:
+    name: screenshots (windows-11-arm)
     if: >-
-      always() &&
-      ((github.event_name == 'push' &&
-        github.event.created == false &&
-        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-       github.event_name == 'pull_request' ||
-       github.event_name == 'schedule' ||
-       github.event_name == 'workflow_dispatch') &&
-      needs.changes.outputs.screenshots == 'true'
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
-      os: macos-15
+      os: windows-11-arm
 
   # The real fail-closed aggregate. It is not path-scoped itself: it always
   # inspects every upstream result. `always()` is essential; without it an
@@ -356,10 +292,13 @@ jobs:
       - changes
       - actionlint
       - readme-parity
-      - rust
-      - screenshots-ubuntu
-      - screenshots-windows
-      - screenshots-macos
+      - screenshots-macos-15
+      - screenshots-macos-15-intel
+      - screenshots-windows-2022
+      - screenshots-macos-26
+      - screenshots-macos-26-intel
+      - screenshots-windows-2025
+      - screenshots-windows-11-arm
     if: >-
       always() &&
       ((github.event_name == 'push' &&
@@ -372,78 +311,126 @@ jobs:
     timeout-minutes: 10
     permissions: {}
     steps:
-      - name: Fail closed on every upstream result
+      - name: Fail closed on every upstream result and artifact
         shell: bash
         env:
           NEEDS: ${{ toJSON(needs) }}
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
-          SCREENSHOTS_SCOPE: ${{ needs.changes.outputs.screenshots }}
-          UBUNTU_URL: ${{ needs.screenshots-ubuntu.outputs.artifact-url }}
-          WINDOWS_URL: ${{ needs.screenshots-windows.outputs.artifact-url }}
-          MACOS_URL: ${{ needs.screenshots-macos.outputs.artifact-url }}
+          README_SCOPE: ${{ needs.changes.outputs.readme }}
+          MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
+          MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
+          WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
+          MACOS_26_URL: ${{ needs.screenshots-macos-26.outputs.artifact-url }}
+          MACOS_26_INTEL_URL: ${{ needs.screenshots-macos-26-intel.outputs.artifact-url }}
+          WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
+          WINDOWS_11_ARM_URL: ${{ needs.screenshots-windows-11-arm.outputs.artifact-url }}
         run: |
           set -euo pipefail
           echo "$NEEDS" | jq -S .
 
-          expected=(changes actionlint readme-parity rust screenshots-ubuntu screenshots-windows screenshots-macos)
+          expected=(
+            changes
+            actionlint
+            readme-parity
+            screenshots-macos-15
+            screenshots-macos-15-intel
+            screenshots-windows-2022
+            screenshots-macos-26
+            screenshots-macos-26-intel
+            screenshots-windows-2025
+            screenshots-windows-11-arm
+          )
           actual_count=$(jq 'length' <<< "$NEEDS")
           if [ "$actual_count" -ne "${#expected[@]}" ]; then
             echo "::error::expected ${#expected[@]} upstream jobs, got $actual_count"
             exit 1
           fi
 
+          for job in "${expected[@]}"; do
+            if [ "$(jq -r --arg job "$job" 'has($job)' <<< "$NEEDS")" != "true" ]; then
+              echo "::error::expected upstream job '$job' is missing from needs"
+              exit 1
+            fi
+          done
+
           result_of() {
             jq -r --arg job "$1" \
               'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
           }
 
-          for job in changes actionlint readme-parity rust; do
+          for job in changes actionlint; do
             result=$(result_of "$job")
             echo "$job=$result"
-            case "$result" in
-              success|skipped) ;;
-              *)
-                echo "::error::required job '$job' ended as '$result'"
-                exit 1
-                ;;
-            esac
+            if [ "$result" != "success" ]; then
+              echo "::error::required job '$job' ended as '$result'"
+              exit 1
+            fi
           done
 
-          out_of_scope=false
-          if [ "$EVENT_NAME" = "pull_request" ] &&
-             [ "$CHANGES_RESULT" = "success" ] &&
-             [ "$SCREENSHOTS_SCOPE" = "false" ]; then
-            out_of_scope=true
-            echo "screenshots: explicit out-of-scope pull request (scope resolved successfully with screenshots=false)"
+          readme_result=$(result_of readme-parity)
+          echo "readme-parity=$readme_result readme-scope=${README_SCOPE:-<empty>}"
+          if [ "$readme_result" = "success" ]; then
+            :
+          elif [ "$readme_result" = "skipped" ] &&
+               [ "$EVENT_NAME" = "pull_request" ] &&
+               [ "$CHANGES_RESULT" = "success" ] &&
+               [ "$README_SCOPE" = "false" ]; then
+            echo "readme-parity: skipped for an explicit out-of-scope pull request"
+          else
+            echo "::error::readme-parity ended as '$readme_result' (event=$EVENT_NAME readme-scope=${README_SCOPE:-<empty>})"
+            exit 1
           fi
 
           check_screenshot() {
             local job="$1"
-            local url="$2"
+            local image="$2"
+            local url="$3"
             local result
             result=$(result_of "$job")
-            echo "$job=$result artifact-url=${url:-<empty>}"
-            if [ "$result" = "success" ]; then
-              if [ -z "$url" ]; then
-                echo "::error::required screenshot job '$job' succeeded without an uploaded artifact URL"
-                exit 1
-              fi
-            elif [ "$result" = "skipped" ] && [ "$out_of_scope" = "true" ]; then
-              echo "$job: skipped as an explicit out-of-scope pull request"
-            else
-              echo "::error::required screenshot job '$job' ended as '$result' (out_of_scope=$out_of_scope)"
+            echo "$job=$result image=$image artifact-url=${url:-<empty>}"
+            if [ "$result" != "success" ]; then
+              echo "::error::required desktop job '$job' ended as '$result'"
               exit 1
             fi
+            case "$url" in
+              https://*) ;;
+              *)
+                echo "::error::required desktop job '$job' succeeded without a valid uploaded artifact URL"
+                exit 1
+                ;;
+            esac
           }
 
-          check_screenshot screenshots-ubuntu "$UBUNTU_URL"
-          check_screenshot screenshots-windows "$WINDOWS_URL"
-          check_screenshot screenshots-macos "$MACOS_URL"
+          check_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
+          check_screenshot screenshots-macos-15-intel macos-15-intel "$MACOS_15_INTEL_URL"
+          check_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
+          check_screenshot screenshots-macos-26 macos-26 "$MACOS_26_URL"
+          check_screenshot screenshots-macos-26-intel macos-26-intel "$MACOS_26_INTEL_URL"
+          check_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
+          check_screenshot screenshots-windows-11-arm windows-11-arm "$WINDOWS_11_ARM_URL"
+
+          {
+            echo "### D0 desktop matrix"
+            echo ""
+            echo "All seven hosted images ran the full checks, validated the executable minimum, captured a real probe window, and uploaded a validated screenshot."
+            echo ""
+            echo "| Hosted image | Result | Screenshot artifact |"
+            echo "| --- | --- | --- |"
+            echo "| macos-15 | success | [download]($MACOS_15_URL) |"
+            echo "| macos-15-intel | success | [download]($MACOS_15_INTEL_URL) |"
+            echo "| windows-2022 | success | [download]($WINDOWS_2022_URL) |"
+            echo "| macos-26 | success | [download]($MACOS_26_URL) |"
+            echo "| macos-26-intel | success | [download]($MACOS_26_INTEL_URL) |"
+            echo "| windows-2025 | success | [download]($WINDOWS_2025_URL) |"
+            echo "| windows-11-arm | success | [download]($WINDOWS_11_ARM_URL) |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   # Required by main's ruleset and the MergeSpan queue. It exists only to
   # mirror ci-gate: success here means ci-gate succeeded, and every other
-  # ci-gate result (failure, cancellation, missing) fails this check.
+  # ci-gate result (failure, cancellation, missing) fails this check. This is
+  # the single required compatibility status; no matrix job is required
+  # separately.
   ci:
     name: ci
     needs: [ci-gate]

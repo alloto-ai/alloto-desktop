@@ -1,22 +1,24 @@
-# Required D0 screenshot job, called once per OS by ci.yml for pull requests
-# that touch the desktop build and for every MergeSpan queue candidate. It can
-# also be run directly with workflow_dispatch for debugging.
+# Required per-image desktop gate, called seven times by ci.yml, once for each
+# exact hosted runner image:
 #
-# Each call launches the real GPUI probe window on the requested hosted runner,
-# captures the screen with the same commands validated by the D0 experiment, and
-# then runs a small Rust validator over the PNG. The validator fails closed
-# unless it finds the probe window background and the three product-owned marker
-# blocks, in order, on one row. A blank or unrelated desktop screenshot
-# therefore cannot pass.
+#   macos-15, macos-15-intel, windows-2022,
+#   macos-26, macos-26-intel, windows-2025, windows-11-arm
+#
+# Each call runs the whole platform gate on that image: formatting, clippy with
+# -D warnings, nextest, a build of the actual app binary, the embedded
+# OS-minimum check for that binary, and a real GPUI probe window capture. The
+# screenshot must pass the Rust PNG validator (probe background plus three
+# product-owned marker blocks in order) before it is uploaded. The uploaded
+# artifact URL is returned as a workflow output so ci.yml can require it and
+# label it by the exact image name.
 #
 # There is deliberately no `pull_request` trigger here: ci.yml owns the PR
-# trigger and calls this workflow three times with an explicit OS, so a PR never
-# runs the capture twice. Manual dispatch runs one explicitly chosen OS.
+# trigger and calls this workflow seven times. A PR therefore runs each image
+# exactly once and never duplicates the Rust build in a separate job. Manual
+# dispatch runs one explicitly chosen image for debugging.
 #
 # The job uses pull_request (never pull_request_target), contents: read only, no
 # secrets, hosted runners only, and never reads or writes client/user config.
-# The uploaded artifact URL is returned as a workflow output and added to the
-# workflow summary, which is visible from the PR's checks page.
 
 name: desktop-probe
 
@@ -24,7 +26,7 @@ on:
   workflow_call:
     inputs:
       os:
-        description: Hosted runner image to capture on.
+        description: Exact GitHub-hosted runner image label.
         required: true
         type: string
     outputs:
@@ -34,14 +36,18 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: Hosted runner image to capture on.
+        description: Exact GitHub-hosted runner image label.
         required: true
         type: choice
-        default: ubuntu-22.04
+        default: macos-15
         options:
-          - ubuntu-22.04
-          - windows-2025
           - macos-15
+          - macos-15-intel
+          - windows-2022
+          - macos-26
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
 
 permissions:
   contents: read
@@ -50,6 +56,8 @@ env:
   # Use the same explicit target directory on every runner so the capture
   # commands never depend on a repo-level Cargo config.
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  # Skip DWARF generation in CI to reduce compile time and cache/disk use.
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 concurrency:
   group: desktop-probe-${{ inputs.os }}-${{ github.event.pull_request.number || github.run_id }}
@@ -57,9 +65,9 @@ concurrency:
 
 jobs:
   probe:
-    name: screenshot (${{ inputs.os }})
+    name: desktop checks + screenshot (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       artifact-url: ${{ steps.upload.outputs.artifact-url }}
     steps:
@@ -80,81 +88,97 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
 
-      - name: Install Linux build and screenshot dependencies
-        if: runner.os == 'Linux'
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      # The repo-level .cargo/config.toml is the canonical macOS deployment
+      # target. Setting the same value here keeps the compile minimum explicit
+      # for this job as well; the executable check below proves the binary.
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      # Only the compilation directory is excluded. Do not touch the user-level
+      # Cargo home or any other path.
+      - name: Exclude the compilation directory from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config clang lld libssl-dev \
-            libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
-            libxkbcommon-x11-dev libvulkan1 libegl1-mesa-dev libgl1-mesa-dri \
-            xvfb imagemagick x11-utils
-          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}\target"
+          } catch {
+            Write-Warning "Failed to configure the Windows Defender exclusion: $_"
+          }
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: ". -> target"
           shared-key: alloto-desktop
-          save-if: false
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo nextest run --workspace --profile ci
+
+      # Builds the app binary and the screenshot validator. The minimum check
+      # and the capture both inspect this same executable.
       - name: Build the probe and screenshot validator
         run: cargo build -p alloto-desktop
 
-      # Xvfb gives GPUI an X11 display. WGPU_BACKEND=gl plus llvmpipe asks wgpu
-      # for a software-rendered OpenGL adapter. The ready marker gates when to
-      # capture; the screenshot validator then proves the window painted.
-      - name: Capture and validate the desktop (Linux/Xvfb)
-        if: runner.os == 'Linux'
+      # Contract with the OS-minimum change: the helper reads
+      # LC_BUILD_VERSION minos from the real binary and fails unless it is 12.0.
+      - name: Verify embedded macOS 12.0 deployment target
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          marker="$RUNNER_TEMP/alloto-probe-marker.txt"
-          shot="$RUNNER_TEMP/alloto-probe-ubuntu-22.04.png"
-          log="$RUNNER_TEMP/alloto-probe.log"
-
-          export DISPLAY=:99
-          unset WAYLAND_DISPLAY
-          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >"$RUNNER_TEMP/xvfb.log" 2>&1 &
-          xvfb_pid=$!
-          trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
-          sleep 2
-
-          export WGPU_BACKEND=gl
-          export LIBGL_ALWAYS_SOFTWARE=1
-          "$CARGO_TARGET_DIR/debug/alloto-desktop" \
-            --probe-ready-file "$marker" \
-            --probe-hold-seconds 25 >"$log" 2>&1 &
-          app_pid=$!
-
-          for _ in $(seq 1 45); do
-            [ -f "$marker" ] && break
-            sleep 1
-          done
-          if [ ! -f "$marker" ]; then
-            echo "::error::probe marker was not observed on Linux (frame callback did not run)"
-            cat "$log" || true
-            kill "$app_pid" 2>/dev/null || true
+          exe="$CARGO_TARGET_DIR/debug/alloto-desktop"
+          test -f "$exe"
+          if [ ! -f scripts/check-macos-minimum.sh ]; then
+            echo "::error::scripts/check-macos-minimum.sh is missing; the OS-minimum change must land with this workflow"
             exit 1
           fi
+          bash scripts/check-macos-minimum.sh "$exe"
 
-          sleep 3
-          import -display :99 -window root "$shot"
-          test -s "$shot"
-          identify "$shot"
-          kill "$app_pid" 2>/dev/null || true
-          wait "$app_pid" 2>/dev/null || true
-          cat "$marker" "$log"
-          "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
+      # Contract with the OS-minimum change: the helper inspects the manifest
+      # embedded in the real executable and fails unless it declares Windows 10.
+      - name: Verify embedded Windows 10+ manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "debug\alloto-desktop.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "executable not found: $exe"
+          }
+          if (-not (Test-Path -LiteralPath "scripts/check-windows-manifest.ps1")) {
+            throw "scripts/check-windows-manifest.ps1 is missing; the OS-minimum change must land with this workflow"
+          }
+          pwsh -NoProfile -File scripts/check-windows-manifest.ps1 "$exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows manifest validation failed"
+          }
 
+      # The ready marker gates when to capture; the PNG validator then proves the
+      # window actually painted. A marker alone is never accepted.
       - name: Capture and validate the desktop (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           marker="$RUNNER_TEMP/alloto-probe-marker.txt"
-          shot="$RUNNER_TEMP/alloto-probe-macos-15.png"
+          shot="$RUNNER_TEMP/alloto-probe-${{ inputs.os }}.png"
           log="$RUNNER_TEMP/alloto-probe.log"
 
           "$CARGO_TARGET_DIR/debug/alloto-desktop" \
@@ -167,7 +191,7 @@ jobs:
             sleep 1
           done
           if [ ! -f "$marker" ]; then
-            echo "::error::probe marker was not observed on macOS (frame callback did not run)"
+            echo "::error::probe marker was not observed on ${{ inputs.os }} (frame callback did not run)"
             cat "$log" || true
             kill "$app_pid" 2>/dev/null || true
             exit 1
@@ -188,7 +212,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $marker = Join-Path $env:RUNNER_TEMP "alloto-probe-marker.txt"
-          $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-windows-2025.png"
+          $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-${{ inputs.os }}.png"
           $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
           $targetDir = Join-Path $env:CARGO_TARGET_DIR "debug"
@@ -211,7 +235,7 @@ jobs:
             Start-Sleep -Seconds 1
           }
           if (-not $sawMarker) {
-            Write-Error "probe marker was not observed on Windows (frame callback did not run)"
+            Write-Error "probe marker was not observed on ${{ inputs.os }} (frame callback did not run)"
           }
 
           Start-Sleep -Seconds 3
@@ -254,7 +278,6 @@ jobs:
           path: |
             ${{ runner.temp }}/alloto-probe*.png
             ${{ runner.temp }}/alloto-probe*.log
-            ${{ runner.temp }}/xvfb.log
           if-no-files-found: error
           retention-days: 14
 
@@ -274,7 +297,7 @@ jobs:
               echo "- **Screenshot artifact upload produced no URL.**"
             fi
             echo ""
-            echo "This job ends green only when the validator found the probe window background and all three marker blocks in the PNG."
+            echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
           } >> "$GITHUB_STEP_SUMMARY"
           if [ -z "${ARTIFACT_URL:-}" ]; then
             echo "::error::screenshot artifact URL is missing"

@@ -8,7 +8,7 @@ projects.
 
 The CI workflow shape in `.github/workflows/ci.yml` (changed-path scoping,
 fail-closed aggregate result checks, Windows Defender compilation-directory
-exclusion, and the pinned three-platform matrix) is adapted from
+exclusion, and the pinned hosted-image matrix) is adapted from
 [cc-switch](https://github.com/farion1231/cc-switch), reviewed at commit
 `9c4ed61`.
 
