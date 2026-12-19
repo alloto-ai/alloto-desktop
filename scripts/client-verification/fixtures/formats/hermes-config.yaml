@@ -1,0 +1,6 @@
+# Synthetic Hermes config sample only.
+model: alloto-sample-model
+providers:
+  alloto:
+    base_url: https://api.example.invalid/v1
+    api_key: SYNTHETIC-NOT-A-KEY

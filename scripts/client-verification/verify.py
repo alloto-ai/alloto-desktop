@@ -1,0 +1,949 @@
+#!/usr/bin/env python3
+"""Metadata-only, fixture-first observation for the Alloto desktop clients.
+
+This first slice is intentionally inert:
+
+* it never executes a client binary, never runs ``--version``, never installs a
+  package, and never reads a real config/auth file;
+* it reports only PATH command presence, fixed canonical app/extension names,
+  Windows uninstall-registry presence (counts and scopes only), and ``lstat``
+  metadata for canonical config candidates;
+* it parses repository-owned synthetic format samples, not client files;
+* on Windows it may run exactly one fixed OS command, ``wsl.exe --list
+  --quiet``, and reports a count only if it finds usable list entries.
+  Provisioning is always unknown. It does not verify WSL2 and never creates,
+  imports, starts, or writes a distribution.
+
+The script refuses to run outside GitHub Actions unless it is pointed at a
+synthetic fixture root with ``--allow-local-fixture``. That guard keeps an
+accidental local invocation away from a developer's real home directory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import glob
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Iterable
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[1]
+DEFAULT_MANIFEST = SCRIPT_DIR / "clients.json"
+CLIENT_NAME_RE = re.compile(r'display_name:\s*"([^"]+)"')
+
+EXACT_IMAGES = (
+    "macos-15",
+    "macos-15-intel",
+    "windows-2022",
+    "xcode-27",
+    "macos-26-intel",
+    "windows-2025",
+    "windows-11-arm",
+)
+
+DETECTION_STATUSES = ("present", "absent", "unknown")
+WSL_STATUSES = ("not_applicable", "not_requested", "listed", "unknown")
+
+
+class VerificationError(RuntimeError):
+    """A verifier bug or safety violation, not a client observation."""
+
+
+def utc_now() -> str:
+    return _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_manifest(path: Path) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise VerificationError("manifest_read_failed") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VerificationError("manifest_invalid_json") from exc
+
+    clients = data.get("clients")
+    if not isinstance(clients, list) or not clients:
+        raise VerificationError("manifest_clients_missing")
+    expected_names = registry_names()
+    actual_names = [client.get("display_name") for client in clients]
+    if actual_names != expected_names:
+        raise VerificationError("manifest_names_mismatch")
+    ids = [client.get("id") for client in clients]
+    if len(set(ids)) != len(ids):
+        raise VerificationError("manifest_ids_not_unique")
+    for client in clients:
+        for key in ("id", "display_name", "kind", "macos", "windows"):
+            if key not in client:
+                raise VerificationError("manifest_missing_fields")
+        format_config = client.get("format")
+        if format_config is not None:
+            if not isinstance(format_config, dict):
+                raise VerificationError("manifest_format_invalid")
+            parser = format_config.get("parser")
+            sample = format_config.get("sample")
+            if parser not in (None, "json", "jsonc", "toml", "yaml"):
+                raise VerificationError("manifest_format_invalid")
+            if bool(parser) != bool(sample):
+                raise VerificationError("manifest_format_invalid")
+    data["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
+    return data
+
+
+def registry_names() -> list[str]:
+    registry = REPO_ROOT / "crates" / "alloto-core" / "src" / "clients.rs"
+    try:
+        text = registry.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise VerificationError("registry_read_failed") from exc
+    return CLIENT_NAME_RE.findall(text)
+
+
+def normalize_platform(requested: str) -> str:
+    if requested in ("macos", "windows"):
+        return requested
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("win"):
+        return "windows"
+    raise VerificationError("unsupported_platform")
+
+
+class RunContext:
+    def __init__(self, args: argparse.Namespace) -> None:
+        runner_os = os.environ.get("RUNNER_OS", "")
+        self.in_ci = (
+            os.environ.get("GITHUB_ACTIONS") == "true"
+            and runner_os in ("macOS", "Windows")
+        )
+        self.fixture_root = Path(args.fixture_root).resolve() if args.fixture_root else None
+        self.fixture_mode = self.fixture_root is not None
+        if not self.in_ci and not (self.fixture_mode and args.allow_local_fixture):
+            raise VerificationError("local_run_refused")
+        self.platform = normalize_platform(args.platform)
+        self.probe_wsl = bool(args.probe_wsl) and self.platform == "windows"
+        self.out_dir = Path(args.out).resolve()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        requested_image = os.environ.get("ALLOTO_VERIFY_IMAGE", "")
+        self.image = requested_image if requested_image in EXACT_IMAGES else "unknown"
+        self.home = Path(os.environ.get("HOME") or os.environ.get("USERPROFILE") or "~").expanduser()
+        if self.fixture_mode:
+            assert self.fixture_root is not None
+            self.home = self.fixture_root / "home"
+            self.home.mkdir(parents=True, exist_ok=True)
+            bin_dir = self.fixture_root / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            # Keep the synthetic run away from a developer's real Homebrew or
+            # npm-global tools. Only the fixture bin and base OS paths are
+            # visible; no client binary is executed regardless.
+            os.environ["PATH"] = str(bin_dir) + os.pathsep + os.defpath
+            os.environ["HOME"] = str(self.home)
+            os.environ["USERPROFILE"] = str(self.home)
+
+    def expand_for_lstat(self, raw: str) -> Path:
+        value = raw
+        replacements = {
+            "%USERPROFILE%": str(self.home),
+            "%APPDATA%": str(self.fixture_root / "AppData" / "Roaming")
+            if self.fixture_mode
+            else os.environ.get("APPDATA", ""),
+            "%LOCALAPPDATA%": str(self.fixture_root / "AppData" / "Local")
+            if self.fixture_mode
+            else os.environ.get("LOCALAPPDATA", ""),
+        }
+        for needle, replacement in replacements.items():
+            value = value.replace(needle, replacement)
+        if value.startswith("~/"):
+            value = str(self.home / value[2:])
+        if self.fixture_mode and value.startswith("/Applications/"):
+            value = str(self.fixture_root / value.lstrip("/"))
+        return Path(value)
+
+    def timeout(self, seconds: float) -> float:
+        return max(1.0, float(seconds))
+
+
+def _md_cell(value: Any) -> str:
+    text = "" if value is None else str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def stat_metadata(ctx: RunContext, declared: str) -> dict[str, Any]:
+    """Return lstat-only metadata for a canonical declared path.
+
+    The expanded path is never returned or logged. ``declared`` is the fixed
+    manifest template (for example ``~/.codex/config.toml``).
+    """
+
+    result: dict[str, Any] = {
+        "declared": declared,
+        "exists": False,
+        "kind": "absent",
+    }
+    try:
+        st = ctx.expand_for_lstat(declared).lstat()
+    except OSError:
+        return result
+    result["exists"] = True
+    if stat.S_ISDIR(st.st_mode):
+        result["kind"] = "directory"
+    elif stat.S_ISREG(st.st_mode):
+        result["kind"] = "file"
+        result["size_bytes"] = st.st_size
+    else:
+        result["kind"] = "other"
+    return result
+
+
+def command_checks(ctx: RunContext, names: Iterable[str]) -> list[dict[str, Any]]:
+    results = []
+    for name in names:
+        results.append(
+            {
+                "command": str(name),
+                "present": shutil.which(str(name)) is not None,
+                "checked": True,
+            }
+        )
+    return results
+
+
+def app_checks(ctx: RunContext, client: dict[str, Any]) -> list[dict[str, Any]]:
+    platform_section = client[ctx.platform]
+    results: list[dict[str, Any]] = []
+    if ctx.platform == "macos":
+        for declared in platform_section.get("app_bundles", []):
+            path = ctx.expand_for_lstat(declared)
+            results.append(
+                {
+                    "declared": declared,
+                    "present": path.is_dir(),
+                    "checked": True,
+                }
+            )
+    else:
+        for declared in platform_section.get("app_globs", []):
+            matches = glob.glob(str(ctx.expand_for_lstat(declared)))
+            results.append(
+                {
+                    "declared": declared,
+                    "present": any(Path(match).is_file() for match in matches),
+                    "checked": True,
+                }
+            )
+    return results
+
+
+def extension_checks(ctx: RunContext, client: dict[str, Any]) -> list[dict[str, Any]]:
+    results = []
+    for declared in client[ctx.platform].get("extension_globs", []):
+        matches = glob.glob(str(ctx.expand_for_lstat(declared)))
+        results.append(
+            {
+                "declared": declared,
+                "present": any(Path(match).is_dir() for match in matches),
+                "checked": True,
+            }
+        )
+    return results
+
+
+def windows_registry_presence(
+    ctx: RunContext, names: Iterable[str]
+) -> dict[str, Any]:
+    wanted = [str(name).lower() for name in names if name]
+    result: dict[str, Any] = {
+        "applicable": ctx.platform == "windows",
+        "checked": False,
+        "match": False,
+        "match_count": 0,
+        "scopes": [],
+    }
+    if ctx.platform != "windows":
+        result["checked"] = True
+        return result
+    if ctx.fixture_mode or not wanted:
+        return result
+    try:
+        import winreg  # type: ignore[attr-defined]
+    except ImportError:
+        return result
+
+    roots = (
+        ("HKLM", winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+        (
+            "HKLM_WOW6432",
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ),
+        ("HKCU", winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+    )
+    for scope, root, key_path in roots:
+        try:
+            with winreg.OpenKey(root, key_path) as key:
+                result["scopes"].append(scope)
+                index = 0
+                while True:
+                    try:
+                        subkey_name = winreg.EnumKey(key, index)
+                    except OSError:
+                        break
+                    index += 1
+                    try:
+                        with winreg.OpenKey(key, subkey_name) as subkey:
+                            display_name, _ = winreg.QueryValueEx(subkey, "DisplayName")
+                    except OSError:
+                        continue
+                    if not isinstance(display_name, str):
+                        continue
+                    lowered = display_name.lower()
+                    if any(name in lowered for name in wanted):
+                        result["match"] = True
+                        result["match_count"] += 1
+        except OSError:
+            continue
+    result["checked"] = bool(result["scopes"])
+    return result
+
+
+def _decode_wsl_output(raw: bytes) -> str:
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if b"\x00" in raw[:40]:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def interpret_wsl_result(returncode: int, stdout: bytes, stderr: bytes) -> dict[str, Any]:
+    """Convert a fixed ``wsl --list --quiet`` result into safe metadata.
+
+    No distribution name, raw output, or error text is returned. A failed or
+    inconclusive command (including blank stdout on success) is ``unknown``.
+    Usable list entries yield only a count, never a WSL2 claim.
+    """
+
+    del stderr  # never surface raw OS error text
+    base: dict[str, Any] = {
+        "status": "unknown",
+        "distro_count": None,
+        "provisioned": "unknown",
+    }
+    if returncode != 0:
+        base["reason"] = "non_zero_exit"
+        return base
+    try:
+        text = _decode_wsl_output(stdout)
+    except Exception:
+        base["reason"] = "decode_error"
+        return base
+    lines = []
+    for line in text.replace("\r", "\n").splitlines():
+        line = line.strip().strip("\ufeff")
+        if not line.replace("\x00", "").strip():
+            continue
+        if line.lower().startswith("windows subsystem for linux"):
+            continue
+        lines.append(line)
+    if not lines:
+        # A successful exit without list entries does not establish absence.
+        base["reason"] = "no_usable_output"
+        return base
+    return {
+        "status": "listed",
+        "distro_count": len(lines),
+        "provisioned": "unknown",
+    }
+
+
+def probe_wsl(ctx: RunContext) -> dict[str, Any]:
+    if ctx.platform != "windows":
+        return {
+            "status": "not_applicable",
+            "distro_count": None,
+            "provisioned": "unknown",
+        }
+    if not ctx.probe_wsl:
+        return {
+            "status": "not_requested",
+            "distro_count": None,
+            "provisioned": "unknown",
+        }
+    if ctx.fixture_mode:
+        return {
+            "status": "not_requested",
+            "distro_count": None,
+            "provisioned": "unknown",
+            "reason": "fixture_mode",
+        }
+    wsl = shutil.which("wsl.exe")
+    if wsl is None:
+        return {
+            "status": "unknown",
+            "distro_count": None,
+            "provisioned": "unknown",
+            "reason": "unavailable",
+        }
+    try:
+        completed = subprocess.run(
+            [wsl, "--list", "--quiet"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=ctx.timeout(20),
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "unknown",
+            "distro_count": None,
+            "provisioned": "unknown",
+            "reason": "timeout",
+        }
+    except OSError:
+        return {
+            "status": "unknown",
+            "distro_count": None,
+            "provisioned": "unknown",
+            "reason": "spawn_error",
+        }
+    return interpret_wsl_result(completed.returncode, completed.stdout, completed.stderr)
+
+
+def strip_jsonc(text: str) -> str:
+    """Remove comments and trailing commas so json.loads can parse a JSONC sample."""
+
+    out: list[str] = []
+    index = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < len(text) and text[index + 1] == "/":
+            while index < len(text) and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char == "/" and index + 1 < len(text) and text[index + 1] == "*":
+            index += 2
+            while index + 1 < len(text) and not (
+                text[index] == "*" and text[index + 1] == "/"
+            ):
+                index += 1
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+
+    stripped = "".join(out)
+    result: list[str] = []
+    in_string = False
+    escaped = False
+    index = 0
+    while index < len(stripped):
+        char = stripped[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == ",":
+            lookahead = index + 1
+            while lookahead < len(stripped) and stripped[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead < len(stripped) and stripped[lookahead] in "]}":
+                index += 1
+                continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
+def parse_format_sample(sample: Path, parser: str) -> dict[str, Any]:
+    try:
+        text = sample.read_text(encoding="utf-8")
+    except OSError:
+        return {"status": "invalid", "reason": "unreadable_fixture"}
+    try:
+        if parser == "json":
+            json.loads(text)
+        elif parser == "jsonc":
+            json.loads(strip_jsonc(text))
+        elif parser == "toml":
+            try:
+                import tomllib
+            except ImportError:
+                return {"status": "skipped", "reason": "tomllib_unavailable"}
+            tomllib.loads(text)
+        elif parser == "yaml":
+            try:
+                import yaml  # type: ignore[import-not-found]
+            except ImportError:
+                return {"status": "skipped", "reason": "pyyaml_unavailable"}
+            yaml.safe_load(text)
+        else:
+            return {"status": "skipped", "reason": "unsupported_parser"}
+    except Exception:
+        return {"status": "invalid", "reason": "parse_error"}
+    return {"status": "ok"}
+
+
+def observe_client(
+    ctx: RunContext, client: dict[str, Any], format_result: dict[str, Any] | None
+) -> dict[str, Any]:
+    platform_section = client[ctx.platform]
+    commands = command_checks(ctx, platform_section.get("commands", []))
+    apps = app_checks(ctx, client)
+    extensions = extension_checks(ctx, client)
+    registry = windows_registry_presence(ctx, platform_section.get("registry_names", []))
+
+    evidence_flags = [
+        bool(item["present"]) for item in commands + apps + extensions
+    ]
+    if registry["applicable"]:
+        evidence_flags.append(bool(registry["match"]))
+
+    checks = [bool(item["checked"]) for item in commands + apps + extensions]
+    if registry["applicable"]:
+        checks.append(bool(registry["checked"]))
+    if any(evidence_flags):
+        detected = "present"
+    elif all(checks):
+        detected = "absent"
+    else:
+        detected = "unknown"
+
+    configs = [
+        stat_metadata(ctx, declared)
+        for declared in platform_section.get("config_candidates", [])
+    ]
+
+    return {
+        "id": client["id"],
+        "display_name": client["display_name"],
+        "kind": client["kind"],
+        "detected": detected,
+        "detection": {
+            "commands": commands,
+            "apps": apps,
+            "extensions": extensions,
+            "registry": registry,
+        },
+        "config_candidates": configs,
+        "format_sample_check": format_result,
+        "install_check": {
+            "status": "deferred",
+            "reason": "no_install_in_slice_1",
+        },
+        "version_check": {
+            "status": "deferred",
+            "reason": "no_client_execution_in_slice_1",
+        },
+        "reload_expectation": {
+            "status": "not_verified",
+            "text": (client.get("reload_expectation") or {}).get("text", ""),
+            "source": (client.get("reload_expectation") or {}).get("source", ""),
+        },
+        "interactive_gaps": client.get("interactive_gaps", []),
+    }
+
+
+def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> dict[str, Any]:
+    clients = manifest["clients"]
+    observations = []
+    for client in clients:
+        format_config = client.get("format") or {}
+        parser = format_config.get("parser")
+        sample = format_config.get("sample")
+        format_result = None
+        if parser and sample:
+            format_result = parse_format_sample(SCRIPT_DIR / sample, parser)
+            format_result["parser"] = parser
+            format_result["sample"] = sample
+            format_result["synthetic"] = True
+            format_result["note"] = format_config.get("note", "")
+        observations.append(observe_client(ctx, client, format_result))
+
+    present = [item for item in observations if item["detected"] == "present"]
+    absent = [item for item in observations if item["detected"] == "absent"]
+    unknown = [item for item in observations if item["detected"] == "unknown"]
+    configs_existing = [
+        config
+        for item in observations
+        for config in item["config_candidates"]
+        if config["exists"]
+    ]
+    format_ok = [
+        item
+        for item in observations
+        if item.get("format_sample_check")
+        and item["format_sample_check"]["status"] == "ok"
+    ]
+    format_skipped = [
+        item
+        for item in observations
+        if item.get("format_sample_check")
+        and item["format_sample_check"]["status"] == "skipped"
+    ]
+    format_invalid = [
+        item
+        for item in observations
+        if item.get("format_sample_check")
+        and item["format_sample_check"]["status"] == "invalid"
+    ]
+
+    return {
+        "schema_version": 2,
+        "slice": 1,
+        "mode": "metadata_fixture_only",
+        "generated_at_utc": utc_now(),
+        "runner": {
+            "image": ctx.image,
+            "platform": ctx.platform,
+            "fixture_mode": ctx.fixture_mode,
+            "in_github_actions": ctx.in_ci,
+        },
+        "safety": {
+            "client_binaries_executed": False,
+            "client_versions_read": False,
+            "client_config_contents_read": False,
+            "client_config_written": False,
+            "desktop_gui_launched": False,
+            "login_or_credentials_used": False,
+            "client_api_traffic_sent": False,
+            "package_installed": False,
+            "wsl_distribution_touched": False,
+            "wsl2_verified": False,
+        },
+        "summary": {
+            "clients_total": len(observations),
+            "clients_present": len(present),
+            "clients_absent": len(absent),
+            "clients_unknown": len(unknown),
+            "config_candidates_existing": len(configs_existing),
+            "format_samples_ok": len(format_ok),
+            "format_samples_skipped": len(format_skipped),
+            "format_samples_invalid": len(format_invalid),
+            "install_checks_deferred": len(observations),
+            "version_checks_deferred": len(observations),
+        },
+        "manifest": {
+            "path": manifest_label,
+            "sha256": manifest.get("manifest_sha256", ""),
+        },
+        "clients": observations,
+        "wsl": probe_wsl(ctx) if ctx.probe_wsl or ctx.platform != "windows" else {
+            "status": "not_requested",
+            "distro_count": None,
+            "provisioned": "unknown",
+        },
+        "not_proven": [
+            "That a PATH command, app, extension, or registry entry belongs to a usable client; presence is not a runtime check.",
+            "That a client is installed, was installed, or supports the official install path; installs are deferred.",
+            "That a client runs, reports a version, or accepts the Alloto gateway; execution is deferred.",
+            "That a configuration candidate is the path a real client uses; only lstat metadata exists.",
+            "That any real client config has the synthetic format shown here.",
+            "That switching accounts preserves sessions, that signed thinking is accepted, or that keychain access is non-interactive.",
+            "That WSL2 is present or usable; WSL is a failed-safe list/count only and is never started.",
+        ],
+    }
+
+
+def _config_cell(configs: list[dict[str, Any]]) -> str:
+    present = [config for config in configs if config["exists"]]
+    if not present:
+        return f"none of {len(configs)} canonical candidates exists (lstat only)"
+    cells = []
+    for config in present:
+        size = f", {config.get('size_bytes', 0)} B" if config["kind"] == "file" else ""
+        cells.append(f"`{config['declared']}` ({config['kind']}{size})")
+    return "<br>".join(cells)
+
+
+def _detection_details(client: dict[str, Any]) -> list[str]:
+    fields = client["detection"]
+    details: list[str] = []
+    for item in fields["commands"]:
+        details.append(f"PATH `{item['command']}`: {'present' if item['present'] else 'absent'}")
+    for key in ("apps", "extensions"):
+        for item in fields[key]:
+            details.append(
+                f"`{item['declared']}`: {'present' if item['present'] else 'absent'}"
+            )
+    registry = fields["registry"]
+    if registry["applicable"]:
+        scopes = ",".join(registry["scopes"]) or "none"
+        details.append(
+            f"registry: checked={str(registry['checked']).lower()}, "
+            f"match={str(registry['match']).lower()}, "
+            f"match_count={registry['match_count']}, scopes={scopes}"
+        )
+    return details
+
+
+def render_markdown(doc: dict[str, Any]) -> str:
+    runner = doc["runner"]
+    summary = doc["summary"]
+    lines: list[str] = []
+    lines.append("# Alloto 客户端逐家核对：元数据/夹具模式（第 1 段）")
+    lines.append("")
+    lines.append(
+        "本报告由 `scripts/client-verification/verify.py` 生成，只记录本次的"
+        "安装痕迹元数据、配置候选的 `lstat` 元数据和仓库内合成格式样本。"
+        "它不执行客户端、不读客户端配置内容、不安装、不登录、不发客户端 API 流量。"
+    )
+    lines.append("")
+    lines.append(f"- 生成时间（UTC）：`{doc['generated_at_utc']}`")
+    lines.append(f"- 托管镜像：`{runner['image']}`")
+    lines.append(
+        f"- 平台：`{runner['platform']}`；fixture 模式：`{str(runner['fixture_mode']).lower()}`；"
+        f"GitHub Actions：`{str(runner['in_github_actions']).lower()}`"
+    )
+    lines.append(f"- 模式：`{doc['mode']}`")
+    lines.append("")
+    lines.append("## 安全边界（本次实际执行）")
+    lines.append("")
+    lines.append("- 没有执行任何客户端二进制，也没有执行 `--version`。")
+    lines.append("- 没有安装任何包，没有访问 npm 或其他安装源。")
+    lines.append("- 没有打开或读取任何客户端配置、`auth.json`、钥匙串或凭据。")
+    lines.append("- 没有写客户端配置，没有启动桌面 GUI，没有点击，没有登录。")
+    lines.append("- 没有向 Alloto、Anthropic、OpenAI 或任何客户端后端发送请求。")
+    lines.append("- 没有创建、导入、启动或写入 WSL 发行版；WSL 只做一次固定参数的 `--list --quiet` 计数。")
+    lines.append("- 输出只使用固定状态和脱敏的规范路径模板，不包含原始用户目录、主机、环境变量或 OS 错误文本。")
+    lines.append("")
+    lines.append("## 汇总")
+    lines.append("")
+    lines.append(f"- 名单：{summary['clients_total']} 家")
+    lines.append(f"- 检测为 present：{summary['clients_present']} 家")
+    lines.append(f"- 检测为 absent：{summary['clients_absent']} 家")
+    lines.append(f"- 检测为 unknown：{summary['clients_unknown']} 家")
+    lines.append(f"- 已存在的配置候选：{summary['config_candidates_existing']} 个")
+    lines.append(
+        f"- 合成格式样本：ok {summary['format_samples_ok']}，"
+        f"skipped {summary['format_samples_skipped']}，"
+        f"invalid {summary['format_samples_invalid']}"
+    )
+    lines.append(
+        f"- 安装检查：deferred（{summary['install_checks_deferred']} 家）；"
+        f"版本检查：deferred（{summary['version_checks_deferred']} 家）"
+    )
+    lines.append("")
+    lines.append("## 逐家元数据")
+    lines.append("")
+    lines.append(
+        "| 客户端 | 检测 | 安装检查 | 版本检查 | 配置候选（仅 lstat） | 合成格式 | 重启/重载说明（未核对） |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+    for client in doc["clients"]:
+        format_check = client.get("format_sample_check")
+        if format_check:
+            format_text = format_check["status"]
+            if format_check.get("reason"):
+                format_text += f" ({format_check['reason']})"
+        else:
+            format_text = "not defined"
+        lines.append(
+            "| {name} | {detected} | {install} | {version} | {configs} | {format} | {reload} |".format(
+                name=_md_cell(client["display_name"]),
+                detected=client["detected"],
+                install=client["install_check"]["status"],
+                version=client["version_check"]["status"],
+                configs=_config_cell(client["config_candidates"]),
+                format=_md_cell(format_text),
+                reload=_md_cell(client["reload_expectation"]["text"]),
+            )
+        )
+    lines.append("")
+    lines.append("### 检测元数据（不含原始路径）")
+    lines.append("")
+    any_details = False
+    for client in doc["clients"]:
+        details = _detection_details(client)
+        if not details:
+            continue
+        any_details = True
+        lines.append(f"- {client['display_name']}：")
+        for detail in details:
+            lines.append(f"  - {detail}")
+    if not any_details:
+        lines.append("- 没有检测项。")
+    lines.append("")
+    lines.append("### 合成格式样本")
+    lines.append("")
+    lines.append("这些样本在仓库里，是本任务自己写的，不是任何客户端的真实配置；只证明脚本能解析对应语法。")
+    lines.append("")
+    count = 0
+    for client in doc["clients"]:
+        check = client.get("format_sample_check")
+        if not check:
+            continue
+        count += 1
+        lines.append(
+            f"- {client['display_name']}：`{check['status']}` "
+            f"（{check['parser']}，`{check['sample']}`）"
+        )
+        if check.get("reason"):
+            lines.append(f"  - 固定原因：`{check['reason']}`")
+    if count == 0:
+        lines.append("- 没有登记格式样本。")
+    lines.append("")
+    lines.append("## WSL")
+    lines.append("")
+    wsl = doc["wsl"]
+    lines.append(f"- 状态：`{wsl['status']}`")
+    lines.append(f"- 发行版计数：`{wsl['distro_count']}`")
+    lines.append(f"- provisioned：`{wsl['provisioned']}`（本段不验证 WSL2）")
+    if wsl.get("reason"):
+        lines.append(f"- 固定原因：`{wsl['reason']}`")
+    lines.append("- 不输出发行版名称；失败或输出为空时状态为 unknown，不报告计数，也不声称已配置。")
+    lines.append("")
+    lines.append("## 需要登录、GUI 或人工点击的缺口")
+    lines.append("")
+    for client in doc["clients"]:
+        gaps = client.get("interactive_gaps") or []
+        if not gaps:
+            continue
+        lines.append(f"### {client['display_name']}")
+        for gap in gaps:
+            lines.append(f"- {gap}")
+        lines.append("")
+    lines.append("## 本次没有证明的事")
+    lines.append("")
+    for item in doc.get("not_proven", []):
+        lines.append(f"- {item}")
+    lines.append("")
+    lines.append("## 如何复现")
+    lines.append("")
+    lines.append("```sh")
+    lines.append(
+        "python3 scripts/client-verification/verify.py "
+        "--out client-verification-output"
+    )
+    lines.append("```")
+    lines.append("")
+    lines.append(
+        "该命令只能在 GitHub Actions 里直接运行；本地只能用 `--fixture-root` 和 "
+        "`--allow-local-fixture` 跑合成目录。工作流是 `workflow_dispatch` 手动触发，"
+        "不会在 PR、push 或 schedule 上自动运行。"
+    )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_outputs(ctx: RunContext, doc: dict[str, Any]) -> tuple[Path, Path]:
+    report = render_markdown(doc)
+    markdown_path = ctx.out_dir / "report.md"
+    json_path = ctx.out_dir / "observations.json"
+    markdown_path.write_text(report, encoding="utf-8")
+    json_path.write_text(
+        json.dumps(doc, ensure_ascii=False, indent=2, sort_keys=False) + "\n",
+        encoding="utf-8",
+    )
+    for path in (markdown_path, json_path):
+        try:
+            if not path.is_file() or path.stat().st_size <= 0:
+                raise VerificationError("output_missing")
+        except OSError as exc:
+            raise VerificationError("output_missing") from exc
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as handle:
+                handle.write(report)
+                handle.write("\n")
+        except OSError as exc:
+            raise VerificationError("summary_write_failed") from exc
+    return markdown_path, json_path
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", required=True, help="directory for report.md and observations.json")
+    parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    parser.add_argument(
+        "--probe-wsl",
+        dest="probe_wsl",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="on Windows, run one fixed `wsl.exe --list --quiet` and count distributions",
+    )
+    parser.add_argument(
+        "--platform",
+        choices=("auto", "macos", "windows"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--fixture-root",
+        default=None,
+        help="synthetic root for local tests; requires --allow-local-fixture when not in Actions",
+    )
+    parser.add_argument(
+        "--allow-local-fixture",
+        action="store_true",
+        help="allow the local fixture-only path outside GitHub Actions",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        ctx = RunContext(args)
+        manifest_path = Path(args.manifest).resolve()
+        manifest = load_manifest(manifest_path)
+        try:
+            label = str(manifest_path.relative_to(REPO_ROOT))
+        except ValueError:
+            label = "custom_manifest"
+        doc = collect(ctx, manifest, label)
+        write_outputs(ctx, doc)
+    except VerificationError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception:
+        print("error: verifier_failed", file=sys.stderr)
+        return 1
+
+    summary = doc["summary"]
+    print(
+        "wrote report.md and observations.json; "
+        f"present {summary['clients_present']}/{summary['clients_total']}, "
+        f"absent {summary['clients_absent']}, unknown {summary['clients_unknown']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

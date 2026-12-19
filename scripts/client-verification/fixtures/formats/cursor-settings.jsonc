@@ -1,0 +1,5 @@
+{
+  // Synthetic Cursor settings sample only.
+  "editor.formatOnSave": false,
+  "alloto.synthetic.example": true,
+}
