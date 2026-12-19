@@ -5,6 +5,13 @@
 //! documented order, plus enough of the probe window background to show that
 //! the marker was not a stray wallpaper pattern. The check never assumes a
 //! particular desktop resolution or window position.
+//!
+//! A display color profile can change a saturated marker's chroma and value
+//! while keeping its hue. When one exact marker color is absent, the validator
+//! accepts a strongly colored block of the same hue in that marker's slot: the
+//! block must be on the row of an exact neighboring marker and within the
+//! documented gap and size, so a blank, off-layout, or missing block still
+//! fails.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Seek};
@@ -14,6 +21,13 @@ use alloto_core::{PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
 
 /// Per-channel tolerance for matching painted colors after screenshot capture.
 pub const COLOR_TOLERANCE: u8 = 12;
+/// Hue window for a color-profile-shifted marker. The window is smaller than
+/// half the closest pair of marker hues, so the marker hue windows do not
+/// overlap and a shifted block cannot be mistaken for a neighboring color.
+pub const PROFILE_HUE_TOLERANCE_DEGREES: f32 = 20.0;
+/// Minimum channel spread for a color-profile-shifted marker. Background and
+/// washed-out pixels are not strongly colored enough to be the marker.
+pub const PROFILE_MIN_CHANNEL_SPREAD: u8 = 96;
 /// Minimum exact-ish background pixels required from the probe window.
 pub const MIN_BACKGROUND_PIXELS: u64 = 5_000;
 /// Minimum pixels required for each marker block.
@@ -43,6 +57,14 @@ impl ColorStats {
             min_y: u32::MAX,
             max_y: 0,
         }
+    }
+
+    fn record(&mut self, x: u32, y: u32) {
+        self.count += 1;
+        self.min_x = self.min_x.min(x);
+        self.max_x = self.max_x.max(x);
+        self.min_y = self.min_y.min(y);
+        self.max_y = self.max_y.max(y);
     }
 
     pub fn width(&self) -> u32 {
@@ -151,11 +173,33 @@ impl ProbeImage {
             if color_matches(*pixel, color, tolerance) {
                 let x = (index % self.width as usize) as u32;
                 let y = (index / self.width as usize) as u32;
-                stats.count += 1;
-                stats.min_x = stats.min_x.min(x);
-                stats.max_x = stats.max_x.max(x);
-                stats.min_y = stats.min_y.min(y);
-                stats.max_y = stats.max_y.max(y);
+                stats.record(x, y);
+            }
+        }
+        stats
+    }
+
+    fn color_profile_stats(
+        &self,
+        expected: [u8; 3],
+        x_start: u32,
+        x_end: u32,
+        y_start: u32,
+        y_end: u32,
+    ) -> ColorStats {
+        let mut stats = ColorStats::empty();
+        let x_start = x_start.min(self.width);
+        let x_end = x_end.min(self.width);
+        let y_start = y_start.min(self.height);
+        let y_end = y_end.min(self.height);
+
+        for y in y_start..y_end {
+            let row = y as usize * self.width as usize;
+            for x in x_start..x_end {
+                let pixel = self.pixels[row + x as usize];
+                if color_profile_matches(pixel, expected) {
+                    stats.record(x, y);
+                }
             }
         }
         stats
@@ -169,6 +213,106 @@ fn color_matches(pixel: [u8; 3], color: [u8; 3], tolerance: u8) -> bool {
         .all(|(&actual, expected)| actual.abs_diff(expected) <= tolerance)
 }
 
+fn channel_spread(pixel: [u8; 3]) -> u8 {
+    let max = pixel[0].max(pixel[1]).max(pixel[2]);
+    let min = pixel[0].min(pixel[1]).min(pixel[2]);
+    max - min
+}
+
+fn hue_degrees(pixel: [u8; 3]) -> f32 {
+    let red = f32::from(pixel[0]) / 255.0;
+    let green = f32::from(pixel[1]) / 255.0;
+    let blue = f32::from(pixel[2]) / 255.0;
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let delta = max - min;
+    if delta == 0.0 {
+        return 0.0;
+    }
+
+    let hue = if max == red {
+        60.0 * (((green - blue) / delta) % 6.0)
+    } else if max == green {
+        60.0 * ((blue - red) / delta + 2.0)
+    } else {
+        60.0 * ((red - green) / delta + 4.0)
+    };
+    hue.rem_euclid(360.0)
+}
+
+fn color_profile_matches(pixel: [u8; 3], expected: [u8; 3]) -> bool {
+    if channel_spread(pixel) < PROFILE_MIN_CHANNEL_SPREAD {
+        return false;
+    }
+    let delta = (hue_degrees(pixel) - hue_degrees(expected)).abs();
+    delta.min(360.0 - delta) <= PROFILE_HUE_TOLERANCE_DEGREES
+}
+
+fn marker_stats_are_complete(stats: &ColorStats) -> bool {
+    stats.count >= MIN_MARKER_PIXELS
+        && stats.width() >= MIN_MARKER_WIDTH
+        && stats.height() >= MIN_MARKER_HEIGHT
+}
+
+fn profile_shifted_marker_stats(
+    image: &ProbeImage,
+    index: usize,
+    exact_markers: &[ColorStats],
+) -> Option<ColorStats> {
+    let left = index
+        .checked_sub(1)
+        .and_then(|left| exact_markers.get(left))
+        .filter(|stats| marker_stats_are_complete(stats));
+    let right = exact_markers
+        .get(index + 1)
+        .filter(|stats| marker_stats_are_complete(stats));
+    let (row_top, row_bottom) = match (left, right) {
+        (Some(left), Some(right)) => {
+            let top = left.min_y.max(right.min_y);
+            let bottom = left.max_y.min(right.max_y);
+            if top > bottom {
+                return None;
+            }
+            (top, bottom)
+        }
+        (Some(stats), None) | (None, Some(stats)) => (stats.min_y, stats.max_y),
+        (None, None) => return None,
+    };
+    let (x_start, x_end) = match (left, right) {
+        (Some(left), Some(right)) => (left.max_x.saturating_add(1), right.min_x),
+        (None, Some(right)) => {
+            let width = right.width().max(MIN_MARKER_WIDTH);
+            let start = right
+                .min_x
+                .saturating_sub(MAX_MARKER_GAP_PX.saturating_add(width));
+            (start, right.min_x)
+        }
+        (Some(left), None) => {
+            let width = left.width().max(MIN_MARKER_WIDTH);
+            let start = left.max_x.saturating_add(1);
+            (
+                start,
+                start
+                    .saturating_add(MAX_MARKER_GAP_PX)
+                    .saturating_add(width),
+            )
+        }
+        (None, None) => return None,
+    };
+    if x_start >= x_end {
+        return None;
+    }
+
+    let stats = image.color_profile_stats(
+        PROBE_MARKER_COLORS[index],
+        x_start,
+        x_end,
+        row_top,
+        row_bottom.saturating_add(1),
+    );
+    (stats.count > 0).then_some(stats)
+}
+
 /// Validate that the image shows the D0 probe window and its marker row.
 pub fn validate_probe_image(image: &ProbeImage) -> Result<(), String> {
     let background = image.color_stats(WINDOW_BACKGROUND_RGB, COLOR_TOLERANCE);
@@ -179,22 +323,35 @@ pub fn validate_probe_image(image: &ProbeImage) -> Result<(), String> {
         ));
     }
 
+    let exact_markers: Vec<ColorStats> = PROBE_MARKER_COLORS
+        .iter()
+        .copied()
+        .map(|color| image.color_stats(color, COLOR_TOLERANCE))
+        .collect();
+
     let mut markers = Vec::with_capacity(PROBE_MARKER_COLORS.len());
     for (index, color) in PROBE_MARKER_COLORS.iter().copied().enumerate() {
-        let stats = image.color_stats(color, COLOR_TOLERANCE);
-        if stats.count < MIN_MARKER_PIXELS {
+        let exact = exact_markers[index];
+        if exact.count >= MIN_MARKER_PIXELS {
+            if exact.width() < MIN_MARKER_WIDTH || exact.height() < MIN_MARKER_HEIGHT {
+                return Err(format!(
+                    "marker color {index} {color:?} is too small: {}x{} pixels, need at least {MIN_MARKER_WIDTH}x{MIN_MARKER_HEIGHT}",
+                    exact.width(),
+                    exact.height()
+                ));
+            }
+            markers.push(exact);
+            continue;
+        }
+
+        let Some(stats) = profile_shifted_marker_stats(image, index, &exact_markers)
+            .filter(marker_stats_are_complete)
+        else {
             return Err(format!(
                 "marker color {index} {color:?} not found: {} pixels, need at least {MIN_MARKER_PIXELS}",
-                stats.count
+                exact.count
             ));
-        }
-        if stats.width() < MIN_MARKER_WIDTH || stats.height() < MIN_MARKER_HEIGHT {
-            return Err(format!(
-                "marker color {index} {color:?} is too small: {}x{} pixels, need at least {MIN_MARKER_WIDTH}x{MIN_MARKER_HEIGHT}",
-                stats.width(),
-                stats.height()
-            ));
-        }
+        };
         markers.push(stats);
     }
 
@@ -296,18 +453,100 @@ mod tests {
         }
     }
 
-    fn probe_image() -> ProbeImage {
+    fn image_from_pixels(pixels: &[u8]) -> ProbeImage {
+        ProbeImage::decode_png(Cursor::new(encode_rgb(TEST_WIDTH, TEST_HEIGHT, pixels)))
+            .expect("decode synthetic probe image")
+    }
+
+    fn probe_image_with_markers(colors: [[u8; 3]; 3]) -> ProbeImage {
         let mut pixels = background();
-        for (index, color) in PROBE_MARKER_COLORS.iter().copied().enumerate() {
+        for (index, color) in colors.into_iter().enumerate() {
             paint_block(&mut pixels, 40 + (index as u32) * 48, 80, 48, 32, color);
         }
-        ProbeImage::decode_png(Cursor::new(encode_rgb(TEST_WIDTH, TEST_HEIGHT, &pixels)))
-            .expect("decode synthetic probe image")
+        image_from_pixels(&pixels)
+    }
+
+    fn probe_image() -> ProbeImage {
+        probe_image_with_markers(PROBE_MARKER_COLORS)
     }
 
     #[test]
     fn marker_row_passes() {
         validate_probe_image(&probe_image()).expect("marker row should pass");
+    }
+
+    // The macos-15-intel runner captured magenta and green exactly, but no
+    // pixel within the per-channel tolerance of cyan. A display color profile
+    // can change a saturated color's chroma and value while keeping its hue, so
+    // a strongly colored block in the missing marker's expected slot is valid.
+    #[test]
+    fn color_profile_shifted_marker_passes() {
+        let shifts = [
+            (0, [0, 255, 255]),
+            (0, [104, 226, 251]),
+            (0, [28, 224, 255]),
+            (0, [153, 211, 249]),
+            (1, [235, 68, 147]),
+        ];
+        for (index, shifted) in shifts {
+            let mut colors = PROBE_MARKER_COLORS;
+            colors[index] = shifted;
+            validate_probe_image(&probe_image_with_markers(colors)).unwrap_or_else(|error| {
+                panic!("shifted marker {index} {shifted:?} should pass: {error}")
+            });
+        }
+    }
+
+    #[test]
+    fn color_profile_fallback_rejects_wrong_hue() {
+        let mut colors = PROBE_MARKER_COLORS;
+        colors[0] = [0, 0, 255];
+        let error = validate_probe_image(&probe_image_with_markers(colors))
+            .expect_err("blue must not stand in for cyan");
+        assert!(error.contains("marker color 0"), "{error}");
+    }
+
+    #[test]
+    fn color_profile_fallback_requires_the_missing_block() {
+        let mut pixels = background();
+        paint_block(&mut pixels, 40 + 48, 80, 48, 32, PROBE_MARKER_COLORS[1]);
+        paint_block(&mut pixels, 40 + 96, 80, 48, 32, PROBE_MARKER_COLORS[2]);
+        let error =
+            validate_probe_image(&image_from_pixels(&pixels)).expect_err("missing cyan must fail");
+        assert!(error.contains("marker color 0"), "{error}");
+    }
+
+    #[test]
+    fn color_profile_fallback_rejects_off_row_block() {
+        let mut pixels = background();
+        paint_block(&mut pixels, 40, 40, 48, 32, [0, 255, 255]);
+        paint_block(&mut pixels, 40 + 48, 80, 48, 32, PROBE_MARKER_COLORS[1]);
+        paint_block(&mut pixels, 40 + 96, 80, 48, 32, PROBE_MARKER_COLORS[2]);
+        let error =
+            validate_probe_image(&image_from_pixels(&pixels)).expect_err("off-row cyan must fail");
+        assert!(error.contains("marker color 0"), "{error}");
+    }
+
+    #[test]
+    fn color_profile_fallback_rejects_block_outside_the_marker_slot() {
+        let mut pixels = background();
+        paint_block(&mut pixels, 200, 80, 48, 32, [0, 255, 255]);
+        paint_block(&mut pixels, 40, 80, 48, 32, PROBE_MARKER_COLORS[1]);
+        paint_block(&mut pixels, 40 + 48, 80, 48, 32, PROBE_MARKER_COLORS[2]);
+        let error = validate_probe_image(&image_from_pixels(&pixels))
+            .expect_err("cyan outside the marker row must fail");
+        assert!(error.contains("marker color 0"), "{error}");
+    }
+
+    #[test]
+    fn color_profile_fallback_rejects_too_small_block() {
+        let mut pixels = background();
+        paint_block(&mut pixels, 40, 80, 16, 8, [0, 255, 255]);
+        paint_block(&mut pixels, 40 + 48, 80, 48, 32, PROBE_MARKER_COLORS[1]);
+        paint_block(&mut pixels, 40 + 96, 80, 48, 32, PROBE_MARKER_COLORS[2]);
+        let error = validate_probe_image(&image_from_pixels(&pixels))
+            .expect_err("too-small cyan must fail");
+        assert!(error.contains("marker color 0"), "{error}");
     }
 
     #[test]
