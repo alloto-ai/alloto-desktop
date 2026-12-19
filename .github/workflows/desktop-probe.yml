@@ -1,0 +1,236 @@
+# D0 experiment: can GitHub-hosted runners open a real GPUI window and capture
+# it with the OS screenshot tool?
+#
+# This workflow is deliberately NOT a required check and does not attach a
+# screenshot to the PR. It is manual or PR-triggerable so the evidence can be
+# collected first; a later change may promote the result into required CI only
+# if the hosted-runner evidence supports it.
+#
+# It uses pull_request (not pull_request_target), contents: read only, no
+# secrets, no self-hosted runners, and never reads or writes client/user config.
+
+name: desktop-probe
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/desktop-probe.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-probe-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: probe (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-2025, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Install Linux build and screenshot dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang lld libssl-dev \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
+            libxkbcommon-x11-dev libvulkan1 libegl1-mesa-dev libgl1-mesa-dri \
+            xvfb imagemagick x11-utils
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target"
+          shared-key: alloto-desktop
+          save-if: false
+
+      - name: Build the probe binary
+        run: cargo build -p alloto-desktop
+
+      # Xvfb gives GPUI an X11 display. WGPU_BACKEND=gl plus llvmpipe asks wgpu
+      # for a software-rendered OpenGL adapter; if the runner cannot do that,
+      # this job fails and records the negative result.
+      - name: Open a window and capture it (Linux/Xvfb)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ready="$RUNNER_TEMP/alloto-probe-ready.txt"
+          shot="$RUNNER_TEMP/alloto-probe-ubuntu-22.04.png"
+          log="$RUNNER_TEMP/alloto-probe.log"
+
+          export DISPLAY=:99
+          unset WAYLAND_DISPLAY
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >"$RUNNER_TEMP/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          trap 'kill "$xvfb_pid" 2>/dev/null || true' EXIT
+          sleep 2
+
+          export WGPU_BACKEND=gl
+          export LIBGL_ALWAYS_SOFTWARE=1
+          ./target/debug/alloto-desktop \
+            --probe-ready-file "$ready" \
+            --probe-hold-seconds 25 >"$log" 2>&1 &
+          app_pid=$!
+
+          for _ in $(seq 1 45); do
+            [ -f "$ready" ] && break
+            sleep 1
+          done
+          if [ ! -f "$ready" ]; then
+            echo "::error::GPUI window did not report a first frame on Linux"
+            cat "$log" || true
+            kill "$app_pid" 2>/dev/null || true
+            exit 1
+          fi
+
+          sleep 3
+          import -display :99 -window root "$shot"
+          test -s "$shot"
+          identify "$shot"
+          kill "$app_pid" 2>/dev/null || true
+          wait "$app_pid" 2>/dev/null || true
+          cat "$ready" "$log"
+
+      - name: Open a window and capture it (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ready="$RUNNER_TEMP/alloto-probe-ready.txt"
+          shot="$RUNNER_TEMP/alloto-probe-macos-15.png"
+          log="$RUNNER_TEMP/alloto-probe.log"
+
+          ./target/debug/alloto-desktop \
+            --probe-ready-file "$ready" \
+            --probe-hold-seconds 25 >"$log" 2>&1 &
+          app_pid=$!
+
+          for _ in $(seq 1 45); do
+            [ -f "$ready" ] && break
+            sleep 1
+          done
+          if [ ! -f "$ready" ]; then
+            echo "::error::GPUI window did not report a first frame on macOS"
+            cat "$log" || true
+            kill "$app_pid" 2>/dev/null || true
+            exit 1
+          fi
+
+          sleep 3
+          screencapture -x "$shot"
+          test -s "$shot"
+          sips -g pixelWidth -g pixelHeight "$shot"
+          kill "$app_pid" 2>/dev/null || true
+          wait "$app_pid" 2>/dev/null || true
+          cat "$ready" "$log"
+
+      - name: Open a window and capture it (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ready = Join-Path $env:RUNNER_TEMP "alloto-probe-ready.txt"
+          $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-windows-2025.png"
+          $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
+          $exe = Resolve-Path "target/debug/alloto-desktop.exe"
+
+          $process = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @("--probe-ready-file", "`"$ready`"", "--probe-hold-seconds", "25") `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+
+          $opened = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            if (Test-Path -LiteralPath $ready) {
+              $opened = $true
+              break
+            }
+            if ($process.HasExited) {
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $opened) {
+            Write-Error "GPUI window did not report a first frame on Windows"
+          }
+
+          Start-Sleep -Seconds 3
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+            $bitmap.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+
+          if (-not (Test-Path -LiteralPath $shot)) {
+            Write-Error "Windows screenshot was not created"
+          }
+          Get-Item -LiteralPath $shot | Format-List Name, Length
+
+          if (-not $process.HasExited) {
+            Stop-Process -Id $process.Id -Force
+          }
+          Get-Content -LiteralPath $ready -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+
+      - name: Record probe summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### GPUI hosted-runner probe: ${{ matrix.os }}"
+            echo ""
+            echo "Artifact: \`alloto-desktop-probe-${{ matrix.os }}\`"
+            echo ""
+            echo "This workflow is experimental and is not a required check."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload screenshot and logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-desktop-probe-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/alloto-probe*.png
+            ${{ runner.temp }}/alloto-probe*.log
+            ${{ runner.temp }}/xvfb.log
+          if-no-files-found: warn

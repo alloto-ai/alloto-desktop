@@ -1,0 +1,8 @@
+# CI runs every test in its own process. A hung test is terminated after
+# three 60 second slow-timeout periods instead of waiting for the job timeout.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[profile.ci]
+# Report every failure in one run instead of stopping at the first one.
+fail-fast = false

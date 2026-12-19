@@ -1,14 +1,22 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# The `ci` job is the required status check on main and the candidate check
-# the MergeSpan queue verifies. Keep that job name stable: when real build and
-# test jobs arrive, add them as separate jobs and make `ci` depend on them
-# instead of renaming it.
+# Two check names matter:
+#   * `ci`      is required by main's ruleset and by the MergeSpan queue. It is
+#               a thin job that passes only when the real aggregate `ci-gate`
+#               passed.
+#   * `ci-gate` is the fail-closed aggregate that verifies every upstream job
+#               ended as success or skipped.
 #
-# The candidate push to `mergespan/queue/**` runs only for the update push
-# (`created == false`); the branch-creation push is skipped. `created` is part
-# of the concurrency group so a late creation run cannot cancel the candidate
-# run. Fork pull requests are skipped: the queue never merges them.
+# Path filtering applies to pull requests only. Queue candidate pushes,
+# scheduled runs and manual runs always execute the full matrix, so a candidate
+# never relies on a diff computed against another commit.
+#
+# The workflow uses pull_request (never pull_request_target), contents: read,
+# no secrets and hosted runners only. Fork pull requests are not filtered out
+# here; GitHub's "Approve and run workflows" gate decides whether they execute.
+#
+# The CI shape is adapted from cc-switch (MIT, Copyright (c) 2025 Jason Young).
+# See THIRD_PARTY_NOTICES.md.
 
 name: ci
 
@@ -19,6 +27,11 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly full run, so a cold cache or a silently changed upstream dependency
+    # is exercised even when no code changed. Monday 03:41 UTC.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,15 +40,86 @@ concurrency:
   group: ci-${{ github.ref }}-${{ github.event.created }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  ci:
-    name: ci
+  changes:
+    name: changes
+    # Queue branch creation has a follow-up candidate push; skip duplicate work
+    # exactly like the original minimal workflow.
     if: >-
       (github.event_name == 'push' &&
        github.event.created == false &&
        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      readme: ${{ steps.scope.outputs.readme }}
+    steps:
+      # Changed paths are only used for pull requests, where the action reads
+      # the file list through the API and needs no checkout. Queue
+      # candidate pushes, schedule and manual runs are full and never consult a
+      # diff, so they do not run this step at all.
+      - name: Detect changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5ccd # v4.0.3
+        with:
+          filters: |
+            rust:
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".config/nextest.toml"
+              - ".github/workflows/ci.yml"
+            readme:
+              - "README*.md"
+              - "crates/alloto-core/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".github/workflows/ci.yml"
+
+      # Pull requests keep the changed-path scope. Everything else is full:
+      # queue candidate pushes, schedule and workflow_dispatch never depend on
+      # a diff. `:-true` preserves the string "false" when the filter reported it.
+      - name: Resolve check scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          FILTER_RUST: ${{ steps.filter.outputs.rust }}
+          FILTER_README: ${{ steps.filter.outputs.readme }}
+        run: |
+          set -euo pipefail
+          rust=true
+          readme=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            rust="${FILTER_RUST:-true}"
+            readme="${FILTER_README:-true}"
+          fi
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "readme=$readme" >> "$GITHUB_OUTPUT"
+          echo "scope: event=$EVENT_NAME ref=$REF rust=$rust readme=$readme"
+
+  actionlint:
+    name: actionlint
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -48,3 +132,203 @@ jobs:
           docker run --rm -v "$PWD:/repo" --workdir /repo
           rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
           -color
+
+  readme-parity:
+    name: README parity
+    runs-on: ubuntu-22.04
+    needs: changes
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.readme == 'true'
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Check README client names against the code registry
+        run: cargo test -p alloto-core --test readme_clients
+
+  rust:
+    name: rust (${{ matrix.os }})
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.rust == 'true'
+    runs-on: ${{ matrix.os }}
+    needs: changes
+    timeout-minutes: 60
+    env:
+      # Skip DWARF generation in CI to reduce compile time and cache size.
+      CARGO_PROFILE_DEV_DEBUG: 0
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned images, matching the D0 plan.
+        os: [ubuntu-22.04, windows-2025, macos-15]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          components: rustfmt, clippy
+
+      # Formatting is platform independent and cheap, so every matrix entry
+      # checks it before installing dependencies or restoring caches.
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      # GPUI's Linux backends need native windowing, font and graphics headers.
+      - name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config clang lld libssl-dev \
+            libfontconfig1-dev libwayland-dev libxkbcommon-dev libxcb1-dev \
+            libxkbcommon-x11-dev libvulkan1 libegl1-mesa-dev libgl1-mesa-dri
+          echo "RUSTFLAGS=-C linker=clang -C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+
+      # Only the compilation directory is excluded. Do not touch the user-level
+      # Cargo home or any other path.
+      - name: Exclude the compilation directory from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}\target"
+          } catch {
+            Write-Warning "Failed to configure the Windows Defender exclusion: $_"
+          }
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target"
+          shared-key: alloto-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo nextest run --workspace --profile ci
+
+  # The real fail-closed aggregate. It is not path-scoped itself: it always
+  # inspects every upstream result. `always()` is essential; without it an
+  # upstream failure would skip this job, and GitHub treats a skipped required
+  # check as passing.
+  ci-gate:
+    name: ci-gate
+    needs: [changes, actionlint, readme-parity, rust]
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Fail closed on every upstream result
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS" | jq -S .
+
+          expected=(changes actionlint readme-parity rust)
+          actual_count=$(jq 'length' <<< "$NEEDS")
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "::error::expected ${#expected[@]} upstream jobs, got $actual_count"
+            exit 1
+          fi
+
+          for job in "${expected[@]}"; do
+            result=$(jq -r --arg job "$job" \
+              'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS")
+            echo "$job=$result"
+            case "$result" in
+              success|skipped) ;;
+              *)
+                echo "::error::required job '$job' ended as '$result'"
+                exit 1
+                ;;
+            esac
+          done
+
+  # Required by main's ruleset and the MergeSpan queue. It exists only to
+  # mirror ci-gate: success here means ci-gate succeeded, and every other
+  # ci-gate result (failure, cancellation, missing) fails this check.
+  ci:
+    name: ci
+    needs: [ci-gate]
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require ci-gate to have passed
+        shell: bash
+        env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+        run: |
+          echo "ci-gate result: $CI_GATE_RESULT"
+          if [ "$CI_GATE_RESULT" != "success" ]; then
+            echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci context"
+            exit 1
+          fi

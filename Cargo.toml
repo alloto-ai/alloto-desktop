@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = ["crates/alloto-core", "crates/alloto-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+alloto-core = { path = "crates/alloto-core" }
+
+# GPUI is pinned to an exact upstream commit. Upgrading is a separate change:
+# update this rev, regenerate Cargo.lock, and validate on all three CI hosts.
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
+    "font-kit",
+    "wayland",
+    "x11",
+    # Compile Metal shaders at runtime instead of requiring the separate Xcode
+    # Metal Toolchain component on every macOS build host. The official GPUI
+    # feature keeps Windows/Linux unchanged.
+    "runtime_shaders",
+] }
