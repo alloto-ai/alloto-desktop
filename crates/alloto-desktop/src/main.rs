@@ -1,16 +1,18 @@
 //! D0 window scaffold.
 //!
 //! The default mode opens one real GPUI window and stays until it is closed.
-//! `--probe-ready-file` and `--probe-hold-seconds` additionally let CI prove
-//! that a hosted runner opened a window and captured it with the OS screenshot
-//! tool. The probe only writes the requested ready file and never touches any
-//! client or user configuration.
+//! `--probe-ready-file` and `--probe-hold-seconds` let a hosted CI job capture
+//! the desktop while the app runs. The marker file only records that the
+//! window's frame callback fired; it is not proof that the window is visible
+//! or painted. A human must inspect the captured image before calling the
+//! probe positive. The probe never touches any client or user configuration.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use alloto_core::CLIENTS;
+use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, Styled,
     TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
@@ -49,6 +51,14 @@ impl Render for AllotoDesktop {
                     .text_color(rgb(0x9ca3af))
                     .child("D0 scaffold: no product functionality yet"),
             )
+            .when(self.title == PROBE_WINDOW_TITLE, |this| {
+                this.child(
+                    div()
+                        .text_xl()
+                        .text_color(rgb(0xfbbf24))
+                        .child("Capture-only probe: confirm this window is visible in the image"),
+                )
+            })
             .child(div().text_xl().text_color(rgb(0x60a5fa)).child(format!(
                 "Target clients registered in code: {}",
                 CLIENTS.len()
@@ -111,7 +121,7 @@ fn print_help() {
          \n\
          Usage: alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
          \n\
-         --probe-ready-file PATH  After the first window frame, write a probe-ready marker.\n\
+         --probe-ready-file PATH  Write a marker after the frame callback (capture-only; not proof of a visible window).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help."
     );
@@ -179,14 +189,18 @@ fn main() {
                             let _ = fs::create_dir_all(parent);
                         }
                         let content = format!(
-                            "alloto-desktop probe ready\nos={}\narch={}\n",
+                            "alloto-desktop probe marker\nframe_callback=observed\n\
+                             capture=only\nvisual_check=required\nos={}\narch={}\n",
                             std::env::consts::OS,
                             std::env::consts::ARCH
                         );
                         match fs::write(&path, content) {
-                            Ok(()) => eprintln!("PROBE_READY path={}", path.display()),
+                            Ok(()) => eprintln!(
+                                "PROBE_FRAME_CALLBACK path={} capture=only visual_check=required",
+                                path.display()
+                            ),
                             Err(error) => eprintln!(
-                                "PROBE_READY_WRITE_FAILED path={} error={error}",
+                                "PROBE_MARKER_WRITE_FAILED path={} error={error}",
                                 path.display()
                             ),
                         }

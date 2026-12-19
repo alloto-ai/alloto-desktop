@@ -1,10 +1,15 @@
-# D0 experiment: can GitHub-hosted runners open a real GPUI window and capture
-# it with the OS screenshot tool?
+# D0 capture-only experiment: can GitHub-hosted runners run a real GPUI app and
+# capture the desktop with the OS screenshot tool?
+#
+# This is NOT proof that a visible, painted Alloto window exists. The marker
+# only means the window's frame callback ran, and a screenshot can be blank or
+# show only the runner desktop. A human must open the uploaded PNG and confirm
+# a visible Alloto Desktop window before calling the result positive evidence.
 #
 # This workflow is deliberately NOT a required check and does not attach a
-# screenshot to the PR. It is manual or PR-triggerable so the evidence can be
-# collected first; a later change may promote the result into required CI only
-# if the hosted-runner evidence supports it.
+# screenshot to the PR. It is manual or PR-triggerable so evidence can be
+# collected first; a later change may promote it into required CI only if the
+# hosted-runner evidence supports it.
 #
 # It uses pull_request (not pull_request_target), contents: read only, no
 # secrets, no self-hosted runners, and never reads or writes client/user config.
@@ -31,7 +36,7 @@ concurrency:
 
 jobs:
   probe:
-    name: probe (${{ matrix.os }})
+    name: capture-only probe (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -79,14 +84,14 @@ jobs:
         run: cargo build -p alloto-desktop
 
       # Xvfb gives GPUI an X11 display. WGPU_BACKEND=gl plus llvmpipe asks wgpu
-      # for a software-rendered OpenGL adapter; if the runner cannot do that,
-      # this job fails and records the negative result.
-      - name: Open a window and capture it (Linux/Xvfb)
+      # for a software-rendered OpenGL adapter. The marker only gates when to
+      # capture; it does not assert that the window rendered.
+      - name: Capture the desktop (Linux/Xvfb, capture-only)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          ready="$RUNNER_TEMP/alloto-probe-ready.txt"
+          marker="$RUNNER_TEMP/alloto-probe-marker.txt"
           shot="$RUNNER_TEMP/alloto-probe-ubuntu-22.04.png"
           log="$RUNNER_TEMP/alloto-probe.log"
 
@@ -100,16 +105,16 @@ jobs:
           export WGPU_BACKEND=gl
           export LIBGL_ALWAYS_SOFTWARE=1
           ./target/debug/alloto-desktop \
-            --probe-ready-file "$ready" \
+            --probe-ready-file "$marker" \
             --probe-hold-seconds 25 >"$log" 2>&1 &
           app_pid=$!
 
           for _ in $(seq 1 45); do
-            [ -f "$ready" ] && break
+            [ -f "$marker" ] && break
             sleep 1
           done
-          if [ ! -f "$ready" ]; then
-            echo "::error::GPUI window did not report a first frame on Linux"
+          if [ ! -f "$marker" ]; then
+            echo "::error::probe marker was not observed on Linux (frame callback did not run)"
             cat "$log" || true
             kill "$app_pid" 2>/dev/null || true
             exit 1
@@ -121,28 +126,29 @@ jobs:
           identify "$shot"
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
-          cat "$ready" "$log"
+          cat "$marker" "$log"
+          echo "::warning::Linux capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
 
-      - name: Open a window and capture it (macOS)
+      - name: Capture the desktop (macOS, capture-only)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          ready="$RUNNER_TEMP/alloto-probe-ready.txt"
+          marker="$RUNNER_TEMP/alloto-probe-marker.txt"
           shot="$RUNNER_TEMP/alloto-probe-macos-15.png"
           log="$RUNNER_TEMP/alloto-probe.log"
 
           ./target/debug/alloto-desktop \
-            --probe-ready-file "$ready" \
+            --probe-ready-file "$marker" \
             --probe-hold-seconds 25 >"$log" 2>&1 &
           app_pid=$!
 
           for _ in $(seq 1 45); do
-            [ -f "$ready" ] && break
+            [ -f "$marker" ] && break
             sleep 1
           done
-          if [ ! -f "$ready" ]; then
-            echo "::error::GPUI window did not report a first frame on macOS"
+          if [ ! -f "$marker" ]; then
+            echo "::error::probe marker was not observed on macOS (frame callback did not run)"
             cat "$log" || true
             kill "$app_pid" 2>/dev/null || true
             exit 1
@@ -154,27 +160,28 @@ jobs:
           sips -g pixelWidth -g pixelHeight "$shot"
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
-          cat "$ready" "$log"
+          cat "$marker" "$log"
+          echo "::warning::macOS capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
 
-      - name: Open a window and capture it (Windows)
+      - name: Capture the desktop (Windows, capture-only)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $ready = Join-Path $env:RUNNER_TEMP "alloto-probe-ready.txt"
+          $marker = Join-Path $env:RUNNER_TEMP "alloto-probe-marker.txt"
           $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-windows-2025.png"
           $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
           $exe = Resolve-Path "target/debug/alloto-desktop.exe"
 
           $process = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @("--probe-ready-file", "`"$ready`"", "--probe-hold-seconds", "25") `
+            -ArgumentList @("--probe-ready-file", "`"$marker`"", "--probe-hold-seconds", "25") `
             -RedirectStandardOutput $outLog -RedirectStandardError $errLog
 
-          $opened = $false
+          $sawMarker = $false
           for ($i = 0; $i -lt 45; $i++) {
-            if (Test-Path -LiteralPath $ready) {
-              $opened = $true
+            if (Test-Path -LiteralPath $marker) {
+              $sawMarker = $true
               break
             }
             if ($process.HasExited) {
@@ -182,8 +189,8 @@ jobs:
             }
             Start-Sleep -Seconds 1
           }
-          if (-not $opened) {
-            Write-Error "GPUI window did not report a first frame on Windows"
+          if (-not $sawMarker) {
+            Write-Error "probe marker was not observed on Windows (frame callback did not run)"
           }
 
           Start-Sleep -Seconds 3
@@ -208,18 +215,22 @@ jobs:
           if (-not $process.HasExited) {
             Stop-Process -Id $process.Id -Force
           }
-          Get-Content -LiteralPath $ready -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
           Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
           Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+          Write-Warning "Windows capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
 
-      - name: Record probe summary
+      - name: Record capture-only summary
         if: always()
         shell: bash
         run: |
+          echo "::warning::Capture-only result for ${{ matrix.os }}: a passing job and a marker file do not prove a visible window. Inspect the uploaded PNG and confirm the Alloto Desktop window is visible before calling this positive evidence."
           {
-            echo "### GPUI hosted-runner probe: ${{ matrix.os }}"
+            echo "### GPUI hosted-runner capture: ${{ matrix.os }}"
             echo ""
-            echo "Artifact: \`alloto-desktop-probe-${{ matrix.os }}\`"
+            echo "**CAPTURE ONLY.** The marker only means the frame callback ran; the screenshot can be blank or show only the runner desktop."
+            echo ""
+            echo "Open the artifact \`alloto-desktop-probe-${{ matrix.os }}\` and confirm a visible **Alloto Desktop — D0 probe** window before treating this as positive evidence."
             echo ""
             echo "This workflow is experimental and is not a required check."
           } >> "$GITHUB_STEP_SUMMARY"

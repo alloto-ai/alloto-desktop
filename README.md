@@ -94,24 +94,27 @@ Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改�
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
 
-## 托管 runner 真窗口截图探针（不挡合并）
+## 托管 runner 捕获实验（capture-only，不挡合并）
 
 `.github/workflows/desktop-probe.yml` 是 D0 的实验，用来回答：GitHub 托管 runner
-能否打开真实 GPUI 窗口并用系统截图工具截到图。它：
+能否运行 GPUI app 并用系统截图工具抓取桌面。它：
 
 - 可以手动 `workflow_dispatch`，也会在改动 Rust/构建文件的 PR 上自动运行；
 - 三个平台各自启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`；
-- 应用在窗口第一帧后写 ready 文件，workflow 随后用各平台自带截图命令抓屏，并把
+- 应用在帧回调触发后写标记文件，workflow 随后用各平台自带截图命令抓屏，并把
   截图和应用日志作为 artifact 上传；
+- **标记文件和截图都只是 capture-only 证据**：标记只说明帧回调运行过，不证明窗口
+  可见或已经画出内容；截图也可能只有 runner 桌面或全黑。必须人工打开 PNG，
+  确认里面确实有可见的 `Alloto Desktop — D0 probe` 窗口，才能算正面证据；
 - 不修改任何客户端或用户配置，不读 secret，没有 `pull_request_target`；
-- **不是必需检查**，也不自动给 PR 附截图；只有拿到三平台（或至少目标平台）的真实
-  证据后，才会另开改动决定是否把截图接入必需的 CI。
+- **不是必需检查**，也不自动给 PR 附截图；只有拿到人工确认过的平台证据后，才会
+  另开改动决定是否把截图接入必需的 CI。job 变绿不等于窗口可见。
 
 探针也可以本地执行（仅用于调试探针本身，不要在日常桌面自动跑）：
 
 ```sh
 cargo run -p alloto-desktop -- \
-  --probe-ready-file /tmp/alloto-probe-ready.txt \
+  --probe-ready-file /tmp/alloto-probe-marker.txt \
   --probe-hold-seconds 15
 ```
 
