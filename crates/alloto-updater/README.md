@@ -41,18 +41,33 @@ workflow, or CI, and it never installs or activates a release.
   uses the project's established `reqwest` client with automatic redirects and
   compression disabled and HTTPS-only enforcement. Proxy selection is a narrow
   resolver in `src/proxy.rs`: `HTTP_PROXY`/`HTTPS_PROXY`, then `ALL_PROXY`, then
-  the native value for that scheme, with `NO_PROXY` always directing. macOS
-  reads the `SystemConfiguration` proxy dictionary through
+  the native value for that scheme, with `NO_PROXY` always directing. In a
+  CGI-like process only the unsafe uppercase `HTTP_PROXY` is ignored;
+  `HTTPS_PROXY`, lowercase `http_proxy`, `ALL_PROXY`, `NO_PROXY`, and native
+  settings still apply. macOS reads the `SystemConfiguration` HTTP/HTTPS values
+  plus the manual `ExceptionsList` and `ExcludeSimpleHostnames` through
   `system-configuration`; Windows reads the Internet Settings registry through
   `windows-registry` and splits the per-protocol `ProxyServer` form (for
   example `http=proxy:80;https=secure:443`) so HTTPS uses its own entry. A
-  simple `host:port` value applies to both schemes. Each request and each
-  redirect hop is rebuilt with only the inert `Accept`/`User-Agent` origin
-  headers, so a `Proxy-Authorization` value travels only on the proxy `CONNECT`
-  and never to an origin. Inert tests script every response and never open a
+  simple `host:port` value applies to both schemes.
+- Native bypass rules keep platform semantics rather than reqwest's environment
+  suffix matching: `*` bypasses all, `*.example.com` matches subdomains but not
+  the apex, an exact `example.com` matches only that host and not its
+  subdomains, `<local>` matches simple hostnames, and IPv4 prefixes such as
+  `192.168.*` are supported. Windows `ProxyOverride` and macOS
+  `ExceptionsList` feed this matcher; an environment `NO_PROXY` overrides it.
+- An invalid or unsupported selected proxy (for example a malformed URL or a
+  SOCKS scheme) is a terminal, redacted configuration error; the client is
+  never built with a silent direct fallback. Proxy credentials are a
+  separate username/password pair for that selected scheme, or userinfo in an
+  explicit proxy URL. They are never mixed between HTTP/HTTPS and never sent to
+  an origin. Each request and each redirect hop is rebuilt with only the inert
+  `Accept`/`User-Agent` origin headers, so `Proxy-Authorization` travels only on
+  the proxy `CONNECT`. Inert tests script every response and never open a
   socket; a separate loopback-only integration test runs the real client
-  through a local `CONNECT` proxy to local TLS origins, including injected
-  native-shaped system settings.
+  through a local `CONNECT` proxy to local TLS origins with a deny-all DNS
+  resolver, including injected native-shaped system settings and separate
+  credentials.
 - This trial transport buffers whole bodies in memory under a separate
   `TRIAL_MAX_IN_MEMORY_BYTES` budget of **128 MiB**, independent of the 4 GiB
   signed-wire maximum. An artifact larger than the budget is rejected as a
@@ -178,25 +193,35 @@ Known limitations of this trial slice:
   local loopback `CONNECT` proxy with an ephemeral test CA. The tests cover the
   environment proxy path, a simulated native system proxy (including a full
   catalog-and-artifact download), `NO_PROXY` from both environment and the
-  platform-shaped value, proxy authentication on `CONNECT` only, environment
-  precedence over the platform value, and a redirect to a distinct allowlisted
-  TLS origin. They never read a live production host, a real proxy, or the
+  platform-shaped value, proxy authentication on `CONNECT` only, separate
+  HTTP/HTTPS credential pairs, environment precedence, CGI scoping, an invalid
+  proxy's redacted error, native bypass exact/wildcard semantics, and a
+  redirect to a distinct allowlisted TLS origin. A test-only deny-all DNS
+  resolver makes a proxy regression fail closed instead of reaching any public
+  hostname. They never read a live production host, a real proxy, or the
   machine's actual macOS/Windows settings; discovery is exercised through the
   same resolver by injecting the native-shaped value. Production TLS validation
   is never disabled; the test CA is an additional trust anchor, not a
   replacement.
-- Native discovery is intentionally narrow. macOS reads only the HTTP/HTTPS
-  enable, host, and port from the `SystemConfiguration` proxy dictionary and
-  does not read its exception list. Windows reads `ProxyEnable`, `ProxyServer`
-  (including the per-protocol form for HTTP/HTTPS), and `ProxyOverride`; other
-  per-protocol entries and the `<local>` token are not expanded. PAC/WPAD
+- Native discovery is intentionally narrow. macOS reads the HTTP/HTTPS
+  enable/host/port, the manual `ExceptionsList`, and `ExcludeSimpleHostnames`
+  from the `SystemConfiguration` proxy dictionary. Windows reads `ProxyEnable`,
+  `ProxyServer` (including the per-protocol form for HTTP/HTTPS), and
+  `ProxyOverride`; other per-protocol entries are ignored. Platform bypass
+  entries use exact-host, `*.` subdomain-only, `<local>`, and IPv4-prefix
+  semantics; entry forms outside that scope are not modeled. PAC/WPAD
   auto-configuration, SOCKS, integrated authentication, and any separately
   stored OS proxy credential are not read.
-- Proxy Basic credentials are honored only when they are part of the configured
-  value (for example `HTTPS_PROXY=http://user:example@proxy:port`
-  or userinfo explicitly present in a native value). A credential stored only
-  in an OS credential store is not available to this transport. There is no
-  separate credential prompt or keychain lookup.
+- Proxy Basic credentials are honored only as an explicitly supplied
+  per-scheme username/password pair (for example a future app
+  configuration or the test seam) or as userinfo in an explicit proxy URL (for
+  example `HTTPS_PROXY=http://user:example@proxy:port`). The
+  pinned macOS `SystemConfiguration` schema exposes no proxy username/password
+  fields, and the Windows Internet Settings registry exposes none either; a
+  credential stored only in Keychain, Credential Manager, or another OS secret
+  store is not available to this transport. No separate credential prompt,
+  keychain lookup, or secret-store enumeration is performed. Those native
+  credential sources remain unverified.
 - No scheduler, no automatic check, no installer, no privilege elevation, and
   no release activation. Calling `check_and_download_update` is an explicit
   caller action.

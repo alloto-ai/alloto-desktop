@@ -212,14 +212,26 @@ alphanumeric, with no `..`.
   none are forwarded on redirects. Each redirect request is rebuilt from the
   new URL; response headers are never reused.
 - The real client uses a narrow resolver: `HTTP_PROXY`/`HTTPS_PROXY`, then
-  `ALL_PROXY`, then the native value for that scheme. macOS reads the
-  `SystemConfiguration` proxy dictionary; Windows reads the Internet Settings
-  registry and splits a per-protocol `ProxyServer` value (for example
+  `ALL_PROXY`, then the native value for that scheme. In a CGI-like process only
+  the unsafe uppercase `HTTP_PROXY` is ignored; `HTTPS_PROXY`, lowercase
+  `http_proxy`, `ALL_PROXY`, `NO_PROXY`, and native settings still apply. macOS
+  reads the `SystemConfiguration` HTTP/HTTPS values plus `ExceptionsList` and
+  `ExcludeSimpleHostnames`; Windows reads the Internet Settings registry and
+  splits a per-protocol `ProxyServer` value (for example
   `http=proxy:80;https=secure:443`) so HTTPS uses its own entry. `NO_PROXY`
-  (environment or Windows `ProxyOverride`) always forces a direct connection.
-- A proxy `CONNECT` may carry `Proxy-Authorization` derived from userinfo
-  explicitly present in the configured proxy value; that header belongs only to
-  the proxy hop and is never sent to an origin or reused across redirects. No
+  (environment or the native bypass list) always forces a direct connection.
+- Native bypass rules keep platform semantics, not reqwest's environment suffix
+  matching: `*` bypasses all, `*.example.com` matches subdomains but not the
+  apex, an exact `example.com` matches only that host and not its subdomains,
+  `<local>` matches simple hostnames, and IPv4 prefixes such as `192.168.*` are
+  supported. An environment `NO_PROXY` overrides the native list.
+- A selected proxy that cannot be parsed or uses an unsupported scheme (such as
+  SOCKS) is a terminal, redacted configuration error; the client is never built
+  with a silent direct fallback.
+- A proxy `CONNECT` may carry `Proxy-Authorization` derived from an explicitly
+  supplied per-scheme username/password pair or userinfo in an explicit proxy
+  URL; that header belongs only to the proxy hop and is never sent to an origin
+  or reused across redirects, and the HTTP/HTTPS pairs are never mixed. No
   keychain, credential store, PAC/WPAD script, SOCKS provider, or integrated
   authentication is read, and separately stored OS proxy credentials are not
   exposed.

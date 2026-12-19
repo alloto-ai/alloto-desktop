@@ -8,11 +8,12 @@
 //!   sanitized environment;
 //! * the child runs the real [`ReqwestTransport`] against the fixed catalog and
 //!   GitHub hosts; the proxy tunnels every `CONNECT` to a loopback origin, so
-//!   DNS for the public names is never used and no real request leaves the
-//!   machine;
-//! * the first scenario proves the configured `HTTPS_PROXY` is actually used
-//!   before any fixed hostname is requested, so a regression fails closed
-//!   instead of falling back to the internet.
+//!   DNS for the public names is never used. The test-only transport also
+//!   installs a deny-all DNS resolver, so even a proxy-selection regression
+//!   cannot reach a public address by resolving a fixed hostname;
+//! * the first scenarios prove the configured proxy is actually used before
+//!   any fixed hostname is requested, so a regression fails closed instead of
+//!   falling back to the internet.
 //!
 //! The child is a separate process because `reqwest` snapshots proxy settings
 //! from the process environment when the client is built, and mutating the
@@ -21,10 +22,12 @@
 //!
 //! Native macOS/Windows proxy discovery is the narrow resolver in
 //! `src/proxy.rs`, built on the mature OS backends. The parent injects
-//! native-shaped platform values into that same resolver through the test-only
-//! transport constructor, so the system path, `NO_PROXY`, environment
-//! precedence, proxy authentication on `CONNECT` only, and redirect header
-//! isolation are exercised without reading the machine's real settings.
+//! native-shaped platform values (including separate username/password pairs)
+//! into that same resolver through the test-only transport constructor, so the
+//! system path, `NO_PROXY`, environment precedence, CGI scoping, invalid-proxy
+//! errors, proxy authentication on `CONNECT` only, native bypass semantics, and
+//! redirect header isolation are exercised without reading the machine's real
+//! settings.
 
 use std::{
     collections::BTreeMap,
@@ -43,7 +46,8 @@ use std::{
 use crate::{
     Arch, HttpRequest, HttpTransport, MACOS_MINIMUM, Os, ReleaseSources, ReqwestTransport, Target,
     TransportConfig, UpdateKey, UpdateTrust, check_and_download_update, fetch_verified_artifact,
-    proxy::PlatformProxySettings, select_update, verify_catalog,
+    proxy::{PlatformProxySettings, ProxyEndpoint},
+    select_update, verify_catalog,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rcgen::{
@@ -72,6 +76,8 @@ const SENTINEL: &str = "ALLOTO_PROXY_TEST_CHILD_OK";
 
 const SYNTHETIC_USER: &str = "alloto-proxy-test";
 const SYNTHETIC_PASS: &str = "loopback-test-credential";
+const SYNTHETIC_HTTP_USER: &str = "alloto-proxy-http";
+const SYNTHETIC_HTTP_PASS: &str = "{{SECRET_jcx6v2e4pdlmhwrw76tgosxra}}";
 
 const ENVELOPE: &[u8] = include_bytes!("../fixtures/sample-envelope.json");
 const ARTIFACT: &[u8] = include_bytes!("../fixtures/sample-artifact.bin");
@@ -105,6 +111,10 @@ enum Scenario {
     SystemEnvNoProxy,
     EnvOverSystem,
     AllProxyOverSystem,
+    EnvSeparateAuth,
+    CgiHttps,
+    CgiNative,
+    DirectDenied,
 }
 
 impl Scenario {
@@ -119,6 +129,10 @@ impl Scenario {
             Self::SystemEnvNoProxy => "system-env-no-proxy",
             Self::EnvOverSystem => "env-over-system",
             Self::AllProxyOverSystem => "all-proxy-over-system",
+            Self::EnvSeparateAuth => "env-separate-auth",
+            Self::CgiHttps => "cgi-https",
+            Self::CgiNative => "cgi-native",
+            Self::DirectDenied => "direct-denied",
         }
     }
 
@@ -133,12 +147,29 @@ impl Scenario {
             "system-env-no-proxy" => Some(Self::SystemEnvNoProxy),
             "env-over-system" => Some(Self::EnvOverSystem),
             "all-proxy-over-system" => Some(Self::AllProxyOverSystem),
+            "env-separate-auth" => Some(Self::EnvSeparateAuth),
+            "cgi-https" => Some(Self::CgiHttps),
+            "cgi-native" => Some(Self::CgiNative),
+            "direct-denied" => Some(Self::DirectDenied),
             _ => None,
         }
     }
 
     fn needs_proxy_auth(self) -> bool {
-        !matches!(self, Self::ProxyUsed)
+        matches!(
+            self,
+            Self::Tunnel
+                | Self::Redirect
+                | Self::NoProxy
+                | Self::SystemProxy
+                | Self::SystemNoProxy
+                | Self::SystemEnvNoProxy
+                | Self::EnvOverSystem
+                | Self::AllProxyOverSystem
+                | Self::EnvSeparateAuth
+                | Self::CgiHttps
+                | Self::CgiNative
+        )
     }
 }
 
@@ -513,10 +544,14 @@ impl World {
                 }
                 require_origin(&records.origins, "127.0.0.1", "/probe")?;
             }
-            Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => {
+            Scenario::EnvOverSystem
+            | Scenario::AllProxyOverSystem
+            | Scenario::EnvSeparateAuth
+            | Scenario::CgiHttps
+            | Scenario::CgiNative => {
                 if records.connects.len() != 1 {
                     return Err(format!(
-                        "environment proxy did not override the system value, saw {:?}",
+                        "expected exactly one proxied guard CONNECT, saw {:?}",
                         records
                             .connects
                             .iter()
@@ -526,9 +561,24 @@ impl World {
                 }
                 require_connect(&records.connects, &format!("{SYSTEM_HOST}:443"))?;
                 if records.connects[0].proxy_authorization.as_deref() != Some(&self.expected_auth) {
-                    return Err("environment CONNECT did not carry the configured auth".into());
+                    return Err("guard CONNECT did not carry the selected HTTPS auth".into());
                 }
                 require_origin(&records.origins, "127.0.0.1", "/probe")?;
+            }
+            Scenario::DirectDenied => {
+                if !records.connects.is_empty() {
+                    return Err(format!(
+                        "a direct connection bypassed the proxy: {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                if !records.origins.is_empty() {
+                    return Err("a direct connection reached a fixture origin".into());
+                }
             }
         }
 
@@ -861,6 +911,12 @@ fn real_transport_honours_configured_proxy_and_tls() {
         .unwrap_or_else(|error| panic!("redirect scenario failed: {error}"));
     run_scenario(Scenario::NoProxy)
         .unwrap_or_else(|error| panic!("no-proxy scenario failed: {error}"));
+    run_scenario(Scenario::EnvSeparateAuth)
+        .unwrap_or_else(|error| panic!("env-separate-auth scenario failed: {error}"));
+    run_scenario(Scenario::CgiHttps)
+        .unwrap_or_else(|error| panic!("cgi-https scenario failed: {error}"));
+    run_scenario(Scenario::DirectDenied)
+        .unwrap_or_else(|error| panic!("direct-denied scenario failed: {error}"));
 }
 
 #[test]
@@ -881,6 +937,35 @@ fn simulated_native_system_proxy_download_and_bypass() {
         .unwrap_or_else(|error| panic!("env-over-system scenario failed: {error}"));
     run_scenario(Scenario::AllProxyOverSystem)
         .unwrap_or_else(|error| panic!("all-proxy-over-system scenario failed: {error}"));
+    run_scenario(Scenario::CgiNative)
+        .unwrap_or_else(|error| panic!("cgi-native scenario failed: {error}"));
+}
+
+#[test]
+fn invalid_injected_proxy_is_a_redacted_setup_error() {
+    let material = CertMaterial::generate();
+    let platform = PlatformProxySettings {
+        https: Some(ProxyEndpoint {
+            url: "http://[invalid".to_owned(),
+            username: Some("user-name".to_owned()),
+            password: Some("secret-pass".to_owned()),
+        }),
+        ..PlatformProxySettings::default()
+    };
+
+    let error = ReqwestTransport::new_with_extra_root_and_platform(
+        &TransportConfig::default(),
+        material.ca_der.as_ref(),
+        platform,
+    )
+    .err()
+    .expect("an invalid injected proxy must fail");
+    assert_eq!(error.to_string(), "proxy configuration is invalid");
+
+    let debug = format!("{error:?}");
+    assert!(!debug.contains("invalid"));
+    assert!(!debug.contains("user-name"));
+    assert!(!debug.contains("secret-pass"));
 }
 
 #[test]
@@ -952,6 +1037,31 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
         Scenario::AllProxyOverSystem => {
             command.env("ALL_PROXY", &proxy_url);
         }
+        // Separate HTTP and HTTPS credential pairs must not be mixed.
+        Scenario::EnvSeparateAuth => {
+            command.env(
+                "HTTP_PROXY",
+                format!(
+                    "http://{SYNTHETIC_HTTP_USER}:{SYNTHETIC_HTTP_PASS}@127.0.0.1:{}",
+                    world.proxy_addr.port()
+                ),
+            );
+            command.env("HTTPS_PROXY", &proxy_url);
+        }
+        // In a CGI-like process only uppercase HTTP_PROXY is unsafe; lowercase
+        // http_proxy and HTTPS_PROXY must still be honored.
+        Scenario::CgiHttps => {
+            command.env("REQUEST_METHOD", "GET");
+            command.env("HTTP_PROXY", "http://127.0.0.1:1");
+            command.env("http_proxy", "http://127.0.0.1:2");
+            command.env("HTTPS_PROXY", &proxy_url);
+        }
+        // Native settings must still apply in a CGI-like process.
+        Scenario::CgiNative => {
+            command.env("REQUEST_METHOD", "GET");
+        }
+        // No proxy: the test DNS resolver must deny the fixed host.
+        Scenario::DirectDenied => {}
     }
 
     let output = spawn_and_wait(command);
@@ -1018,6 +1128,7 @@ fn child_run(scenario: Scenario) -> Result<(), String> {
         .parse()
         .map_err(|_| "proxy port is not a number".to_owned())?;
     let platform = platform_settings(scenario, proxy_port);
+    assert_cgi_resolution(scenario, &platform)?;
 
     let transport = ReqwestTransport::new_with_extra_root_and_platform(&config, &ca, platform)
         .map_err(|error| format!("transport: {error}"))?;
@@ -1035,32 +1146,94 @@ fn child_run(scenario: Scenario) -> Result<(), String> {
             probe(&transport, &format!("https://{SYSTEM_HOST}/probe"))?;
             check_fixture_update(&transport, &config)?;
         }
-        Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => {
+        Scenario::EnvOverSystem
+        | Scenario::AllProxyOverSystem
+        | Scenario::EnvSeparateAuth
+        | Scenario::CgiHttps
+        | Scenario::CgiNative => {
             probe(&transport, &format!("https://{SYSTEM_HOST}/probe"))?;
         }
         Scenario::Tunnel => check_fixture_update(&transport, &config)?,
         Scenario::Redirect => check_fixture_redirect(&transport, &config)?,
+        Scenario::DirectDenied => {
+            probe_denied(&transport, "https://dl.alloto.ai/desktop/latest.json")?;
+        }
     }
 
     Ok(())
 }
 
+fn assert_cgi_resolution(
+    scenario: Scenario,
+    platform: &PlatformProxySettings,
+) -> Result<(), String> {
+    let resolved = crate::proxy::resolve_proxy(platform.clone());
+    match scenario {
+        Scenario::CgiHttps => {
+            let http = resolved
+                .http
+                .ok_or_else(|| "CGI lowercase http_proxy was not honored".to_owned())?;
+            if !http.url.contains("127.0.0.1:2") {
+                return Err("CGI uppercase HTTP_PROXY was not ignored".to_owned());
+            }
+            if resolved.https.is_none() {
+                return Err("CGI HTTPS_PROXY was not honored".to_owned());
+            }
+        }
+        Scenario::CgiNative => {
+            let https = resolved
+                .https
+                .ok_or_else(|| "CGI native HTTPS proxy was not honored".to_owned())?;
+            if https.username.as_deref() != Some(SYNTHETIC_USER) {
+                return Err("CGI native HTTPS credentials were not preserved".to_owned());
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn probe_denied(transport: &ReqwestTransport, url: &str) -> Result<(), String> {
+    let request = HttpRequest {
+        url: url.to_owned(),
+        headers: Vec::new(),
+    };
+    match transport.get(request) {
+        Ok(_) => Err("direct egress to a fixed hostname was allowed".to_owned()),
+        Err(_) => Ok(()),
+    }
+}
+
+fn proxy_endpoint(port: u16, username: &str, password: &str) -> ProxyEndpoint {
+    ProxyEndpoint {
+        url: format!("127.0.0.1:{port}"),
+        username: Some(username.to_owned()),
+        password: Some(password.to_owned()),
+    }
+}
+
 fn platform_settings(scenario: Scenario, proxy_port: u16) -> PlatformProxySettings {
-    let auth = format!("{SYNTHETIC_USER}:{SYNTHETIC_PASS}@127.0.0.1:{proxy_port}");
+    let https = proxy_endpoint(proxy_port, SYNTHETIC_USER, SYNTHETIC_PASS);
     match scenario {
         Scenario::SystemProxy => PlatformProxySettings {
-            http: None,
-            https: Some(auth),
+            // A separate HTTP pair proves credentials are not mixed between
+            // schemes; the transport only makes HTTPS requests.
+            http: Some(proxy_endpoint(
+                proxy_port,
+                SYNTHETIC_HTTP_USER,
+                SYNTHETIC_HTTP_PASS,
+            )),
+            https: Some(https),
             no_proxy: Some("example.invalid".to_owned()),
         },
         Scenario::SystemNoProxy => PlatformProxySettings {
             http: None,
-            https: Some(auth),
+            https: Some(https),
             no_proxy: Some("127.0.0.1".to_owned()),
         },
         Scenario::SystemEnvNoProxy => PlatformProxySettings {
             http: None,
-            https: Some(auth),
+            https: Some(https),
             // The environment NO_PROXY must win over this non-matching native
             // bypass list; otherwise the request would be proxied.
             no_proxy: Some("example.invalid".to_owned()),
@@ -1068,7 +1241,16 @@ fn platform_settings(scenario: Scenario, proxy_port: u16) -> PlatformProxySettin
         Scenario::EnvOverSystem | Scenario::AllProxyOverSystem => PlatformProxySettings {
             http: None,
             // Deliberately dead: only the environment proxy makes this pass.
-            https: Some("127.0.0.1:1".to_owned()),
+            https: Some(ProxyEndpoint {
+                url: "127.0.0.1:1".to_owned(),
+                username: None,
+                password: None,
+            }),
+            no_proxy: Some("example.invalid".to_owned()),
+        },
+        Scenario::CgiNative => PlatformProxySettings {
+            http: None,
+            https: Some(https),
             no_proxy: Some("example.invalid".to_owned()),
         },
         _ => PlatformProxySettings::default(),

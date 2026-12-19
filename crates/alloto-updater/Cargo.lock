@@ -9,6 +9,7 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "libc",
+ "percent-encoding",
  "rand_core 0.6.4",
  "rcgen",
  "reqwest",

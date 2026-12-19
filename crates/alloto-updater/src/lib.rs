@@ -76,7 +76,7 @@ pub use sources::{
 pub use transport::{
     AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
     HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
-    TransportConfig, TransportFailure, check_and_download_update, download_catalog_bytes,
-    fetch_verified_artifact, fetch_verified_catalog,
+    TransportConfig, TransportFailure, TransportSetupError, check_and_download_update,
+    download_catalog_bytes, fetch_verified_artifact, fetch_verified_catalog,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};
