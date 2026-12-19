@@ -30,7 +30,9 @@ scripts/release/tests/                    以上工具的静态/离线测试
 ## 固定版本与产物名
 
 - 打包工具：`cargo-packager` **0.11.8**（`cargo install cargo-packager --version 0.11.8 --locked`）。
-  配置按 0.11.8 的 camelCase schema 写；静态检查会拒绝未知键。
+  脚本要求 `cargo packager --version` 成功且版本**恰好**是 `0.11.8`，不接受
+  `0.11.8-rc/beta/alpha`。配置按 0.11.8 的 camelCase schema 写；静态检查会拒绝未知键。
+- 两个配置都显式写 `name = "alloto-desktop"`，静态检查会核对。
 - 应用版本：当前配置固定为 `0.1.0`，必须与根 `Cargo.toml` 的
   `[workspace.package].version` 一致。未来发布工具会在不提交的临时副本里注入 tag
   版本；本切片不实现该注入。
@@ -56,8 +58,10 @@ bash scripts/release/dry-run-packaging.sh
 
 预期：第一条输出 `PASS  packaging configs are safe for cargo-packager 0.11.8 ...`；
 第二条打印所有计划命令后输出 `ok    dry run complete; nothing was built...`。
-`--require-tool` 会在没有精确 0.11.8 时失败，`--require-binary` 会在 release 二进制
-不存在时失败。两者都不会触发构建、签名或上传。
+`--require-tool` 要求成功执行且版本恰好是 `0.11.8`（拒绝 rc/beta/alpha），
+`--require-binary` 要求 release 二进制存在。两者都不会触发构建、签名或上传。
+静态检查同时拒绝：嵌套表里 schema 合法但本原型不需要的键、`targetTriple`、绝对或
+逃出 `target/` 的路径、缺少显式 `name`、以及看起来像密钥的值。
 
 离线测试：
 
@@ -78,13 +82,28 @@ bash scripts/release/package-macos.sh
 # 或者 --skip-build / --dry-run
 ```
 
-Windows（PowerShell 7）：
+Windows（PowerShell 7 + Python 3.11+，未签名）：
 
 ```powershell
 cargo install cargo-packager --version 0.11.8 --locked
 pwsh -NoProfile -File scripts/release/package-windows.ps1
 # 或者 -SkipBuild / -DryRun
 ```
+
+两个脚本在打包前都会：
+
+- 运行同一个 `scripts/release/check-packaging-config.py`（Windows 由 PowerShell 调用
+  `python`，需要 3.11+ 的 `tomllib`）；
+- 拒绝任何继承来的 `CARGO_PACKAGER_SIGN_PRIVATE_KEY` /
+  `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`（0.11.8 会把它们当成签名配置），也拒绝
+  `CARGO_BUILD_TARGET`；
+- 把 `CARGO_TARGET_DIR` 固定到仓库的 `target/`，保证配置里的 `binariesDir`/`outDir`
+  与实际产物一致；
+- 先用 D0 的 `scripts/check-macos-minimum.sh` 或
+  `scripts/check-windows-manifest.ps1` 检查**实际 release 二进制**；
+- 先清空 `target/packager/<os>/`，打包后要求 `.app`、DMG、`.app.tar.gz`（或 NSIS
+  setup.exe）全部存在；缺少 DMG/安装包直接失败，不接受静默省略；
+- 打包后若出现任何 `.sig` 文件直接失败，证明没有意外签名。
 
 两个脚本都只写入 `target/packager/<os>/`，打印 SHA-256，**不读密钥、不签名、不上传、
 不创建 Release**。macOS 脚本用标准 `tar` 把 `Alloto.app` 暂存为 `Alloto.app.tar.gz`，
@@ -112,7 +131,9 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
 | Windows ARM64 | `windows-11-arm` |
 
 不使用 `xlarge`/付费镜像、不用 self-hosted、不读 secrets、没有 environment、没有
-artifact 上传、没有 Release 或 R2 步骤。产物只留在 runner 上，summary 只写说明。
+artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置（不添加 Defender 排除项）。
+Windows job 用 `actions/setup-python` 装 Python 3.12，运行与 macOS
+完全相同的静态检查；产物只留在 runner 上，summary 只写说明。
 这是原型验证；真正发版 workflow 必须是 tag-only，且在本切片里**不创建**。
 本切片没有手动触发过它；首次手动运行若在某个 ARM/Intel 镜像上暴露工具链差异，
 按实际输出记录并在后续切片修正，不影响主 CI 的 `ci-gate`。

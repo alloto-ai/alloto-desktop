@@ -191,6 +191,17 @@ def reject_unknown(where: str, table: dict[str, Any], allowed: set[str], result:
             result.errors.append(f"{where}: unknown cargo-packager 0.11.8 key '{key}'")
 
 
+def require_exact_keys(where: str, table: dict[str, Any], expected: set[str], result: Result) -> None:
+    """The prototype allows exactly these nested keys, even schema-valid extras."""
+    actual = set(table)
+    for key in sorted(expected - actual):
+        result.errors.append(f"{where}: missing required key '{key}'")
+    for key in sorted(actual - expected):
+        result.errors.append(
+            f"{where}: unexpected key '{key}' (prototype allows exactly {sorted(expected)})"
+        )
+
+
 def semverish(version: str) -> bool:
     return re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?", version) is not None
 
@@ -224,6 +235,7 @@ def check_common(label: str, cfg: dict[str, Any], config_dir: Path, workspace_ve
         for index, binary in enumerate(binaries_table):
             if isinstance(binary, dict):
                 reject_unknown(f"{label}.binaries[{index}]", binary, BINARY_KEYS, result)
+                require_exact_keys(f"{label}.binaries[{index}]", binary, BINARY_KEYS, result)
 
     present_forbidden = sorted(FORBIDDEN_KEYS & set(cfg))
     if present_forbidden:
@@ -231,6 +243,7 @@ def check_common(label: str, cfg: dict[str, Any], config_dir: Path, workspace_ve
     if cfg.get("enabled") is False:
         result.errors.append(f"{label}: config must stay enabled")
 
+    result.check(cfg.get("name") == "alloto-desktop", f"{label}.name must be 'alloto-desktop'")
     result.check(cfg.get("productName") == "Alloto", f"{label}.productName must be 'Alloto'")
     result.check(cfg.get("identifier") == "ai.alloto.desktop", f"{label}.identifier must be 'ai.alloto.desktop'")
     result.check(
@@ -272,6 +285,14 @@ def check_common(label: str, cfg: dict[str, Any], config_dir: Path, workspace_ve
         REPO_ROOT / "target" / "release",
         result,
     )
+    result.check(
+        cfg.get("outDir") == f"../../target/packager/{label}",
+        f"{label}.outDir must be exactly '../../target/packager/{label}'",
+    )
+    result.check(
+        cfg.get("binariesDir") == "../../target/release",
+        f"{label}.binariesDir must be exactly '../../target/release'",
+    )
 
     walk_strings(cfg, label, result)
 
@@ -286,6 +307,7 @@ def check_macos(cfg: dict[str, Any], result: Result) -> None:
         result.errors.append("macos: [macos] table is required")
         return
     reject_unknown("macos.macos", macos, MACOS_KEYS, result)
+    require_exact_keys("macos.macos", macos, {"minimumSystemVersion"}, result)
     result.check(
         macos.get("minimumSystemVersion") == "12.0",
         "macos.macos.minimumSystemVersion must be '12.0'",
@@ -296,14 +318,19 @@ def check_macos(cfg: dict[str, Any], result: Result) -> None:
         result.errors.append("macos: [dmg] table is required")
         return
     reject_unknown("macos.dmg", dmg, DMG_KEYS, result)
-    for name in ("windowPosition", "appPosition", "appFolderPosition"):
+    require_exact_keys(
+        "macos.dmg", dmg, {"windowSize", "appPosition", "appFolderPosition"}, result
+    )
+    for name in ("appPosition", "appFolderPosition"):
         if name in dmg:
             reject_unknown(f"macos.dmg.{name}", dmg[name], POSITION_KEYS, result)
+            require_exact_keys(f"macos.dmg.{name}", dmg[name], POSITION_KEYS, result)
     size = dmg.get("windowSize")
     if not isinstance(size, dict):
         result.errors.append("macos.dmg.windowSize is required")
     else:
         reject_unknown("macos.dmg.windowSize", size, SIZE_KEYS, result)
+        require_exact_keys("macos.dmg.windowSize", size, SIZE_KEYS, result)
         for edge in ("width", "height"):
             value = size.get(edge)
             result.check(isinstance(value, int) and value > 0, f"macos.dmg.windowSize.{edge} must be positive")
@@ -319,6 +346,7 @@ def check_windows(cfg: dict[str, Any], result: Result) -> None:
         result.errors.append("windows: [nsis] table is required")
         return
     reject_unknown("windows.nsis", nsis, NSIS_KEYS, result)
+    require_exact_keys("windows.nsis", nsis, {"installMode", "compression"}, result)
     result.check(
         nsis.get("installMode") == "currentUser",
         "windows.nsis.installMode must be 'currentUser' (per-user, no elevation)",

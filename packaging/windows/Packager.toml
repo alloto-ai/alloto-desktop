@@ -19,6 +19,7 @@ productName = "Alloto"
 version = "0.1.0"
 identifier = "ai.alloto.desktop"
 publisher = "Alloto"
+name = "alloto-desktop"
 
 binaries = [{ path = "alloto-desktop", main = true }]
 

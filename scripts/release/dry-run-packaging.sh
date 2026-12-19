@@ -34,21 +34,46 @@ for arg in "$@"; do
   esac
 done
 
+# cargo-packager 0.11.8 binds CARGO_PACKAGER_SIGN_PRIVATE_KEY and
+# CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD to its signing config
+# (crates/packager/src/cli/mod.rs and crates/packager/src/cli/signer/sign.rs).
+# Any inherited value would make a real packaging run sign outputs, so this
+# prototype refuses to continue instead of silently signing.
+if [ "${CARGO_PACKAGER_SIGN_PRIVATE_KEY+set}" = set ]; then
+  echo "error: refusing to continue: CARGO_PACKAGER_SIGN_PRIVATE_KEY is set; unset it (this prototype never signs)" >&2
+  exit 1
+fi
+if [ "${CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD+set}" = set ]; then
+  echo "error: refusing to continue: CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD is set; unset it (this prototype never signs)" >&2
+  exit 1
+fi
+# Keep the build output at the repo's target/ so the config's binariesDir and
+# outDir stay pinned; a cross target would move the binary to target/<triple>/.
+if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+  echo "error: refusing to continue: CARGO_BUILD_TARGET is set; native packaging requires the default target" >&2
+  exit 1
+fi
+
 python3 scripts/release/check-packaging-config.py
 
 pinned=0.11.8
 tool_version=""
+tool_ok=false
 if command -v cargo >/dev/null 2>&1; then
-  tool_version=$(cargo packager --version 2>/dev/null || true)
+  if tool_version=$(cargo packager --version 2>/dev/null); then
+    case "$tool_version" in
+      "cargo packager $pinned" | "cargo-packager $pinned" | "cargo-packager-cli $pinned") tool_ok=true ;;
+    esac
+  fi
 fi
-if printf '%s' "$tool_version" | grep -Eq '(^|[^0-9.])0\.11\.8([^0-9.]|$)'; then
-  echo "ok    cargo-packager $pinned is installed"
+if [ "$tool_ok" = true ]; then
+  echo "ok    cargo-packager $pinned is installed (exact, no pre-release)"
 elif [ "$require_tool" = true ]; then
-  echo "FAIL  cargo-packager $pinned is required but not installed (found: ${tool_version:-<none>})" >&2
+  echo "FAIL  exactly cargo-packager $pinned (no rc/beta/alpha) is required; found: ${tool_version:-<none>}" >&2
   echo "      install with: cargo install cargo-packager --version $pinned --locked" >&2
   exit 1
 else
-  echo "note  cargo-packager $pinned not installed locally; CI installs it pinned"
+  echo "note  exact cargo-packager $pinned not installed locally; CI installs it pinned"
 fi
 
 version=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["version"])' packaging/macos/Packager.toml)
@@ -75,6 +100,7 @@ Planned commands:
   [win config] cargo packager --config packaging/windows/Packager.toml --formats nsis
 
 Signing: out of scope for this slice (no Minisign key, no detached signature).
+Env: inherited signing variables are refused; CARGO_TARGET_DIR is pinned to target/.
 
 Host rules:
   macOS arm64 : macos-15
