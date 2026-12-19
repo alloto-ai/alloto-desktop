@@ -281,9 +281,20 @@ All errors are structured variants in `alloto_updater::Error`.
   artifacts. The catalog signature is domain-separated; artifact signatures are
   raw detached signatures.
 - The public key is configured at build/install time, never fetched.
-- Generate and offline-back up the production private key outside this crate.
-  Key generation, secret storage, and signing tooling belong to the packaging
-  owner (D3), not this slice.
+- The packaging owner generates and offline-backs up the production private key.
+  The user-run `alloto-update-sign` helper in this crate provides `keygen`,
+  `sign-catalog`, and `sign-artifact`; it is not wired into the app, CI, or the
+  release workflow.
+- `keygen` writes one line of standard padded base64 for the 32-byte Ed25519
+  seed to an explicit absolute path with `create_new` and, on Unix, mode `0600`
+  before writing. It refuses existing paths, symlinks, and group/world-writable
+  parent directories, and prints only the standard-base64 raw 32-byte public
+  key. On Windows the file inherits the user profile ACL; this helper does not
+  harden a Windows DACL.
+- `sign-catalog` signs the exact payload bytes prefixed by
+  `alloto-desktop-update-catalog/v1\0`; `sign-artifact` signs the exact artifact
+  bytes with no prefix. Both emit standard padded base64 and refuse to
+  overwrite or follow a symlink.
 - `fixtures/test-public-key.txt` and the test seeds in `tests/support/mod.rs`
   are inert and must never sign a real release or be shipped as production
   configuration.
@@ -296,7 +307,8 @@ This slice deliberately leaves these unclaimed:
   disk writes;
 - installer invocation, silent install, app relaunch, rollback-on-failure;
 - app/UI integration, settings, progress, and user prompts;
-- catalog/artifact signing tool and key generation script;
+- publish automation for the local signing helper, including release-workflow
+  and CI wiring;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
 - persistence of the accepted catalog identity and the selected plan;
 - CI wiring (the crate is a standalone trial workspace until D1 integration).
