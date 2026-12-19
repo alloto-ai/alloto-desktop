@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use alloto_updater::{
@@ -423,6 +423,96 @@ fn signing_refuses_parent_components_in_the_private_path() {
         "expected the fixed path error: {}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+fn private_paths_are_rejected_before_dot_and_empty_components_are_normalized() {
+    let dir = TempDir::new();
+    let root = dir.path().display();
+    for path in [
+        format!("{root}/release.key/."),
+        format!("{root}/release.key/"),
+        format!("{root}/./release.key"),
+        format!("{root}//release.key"),
+        format!("/{root}/release.key"),
+    ] {
+        let output = keygen(Path::new(&path));
+        assert_failure(&output, "ambiguous private destination");
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"alloto-update-sign: the private key path is not acceptable\n"
+        );
+        assert!(!dir.path().join("release.key").exists());
+    }
+}
+
+#[test]
+fn invalid_utf8_in_arguments_gets_a_fixed_error_without_echo() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let invalid = OsStr::from_bytes(b"inert-argument-7f3a\xff");
+    for args in [
+        vec![invalid],
+        vec![OsStr::new("keygen"), invalid],
+        vec![
+            OsStr::new("keygen"),
+            OsStr::new("--private-key-out"),
+            invalid,
+        ],
+        vec![OsStr::new("--help"), invalid],
+    ] {
+        let output = Command::new(BIN).args(args).output().expect("run signer");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"alloto-update-sign: an argument is not valid UTF-8\n"
+        );
+    }
+}
+
+#[test]
+fn signing_rejects_an_artifact_fifo_without_waiting_for_a_writer() {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt as _, process::Stdio};
+
+    let dir = TempDir::new();
+    let key_path = dir.path().join("inert-test-seed.key");
+    write_test_seed_file(&key_path);
+    let fifo = dir.path().join("artifact.fifo");
+    let fifo_name = CString::new(fifo.as_os_str().as_bytes()).expect("temporary path has no NUL");
+    assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
+
+    let out = dir.path().join("artifact.sig");
+    let mut child = Command::new(BIN)
+        .arg("sign-artifact")
+        .arg("--key")
+        .arg(&key_path)
+        .arg("--artifact")
+        .arg(&fifo)
+        .arg("--out")
+        .arg(&out)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start signer");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().expect("check signer status").is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().expect("reap timed-out signer");
+            panic!("signer did not reject a FIFO without a writer");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().expect("collect signer output");
+    assert_failure(&output, "artifact FIFO");
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"alloto-update-sign: the artifact is not a regular file\n"
+    );
+    assert!(!out.exists());
 }
 
 #[test]

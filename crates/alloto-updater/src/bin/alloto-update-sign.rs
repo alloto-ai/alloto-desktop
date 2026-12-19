@@ -14,7 +14,8 @@
 //! must not be writable by group or others, and must have no allow ACL entries.
 //! The explicit key directory must be owner-only. The key file itself is
 //! checked through the same opened file descriptor for owner, mode, and the
-//! absence of allow ACL entries. Deny-only ACL entries are accepted.
+//! absence of allow ACL entries. Deny-only ACL entries are accepted. Each
+//! opened directory and key file must be on a mount that enforces ownership.
 //!
 //! The private seed is written only to an explicit absolute path. It is never
 //! printed. Only the raw 32-byte public key in standard padded base64 goes to
@@ -23,6 +24,7 @@
 
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -40,12 +42,10 @@ use rand_core::{OsRng, RngCore as _};
 
 #[cfg(target_os = "macos")]
 use std::{
-    ffi::{CString, OsStr, OsString},
+    ffi::CString,
     os::fd::{AsRawFd as _, FromRawFd as _},
     os::unix::ffi::OsStrExt as _,
-    os::unix::fs::MetadataExt as _,
-    os::unix::fs::PermissionsExt as _,
-    path::Component,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
 };
 
 /// Ed25519 seeds and raw public keys are both 32 bytes.
@@ -127,7 +127,7 @@ read production secrets.
 ";
 
 fn main() -> ExitCode {
-    match run(std::env::args().skip(1)) {
+    match run(std::env::args_os().skip(1)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("alloto-update-sign: {error}");
@@ -136,8 +136,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(mut args: impl Iterator<Item = String>) -> Result<(), ToolError> {
-    let Some(command) = args.next() else {
+fn run(args: impl Iterator<Item = OsString>) -> Result<(), ToolError> {
+    let mut args = args.map(|arg| {
+        arg.into_string()
+            .map_err(|_| ToolError::usage("an argument is not valid UTF-8"))
+    });
+    let Some(command) = args.next().transpose()? else {
         return Err(ToolError::usage(
             "missing command; run alloto-update-sign --help",
         ));
@@ -148,6 +152,9 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), ToolError> {
         "sign-catalog" => sign_catalog(parse_flags(args, &["--key", "--payload", "--out"])?),
         "sign-artifact" => sign_artifact(parse_flags(args, &["--key", "--artifact", "--out"])?),
         "-h" | "--help" | "help" => {
+            if args.next().transpose()?.is_some() {
+                return Err(ToolError::usage("help does not accept arguments"));
+            }
             print!("{HELP}");
             Ok(())
         }
@@ -178,6 +185,7 @@ fn keygen(flags: Flags) -> Result<(), ToolError> {
 
     let mut file = create_private_file_at(&destination)?;
     let write_result = (|| -> Result<(), ToolError> {
+        ensure_ownership_enforced(file.as_raw_fd())?;
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))?;
         validate_private_file(&file)?;
@@ -317,6 +325,7 @@ fn ensure_secure_key_io_supported() -> Result<(), ToolError> {
 fn load_signing_key(path: &Path) -> Result<SigningKey, ToolError> {
     let parent = open_trusted_parent(path)?;
     let mut file = open_private_file_at(&parent)?;
+    ensure_ownership_enforced(file.as_raw_fd())?;
     validate_private_file(&file)?;
 
     let metadata = file
@@ -383,7 +392,12 @@ fn read_public_file_bounded(
     limit: u64,
     description: &str,
 ) -> Result<Vec<u8>, ToolError> {
-    let mut file = File::open(path)
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    options.custom_flags(libc::O_NONBLOCK);
+    let mut file = options
+        .open(path)
         .map_err(|_| ToolError::message(format!("could not read the {description}")))?;
     let metadata = file
         .metadata()
@@ -393,13 +407,22 @@ fn read_public_file_bounded(
             "the {description} is not a regular file"
         )));
     }
-    if metadata.len() > limit {
+    read_verified_public_file(&mut file, metadata.len(), limit, description)
+}
+
+fn read_verified_public_file(
+    file: &mut File,
+    verified_len: u64,
+    limit: u64,
+    description: &str,
+) -> Result<Vec<u8>, ToolError> {
+    if verified_len > limit {
         return Err(ToolError::message(format!(
             "the {description} exceeds the {limit}-byte signing budget"
         )));
     }
 
-    read_bounded(&mut file, limit).map_err(|error| match error {
+    let bytes = read_bounded(file, limit).map_err(|error| match error {
         BoundedReadError::TooLarge { limit } => ToolError::message(format!(
             "the {description} exceeds the {limit}-byte signing budget"
         )),
@@ -407,7 +430,17 @@ fn read_public_file_bounded(
             "could not read the {description} ({})",
             source.kind()
         )),
-    })
+    })?;
+    let final_len = file
+        .metadata()
+        .map_err(|_| ToolError::message(format!("could not inspect the {description}")))?
+        .len();
+    if bytes.len() as u64 != verified_len || final_len != verified_len {
+        return Err(ToolError::message(format!(
+            "the {description} changed size while being read"
+        )));
+    }
+    Ok(bytes)
 }
 
 #[cfg(target_os = "macos")]
@@ -430,36 +463,27 @@ struct TrustedParent {
 
 #[cfg(target_os = "macos")]
 fn open_trusted_parent(path: &Path) -> Result<TrustedParent, ToolError> {
-    if !path.is_absolute() {
+    // Inspect the raw spelling; Path::components erases interior dots and empty components.
+    let Some(relative) = path.as_os_str().as_bytes().strip_prefix(b"/") else {
         return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
-    }
+    };
 
-    let mut components = path.components();
-    if !matches!(components.next(), Some(Component::RootDir)) {
-        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
-    }
-
-    let mut directories: Vec<OsString> = Vec::new();
-    for component in components {
-        match component {
-            Component::Normal(name) => directories.push(name.to_os_string()),
-            _ => return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR)),
+    let mut directories = Vec::new();
+    for name in relative.split(|&byte| byte == b'/') {
+        if matches!(name, b"" | b"." | b"..") || directories.len() == MAX_PATH_COMPONENTS {
+            return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
         }
+        directories
+            .push(CString::new(name).map_err(|_| ToolError::message(PRIVATE_KEY_PATH_ERROR))?);
     }
-    if directories.len() > MAX_PATH_COMPONENTS {
-        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
-    }
-
     let Some(file_name) = directories.pop() else {
         return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
     };
-    let file_name = cstring_component(&file_name)?;
 
     let mut current = open_root()?;
     validate_trusted_directory(&current, directories.is_empty())?;
     for (index, name) in directories.iter().enumerate() {
-        let name = cstring_component(name)?;
-        let child = open_directory_at(&current, &name)?;
+        let child = open_directory_at(&current, name)?;
         let is_final_parent = index + 1 == directories.len();
         validate_trusted_directory(&child, is_final_parent)?;
         current = child;
@@ -472,15 +496,9 @@ fn open_trusted_parent(path: &Path) -> Result<TrustedParent, ToolError> {
 }
 
 #[cfg(target_os = "macos")]
-fn cstring_component(name: &OsStr) -> Result<CString, ToolError> {
-    CString::new(name.as_bytes()).map_err(|_| ToolError::message(PRIVATE_KEY_PATH_ERROR))
-}
-
-#[cfg(target_os = "macos")]
 fn open_root() -> Result<File, ToolError> {
-    let root = cstring_component(OsStr::new("/"))?;
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(root.as_ptr(), flags) };
+    let fd = unsafe { libc::open(c"/".as_ptr(), flags) };
     file_from_fd(fd, PRIVATE_KEY_PATH_ERROR)
 }
 
@@ -500,6 +518,7 @@ fn open_private_file_at(parent: &TrustedParent) -> Result<File, ToolError> {
 
 #[cfg(target_os = "macos")]
 fn create_private_file_at(parent: &TrustedParent) -> Result<File, ToolError> {
+    ensure_ownership_enforced(parent.dir.as_raw_fd())?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
     let fd = unsafe {
         libc::openat(
@@ -556,6 +575,7 @@ fn unlink_private_file(parent: &TrustedParent) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn validate_trusted_directory(dir: &File, is_final_parent: bool) -> Result<(), ToolError> {
+    ensure_ownership_enforced(dir.as_raw_fd())?;
     let metadata = dir
         .metadata()
         .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))?;
@@ -598,6 +618,23 @@ fn validate_private_file(file: &File) -> Result<(), ToolError> {
     }
 
     ensure_no_allow_acl(file.as_raw_fd())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_ownership_enforced(fd: libc::c_int) -> Result<(), ToolError> {
+    let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+    let result = unsafe { libc::fstatfs(fd, &mut info) };
+    validate_mount_ownership(result, info.f_flags)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_mount_ownership(result: libc::c_int, flags: u32) -> Result<(), ToolError> {
+    if result != 0 || flags & libc::MNT_IGNORE_OWNERSHIP as u32 != 0 {
+        return Err(ToolError::message(
+            "could not verify that the private key filesystem enforces ownership",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -770,19 +807,19 @@ impl Flags {
 }
 
 fn parse_flags(
-    args: impl IntoIterator<Item = String>,
+    args: impl IntoIterator<Item = Result<String, ToolError>>,
     allowed: &[&str],
 ) -> Result<Flags, ToolError> {
     let mut values = BTreeMap::new();
     let mut args = args.into_iter();
 
-    while let Some(flag) = args.next() {
+    while let Some(flag) = args.next().transpose()? {
         if !allowed.contains(&flag.as_str()) {
             return Err(ToolError::usage(
                 "an unrecognized option was provided; run alloto-update-sign --help",
             ));
         }
-        let Some(value) = args.next() else {
+        let Some(value) = args.next().transpose()? else {
             return Err(ToolError::usage(format!("missing value for {flag}")));
         };
         let previous = values.insert(flag.clone(), PathBuf::from(value));
@@ -836,6 +873,42 @@ mod tests {
             read_bounded(&mut reader, 16),
             Err(BoundedReadError::TooLarge { limit: 16 })
         ));
+    }
+
+    #[test]
+    fn verified_artifact_length_must_match_the_bounded_read() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+        let expected = include_bytes!("../../fixtures/sample-artifact.bin");
+        let actual_len = expected.len() as u64;
+        let limit = actual_len + 1;
+        let mut file = File::open(&path).expect("open inert artifact");
+        assert_eq!(
+            read_verified_public_file(&mut file, actual_len, limit, "artifact").unwrap(),
+            expected
+        );
+
+        // Simulate both growth and truncation after metadata was verified, without a race.
+        for stale_len in [actual_len - 1, actual_len + 1] {
+            let mut file = File::open(&path).expect("open inert artifact");
+            let result = read_verified_public_file(&mut file, stale_len, limit, "artifact");
+            assert_eq!(
+                result.expect_err("reject a changed length").to_string(),
+                "the artifact changed size while being read"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ownership_checks_fail_closed_for_ignored_or_unknown_mount_ownership() {
+        assert!(validate_mount_ownership(0, libc::MNT_RDONLY as u32).is_ok());
+        assert!(validate_mount_ownership(0, libc::MNT_IGNORE_OWNERSHIP as u32).is_err());
+        assert_eq!(
+            ensure_ownership_enforced(-1)
+                .expect_err("fstatfs on an invalid descriptor fails closed")
+                .to_string(),
+            "could not verify that the private key filesystem enforces ownership"
+        );
     }
 
     #[cfg(target_os = "macos")]

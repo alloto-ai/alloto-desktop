@@ -291,9 +291,12 @@ All errors are structured variants in `alloto_updater::Error`.
   descriptors with `O_NOFOLLOW`. Every ancestor must be owned by the effective
   user or root, must not be writable by group or others, and must have no allow
   ACL entries. The destination directory must be owner-only. `.`/`..`
-  components, symlinked components, and over-budget paths are refused. The key
-  file is created with `O_EXCL`, mode `0600` before writing, and verified
-  through the same open descriptor for owner, mode, and allow ACL entries.
+  components, repeated or trailing slashes, symlinked components, and
+  over-budget paths are refused. The key file is created with `O_EXCL`, mode
+  `0600` before writing, and verified through the same open descriptor for
+  owner, mode, and allow ACL entries. Filesystems that ignore ownership or
+  whose ownership policy cannot be verified are refused on every opened
+  directory in the private path and on the opened key file.
   Deny-only ACLs are accepted. Only the raw 32-byte public key in standard
   padded base64 is printed; private paths, seeds, and offending bytes are never
   echoed. If the file is saved but stdout delivery fails, the error says the
@@ -305,7 +308,9 @@ All errors are structured variants in `alloto_updater::Error`.
 - The local signer uses fixed read budgets on the opened handle with
   `limit + 1`: 128 bytes for the key text, 512 KiB for the payload, and 512 MiB
   for an artifact. The wire format allows 4 GiB artifacts; the local tool uses
-  a smaller in-memory signing budget.
+  a smaller in-memory signing budget. Payload and artifact inputs are opened
+  nonblocking, must be regular files, and are refused if the read or final
+  size differs from the initial size on the same handle.
 - `fixtures/test-public-key.txt` and the test seeds in `tests/support/mod.rs`
   are inert and must never sign a real release or be shipped as production
   configuration.

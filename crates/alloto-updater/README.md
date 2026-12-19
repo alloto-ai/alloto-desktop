@@ -69,9 +69,10 @@ cargo run --offline --bin alloto-update-sign -- sign-artifact \
   must already exist and be owner-only (no group/other bits);
 - resolves the path from `/` with `openat` and `O_NOFOLLOW`. Every ancestor must
   be owned by the effective user or root, must not be writable by group or
-  others, and must have no allow ACL entries. Paths containing `.`/`..`,
-  symlinked components, or too many components are refused. Because macOS
-  `/tmp` and `/var` are symlinks, put the key under a real home-directory path;
+  others, and must have no allow ACL entries. Private paths with `.`/`..`,
+  repeated or trailing slashes, symlinked components, or too many components
+  are refused. Because macOS `/tmp` and `/var` are symlinks, put the key under
+  a real home-directory path;
 - creates the file through the verified parent-directory descriptor with
   `O_CREAT | O_EXCL` (no overwrite), sets mode `0600` before writing, and checks
   the opened file itself for owner, mode, and allow ACL entries;
@@ -82,7 +83,11 @@ cargo run --offline --bin alloto-update-sign -- sign-artifact \
   error says the private file was saved and the public key was not delivered.
 
 Deny-only ACL entries (such as the standard `group:everyone deny delete` on a
-home directory) are accepted; any allow ACL entry is refused.
+home directory) are accepted; any allow ACL entry is refused. Every opened
+directory in the private path and the opened key file must be on a mount that
+enforces ownership. If the mount's ownership policy cannot be verified, the
+operation fails closed. Invalid UTF-8 arguments are rejected without echoing
+their bytes.
 
 `sign-catalog` signs
 `"alloto-desktop-update-catalog/v1" || 0x00 || <exact payload bytes>` and emits
@@ -97,7 +102,9 @@ The local signer budgets are deliberately fixed: 128 bytes for the key text,
 512 KiB for the catalog payload, and 512 MiB for an artifact. The wire format
 allows 4 GiB artifacts, but Ed25519 signing needs the whole message in memory.
 Every read is bounded on the opened handle with `limit + 1`, not trusted
-metadata alone.
+metadata alone. Catalog and artifact inputs are opened nonblocking and must be
+regular files. The bytes read and the final length on that same handle must
+both match its initially verified length.
 
 The seed is not passphrase-encrypted. Keep it in an owner-only directory and
 back it up offline. On non-macOS there is no claimed key-file support; commands
