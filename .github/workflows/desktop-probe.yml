@@ -1,0 +1,445 @@
+# Per-image desktop gate, called seven times by ci.yml, once for each exact
+# hosted runner image:
+#
+#   required screenshot: macos-15, xcode-27, windows-2022, windows-2025
+#   trial screenshot:    macos-15-intel, macos-26-intel, windows-11-arm
+#
+# Every call runs the whole platform gate on that image: formatting, clippy with
+# -D warnings, nextest, a build of the actual app binary, the embedded
+# OS-minimum check for that binary, and (by default) a real GPUI probe window
+# capture. The screenshot must pass the Rust PNG validator (probe background
+# plus three product-owned marker blocks in order) before it is uploaded. The
+# uploaded artifact URL is returned as a workflow output so ci.yml can require
+# it and label it by the exact image name.
+#
+# `screenshot_required` defaults to true. Only the three trial calls pass false:
+# their fmt/clippy/nextest/build/executable-minimum checks remain strict, while
+# the experimental capture, screenshot-only upload and screenshot summary are
+# nonblocking and never publish an unvalidated PNG or a link to an absent image.
+# This temporary 4+3 split is re-enabled by a follow-up once all seven images
+# have proven capture; it is not a permanent lowering of the gate.
+#
+# `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
+# does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
+# that label; the future D4 milestone uses the same label and is
+# dependency-gated, so it is not created here.
+#
+# There is deliberately no `pull_request` trigger here: ci.yml owns the PR
+# trigger and calls this workflow seven times. A PR therefore runs each image
+# exactly once and never duplicates the Rust build in a separate job. Manual
+# dispatch runs one explicitly chosen image for debugging.
+#
+# The job uses pull_request (never pull_request_target), contents: read only, no
+# secrets, hosted runners only, and never reads or writes client/user config.
+
+name: desktop-probe
+
+on:
+  workflow_call:
+    inputs:
+      os:
+        description: Exact GitHub-hosted runner image label.
+        required: true
+        type: string
+      screenshot_required:
+        description: >-
+          Fail unless a validated screenshot is captured and uploaded. Pass false
+          only for an explicit nonblocking trial image.
+        required: false
+        type: boolean
+        default: true
+    outputs:
+      artifact-url:
+        description: Download URL for the uploaded screenshot artifact.
+        value: ${{ jobs.probe.outputs.artifact-url }}
+  workflow_dispatch:
+    inputs:
+      os:
+        description: Exact GitHub-hosted runner image label.
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - windows-2022
+          - xcode-27
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
+      screenshot_required:
+        description: Require a validated screenshot upload (turn off only for a trial run).
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  # Use the same explicit target directory on every runner so the capture
+  # commands never depend on a repo-level Cargo config.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  # Skip DWARF generation in CI to reduce compile time and cache/disk use.
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-probe-${{ inputs.os }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: desktop checks + screenshot (${{ inputs.os }})${{ inputs.screenshot_required == false && ' [trial screenshot]' || '' }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 90
+    outputs:
+      artifact-url: ${{ steps.upload.outputs.artifact-url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Windows hosted runners have intermittently no-op'd Git Bash on the ARM
+      # image, so no Bash step and no Bash-based Rust toolchain setup runs on
+      # Windows. The Windows path parses the same pin with PowerShell and
+      # installs the same channel and components with native rustup. (The later
+      # cargo-nextest installer already carries its own pwsh retry path for this
+      # known runner bug.)
+      - name: Read pinned Rust toolchain (Unix)
+        id: rust-toolchain-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned Rust toolchain (Windows)
+        id: rust-toolchain-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          $channel = $match.Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "rust-toolchain.toml has an empty pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding ascii
+
+      - name: Setup Rust (Unix)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
+          components: rustfmt, clippy
+
+      - name: Setup Rust (Windows, native rustup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      # The repo-level .cargo/config.toml is the canonical macOS deployment
+      # target. Setting the same value here keeps the compile minimum explicit
+      # for this job as well; the executable check below proves the binary.
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      # Only the compilation directory is excluded. Do not touch the user-level
+      # Cargo home or any other path.
+      - name: Exclude the compilation directory from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath "${{ github.workspace }}\target"
+          } catch {
+            Write-Warning "Failed to configure the Windows Defender exclusion: $_"
+          }
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: ". -> target"
+          shared-key: alloto-desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@e407f7bafb71fd004bc5c2da3032e5470cbb6ef0 # v2.87.24
+        with:
+          tool: cargo-nextest
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo nextest run --locked --workspace --profile ci
+
+      # Builds the app binary and the screenshot validator. The minimum check
+      # and the capture both inspect this same executable.
+      - name: Build the probe and screenshot validator
+        run: cargo build --locked -p alloto-desktop
+
+      # Contract with the OS-minimum change: the helper reads
+      # LC_BUILD_VERSION minos from the real binary and fails unless it is 12.0.
+      - name: Verify embedded macOS 12.0 deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe="$CARGO_TARGET_DIR/debug/alloto-desktop"
+          test -f "$exe"
+          if [ ! -f scripts/check-macos-minimum.sh ]; then
+            echo "::error::scripts/check-macos-minimum.sh is missing; the OS-minimum change must land with this workflow"
+            exit 1
+          fi
+          bash scripts/check-macos-minimum.sh "$exe"
+
+      # Contract with the OS-minimum change: the helper inspects the manifest
+      # embedded in the real executable and fails unless it declares Windows 10.
+      - name: Verify embedded Windows 10+ manifest
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $exe = Join-Path $env:CARGO_TARGET_DIR "debug\alloto-desktop.exe"
+          if (-not (Test-Path -LiteralPath $exe)) {
+            throw "executable not found: $exe"
+          }
+          if (-not (Test-Path -LiteralPath "scripts/check-windows-manifest.ps1")) {
+            throw "scripts/check-windows-manifest.ps1 is missing; the OS-minimum change must land with this workflow"
+          }
+          pwsh -NoProfile -File scripts/check-windows-manifest.ps1 "$exe"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows manifest validation failed"
+          }
+
+      # The ready marker gates when to capture; the PNG validator then proves the
+      # window actually painted. A marker alone is never accepted.
+      - name: Capture and validate the desktop (macOS)
+        id: capture-macos
+        # A trial image may fail only this capture step; the build, tests and
+        # executable-minimum checks above stay required.
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          marker="$RUNNER_TEMP/alloto-probe-marker.txt"
+          shot="$RUNNER_TEMP/alloto-probe-${{ inputs.os }}.png"
+          log="$RUNNER_TEMP/alloto-probe.log"
+
+          "$CARGO_TARGET_DIR/debug/alloto-desktop" \
+            --probe-ready-file "$marker" \
+            --probe-hold-seconds 25 >"$log" 2>&1 &
+          app_pid=$!
+
+          for _ in $(seq 1 45); do
+            [ -f "$marker" ] && break
+            sleep 1
+          done
+          if [ ! -f "$marker" ]; then
+            echo "::error::probe marker was not observed on ${{ inputs.os }} (frame callback did not run)"
+            cat "$log" || true
+            kill "$app_pid" 2>/dev/null || true
+            exit 1
+          fi
+
+          sleep 3
+          screencapture -x "$shot"
+          test -s "$shot"
+          sips -g pixelWidth -g pixelHeight "$shot"
+          kill "$app_pid" 2>/dev/null || true
+          wait "$app_pid" 2>/dev/null || true
+          cat "$marker" "$log"
+          "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
+
+      - name: Capture and validate the desktop (Windows)
+        id: capture-windows
+        # See the macOS capture step: only the trial capture is nonblocking.
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $marker = Join-Path $env:RUNNER_TEMP "alloto-probe-marker.txt"
+          $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-${{ inputs.os }}.png"
+          $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
+          $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
+          $targetDir = Join-Path $env:CARGO_TARGET_DIR "debug"
+          $exe = Resolve-Path (Join-Path $targetDir "alloto-desktop.exe")
+          $validator = Join-Path $targetDir "check-probe-screenshot.exe"
+
+          $process = Start-Process -FilePath $exe -PassThru `
+            -ArgumentList @("--probe-ready-file", "`"$marker`"", "--probe-hold-seconds", "25") `
+            -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+
+          $sawMarker = $false
+          for ($i = 0; $i -lt 45; $i++) {
+            if (Test-Path -LiteralPath $marker) {
+              $sawMarker = $true
+              break
+            }
+            if ($process.HasExited) {
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $sawMarker) {
+            Write-Error "probe marker was not observed on ${{ inputs.os }} (frame callback did not run)"
+          }
+
+          Start-Sleep -Seconds 3
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          try {
+            $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
+            $bitmap.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
+          } finally {
+            $graphics.Dispose()
+            $bitmap.Dispose()
+          }
+
+          if (-not (Test-Path -LiteralPath $shot)) {
+            Write-Error "Windows screenshot was not created"
+          }
+          Get-Item -LiteralPath $shot | Format-List Name, Length
+
+          if (-not $process.HasExited) {
+            Stop-Process -Id $process.Id -Force
+          }
+          Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
+          Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+
+          & $validator $shot
+          if ($LASTEXITCODE -ne 0) {
+            throw "screenshot validation failed"
+          }
+
+      # Publish only the exact PNG that the successful capture step already
+      # validated. There is intentionally no `always()`: a failed capture or
+      # validator never publishes a failed or ambiguous screenshot. On a trial
+      # image this upload is nonblocking, but it still only runs after a
+      # successful validated capture.
+      - name: Upload validated screenshot
+        id: upload
+        if: >-
+          steps.capture-macos.outcome == 'success' ||
+          steps.capture-windows.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-desktop-screenshot-${{ inputs.os }}
+          path: ${{ runner.temp }}/alloto-probe-${{ inputs.os }}.png
+          if-no-files-found: error
+          retention-days: 14
+
+      # Logs use a separate, logs-only artifact. They never include the PNG, so
+      # a failed run cannot publish an unvalidated image. The condition also
+      # recognizes a trial capture whose step `outcome` is failure while the job
+      # `conclusion` is success, so failed trial captures still retain logs.
+      # Only the probe's own stdout/stderr text is uploaded; never a process
+      # listing, command line, environment dump, or any credential.
+      - name: Upload diagnostic logs
+        # A trial capture's logs are best-effort for the trial job; the required
+        # run stays fail-closed if this artifact upload itself fails.
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        if: >-
+          failure() ||
+          steps.capture-macos.outcome == 'failure' ||
+          steps.capture-windows.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-desktop-diagnostics-${{ inputs.os }}
+          path: ${{ runner.temp }}/alloto-probe*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish the screenshot link in the workflow summary (Unix)
+        if: runner.os != 'Windows' && steps.upload.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ARTIFACT_URL:-}" ]; then
+            echo "::error::screenshot artifact URL is missing after a successful upload"
+            exit 1
+          fi
+          {
+            echo "### D0 screenshot: ${{ inputs.os }}"
+            echo ""
+            echo "- [Download validated screenshot artifact]($ARTIFACT_URL)"
+            echo ""
+            if [ "${SCREENSHOT_REQUIRED:-true}" = "true" ]; then
+              echo "Screenshot mode: **required**."
+              echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+            else
+              echo "Screenshot mode: **trial (nonblocking)**."
+              echo "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish the screenshot link in the workflow summary (Windows)
+        if: runner.os == 'Windows' && steps.upload.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
+        shell: pwsh
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = $env:ARTIFACT_URL
+          if ([string]::IsNullOrWhiteSpace($url)) {
+            throw "screenshot artifact URL is missing after a successful upload"
+          }
+          if ($env:SCREENSHOT_REQUIRED -eq "true") {
+            $mode = @(
+              "Screenshot mode: **required**.",
+              "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+            )
+          } else {
+            $mode = @(
+              "Screenshot mode: **trial (nonblocking)**.",
+              "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
+            )
+          }
+          $lines = @(
+            "### D0 screenshot: ${{ inputs.os }}",
+            "",
+            "- [Download validated screenshot artifact]($url)",
+            ""
+          ) + $mode
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

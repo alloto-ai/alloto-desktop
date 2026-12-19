@@ -1,14 +1,39 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# The `ci` job is the required status check on main and the candidate check
-# the MergeSpan queue verifies. Keep that job name stable: when real build and
-# test jobs arrive, add them as separate jobs and make `ci` depend on them
-# instead of renaming it.
+# Two statuses and the per-image matrix matter:
+#   * `ci`        is required by main's ruleset and by the MergeSpan queue. It is
+#                 a thin job that passes only when the real aggregate `ci-gate`
+#                 passed.
+#   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
+#                 ended as success (the README parity check may be an explicit
+#                 out-of-scope skip on a pull request) and that the four proven
+#                 desktop images uploaded a validated screenshot. The three
+#                 trial images must pass the same platform checks but their
+#                 screenshot capture is temporarily nonblocking.
+#   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
+#     once per exact hosted image. Each call runs the full platform gate on that
+#     image: fmt, clippy with -D warnings, nextest, the embedded OS-minimum
+#     check of the actual executable, and (on four proven images) a real-window
+#     screenshot that the PNG validator accepts before it is uploaded.
 #
-# The candidate push to `mergespan/queue/**` runs only for the update push
-# (`created == false`); the branch-creation push is skipped. `created` is part
-# of the concurrency group so a late creation run cannot cancel the candidate
-# run. Fork pull requests are skipped: the queue never merges them.
+# The temporary 4+3 split is deliberately narrow: only the screenshot capture,
+# its upload and its summary are nonblocking on macos-15-intel, macos-26-intel
+# and windows-11-arm. All seven images still require their compile/test/build
+# and actual-executable minimum checks. Re-enable all seven screenshots in a
+# follow-up once the three trials are proven.
+#
+# The seven images run on every pull request, including docs-only pull requests,
+# and on every queue-candidate push, scheduled run and manual run. Only the
+# README parity check stays path-scoped; an unknown or failed scope resolution
+# falls closed (it is treated as in scope, or fails the aggregate), never open.
+#
+# The workflow uses pull_request (never pull_request_target), contents: read,
+# no secrets and hosted runners only. Fork pull requests are not filtered out
+# here; GitHub's "Approve and run workflows" gate decides whether they execute.
+#
+# The CI shape is adapted from cc-switch (MIT, Copyright (c) 2025
+# Jason Young).
+# See THIRD_PARTY_NOTICES.md.
 
 name: ci
 
@@ -19,6 +44,11 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    # Weekly full run, so a cold cache or a silently changed upstream dependency
+    # is exercised even when no code changed. Monday 03:41 UTC.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,15 +57,83 @@ concurrency:
   group: ci-${{ github.ref }}-${{ github.event.created }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  # Keep every job and cache path on the checked-out workspace target directory,
+  # independent of any repo-level Cargo config.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
 jobs:
-  ci:
-    name: ci
+  changes:
+    name: changes
+    # Queue branch creation has a follow-up candidate push; skip duplicate work
+    # exactly like the original minimal workflow.
     if: >-
       (github.event_name == 'push' &&
        github.event.created == false &&
        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      (github.event_name == 'pull_request' &&
-       github.event.pull_request.head.repo.full_name == github.repository)
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      readme: ${{ steps.scope.outputs.readme }}
+    steps:
+      # Changed paths are only used for pull requests, where the action reads
+      # the file list through the API and needs no checkout. Queue
+      # candidate pushes, schedule and manual runs are full and never consult a
+      # diff, so they do not run this step at all.
+      - name: Detect changed paths
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            readme:
+              - "README*.md"
+              - "crates/alloto-core/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".cargo/config.toml"
+              - ".cargo/config"
+              - ".github/workflows/ci.yml"
+
+      # Pull requests keep the changed-path scope for README parity only.
+      # Everything else is full: queue candidate pushes, schedule and
+      # workflow_dispatch never depend on a diff. `:-true` makes an empty or
+      # filtered-out value fall closed as in scope; ci-gate also refuses a
+      # skipped README job unless the scope was explicitly resolved to false.
+      - name: Resolve README check scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          FILTER_README: ${{ steps.filter.outputs.readme }}
+        run: |
+          set -euo pipefail
+          readme=true
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            readme="${FILTER_README:-true}"
+          fi
+          {
+            echo "readme=$readme"
+          } >> "$GITHUB_OUTPUT"
+          echo "scope: event=$EVENT_NAME ref=$REF readme=$readme"
+
+  actionlint:
+    name: actionlint
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -48,3 +146,379 @@ jobs:
           docker run --rm -v "$PWD:/repo" --workdir /repo
           rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
           -color
+
+  readme-parity:
+    name: README parity
+    needs: changes
+    # The only path-scoped check. An explicit pull-request scope of false skips
+    # this job and ci-gate accepts exactly that skip; any other skip or failure
+    # fails the aggregate.
+    if: >-
+      needs.changes.result == 'success' &&
+      needs.changes.outputs.readme == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Check README client names against the code registry
+        run: cargo test --locked -p alloto-core --test readme_clients
+
+  # Exactly one reusable call per required hosted image. Keeping them as seven
+  # explicitly named jobs (instead of one matrix) lets ci-gate require each job
+  # result and each non-empty artifact URL independently. Each call performs the
+  # full platform gate and uploads a validated screenshot, so the Rust checks
+  # and the capture never build twice in two separate jobs.
+  screenshots-macos-15:
+    name: screenshots (macos-15)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-15
+      screenshot_required: true
+
+  screenshots-macos-15-intel:
+    name: screenshots (macos-15-intel)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-15-intel
+      screenshot_required: false
+
+  screenshots-windows-2022:
+    name: screenshots (windows-2022)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: windows-2022
+      screenshot_required: true
+
+  # Newest Apple-chip image. GitHub exposes macOS 27 through the exact hosted
+  # label `xcode-27` (macOS 27 ARM64, standard public hosted; not xlarge/paid),
+  # which is why this label does not begin with `macos-`. Replace it with
+  # `macos-27` once GitHub provides that label; the future D4 milestone uses the
+  # same `xcode-27` label and is dependency-gated, so it is not created here.
+  screenshots-xcode-27:
+    name: screenshots (xcode-27)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: xcode-27
+      screenshot_required: true
+
+  screenshots-macos-26-intel:
+    name: screenshots (macos-26-intel)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: macos-26-intel
+      screenshot_required: false
+
+  screenshots-windows-2025:
+    name: screenshots (windows-2025)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: windows-2025
+      screenshot_required: true
+
+  screenshots-windows-11-arm:
+    name: screenshots (windows-11-arm)
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+    with:
+      os: windows-11-arm
+      screenshot_required: false
+
+  # The real fail-closed aggregate. It is not path-scoped itself: it always
+  # inspects every upstream result. `always()` is essential; without it an
+  # upstream failure would skip this job, and GitHub treats a skipped required
+  # check as passing.
+  ci-gate:
+    name: ci-gate
+    needs:
+      - changes
+      - actionlint
+      - readme-parity
+      - screenshots-macos-15
+      - screenshots-macos-15-intel
+      - screenshots-windows-2022
+      - screenshots-xcode-27
+      - screenshots-macos-26-intel
+      - screenshots-windows-2025
+      - screenshots-windows-11-arm
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Fail closed on every upstream result and artifact
+        shell: bash
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          README_SCOPE: ${{ needs.changes.outputs.readme }}
+          MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
+          MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
+          WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
+          XCODE_27_URL: ${{ needs.screenshots-xcode-27.outputs.artifact-url }}
+          MACOS_26_INTEL_URL: ${{ needs.screenshots-macos-26-intel.outputs.artifact-url }}
+          WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
+          WINDOWS_11_ARM_URL: ${{ needs.screenshots-windows-11-arm.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          echo "$NEEDS" | jq -S .
+
+          expected=(
+            changes
+            actionlint
+            readme-parity
+            screenshots-macos-15
+            screenshots-macos-15-intel
+            screenshots-windows-2022
+            screenshots-xcode-27
+            screenshots-macos-26-intel
+            screenshots-windows-2025
+            screenshots-windows-11-arm
+          )
+          actual_count=$(jq 'length' <<< "$NEEDS")
+          if [ "$actual_count" -ne "${#expected[@]}" ]; then
+            echo "::error::expected ${#expected[@]} upstream jobs, got $actual_count"
+            exit 1
+          fi
+
+          for job in "${expected[@]}"; do
+            if [ "$(jq -r --arg job "$job" 'has($job)' <<< "$NEEDS")" != "true" ]; then
+              echo "::error::expected upstream job '$job' is missing from needs"
+              exit 1
+            fi
+          done
+
+          result_of() {
+            jq -r --arg job "$1" \
+              'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
+          }
+
+          for job in changes actionlint; do
+            result=$(result_of "$job")
+            echo "$job=$result"
+            if [ "$result" != "success" ]; then
+              echo "::error::required job '$job' ended as '$result'"
+              exit 1
+            fi
+          done
+
+          readme_result=$(result_of readme-parity)
+          echo "readme-parity=$readme_result readme-scope=${README_SCOPE:-<empty>}"
+          if [ "$readme_result" = "success" ]; then
+            :
+          elif [ "$readme_result" = "skipped" ] &&
+               [ "$EVENT_NAME" = "pull_request" ] &&
+               [ "$CHANGES_RESULT" = "success" ] &&
+               [ "$README_SCOPE" = "false" ]; then
+            echo "readme-parity: skipped for an explicit out-of-scope pull request"
+          else
+            echo "::error::readme-parity ended as '$readme_result' (event=$EVENT_NAME readme-scope=${README_SCOPE:-<empty>})"
+            exit 1
+          fi
+
+          # Every desktop job must pass its strict platform checks. A trial
+          # image may swallow only its screenshot capture/upload failure, so a
+          # fmt, clippy, nextest, build, or executable-minimum failure still
+          # arrives here as a failed job result.
+          check_desktop_result() {
+            local job="$1"
+            local result
+            result=$(result_of "$job")
+            echo "$job=$result"
+            if [ "$result" != "success" ]; then
+              echo "::error::desktop job '$job' ended as '$result'; compile, test, build and executable-minimum checks are required on every image"
+              exit 1
+            fi
+          }
+
+          desktop_jobs=(
+            screenshots-macos-15
+            screenshots-macos-15-intel
+            screenshots-windows-2022
+            screenshots-xcode-27
+            screenshots-macos-26-intel
+            screenshots-windows-2025
+            screenshots-windows-11-arm
+          )
+          for job in "${desktop_jobs[@]}"; do
+            check_desktop_result "$job"
+          done
+
+          is_https_url() {
+            case "$1" in
+              https://*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          # Only the four proven images are required to publish a validated
+          # screenshot. The other three are explicit trials: a missing capture
+          # is reported but does not fail the gate.
+          require_screenshot() {
+            local job="$1"
+            local image="$2"
+            local url="$3"
+            echo "$job=$image required-screenshot artifact-url=${url:-<empty>}"
+            if ! is_https_url "$url"; then
+              echo "::error::required desktop job '$job' succeeded without a nonempty validated artifact URL"
+              exit 1
+            fi
+          }
+
+          require_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
+          require_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
+          require_screenshot screenshots-xcode-27 xcode-27 "$XCODE_27_URL"
+          require_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
+
+          trial_cell() {
+            local url="$1"
+            if is_https_url "$url"; then
+              printf 'trial captured: [download](%s)' "$url"
+            elif [ -z "$url" ]; then
+              printf 'trial: not captured (nonblocking)'
+            else
+              printf 'trial: unusable URL (nonblocking)'
+            fi
+          }
+
+          trial_macos_intel_cell=$(trial_cell "$MACOS_15_INTEL_URL")
+          trial_macos_26_intel_cell=$(trial_cell "$MACOS_26_INTEL_URL")
+          trial_windows_11_arm_cell=$(trial_cell "$WINDOWS_11_ARM_URL")
+          echo "screenshots-macos-15-intel trial-screenshot=$trial_macos_intel_cell"
+          echo "screenshots-macos-26-intel trial-screenshot=$trial_macos_26_intel_cell"
+          echo "screenshots-windows-11-arm trial-screenshot=$trial_windows_11_arm_cell"
+
+          {
+            echo "### D0 desktop matrix (temporary 4 required + 3 screenshot trials)"
+            echo ""
+            echo "All seven hosted images ran fmt, clippy, nextest, the actual build, and the embedded executable minimum. The gate requires all seven jobs to succeed."
+            echo ""
+            echo "Screenshot capture is required on macos-15, xcode-27, windows-2022, and windows-2025. On macos-15-intel, macos-26-intel, and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable all seven captures in a follow-up."
+            echo ""
+            echo "| Hosted image | Platform checks | Screenshot |"
+            echo "| --- | --- | --- |"
+            echo "| macos-15 | success | [validated artifact]($MACOS_15_URL) |"
+            echo "| xcode-27 | success | [validated artifact]($XCODE_27_URL) |"
+            echo "| windows-2022 | success | [validated artifact]($WINDOWS_2022_URL) |"
+            echo "| windows-2025 | success | [validated artifact]($WINDOWS_2025_URL) |"
+            echo "| macos-15-intel | success | $trial_macos_intel_cell |"
+            echo "| macos-26-intel | success | $trial_macos_26_intel_cell |"
+            echo "| windows-11-arm | success | $trial_windows_11_arm_cell |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Required by main's ruleset and the MergeSpan queue. It exists only to
+  # mirror ci-gate: success here means ci-gate succeeded, and every other
+  # ci-gate result (failure, cancellation, missing) fails this check. This is
+  # the single required compatibility status; no matrix job is required
+  # separately.
+  ci:
+    name: ci
+    needs: [ci-gate]
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require ci-gate to have passed
+        shell: bash
+        env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+        run: |
+          echo "ci-gate result: $CI_GATE_RESULT"
+          if [ "$CI_GATE_RESULT" != "success" ]; then
+            echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci context"
+            exit 1
+          fi
