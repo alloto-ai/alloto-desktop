@@ -76,10 +76,13 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo nextest run --workspace --profile ci
-cargo build -p alloto-desktop
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo nextest run --locked --workspace --profile ci
+cargo build --locked -p alloto-desktop
 ```
+
+CI 的依赖解析命令都带 `--locked`，只使用 `Cargo.lock` 里锁定的依赖，不在检查中悄悄
+更新锁文件。
 
 运行窗口（会打开真实窗口，请在桌面会话中执行）：
 
@@ -107,10 +110,10 @@ D0 只做构建和纯逻辑测试；真实窗口只在 CI 的七个平台 job �
   `desktop-probe.yml`，镜像标签写死为真实托管镜像。**每个 PR 都跑全部七个镜像，包括
   只改文档的 PR。** 每个 job 在同一台 runner 上按顺序完成：
   `cargo fmt --all --check`、
-  `cargo clippy --workspace --all-targets -- -D warnings`、
-  `cargo nextest run --workspace --profile ci`、构建真实可执行文件、检查可执行文件里
-  写死的最低系统、启动真实 GPUI 探针窗口抓屏并校验 PNG、上传截图。Rust 检查和截图在
-  同一个 job 内完成，避免同一平台重复构建；
+  `cargo clippy --locked --workspace --all-targets -- -D warnings`、
+  `cargo nextest run --locked --workspace --profile ci`、构建真实可执行文件、检查
+  可执行文件里写死的最低系统、启动真实 GPUI 探针窗口抓屏并校验 PNG、上传截图。Rust
+  检查和截图在同一个 job 内完成，避免同一平台重复构建；
 - `ci-gate`：`always()` 汇总全部十个上游结果。`changes` 和 `actionlint` 必须是
   `success`；`readme-parity` 只允许“PR + 范围解析成功 + 明确为范围外”的 `skipped`；
   七个平台 job 必须全部 `success` 且各自带有以 `https://` 开头的非空 artifact URL。
@@ -138,14 +141,20 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 - 在每个镜像上先跑 fmt、clippy、nextest，再构建实际可执行文件；macOS 读取
   `LC_BUILD_VERSION` 的 minos（必须是 12.0），Windows 读取可执行文件里嵌入的清单
   （必须声明 Windows 10），不是只检查源文件或编译参数；
+- Windows 目标不直接跑 Bash step，也不用基于 Bash 的 `dtolnay/rust-toolchain`：读取
+  `rust-toolchain.toml`、用原生 `rustup` 安装固定工具链、校验清单、抓屏和写 summary
+  都用 PowerShell，避免 `windows-11-arm` 上 Git Bash 偶发 no-op；macOS 继续用
+  `dtolnay/rust-toolchain`。`taiki-e` 的安装 action 在 Windows 上自带 pwsh 重试路径；
 - 启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`，探针窗口除
   原有内容外还会画出一排三个产品自有颜色的标记块；
 - 用 D0 实验验证过的系统命令抓屏（macOS `screencapture`、Windows
   `CopyFromScreen`），随后运行 `check-probe-screenshot` 校验 PNG：必须找到探针窗口
   背景和三个标记块，且三块在同一行、顺序正确、间距合理。空白图、只有 runner 桌面、
   或无关桌面图都会失败；
-- 通过校验后上传截图和日志，artifact 名称和 summary 都带准确镜像名。上传不到文件或
-  拿不到 artifact URL 都会让 job 失败；`ci-gate` 再独立确认七个非空链接；
+- 只有校验通过后才上传**那一张准确的 PNG**；上传步骤没有 `always()`，校验失败不会
+  发布失败或可疑的截图。失败时另传一个只含日志的 diagnostics artifact，不包含 PNG。
+  summary 只在截图上传成功后给出链接，artifact 名称和 summary 都带准确镜像名。上传
+  不到文件或拿不到 artifact URL 都会让 job 失败；`ci-gate` 再独立确认七个非空链接；
 - 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
   `pull_request_target`，只使用 GitHub 托管 runner；
 - 截图来自真实窗口，但通过只代表“截图里确实有探针窗口和标记”，不是完整 UI 测试，

@@ -170,7 +170,7 @@ jobs:
           toolchain: ${{ steps.rust-toolchain.outputs.channel }}
 
       - name: Check README client names against the code registry
-        run: cargo test -p alloto-core --test readme_clients
+        run: cargo test --locked -p alloto-core --test readme_clients
 
   # Exactly one reusable call per required hosted image. Keeping them as seven
   # explicitly named jobs (instead of one matrix) lets ci-gate require each job

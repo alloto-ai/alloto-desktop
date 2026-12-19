@@ -81,19 +81,65 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
+      # Windows hosted runners have intermittently no-op'd Git Bash on the ARM
+      # image, so no Bash step and no Bash-based Rust toolchain setup runs on
+      # Windows. The Windows path parses the same pin with PowerShell and
+      # installs the same channel and components with native rustup. (The later
+      # cargo-nextest installer already carries its own pwsh retry path for this
+      # known runner bug.)
+      - name: Read pinned Rust toolchain (Unix)
+        id: rust-toolchain-unix
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
           test -n "$channel"
           echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Rust
+      - name: Read pinned Rust toolchain (Windows)
+        id: rust-toolchain-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          $channel = $match.Groups[1].Value
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "rust-toolchain.toml has an empty pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$channel" -Encoding ascii
+
+      - name: Setup Rust (Unix)
+        if: runner.os != 'Windows'
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+          toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
           components: rustfmt, clippy
+
+      - name: Setup Rust (Windows, native rustup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --component rustfmt --component clippy --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
 
       - name: Check Rust formatting
         run: cargo fmt --all --check
@@ -131,15 +177,15 @@ jobs:
           tool: cargo-nextest
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run tests
-        run: cargo nextest run --workspace --profile ci
+        run: cargo nextest run --locked --workspace --profile ci
 
       # Builds the app binary and the screenshot validator. The minimum check
       # and the capture both inspect this same executable.
       - name: Build the probe and screenshot validator
-        run: cargo build -p alloto-desktop
+        run: cargo build --locked -p alloto-desktop
 
       # Contract with the OS-minimum change: the helper reads
       # LC_BUILD_VERSION minos from the real binary and fails unless it is 12.0.
@@ -274,37 +320,63 @@ jobs:
             throw "screenshot validation failed"
           }
 
-      - name: Upload screenshot and logs
+      # Publish only the exact PNG that the successful capture step already
+      # validated. There is intentionally no `always()`: a failed capture or
+      # validator never publishes a failed or ambiguous screenshot.
+      - name: Upload validated screenshot
         id: upload
-        if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-desktop-screenshot-${{ inputs.os }}
-          path: |
-            ${{ runner.temp }}/alloto-probe*.png
-            ${{ runner.temp }}/alloto-probe*.log
+          path: ${{ runner.temp }}/alloto-probe-${{ inputs.os }}.png
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish the screenshot link in the workflow summary
-        if: always()
+      # Logs use a separate, logs-only artifact. They never include the PNG, so
+      # a failed run cannot publish an unvalidated image.
+      - name: Upload diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-desktop-diagnostics-${{ inputs.os }}
+          path: ${{ runner.temp }}/alloto-probe*.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish the screenshot link in the workflow summary (Unix)
+        if: runner.os != 'Windows' && steps.upload.outcome == 'success'
         shell: bash
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
         run: |
           set -euo pipefail
+          if [ -z "${ARTIFACT_URL:-}" ]; then
+            echo "::error::screenshot artifact URL is missing after a successful upload"
+            exit 1
+          fi
           {
             echo "### D0 screenshot: ${{ inputs.os }}"
             echo ""
-            if [ -n "${ARTIFACT_URL:-}" ]; then
-              echo "- [Download screenshot artifact]($ARTIFACT_URL)"
-            else
-              echo "- **Screenshot artifact upload produced no URL.**"
-            fi
+            echo "- [Download validated screenshot artifact]($ARTIFACT_URL)"
             echo ""
             echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -z "${ARTIFACT_URL:-}" ]; then
-            echo "::error::screenshot artifact URL is missing"
-            exit 1
-          fi
+
+      - name: Publish the screenshot link in the workflow summary (Windows)
+        if: runner.os == 'Windows' && steps.upload.outcome == 'success'
+        shell: pwsh
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = $env:ARTIFACT_URL
+          if ([string]::IsNullOrWhiteSpace($url)) {
+            throw "screenshot artifact URL is missing after a successful upload"
+          }
+          @(
+            "### D0 screenshot: ${{ inputs.os }}",
+            "",
+            "- [Download validated screenshot artifact]($url)",
+            "",
+            "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
