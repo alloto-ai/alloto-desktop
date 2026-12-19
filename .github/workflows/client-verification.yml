@@ -1,27 +1,29 @@
-# Manual, read-only client verification for the thirteen Alloto desktop clients.
+# Manual, metadata-only client verification for the thirteen Alloto desktop clients.
 #
 # This workflow is intentionally dispatch-only. It is not part of ci.yml, it is
 # not a required check, and it does not run on pull requests, pushes, schedules,
-# or MergeSpan queue candidates. Keeping it out of the gate means a verification
-# run can never block or weaken the repository's normal CI.
+# or MergeSpan queue candidates. A verification run can never block or weaken
+# the repository's normal CI.
 #
 # A `workflow_dispatch` entry only appears in the GitHub UI after this file is
 # registered on the default branch. The staged path is therefore: review, merge
-# this new-file-only branch, then dispatch this workflow manually. See
+# this new-file-only branch, then dispatch manually. See
 # scripts/client-verification/README.md.
 #
-# What the job does:
-#   * runs on one explicitly chosen GitHub-hosted image from the seven D0 images;
-#   * optionally installs official CLI packages with npm into the disposable
-#     runner only, then records `--version` and the resolved command path;
-#   * detects desktop app bundles and editor extensions without launching them;
-#   * checks expected config paths with lstat only - it never opens a config,
-#     never reads auth.json or a keychain entry, and never writes client config;
-#   * parses repository-owned synthetic format samples, not real client files;
-#   * on Windows, only lists WSL distributions; it never creates or starts one.
+# Slice 1 is metadata/fixture only:
+#   * no client binary is executed, including `--version`;
+#   * no package or desktop app is installed;
+#   * no config, auth file, keychain, or credential is opened;
+#   * no client API traffic is sent;
+#   * PATH presence, fixed app/extension/registry metadata, and canonical config
+#     candidates' lstat metadata are reported;
+#   * only repository-owned synthetic format samples are parsed;
+#   * on Windows, exactly one fixed `wsl.exe --list --quiet` may run; it reports a
+#     count and `provisioned: unknown`, never verifies WSL2 or touches a distro.
 #
 # It uses no secrets, requests `contents: read`, never uses pull_request_target,
-# sends no client API traffic, and takes no paid action.
+# takes no paid action, and uploads exactly two known report files. Upload runs
+# only after the collection step succeeded and both files are known to exist.
 
 name: client-verification
 
@@ -41,13 +43,8 @@ on:
           - macos-26-intel
           - windows-2025
           - windows-11-arm
-      install_cli:
-        description: Install official npm CLI packages in the disposable runner (no login).
-        required: false
-        type: boolean
-        default: true
       probe_wsl:
-        description: On Windows, list WSL distributions (never creates or starts one).
+        description: On Windows, count WSL distributions with one fixed `wsl --list --quiet` (never starts one).
         required: false
         type: boolean
         default: true
@@ -63,7 +60,7 @@ jobs:
   verify:
     name: client verification (${{ inputs.image }})
     runs-on: ${{ inputs.image }}
-    timeout-minutes: 60
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -72,66 +69,39 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Show runner context (macOS)
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "image=${{ inputs.image }}"
-          echo "os=${{ runner.os }} arch=${{ runner.arch }}"
-          uname -a
-        if: runner.os != 'Windows'
-
-      - name: Show runner context (Windows)
-        shell: pwsh
-        run: |
-          Write-Output "image=${{ inputs.image }}"
-          Write-Output "os=${{ runner.os }} arch=${{ runner.arch }}"
-          [System.Environment]::OSVersion.VersionString
-        if: runner.os == 'Windows'
-
-      - name: Run read-only verification (macOS)
+      - name: Run metadata-only verification (macOS)
         if: runner.os != 'Windows'
         shell: bash
         env:
-          ALLOTO_VERIFY_INSTALL_CLI: ${{ inputs.install_cli }}
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
           PYTHONUNBUFFERED: "1"
         run: |
           set -euo pipefail
-          args=(--out client-verification-output --platform macos)
-          if [ "${ALLOTO_VERIFY_INSTALL_CLI}" = "true" ]; then
-            args+=(--install-cli)
-          else
-            args+=(--no-install-cli)
-          fi
-          python3 scripts/client-verification/verify.py "${args[@]}"
+          python3 scripts/client-verification/verify.py \
+            --out client-verification-output \
+            --platform macos
 
-      - name: Run read-only verification (Windows)
+      - name: Run metadata-only verification (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
-          ALLOTO_VERIFY_INSTALL_CLI: ${{ inputs.install_cli }}
-          ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
           PYTHONUNBUFFERED: "1"
         run: |
           $ErrorActionPreference = 'Stop'
           $python = $null
           foreach ($name in @('python', 'python3')) {
             $cmd = Get-Command $name -ErrorAction SilentlyContinue
-            if ($null -ne $cmd) {
-              & $cmd.Source --version *> $null
-              if ($LASTEXITCODE -eq 0) { $python = $cmd.Source; break }
-            }
+            if ($null -ne $cmd) { $python = $cmd.Source; break }
           }
           if ($null -eq $python) { throw 'Python 3 is required to run the verifier' }
 
-          $verifyArgs = @('scripts/client-verification/verify.py', '--out', 'client-verification-output', '--platform', 'windows')
-          if ($env:ALLOTO_VERIFY_INSTALL_CLI -eq 'true') {
-            $verifyArgs += '--install-cli'
-          } else {
-            $verifyArgs += '--no-install-cli'
-          }
+          $verifyArgs = @(
+            'scripts/client-verification/verify.py',
+            '--out', 'client-verification-output',
+            '--platform', 'windows'
+          )
           if ($env:ALLOTO_VERIFY_PROBE_WSL -eq 'true') {
             $verifyArgs += '--probe-wsl'
           } else {
@@ -141,11 +111,35 @@ jobs:
           & $python @verifyArgs
           if ($LASTEXITCODE -ne 0) { throw "verify.py exited with $LASTEXITCODE" }
 
-      - name: Upload observation report
-        if: always()
+      - name: Assert both report files exist (macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s client-verification-output/report.md
+          test -s client-verification-output/observations.json
+
+      - name: Assert both report files exist (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('report.md', 'observations.json')) {
+            $path = Join-Path 'client-verification-output' $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "missing report file: $name"
+            }
+            if ((Get-Item -LiteralPath $path).Length -le 0) {
+              throw "empty report file: $name"
+            }
+          }
+
+      - name: Upload the two known report files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: client-verification-${{ inputs.image }}-${{ github.run_id }}
-          path: client-verification-output/
-          if-no-files-found: warn
+          path: |
+            client-verification-output/report.md
+            client-verification-output/observations.json
+          if-no-files-found: error
           retention-days: 14

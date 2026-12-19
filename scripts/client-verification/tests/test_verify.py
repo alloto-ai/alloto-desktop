@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 VERIFY_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = VERIFY_DIR.parents[1]
@@ -43,13 +44,21 @@ class ManifestTests(unittest.TestCase):
             self.assertIsInstance(client["interactive_gaps"], list)
             self.assertTrue(client["interactive_gaps"], client["id"])
 
-    def test_slice_one_never_claims_to_read_or_write_config(self) -> None:
+    def test_slice_one_never_claims_execution_install_or_reads(self) -> None:
         safety = manifest()["safety"]
+        self.assertFalse(safety["executes_client_binaries"])
+        self.assertFalse(safety["installs_packages"])
         self.assertFalse(safety["reads_config_contents"])
         self.assertFalse(safety["writes_client_config"])
         self.assertFalse(safety["launches_desktop_gui"])
         self.assertFalse(safety["uses_login_or_credentials"])
         self.assertFalse(safety["sends_client_api_traffic"])
+
+    def test_version_and_install_are_reference_only(self) -> None:
+        for client in manifest()["clients"]:
+            self.assertNotIn("version", client)
+            self.assertNotIn("install", client)
+            self.assertIn("install_reference", client)
 
     def test_forbidden_client_state_is_not_a_candidate(self) -> None:
         for client in manifest()["clients"]:
@@ -92,170 +101,245 @@ class JsoncTests(unittest.TestCase):
                 continue
             sample = VERIFY_DIR / format_config["sample"]
             result = verify.parse_format_sample(sample, format_config["parser"])
-            if result["status"] == "error":
+            if result["status"] == "invalid":
                 failures.append((client["id"], result))
             self.assertIn(result["status"], {"ok", "skipped"}, (client["id"], result))
         self.assertEqual(failures, [])
 
+    def test_invalid_fixture_does_not_leak_parser_error_text(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "bad.json"
+            sample.write_text("{not-json", encoding="utf-8")
+            result = verify.parse_format_sample(sample, "json")
+        self.assertEqual(result["status"], "invalid")
+        self.assertEqual(result["reason"], "parse_error")
+        self.assertNotIn("Expecting", json.dumps(result))
+
 
 class GuardTests(unittest.TestCase):
-    def test_a_local_run_without_fixture_root_is_refused(self) -> None:
+    def _run(self, env: dict[str, str], out: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(VERIFY_DIR / "verify.py"), "--out", str(out)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
+    def test_local_run_without_fixture_root_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             env = os.environ.copy()
             env.pop("GITHUB_ACTIONS", None)
+            env.pop("RUNNER_OS", None)
             env.pop("GITHUB_STEP_SUMMARY", None)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(VERIFY_DIR / "verify.py"),
-                    "--out",
-                    str(Path(tmp) / "out"),
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=60,
-            )
+            completed = self._run(env, Path(tmp) / "out")
         self.assertEqual(completed.returncode, 2, completed.stderr)
-        self.assertIn("refusing to run outside GitHub Actions", completed.stderr)
+        self.assertIn("local_run_refused", completed.stderr)
+
+    def test_github_actions_without_runner_os_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = os.environ.copy()
+            env["GITHUB_ACTIONS"] = "true"
+            env.pop("RUNNER_OS", None)
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            completed = self._run(env, Path(tmp) / "out")
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertIn("local_run_refused", completed.stderr)
+
+
+class WslTests(unittest.TestCase):
+    def test_non_zero_exit_is_unknown_and_hides_output(self) -> None:
+        result = verify.interpret_wsl_result(1, b"Ubuntu\nDebian\n", b"raw error")
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["distro_count"], None)
+        self.assertEqual(result["provisioned"], "unknown")
+        self.assertEqual(result["reason"], "non_zero_exit")
+        encoded = json.dumps(result)
+        self.assertNotIn("Ubuntu", encoded)
+        self.assertNotIn("raw error", encoded)
+
+    def test_success_returns_only_a_count_and_never_claims_wsl2(self) -> None:
+        result = verify.interpret_wsl_result(0, b"Ubuntu\nDebian\n", b"")
+        self.assertEqual(result["status"], "listed")
+        self.assertEqual(result["distro_count"], 2)
+        self.assertEqual(result["provisioned"], "unknown")
+        encoded = json.dumps(result)
+        self.assertNotIn("Ubuntu", encoded)
+        self.assertNotIn("Debian", encoded)
+
+    def test_empty_success_is_zero_not_a_provisioning_claim(self) -> None:
+        result = verify.interpret_wsl_result(0, b"", b"")
+        self.assertEqual(result["status"], "listed")
+        self.assertEqual(result["distro_count"], 0)
+        self.assertEqual(result["provisioned"], "unknown")
+
+    def test_utf16_names_are_counted_only(self) -> None:
+        raw = "Ubuntu\r\n".encode("utf-16")
+        result = verify.interpret_wsl_result(0, raw, b"")
+        self.assertEqual(result["status"], "listed")
+        self.assertEqual(result["distro_count"], 1)
+        self.assertNotIn("Ubuntu", json.dumps(result))
+
+    def test_probe_is_not_applicable_or_requested_without_running_wsl(self) -> None:
+        mac = SimpleNamespace(platform="macos", probe_wsl=True)
+        self.assertEqual(verify.probe_wsl(mac)["status"], "not_applicable")
+        fixture = SimpleNamespace(platform="windows", probe_wsl=True, fixture_mode=True)
+        self.assertEqual(verify.probe_wsl(fixture)["status"], "not_requested")
+        off = SimpleNamespace(platform="windows", probe_wsl=False)
+        self.assertEqual(verify.probe_wsl(off)["status"], "not_requested")
+
+    def test_missing_wsl_is_unknown_not_unavailable_or_provisioned(self) -> None:
+        ctx = SimpleNamespace(platform="windows", probe_wsl=True, fixture_mode=False)
+        with mock.patch.object(verify.shutil, "which", return_value=None):
+            result = verify.probe_wsl(ctx)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["reason"], "unavailable")
+        self.assertEqual(result["provisioned"], "unknown")
+        self.assertIsNone(result["distro_count"])
 
 
 class FixtureRunTests(unittest.TestCase):
-    def _make_fixture(self, root: Path) -> None:
+    def _make_fixture(self, root: Path) -> Path:
         home = root / "home"
         (home / ".claude").mkdir(parents=True)
         (home / ".claude" / "settings.json").write_text(
-            '{"env": {"ANTHROPIC_AUTH_TOKEN": "SENTINEL-MUST-NOT-LEAK"}}\n',
+            '{"env": {"ANTHROPIC_AUTH_TOKEN": "SENTINEL_CONFIG_CONTENT"}}\n',
             encoding="utf-8",
         )
         bin_dir = root / "bin"
         bin_dir.mkdir()
+        sentinel = root / "EXECUTED_SENTINEL"
         claude = bin_dir / "claude"
-        claude.write_text("#!/bin/sh\necho '9.9.9 (synthetic fixture)'\n", encoding="utf-8")
+        claude.write_text(
+            "#!/bin/sh\n"
+            f"printf executed > '{sentinel}'\n"
+            "echo '9.9.9 must never be printed'\n",
+            encoding="utf-8",
+        )
         claude.chmod(0o755)
 
-        extension = (
-            home
-            / ".vscode"
-            / "extensions"
-            / "saoudrizwan.claude-dev-1.2.3"
-        )
+        extension = home / ".vscode" / "extensions" / "saoudrizwan.claude-dev-1.2.3"
         extension.mkdir(parents=True)
         (extension / "package.json").write_text(
-            json.dumps({"name": "claude-dev", "version": "1.2.3"}),
+            json.dumps({"name": "claude-dev", "version": "9.9.9"}),
             encoding="utf-8",
         )
 
         app = root / "Applications" / "Claude.app" / "Contents"
         app.mkdir(parents=True)
-        (app / "Info.plist").write_text(
-            """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleShortVersionString</key><string>1.2.3</string>
-</dict></plist>
-""",
-            encoding="utf-8",
+        (app / "Info.plist").write_text("<plist>9.9.9</plist>", encoding="utf-8")
+        return sentinel
+
+    def _run_fixture(self, root: Path, out: Path) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.pop("GITHUB_ACTIONS", None)
+        env.pop("RUNNER_OS", None)
+        env["GITHUB_STEP_SUMMARY"] = str(root / "summary.md")
+        return subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_DIR / "verify.py"),
+                "--out",
+                str(out),
+                "--fixture-root",
+                str(root),
+                "--allow-local-fixture",
+                "--platform",
+                "macos",
+                "--no-probe-wsl",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=120,
         )
 
-    def test_fixture_run_reports_observations_without_reading_config_contents(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_name:
+    def test_client_binary_is_never_executed_and_outputs_are_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="alice-secret-user-") as tmp_name:
             root = Path(tmp_name)
-            self._make_fixture(root)
+            sentinel = self._make_fixture(root)
             out = root / "out"
-            env = os.environ.copy()
-            env.pop("GITHUB_ACTIONS", None)
-            env.pop("GITHUB_STEP_SUMMARY", None)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(VERIFY_DIR / "verify.py"),
-                    "--out",
-                    str(out),
-                    "--fixture-root",
-                    str(root),
-                    "--allow-local-fixture",
-                    "--platform",
-                    "macos",
-                    "--no-install-cli",
-                    "--no-probe-wsl",
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=120,
-            )
+            completed = self._run_fixture(root, out)
             self.assertEqual(completed.returncode, 0, completed.stderr)
+
+            self.assertFalse(sentinel.exists(), "the fake client binary must not run")
+            self.assertEqual(
+                set(path.name for path in out.iterdir()),
+                {"report.md", "observations.json"},
+            )
             report = (out / "report.md").read_text(encoding="utf-8")
             observations = (out / "observations.json").read_text(encoding="utf-8")
-            doc = json.loads(observations)
+            summary = (root / "summary.md").read_text(encoding="utf-8")
+            combined = report + observations + summary + completed.stdout + completed.stderr
 
-            self.assertNotIn("SENTINEL-MUST-NOT-LEAK", report)
-            self.assertNotIn("SENTINEL-MUST-NOT-LEAK", observations)
-            self.assertEqual(doc["summary"]["install_attempted"], 0)
-            self.assertFalse(doc["safety"]["config_contents_read"])
+            for forbidden in (
+                str(root),
+                "alice-secret-user",
+                "SENTINEL_CONFIG_CONTENT",
+                "9.9.9",
+                "EXECUTED_SENTINEL",
+                "darwin",
+                "MacOS",
+            ):
+                self.assertNotIn(forbidden, combined)
+
+            doc = json.loads(observations)
+            self.assertEqual(doc["mode"], "metadata_fixture_only")
+            self.assertFalse(doc["safety"]["client_binaries_executed"])
+            self.assertFalse(doc["safety"]["client_versions_read"])
+            self.assertEqual(doc["wsl"]["status"], "not_applicable")
+            self.assertEqual(doc["wsl"]["provisioned"], "unknown")
 
             by_id = {client["id"]: client for client in doc["clients"]}
             claude = by_id["claude-code"]
-            self.assertTrue(claude["detected"])
-            self.assertEqual(claude["version"]["semver"], "9.9.9")
-
+            self.assertEqual(claude["detected"], "present")
+            self.assertEqual(claude["install_check"]["status"], "deferred")
+            self.assertEqual(claude["version_check"]["status"], "deferred")
+            self.assertNotIn("version", claude)
             settings = [
                 candidate
                 for candidate in claude["config_candidates"]
                 if candidate["declared"] == "~/.claude/settings.json"
             ][0]
             self.assertTrue(settings["exists"])
-            self.assertTrue(settings["content_read"] is False)
+            self.assertNotIn("path", settings)
             self.assertGreater(settings["size_bytes"], 0)
 
             cline = by_id["cline"]
-            self.assertTrue(cline["detected"])
-            self.assertEqual(cline["version"]["value"], "1.2.3")
+            self.assertEqual(cline["detected"], "present")
+            self.assertEqual(cline["version_check"]["status"], "deferred")
 
             desktop = by_id["claude-desktop"]
-            self.assertTrue(desktop["detected"])
-            self.assertEqual(desktop["version"]["value"], "1.2.3")
+            self.assertEqual(desktop["detected"], "present")
+            self.assertEqual(desktop["version_check"]["status"], "deferred")
 
-            self.assertIn("没有读取任何客户端配置文件的内容", report)
-            self.assertIn("未核对", report)
+            self.assertIn("没有执行任何客户端二进制", report)
+            self.assertIn("deferred", report)
 
-    def test_install_is_forced_off_in_fixture_mode(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp_name:
-            root = Path(tmp_name)
-            (root / "home").mkdir()
-            out = root / "out"
-            env = os.environ.copy()
-            env.pop("GITHUB_ACTIONS", None)
-            completed = subprocess.run(
-                [
-                    sys.executable,
-                    str(VERIFY_DIR / "verify.py"),
-                    "--out",
-                    str(out),
-                    "--fixture-root",
-                    str(root),
-                    "--allow-local-fixture",
-                    "--platform",
-                    "macos",
-                    "--install-cli",
-                    "--no-probe-wsl",
-                ],
-                capture_output=True,
-                text=True,
-                env=env,
-                timeout=60,
-            )
-            self.assertEqual(completed.returncode, 0, completed.stderr)
-            doc = json.loads((out / "observations.json").read_text(encoding="utf-8"))
-            self.assertEqual(doc["summary"]["install_attempted"], 0)
-            self.assertEqual(doc["safety"]["install_scope"], "no install requested")
+    def test_static_verifier_has_no_client_execution_helpers(self) -> None:
+        source = (VERIFY_DIR / "verify.py").read_text(encoding="utf-8")
+        for name in (
+            "version_from_command",
+            "install_npm_package",
+            "app_bundle_version",
+            "windows_file_version",
+            "extension_version",
+        ):
+            self.assertFalse(hasattr(verify, name), name)
+        self.assertNotIn("plutil", source)
+        self.assertNotIn("powershell", source.lower())
+        self.assertNotIn("npm install", source.lower())
+        self.assertEqual(source.count("subprocess.run("), 1)
+        self.assertIn('"--list", "--quiet"', source)
 
 
 class WorkflowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.path = REPO_ROOT / ".github" / "workflows" / "client-verification.yml"
         self.text = self.path.read_text(encoding="utf-8")
+        self.active = "\n".join(
+            line for line in self.text.splitlines() if not line.lstrip().startswith("#")
+        )
 
     def test_workflow_is_dispatch_only(self) -> None:
         self.assertIn("workflow_dispatch:", self.text)
@@ -278,9 +362,38 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("contents: write", self.text)
         self.assertIn("runs-on: ${{ inputs.image }}", self.text)
 
-    def test_workflow_never_mentions_gui_clicking_or_config_writes(self) -> None:
-        lowered = self.text.lower()
-        for forbidden in ("osascript", "vncdotool", "state.vscdb", "state_5.sqlite"):
+    def test_no_install_or_client_version_option(self) -> None:
+        lowered = self.active.lower()
+        for forbidden in ("install_cli", "npm", "--version", "powershell"):
+            self.assertNotIn(forbidden, lowered)
+
+    def test_upload_is_explicit_and_not_always(self) -> None:
+        self.assertNotIn("if: always()", self.text)
+        self.assertIn("if-no-files-found: error", self.text)
+        self.assertNotIn("path: client-verification-output/\n", self.text)
+        upload = self.text.split("name: Upload the two known report files", 1)[1]
+        path_block = upload.split("path: |", 1)[1]
+        lines = [line.strip() for line in path_block.splitlines() if line.strip()]
+        self.assertEqual(lines[0], "client-verification-output/report.md")
+        self.assertEqual(lines[1], "client-verification-output/observations.json")
+        self.assertTrue(lines[2].startswith("if-no-files-found:"))
+
+    def test_assert_step_precedes_upload(self) -> None:
+        self.assertLess(
+            self.text.index("Assert both report files exist (macOS)"),
+            self.text.index("Upload the two known report files"),
+        )
+
+    def test_workflow_has_no_gui_or_vm_tools(self) -> None:
+        lowered = self.active.lower()
+        for forbidden in (
+            "osascript",
+            "vncdotool",
+            "tart clone",
+            "tart run",
+            "state.vscdb",
+            "state_5.sqlite",
+        ):
             self.assertNotIn(forbidden, lowered)
 
 

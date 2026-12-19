@@ -12,24 +12,44 @@ outside the required CI gate:
 
 ## What the first slice observes
 
-1. Whether a client command, macOS app bundle, Windows uninstall entry, or
-   VS Code-family extension is present on the disposable runner.
-2. The command/extension/app version, if it can be read without a login.
-3. Whether each expected config path exists, using `lstat` only. Config contents
-   are **never** opened.
-4. Whether the repository's own synthetic format sample parses (JSON, JSONC,
-   TOML, or optional YAML). These samples are not copies of real client files.
-5. On Windows, which WSL distributions exist. No distribution is created,
-   imported, started, or written to.
-6. A Markdown report plus `observations.json`, uploaded as a workflow artifact
-   and appended to the job summary.
+Slice 1 is **metadata/fixture only until an active isolation proof exists**.
+It does not execute any client binary, including `--version`; it does not
+install any package or desktop app; it does not launch a GUI; it does not open
+a config, auth file, keychain item, or credential.
 
-It may install official CLI packages with npm into the disposable runner when
-`install_cli` is true. The install uses a temporary npm prefix (not the
-runner's system-wide npm tree), and version probes run with a throwaway
-HOME/XDG/CODEX_HOME sandbox. It never installs or launches a desktop app, never
-installs an editor extension, never logs in, never sends client API traffic,
-and never writes client configuration.
+1. PATH command presence (boolean), by fixed command name.
+2. Fixed canonical macOS `.app` presence, Windows app-glob presence, and
+   VS Code-family extension-directory presence.
+3. Windows uninstall-registry presence only: checked/match/count and fixed
+   scope names (`HKLM`, `HKLM_WOW6432`, `HKCU`). Display names and raw keys are
+   not reported.
+4. `lstat` metadata for canonical config candidates: declared template,
+   existence, file/directory kind, and file size. The expanded path is never
+   returned or logged.
+5. Repository-owned synthetic format samples (JSON, JSONC, TOML, optional
+   YAML). Real client files are not parsed.
+6. On Windows, one fixed `wsl.exe --list --quiet` may run. It reports a line
+   count and `provisioned: unknown`; it never returns distribution names and
+   never claims WSL2 is verified.
+7. Exactly two known output files: `report.md` and `observations.json`.
+
+Official install, client execution, version, runtime gateway, account-switch,
+signed-thinking, keychain, and WSL2 checks are explicitly **deferred** in the
+report.
+
+## Output and sanitization
+
+The report and JSON use fixed status enums and canonical templates only. They
+never include:
+
+- raw expanded paths, HOME, user names, hostnames, or environment values;
+- CLI/OS stdout or stderr, WSL distribution names, registry display names, or
+  raw error text;
+- config contents, credentials, or keychain data.
+
+The workflow uploads exactly the two known files and only after the collection
+step succeeded and both files passed an existence/non-empty check. There is no
+directory-wide upload and no `always()` upload.
 
 ## Safety guard
 
@@ -37,6 +57,10 @@ and never writes client configuration.
 `--fixture-root <dir>` and `--allow-local-fixture` are present. Local tests run
 only against that synthetic root. The real `HOME` is not inspected by the local
 test suite, and no real client config is read or written.
+
+The only executable launch in the harness is the fixed, trusted Windows command
+`wsl.exe --list --quiet`. No client binary, PowerShell version probe, `plutil`,
+npm, or shell is used for client data.
 
 ## Dispatch strategy (staged)
 
@@ -54,7 +78,6 @@ gh workflow run client-verification.yml \
   --repo alloto-ai/alloto-desktop \
   --ref main \
   -f image=macos-15 \
-  -f install_cli=true \
   -f probe_wsl=false
 ```
 
@@ -63,7 +86,6 @@ gh workflow run client-verification.yml \
   --repo alloto-ai/alloto-desktop \
   --ref main \
   -f image=windows-2022 \
-  -f install_cli=true \
   -f probe_wsl=true
 ```
 
@@ -71,18 +93,8 @@ The other images are `macos-15-intel`, `xcode-27`,
 `macos-26-intel`, `windows-2025`, and `windows-11-arm`. The workflow may also be
 dispatched from a branch that contains the registered file, but `main` is the
 simplest reproducible ref. The report artifact is named
-`client-verification-<image>-<run id>`.
-
-A pure read-only run without npm is also valid:
-
-```sh
-gh workflow run client-verification.yml \
-  --repo alloto-ai/alloto-desktop \
-  --ref main \
-  -f image=windows-2022 \
-  -f install_cli=false \
-  -f probe_wsl=true
-```
+`client-verification-<image>-<run id>` and contains only `report.md` and
+`observations.json`.
 
 ## Local static and synthetic checks
 
@@ -100,22 +112,24 @@ A synthetic collection can be produced from a temporary fixture root:
 tmp=$(mktemp -d)
 mkdir -p "$tmp/home/.claude" "$tmp/bin"
 printf '{}\n' > "$tmp/home/.claude/settings.json"
-printf '#!/bin/sh\necho "9.9.9 (synthetic)"\n' > "$tmp/bin/claude"
+printf '#!/bin/sh\nexit 99\n' > "$tmp/bin/claude"
 chmod +x "$tmp/bin/claude"
 python3 scripts/client-verification/verify.py \
   --out "$tmp/out" \
   --fixture-root "$tmp" \
   --allow-local-fixture \
   --platform macos \
-  --no-install-cli \
   --no-probe-wsl
 ```
+
+The fake `claude` script must not be executed; the test suite asserts that a
+sentinel file it would create is absent.
 
 ## Deliberate gaps for later slices
 
 - Real config **format** produced by each client after a non-login first run.
-- Real gateway `/v1/models` and request shapes (needs a valid key; not this
-  task).
+- Official CLI/desktop install, executable version, and runtime gateway checks.
+- Real `/v1/models` and request shapes (needs a valid key; not this task).
 - Desktop GUI observations: Claude 桌面端 third-party mode and restart prompt,
   Cursor settings-page wording, Cherry Studio deep-link confirmation, WorkBuddy
   edition/model-picker reload.
@@ -127,7 +141,7 @@ python3 scripts/client-verification/verify.py \
 - Hosted keychain non-interactive read test (throwaway item, interaction
   disabled); not part of this slice.
 - WSL2 provisioning and client installation inside a distribution. This slice
-  only lists distributions.
+  only counts distributions and never claims WSL2 is verified.
 
 ## Provenance
 
