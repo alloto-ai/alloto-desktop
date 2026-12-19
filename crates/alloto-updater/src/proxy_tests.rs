@@ -227,6 +227,10 @@ impl Response {
 struct ConnectRecord {
     authority: String,
     proxy_authorization: Option<String>,
+    /// The response status the loopback proxy actually returned, or `None` if
+    /// the client disconnected before a response could be written. The native
+    /// harness prints only the authority and this status, never headers.
+    response_status: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -316,6 +320,14 @@ impl CertMaterial {
             .with_single_cert(vec![cert.clone()], key)
             .expect("valid server certificate and key");
         Arc::new(config)
+    }
+
+    /// The exact leaf certificate the loopback TLS server presents for `host`.
+    /// The native macOS harness writes this DER to a temporary file so the real
+    /// `security verify-cert` command can verify the same leaf the production
+    /// client sees, without adding an extra root or borrowing another cert.
+    fn leaf_der(&self, host: &str) -> Option<&CertificateDer<'static>> {
+        self.leaves.get(host).map(|(cert, _)| cert)
     }
 }
 
@@ -813,21 +825,24 @@ fn handle_proxy(
     let authority = parts.next().unwrap_or_default().to_owned();
     let proxy_authorization = header_value(&headers, "proxy-authorization");
 
-    records
-        .lock()
-        .expect("records")
-        .connects
-        .push(ConnectRecord {
+    let record_index = {
+        let mut records = records.lock().expect("records");
+        records.connects.push(ConnectRecord {
             authority: authority.clone(),
             proxy_authorization: proxy_authorization.clone(),
+            response_status: None,
         });
+        records.connects.len() - 1
+    };
 
     if method != "CONNECT" {
+        set_connect_status(records, record_index, 405);
         write_status(&mut client, 405, "Method Not Allowed");
         return;
     }
 
     if require_auth && proxy_authorization.as_deref() != Some(expected_auth) {
+        set_connect_status(records, record_index, 407);
         write_status(&mut client, 407, "Proxy Authentication Required");
         return;
     }
@@ -836,17 +851,20 @@ fn handle_proxy(
         .rsplit_once(':')
         .map_or(authority.as_str(), |(host, _)| host);
     let Some(target) = routes.get(host) else {
+        set_connect_status(records, record_index, 502);
         write_status(&mut client, 502, "Bad Gateway");
         return;
     };
 
     let Ok(mut upstream) = TcpStream::connect(target) else {
+        set_connect_status(records, record_index, 502);
         write_status(&mut client, 502, "Bad Gateway");
         return;
     };
     let _ = upstream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = upstream.set_write_timeout(Some(READ_TIMEOUT));
 
+    set_connect_status(records, record_index, 200);
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .is_err()
@@ -866,6 +884,12 @@ fn handle_proxy(
     let _ = io::copy(&mut upstream, &mut client);
     let _ = client.shutdown(std::net::Shutdown::Write);
     let _ = reader.join();
+}
+
+fn set_connect_status(records: &Arc<Mutex<Records>>, index: usize, status: u16) {
+    if let Some(record) = records.lock().expect("records").connects.get_mut(index) {
+        record.response_status = Some(status);
+    }
 }
 
 fn write_status(stream: &mut TcpStream, status: u16, reason: &str) {
