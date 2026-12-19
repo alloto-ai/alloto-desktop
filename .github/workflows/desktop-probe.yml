@@ -360,7 +360,7 @@ jobs:
               try {
                 $windowShot = Join-Path $env:RUNNER_TEMP "alloto-probe-window.png"
                 $helperScript = Join-Path (Get-Location) "scripts/capture-probe-window.ps1"
-                $helper = Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -PassThru `
+                $helper = Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -PassThru -NoNewWindow `
                   -ArgumentList @("-NoProfile", "-File", "`"$helperScript`"", "-ProcessId", "$($process.Id)", "-OutputPath", "`"$windowShot`"")
                 $finished = $helper.WaitForExit(15000)
                 if (-not $finished) {
