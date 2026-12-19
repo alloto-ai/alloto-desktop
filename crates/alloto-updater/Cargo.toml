@@ -20,9 +20,18 @@ ed25519-dalek = "2.2.0"
 # explicitly by the transport module so every hop is re-validated and rebuilt
 # without credentials. Compression is deliberately not enabled: response bytes
 # must be the exact artifact bytes, never a decompressed stream.
+#
+# `system-proxy` enables hyper-util's native proxy discovery: the macOS system
+# proxy configuration and the Windows Internet Settings registry values, in
+# addition to the `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` environment
+# variables reqwest already reads. It is discovery only; this crate never scans
+# credential stores. Proxy Basic credentials are taken from a configured proxy
+# URL (for example `HTTPS_PROXY=http://user:...@proxy:port`), because the native
+# macOS/Windows settings expose only host and port.
 reqwest = { version = "0.12.28", default-features = false, features = [
     "blocking",
     "rustls-tls-webpki-roots",
+    "system-proxy",
 ] }
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -30,6 +39,19 @@ serde_json = "1.0.157"
 sha2 = "0.10.9"
 thiserror = "2.0.21"
 url = "2.5.9"
+
+# Test-only TLS fixtures for the loopback proxy/CONNECT integration test.
+# `rcgen` mints an ephemeral CA and leaf certificates at test time; `rustls`
+# serves them. Both use the ring provider already selected by reqwest, so no
+# extra crypto backend is compiled in. These are dev-dependencies only and
+# never affect a production build.
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
 
 # Secure private-key handling is macOS-only. Keeping these target-specific
 # avoids claiming or requiring it on other platforms.

@@ -1,0 +1,986 @@
+//! Loopback-only integration test for the real blocking transport's proxy use.
+//!
+//! The test never contacts a production host:
+//!
+//! * a parent process mints an ephemeral test CA and leaf certificates with
+//!   `rcgen`, starts a plain HTTP `CONNECT` proxy and several `rustls` origins
+//!   on `127.0.0.1`, then re-executes this test binary as a child with a
+//!   sanitized environment;
+//! * the child runs the real [`ReqwestTransport`] against the fixed catalog and
+//!   GitHub hosts; the proxy tunnels every `CONNECT` to a loopback origin, so
+//!   DNS for the public names is never used and no real request leaves the
+//!   machine;
+//! * the first scenario proves the configured `HTTPS_PROXY` is actually used
+//!   before any fixed hostname is requested, so a regression fails closed
+//!   instead of falling back to the internet.
+//!
+//! The child is a separate process because `reqwest` snapshots proxy settings
+//! from the process environment when the client is built, and mutating the
+//! environment of a multi-threaded test runner is unsound. The parent sets the
+//! environment with `Command` instead.
+//!
+//! Native macOS/Windows system proxy discovery is provided by
+//! `reqwest`/`hyper-util` (`system-proxy`); it is not reimplemented or mocked
+//! here. These tests cover the environment path, `NO_PROXY`, proxy
+//! authentication on `CONNECT` only, and redirect header isolation.
+
+use std::{
+    collections::BTreeMap,
+    env,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    process::{Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    Arch, HttpRequest, HttpTransport, MACOS_MINIMUM, Os, ReleaseSources, ReqwestTransport, Target,
+    TransportConfig, UpdateKey, UpdateTrust, check_and_download_update, fetch_verified_artifact,
+    select_update, verify_catalog,
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose,
+};
+use rustls::{
+    ServerConfig, ServerConnection, StreamOwned,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+};
+use semver::Version;
+
+const CHILD_ENV: &str = "ALLOTO_PROXY_TEST_CHILD";
+const SCENARIO_ENV: &str = "ALLOTO_PROXY_TEST_SCENARIO";
+const CA_ENV: &str = "ALLOTO_PROXY_TEST_CA_B64";
+const DIRECT_PORT_ENV: &str = "ALLOTO_PROXY_TEST_DIRECT_PORT";
+
+const CHILD_TEST_NAME: &str = "proxy_tests::child_harness";
+const SENTINEL: &str = "ALLOTO_PROXY_TEST_CHILD_OK";
+
+const SYNTHETIC_USER: &str = "alloto-proxy-test";
+const SYNTHETIC_PASS: &str = "loopback-test-credential";
+
+const ENVELOPE: &[u8] = include_bytes!("../fixtures/sample-envelope.json");
+const ARTIFACT: &[u8] = include_bytes!("../fixtures/sample-artifact.bin");
+const PUBLIC_KEY: &str = include_str!("../fixtures/test-public-key.txt");
+
+const READ_TIMEOUT: Duration = Duration::from_secs(5);
+const CHILD_TIMEOUT: Duration = Duration::from_secs(40);
+
+/// Proxy-related variables are removed from the inherited child environment so
+/// a developer's real proxy settings and credentials never reach the test.
+const INHERITED_ENV_KEYS: &[&str] = &[
+    "ALL_PROXY",
+    "all_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "NO_PROXY",
+    "no_proxy",
+    "REQUEST_METHOD",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scenario {
+    ProxyUsed,
+    Tunnel,
+    Redirect,
+    NoProxy,
+}
+
+impl Scenario {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProxyUsed => "proxy-used",
+            Self::Tunnel => "tunnel",
+            Self::Redirect => "redirect",
+            Self::NoProxy => "no-proxy",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "proxy-used" => Some(Self::ProxyUsed),
+            "tunnel" => Some(Self::Tunnel),
+            "redirect" => Some(Self::Redirect),
+            "no-proxy" => Some(Self::NoProxy),
+            _ => None,
+        }
+    }
+
+    fn needs_proxy_auth(self) -> bool {
+        matches!(self, Self::Tunnel | Self::Redirect | Self::NoProxy)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OriginRole {
+    CatalogAndArtifact,
+    NotFound,
+    GitHubRedirect,
+    Artifact,
+    Direct,
+}
+
+struct Response {
+    status: u16,
+    reason: &'static str,
+    content_type: Option<&'static str>,
+    location: Option<&'static str>,
+    body: Vec<u8>,
+}
+
+impl Response {
+    fn new(status: u16, reason: &'static str, body: Vec<u8>) -> Self {
+        Self {
+            status,
+            reason,
+            content_type: None,
+            location: None,
+            body,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ConnectRecord {
+    authority: String,
+    proxy_authorization: Option<String>,
+}
+
+#[derive(Clone)]
+struct OriginRecord {
+    host: &'static str,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct Records {
+    connects: Vec<ConnectRecord>,
+    origins: Vec<OriginRecord>,
+}
+
+struct CertMaterial {
+    ca_der: CertificateDer<'static>,
+    leaves: BTreeMap<&'static str, (CertificateDer<'static>, Vec<u8>)>,
+}
+
+impl CertMaterial {
+    fn generate() -> Self {
+        let mut ca_params = CertificateParams::new(Vec::new()).expect("empty CA SAN list");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "alloto loopback test CA");
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = KeyPair::generate().expect("generate CA key");
+        let ca_der = ca_params
+            .self_signed(&ca_key)
+            .expect("self-sign CA")
+            .der()
+            .clone();
+        let issuer: Issuer<'static, KeyPair> = Issuer::new(ca_params, ca_key);
+
+        let mut leaves = BTreeMap::new();
+        for host in [
+            "dl.alloto.ai",
+            "github.com",
+            "objects.githubusercontent.com",
+            "127.0.0.1",
+        ] {
+            let mut params = CertificateParams::new(vec![host.to_string()])
+                .expect("leaf subject alternative name");
+            params.distinguished_name.push(DnType::CommonName, host);
+            params.use_authority_key_identifier_extension = true;
+            params
+                .extended_key_usages
+                .push(ExtendedKeyUsagePurpose::ServerAuth);
+            let key = KeyPair::generate().expect("generate leaf key");
+            let cert = params
+                .signed_by(&key, &issuer)
+                .expect("sign leaf certificate");
+            leaves.insert(host, (cert.der().clone(), key.serialize_der()));
+        }
+
+        Self { ca_der, leaves }
+    }
+
+    fn server_config(&self, host: &'static str) -> Arc<ServerConfig> {
+        let (cert, key) = self
+            .leaves
+            .get(host)
+            .unwrap_or_else(|| panic!("missing leaf for {host}"));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
+        // reqwest selects the ring provider for this build (there is no
+        // aws-lc-rs in the dependency graph), and rustls still marks the ring
+        // default provider as deprecated only because it has no post-quantum
+        // key exchange. Matching reqwest's own fallback keeps the test server
+        // on the exact provider the client will negotiate with.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("safe protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .expect("valid server certificate and key");
+        Arc::new(config)
+    }
+}
+
+struct World {
+    proxy_addr: SocketAddr,
+    direct_port: u16,
+    records: Arc<Mutex<Records>>,
+    stop: Arc<AtomicBool>,
+    accept_handles: Vec<JoinHandle<()>>,
+    handler_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    expected_auth: String,
+}
+
+impl World {
+    fn start(scenario: Scenario, material: &CertMaterial) -> io::Result<Self> {
+        let dl = TcpListener::bind("127.0.0.1:0")?;
+        let gh = TcpListener::bind("127.0.0.1:0")?;
+        let obj = TcpListener::bind("127.0.0.1:0")?;
+        let direct = TcpListener::bind("127.0.0.1:0")?;
+        let proxy = TcpListener::bind("127.0.0.1:0")?;
+
+        let proxy_addr = proxy.local_addr()?;
+        let direct_port = direct.local_addr()?.port();
+
+        let routes = BTreeMap::from([
+            ("dl.alloto.ai".to_owned(), dl.local_addr()?),
+            ("github.com".to_owned(), gh.local_addr()?),
+            (
+                "objects.githubusercontent.com".to_owned(),
+                obj.local_addr()?,
+            ),
+            ("127.0.0.1".to_owned(), direct.local_addr()?),
+        ]);
+
+        let records = Arc::new(Mutex::new(Records::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let handlers = Arc::new(Mutex::new(Vec::new()));
+        let expected_auth = format!(
+            "Basic {}",
+            STANDARD.encode(format!("{SYNTHETIC_USER}:{SYNTHETIC_PASS}"))
+        );
+
+        let dl_role = match scenario {
+            Scenario::Redirect => OriginRole::NotFound,
+            _ => OriginRole::CatalogAndArtifact,
+        };
+
+        let mut accept_handles = Vec::new();
+        for (listener, role, host) in [
+            (dl, dl_role, "dl.alloto.ai"),
+            (gh, OriginRole::GitHubRedirect, "github.com"),
+            (obj, OriginRole::Artifact, "objects.githubusercontent.com"),
+            (direct, OriginRole::Direct, "127.0.0.1"),
+        ] {
+            let config = material.server_config(host);
+            accept_handles.push(spawn_origin(
+                listener,
+                config,
+                role,
+                host,
+                Arc::clone(&records),
+                Arc::clone(&stop),
+                Arc::clone(&handlers),
+            )?);
+        }
+
+        accept_handles.push(spawn_proxy(
+            proxy,
+            routes,
+            scenario.needs_proxy_auth(),
+            expected_auth.clone(),
+            Arc::clone(&records),
+            Arc::clone(&stop),
+            Arc::clone(&handlers),
+        )?);
+
+        Ok(Self {
+            proxy_addr,
+            direct_port,
+            records,
+            stop,
+            accept_handles,
+            handler_handles: handlers,
+            expected_auth,
+        })
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for handle in self.accept_handles.drain(..) {
+            let _ = handle.join();
+        }
+        let handlers = {
+            let mut guard = self.handler_handles.lock().expect("handler list");
+            std::mem::take(&mut *guard)
+        };
+        for handle in handlers {
+            let _ = handle.join();
+        }
+    }
+
+    fn assert_observations(&self, scenario: Scenario) -> Result<(), String> {
+        let records = self.records.lock().expect("records");
+        for origin in &records.origins {
+            for (name, _) in &origin.headers {
+                if matches!(
+                    name.as_str(),
+                    "authorization" | "cookie" | "proxy-authorization"
+                ) {
+                    return Err(format!(
+                        "origin {} received forbidden {name} header",
+                        origin.host
+                    ));
+                }
+            }
+        }
+
+        match scenario {
+            Scenario::ProxyUsed => {
+                if records.connects.len() != 1 {
+                    return Err(format!(
+                        "expected exactly one CONNECT, saw {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                if records.connects[0].proxy_authorization.is_some() {
+                    return Err(
+                        "unexpected Proxy-Authorization without configured credentials".into(),
+                    );
+                }
+                if !records
+                    .connects
+                    .iter()
+                    .any(|c| c.authority == format!("127.0.0.1:{}", self.direct_port))
+                {
+                    return Err("CONNECT was not sent to the loopback destination".into());
+                }
+                require_origin(&records.origins, "127.0.0.1", "/probe")?;
+            }
+            Scenario::Tunnel => {
+                require_connect(&records.connects, "dl.alloto.ai:443")?;
+                if records.connects.len() < 2 {
+                    return Err("expected catalog and artifact CONNECTs".into());
+                }
+                for connect in &records.connects {
+                    if connect.proxy_authorization.as_deref() != Some(&self.expected_auth) {
+                        return Err(format!(
+                            "CONNECT {} did not carry the configured Proxy-Authorization",
+                            connect.authority
+                        ));
+                    }
+                }
+                require_origin(&records.origins, "dl.alloto.ai", "/desktop/latest.json")?;
+                if !records
+                    .origins
+                    .iter()
+                    .any(|o| o.host == "dl.alloto.ai" && o.path != "/desktop/latest.json")
+                {
+                    return Err("artifact was not requested over the tunnel".into());
+                }
+            }
+            Scenario::Redirect => {
+                require_connect(&records.connects, "github.com:443")?;
+                require_connect(&records.connects, "objects.githubusercontent.com:443")?;
+                require_connect(&records.connects, "dl.alloto.ai:443")?;
+                for connect in &records.connects {
+                    if connect.proxy_authorization.as_deref() != Some(&self.expected_auth) {
+                        return Err(format!(
+                            "CONNECT {} did not carry the configured Proxy-Authorization",
+                            connect.authority
+                        ));
+                    }
+                }
+                if !records
+                    .origins
+                    .iter()
+                    .any(|o| o.host == "github.com" && o.path.contains("/releases/download/"))
+                {
+                    return Err("the GitHub fallback was not requested".into());
+                }
+                if !records
+                    .origins
+                    .iter()
+                    .any(|o| o.host == "objects.githubusercontent.com")
+                {
+                    return Err("the redirected asset host was not requested".into());
+                }
+            }
+            Scenario::NoProxy => {
+                if !records.connects.is_empty() {
+                    return Err(format!(
+                        "NO_PROXY did not bypass the proxy: {:?}",
+                        records
+                            .connects
+                            .iter()
+                            .map(|c| c.authority.as_str())
+                            .collect::<Vec<_>>()
+                    ));
+                }
+                require_origin(&records.origins, "127.0.0.1", "/probe")?;
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn require_connect(connects: &[ConnectRecord], authority: &str) -> Result<(), String> {
+    if connects.iter().any(|c| c.authority == authority) {
+        Ok(())
+    } else {
+        Err(format!(
+            "missing CONNECT {authority}; saw {:?}",
+            connects
+                .iter()
+                .map(|c| c.authority.as_str())
+                .collect::<Vec<_>>()
+        ))
+    }
+}
+
+fn require_origin(origins: &[OriginRecord], host: &str, path: &str) -> Result<(), String> {
+    if origins.iter().any(|o| o.host == host && o.path == path) {
+        Ok(())
+    } else {
+        Err(format!("missing request {host}{path}"))
+    }
+}
+
+fn spawn_origin(
+    listener: TcpListener,
+    config: Arc<ServerConfig>,
+    role: OriginRole,
+    host: &'static str,
+    records: Arc<Mutex<Records>>,
+    stop: Arc<AtomicBool>,
+    handlers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> io::Result<JoinHandle<()>> {
+    listener.set_nonblocking(true)?;
+    thread::Builder::new()
+        .name(format!("origin-{host}"))
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let config = Arc::clone(&config);
+                        let records = Arc::clone(&records);
+                        let handler = thread::spawn(move || {
+                            handle_origin(stream, config, role, host, records);
+                        });
+                        handlers.lock().expect("handler list").push(handler);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+}
+
+fn spawn_proxy(
+    listener: TcpListener,
+    routes: BTreeMap<String, SocketAddr>,
+    require_auth: bool,
+    expected_auth: String,
+    records: Arc<Mutex<Records>>,
+    stop: Arc<AtomicBool>,
+    handlers: Arc<Mutex<Vec<JoinHandle<()>>>>,
+) -> io::Result<JoinHandle<()>> {
+    listener.set_nonblocking(true)?;
+    thread::Builder::new()
+        .name("loopback-proxy".to_owned())
+        .spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let routes = routes.clone();
+                        let expected_auth = expected_auth.clone();
+                        let records = Arc::clone(&records);
+                        let handler = thread::spawn(move || {
+                            handle_proxy(stream, &routes, require_auth, &expected_auth, &records);
+                        });
+                        handlers.lock().expect("handler list").push(handler);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+}
+
+fn handle_origin(
+    stream: TcpStream,
+    config: Arc<ServerConfig>,
+    role: OriginRole,
+    host: &'static str,
+    records: Arc<Mutex<Records>>,
+) {
+    // macOS can propagate the listener's nonblocking flag to an accepted
+    // socket; force blocking I/O before the TLS handshake.
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+
+    let Ok(connection) = ServerConnection::new(config) else {
+        return;
+    };
+    let mut tls = StreamOwned::new(connection, stream);
+    let Ok(head) = read_head(&mut tls) else {
+        return;
+    };
+    let Some((request_line, headers)) = parse_head(&head) else {
+        return;
+    };
+    let path = request_line
+        .split(' ')
+        .nth(1)
+        .unwrap_or_default()
+        .to_owned();
+
+    records.lock().expect("records").origins.push(OriginRecord {
+        host,
+        path: path.clone(),
+        headers,
+    });
+
+    let response = match role {
+        OriginRole::CatalogAndArtifact => {
+            if path == "/desktop/latest.json" {
+                let mut response = Response::new(200, "OK", ENVELOPE.to_vec());
+                response.content_type = Some("application/json");
+                response
+            } else {
+                let mut response = Response::new(200, "OK", ARTIFACT.to_vec());
+                response.content_type = Some("application/octet-stream");
+                response
+            }
+        }
+        OriginRole::NotFound => Response::new(404, "Not Found", Vec::new()),
+        OriginRole::GitHubRedirect => {
+            let mut response = Response::new(302, "Found", Vec::new());
+            response.location = Some("https://objects.githubusercontent.com/alloto-test/artifact");
+            response
+        }
+        OriginRole::Artifact => {
+            let mut response = Response::new(200, "OK", ARTIFACT.to_vec());
+            response.content_type = Some("application/octet-stream");
+            response
+        }
+        OriginRole::Direct => Response::new(200, "OK", b"direct".to_vec()),
+    };
+
+    let _ = write_response(&mut tls, &response);
+}
+
+fn write_response(
+    tls: &mut StreamOwned<ServerConnection, TcpStream>,
+    response: &Response,
+) -> io::Result<()> {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        response.reason,
+        response.body.len()
+    );
+    if let Some(content_type) = response.content_type {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    if let Some(location) = response.location {
+        head.push_str(&format!("Location: {location}\r\n"));
+    }
+    head.push_str("\r\n");
+
+    tls.write_all(head.as_bytes())?;
+    tls.write_all(&response.body)?;
+    tls.flush()?;
+    tls.conn.send_close_notify();
+    tls.flush()
+}
+
+fn handle_proxy(
+    mut client: TcpStream,
+    routes: &BTreeMap<String, SocketAddr>,
+    require_auth: bool,
+    expected_auth: &str,
+    records: &Arc<Mutex<Records>>,
+) {
+    let _ = client.set_nonblocking(false);
+    let _ = client.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = client.set_write_timeout(Some(READ_TIMEOUT));
+
+    let Ok(head) = read_head(&mut client) else {
+        return;
+    };
+    let Some((request_line, headers)) = parse_head(&head) else {
+        write_status(&mut client, 400, "Bad Request");
+        return;
+    };
+    let mut parts = request_line.split(' ');
+    let method = parts.next().unwrap_or_default();
+    let authority = parts.next().unwrap_or_default().to_owned();
+    let proxy_authorization = header_value(&headers, "proxy-authorization");
+
+    records
+        .lock()
+        .expect("records")
+        .connects
+        .push(ConnectRecord {
+            authority: authority.clone(),
+            proxy_authorization: proxy_authorization.clone(),
+        });
+
+    if method != "CONNECT" {
+        write_status(&mut client, 405, "Method Not Allowed");
+        return;
+    }
+
+    if require_auth && proxy_authorization.as_deref() != Some(expected_auth) {
+        write_status(&mut client, 407, "Proxy Authentication Required");
+        return;
+    }
+
+    let host = authority
+        .rsplit_once(':')
+        .map_or(authority.as_str(), |(host, _)| host);
+    let Some(target) = routes.get(host) else {
+        write_status(&mut client, 502, "Bad Gateway");
+        return;
+    };
+
+    let Ok(mut upstream) = TcpStream::connect(target) else {
+        write_status(&mut client, 502, "Bad Gateway");
+        return;
+    };
+    let _ = upstream.set_read_timeout(Some(READ_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(READ_TIMEOUT));
+
+    if client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .is_err()
+    {
+        return;
+    }
+
+    let (mut client_reader, mut upstream_writer) = match (client.try_clone(), upstream.try_clone())
+    {
+        (Ok(client_reader), Ok(upstream_writer)) => (client_reader, upstream_writer),
+        _ => return,
+    };
+    let reader = thread::spawn(move || {
+        let _ = io::copy(&mut client_reader, &mut upstream_writer);
+        let _ = upstream_writer.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = reader.join();
+}
+
+fn write_status(stream: &mut TcpStream, status: u16, reason: &str) {
+    let _ = stream.write_all(
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .as_bytes(),
+    );
+}
+
+fn read_head(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                head.extend_from_slice(&chunk[..read]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+                if head.len() > 64 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "request head too large",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(head)
+}
+
+fn parse_head(bytes: &[u8]) -> Option<(String, Vec<(String, String)>)> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next()?.to_owned();
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':')?;
+        headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+    }
+    Some((request_line, headers))
+}
+
+fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
+    headers
+        .iter()
+        .find(|(header, _)| header == name)
+        .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn real_transport_honours_configured_proxy_and_tls() {
+    // This process is the child when the parent re-executed us with a scenario.
+    if env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+
+    run_scenario(Scenario::ProxyUsed)
+        .unwrap_or_else(|error| panic!("proxy-used scenario failed: {error}"));
+    // Fixed public hostnames are only requested after the proxy is proven to be
+    // used, so a regression fails before any production hostname is resolved.
+    run_scenario(Scenario::Tunnel)
+        .unwrap_or_else(|error| panic!("tunnel scenario failed: {error}"));
+    run_scenario(Scenario::Redirect)
+        .unwrap_or_else(|error| panic!("redirect scenario failed: {error}"));
+    run_scenario(Scenario::NoProxy)
+        .unwrap_or_else(|error| panic!("no-proxy scenario failed: {error}"));
+}
+
+#[test]
+fn child_harness() {
+    if env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let scenario = env::var(SCENARIO_ENV)
+        .ok()
+        .and_then(|value| Scenario::parse(&value))
+        .expect("child scenario");
+    child_run(scenario).unwrap_or_else(|error| panic!("{error}"));
+    println!("{SENTINEL}");
+}
+
+fn run_scenario(scenario: Scenario) -> Result<(), String> {
+    let material = CertMaterial::generate();
+    let mut world = World::start(scenario, &material)
+        .map_err(|error| format!("could not start loopback servers: {error}"))?;
+
+    let mut command =
+        Command::new(env::current_exe().map_err(|error| format!("current_exe: {error}"))?);
+    command
+        .arg("--exact")
+        .arg(CHILD_TEST_NAME)
+        .arg("--nocapture")
+        .arg("--test-threads=1");
+    for key in INHERITED_ENV_KEYS {
+        command.env_remove(key);
+    }
+    command.env(CHILD_ENV, "1");
+    command.env(SCENARIO_ENV, scenario.as_str());
+    command.env(CA_ENV, STANDARD.encode(material.ca_der.as_ref()));
+    command.env(DIRECT_PORT_ENV, world.direct_port.to_string());
+
+    let proxy_url = format!(
+        "http://{SYNTHETIC_USER}:{SYNTHETIC_PASS}@127.0.0.1:{}",
+        world.proxy_addr.port()
+    );
+    match scenario {
+        Scenario::ProxyUsed => {
+            command.env(
+                "HTTPS_PROXY",
+                format!("http://127.0.0.1:{}", world.proxy_addr.port()),
+            );
+            command.env("NO_PROXY", "example.invalid");
+        }
+        Scenario::Tunnel | Scenario::Redirect => {
+            command.env("HTTPS_PROXY", proxy_url);
+            command.env("NO_PROXY", "example.invalid");
+        }
+        Scenario::NoProxy => {
+            command.env("HTTPS_PROXY", proxy_url);
+            command.env("NO_PROXY", "127.0.0.1");
+        }
+    }
+
+    let output = spawn_and_wait(command);
+    world.stop();
+    let output = output?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "child exited with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if !String::from_utf8_lossy(&output.stdout).contains(SENTINEL) {
+        return Err(format!(
+            "child did not report success\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    world.assert_observations(scenario)
+}
+
+fn spawn_and_wait(mut command: Command) -> Result<Output, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!("spawn: {error}"))?;
+
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("child timed out".to_owned());
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(error) => return Err(format!("wait: {error}")),
+        }
+    }
+
+    child
+        .wait_with_output()
+        .map_err(|error| format!("child output: {error}"))
+}
+
+fn child_run(scenario: Scenario) -> Result<(), String> {
+    let ca = env::var(CA_ENV).map_err(|_| "missing test CA".to_owned())?;
+    let ca = STANDARD
+        .decode(ca.trim())
+        .map_err(|error| format!("test CA is not base64: {error}"))?;
+    let config = TransportConfig {
+        connect_timeout: Duration::from_secs(4),
+        request_timeout: Duration::from_secs(10),
+        user_agent: "alloto-updater-proxy-test".to_owned(),
+    };
+    let transport = ReqwestTransport::new_with_extra_root(&config, &ca)
+        .map_err(|error| format!("transport: {error}"))?;
+
+    match scenario {
+        Scenario::ProxyUsed | Scenario::NoProxy => {
+            let port: u16 = env::var(DIRECT_PORT_ENV)
+                .map_err(|_| "missing direct port".to_owned())?
+                .parse()
+                .map_err(|_| "direct port is not a number".to_owned())?;
+            let request = HttpRequest {
+                url: format!("https://127.0.0.1:{port}/probe"),
+                headers: Vec::new(),
+            };
+            let mut response = transport
+                .get(request)
+                .map_err(|error| format!("GET direct: {error}"))?;
+            if response.status != 200 {
+                return Err(format!("direct status {}", response.status));
+            }
+            let mut body = Vec::new();
+            response
+                .body
+                .read_to_end(&mut body)
+                .map_err(|error| format!("read direct body: {error}"))?;
+            if body != b"direct" {
+                return Err("unexpected direct body".to_owned());
+            }
+        }
+        Scenario::Tunnel => {
+            let key = fixture_key()?;
+            let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
+                .map_err(|error| format!("sources: {error}"))?;
+            let trust = UpdateTrust::new(
+                Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
+                None,
+            );
+            let outcome = check_and_download_update(
+                &transport,
+                &config,
+                &key,
+                &sources,
+                Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+                &trust,
+                |_| Ok(()),
+            )
+            .map_err(|error| format!("update check: {error}"))?;
+
+            match outcome {
+                crate::CheckOutcome::ArtifactReady { bytes, .. } => {
+                    if bytes != ARTIFACT {
+                        return Err("tunneled artifact bytes differ from the fixture".to_owned());
+                    }
+                }
+                crate::CheckOutcome::NoUpdate => {
+                    return Err("tunneled update check found no update".to_owned());
+                }
+            }
+        }
+        Scenario::Redirect => {
+            let key = fixture_key()?;
+            let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")
+                .map_err(|error| format!("sources: {error}"))?;
+            let catalog = verify_catalog(ENVELOPE, &key)
+                .map_err(|error| format!("fixture catalog: {error}"))?;
+            let trust = UpdateTrust::new(
+                Version::parse("0.1.0").map_err(|error| format!("version: {error}"))?,
+                None,
+            );
+            let plan = select_update(
+                &catalog,
+                Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+                &trust,
+            )
+            .map_err(|error| format!("selection: {error}"))?
+            .ok_or_else(|| "fixture has no update".to_owned())?;
+
+            match fetch_verified_artifact(&plan, &sources, &transport, &config, &key)
+                .map_err(|error| format!("redirected artifact: {error}"))?
+            {
+                crate::ArtifactDownload::Verified(bytes) => {
+                    if bytes != ARTIFACT {
+                        return Err("redirected artifact bytes differ from the fixture".to_owned());
+                    }
+                }
+                crate::ArtifactDownload::MissingFromBoth => {
+                    return Err("redirected artifact was missing from both hosts".to_owned());
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn fixture_key() -> Result<UpdateKey, String> {
+    UpdateKey::from_base64(PUBLIC_KEY.trim()).map_err(|error| format!("fixture key: {error}"))
+}

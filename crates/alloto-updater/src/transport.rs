@@ -161,26 +161,59 @@ pub trait HttpTransport {
 /// The real blocking HTTPS transport.
 ///
 /// Uses the project's established `reqwest` dependency, configured without
-/// automatic redirects, without compression, without ambient proxies, with
-/// HTTPS-only enforcement, and with the configured connect and request
-/// timeouts.
+/// automatic redirects and without compression, with HTTPS-only enforcement,
+/// with the configured connect and request timeouts, and with the reqwest
+/// `system-proxy` policy enabled. That policy follows, in order, the standard
+/// proxy environment variables and then the native macOS/Windows system proxy
+/// settings, and it honors `NO_PROXY`. Proxy Basic credentials are honored when
+/// they are part of a configured proxy URL; the native system settings expose
+/// only a proxy host and port.
 pub struct ReqwestTransport {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestTransport {
     pub fn new(config: &TransportConfig) -> Result<Self, TransportFailure> {
-        let client = reqwest::blocking::Client::builder()
+        Self::build(config, None)
+    }
+
+    /// Test-only constructor that adds an extra trust anchor on top of the
+    /// production webpki roots.
+    ///
+    /// Production [`ReqwestTransport::new`] is unchanged: it always validates
+    /// against the built-in roots and never disables certificate or hostname
+    /// checks. The loopback proxy integration test needs its ephemeral test CA
+    /// to be trusted; adding that anchor is the only difference from the
+    /// production configuration, and this constructor is not compiled outside
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn new_with_extra_root(
+        config: &TransportConfig,
+        root_der: &[u8],
+    ) -> Result<Self, TransportFailure> {
+        let root = reqwest::Certificate::from_der(root_der).map_err(reqwest_failure)?;
+        Self::build(config, Some(root))
+    }
+
+    fn build(
+        config: &TransportConfig,
+        extra_root: Option<reqwest::Certificate>,
+    ) -> Result<Self, TransportFailure> {
+        let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
-            // Do not inherit `http_proxy`/`https_proxy` or their credentials.
-            // Requests go directly to the allowlisted HTTPS host; redirects are
-            // handled manually above and never carry proxy or auth headers.
-            .no_proxy()
+            // Follow the platform proxy configuration and the standard
+            // `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` variables, as
+            // reqwest with its `system-proxy` feature does by default. Each
+            // redirect hop is still a fresh request built by this module, so
+            // proxy credentials only ever accompany the proxy `CONNECT` and
+            // are never origin `Authorization`/`Cookie` headers.
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
-            .build()
-            .map_err(reqwest_failure)?;
+            .timeout(config.request_timeout);
+        if let Some(root) = extra_root {
+            builder = builder.add_root_certificate(root);
+        }
+        let client = builder.build().map_err(reqwest_failure)?;
         Ok(Self { client })
     }
 }

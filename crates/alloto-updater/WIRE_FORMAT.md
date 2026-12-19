@@ -2,10 +2,12 @@
 
 Status: verification, selection, and the bounded read-only transport are
 implemented and tested by `alloto-updater` in this worktree. Not yet wired into
-the app, CI, or release pipeline. The transport is trial/inactive: it never
-schedules a check, installs, elevates privileges, or activates a release. The
-real `ReqwestTransport` is compiled but real HTTPS and proxy-environment proof
-is still pending; all transport tests inject responses.
+the app or release pipeline. The transport is trial/inactive: it never
+schedules a check, installs, elevates privileges, or activates a release. Most
+transport tests inject responses; a loopback-only integration test also runs
+the real `ReqwestTransport` through a local `CONNECT` proxy to local TLS origins
+so the environment proxy, `NO_PROXY`, and proxy-authentication behavior are
+proven without contacting a production host.
 
 This document is the contract for the packaging/release owner and the later
 integration slice. The checked-in inert fixtures are the executable examples:
@@ -205,12 +207,18 @@ alphanumeric, with no `..`.
   enforced on the bytes actually read, and a body larger than the cap is
   rejected without buffering it all. `Content-Length` is never used to size a
   buffer or trusted as an upper bound.
-- Exactly an inert `Accept` and `User-Agent` header on every hop. No credentials,
-  cookies, `Authorization`, or `Proxy-Authorization` are added to any download
-  host, and none are forwarded on redirects. Each redirect request is rebuilt
-  from the new URL; response headers are never reused. The real client sets
-  `.no_proxy()`, so ambient `http_proxy`/`https_proxy` and CONNECT credentials
-  are not inherited.
+- Exactly an inert `Accept` and `User-Agent` origin header on every hop. No
+  credentials, cookies, or `Authorization` are added to any download host, and
+  none are forwarded on redirects. Each redirect request is rebuilt from the
+  new URL; response headers are never reused.
+- The real client follows reqwest's `system-proxy` policy:
+  `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` first, then the native macOS
+  system proxy or Windows Internet Settings registry values, with `NO_PROXY`
+  forcing a direct connection. A proxy `CONNECT` may carry
+  `Proxy-Authorization` derived from credentials in the configured proxy URL;
+  that header belongs only to the proxy hop and is never sent to an origin or
+  reused across redirects. Native platform settings expose only a proxy host and
+  port, so they cannot supply a credential on their own.
 - No arbitrary redirects. The primary request must stay on the exact
   `https://dl.alloto.ai` origin (a redirect off it is an error), with at most 5
   redirects.
@@ -231,8 +239,11 @@ limit, not a wire-format or signed-catalog change. Buffer reservation is
 fallible and bounded; there is no `read_to_end` or infallible capacity growth.
 
 The transport is a single-hop `HttpTransport` trait. `ReqwestTransport` disables
-automatic redirects, compression, and ambient proxies; tests inject scripted
-responses. Do not make live network requests from this slice or its tests.
+automatic redirects and compression and follows the platform/environment proxy
+policy described above. Tests inject scripted responses; a separate
+loopback-only integration test runs the real client through a local `CONNECT`
+proxy to local TLS origins. Do not make live network requests from this slice
+or its tests.
 
 ## 4. Trust inputs, idempotent replay, and selection
 

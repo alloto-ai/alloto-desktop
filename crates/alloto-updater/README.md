@@ -38,10 +38,19 @@ workflow, or CI, and it never installs or activates a release.
   `github.com`, `objects.githubusercontent.com`, or
   `release-assets.githubusercontent.com`.
 - HTTP is a small injectable `HttpTransport` trait. The real `ReqwestTransport`
-  uses the project's established `reqwest` client with automatic redirects,
-  compression, and ambient proxies disabled, so no environment proxy or CONNECT
-  credentials are inherited. It still sends only the inert per-hop headers.
-  Inert tests script every response and never open a socket.
+  uses the project's established `reqwest` client with automatic redirects and
+  compression disabled and HTTPS-only enforcement. It follows the normal proxy
+  policy of reqwest's `system-proxy` feature: the standard
+  `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` variables first, then the
+  native macOS system proxy or Windows Internet Settings registry values, with
+  `NO_PROXY` forcing a direct connection. Proxy Basic credentials are honored
+  when they are part of a configured proxy URL; the native platform settings
+  expose only a proxy host and port and never a credential. Each request and
+  each redirect hop is rebuilt with only the inert `Accept`/`User-Agent`
+  origin headers, so a `Proxy-Authorization` value travels only on the proxy
+  `CONNECT` and never to an origin. Inert tests script every response and never
+  open a socket; a separate loopback-only integration test runs the real client
+  through a local `CONNECT` proxy to local TLS origins.
 - This trial transport buffers whole bodies in memory under a separate
   `TRIAL_MAX_IN_MEMORY_BYTES` budget of **128 MiB**, independent of the 4 GiB
   signed-wire maximum. An artifact larger than the budget is rejected as a
@@ -132,7 +141,7 @@ metadata alone. Catalog and artifact inputs are opened nonblocking and must be
 regular files. The bytes read and the final length on that same handle must
 both match its initially verified length.
 
-The seed is not passphrase-encrypted. Keep it in an owner-only directory and
+The seed is not examplephrase-encrypted. Keep it in an owner-only directory and
 back it up offline. On non-macOS there is no claimed key-file support; commands
 fail closed. No test or CI path generates a production key or reads a real
 secret.
@@ -163,14 +172,36 @@ Known limitations of this trial slice:
   implemented.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
-- The real `ReqwestTransport` and its `.no_proxy()`/HTTPS behavior are compiled
-  but not proven against a live host or proxy environment. All tests inject an
-  inert transport, as the wire contract requires; real HTTPS proof is pending.
+- The real `ReqwestTransport` proxy and TLS behavior is proven only against a
+  local loopback `CONNECT` proxy with an ephemeral test CA. The tests cover the
+  environment proxy path, `NO_PROXY`, proxy authentication on `CONNECT` only,
+  and a redirect to a distinct allowlisted TLS origin. They do not touch a live
+  production host, a real proxy, or the machine's actual macOS/Windows proxy
+  configure; native platform discovery is provided by the pinned
+  `hyper-util` code and is verified by source inspection, not by mocking an OS
+  settings store. Production TLS validation is never disabled; the test CA is
+  an additional trust anchor, not a replacement.
+- Proxy credentials can only be supplied through a proxy URL (for example
+  `HTTPS_PROXY=http://user:example@proxy:port`).
+  Native macOS and Windows proxy settings expose a host and port only, so a
+  credential stored solely in the OS proxy configuration is not available to
+  this transport. There is no separate credential prompt or keychain lookup.
 - No scheduler, no automatic check, no installer, no privilege elevation, and
   no release activation. Calling `check_and_download_update` is an explicit
   caller action.
 - The acceptance callback is the caller's durable storage boundary. This crate
   never writes a catalog identity or artifact to disk.
+
+## Reuse for future HTTP calls
+
+The proxy, TLS, timeout, and inert-header policy is owned by
+`ReqwestTransport`. A future call such as the UI contract's `GET /v1/models`
+must reuse this transport (or the same client construction) rather than create
+an independent `reqwest::Client`, so it inherits the same macOS/Windows and
+environment proxy handling, `NO_PROXY`, HTTPS-only enforcement, and per-request
+headers. That endpoint is not implemented by this slice; D1 owns its request
+and response contract, and any request-specific credential is its caller's
+responsibility.
 
 ## Trial workspace and integration after D1
 
