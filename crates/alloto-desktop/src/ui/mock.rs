@@ -245,21 +245,14 @@ impl CoreApi for FakeCore {
     }
 
     fn configure(&mut self, _key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
-        {
-            let mut stats = self.stats.borrow_mut();
-            stats.configure_calls += 1;
-            stats.last_configure_catalog_model_ids = catalog
-                .models
-                .iter()
-                .map(|model| model.id.clone())
-                .collect();
-            stats.last_configure_targets = targets.to_vec();
-            for target in targets {
-                if !stats.recorded_targets.contains(target) {
-                    stats.recorded_targets.push(target.clone());
-                }
-            }
-        }
+        let mut stats = self.stats.borrow_mut();
+        stats.configure_calls += 1;
+        stats.last_configure_catalog_model_ids = catalog
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect();
+        stats.last_configure_targets = targets.to_vec();
 
         let outcomes = targets
             .iter()
@@ -312,6 +305,9 @@ impl CoreApi for FakeCore {
                     status,
                     OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
                 );
+                if can_undo && !stats.recorded_targets.contains(target) {
+                    stats.recorded_targets.push(target.clone());
+                }
                 TargetOutcome {
                     target: target.clone(),
                     status,

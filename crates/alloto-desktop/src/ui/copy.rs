@@ -252,8 +252,8 @@ impl Copy {
             Screen::Clients => self.text("选择要配置的客户端", "Choose clients to configure"),
             Screen::Results => self.text("配置结果（模拟）", "Configuration results (simulated)"),
             Screen::Steps => self.text(
-                "照步骤配置 Cursor 和 Cline",
-                "Configure Cursor and Cline manually",
+                "Cursor 和 Cline 的手动配置预览",
+                "Manual setup preview for Cursor and Cline",
             ),
             Screen::Settings => self.text("设置", "Settings"),
         }
@@ -608,8 +608,8 @@ impl Copy {
             )
             .to_owned(),
             OutcomeStatus::ManualSteps => self.text(
-                "Alloto 没有写这个客户端。点 View steps（查看步骤），照页面上的值填写。",
-                "Alloto did not write this client. Choose View steps and enter the values shown there.",
+                "Alloto 没有写这个客户端。点 View steps（查看步骤）预览手动配置流程。",
+                "Alloto did not write this client. Choose View steps to preview the manual setup workflow.",
             )
             .to_owned(),
             OutcomeStatus::AwaitingConfirmation => self.text(
@@ -705,16 +705,16 @@ impl Copy {
     pub fn cursor_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "模拟步骤：打开 Cursor 设置里的 Models（模型）页。",
-                "Simulated step: open Models in Cursor settings.",
+                "Cursor 设置里的 Models（模型）页是手动配置的入口。",
+                "In Cursor, manual setup is on the Models page in Settings.",
             ),
             self.text(
-                "在 OpenAI API Key 里填入上面的演示 token，并打开 Override OpenAI Base URL。",
-                "Enter the demo token above into OpenAI API Key and enable Override OpenAI Base URL.",
+                "此流程涉及 OpenAI API Key、Override OpenAI Base URL（自定义地址）和模型名。",
+                "This workflow uses OpenAI API Key, Override OpenAI Base URL, and a model name.",
             ),
             self.text(
-                "填入上面的 Base URL 和模型名后保存；本预览不会真的写入或发起请求。",
-                "Enter the Base URL and model above and save; this preview never writes or sends a request.",
+                "仅供预览：请勿粘贴或保存这些演示值到实际的 Cursor 设置中。",
+                "Preview only: do not paste or save these demo values in Cursor.",
             ),
         ]
     }
@@ -722,16 +722,16 @@ impl Copy {
     pub fn cline_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "模拟步骤：打开 Cline 的设置，API Provider 选 OpenAI Compatible。",
-                "Simulated step: open Cline settings and choose OpenAI Compatible as the API Provider.",
+                "此流程在 Cline 设置中使用 OpenAI Compatible 作为 API Provider。",
+                "In Cline settings, this workflow uses OpenAI Compatible as the API Provider.",
             ),
             self.text(
-                "填入上面的 Base URL、演示 token 和模型名。",
-                "Enter the Base URL, demo token, and model above.",
+                "该提供方的配置包括 Base URL、API Key 和模型名。",
+                "This provider has fields for a Base URL, an API key, and a model name.",
             ),
             self.text(
-                "保存即可；本预览不会真的写入，Cline 目前也不支持 Alloto 自动写入。",
-                "Save only; this preview never writes, and Alloto does not write Cline configuration yet.",
+                "仅供预览：请勿粘贴或保存这些演示值到实际的 Cline 设置中。Alloto 目前不会自动写入 Cline 的配置。",
+                "Preview only: do not paste or save these demo values in Cline. Alloto does not write Cline configuration yet.",
             ),
         ]
     }

@@ -570,6 +570,40 @@ fn preview_is_fixed_to_the_demo_token_only() {
 }
 
 #[test]
+fn manual_setup_copy_keeps_demo_values_out_of_both_clients() {
+    for (setting, warning, old_directives) in [
+        (
+            LanguageSetting::English,
+            "do not paste or save these demo values",
+            [
+                "enter the values",
+                "enter the demo token",
+                "enter the base url",
+                "save only",
+            ],
+        ),
+        (
+            LanguageSetting::Chinese,
+            "请勿粘贴或保存这些演示值",
+            ["照页面上的值填写", "填入上面的", "后保存", "保存即可"],
+        ),
+    ] {
+        let session = preview_session(Scenario::Full, Screen::Results, setting);
+        let copy = session.copy();
+        let cursor = copy.cursor_steps().join(" ").to_lowercase();
+        let cline = copy.cline_steps().join(" ").to_lowercase();
+        let results = session.text_snapshot().join(" ").to_lowercase();
+        for directive in old_directives {
+            assert!(!cursor.contains(directive), "{cursor}");
+            assert!(!cline.contains(directive), "{cline}");
+            assert!(!results.contains(directive), "{results}");
+        }
+        assert!(cursor.contains(warning), "{cursor}");
+        assert!(cline.contains(warning), "{cline}");
+    }
+}
+
+#[test]
 fn preview_view_has_no_keyboard_or_clipboard_key_input() {
     let app = include_str!("../src/ui/app.rs");
     let example = include_str!("../examples/ui_preview.rs");
@@ -632,21 +666,50 @@ fn restart_and_cherry_notices_are_simulated_in_results() {
 }
 
 #[test]
-fn undo_all_uses_recorded_changes_not_the_rendered_rows() {
-    let (mut session, stats) = session_with_key(Scenario::Full);
-    session.configure().expect("report");
+fn undo_all_restores_only_successful_writes_across_configure_runs() {
+    let (mut session, stats) = session_with_key(Scenario::PartialFailure);
+    let partial = session.configure().expect("partial-failure report");
+    let codex = ClientId::from_static("codex");
+    for target in [Target::native(codex), Target::wsl(codex, "Ubuntu-22.04")] {
+        assert_eq!(
+            partial.outcome_for(&target).unwrap().status,
+            OutcomeStatus::Failed
+        );
+    }
+
+    let opencode = ClientId::from_static("opencode");
+    session.back_to_clients();
+    session.clear_selection();
+    session.toggle_client(opencode);
+    let latest = session.configure().expect("OpenCode-only report");
+    assert_eq!(latest.outcomes.len(), 1);
+    assert_eq!(latest.outcomes[0].target, Target::native(opencode));
+
+    let claude_code = ClientId::from_static("claude-code");
+    let expected = [
+        Target::native(claude_code),
+        Target::wsl(claude_code, "Debian"),
+        Target::wsl(claude_code, "Ubuntu-22.04"),
+        Target::native(ClientId::from_static("claude-desktop")),
+        Target::native(opencode),
+    ];
     let recorded = stats.borrow().recorded_targets.clone();
-    assert!(!recorded.is_empty());
 
     session.undo_all();
-    assert_eq!(stats.borrow().undo_calls, 1);
-    assert_eq!(stats.borrow().last_undo_targets, recorded);
-    assert!(stats.borrow().recorded_targets.is_empty());
     let report = session.state.results.as_ref().expect("results");
-    assert!(
-        report
-            .outcomes
-            .iter()
-            .all(|outcome| outcome.status == OutcomeStatus::Undone)
-    );
+    let mut restored: Vec<_> = report
+        .outcomes
+        .iter()
+        .map(|outcome| {
+            assert_eq!(outcome.status, OutcomeStatus::Undone);
+            outcome.target.clone()
+        })
+        .collect();
+    restored.sort();
+    assert_eq!(restored, expected);
+    assert_eq!(recorded, expected);
+    let stats = stats.borrow();
+    assert_eq!(stats.undo_calls, 1);
+    assert_eq!(stats.last_undo_targets, expected);
+    assert!(stats.recorded_targets.is_empty());
 }
