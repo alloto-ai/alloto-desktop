@@ -45,7 +45,8 @@ workspace. It never installs or activates a release.
   rustls 0.23.49/ring stack reqwest resolves: macOS Security framework and
   keychain trust settings, and the Windows certificate stores. There is no
   bundled Mozilla root snapshot, no homegrown chain validator, and no
-  certificate/hostname bypass on the production path. Proxy selection is a narrow
+  certificate/hostname bypass on the production path; the platform chain result
+  is always followed by rustls's own leaf hostname verification. Proxy selection is a narrow
   resolver in `src/proxy.rs`: `HTTP_PROXY`/`HTTPS_PROXY`, then `ALL_PROXY`, then
   the native value for that scheme, with `NO_PROXY` always directing. In a
   CGI-like process `HTTP_PROXY` is ignored, including lowercase `http_proxy`
@@ -214,17 +215,21 @@ Known limitations of this trial slice:
   temporarily changes the active macOS HTTPS proxy/bypass list through
   `sudo -n networksetup`, or the Windows CurrentUser Internet Settings values.
   It also installs the ephemeral fixture CA only into a temporary macOS
-  keychain/user trust entry (`security add-trusted-cert`, with the documented
-  `com.apple.trust-settings.user` authorization workaround) or the Windows
-  CurrentUser Root store (`certutil -user`). The same child then proves the
-  fixture is rejected by TLS verification while untrusted, accepted for a
-  signed catalog-and-artifact download over `CONNECT`, accepted directly when
-  the native bypass matches (with no `CONNECT`), and rejected again in a fresh
-  process after the trust entry is removed. Every touched value, including
-  absent values and registry types plus the prior keychain search list, is
-  restored and checked; the harness refuses to overwrite authenticated proxy
-  settings it cannot restore. PAC/WPAD, saved credentials, and credential
-  stores are unused.
+  keychain/admin trust entry (`sudo -n security add-trusted-cert -d`) or the
+  Windows CurrentUser Root store (`certutil -user`; exact presence is checked
+  through the Crypt32 store API). The macOS proxy snapshot and rollback are
+  typed `SystemConfiguration` preferences applied through
+  `sudo -n scutil --prefs`; `networksetup` applies the actual test proxy and
+  exceptions. Windows snapshots the untouched registry value type and raw
+  bytes. The same child then proves the fixture is rejected by TLS verification
+  while untrusted, accepted for a signed catalog-and-artifact download over
+  `CONNECT`, accepted directly when the native bypass matches (with no
+  `CONNECT`), rejected for a platform-trusted chain with the wrong hostname,
+  and rejected again in a fresh process after the trust entry is removed. Every
+  touched value, including absent values and registry types plus the prior
+  keychain search list, is restored and checked; the harness refuses to
+  overwrite authenticated proxy settings it cannot restore. PAC/WPAD, saved
+  credentials, and credential stores are unused.
 - Native discovery is intentionally narrow. macOS reads the HTTP/HTTPS
   enable/host/port, the manual `ExceptionsList`, and `ExcludeSimpleHostnames`
   from the `SystemConfiguration` proxy dictionary. Windows reads `ProxyEnable`,

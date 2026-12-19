@@ -165,6 +165,13 @@ fn first_env(names: &[&str]) -> Option<String> {
 /// Test-only: the loopback routing check must not let a developer's
 /// `HTTPS_PROXY` turn an in-process fixture into real egress. Production always
 /// uses [`resolve_proxy`], which keeps environment precedence.
+/// Test-only semantic check for the native harness: does the discovered
+/// platform exception match this host, including `<local>` and wildcard rules?
+#[cfg(test)]
+pub(crate) fn native_bypass_matches(value: &str, host: &str) -> bool {
+    NativeBypass::parse(value).matches(host)
+}
+
 #[cfg(test)]
 pub(crate) fn resolve_platform_only(platform: PlatformProxySettings) -> ResolvedProxy {
     ResolvedProxy {

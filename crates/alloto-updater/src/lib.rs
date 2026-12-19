@@ -17,8 +17,9 @@
 //!   mirror-only retry of the same selected artifact;
 //! * bounded, inert HTTPS transport for the catalog and the selected artifact,
 //!   with explicit redirect allowlists, fresh no-auth origin headers, platform
-//!   TLS trust (macOS Keychain trust settings and Windows certificate stores),
-//!   the platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps
+//!   TLS trust (macOS Keychain trust settings and Windows certificate stores)
+//!   with an independent rustls leaf-hostname check, the
+//!   platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps
 //!   enforced on the bytes actually read, and a separate 128 MiB trial
 //!   in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on.

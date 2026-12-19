@@ -83,3 +83,12 @@ system-configuration = "0.7"
 
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
+# Exact CurrentUser Root enumeration and name-only registry enumeration for the
+# hosted-only Windows test. Cleanup must distinguish a missing certificate from
+# a failed store call, and credential-key presence must be checked without
+# reading registry values.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Registry",
+] }
