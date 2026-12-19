@@ -1,0 +1,18 @@
+[package]
+name = "alloto-desktop-ui-harness"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Development-only GPUI headless harness for the Alloto D2 UI slice"
+
+# This harness is intentionally outside the main workspace. It enables GPUI's
+# test-support feature, which the production package does not enable yet. D3/D4
+# can fold it into the workspace as a dev-dependency once shared file ownership
+# is free.
+[workspace]
+
+[dependencies]
+alloto-core = { path = "../alloto-core" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", features = [
+    "test-support",
+] }

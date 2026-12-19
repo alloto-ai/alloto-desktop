@@ -1,0 +1,417 @@
+//! The mocked core contract this D2 UI slice is written against.
+//!
+//! D1 owns the real implementation. These types deliberately mirror the frozen
+//! D1 surface named in the milestone brief:
+//!
+//! ```text
+//! status() -> Report
+//! fetch_models(&ApiKey) -> Result<Catalog, Issue>
+//! configure(&ApiKey, &Catalog, &[Target]) -> Report
+//! undo(Selection) -> Report
+//! ```
+//!
+//! Nothing here writes to disk, talks to the network, or persists a key. The UI
+//! stores the key in memory for the lifetime of the session only; production
+//! credential storage belongs to D1 and is intentionally not wired yet.
+
+use std::fmt;
+
+use alloto_core::CLIENTS;
+
+/// One of the thirteen stable D0 client IDs.
+///
+/// Construction from an arbitrary string goes through [`ClientId::from_stable_id`],
+/// so a typo in UI code cannot create a target D1 does not know about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ClientId(&'static str);
+
+impl ClientId {
+    pub const fn from_static(id: &'static str) -> Self {
+        Self(id)
+    }
+
+    /// Resolve a D0 stable ID. Unknown IDs are rejected instead of coerced.
+    pub fn from_stable_id(id: &str) -> Option<Self> {
+        CLIENTS
+            .iter()
+            .find(|client| client.id == id)
+            .map(|client| Self(client.id))
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.0
+    }
+
+    /// D0's registered display name. Product names are not translated by D0.
+    pub fn display_name(self) -> &'static str {
+        CLIENTS
+            .iter()
+            .find(|client| client.id == self.0)
+            .map(|client| client.display_name)
+            .unwrap_or(self.0)
+    }
+
+    pub fn all() -> impl Iterator<Item = ClientId> {
+        CLIENTS.iter().map(|client| Self(client.id))
+    }
+}
+
+impl fmt::Display for ClientId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// Where a configuration write happens.
+///
+/// Windows can configure both the native tool and the copy inside a WSL2
+/// distribution; the distribution name is part of the target identity so the
+/// same client can be selected twice with different scopes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Scope {
+    Native,
+    Wsl { distro: String },
+}
+
+impl Scope {
+    pub fn wsl(distro: impl Into<String>) -> Self {
+        Self::Wsl {
+            distro: distro.into(),
+        }
+    }
+
+    pub fn is_native(&self) -> bool {
+        matches!(self, Self::Native)
+    }
+}
+
+/// How D1 is expected to apply a client's configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigureMethod {
+    /// Written automatically and picked up by the client.
+    Automatic,
+    /// Written automatically, but the client must be restarted.
+    AutomaticRestart,
+    /// The other app has to confirm an import or deep link.
+    Confirm,
+    /// Alloto only shows steps and values; it does not write.
+    Steps,
+}
+
+/// A single client + scope pair. This is the unit D1 configures and undoes.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Target {
+    pub client: ClientId,
+    pub scope: Scope,
+}
+
+impl Target {
+    pub fn native(client: ClientId) -> Self {
+        Self {
+            client,
+            scope: Scope::Native,
+        }
+    }
+
+    pub fn wsl(client: ClientId, distro: impl Into<String>) -> Self {
+        Self {
+            client,
+            scope: Scope::wsl(distro),
+        }
+    }
+}
+
+/// An API key held in memory. Debug output never contains the secret.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ApiKey(String);
+
+impl ApiKey {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn masked(&self) -> String {
+        let chars: Vec<char> = self.0.chars().collect();
+        if chars.is_empty() {
+            return "未填写".to_owned();
+        }
+        if chars.len() <= 8 {
+            return "•".repeat(chars.len().max(4));
+        }
+        let head: String = chars.iter().take(3).collect();
+        let tail: String = chars.iter().rev().take(4).rev().collect();
+        format!("{head}••••{tail}")
+    }
+}
+
+impl fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ApiKey(••••)")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model {
+    pub id: String,
+    pub display_name: String,
+}
+
+/// The validated model catalog returned by `GET /v1/models`.
+///
+/// The UI validates exactly once and reuses this same value for every
+/// subsequent `configure` call in the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Catalog {
+    pub models: Vec<Model>,
+}
+
+impl Catalog {
+    pub fn first_model_id(&self) -> Option<&str> {
+        self.models.first().map(|model| model.id.as_str())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+}
+
+/// Stable error codes from the frozen D1 contract, plus an explicit unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ErrorCode {
+    InvalidKey,
+    Network,
+    NoModels,
+    InvalidConfig,
+    FileBusy,
+    PermissionDenied,
+    Conflict,
+    UnsafePath,
+    UnsupportedReplace,
+    RecoveryRequired,
+    Unknown,
+}
+
+impl ErrorCode {
+    pub const ALL: [ErrorCode; 11] = [
+        Self::InvalidKey,
+        Self::Network,
+        Self::NoModels,
+        Self::InvalidConfig,
+        Self::FileBusy,
+        Self::PermissionDenied,
+        Self::Conflict,
+        Self::UnsafePath,
+        Self::UnsupportedReplace,
+        Self::RecoveryRequired,
+        Self::Unknown,
+    ];
+
+    /// Wire code used by D1 and the command-line JSON output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidKey => "invalid_key",
+            Self::Network => "network",
+            Self::NoModels => "no_models",
+            Self::InvalidConfig => "invalid_config",
+            Self::FileBusy => "file_busy",
+            Self::PermissionDenied => "permission_denied",
+            Self::Conflict => "conflict",
+            Self::UnsafePath => "unsafe_path",
+            Self::UnsupportedReplace => "unsupported_replace",
+            Self::RecoveryRequired => "recovery_required",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "invalid_key" => Self::InvalidKey,
+            "network" => Self::Network,
+            "no_models" => Self::NoModels,
+            "invalid_config" => Self::InvalidConfig,
+            "file_busy" => Self::FileBusy,
+            "permission_denied" => Self::PermissionDenied,
+            "conflict" => Self::Conflict,
+            "unsafe_path" => Self::UnsafePath,
+            "unsupported_replace" => Self::UnsupportedReplace,
+            "recovery_required" => Self::RecoveryRequired,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// A structured failure. Known codes carry enough location detail to give a
+/// concrete next step; unknown codes keep the original text for the report.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub code: ErrorCode,
+    pub file: Option<String>,
+    pub line: Option<u32>,
+    pub detail: Option<String>,
+}
+
+impl Issue {
+    pub fn new(code: ErrorCode) -> Self {
+        Self {
+            code,
+            file: None,
+            line: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_file(mut self, file: impl Into<String>, line: Option<u32>) -> Self {
+        self.file = Some(file.into());
+        self.line = line;
+        self
+    }
+
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn unknown(detail: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Unknown).with_detail(detail)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NetworkState {
+    Online,
+    Offline,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientStatus {
+    pub client: ClientId,
+    pub installed: bool,
+    pub method: ConfigureMethod,
+    pub scopes: Vec<Scope>,
+    pub configured: bool,
+}
+
+impl ClientStatus {
+    pub fn native_scopes(&self) -> impl Iterator<Item = &Scope> {
+        self.scopes.iter()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Backup {
+    pub id: String,
+    pub client: ClientId,
+    pub path: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeStatus {
+    Configured,
+    NeedsRestart,
+    ManualSteps,
+    AwaitingConfirmation,
+    Failed,
+    Undone,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TargetOutcome {
+    pub target: Target,
+    pub status: OutcomeStatus,
+    pub issue: Option<Issue>,
+    pub backup: Option<Backup>,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub targets: Vec<Target>,
+}
+
+impl Selection {
+    pub fn new(targets: impl IntoIterator<Item = Target>) -> Self {
+        Self {
+            targets: targets.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Report {
+    pub key_present: bool,
+    pub network: NetworkState,
+    pub clients: Vec<ClientStatus>,
+    pub outcomes: Vec<TargetOutcome>,
+    pub backups: Vec<Backup>,
+}
+
+impl Report {
+    pub fn configured_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| {
+                matches!(
+                    outcome.status,
+                    OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+                )
+            })
+            .count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.status == OutcomeStatus::Failed)
+            .count()
+    }
+
+    pub fn manual_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.status == OutcomeStatus::ManualSteps)
+            .count()
+    }
+
+    pub fn warning_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
+        self.outcomes
+            .iter()
+            .map(|outcome| outcome.target.client)
+            .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
+    }
+
+    pub fn outcome_for(&self, target: &Target) -> Option<&TargetOutcome> {
+        self.outcomes
+            .iter()
+            .find(|outcome| &outcome.target == target)
+    }
+
+    pub fn replace_outcomes(&mut self, replacement: Report) {
+        for outcome in replacement.outcomes {
+            if let Some(existing) = self
+                .outcomes
+                .iter_mut()
+                .find(|existing| existing.target == outcome.target)
+            {
+                *existing = outcome;
+            } else {
+                self.outcomes.push(outcome);
+            }
+        }
+    }
+}
+
+/// The four frozen D1 calls, narrowed to what this UI needs.
+pub trait CoreApi {
+    fn status(&self) -> Report;
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue>;
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report;
+    fn undo(&mut self, selection: Selection) -> Report;
+}
