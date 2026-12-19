@@ -281,9 +281,36 @@ All errors are structured variants in `alloto_updater::Error`.
   artifacts. The catalog signature is domain-separated; artifact signatures are
   raw detached signatures.
 - The public key is configured at build/install time, never fetched.
-- Generate and offline-back up the production private key outside this crate.
-  Key generation, secret storage, and signing tooling belong to the packaging
-  owner (D3), not this slice.
+- The packaging owner generates and offline-backs up the production private key.
+  The user-run `alloto-update-sign` helper in this crate provides `keygen`,
+  `sign-catalog`, and `sign-artifact`; it is not wired into the app, CI, or the
+  release workflow.
+- Key operations are macOS-only. On any other platform the helper fails closed
+  before reading or creating a key file.
+- `keygen` resolves the explicit absolute path from `/` through opened directory
+  descriptors with `O_NOFOLLOW`. Every ancestor must be owned by the effective
+  user or root, must not be writable by group or others, and must have no allow
+  ACL entries. The destination directory must be owner-only. `.`/`..`
+  components, repeated or trailing slashes, symlinked components, and
+  over-budget paths are refused. The key file is created with `O_EXCL`, mode
+  `0600` before writing, and verified through the same open descriptor for
+  owner, mode, and allow ACL entries. Filesystems that ignore ownership or
+  whose ownership policy cannot be verified are refused on every opened
+  directory in the private path and on the opened key file.
+  Deny-only ACLs are accepted. Only the raw 32-byte public key in standard
+  padded base64 is printed; private paths, seeds, and offending bytes are never
+  echoed. If the file is saved but stdout delivery fails, the error says the
+  private file was saved and the public key was not delivered.
+- `sign-catalog` signs the exact payload bytes prefixed by
+  `alloto-desktop-update-catalog/v1\0`; `sign-artifact` signs the exact artifact
+  bytes with no prefix. Both open the key through the same verified descriptor,
+  emit standard padded base64, and refuse to overwrite or follow a symlink.
+- The local signer uses fixed read budgets on the opened handle with
+  `limit + 1`: 128 bytes for the key text, 512 KiB for the payload, and 512 MiB
+  for an artifact. The wire format allows 4 GiB artifacts; the local tool uses
+  a smaller in-memory signing budget. Payload and artifact inputs are opened
+  nonblocking, must be regular files, and are refused if the read or final
+  size differs from the initial size on the same handle.
 - `fixtures/test-public-key.txt` and the test seeds in `tests/support/mod.rs`
   are inert and must never sign a real release or be shipped as production
   configuration.
@@ -296,7 +323,8 @@ This slice deliberately leaves these unclaimed:
   disk writes;
 - installer invocation, silent install, app relaunch, rollback-on-failure;
 - app/UI integration, settings, progress, and user prompts;
-- catalog/artifact signing tool and key generation script;
+- publish automation for the local signing helper, including release-workflow
+  and CI wiring;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
 - persistence of the accepted catalog identity and the selected plan;
 - CI wiring (the crate is a standalone trial workspace until D1 integration).

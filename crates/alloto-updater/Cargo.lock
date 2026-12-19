@@ -8,6 +8,8 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
+ "libc",
+ "rand_core",
  "semver",
  "serde",
  "serde_json",

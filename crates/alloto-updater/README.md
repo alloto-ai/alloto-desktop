@@ -32,6 +32,85 @@ The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`
 (transport is not implemented here). Wire contract:
 [`WIRE_FORMAT.md`](WIRE_FORMAT.md). Inert examples: [`fixtures/`](fixtures/).
 
+## Local signing and key generation tool
+
+`src/bin/alloto-update-sign.rs` is a small, local, **non-activating**
+packaging-owner CLI. It generates a new Ed25519 keypair, signs exact catalog
+payload bytes, and signs exact artifact bytes. It never uses the network,
+uploads anything, creates a release or tag, or reads a production secret.
+
+```sh
+# Create an owner-only directory first (the tool refuses group/other access).
+install -d -m 700 "$HOME/.config/alloto"
+
+# Generate a new seed. The public key (standard padded base64 of the raw
+# 32-byte key) is printed to stdout; the seed is written only to the path.
+cargo run --offline --bin alloto-update-sign -- keygen \
+  --private-key-out "$HOME/.config/alloto/release.key"
+
+# Sign the exact JSON payload bytes into an envelope.
+cargo run --offline --bin alloto-update-sign -- sign-catalog \
+  --key "$HOME/.config/alloto/release.key" \
+  --payload build/sample-payload.json \
+  --out build/latest.json
+
+# Sign an installer's exact bytes with a raw detached signature.
+cargo run --offline --bin alloto-update-sign -- sign-artifact \
+  --key "$HOME/.config/alloto/release.key" \
+  --artifact build/Alloto-0.3.0.dmg \
+  --out build/Alloto-0.3.0.dmg.sig
+```
+
+`keygen`:
+
+- is supported only on macOS. On any other platform every key command fails
+  closed before reading or creating a key file;
+- requires an explicit absolute `--private-key-out`; the destination directory
+  must already exist and be owner-only (no group/other bits);
+- resolves the path from `/` with `openat` and `O_NOFOLLOW`. Every ancestor must
+  be owned by the effective user or root, must not be writable by group or
+  others, and must have no allow ACL entries. Private paths with `.`/`..`,
+  repeated or trailing slashes, symlinked components, or too many components
+  are refused. Because macOS `/tmp` and `/var` are symlinks, put the key under
+  a real home-directory path;
+- creates the file through the verified parent-directory descriptor with
+  `O_CREAT | O_EXCL` (no overwrite), sets mode `0600` before writing, and checks
+  the opened file itself for owner, mode, and allow ACL entries;
+- refuses an existing path or symlink;
+- writes one line: standard padded base64 of the 32-byte Ed25519 seed;
+- prints only the public key. It never echoes the seed, the private path, or an
+  offending byte. If the private file is saved but stdout delivery fails, the
+  error says the private file was saved and the public key was not delivered.
+
+Deny-only ACL entries (such as the standard `group:everyone deny delete` on a
+home directory) are accepted; any allow ACL entry is refused. Every opened
+directory in the private path and the opened key file must be on a mount that
+enforces ownership. If the mount's ownership policy cannot be verified, the
+operation fails closed. Invalid UTF-8 arguments are rejected without echoing
+their bytes.
+
+`sign-catalog` signs
+`"alloto-desktop-update-catalog/v1" || 0x00 || <exact payload bytes>` and emits
+an envelope with standard padded base64 for the payload and 64-byte signature.
+`sign-artifact` signs the exact artifact bytes with no context prefix. Both
+commands open the key through the same verified descriptor and never echo the
+private path or seed. They validate their output bounds, write standard padded
+base64, and refuse to overwrite or follow a symlink. Signature and key files are
+one line each; the trailing newline is not part of the wire value.
+
+The local signer budgets are deliberately fixed: 128 bytes for the key text,
+512 KiB for the catalog payload, and 512 MiB for an artifact. The wire format
+allows 4 GiB artifacts, but Ed25519 signing needs the whole message in memory.
+Every read is bounded on the opened handle with `limit + 1`, not trusted
+metadata alone. Catalog and artifact inputs are opened nonblocking and must be
+regular files. The bytes read and the final length on that same handle must
+both match its initially verified length.
+
+The seed is not passphrase-encrypted. Keep it in an owner-only directory and
+back it up offline. On non-macOS there is no claimed key-file support; commands
+fail closed. No test or CI path generates a production key or reads a real
+secret.
+
 ## Deliberately not implemented
 
 These remain unclaimed and must be done by the packaging/integration slices:
@@ -40,8 +119,10 @@ These remain unclaimed and must be done by the packaging/integration slices:
   retry scheduling, credential stripping;
 - installer invocation, silent install, relaunch, rollback;
 - app/UI integration, settings, progress, user prompts;
-- catalog/artifact signing tool and production key generation;
-- packaging, R2/GitHub upload, release workflow;
+- production key custody and secret storage; the local CLI above only writes a
+  seed at the owner's explicit path and never publishes;
+- packaging, R2/GitHub upload, release workflow, and CI wiring of the local
+  signing tool (the user-run CLI above is non-activating);
 - persistence of the accepted catalog identity and selected plan;
 - root-workspace/CI integration.
 
@@ -154,7 +235,14 @@ Coverage includes:
 - artifact size/digest/signature rejection, including a same-length tamper and
   an artifact signed by the wrong key;
 - a checked-in inert fixture verified end to end, with an ignored regeneration
-  test.
+  test;
+- the local signing CLI: macOS-only fail-closed behavior, padded key and
+  signature shapes, owner-only mode, macOS allow-ACL rejection, no seed/path or
+  offending-byte echo, no overwrite/symlink/relative/`..`/writable-ancestor
+  destinations, bounded key and payload reads, stdout write and flush reporting,
+  and a generated-key envelope plus artifact signature that the verifier
+  accepts from inert fixture bytes; the CLI also reproduces the checked-in
+  inert fixture signatures from the inert test seed.
 
 The test key seeds live only in `tests/support/mod.rs`. They are inert and must
 never be used for production releases.
