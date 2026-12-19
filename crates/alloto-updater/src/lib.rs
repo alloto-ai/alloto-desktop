@@ -16,9 +16,10 @@
 //! * trusted URL construction for `dl.alloto.ai` and GitHub Releases, and
 //!   mirror-only retry of the same selected artifact;
 //! * bounded, inert HTTPS transport for the catalog and the selected artifact,
-//!   with explicit redirect allowlists, fresh no-auth headers, no ambient
-//!   proxies, timeouts, byte caps enforced on the bytes actually read, and a
-//!   separate 128 MiB trial in-memory budget below the 4 GiB wire maximum;
+//!   with explicit redirect allowlists, fresh no-auth origin headers, the
+//!   platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps enforced
+//!   on the bytes actually read, and a separate 128 MiB trial in-memory budget
+//!   below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on.
 //!
 //! It deliberately does not contain installer invocation, app/UI integration,
@@ -47,11 +48,15 @@ mod catalog;
 mod digest;
 mod error;
 mod key;
+mod proxy;
 mod select;
 mod sources;
 mod transport;
 mod version;
 mod wire;
+
+#[cfg(test)]
+mod proxy_tests;
 
 pub use catalog::{
     Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, ENVELOPE_SCHEMA,
@@ -71,7 +76,7 @@ pub use sources::{
 pub use transport::{
     AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
     HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
-    TransportConfig, TransportFailure, check_and_download_update, download_catalog_bytes,
-    fetch_verified_artifact, fetch_verified_catalog,
+    TransportConfig, TransportFailure, TransportSetupError, check_and_download_update,
+    download_catalog_bytes, fetch_verified_artifact, fetch_verified_catalog,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};

@@ -1,0 +1,4 @@
+# The updater fixtures are signed byte-for-byte; the tests compare the
+# checked-in payload bytes against the digest and base64 embedded in the
+# envelope. Keep this file out of EOL conversion on Windows checkouts.
+crates/alloto-updater/fixtures/sample-payload.json -text

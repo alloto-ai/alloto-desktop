@@ -201,6 +201,12 @@ jobs:
       - name: Run tests
         run: cargo nextest run --locked --workspace --profile ci
 
+      # alloto-updater deliberately declares its own (empty) workspace, so the
+      # root `--workspace` run above does not include it. Run its locked tests,
+      # including the loopback-only proxy/TLS integration test, on every image.
+      - name: Run updater crate tests
+        run: cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
+
       # Builds the app binary and the screenshot validator. The minimum check
       # and the capture both inspect this same executable.
       - name: Build the probe and screenshot validator

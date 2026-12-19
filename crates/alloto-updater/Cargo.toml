@@ -16,10 +16,24 @@ description = "Signed update-catalog verification and artifact selection for All
 [dependencies]
 base64 = "0.22.1"
 ed25519-dalek = "2.2.0"
+# Use the same URI parser as reqwest's proxy matcher to validate selected URLs.
+http = "1"
+# Decode only an explicitly supplied native proxy userinfo pair before placing
+# it in the separate credential fields; no secret store is read.
+percent-encoding = "2.3.2"
 # Blocking HTTPS only. Redirects are disabled in reqwest and followed
 # explicitly by the transport module so every hop is re-validated and rebuilt
 # without credentials. Compression is deliberately not enabled: response bytes
 # must be the exact artifact bytes, never a decompressed stream.
+#
+# Proxy discovery is implemented narrowly in `src/proxy.rs`: standard
+# environment variables first, then the mature platform backend for each scheme.
+# reqwest's own automatic system-proxy work is disabled so that resolver is the
+# single source of truth and can be fed native-shaped values in tests. Proxy
+# Basic credentials are taken only from an explicitly configured per-scheme
+# pair or userinfo in an explicit proxy URL; no keychain or OS credential store
+# is read. An invalid selected proxy is a terminal, redacted configuration
+# error, never a silent direct fallback.
 reqwest = { version = "0.12.28", default-features = false, features = [
     "blocking",
     "rustls-tls-webpki-roots",
@@ -31,8 +45,26 @@ sha2 = "0.10.9"
 thiserror = "2.0.21"
 url = "2.5.9"
 
+# Test-only TLS fixtures for the loopback proxy/CONNECT integration test.
+# `rcgen` mints an ephemeral CA and leaf certificates at test time; `rustls`
+# serves them. Both use the ring provider already selected by reqwest, so no
+# extra crypto backend is compiled in. These are dev-dependencies only and
+# never affect a production build.
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
+rustls = { version = "0.23.49", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+] }
+
 # Secure private-key handling is macOS-only. Keeping these target-specific
-# avoids claiming or requiring it on other platforms.
+# avoids claiming or requiring it on other platforms. The same platform split
+# carries the narrow native proxy readers; no other OS dependency is added.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2.191"
 rand_core = { version = "0.6.4", features = ["getrandom"] }
+system-configuration = "0.7"
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"

@@ -148,6 +148,21 @@ impl fmt::Display for TransportFailure {
 
 impl StdError for TransportFailure {}
 
+/// A failure while constructing the real transport.
+///
+/// A selected proxy that cannot be parsed is a terminal configuration error,
+/// not an availability failure: the client is never built with a silent direct
+/// fallback. The message is deliberately generic and never contains a proxy
+/// URL, host, username, password, or origin.
+#[derive(Debug, Error)]
+pub enum TransportSetupError {
+    #[error("proxy configuration is invalid")]
+    Proxy,
+
+    #[error(transparent)]
+    Transport(#[from] TransportFailure),
+}
+
 /// A single-hop HTTP client.
 ///
 /// Implementations must not follow redirects. [`ReqwestTransport`] creates a
@@ -161,27 +176,101 @@ pub trait HttpTransport {
 /// The real blocking HTTPS transport.
 ///
 /// Uses the project's established `reqwest` dependency, configured without
-/// automatic redirects, without compression, without ambient proxies, with
-/// HTTPS-only enforcement, and with the configured connect and request
-/// timeouts.
+/// automatic redirects and without compression, with HTTPS-only enforcement,
+/// and with the configured connect and request timeouts. Proxy selection is the
+/// narrow resolver in [`crate::proxy`]: standard proxy environment variables
+/// first, then the native macOS/Windows setting for each scheme, with
+/// `NO_PROXY` always directing. Both environment and platform values are fed to
+/// reqwest's own `Proxy`/`NoProxy` handling, so Basic credentials in a
+/// configured value become proxy `CONNECT` authentication, never an origin
+/// `Authorization` header. Only an explicitly supplied value can carry a
+/// credential; no keychain or OS secret store is read.
 pub struct ReqwestTransport {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestTransport {
-    pub fn new(config: &TransportConfig) -> Result<Self, TransportFailure> {
-        let client = reqwest::blocking::Client::builder()
+    pub fn new(config: &TransportConfig) -> Result<Self, TransportSetupError> {
+        Self::build(config, None, crate::proxy::discover_platform_settings())
+    }
+
+    /// Test-only constructor that adds an extra trust anchor on top of the
+    /// production webpki roots, injects native-shaped platform settings, and
+    /// denies every DNS name so a direct connection cannot leave loopback.
+    ///
+    /// Production [`ReqwestTransport::new`] is unchanged: it always validates
+    /// against the built-in roots and never disables certificate or hostname
+    /// checks. The loopback proxy integration test needs its ephemeral test CA
+    /// to be trusted and needs to feed the same resolver that production feeds
+    /// from the platform. The DNS denials are test-only and make a proxy
+    /// regression fail closed instead of reaching a public host. This
+    /// constructor is not compiled outside tests.
+    #[cfg(test)]
+    pub(crate) fn new_with_extra_root_and_platform(
+        config: &TransportConfig,
+        root_der: &[u8],
+        platform: crate::proxy::PlatformProxySettings,
+    ) -> Result<Self, TransportSetupError> {
+        let root = reqwest::Certificate::from_der(root_der).map_err(reqwest_failure)?;
+        let builder = Self::builder(config, Some(root), platform)?;
+        // Deny every DNS name in tests, independent of the selected proxy or
+        // route. The proxy host and the direct fixture probe are IP literals,
+        // so they never use DNS; a fixed hostname that bypasses the proxy fails
+        // closed instead of reaching a public address.
+        let builder = builder.dns_resolver(std::sync::Arc::new(DenyAllDns));
+        let client = builder.build().map_err(reqwest_failure)?;
+        Ok(Self { client })
+    }
+
+    fn builder(
+        config: &TransportConfig,
+        extra_root: Option<reqwest::Certificate>,
+        platform: crate::proxy::PlatformProxySettings,
+    ) -> Result<reqwest::blocking::ClientBuilder, TransportSetupError> {
+        let resolved = crate::proxy::resolve_proxy(platform);
+        let mut builder = reqwest::blocking::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .https_only(true)
-            // Do not inherit `http_proxy`/`https_proxy` or their credentials.
-            // Requests go directly to the allowlisted HTTPS host; redirects are
-            // handled manually above and never carry proxy or auth headers.
+            // Disable reqwest's own automatic system-proxy work: the resolver
+            // below is the single source of truth for environment and platform
+            // settings, and every redirect hop remains a fresh request built
+            // by this module.
             .no_proxy()
             .connect_timeout(config.connect_timeout)
-            .timeout(config.request_timeout)
+            .timeout(config.request_timeout);
+        if let Some(root) = extra_root {
+            builder = builder.add_root_certificate(root);
+        }
+        crate::proxy::apply_proxies(builder, &resolved)
+    }
+
+    fn build(
+        config: &TransportConfig,
+        extra_root: Option<reqwest::Certificate>,
+        platform: crate::proxy::PlatformProxySettings,
+    ) -> Result<Self, TransportSetupError> {
+        let client = Self::builder(config, extra_root, platform)?
             .build()
             .map_err(reqwest_failure)?;
         Ok(Self { client })
+    }
+}
+
+/// Test-only resolver that refuses every DNS name.
+///
+/// The loopback proxy and the direct fixture probe are IP literals, so they do
+/// not use DNS. Any fixed hostname that bypasses the proxy fails before a
+/// public address can be used.
+#[cfg(test)]
+#[derive(Debug)]
+struct DenyAllDns;
+
+#[cfg(test)]
+impl reqwest::dns::Resolve for DenyAllDns {
+    fn resolve(&self, _name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let error: Box<dyn StdError + Send + Sync> =
+            Box::new(io::Error::other("test DNS disabled"));
+        Box::pin(std::future::ready(Err(error)))
     }
 }
 

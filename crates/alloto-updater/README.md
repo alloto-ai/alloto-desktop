@@ -38,10 +38,37 @@ workflow, or CI, and it never installs or activates a release.
   `github.com`, `objects.githubusercontent.com`, or
   `release-assets.githubusercontent.com`.
 - HTTP is a small injectable `HttpTransport` trait. The real `ReqwestTransport`
-  uses the project's established `reqwest` client with automatic redirects,
-  compression, and ambient proxies disabled, so no environment proxy or CONNECT
-  credentials are inherited. It still sends only the inert per-hop headers.
-  Inert tests script every response and never open a socket.
+  uses the project's established `reqwest` client with automatic redirects and
+  compression disabled and HTTPS-only enforcement. Proxy selection is a narrow
+  resolver in `src/proxy.rs`: `HTTP_PROXY`/`HTTPS_PROXY`, then `ALL_PROXY`, then
+  the native value for that scheme, with `NO_PROXY` always directing. In a
+  CGI-like process `HTTP_PROXY` is ignored, including lowercase `http_proxy`
+  on Windows because those names alias. On Unix, lowercase `http_proxy` still
+  applies; `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and native settings are
+  unaffected. macOS reads the `SystemConfiguration` HTTP/HTTPS values
+  plus the manual `ExceptionsList` and `ExcludeSimpleHostnames` through
+  `system-configuration`; Windows reads the Internet Settings registry through
+  `windows-registry` and splits the per-protocol `ProxyServer` form (for
+  example `http=proxy:80;https=secure:443`) so HTTPS uses its own entry. A
+  simple `host:port` value applies to both schemes.
+- Native bypass rules keep platform semantics rather than reqwest's environment
+  suffix matching: `*` bypasses all, `*.example.com` matches subdomains but not
+  the apex, an exact `example.com` matches only that host and not its
+  subdomains, `<local>` matches simple hostnames, and IPv4 prefixes such as
+  `192.168.*` are supported. Windows `ProxyOverride` and macOS
+  `ExceptionsList` feed this matcher; an environment `NO_PROXY` overrides it.
+- An invalid or unsupported selected proxy (for example a malformed URL or a
+  SOCKS scheme) is a terminal, redacted configuration error; the client is
+  never built with a silent direct fallback. Proxy credentials are a
+  separate username/password pair for that selected scheme, or userinfo in an
+  explicit proxy URL. They are never mixed between HTTP/HTTPS and never sent to
+  an origin. Each request and each redirect hop is rebuilt with only the inert
+  `Accept`/`User-Agent` origin headers, so `Proxy-Authorization` travels only on
+  the proxy `CONNECT`. Inert tests script every response and never open a
+  socket; a separate loopback-only integration test runs the real client
+  through a local `CONNECT` proxy to local TLS origins with a deny-all DNS
+  resolver, including injected native-shaped system settings and separate
+  credentials.
 - This trial transport buffers whole bodies in memory under a separate
   `TRIAL_MAX_IN_MEMORY_BYTES` budget of **128 MiB**, independent of the 4 GiB
   signed-wire maximum. An artifact larger than the budget is rejected as a
@@ -132,7 +159,7 @@ metadata alone. Catalog and artifact inputs are opened nonblocking and must be
 regular files. The bytes read and the final length on that same handle must
 both match its initially verified length.
 
-The seed is not passphrase-encrypted. Keep it in an owner-only directory and
+The seed is not examplephrase-encrypted. Keep it in an owner-only directory and
 back it up offline. On non-macOS there is no claimed key-file support; commands
 fail closed. No test or CI path generates a production key or reads a real
 secret.
@@ -163,14 +190,55 @@ Known limitations of this trial slice:
   implemented.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
-- The real `ReqwestTransport` and its `.no_proxy()`/HTTPS behavior are compiled
-  but not proven against a live host or proxy environment. All tests inject an
-  inert transport, as the wire contract requires; real HTTPS proof is pending.
+- The real `ReqwestTransport` proxy and TLS behavior is proven only against a
+  local loopback `CONNECT` proxy with an ephemeral test CA. The tests cover the
+  environment proxy path, a simulated native system proxy (including a full
+  catalog-and-artifact download), `NO_PROXY` from both environment and the
+  platform-shaped value, proxy authentication on `CONNECT` only, separate
+  HTTP/HTTPS credential pairs, environment precedence, CGI scoping, an invalid
+  proxy's redacted error, native bypass exact/wildcard semantics, and a
+  redirect to a distinct allowlisted TLS origin. A test-only deny-all DNS
+  resolver makes a proxy regression fail closed instead of reaching any public
+  hostname. They never read a live production host, a real proxy, or the
+  machine's actual macOS/Windows settings; discovery is exercised through the
+  same resolver by injecting the native-shaped value. Production TLS validation
+  is never disabled; the test CA is an additional trust anchor, not a
+  replacement.
+- Native discovery is intentionally narrow. macOS reads the HTTP/HTTPS
+  enable/host/port, the manual `ExceptionsList`, and `ExcludeSimpleHostnames`
+  from the `SystemConfiguration` proxy dictionary. Windows reads `ProxyEnable`,
+  `ProxyServer` (including the per-protocol form for HTTP/HTTPS), and
+  `ProxyOverride`; other per-protocol entries are ignored. Platform bypass
+  entries use exact-host, `*.` subdomain-only, `<local>`, and IPv4-prefix
+  semantics; entry forms outside that scope are not modeled. PAC/WPAD
+  auto-configuration, SOCKS, integrated authentication, and any separately
+  stored OS proxy credential are not read.
+- Proxy Basic credentials are honored only as an explicitly supplied
+  per-scheme username/password pair (for example a future app
+  configuration or the test seam) or as userinfo in an explicit proxy URL (for
+  example `HTTPS_PROXY=http://user:example@proxy:port`). The
+  pinned macOS `SystemConfiguration` schema exposes no proxy username/password
+  fields, and the Windows Internet Settings registry exposes none either; a
+  credential stored only in Keychain, Credential Manager, or another OS secret
+  store is not available to this transport. No separate credential prompt,
+  keychain lookup, or secret-store enumeration is performed. Those native
+  credential sources remain unverified.
 - No scheduler, no automatic check, no installer, no privilege elevation, and
   no release activation. Calling `check_and_download_update` is an explicit
   caller action.
 - The acceptance callback is the caller's durable storage boundary. This crate
   never writes a catalog identity or artifact to disk.
+
+## Reuse for future HTTP calls
+
+The proxy, TLS, timeout, and inert-header policy is owned by
+`ReqwestTransport`. A future call such as the UI contract's `GET /v1/models`
+must reuse this transport (or the same client construction) rather than create
+an independent `reqwest::Client`, so it inherits the same macOS/Windows and
+environment proxy handling, `NO_PROXY`, HTTPS-only enforcement, and per-request
+headers. That endpoint is not implemented by this slice; D1 owns its request
+and response contract, and any request-specific credential is its caller's
+responsibility.
 
 ## Trial workspace and integration after D1
 
