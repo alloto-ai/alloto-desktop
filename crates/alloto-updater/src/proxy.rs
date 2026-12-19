@@ -14,7 +14,8 @@
 
 use std::sync::Arc;
 
-use reqwest::{NoProxy, Proxy};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use reqwest::{NoProxy, Proxy, header::HeaderValue};
 
 use crate::transport::TransportSetupError;
 
@@ -127,20 +128,20 @@ pub(crate) fn discover_platform_settings() -> PlatformProxySettings {
 /// Precedence is environment-first: `HTTP_PROXY`/`HTTPS_PROXY`, then
 /// `ALL_PROXY`, then the platform value for that scheme. `NO_PROXY` (either
 /// case) wins over the platform bypass list. In a CGI-like process
-/// (`REQUEST_METHOD` set) only the unsafe uppercase `HTTP_PROXY` is ignored;
-/// lowercase `http_proxy`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and native
-/// settings still apply.
+/// (`REQUEST_METHOD` set), ignore `HTTP_PROXY` and its case aliases on Windows.
+/// On case-sensitive platforms lowercase `http_proxy` still applies, and
+/// `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and native settings are unaffected.
 pub(crate) fn resolve_proxy(platform: PlatformProxySettings) -> ResolvedProxy {
     let is_cgi = std::env::var_os("REQUEST_METHOD").is_some();
     let all = first_env(&["ALL_PROXY", "all_proxy"]);
-    let http_upper = if is_cgi {
-        None
+    let http = if !is_cgi {
+        first_env(&["HTTP_PROXY", "http_proxy"])
+    } else if !cfg!(windows) {
+        first_env(&["http_proxy"])
     } else {
-        first_env(&["HTTP_PROXY"])
-    };
-    let http = http_upper
-        .or_else(|| first_env(&["http_proxy"]))
-        .or_else(|| all.clone());
+        None
+    }
+    .or_else(|| all.clone());
     let https = first_env(&["HTTPS_PROXY", "https_proxy"]).or(all);
     let no_proxy = first_env(&["NO_PROXY", "no_proxy"]);
 
@@ -164,9 +165,8 @@ fn first_env(names: &[&str]) -> Option<String> {
 /// Callers must disable reqwest's own automatic system-proxy work first; this
 /// resolver is then the single source of truth. Any selected proxy that cannot
 /// be parsed is a terminal, redacted configuration error: the client is never
-/// built with a silent direct fallback. Proxy URLs use reqwest's own parser, so
-/// userinfo becomes proxy `CONNECT` authentication and never an origin
-/// `Authorization` header.
+/// built with a silent direct fallback. URL userinfo and explicit credential
+/// pairs become proxy `CONNECT` authentication, never origin `Authorization`.
 pub(crate) fn apply_proxies(
     mut builder: reqwest::blocking::ClientBuilder,
     resolved: &ResolvedProxy,
@@ -201,7 +201,6 @@ fn build_proxy(
 
     let mut proxy = if let Some(bypass) = native_bypass {
         let bypass = Arc::clone(bypass);
-        let url = url.clone();
         Proxy::custom(move |destination| {
             if destination.scheme() != scheme {
                 return None;
@@ -213,9 +212,9 @@ fn build_proxy(
             Some(url.clone())
         })
     } else if scheme == "http" {
-        Proxy::http(url.clone()).map_err(|_| TransportSetupError::Proxy)?
+        Proxy::http(url).map_err(|_| TransportSetupError::Proxy)?
     } else {
-        Proxy::https(url.clone()).map_err(|_| TransportSetupError::Proxy)?
+        Proxy::https(url).map_err(|_| TransportSetupError::Proxy)?
     };
 
     if let Some(no_proxy) = env_no_proxy {
@@ -223,7 +222,14 @@ fn build_proxy(
     }
 
     if let Some(username) = &config.username {
-        proxy = proxy.basic_auth(username, config.password.as_deref().unwrap_or(""));
+        // Plain reqwest rules round-trip basic_auth through URL userinfo, which
+        // decodes literal percent escapes in explicitly supplied credentials.
+        let password = config.password.as_deref().unwrap_or("");
+        let encoded = STANDARD.encode(format!("{username}:{password}"));
+        let mut auth = HeaderValue::from_str(&format!("Basic {encoded}"))
+            .map_err(|_| TransportSetupError::Proxy)?;
+        auth.set_sensitive(true);
+        proxy = proxy.custom_http_auth(auth);
     }
 
     Ok(proxy)
@@ -240,13 +246,19 @@ fn parse_proxy_url(value: &str) -> Result<reqwest::Url, TransportSetupError> {
         format!("http://{value}")
     };
     let url = reqwest::Url::parse(&candidate).map_err(|_| TransportSetupError::Proxy)?;
-    match url.scheme() {
-        "http" | "https" => Ok(url),
-        // SOCKS and other schemes are not part of this scoped proxy policy;
-        // reject them as a configuration error instead of trying them as an
-        // HTTP proxy or silently going direct.
-        _ => Err(TransportSetupError::Proxy),
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(TransportSetupError::Proxy);
     }
+    // Both reqwest rule types hand the serialized URL to hyper-util's URI
+    // parser, which otherwise silently drops a rule it cannot parse.
+    let uri: http::Uri = url
+        .as_str()
+        .parse()
+        .map_err(|_| TransportSetupError::Proxy)?;
+    if uri.host().is_none_or(str::is_empty) {
+        return Err(TransportSetupError::Proxy);
+    }
+    Ok(url)
 }
 
 /// Native bypass-list rules with platform semantics, not reqwest's environment

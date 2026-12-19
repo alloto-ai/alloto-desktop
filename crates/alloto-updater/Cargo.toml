@@ -16,6 +16,8 @@ description = "Signed update-catalog verification and artifact selection for All
 [dependencies]
 base64 = "0.22.1"
 ed25519-dalek = "2.2.0"
+# Use the same URI parser as reqwest's proxy matcher to validate selected URLs.
+http = "1"
 # Decode only an explicitly supplied native proxy userinfo pair before placing
 # it in the separate credential fields; no secret store is read.
 percent-encoding = "2.3.2"

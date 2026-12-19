@@ -212,9 +212,10 @@ alphanumeric, with no `..`.
   none are forwarded on redirects. Each redirect request is rebuilt from the
   new URL; response headers are never reused.
 - The real client uses a narrow resolver: `HTTP_PROXY`/`HTTPS_PROXY`, then
-  `ALL_PROXY`, then the native value for that scheme. In a CGI-like process only
-  the unsafe uppercase `HTTP_PROXY` is ignored; `HTTPS_PROXY`, lowercase
-  `http_proxy`, `ALL_PROXY`, `NO_PROXY`, and native settings still apply. macOS
+  `ALL_PROXY`, then the native value for that scheme. In a CGI-like process
+  `HTTP_PROXY` is ignored, including its lowercase alias on Windows. On Unix,
+  lowercase `http_proxy` still applies; `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`,
+  and native settings are unaffected. macOS
   reads the `SystemConfiguration` HTTP/HTTPS values plus `ExceptionsList` and
   `ExcludeSimpleHostnames`; Windows reads the Internet Settings registry and
   splits a per-protocol `ProxyServer` value (for example

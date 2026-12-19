@@ -42,9 +42,10 @@ workflow, or CI, and it never installs or activates a release.
   compression disabled and HTTPS-only enforcement. Proxy selection is a narrow
   resolver in `src/proxy.rs`: `HTTP_PROXY`/`HTTPS_PROXY`, then `ALL_PROXY`, then
   the native value for that scheme, with `NO_PROXY` always directing. In a
-  CGI-like process only the unsafe uppercase `HTTP_PROXY` is ignored;
-  `HTTPS_PROXY`, lowercase `http_proxy`, `ALL_PROXY`, `NO_PROXY`, and native
-  settings still apply. macOS reads the `SystemConfiguration` HTTP/HTTPS values
+  CGI-like process `HTTP_PROXY` is ignored, including lowercase `http_proxy`
+  on Windows because those names alias. On Unix, lowercase `http_proxy` still
+  applies; `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and native settings are
+  unaffected. macOS reads the `SystemConfiguration` HTTP/HTTPS values
   plus the manual `ExceptionsList` and `ExcludeSimpleHostnames` through
   `system-configuration`; Windows reads the Internet Settings registry through
   `windows-registry` and splits the per-protocol `ProxyServer` form (for

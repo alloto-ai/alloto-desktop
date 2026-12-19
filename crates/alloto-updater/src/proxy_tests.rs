@@ -76,6 +76,9 @@ const SENTINEL: &str = "ALLOTO_PROXY_TEST_CHILD_OK";
 
 const SYNTHETIC_USER: &str = "alloto-proxy-test";
 const SYNTHETIC_PASS: &str = "loopback-test-credential";
+const LITERAL_USER: &str = "user%2F";
+const LITERAL_PASS: &str = "pass%40";
+const LITERAL_AUTH: &str = "Basic dXNlciUyRjpwYXNzJTQw";
 const SYNTHETIC_HTTP_USER: &str = "alloto-proxy-http";
 const SYNTHETIC_HTTP_PASS: &str = "{{SECRET_jcx6v2e4pdlmhwrw76tgosxra}}";
 
@@ -105,6 +108,7 @@ enum Scenario {
     ProxyUsed,
     Tunnel,
     Redirect,
+    ExplicitRedirect { native_bypass: bool },
     NoProxy,
     SystemProxy,
     SystemNoProxy,
@@ -114,6 +118,7 @@ enum Scenario {
     EnvSeparateAuth,
     CgiHttps,
     CgiNative,
+    InvalidProxy,
     DirectDenied,
 }
 
@@ -123,6 +128,12 @@ impl Scenario {
             Self::ProxyUsed => "proxy-used",
             Self::Tunnel => "tunnel",
             Self::Redirect => "redirect",
+            Self::ExplicitRedirect {
+                native_bypass: false,
+            } => "explicit-redirect",
+            Self::ExplicitRedirect {
+                native_bypass: true,
+            } => "native-bypass-redirect",
             Self::NoProxy => "no-proxy",
             Self::SystemProxy => "system-proxy",
             Self::SystemNoProxy => "system-no-proxy",
@@ -132,6 +143,7 @@ impl Scenario {
             Self::EnvSeparateAuth => "env-separate-auth",
             Self::CgiHttps => "cgi-https",
             Self::CgiNative => "cgi-native",
+            Self::InvalidProxy => "invalid-proxy",
             Self::DirectDenied => "direct-denied",
         }
     }
@@ -141,6 +153,12 @@ impl Scenario {
             "proxy-used" => Some(Self::ProxyUsed),
             "tunnel" => Some(Self::Tunnel),
             "redirect" => Some(Self::Redirect),
+            "explicit-redirect" => Some(Self::ExplicitRedirect {
+                native_bypass: false,
+            }),
+            "native-bypass-redirect" => Some(Self::ExplicitRedirect {
+                native_bypass: true,
+            }),
             "no-proxy" => Some(Self::NoProxy),
             "system-proxy" => Some(Self::SystemProxy),
             "system-no-proxy" => Some(Self::SystemNoProxy),
@@ -150,12 +168,15 @@ impl Scenario {
             "env-separate-auth" => Some(Self::EnvSeparateAuth),
             "cgi-https" => Some(Self::CgiHttps),
             "cgi-native" => Some(Self::CgiNative),
+            "invalid-proxy" => Some(Self::InvalidProxy),
             "direct-denied" => Some(Self::DirectDenied),
             _ => None,
         }
     }
 
     fn needs_proxy_auth(self) -> bool {
+        // ExplicitRedirect checks the recorded header after serving the redirect,
+        // so an auth mismatch fails at the byte-for-byte assertion, not at 407.
         matches!(
             self,
             Self::Tunnel
@@ -333,13 +354,16 @@ impl World {
         let records = Arc::new(Mutex::new(Records::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let handlers = Arc::new(Mutex::new(Vec::new()));
-        let expected_auth = format!(
-            "Basic {}",
-            STANDARD.encode(format!("{SYNTHETIC_USER}:{SYNTHETIC_PASS}"))
-        );
+        let expected_auth = match scenario {
+            Scenario::ExplicitRedirect { .. } => LITERAL_AUTH.to_owned(),
+            _ => format!(
+                "Basic {}",
+                STANDARD.encode(format!("{SYNTHETIC_USER}:{SYNTHETIC_PASS}"))
+            ),
+        };
 
         let dl_role = match scenario {
-            Scenario::Redirect => OriginRole::NotFound,
+            Scenario::Redirect | Scenario::ExplicitRedirect { .. } => OriginRole::NotFound,
             _ => OriginRole::CatalogAndArtifact,
         };
 
@@ -461,7 +485,7 @@ impl World {
                     return Err("artifact was not requested over the tunnel".into());
                 }
             }
-            Scenario::Redirect => {
+            Scenario::Redirect | Scenario::ExplicitRedirect { .. } => {
                 require_connect(&records.connects, "github.com:443")?;
                 require_connect(&records.connects, "objects.githubusercontent.com:443")?;
                 require_connect(&records.connects, "dl.alloto.ai:443")?;
@@ -580,6 +604,7 @@ impl World {
                     return Err("a direct connection reached a fixture origin".into());
                 }
             }
+            Scenario::InvalidProxy => unreachable!("setup-only scenario has no servers"),
         }
 
         Ok(())
@@ -942,30 +967,24 @@ fn simulated_native_system_proxy_download_and_bypass() {
 }
 
 #[test]
+fn plain_proxy_preserves_explicit_auth_across_https_redirects() {
+    run_scenario(Scenario::ExplicitRedirect {
+        native_bypass: false,
+    })
+    .unwrap();
+}
+
+#[test]
+fn native_bypass_proxy_preserves_explicit_auth_across_https_redirects() {
+    run_scenario(Scenario::ExplicitRedirect {
+        native_bypass: true,
+    })
+    .unwrap();
+}
+
+#[test]
 fn invalid_injected_proxy_is_a_redacted_setup_error() {
-    let material = CertMaterial::generate();
-    let platform = PlatformProxySettings {
-        https: Some(ProxyEndpoint {
-            url: "http://[invalid".to_owned(),
-            username: Some("user-name".to_owned()),
-            password: Some("secret-pass".to_owned()),
-        }),
-        ..PlatformProxySettings::default()
-    };
-
-    let error = ReqwestTransport::new_with_extra_root_and_platform(
-        &TransportConfig::default(),
-        material.ca_der.as_ref(),
-        platform,
-    )
-    .err()
-    .expect("an invalid injected proxy must fail");
-    assert_eq!(error.to_string(), "proxy configuration is invalid");
-
-    let debug = format!("{error:?}");
-    assert!(!debug.contains("invalid"));
-    assert!(!debug.contains("user-name"));
-    assert!(!debug.contains("secret-pass"));
+    run_scenario(Scenario::InvalidProxy).unwrap();
 }
 
 #[test]
@@ -983,9 +1002,6 @@ fn child_harness() {
 
 fn run_scenario(scenario: Scenario) -> Result<(), String> {
     let material = CertMaterial::generate();
-    let mut world = World::start(scenario, &material)
-        .map_err(|error| format!("could not start loopback servers: {error}"))?;
-
     let mut command =
         Command::new(env::current_exe().map_err(|error| format!("current_exe: {error}"))?);
     command
@@ -999,6 +1015,12 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
     command.env(CHILD_ENV, "1");
     command.env(SCENARIO_ENV, scenario.as_str());
     command.env(CA_ENV, STANDARD.encode(material.ca_der.as_ref()));
+    if scenario == Scenario::InvalidProxy {
+        return assert_child_success(spawn_and_wait(command)?);
+    }
+
+    let mut world = World::start(scenario, &material)
+        .map_err(|error| format!("could not start loopback servers: {error}"))?;
     command.env(DIRECT_PORT_ENV, world.direct_port.to_string());
     command.env(PROXY_PORT_ENV, world.proxy_addr.port().to_string());
 
@@ -1024,7 +1046,7 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
         }
         // No proxy environment at all: the child injects the native-shaped
         // platform value that the production resolver consumes.
-        Scenario::SystemProxy | Scenario::SystemNoProxy => {}
+        Scenario::SystemProxy | Scenario::SystemNoProxy | Scenario::ExplicitRedirect { .. } => {}
         // An environment NO_PROXY must bypass an injected platform proxy.
         Scenario::SystemEnvNoProxy => {
             command.env("NO_PROXY", "127.0.0.1");
@@ -1048,26 +1070,31 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
             );
             command.env("HTTPS_PROXY", &proxy_url);
         }
-        // In a CGI-like process only uppercase HTTP_PROXY is unsafe; lowercase
-        // http_proxy and HTTPS_PROXY must still be honored.
+        // Use just one HTTP_PROXY spelling on Windows: the two names alias.
         Scenario::CgiHttps => {
             command.env("REQUEST_METHOD", "GET");
             command.env("HTTP_PROXY", "http://127.0.0.1:1");
+            #[cfg(not(windows))]
             command.env("http_proxy", "http://127.0.0.1:2");
             command.env("HTTPS_PROXY", &proxy_url);
         }
         // Native settings must still apply in a CGI-like process.
         Scenario::CgiNative => {
             command.env("REQUEST_METHOD", "GET");
+            command.env("HTTP_PROXY", "http://127.0.0.1:1");
         }
         // No proxy: the test DNS resolver must deny the fixed host.
         Scenario::DirectDenied => {}
+        Scenario::InvalidProxy => unreachable!("setup-only scenario has no servers"),
     }
 
     let output = spawn_and_wait(command);
     world.stop();
-    let output = output?;
+    assert_child_success(output?)?;
+    world.assert_observations(scenario)
+}
 
+fn assert_child_success(output: Output) -> Result<(), String> {
     if !output.status.success() {
         return Err(format!(
             "child exited with {}\nstdout:\n{}\nstderr:\n{}",
@@ -1084,7 +1111,7 @@ fn run_scenario(scenario: Scenario) -> Result<(), String> {
         ));
     }
 
-    world.assert_observations(scenario)
+    Ok(())
 }
 
 fn spawn_and_wait(mut command: Command) -> Result<Output, String> {
@@ -1122,6 +1149,9 @@ fn child_run(scenario: Scenario) -> Result<(), String> {
         request_timeout: Duration::from_secs(10),
         user_agent: "alloto-updater-proxy-test".to_owned(),
     };
+    if scenario == Scenario::InvalidProxy {
+        return check_invalid_proxy_setup(&config, &ca);
+    }
 
     let proxy_port: u16 = env::var(PROXY_PORT_ENV)
         .map_err(|_| "missing proxy port".to_owned())?
@@ -1154,10 +1184,13 @@ fn child_run(scenario: Scenario) -> Result<(), String> {
             probe(&transport, &format!("https://{SYSTEM_HOST}/probe"))?;
         }
         Scenario::Tunnel => check_fixture_update(&transport, &config)?,
-        Scenario::Redirect => check_fixture_redirect(&transport, &config)?,
+        Scenario::Redirect | Scenario::ExplicitRedirect { .. } => {
+            check_fixture_redirect(&transport, &config)?;
+        }
         Scenario::DirectDenied => {
             probe_denied(&transport, "https://dl.alloto.ai/desktop/latest.json")?;
         }
+        Scenario::InvalidProxy => unreachable!("setup-only scenario makes no requests"),
     }
 
     Ok(())
@@ -1170,17 +1203,22 @@ fn assert_cgi_resolution(
     let resolved = crate::proxy::resolve_proxy(platform.clone());
     match scenario {
         Scenario::CgiHttps => {
-            let http = resolved
-                .http
-                .ok_or_else(|| "CGI lowercase http_proxy was not honored".to_owned())?;
-            if !http.url.contains("127.0.0.1:2") {
-                return Err("CGI uppercase HTTP_PROXY was not ignored".to_owned());
+            #[cfg(windows)]
+            if resolved.http.is_some() {
+                return Err("CGI HTTP_PROXY was read through a Windows case alias".to_owned());
+            }
+            #[cfg(not(windows))]
+            if resolved.http.as_ref().map(|http| http.url.as_str()) != Some("http://127.0.0.1:2") {
+                return Err("CGI did not select lowercase http_proxy over uppercase".to_owned());
             }
             if resolved.https.is_none() {
                 return Err("CGI HTTPS_PROXY was not honored".to_owned());
             }
         }
         Scenario::CgiNative => {
+            if resolved.http != platform.http || resolved.http.is_none() {
+                return Err("CGI native HTTP proxy was not honored".to_owned());
+            }
             let https = resolved
                 .https
                 .ok_or_else(|| "CGI native HTTPS proxy was not honored".to_owned())?;
@@ -1189,6 +1227,31 @@ fn assert_cgi_resolution(
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn check_invalid_proxy_setup(config: &TransportConfig, ca: &[u8]) -> Result<(), String> {
+    for url in ["http://[invalid", "http://invalid`host:8080"] {
+        for no_proxy in [None, Some("example.invalid".to_owned())] {
+            let platform = PlatformProxySettings {
+                https: Some(ProxyEndpoint {
+                    url: url.to_owned(),
+                    username: Some("user-name".to_owned()),
+                    password: Some("secret-pass".to_owned()),
+                }),
+                no_proxy,
+                ..PlatformProxySettings::default()
+            };
+            let err = ReqwestTransport::new_with_extra_root_and_platform(config, ca, platform)
+                .err()
+                .ok_or_else(|| "an invalid injected proxy did not fail setup".to_owned())?;
+            assert_eq!(err.to_string(), "proxy configuration is invalid");
+            let debug = format!("{err:?}");
+            assert!(!debug.contains("invalid"));
+            assert!(!debug.contains("user-name"));
+            assert!(!debug.contains("secret-pass"));
+        }
     }
     Ok(())
 }
@@ -1215,6 +1278,11 @@ fn proxy_endpoint(port: u16, username: &str, password: &str) -> ProxyEndpoint {
 fn platform_settings(scenario: Scenario, proxy_port: u16) -> PlatformProxySettings {
     let https = proxy_endpoint(proxy_port, SYNTHETIC_USER, SYNTHETIC_PASS);
     match scenario {
+        Scenario::ExplicitRedirect { native_bypass } => PlatformProxySettings {
+            https: Some(proxy_endpoint(proxy_port, LITERAL_USER, LITERAL_PASS)),
+            no_proxy: native_bypass.then(|| "example.invalid".to_owned()),
+            ..PlatformProxySettings::default()
+        },
         Scenario::SystemProxy => PlatformProxySettings {
             // A separate HTTP pair proves credentials are not mixed between
             // schemes; the transport only makes HTTPS requests.
@@ -1249,7 +1317,11 @@ fn platform_settings(scenario: Scenario, proxy_port: u16) -> PlatformProxySettin
             no_proxy: Some("example.invalid".to_owned()),
         },
         Scenario::CgiNative => PlatformProxySettings {
-            http: None,
+            http: Some(proxy_endpoint(
+                proxy_port,
+                SYNTHETIC_HTTP_USER,
+                SYNTHETIC_HTTP_PASS,
+            )),
             https: Some(https),
             no_proxy: Some("example.invalid".to_owned()),
         },
