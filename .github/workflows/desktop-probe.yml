@@ -222,10 +222,10 @@ jobs:
           }
 
       # The ready marker gates when to capture; the PNG validator then proves the
-      # window actually painted. A marker alone is never accepted. The wait is
-      # bounded, stops as soon as the app exits, and on a miss records the exit
-      # state, both output streams, and console/display evidence so a launch
-      # failure is diagnosable instead of only "timed out".
+      # window actually painted. A marker alone is never accepted. Only the Intel
+      # trial gets the longer bounded readiness wait; the proven Apple path keeps
+      # its original timing. A failure reports only this process's state/exit,
+      # the probe's own streams, and capture dimensions.
       - name: Capture and validate the desktop (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -235,50 +235,25 @@ jobs:
           shot="$RUNNER_TEMP/alloto-probe-${{ inputs.os }}.png"
           out_log="$RUNNER_TEMP/alloto-probe.out.log"
           err_log="$RUNNER_TEMP/alloto-probe.err.log"
-          diag="$RUNNER_TEMP/alloto-probe-diagnostics.log"
-          # The hold is only a shutdown backstop: keep it comfortably past the
-          # readiness wait so a marker observed late still leaves the window
-          # alive for the capture, and the script itself bounds every failure.
-          hold_seconds=120
-          wait_seconds=75
-
-          dump_diagnostics() {
-            {
-              echo "probe diagnostics on ${{ inputs.os }}"
-              echo "marker=$marker present=$([ -f "$marker" ] && echo yes || echo no)"
-              echo "out_log_bytes=$(wc -c <"$out_log" 2>/dev/null || echo missing)"
-              echo "err_log_bytes=$(wc -c <"$err_log" 2>/dev/null || echo missing)"
-              echo "--- stdout ---"
-              cat "$out_log" 2>/dev/null || true
-              echo "--- stderr ---"
-              cat "$err_log" 2>/dev/null || true
-              echo "--- process table ---"
-              # shellcheck disable=SC2009 # explicit ps fields are more useful than pgrep here
-              ps -axo pid,ppid,stat,etime,command | grep -F 'alloto-desktop' | grep -v grep || true
-              echo "--- console session ---"
-              echo "console_owner=$(stat -f '%Su' /dev/console 2>/dev/null || echo unknown)"
-              echo "launchd_manager=$(launchctl managername 2>/dev/null || echo unknown)"
-              who 2>/dev/null || true
-              echo "--- macOS/display ---"
-              sw_vers 2>/dev/null || true
-              uname -m 2>/dev/null || true
-              system_profiler SPDisplaysDataType -detailLevel mini 2>/dev/null | sed -n '1,40p' || true
-              echo "--- screen capture evidence (not uploaded) ---"
-              failure_shot="$RUNNER_TEMP/alloto-probe-failure-screen.png"
-              screencapture -x "$failure_shot" 2>/dev/null || true
-              if [ -f "$failure_shot" ]; then
-                echo "failure_screen_bytes=$(wc -c <"$failure_shot" 2>/dev/null || echo missing)"
-                sips -g pixelWidth -g pixelHeight "$failure_shot" 2>/dev/null || true
-              else
-                echo "failure_screen=unavailable"
-              fi
-            } | tee -a "$diag"
-          }
+          hold_seconds=25
+          wait_seconds=45
+          # macos-26-intel is the only x86_64 macOS trial. Keep the hold longer
+          # than the wait so a marker seen near the boundary still leaves a live
+          # window for the capture.
+          if [ "${RUNNER_ARCH:-}" = "X64" ]; then
+            hold_seconds=120
+            wait_seconds=75
+          fi
 
           "$CARGO_TARGET_DIR/debug/alloto-desktop" \
             --probe-ready-file "$marker" \
             --probe-hold-seconds "$hold_seconds" >"$out_log" 2>"$err_log" &
           app_pid=$!
+          # Cleanup is installed before any other command can fail, so the
+          # probe can never outlive this step. Once a wait reaps the child the
+          # pid is cleared so the trap cannot signal a reused pid.
+          trap 'if [ -n "${app_pid:-}" ]; then kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true; fi' EXIT
+
           marker_seen=0
           app_exit=""
           for _ in $(seq 1 "$wait_seconds"); do
@@ -287,29 +262,34 @@ jobs:
               break
             fi
             if ! kill -0 "$app_pid" 2>/dev/null; then
-              if wait "$app_pid"; then
-                app_exit=0
-              else
-                app_exit=$?
-              fi
+              if wait "$app_pid"; then app_exit=0; else app_exit=$?; fi
+              app_pid=""
               break
             fi
             sleep 1
           done
+          # The loop can end on the same tick the marker appears or the child
+          # exits; recheck both before declaring a timeout.
+          if [ "$marker_seen" -ne 1 ] && [ -f "$marker" ]; then
+            marker_seen=1
+          fi
+          if [ "$marker_seen" -ne 1 ] && [ -z "$app_exit" ] && ! kill -0 "$app_pid" 2>/dev/null; then
+            if wait "$app_pid"; then app_exit=0; else app_exit=$?; fi
+            app_pid=""
+          fi
           if [ "$marker_seen" -ne 1 ]; then
             if [ -z "$app_exit" ]; then
               app_state="running after ${wait_seconds}s"
             else
               app_state="exited before marker"
             fi
-            echo "app_state=$app_state exit_code=${app_exit:-none}" | tee -a "$diag"
-            # Capture evidence while a live app is still in its CI-only hold
-            # window; the hold backstop and the kill below still bound it.
-            dump_diagnostics
-            if [ -z "$app_exit" ]; then
-              kill "$app_pid" 2>/dev/null || true
-              wait "$app_pid" 2>/dev/null || true
-            fi
+            {
+              echo "probe app state=$app_state exit_code=${app_exit:-none}"
+              echo "--- stdout ---"
+              cat "$out_log" 2>/dev/null || true
+              echo "--- stderr ---"
+              cat "$err_log" 2>/dev/null || true
+            } | tee "$RUNNER_TEMP/alloto-probe-diagnostics.log"
             echo "::error::probe marker was not observed on ${{ inputs.os }} within ${wait_seconds}s (frame callback did not run)"
             exit 1
           fi
@@ -318,289 +298,131 @@ jobs:
           screencapture -x "$shot"
           test -s "$shot"
           sips -g pixelWidth -g pixelHeight "$shot"
-          kill "$app_pid" 2>/dev/null || true
-          wait "$app_pid" 2>/dev/null || true
           cat "$marker" "$out_log" "$err_log"
           "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
 
-      # Windows capture prefers the app's own top-level window (Win32
-      # PrintWindow, which also captures an occluded or non-foreground window)
-      # and falls back to the virtual desktop. Every candidate must pass the
-      # same Rust validator; only the one that passes is copied to the upload
-      # path, so this adds a readiness retry without weakening the gate.
+      # x64 keeps the proven virtual-desktop capture unchanged. On the ARM trial
+      # only, a separate short-lived pwsh process discovers the app's own window
+      # and tries PrintWindow; its crash, timeout, or invalid output falls back to
+      # the same CopyFromScreen path. The final PNG always passes the Rust
+      # validator before upload.
       - name: Capture and validate the desktop (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          # Keep a non-zero native exit code a value, not a terminating error;
-          # the candidate validator below inspects $LASTEXITCODE explicitly.
-          $PSNativeCommandUseErrorActionPreference = $false
           $marker = Join-Path $env:RUNNER_TEMP "alloto-probe-marker.txt"
           $shot = Join-Path $env:RUNNER_TEMP "alloto-probe-${{ inputs.os }}.png"
-          $windowShot = Join-Path $env:RUNNER_TEMP "alloto-probe-${{ inputs.os }}-window.png"
-          $screenShot = Join-Path $env:RUNNER_TEMP "alloto-probe-${{ inputs.os }}-screen.png"
           $outLog = Join-Path $env:RUNNER_TEMP "alloto-probe.out.log"
           $errLog = Join-Path $env:RUNNER_TEMP "alloto-probe.err.log"
-          $diag = Join-Path $env:RUNNER_TEMP "alloto-probe-diagnostics.log"
-          $validationLog = Join-Path $env:RUNNER_TEMP "alloto-probe-validation.log"
           $targetDir = Join-Path $env:CARGO_TARGET_DIR "debug"
           $exe = Resolve-Path (Join-Path $targetDir "alloto-desktop.exe")
           $validator = Join-Path $targetDir "check-probe-screenshot.exe"
 
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type -AssemblyName System.Drawing
-          Add-Type -TypeDefinition @'
-          using System;
-          using System.Runtime.InteropServices;
-          using System.Text;
+          # The ARM trial gets headroom for the helper plus the desktop
+          # fallback; x64 keeps the proven 25-second app hold.
+          $holdSeconds = if ($env:RUNNER_ARCH -eq 'ARM64') { 120 } else { 25 }
 
-          public struct AllotoRect { public int Left, Top, Right, Bottom; }
-
-          public static class AllotoWin32 {
-              public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-              [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-              [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-              [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-              [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
-              [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out AllotoRect rect);
-              [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
-              [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-              [DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();
-          }
-          '@
-
-          function Write-Diag {
-            param([string[]]$Lines)
-            foreach ($line in $Lines) {
-              Write-Host $line
-              Add-Content -LiteralPath $diag -Value $line -Encoding utf8
-            }
-          }
-
-          function Get-AppWindows {
-            param([int]$TargetProcessId)
-            $script:AllotoWindowMatches = [System.Collections.Generic.List[object]]::new()
-            $script:AllotoWindowPid = $TargetProcessId
-            $callback = [AllotoWin32+EnumWindowsProc]{
-              param([IntPtr]$hWnd, [IntPtr]$lParam)
-              $owner = [uint32]0
-              [void][AllotoWin32]::GetWindowThreadProcessId($hWnd, [ref]$owner)
-              if ($owner -eq $script:AllotoWindowPid) {
-                $title = [System.Text.StringBuilder]::new(512)
-                [void][AllotoWin32]::GetWindowText($hWnd, $title, $title.Capacity)
-                $class = [System.Text.StringBuilder]::new(256)
-                [void][AllotoWin32]::GetClassName($hWnd, $class, $class.Capacity)
-                $rect = [AllotoRect]::new()
-                [void][AllotoWin32]::GetWindowRect($hWnd, [ref]$rect)
-                $script:AllotoWindowMatches.Add([pscustomobject]@{
-                  Handle = $hWnd
-                  Visible = [AllotoWin32]::IsWindowVisible($hWnd)
-                  Title = $title.ToString()
-                  Class = $class.ToString()
-                  Left = $rect.Left
-                  Top = $rect.Top
-                  Width = $rect.Right - $rect.Left
-                  Height = $rect.Bottom - $rect.Top
-                })
-              }
-              return $true
-            }
-            [void][AllotoWin32]::EnumWindows($callback, [IntPtr]::Zero)
-            return $script:AllotoWindowMatches
-          }
-
-          function Write-WindowDiagnostics {
-            param([int]$TargetProcessId)
-            $proc = Get-Process -Id $TargetProcessId -ErrorAction SilentlyContinue
-            if ($proc) {
-              try {
-                Write-Diag "process state=alive responding=$($proc.Responding) session=$($proc.SessionId) mainWindow=$($proc.MainWindowHandle) title=$($proc.MainWindowTitle)"
-              } catch {
-                Write-Diag "process state=changed while collecting details: $_"
-              }
-            } else {
-              Write-Diag "process state=exited"
-            }
-            Write-Diag "current_session=$([System.Diagnostics.Process]::GetCurrentProcess().SessionId) sessionName=$env:SESSIONNAME activeConsoleSession=$([AllotoWin32]::WTSGetActiveConsoleSessionId())"
-            $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
-            Write-Diag "virtualScreen=$($screen.Width)x$($screen.Height) at ($($screen.Left),$($screen.Top)) monitors=$([System.Windows.Forms.SystemInformation]::MonitorCount)"
-            $foreground = [AllotoWin32]::GetForegroundWindow()
-            if ($foreground -ne [IntPtr]::Zero) {
-              $foregroundTitle = [System.Text.StringBuilder]::new(512)
-              [void][AllotoWin32]::GetWindowText($foreground, $foregroundTitle, $foregroundTitle.Capacity)
-              Write-Diag "foreground hwnd=$foreground title=$($foregroundTitle.ToString())"
-            }
-            $windows = Get-AppWindows -TargetProcessId $TargetProcessId
-            Write-Diag "app windows=$($windows.Count)"
-            foreach ($window in $windows) {
-              Write-Diag "window hwnd=$($window.Handle) visible=$($window.Visible) rect=$($window.Width)x$($window.Height) at ($($window.Left),$($window.Top)) class=$($window.Class) title=$($window.Title)"
-            }
-          }
-
-          function Save-WindowCapture {
-            param($Window, [string]$Path)
-            $bitmap = [System.Drawing.Bitmap]::new($Window.Width, $Window.Height)
-            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-            try {
-              $hdc = $graphics.GetHdc()
-              try {
-                $ok = [AllotoWin32]::PrintWindow($Window.Handle, $hdc, 2)
-              } finally {
-                $graphics.ReleaseHdc($hdc)
-              }
-              if (-not $ok) {
-                throw "PrintWindow failed for hwnd $($Window.Handle)"
-              }
-              $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Png)
-            } finally {
-              $graphics.Dispose()
-              $bitmap.Dispose()
-            }
-          }
-
-          function Test-Candidate {
-            param([string]$Path)
-            if (-not (Test-Path -LiteralPath $Path)) {
-              return $false
-            }
-            Write-Diag "validating candidate=$Path"
-            & $validator $Path 2>&1 | Tee-Object -Variable validatorLines | Out-Host
-            $code = $LASTEXITCODE
-            if ($null -eq $code) {
-              throw "failed to run the screenshot validator: $validator"
-            }
-            if ($null -ne $validatorLines) {
-              Add-Content -LiteralPath $validationLog -Value $validatorLines -Encoding utf8
-            }
-            return ($code -eq 0)
-          }
-
+          $helper = $null
           $process = Start-Process -FilePath $exe -PassThru `
-            -ArgumentList @("--probe-ready-file", "`"$marker`"", "--probe-hold-seconds", "120") `
+            -ArgumentList @("--probe-ready-file", "`"$marker`"", "--probe-hold-seconds", "$holdSeconds") `
             -RedirectStandardOutput $outLog -RedirectStandardError $errLog
-
-          $sawMarker = $false
-          $appExited = $false
-          $exitCode = $null
-          for ($i = 0; $i -lt 60; $i++) {
-            if (Test-Path -LiteralPath $marker) {
+          # Cleanup is installed before any other command can fail and stops
+          # only this step's own helper/app processes.
+          try {
+            $sawMarker = $false
+            for ($i = 0; $i -lt 45; $i++) {
+              if (Test-Path -LiteralPath $marker) {
+                $sawMarker = $true
+                break
+              }
+              if ($process.HasExited) {
+                break
+              }
+              Start-Sleep -Seconds 1
+            }
+            if (-not $sawMarker -and (Test-Path -LiteralPath $marker)) {
               $sawMarker = $true
-              break
             }
-            if ($process.HasExited) {
-              $appExited = $true
-              break
+            if (-not $sawMarker) {
+              $process.Refresh()
+              $state = if ($process.HasExited) { "exited exit_code=$($process.ExitCode)" } else { "running" }
+              Write-Host "probe app state=$state"
+              Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
+              Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+              throw "probe marker was not observed on ${{ inputs.os }} (frame callback did not run)"
             }
-            Start-Sleep -Seconds 1
-          }
-          if (-not $sawMarker) {
-            $process.Refresh()
-            if ($process.HasExited) {
-              $appExited = $true
-              $exitCode = $process.ExitCode
-            }
-            Write-Diag "marker missing after wait: appExited=$appExited exitCode=$(if ($appExited) { $exitCode } else { 'none' })"
-            Write-WindowDiagnostics -TargetProcessId $process.Id
-            Write-Diag "--- stdout ($outLog) ---"
-            if (Test-Path -LiteralPath $outLog) {
-              Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Diag $_ }
-            }
-            Write-Diag "--- stderr ($errLog) ---"
-            if (Test-Path -LiteralPath $errLog) {
-              Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Diag $_ }
-            }
-            if (-not $process.HasExited) {
-              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            }
-            throw "probe marker was not observed on ${{ inputs.os }} within the bounded wait (frame callback did not run)"
-          }
 
-          # The frame callback can run before the top-level window is visible to
-          # the desktop. Wait a bounded time for a real app window so the more
-          # faithful window capture below has something to target. A hidden but
-          # correctly sized window is still worth a PrintWindow attempt, so
-          # visibility only ranks candidates.
-          $appWindow = $null
-          $windowDeadline = (Get-Date).AddSeconds(20)
-          while ((Get-Date) -lt $windowDeadline) {
-            $windows = Get-AppWindows -TargetProcessId $process.Id
-            $appWindow = $windows |
-              Where-Object { $_.Width -gt 0 -and $_.Height -gt 0 } |
-              Sort-Object @{ Expression = { $_.Visible }; Descending = $true }, @{ Expression = { $_.Width * $_.Height }; Descending = $true } |
-              Select-Object -First 1
-            if ($appWindow) {
-              break
-            }
-            if ($process.HasExited) {
-              break
-            }
-            Start-Sleep -Seconds 1
-          }
-          if ($appWindow) {
-            Write-Diag "capture window hwnd=$($appWindow.Handle) visible=$($appWindow.Visible) rect=$($appWindow.Width)x$($appWindow.Height) at ($($appWindow.Left),$($appWindow.Top)) title=$($appWindow.Title)"
-          } else {
-            Write-Diag "no usable app window was observed; falling back to the virtual desktop"
-            Write-WindowDiagnostics -TargetProcessId $process.Id
-          }
+            Start-Sleep -Seconds 3
 
-          Start-Sleep -Seconds 3
-
-          if ($appWindow) {
-            try {
-              Save-WindowCapture -Window $appWindow -Path $windowShot
-              Write-Diag "window capture saved: $windowShot"
-            } catch {
-              Write-Diag "window capture failed: $_"
+            $captured = $false
+            if ($env:RUNNER_ARCH -eq 'ARM64') {
+              try {
+                $windowShot = Join-Path $env:RUNNER_TEMP "alloto-probe-window.png"
+                $helperScript = Join-Path (Get-Location) "scripts/capture-probe-window.ps1"
+                $helper = Start-Process -FilePath (Join-Path $PSHOME "pwsh.exe") -PassThru `
+                  -ArgumentList @("-NoProfile", "-File", "`"$helperScript`"", "-ProcessId", "$($process.Id)", "-OutputPath", "`"$windowShot`"")
+                $finished = $helper.WaitForExit(15000)
+                if (-not $finished) {
+                  Write-Host "window capture helper timed out; using desktop fallback"
+                  Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue
+                  $helper.WaitForExit(5000) | Out-Null
+                } elseif ($helper.ExitCode -eq 0 -and (Test-Path -LiteralPath $windowShot)) {
+                  & $validator $windowShot
+                  if ($LASTEXITCODE -eq 0) {
+                    Copy-Item -LiteralPath $windowShot -Destination $shot -Force
+                    $captured = $true
+                  } else {
+                    Write-Host "window capture did not pass the probe validator; using desktop fallback"
+                  }
+                } else {
+                  Write-Host "window capture helper failed (exit $($helper.ExitCode)); using desktop fallback"
+                }
+              } catch {
+                Write-Host "window capture helper could not complete ($($_.Exception.Message)); using desktop fallback"
+              }
             }
-          }
 
-          $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-          if ($bounds.Width -le 0 -or $bounds.Height -le 0) {
-            Write-Diag "virtual screen has no area: $($bounds.Width)x$($bounds.Height)"
-          } else {
-            try {
-              $bitmap = [System.Drawing.Bitmap]::new($bounds.Width, $bounds.Height)
+            if (-not $captured) {
+              Add-Type -AssemblyName System.Windows.Forms
+              Add-Type -AssemblyName System.Drawing
+              $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
+              $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
               $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
               try {
                 $graphics.CopyFromScreen($bounds.Left, $bounds.Top, 0, 0, $bitmap.Size)
-                $bitmap.Save($screenShot, [System.Drawing.Imaging.ImageFormat]::Png)
+                $bitmap.Save($shot, [System.Drawing.Imaging.ImageFormat]::Png)
               } finally {
                 $graphics.Dispose()
                 $bitmap.Dispose()
               }
-              Write-Diag "screen capture saved: $screenShot"
-            } catch {
-              Write-Diag "screen capture failed: $_"
+            }
+
+            if (-not (Test-Path -LiteralPath $shot)) {
+              throw "Windows screenshot was not created"
+            }
+
+            if (-not $process.HasExited) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+            }
+            Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
+            Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
+            Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
+
+            & $validator $shot
+            if ($LASTEXITCODE -ne 0) {
+              throw "screenshot validation failed"
+            }
+          } finally {
+            if ($helper -and -not $helper.HasExited) {
+              Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue
+              $helper.WaitForExit(5000) | Out-Null
+            }
+            if (-not $process.HasExited) {
+              Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+              $process.WaitForExit(5000) | Out-Null
             }
           }
-
-          if (-not $process.HasExited) {
-            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-          }
-          Write-Diag "--- marker ---"
-          Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue | ForEach-Object { Write-Diag $_ }
-          Write-Diag "--- stdout ($outLog) ---"
-          Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Diag $_ }
-          Write-Diag "--- stderr ($errLog) ---"
-          Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue | ForEach-Object { Write-Diag $_ }
-
-          $validated = $null
-          foreach ($candidate in @($windowShot, $screenShot)) {
-            if (Test-Candidate -Path $candidate) {
-              $validated = $candidate
-              break
-            }
-          }
-          if (-not $validated) {
-            Write-WindowDiagnostics -TargetProcessId $process.Id
-            throw "no captured PNG passed the probe validator (candidates: $windowShot, $screenShot)"
-          }
-
-          Copy-Item -LiteralPath $validated -Destination $shot -Force
-          Write-Diag "validated capture=$validated uploaded=$shot"
-          Get-Item -LiteralPath $shot | Format-List Name, Length
 
       # Publish only the exact PNG that the successful capture step already
       # validated. There is intentionally no `always()`: a failed capture or
