@@ -10,8 +10,9 @@ This first slice is intentionally inert:
   metadata for canonical config candidates;
 * it parses repository-owned synthetic format samples, not client files;
 * on Windows it may run exactly one fixed OS command, ``wsl.exe --list
-  --quiet``, and reports only a count plus ``provisioned: unknown``. It does not
-  verify WSL2 and never creates, imports, starts, or writes a distribution.
+  --quiet``, and reports a count only if it finds usable list entries.
+  Provisioning is always unknown. It does not verify WSL2 and never creates,
+  imports, starts, or writes a distribution.
 
 The script refuses to run outside GitHub Actions unless it is pointed at a
 synthetic fixture root with ``--allow-local-fixture``. That guard keeps an
@@ -327,8 +328,8 @@ def interpret_wsl_result(returncode: int, stdout: bytes, stderr: bytes) -> dict[
     """Convert a fixed ``wsl --list --quiet`` result into safe metadata.
 
     No distribution name, raw output, or error text is returned. A failed or
-    inconclusive command is ``unknown``. Success is only a count; it never
-    claims that WSL2 is present, usable, or verified.
+    inconclusive command (including blank stdout on success) is ``unknown``.
+    Usable list entries yield only a count, never a WSL2 claim.
     """
 
     del stderr  # never surface raw OS error text
@@ -348,11 +349,15 @@ def interpret_wsl_result(returncode: int, stdout: bytes, stderr: bytes) -> dict[
     lines = []
     for line in text.replace("\r", "\n").splitlines():
         line = line.strip().strip("\ufeff")
-        if not line:
+        if not line.replace("\x00", "").strip():
             continue
         if line.lower().startswith("windows subsystem for linux"):
             continue
         lines.append(line)
+    if not lines:
+        # A successful exit without list entries does not establish absence.
+        base["reason"] = "no_usable_output"
+        return base
     return {
         "status": "listed",
         "distro_count": len(lines),
@@ -821,7 +826,7 @@ def render_markdown(doc: dict[str, Any]) -> str:
     lines.append(f"- provisioned：`{wsl['provisioned']}`（本段不验证 WSL2）")
     if wsl.get("reason"):
         lines.append(f"- 固定原因：`{wsl['reason']}`")
-    lines.append("- 不输出发行版名称；失败或无法判断时状态为 unknown，不声称已配置。")
+    lines.append("- 不输出发行版名称；失败或输出为空时状态为 unknown，不报告计数，也不声称已配置。")
     lines.append("")
     lines.append("## 需要登录、GUI 或人工点击的缺口")
     lines.append("")

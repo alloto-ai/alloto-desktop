@@ -167,11 +167,20 @@ class WslTests(unittest.TestCase):
         self.assertNotIn("Ubuntu", encoded)
         self.assertNotIn("Debian", encoded)
 
-    def test_empty_success_is_zero_not_a_provisioning_claim(self) -> None:
-        result = verify.interpret_wsl_result(0, b"", b"")
-        self.assertEqual(result["status"], "listed")
-        self.assertEqual(result["distro_count"], 0)
-        self.assertEqual(result["provisioned"], "unknown")
+    def test_blank_success_is_unknown_without_a_count(self) -> None:
+        cases = {
+            "empty": b"",
+            "whitespace": b" \t\r\n",
+            "NULs": b"\x00\x00\x00\x00",
+            "mixed": " \x00\t\x00 \r\n".encode("utf-16"),
+        }
+        for kind, stdout in cases.items():
+            with self.subTest(kind=kind):
+                result = verify.interpret_wsl_result(0, stdout, b"raw error")
+                self.assertEqual(result["status"], "unknown")
+                self.assertIsNone(result["distro_count"])
+                self.assertEqual(result["provisioned"], "unknown")
+                self.assertNotIn("raw error", json.dumps(result))
 
     def test_utf16_names_are_counted_only(self) -> None:
         raw = "Ubuntu\r\n".encode("utf-16")

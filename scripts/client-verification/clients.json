@@ -10,7 +10,7 @@
     "launches_desktop_gui": false,
     "uses_login_or_credentials": false,
     "sends_client_api_traffic": false,
-    "wsl": "Runs one fixed `wsl.exe --list --quiet` on Windows, counts lines only, and never creates, imports, starts, or writes a distribution. Provisioned is always unknown."
+    "wsl": "Runs one fixed `wsl.exe --list --quiet` on Windows. Counts usable list entries only; failure or blank output is unknown with no count. Never creates, imports, starts, or writes a distribution. Provisioned is always unknown."
   },
   "clients": [
     {

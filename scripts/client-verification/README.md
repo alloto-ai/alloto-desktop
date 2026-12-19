@@ -28,9 +28,10 @@ a config, auth file, keychain item, or credential.
    returned or logged.
 5. Repository-owned synthetic format samples (JSON, JSONC, TOML, optional
    YAML). Real client files are not parsed.
-6. On Windows, one fixed `wsl.exe --list --quiet` may run. It reports a line
-   count and `provisioned: unknown`; it never returns distribution names and
-   never claims WSL2 is verified.
+6. On Windows, one fixed `wsl.exe --list --quiet` may run. It counts usable
+   list entries only. Failure or blank output (including whitespace/NULs) yields
+   `unknown` with no count, not zero. `provisioned` is always `unknown`; no
+   distribution names are reported, and WSL2 is never verified.
 7. Exactly two known output files: `report.md` and `observations.json`.
 
 Official install, client execution, version, runtime gateway, account-switch,

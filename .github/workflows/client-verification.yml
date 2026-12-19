@@ -18,8 +18,9 @@
 #   * PATH presence, fixed app/extension/registry metadata, and canonical config
 #     candidates' lstat metadata are reported;
 #   * only repository-owned synthetic format samples are parsed;
-#   * on Windows, exactly one fixed `wsl.exe --list --quiet` may run; it reports a
-#     count and `provisioned: unknown`, never verifies WSL2 or touches a distro.
+#   * on Windows, exactly one fixed `wsl.exe --list --quiet` may run; it reports
+#     a count only for usable list output and always reports `provisioned: unknown`.
+#     It never verifies WSL2 or touches a distro.
 #
 # It uses no secrets, requests `contents: read`, never uses pull_request_target,
 # takes no paid action, and uploads exactly two known report files. Upload runs
