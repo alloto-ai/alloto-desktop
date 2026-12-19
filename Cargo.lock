@@ -161,7 +161,6 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 name = "alloto-core"
 version = "0.1.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
  "windows-sys 0.61.2",

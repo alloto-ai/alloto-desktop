@@ -15,18 +15,12 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
   其中五个已验证镜像的截图抓取与校验是必需检查，另外两个镜像的截图暂时是非阻塞试运行。
 
-**这是安装状态里程碑，不是完整产品。** `status` 只用只读元数据判断有没有受支持的
-“已安装”证据：
-
-- macOS：`/Applications`、`~/Applications` 里的 `.app` 必须同时有 `Contents/Info.plist`
-  和 `Contents/MacOS` 下的普通可执行文件；命令行工具必须在 `PATH` 上是带执行位的普通文件。
-- Windows：卸载注册表的 `DisplayName`（用户/机器、32/64 位视图分别精确读取）或 `PATH`
-  上的期望类型普通可执行文件（按 `PATHEXT`，不启动）。
-- `PATH` 采用失败即跳过：UNC、设备、`\\?\`、WSL 重定向、映射/重定向的远程盘、未知盘类型、
-  `..`、相对路径、符号链接/重解析点都不会被探测。Windows 还会检查盘符是否为本地固定盘，
-  macOS 用内核缓存的挂载表确认挂载点是本地卷（不联系服务器），避免触发网络或重定向。
-  Linux 只是开发主机，只有路径语法和符号链接检查，没有本地挂载证明。
-- 它不读客户端配置、不打开文件内容、不启动客户端、不联网、不写文件。
+**这是安装状态里程碑，不是完整产品。** 目前唯一受支持的安装证据是 Windows 卸载注册表中
+匹配的 `DisplayName`（只读，分别查询当前用户、本机的 32/64 位视图）。不会探测任何文件系统
+路径，包括应用程序包和 `PATH` 上的命令：只有能在查找前确认路径位于本地文件系统、并能用
+固定的句柄逐级查找且不跟随链接时，才会启用这类探测。macOS 和 Linux 的 13 项均返回 `false`；
+Windows 上只有匹配到卸载注册表名称的客户端才返回 `true`。它不读客户端配置或凭据、不启动
+客户端、不联网、不写文件。
 
 `installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。Cline、Roo Code 是
 VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为 `false`，不根据 VS Code 或配置
@@ -40,7 +34,7 @@ VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为
 cargo run -p alloto-desktop -- status
 ```
 
-输出一个 JSON 对象，按 13 个客户端 id 逐行列出，不含原始路径或界面名称：
+输出一个 JSON 对象，按 13 个客户端 id 列出，不含原始路径或显示名称（以下为 Windows 示例，省略部分条目）：
 
 ```json
 {"schema_version":1,"command":"status","results":[{"client_id":"claude-code","scope":"native","installed":false},{"client_id":"claude-desktop","scope":"native","installed":true},…]}
