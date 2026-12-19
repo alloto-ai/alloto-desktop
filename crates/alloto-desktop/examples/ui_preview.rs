@@ -120,7 +120,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_window, cx| cx.new(|cx| AllotoApp::new(session, cx)),
+                move |_window, cx| cx.new(|_| AllotoApp::new(session)),
             )
             .detach_and_log_err(cx);
             cx.activate(true);

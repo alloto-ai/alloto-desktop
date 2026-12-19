@@ -5,10 +5,7 @@
 //! keychain, the network, or a real client configuration.
 
 use gpui::prelude::*;
-use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, FocusHandle, Focusable, KeyDownEvent,
-    Window, div, px,
-};
+use gpui::{AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Window, div, px};
 
 use super::contract::{ClientId, ClientStatus, OutcomeStatus, Scope, Target, TargetOutcome};
 use super::copy::{ButtonLabel, Copy, LanguageSetting};
@@ -21,15 +18,11 @@ use super::theme::{
 
 pub struct AllotoApp {
     session: UiSession,
-    focus_handle: FocusHandle,
 }
 
 impl AllotoApp {
-    pub fn new(session: UiSession, cx: &mut Context<Self>) -> Self {
-        Self {
-            session,
-            focus_handle: cx.focus_handle(),
-        }
+    pub fn new(session: UiSession) -> Self {
+        Self { session }
     }
 
     pub fn session(&self) -> &UiSession {
@@ -38,39 +31,6 @@ impl AllotoApp {
 
     pub fn session_mut(&mut self) -> &mut UiSession {
         &mut self.session
-    }
-
-    fn handle_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        if (event.keystroke.modifiers.platform || event.keystroke.modifiers.control)
-            && event.keystroke.key.eq_ignore_ascii_case("v")
-            && let Some(text) = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty())
-        {
-            self.session.set_key_input(text);
-            cx.notify();
-            return;
-        }
-        if event.keystroke.modifiers.platform || event.keystroke.modifiers.control {
-            return;
-        }
-        if event.keystroke.modifiers.modified() {
-            return;
-        }
-        match event.keystroke.key.as_str() {
-            "backspace" => self.session.backspace_key(),
-            "enter" => {
-                let _ = self.session.submit_key();
-            }
-            _ => {
-                if let Some(character) = event.keystroke.key_char.as_deref() {
-                    self.session.push_key_char(character);
-                }
-            }
-        }
-        cx.notify();
     }
 
     fn shell(&self, copy: Copy, cx: &mut Context<Self>) -> AnyElement {
@@ -105,7 +65,7 @@ impl AllotoApp {
                                     .gap_4()
                                     .when(offline, |this| {
                                         this.child(warning_banner(
-                                            copy.network_guidance().to_owned(),
+                                            self.session.network_guidance_text().to_owned(),
                                         ))
                                     })
                                     .child(content),
@@ -342,7 +302,7 @@ impl AllotoApp {
                         div()
                             .text_xs()
                             .text_color(color(FAINT))
-                            .child(copy.key_storage_note()),
+                            .child(copy.footer_storage_note()),
                     ),
             )
             .child(
@@ -367,68 +327,17 @@ impl AllotoApp {
     fn screen_key(&self, cx: &mut Context<Self>) -> AnyElement {
         let copy = self.session.copy();
         let state = &self.session.state;
-        let input_display = if !state.key_input.is_empty() {
-            mask_input(&state.key_input)
-        } else if let Some(masked) = self.session.masked_key() {
-            masked
-        } else {
-            copy.key_placeholder().to_owned()
-        };
-        let input_empty = state.key_input.is_empty() && self.session.masked_key().is_none();
+        let demo_display = self
+            .session
+            .masked_key()
+            .unwrap_or_else(|| mask_input(super::mock::DEMO_TOKEN));
 
-        let input = div()
-            .id("key-input")
-            .track_focus(&self.focus_handle)
-            .flex()
-            .items_center()
-            .h(px(46.))
-            .px_3()
-            .rounded_md()
-            .bg(color(SURFACE_ALT))
-            .border_1()
-            .border_color(if matches!(state.key_state, KeyState::Invalid(_)) {
-                color(DANGER)
-            } else {
-                color(BORDER)
-            })
-            .cursor_text()
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                window.focus(&this.focus_handle, cx);
-            }))
-            .on_key_down(cx.listener(|this, event, _, cx| this.handle_key(event, cx)))
-            .child(
-                div()
-                    .flex_1()
-                    .text_sm()
-                    .text_color(if input_empty {
-                        color(FAINT)
-                    } else {
-                        color(TEXT)
-                    })
-                    .child(input_display),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(FAINT))
-                    .child(copy.text("点击后直接键入", "Click, then type")),
-            );
-
-        let continue_button = action_button(
-            "btn-continue",
-            ButtonLabel::Continue.text(state.language),
+        let demo_button = action_button(
+            "btn-demo-token",
+            ButtonLabel::UseDemoToken.text(state.language),
             true,
             cx.listener(|this, _: &ClickEvent, _, cx| {
-                let _ = this.session.submit_key();
-                cx.notify();
-            }),
-        );
-        let demo_button = action_button(
-            "btn-demo-key",
-            ButtonLabel::UseDemoKey.text(state.language),
-            false,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                let _ = this.session.use_demo_key();
+                let _ = this.session.use_demo_token();
                 cx.notify();
             }),
         );
@@ -458,36 +367,51 @@ impl AllotoApp {
                             ),
                     )
                     .child(badge(
-                        copy.text("只验证一次", "One validation"),
+                        copy.text("只读演示", "Read-only demo"),
                         ACCENT,
                         ACCENT_WASH,
                     )),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(WEIGHT_SEMIBOLD)
-                            .text_color(color(MUTED))
-                            .child(copy.key_label()),
-                    )
-                    .child(input),
-            )
-            .child(
-                div()
+                    .id("demo-token")
                     .flex()
                     .items_center()
+                    .justify_between()
                     .gap_3()
-                    .child(continue_button)
-                    .child(demo_button),
-            );
+                    .p_3()
+                    .rounded_md()
+                    .bg(color(SURFACE_ALT))
+                    .border_1()
+                    .border_color(if matches!(state.key_state, KeyState::Invalid(_)) {
+                        color(DANGER)
+                    } else {
+                        color(BORDER)
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(WEIGHT_SEMIBOLD)
+                                    .text_color(color(MUTED))
+                                    .child(copy.key_label()),
+                            )
+                            .child(div().text_sm().text_color(color(TEXT)).child(demo_display)),
+                    )
+                    .child(div().text_xs().text_color(color(FAINT)).child(copy.text(
+                        "固定的演示 token；不可编辑",
+                        "Fixed demo token; not editable",
+                    ))),
+            )
+            .child(div().flex().items_center().gap_3().child(demo_button));
 
         if let KeyState::Invalid(issue) = &state.key_state {
-            card = card.child(error_panel(copy, issue));
+            let error = self.session.error_text(issue);
+            card = card.child(error_panel(copy, &error));
         }
 
         let mut children = vec![card.into_any_element()];
@@ -505,8 +429,8 @@ impl AllotoApp {
                                 .text_sm()
                                 .font_weight(WEIGHT_SEMIBOLD)
                                 .child(copy.text(
-                                    "本次会话只在内存里使用 Key",
-                                    "The key is used from memory for this session only",
+                                    "演示 token 只存在本次会话的内存里",
+                                    "The demo token exists only in this session's memory",
                                 )),
                         ),
                 )
@@ -645,58 +569,7 @@ impl AllotoApp {
             )
             .child(configure);
 
-        if installed.is_empty() {
-            let refresh_empty = action_button(
-                "btn-refresh-clients-empty",
-                ButtonLabel::Refresh.text(copy.language),
-                false,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.refresh_status();
-                    cx.notify();
-                }),
-            );
-            let expand = action_button(
-                "btn-expand-uninstalled-empty",
-                ButtonLabel::Expand.text(copy.language),
-                false,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.toggle_uninstalled();
-                    cx.notify();
-                }),
-            );
-            return div()
-                .id("screen-clients")
-                .flex()
-                .flex_col()
-                .gap_4()
-                .max_w(px(980.))
-                .when(self.session.masked_key().is_none(), |this| {
-                    this.child(guidance_panel(
-                        copy.text("先验证 Key", "Validate a key first"),
-                        copy.no_key_guidance(),
-                        WARN,
-                        WARN_WASH,
-                    ))
-                })
-                .child(toolbar)
-                .child(
-                    guidance_panel(
-                        copy.clients_empty_title(),
-                        copy.clients_empty_guidance(),
-                        INFO,
-                        ACCENT_WASH,
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(refresh_empty)
-                            .child(expand),
-                    ),
-                )
-                .into_any_element();
-        }
+        let installed_is_empty = installed.is_empty();
 
         let mut rows = div().flex().flex_col().gap_2();
         for status in self.session.visible_clients() {
@@ -705,24 +578,27 @@ impl AllotoApp {
             }
         }
 
-        let mut list = panel()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(WEIGHT_SEMIBOLD)
-                            .child(copy.installed_heading()),
-                    )
-                    .child(div().text_xs().text_color(color(FAINT)).child(copy.text(
-                        "已安装的客户端默认全部显示",
-                        "Installed clients are shown by default",
-                    ))),
-            )
-            .child(rows);
+        let mut list = panel();
+        if !installed_is_empty {
+            list = list
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(WEIGHT_SEMIBOLD)
+                                .child(copy.installed_heading()),
+                        )
+                        .child(div().text_xs().text_color(color(FAINT)).child(copy.text(
+                            "已安装的客户端默认全部显示",
+                            "Installed clients are shown by default",
+                        ))),
+                )
+                .child(rows);
+        }
 
         if uninstalled_count > 0 {
             if self.session.state.show_uninstalled {
@@ -825,6 +701,14 @@ impl AllotoApp {
                     copy.no_key_guidance(),
                     WARN,
                     WARN_WASH,
+                ))
+            })
+            .when(installed_is_empty, |this| {
+                this.child(guidance_panel(
+                    copy.clients_empty_title(),
+                    copy.clients_empty_guidance(),
+                    INFO,
+                    ACCENT_WASH,
                 ))
             })
             .child(toolbar)
@@ -963,6 +847,7 @@ impl AllotoApp {
     fn uninstalled_row(&self, status: &ClientStatus, copy: Copy) -> AnyElement {
         div()
             .id(format!("client-uninstalled-{}", status.client.as_str()))
+            .debug_selector(|| format!("uninstalled-row-{}", status.client.as_str()))
             .flex()
             .items_center()
             .gap_3()
@@ -1052,10 +937,23 @@ impl AllotoApp {
             .flex()
             .flex_col()
             .gap_4()
-            .max_w(px(980.));
+            .max_w(px(980.))
+            .child(guidance_panel(
+                copy.text("模拟结果", "Simulated results"),
+                copy.results_simulated_note(),
+                WARN,
+                WARN_WASH,
+            ));
 
-        for warning in self.session.visible_warnings() {
-            content = content.child(warning_banner(warning));
+        if let Some(issue) = &report.issue {
+            let error = self.session.error_text(issue);
+            content = content.child(error_panel(copy, &error));
+        }
+        if let Some(notice) = &self.session.state.notice {
+            content = content.child(
+                guidance_panel(copy.text("提示", "Notice"), notice, INFO, ACCENT_WASH)
+                    .debug_selector(|| "results-notice".to_owned()),
+            );
         }
 
         content = content.child(
@@ -1172,7 +1070,7 @@ impl AllotoApp {
                 }),
             ));
         }
-        if outcome.status != OutcomeStatus::Undone {
+        if outcome.can_undo {
             let undo_target = outcome.target.clone();
             actions = actions.child(action_button(
                 "btn-undo-target",
@@ -1233,6 +1131,22 @@ impl AllotoApp {
                         .child(format!("Backup: {}", backup.path)),
                 )
             })
+            .when_some(
+                copy.client_warning(outcome.target.client),
+                |this, warning| {
+                    let selector = format!(
+                        "result-warning-{}-{}",
+                        outcome.target.client.as_str(),
+                        scope_index(&outcome.target.scope)
+                    );
+                    this.child(
+                        div()
+                            .id(selector.clone())
+                            .debug_selector(move || selector)
+                            .child(warning_banner(warning)),
+                    )
+                },
+            )
             .into_any_element()
     }
 
@@ -1681,12 +1595,6 @@ impl AllotoApp {
     }
 }
 
-impl Focusable for AllotoApp {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
 impl Render for AllotoApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let copy = self.session.copy();
@@ -1886,8 +1794,7 @@ fn guidance_panel(title: &str, body: &str, tone: u32, wash: u32) -> Div {
         )
 }
 
-fn error_panel(copy: Copy, issue: &super::contract::Issue) -> AnyElement {
-    let error = copy.error(issue);
+fn error_panel(copy: Copy, error: &super::copy::ErrorText) -> AnyElement {
     let mut panel = guidance_panel(&error.title, &error.guidance, DANGER, DANGER_WASH);
     if let Some(original) = &error.original {
         panel = panel.child(
@@ -2078,7 +1985,7 @@ fn step_card(
                         .child(title.to_owned()),
                 )
                 .child(badge(
-                    copy.text("手动", "Manual"),
+                    copy.text("手动模拟", "Manual simulation"),
                     if active { INFO } else { FAINT },
                     CHIP,
                 )),

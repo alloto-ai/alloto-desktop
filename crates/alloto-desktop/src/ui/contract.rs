@@ -162,8 +162,9 @@ pub struct Model {
 
 /// The validated model catalog returned by `GET /v1/models`.
 ///
-/// The UI validates exactly once and reuses this same value for every
-/// subsequent `configure` call in the session.
+/// D1 owns the real catalog type. Treat it as opaque data bound to the key that
+/// produced it: an adapter must not reuse a catalog with a different
+/// [`ApiKey`]. The UI only displays model IDs and never persists the catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Catalog {
     pub models: Vec<Model>,
@@ -329,17 +330,31 @@ pub struct TargetOutcome {
     pub issue: Option<Issue>,
     pub backup: Option<Backup>,
     pub note: Option<String>,
+    /// D1's per-scope undo capability. The adapter must map its own `can_undo`
+    /// flag here; the UI must not infer undoability from the status alone.
+    pub can_undo: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Selection {
     pub targets: Vec<Target>,
+    /// D1's `undo --all` means every recorded change, not only the rows the UI
+    /// happens to be rendering. The adapter must honor this flag.
+    pub all_recorded_changes: bool,
 }
 
 impl Selection {
     pub fn new(targets: impl IntoIterator<Item = Target>) -> Self {
         Self {
             targets: targets.into_iter().collect(),
+            all_recorded_changes: false,
+        }
+    }
+
+    pub fn all_recorded() -> Self {
+        Self {
+            targets: Vec::new(),
+            all_recorded_changes: true,
         }
     }
 }
@@ -351,6 +366,10 @@ pub struct Report {
     pub clients: Vec<ClientStatus>,
     pub outcomes: Vec<TargetOutcome>,
     pub backups: Vec<Backup>,
+    /// A report-level error (for example a recovery or permission failure that
+    /// prevents a per-scope write). D1 adapters must surface it once here,
+    /// rather than copying it into every row.
+    pub issue: Option<Issue>,
 }
 
 impl Report {
@@ -409,6 +428,19 @@ impl Report {
 }
 
 /// The four frozen D1 calls, narrowed to what this UI needs.
+///
+/// Adapter notes for the D1 handoff:
+///
+/// * `Report` must expose one row per client **and scope**; the UI treats
+///   `Target { client, scope }` as the row identity.
+/// * Map D1's per-row `can_undo` into [`TargetOutcome::can_undo`]. Do not
+///   derive it from the UI status.
+/// * Put a report-level failure in [`Report::issue`] once. Do not duplicate it
+///   into every scope row.
+/// * [`Catalog`] is opaque and bound to the validated [`ApiKey`]. Revalidate
+///   when the key changes; never pair a catalog with a different key.
+/// * [`Selection::all_recorded_changes`] is D1's `undo --all`: it means every
+///   recorded change in D1's ownership records, not only the rendered rows.
 pub trait CoreApi {
     fn status(&self) -> Report;
     fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue>;

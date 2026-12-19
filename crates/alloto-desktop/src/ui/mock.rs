@@ -14,7 +14,7 @@ use super::contract::{
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
 
-pub const DEMO_KEY: &str = "sk-alloto-d2-demo-key";
+pub const DEMO_TOKEN: &str = "alloto-demo-token-invalid";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scenario {
@@ -85,6 +85,7 @@ pub struct FakeStats {
     pub last_configure_catalog_model_ids: Vec<String>,
     pub last_configure_targets: Vec<Target>,
     pub last_undo_targets: Vec<Target>,
+    pub recorded_targets: Vec<Target>,
 }
 
 pub fn fake_catalog() -> Catalog {
@@ -172,6 +173,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
         clients,
         outcomes: Vec::new(),
         backups: fake_backups(),
+        issue: None,
     }
 }
 
@@ -226,8 +228,9 @@ impl CoreApi for FakeCore {
     fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
         self.stats.borrow_mut().fetch_calls += 1;
         match self.scenario {
-            Scenario::NoNetwork => Err(Issue::new(ErrorCode::Network)
-                .with_detail("connect api.alloto.ai: network is unreachable")),
+            Scenario::NoNetwork => {
+                Err(Issue::new(ErrorCode::Network).with_detail("simulated offline scenario"))
+            }
             Scenario::InvalidKey => Err(Issue::new(ErrorCode::InvalidKey)),
             Scenario::NoModels => Err(Issue::new(ErrorCode::NoModels)),
             _ => {
@@ -251,6 +254,11 @@ impl CoreApi for FakeCore {
                 .map(|model| model.id.clone())
                 .collect();
             stats.last_configure_targets = targets.to_vec();
+            for target in targets {
+                if !stats.recorded_targets.contains(target) {
+                    stats.recorded_targets.push(target.clone());
+                }
+            }
         }
 
         let outcomes = targets
@@ -280,6 +288,7 @@ impl CoreApi for FakeCore {
                         issue: Some(issue),
                         backup: None,
                         note: None,
+                        can_undo: false,
                     };
                 }
 
@@ -299,12 +308,17 @@ impl CoreApi for FakeCore {
                     Scope::Wsl { distro } => Some(format!("WSL · {distro}")),
                 };
 
+                let can_undo = matches!(
+                    status,
+                    OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+                );
                 TargetOutcome {
                     target: target.clone(),
                     status,
                     issue: None,
                     backup,
                     note,
+                    can_undo,
                 }
             })
             .collect();
@@ -315,17 +329,30 @@ impl CoreApi for FakeCore {
             clients: self.status.clients.clone(),
             outcomes,
             backups: self.status.backups.clone(),
+            issue: None,
         }
     }
 
     fn undo(&mut self, selection: Selection) -> Report {
-        {
+        let effective_targets = {
             let mut stats = self.stats.borrow_mut();
             stats.undo_calls += 1;
-            stats.last_undo_targets = selection.targets.clone();
-        }
-        let outcomes = selection
-            .targets
+            let targets = if selection.all_recorded_changes {
+                stats.recorded_targets.clone()
+            } else {
+                selection.targets.clone()
+            };
+            stats.last_undo_targets = targets.clone();
+            if selection.all_recorded_changes {
+                stats.recorded_targets.clear();
+            } else {
+                stats
+                    .recorded_targets
+                    .retain(|recorded| !targets.contains(recorded));
+            }
+            targets
+        };
+        let outcomes = effective_targets
             .iter()
             .map(|target| TargetOutcome {
                 target: target.clone(),
@@ -333,6 +360,7 @@ impl CoreApi for FakeCore {
                 issue: None,
                 backup: Some(Self::backup_for(target)),
                 note: None,
+                can_undo: false,
             })
             .collect();
 
@@ -342,6 +370,7 @@ impl CoreApi for FakeCore {
             clients: self.status.clients.clone(),
             outcomes,
             backups: self.status.backups.clone(),
+            issue: None,
         }
     }
 }
@@ -351,10 +380,10 @@ pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSett
     let core = FakeCore::new(scenario);
     let mut session = UiSession::new(Box::new(core), detect_system_language());
     session.set_language_setting(setting);
+    session.mark_preview(scenario == Scenario::NoNetwork);
 
     if screen != Screen::Key {
-        session.set_key_input(DEMO_KEY);
-        let validated = session.submit_key().is_ok();
+        let validated = session.use_demo_token().is_ok();
         if validated {
             if matches!(screen, Screen::Results | Screen::Steps) {
                 let _ = session.configure();

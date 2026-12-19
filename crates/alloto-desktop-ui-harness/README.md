@@ -43,8 +43,10 @@ cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
 
 These use GPUI's real test application platform and draw every screen in both
 languages. They assert the key fetch happens once, the validated catalog is
-reused for `configure`, warnings appear in the list and results, language
-switching rerenders, and the network start state has Chinese guidance.
+reused for `configure`, warnings are scoped to the actual result rows, the
+empty-machine disclosure draws all thirteen rows, restart/Cherry notices draw
+in Results, language switching rerenders, and the fixed offline scenario
+explains `--scenario full` instead of asking for a real request.
 
 The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 
@@ -57,10 +59,26 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
    `status() -> Report`, `fetch_models(&ApiKey) -> Result<Catalog, Issue>`,
    `configure(&ApiKey, &Catalog, &[Target]) -> Report`,
    `undo(Selection) -> Report`.
-3. Replace the in-memory key with the D1 credential module:
-   macOS Keychain and Windows Credential Manager. Do not add a second key store
-   in UI code. The UI already keeps the raw key only for the manual-step copy
-   button and never logs it.
+
+   Adapter requirements spelled out for the D1 handoff:
+
+   - `Report` must expose one row per client **and scope**; the UI treats
+     `Target { client, scope }` as the row identity.
+   - Map D1's per-row `can_undo` into `TargetOutcome::can_undo`; do not infer
+     it from the rendered status.
+   - Put a report-level failure in `Report::issue` once. Do not duplicate it
+     into every scope row.
+   - `Catalog` is opaque data bound to the validated `ApiKey`. Revalidate when
+     the key changes and never pair a catalog with a different key.
+   - `undo --all` (`Selection::all_recorded_changes`) means every change in
+     D1's ownership records, not only the rows currently rendered.
+
+3. Replace the in-memory demo token with the D1 credential module and add the
+   production key input. macOS Keychain and Windows Credential Manager; do not
+   add a second key store in UI code. The preview deliberately has no editable
+   key field, never reads the OS clipboard, and only copies the fixed demo
+   token in the manual-steps screen. Production key-input behavior is the
+   integration TODO.
 4. Add `gpui = { workspace = true, features = ["test-support"] }` as a
    dev-dependency when the shared Cargo files are free, then move the headless
    tests into the main workspace and let CI run them.
@@ -74,14 +92,19 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 - The public artifact link was not retrievable for this account (it resolved to
   "page not found"), so this is an implementation of the written flow, not a
   pixel-matched copy. Screenshot fidelity is unverified.
-- The key field is a lightweight GPUI key handler, not a full text editor:
-  typing, backspace, Enter, and paste (`Cmd/Ctrl+V`) work; selection, IME,
-  undo, and caret movement are not implemented. Production should use a proper
-  text input.
+- The preview has no editable key field and never reads the OS clipboard. It
+  uses the fixed `alloto-demo-token-invalid` value and a non-resolving
+  `https://api.example.invalid/v1` base URL. Production key input is a
+  deliberate integration TODO, not a preview feature. Preview copy and error
+  strings speak in terms of the demo token and should be revised with the real
+  credential UX.
+- The empty-machine disclosure uses the normal list path, so expanding it shows
+  all thirteen uninstalled clients.
 - System language detection reads `LC_ALL`, `LC_MESSAGES`, and `LANG`. A
   production build should pass the platform UI locale into
   `UiSession::new(core, system_language)` instead of relying on shell locale.
 - WSL distributions are fake data in every preview scenario so the UI can be
   tested off Windows. Real detection and scopes belong to D1.
 - Restart, Cherry Studio confirmation, update checks, and backup restore are
-  UI-only state changes in this slice. They do not affect the host.
+  UI-only state changes in this slice. Restart and Cherry notices render in
+  Results but do not launch an app. They do not affect the host.

@@ -6,14 +6,16 @@ mod ui;
 
 use ui::contract::{ClientId, ErrorCode, Issue, NetworkState, OutcomeStatus, Scope, Target};
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
-use ui::mock::{FakeCore, FakeStats, Scenario, fake_catalog, fake_status};
-use ui::model::{KeyState, Screen, UiSession};
+use ui::mock::{
+    DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
+};
+use ui::model::{KeyState, STEPS_BASE_URL, Screen, UiSession};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(scenario, stats.clone());
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
-    session.set_key_input("sk-test-key");
+    session.set_test_key_input("sk-test-key");
     session
         .submit_key()
         .expect("full and partial-failure scenarios validate");
@@ -176,12 +178,14 @@ fn warnings_appear_on_both_the_list_and_results_screens() {
     );
 
     let snapshot = session.text_snapshot();
+    // One Claude Desktop row + native Codex + WSL Codex row, each carrying the
+    // same exact warning text on its own result row.
     assert_eq!(
         snapshot
             .iter()
             .filter(|line| line.contains("什么都不会删"))
             .count(),
-        2
+        3
     );
 }
 
@@ -225,8 +229,8 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
 
     let key = session.text_snapshot();
-    assert!(key.iter().any(|line| line.contains("还没有填 Key")));
-    assert!(key.iter().any(|line| line.contains("本预览不写系统钥匙串")));
+    assert!(key.iter().any(|line| line.contains("还没有验证演示 token")));
+    assert!(key.iter().any(|line| line.contains("不读取系统剪贴板")));
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
@@ -248,18 +252,22 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
 
     session.set_screen(Screen::Steps);
     let steps = session.text_snapshot();
-    assert!(steps.iter().any(|line| line.contains("还没有可显示的 Key")));
+    assert!(
+        steps
+            .iter()
+            .any(|line| line.contains("还没有验证演示 token"))
+    );
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
     assert!(
         settings
             .iter()
-            .any(|line| line.contains("还没有验证过的 Key"))
+            .any(|line| line.contains("还没有验证过演示 token"))
     );
 
     session.set_screen(Screen::Key);
-    session.set_key_input("sk-test-key");
+    session.set_test_key_input("sk-test-key");
     session
         .submit_key()
         .expect("empty machine still has models");
@@ -269,6 +277,30 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
         session.configure().is_none(),
         "no installed target selected"
     );
+
+    session.toggle_uninstalled();
+    assert_eq!(session.visible_clients().len(), 13);
+    let expanded = session.text_snapshot();
+    for client in [
+        "Claude Code",
+        "Claude 桌面端",
+        "Codex",
+        "OpenCode",
+        "Kilo Code",
+        "Cline",
+        "Roo Code",
+        "Cursor",
+        "Cherry Studio",
+        "OpenClaw",
+        "Hermes Agent",
+        "CodeBuddy",
+        "WorkBuddy",
+    ] {
+        assert!(
+            expanded.iter().any(|line| line.starts_with(client)),
+            "missing expanded row: {client}"
+        );
+    }
 }
 
 #[test]
@@ -276,7 +308,8 @@ fn network_failure_is_a_chinese_next_step_and_retry_fetches_again() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::NoNetwork, stats.clone());
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
-    session.set_key_input("sk-test-key");
+    session.mark_preview(true);
+    session.set_test_key_input("sk-test-key");
     let issue = session.submit_key().expect_err("offline");
     assert_eq!(issue.code, ErrorCode::Network);
     assert_eq!(stats.borrow().fetch_calls, 1);
@@ -285,13 +318,14 @@ fn network_failure_is_a_chinese_next_step_and_retry_fetches_again() {
     assert!(session.state.catalog.is_none());
 
     let snapshot = session.text_snapshot();
-    assert!(snapshot.iter().any(|line| line == "网络不通"));
-    assert!(snapshot.iter().any(|line| line.contains("检查网络或代理")));
+    assert!(snapshot.iter().any(|line| line == "离线演示场景"));
+    assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
     assert!(
         !snapshot
             .iter()
             .any(|line| line.contains("network is unreachable"))
     );
+    assert!(!snapshot.iter().any(|line| line.contains("Retry")));
 
     session.submit_key().expect_err("offline retry still fails");
     assert_eq!(stats.borrow().fetch_calls, 2);
@@ -302,7 +336,7 @@ fn one_fetch_validates_and_the_same_catalog_is_reused() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::Full, stats.clone());
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
-    session.set_key_input("sk-test-key");
+    session.set_test_key_input("sk-test-key");
     session.submit_key().expect("valid key");
     assert_eq!(stats.borrow().fetch_calls, 1);
     assert_eq!(session.state.screen, Screen::Clients);
@@ -324,7 +358,7 @@ fn continuing_with_an_already_validated_key_does_not_fetch_again() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::Full, stats.clone());
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
-    session.set_key_input("sk-test-key");
+    session.set_test_key_input("sk-test-key");
     session.submit_key().expect("valid key");
     assert_eq!(stats.borrow().fetch_calls, 1);
 
@@ -353,6 +387,7 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         .find(|outcome| outcome.target.client.as_str() == "codex")
         .expect("codex outcome");
     assert_eq!(codex.status, OutcomeStatus::Failed);
+    assert!(!codex.can_undo);
     assert_eq!(
         codex.issue.as_ref().map(|issue| issue.code),
         Some(ErrorCode::PermissionDenied)
@@ -364,6 +399,7 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         .find(|outcome| outcome.target.client.as_str() == "cursor")
         .expect("cursor outcome");
     assert_eq!(cursor.status, OutcomeStatus::ManualSteps);
+    assert!(!cursor.can_undo);
     assert!(
         session
             .copy()
@@ -377,6 +413,7 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         .find(|outcome| outcome.target.client.as_str() == "claude-desktop")
         .expect("claude outcome");
     assert_eq!(claude.status, OutcomeStatus::NeedsRestart);
+    assert!(claude.can_undo);
 
     let cherry = report
         .outcomes
@@ -384,6 +421,7 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         .find(|outcome| outcome.target.client.as_str() == "cherry-studio")
         .expect("cherry outcome");
     assert_eq!(cherry.status, OutcomeStatus::AwaitingConfirmation);
+    assert!(!cherry.can_undo);
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
@@ -499,4 +537,116 @@ fn screen_transitions_and_settings_language_work() {
         session.text_snapshot()
     };
     assert!(chinese.iter().any(|line| line.contains("设置")));
+}
+
+#[test]
+fn preview_is_fixed_to_the_demo_token_only() {
+    let key_screen = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
+    let key_text = key_screen.text_snapshot();
+    assert!(key_text.iter().any(|line| line.contains("固定演示 token")));
+    assert!(key_text.iter().any(|line| line.contains("Use demo token")));
+    assert!(!key_text.iter().any(|line| line.contains("Alloto 控制台")));
+    assert!(!key_text.iter().any(|line| line.contains("api.alloto.ai")));
+    assert!(!key_text.iter().any(|line| line.contains("粘贴完整的 Key")));
+    assert!(
+        !key_text
+            .iter()
+            .any(|line| line.contains("read_from_clipboard"))
+    );
+
+    let validated = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
+    assert_eq!(validated.key_for_copy(), Some(DEMO_TOKEN));
+    assert!(DEMO_TOKEN.starts_with("alloto-demo-token-invalid"));
+    assert!(DEMO_TOKEN.contains("invalid"));
+    assert_eq!(
+        validated
+            .state
+            .catalog
+            .as_ref()
+            .map(|catalog| catalog.models.len()),
+        Some(5)
+    );
+    assert_eq!(STEPS_BASE_URL, "https://api.example.invalid/v1");
+}
+
+#[test]
+fn preview_view_has_no_keyboard_or_clipboard_key_input() {
+    let app = include_str!("../src/ui/app.rs");
+    let example = include_str!("../examples/ui_preview.rs");
+    let copy = include_str!("../src/ui/copy.rs");
+
+    for source in [app, example] {
+        assert!(!source.contains("read_from_clipboard"));
+        assert!(!source.contains("on_key_down"));
+        assert!(!source.contains("set_key_input"));
+        assert!(!source.contains("set_test_key_input"));
+    }
+    assert!(!copy.contains("api.alloto.ai"));
+    assert!(!copy.contains("Alloto 控制台"));
+}
+
+#[test]
+fn result_warnings_are_scoped_to_rows_that_actually_ran() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    session.clear_selection();
+    session.toggle_client(ClientId::from_static("opencode"));
+    session.configure().expect("opencode-only report");
+
+    let report = session.state.results.as_ref().expect("results");
+    assert_eq!(report.outcomes.len(), 1);
+    assert_eq!(report.outcomes[0].target.client.as_str(), "opencode");
+    assert!(session.visible_warnings().is_empty());
+    assert!(
+        !session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("什么都不会删"))
+    );
+}
+
+#[test]
+fn restart_and_cherry_notices_are_simulated_in_results() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    session.configure().expect("report");
+
+    session.request_restart(ClientId::from_static("claude-desktop"));
+    let restart = session.text_snapshot();
+    assert!(
+        restart
+            .iter()
+            .any(|line| line.contains("重启操作只在本预览里记录"))
+    );
+    assert!(
+        restart
+            .iter()
+            .any(|line| line.contains("不会真的启动或关闭应用"))
+    );
+
+    session.request_cherry_confirmation();
+    let cherry = session.text_snapshot();
+    assert!(
+        cherry
+            .iter()
+            .any(|line| line.contains("本预览不会真的打开 Cherry Studio"))
+    );
+}
+
+#[test]
+fn undo_all_uses_recorded_changes_not_the_rendered_rows() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    session.configure().expect("report");
+    let recorded = stats.borrow().recorded_targets.clone();
+    assert!(!recorded.is_empty());
+
+    session.undo_all();
+    assert_eq!(stats.borrow().undo_calls, 1);
+    assert_eq!(stats.borrow().last_undo_targets, recorded);
+    assert!(stats.borrow().recorded_targets.is_empty());
+    let report = session.state.results.as_ref().expect("results");
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .all(|outcome| outcome.status == OutcomeStatus::Undone)
+    );
 }

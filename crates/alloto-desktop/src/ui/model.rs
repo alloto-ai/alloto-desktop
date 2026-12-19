@@ -7,10 +7,9 @@
 use std::collections::BTreeSet;
 
 use super::contract::{
-    ApiKey, Catalog, ClientId, ClientStatus, CoreApi, Issue, OutcomeStatus, Report, Scope,
-    Selection, Target,
+    ApiKey, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope, Selection, Target,
 };
-use super::copy::{Copy, Language, LanguageSetting};
+use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
@@ -100,6 +99,11 @@ pub struct UiState {
     pub steps_focus: Option<ClientId>,
     pub settings: SettingsState,
     pub notice: Option<String>,
+    /// True for any preview session. The preview is a fake-data slice.
+    pub simulated: bool,
+    /// The fixed offline preview scenario, which must explain itself instead of
+    /// asking the user to reach a real endpoint or retry a network operation.
+    pub simulated_offline: bool,
 }
 
 pub struct UiSession {
@@ -128,6 +132,8 @@ impl UiSession {
             steps_focus: None,
             settings: SettingsState::default(),
             notice: None,
+            simulated: false,
+            simulated_offline: false,
         };
         state.key_state = KeyState::Missing;
         Self {
@@ -151,7 +157,18 @@ impl UiSession {
         self.state.language = setting.resolve(self.state.system_language);
     }
 
-    pub fn set_key_input(&mut self, value: impl Into<String>) {
+    /// Mark this session as the fake preview. The view must not accept a real
+    /// key, so this is set by the preview constructor, not by UI input.
+    pub fn mark_preview(&mut self, offline: bool) {
+        self.state.simulated = true;
+        self.state.simulated_offline = offline;
+    }
+
+    /// Test-only seam for the pure state tests. The preview never calls this;
+    /// its only key path is the fixed demo token below. Production key input is
+    /// an integration TODO for the D1 credential work.
+    #[cfg(test)]
+    pub fn set_test_key_input(&mut self, value: impl Into<String>) {
         self.state.key_input = value.into();
         self.state.key_state = if self.state.key_input.trim().is_empty() {
             KeyState::Missing
@@ -160,31 +177,42 @@ impl UiSession {
         };
     }
 
-    pub fn push_key_char(&mut self, value: &str) {
-        if value.chars().any(char::is_control) {
-            return;
+    pub fn use_demo_token(&mut self) -> Result<(), Issue> {
+        if self.key.is_some() && self.state.catalog.is_some() {
+            self.state.key_state = KeyState::Valid;
+            self.state.screen = Screen::Clients;
+            self.state.notice = None;
+            return Ok(());
         }
-        self.state.key_input.push_str(value);
+        self.state.key_input = super::mock::DEMO_TOKEN.to_owned();
         self.state.key_state = KeyState::Ready;
-    }
-
-    pub fn backspace_key(&mut self) {
-        self.state.key_input.pop();
-        self.state.key_state = if self.state.key_input.trim().is_empty() {
-            KeyState::Missing
-        } else {
-            KeyState::Ready
-        };
-    }
-
-    pub fn clear_key_input(&mut self) {
-        self.state.key_input.clear();
-        self.state.key_state = KeyState::Missing;
-    }
-
-    pub fn use_demo_key(&mut self) -> Result<(), Issue> {
-        self.set_key_input(super::mock::DEMO_KEY);
         self.submit_key()
+    }
+
+    pub fn error_text(&self, issue: &Issue) -> ErrorText {
+        if self.state.simulated {
+            match issue.code {
+                super::contract::ErrorCode::Network => {
+                    return self.copy().simulated_offline_guidance();
+                }
+                super::contract::ErrorCode::InvalidKey => {
+                    return self.copy().simulated_invalid_token_guidance();
+                }
+                super::contract::ErrorCode::NoModels => {
+                    return self.copy().simulated_no_models_guidance();
+                }
+                _ => {}
+            }
+        }
+        self.copy().error(issue)
+    }
+
+    pub fn network_guidance_text(&self) -> &'static str {
+        if self.state.simulated_offline {
+            self.copy().simulated_offline_guidance_text()
+        } else {
+            self.copy().network_guidance()
+        }
     }
 
     pub fn masked_key(&self) -> Option<String> {
@@ -405,23 +433,9 @@ impl UiSession {
     }
 
     pub fn undo_all(&mut self) {
-        let targets: Vec<Target> = self
-            .state
-            .results
-            .as_ref()
-            .map(|report| {
-                report
-                    .outcomes
-                    .iter()
-                    .filter(|outcome| outcome.status != OutcomeStatus::Undone)
-                    .map(|outcome| outcome.target.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        if targets.is_empty() {
-            return;
-        }
-        let report = self.core.undo(Selection::new(targets));
+        // D1's `undo --all` means every recorded change, not only the rows
+        // currently rendered. The adapter owns that lookup.
+        let report = self.core.undo(Selection::all_recorded());
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
@@ -498,14 +512,17 @@ impl UiSession {
                 .collect(),
             Screen::Results => self
                 .state
-                .status
-                .clients
-                .iter()
-                .filter(|status| {
-                    status.installed && matches!(status.client.as_str(), "claude-desktop" | "codex")
+                .results
+                .as_ref()
+                .map(|report| {
+                    report
+                        .outcomes
+                        .iter()
+                        .map(|outcome| outcome.target.client)
+                        .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
+                        .collect()
                 })
-                .map(|status| status.client)
-                .collect(),
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
         let mut warnings = Vec::new();
@@ -528,9 +545,11 @@ impl UiSession {
             copy.screen_subtitle(self.state.screen).to_owned(),
             copy.trial_badge().to_owned(),
         ];
-        lines.extend(self.visible_warnings());
+        if self.state.screen != Screen::Results {
+            lines.extend(self.visible_warnings());
+        }
         if self.state.status.network == super::contract::NetworkState::Offline {
-            lines.push(copy.network_guidance().to_owned());
+            lines.push(self.network_guidance_text().to_owned());
         }
 
         match self.state.screen {
@@ -546,7 +565,7 @@ impl UiSession {
                     lines.push(copy.text("正在验证…", "Validating…").to_owned());
                 }
                 if let KeyState::Invalid(issue) = &self.state.key_state {
-                    let error = copy.error(issue);
+                    let error = self.error_text(issue);
                     lines.push(error.title);
                     lines.push(error.guidance);
                 }
@@ -587,6 +606,11 @@ impl UiSession {
             }
             Screen::Results => {
                 if let Some(report) = &self.state.results {
+                    if let Some(issue) = &report.issue {
+                        let error = self.error_text(issue);
+                        lines.push(error.title);
+                        lines.push(error.guidance);
+                    }
                     lines.push(copy.results_summary(
                         report.configured_count(),
                         report.failed_count(),
@@ -599,6 +623,9 @@ impl UiSession {
                             copy.result_status(outcome.status)
                         ));
                         lines.push(copy.result_next_step(outcome));
+                        if let Some(warning) = copy.client_warning(outcome.target.client) {
+                            lines.push(warning);
+                        }
                     }
                     lines.push(copy.undo_note().to_owned());
                 } else {
@@ -670,7 +697,7 @@ impl UiSession {
     }
 }
 
-pub const STEPS_BASE_URL: &str = "https://api.alloto.ai/v1";
+pub const STEPS_BASE_URL: &str = "https://api.example.invalid/v1";
 
 /// Scopes a result row can show, flattened and de-duplicated for rendering.
 pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {

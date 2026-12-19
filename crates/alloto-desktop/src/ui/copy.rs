@@ -102,7 +102,7 @@ pub enum ButtonLabel {
     Clear,
     ViewSteps,
     ChangeKey,
-    UseDemoKey,
+    UseDemoToken,
     OpenCherryStudio,
     RestartClaudeDesktop,
     SyncNow,
@@ -135,7 +135,7 @@ impl ButtonLabel {
             Self::Clear => "Clear",
             Self::ViewSteps => "View steps",
             Self::ChangeKey => "Change key",
-            Self::UseDemoKey => "Use demo key",
+            Self::UseDemoToken => "Use demo token",
             Self::OpenCherryStudio => "Open Cherry Studio",
             Self::RestartClaudeDesktop => "Restart Claude Desktop",
             Self::SyncNow => "Sync now",
@@ -168,7 +168,7 @@ impl ButtonLabel {
             Self::Clear => "清除",
             Self::ViewSteps => "查看步骤",
             Self::ChangeKey => "更换 Key",
-            Self::UseDemoKey => "使用演示 Key",
+            Self::UseDemoToken => "使用演示 token",
             Self::OpenCherryStudio => "打开 Cherry Studio",
             Self::RestartClaudeDesktop => "重启 Claude 桌面端",
             Self::SyncNow => "立即同步",
@@ -248,9 +248,9 @@ impl Copy {
 
     pub fn screen_title(self, screen: Screen) -> &'static str {
         match screen {
-            Screen::Key => self.text("连接 Alloto 套餐", "Connect your Alloto plan"),
+            Screen::Key => self.text("使用固定演示 token", "Use the fixed demo token"),
             Screen::Clients => self.text("选择要配置的客户端", "Choose clients to configure"),
-            Screen::Results => self.text("配置结果", "Configuration results"),
+            Screen::Results => self.text("配置结果（模拟）", "Configuration results (simulated)"),
             Screen::Steps => self.text(
                 "照步骤配置 Cursor 和 Cline",
                 "Configure Cursor and Cline manually",
@@ -262,20 +262,20 @@ impl Copy {
     pub fn screen_subtitle(self, screen: Screen) -> &'static str {
         match screen {
             Screen::Key => self.text(
-                "粘贴 Alloto 控制台里的 API Key。验证只调用一次 GET /v1/models。",
-                "Paste the API key from the Alloto console. Validation calls GET /v1/models once.",
+                "本预览只使用固定演示 token，不读取真实 Key，也不访问网络。真实 Key 输入是后续集成。",
+                "This preview uses a fixed demo token only. It does not read a real key or use the network. Real key input is a later integration.",
             ),
             Screen::Clients => self.text(
                 "默认只显示已安装的客户端；未安装的收成一行，展开后可以看到完整名单。",
                 "Only installed clients are shown by default; uninstalled ones are collapsed into one row you can expand.",
             ),
             Screen::Results => self.text(
-                "逐家查看写入结果。需要重启或需要手动确认的客户端会单独标出。",
-                "Review each client result. Clients that need a restart or manual confirmation are called out separately.",
+                "以下是模拟结果，不会写入任何客户端、不会联网。需要重启或手动确认的客户端只记录提示。",
+                "The results below are simulated: nothing is written to a client and no network is used. Restart and confirmation actions only record a notice.",
             ),
             Screen::Steps => self.text(
-                "这两个客户端目前只提供步骤和要填的值，不会自动改它们的配置。",
-                "These two clients currently get steps and values only; their configuration is not written automatically.",
+                "以下步骤和值都是固定演示数据；Base URL 指向不可解析的 example.invalid，不会写入客户端，也不会发起真实请求。",
+                "The steps and values below are fixed demo data; the Base URL points at the non-resolving example.invalid domain. Nothing is written and no real request is made.",
             ),
             Screen::Settings => self.text(
                 "Key、模型同步、更新、备份、语言和关于。",
@@ -371,49 +371,108 @@ impl Copy {
     }
 
     pub fn key_heading(self) -> &'static str {
-        self.text("粘贴 API Key", "Paste your API key")
+        self.text("固定演示 token", "Fixed demo token")
     }
 
     pub fn key_label(self) -> &'static str {
-        self.text("API Key", "API key")
+        self.text("演示 token", "Demo token")
     }
 
     pub fn key_placeholder(self) -> &'static str {
-        self.text("粘贴完整的 Key", "Paste the complete key")
+        self.text("固定演示 token（只读）", "Fixed demo token (read-only)")
     }
 
     pub fn key_guidance(self) -> &'static str {
         self.text(
-            "在 Alloto 控制台复制 API Key，粘贴到这里。Key 只保存在本次会话的内存里。",
-            "Copy the API key from the Alloto console and paste it here. The key stays in this session's memory only.",
+            "本预览不会读取系统剪贴板或真实 Key。点 Use demo token（使用演示 token）继续。",
+            "This preview never reads the OS clipboard or a real key. Choose Use demo token to continue.",
         )
     }
 
     pub fn key_storage_note(self) -> &'static str {
         self.text(
-            "本预览不写系统钥匙串、不保存 Key。正式版由 D1 凭据模块接入 macOS 钥匙串或 Windows 凭据管理器。",
-            "This preview does not write the OS keychain or save the key. The production build will use the D1 credential module for the macOS Keychain or Windows Credential Manager.",
+            "本预览不读取系统剪贴板、不写系统钥匙串、不保存 token。正式版由 D1 凭据模块接入 macOS 钥匙串或 Windows 凭据管理器。",
+            "This preview never reads the OS clipboard, writes the keychain, or saves the token. The production build will use the D1 credential module for the macOS Keychain or Windows Credential Manager.",
+        )
+    }
+
+    pub fn footer_storage_note(self) -> &'static str {
+        self.text(
+            "演示模式 · 不读剪贴板、不保存 token",
+            "Demo mode · no clipboard read, no token storage",
         )
     }
 
     pub fn key_validation_note(self) -> &'static str {
         self.text(
-            "验证只发一次模型请求；同一次会话里后续配置复用已验证的模型清单。",
-            "Validation makes one model request; later configuration in the same session reuses the validated catalog.",
+            "演示 token 只触发一次模拟模型请求；同一次会话里后续模拟配置复用已验证的模型清单。",
+            "The demo token triggers one simulated model request; later simulated configuration in the same session reuses the validated catalog.",
         )
     }
 
     pub fn no_key_guidance(self) -> &'static str {
         self.text(
-            "还没有填 Key。先粘贴 Key 并点 Continue（继续）；没有 Key 就先去 Alloto 控制台创建或复制。",
-            "No key yet. Paste one and choose Continue, or create or copy a key in the Alloto console first.",
+            "本预览还没有验证演示 token。点 Use demo token（使用演示 token）继续；真实 Key 输入会在后续集成里接入。",
+            "This preview has not validated the demo token yet. Choose Use demo token to continue; real key input arrives in a later integration.",
         )
     }
 
     pub fn network_guidance(self) -> &'static str {
         self.text(
-            "网络不通。检查网络或代理，确认能访问 api.alloto.ai，再点 Retry（重试）。",
-            "No network. Check the connection or proxy, make sure api.alloto.ai is reachable, then choose Retry.",
+            "网络不通。检查网络或代理后重试。",
+            "No network. Check the connection or proxy, then retry.",
+        )
+    }
+
+    pub fn simulated_offline_guidance_text(self) -> &'static str {
+        self.text(
+            "这是固定的离线演示场景，不会真的联网。要看正常流程，请用 --scenario full 重新启动预览。",
+            "This is a fixed offline simulation and uses no network. To see the normal flow, relaunch the preview with --scenario full.",
+        )
+    }
+
+    pub fn simulated_offline_guidance(self) -> ErrorText {
+        ErrorText {
+            title: self.text("离线演示场景", "Offline simulation").to_owned(),
+            guidance: self.simulated_offline_guidance_text().to_owned(),
+            original: None,
+        }
+    }
+
+    pub fn simulated_invalid_token_guidance(self) -> ErrorText {
+        ErrorText {
+            title: self
+                .text("失效 token 演示场景", "Invalid token simulation")
+                .to_owned(),
+            guidance: self
+                .text(
+                    "这是固定的失效 token 演示，不会真的验证。要用演示 token 走正常流程，请用 --scenario full 重新启动预览。",
+                    "This is a fixed invalid-token simulation and does not validate anything. To use the demo token in the normal flow, relaunch the preview with --scenario full.",
+                )
+                .to_owned(),
+            original: None,
+        }
+    }
+
+    pub fn simulated_no_models_guidance(self) -> ErrorText {
+        ErrorText {
+            title: self
+                .text("无模型演示场景", "No-models simulation")
+                .to_owned(),
+            guidance: self
+                .text(
+                    "这是固定的无模型演示，不会真的请求套餐。要用演示 token 走正常流程，请用 --scenario full 重新启动预览。",
+                    "This is a fixed no-models simulation and does not query a plan. To use the demo token in the normal flow, relaunch the preview with --scenario full.",
+                )
+                .to_owned(),
+            original: None,
+        }
+    }
+
+    pub fn results_simulated_note(self) -> &'static str {
+        self.text(
+            "模拟结果：不会写入任何客户端、不会联网；Restart 和 Cherry Studio 只记录提示。",
+            "Simulated results: nothing is written, no network is used, and Restart/Cherry Studio only record a notice.",
         )
     }
 
@@ -590,7 +649,7 @@ impl Copy {
     }
 
     pub fn backups_heading(self) -> &'static str {
-        self.text("备份", "Backups")
+        self.text("备份（模拟）", "Backups (simulated)")
     }
 
     pub fn backup_empty(self) -> &'static str {
@@ -602,8 +661,8 @@ impl Copy {
 
     pub fn undo_note(self) -> &'static str {
         self.text(
-            "撤销会恢复该客户端写入前的备份；每家可以单独撤销，也可以全部撤销。",
-            "Undo restores that client's pre-write backup. You can undo one client or all of them.",
+            "模拟撤销会恢复该客户端写入前的模拟备份；每家可以单独撤销，也可以全部撤销。全部撤销由 D1 按记录的更改执行，不只是当前显示的行。",
+            "Simulated undo restores that client's simulated pre-write backup. You can undo one client or all of them. Undo all follows D1's recorded changes, not only the rendered rows.",
         )
     }
 
@@ -623,15 +682,15 @@ impl Copy {
 
     pub fn steps_intro(self) -> &'static str {
         self.text(
-            "下面两家的值只用于当前会话。复制 Key、Base URL 和模型名，按编号填写。",
-            "The values below are for this session only. Copy the key, base URL, and model name, then follow the numbered steps.",
+            "下面的值都是固定演示数据；Base URL 指向不可解析的 example.invalid，不会写入 Cursor 或 Cline。",
+            "The values below are fixed demo data; the Base URL points at the non-resolving example.invalid domain. Nothing is written to Cursor or Cline.",
         )
     }
 
     pub fn steps_no_key(self) -> &'static str {
         self.text(
-            "还没有可显示的 Key。先回到连接页验证 Key，再查看步骤。",
-            "There is no key to show yet. Return to the connect screen and validate a key first.",
+            "本预览还没有验证演示 token。先回到连接页点 Use demo token（使用演示 token），再查看步骤。",
+            "This preview has not validated the demo token yet. Return to the connect screen and choose Use demo token first.",
         )
     }
 
@@ -646,16 +705,16 @@ impl Copy {
     pub fn cursor_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "打开 Cursor 设置里的 Models（模型）页。",
-                "Open Models in Cursor settings.",
+                "模拟步骤：打开 Cursor 设置里的 Models（模型）页。",
+                "Simulated step: open Models in Cursor settings.",
             ),
             self.text(
-                "在 OpenAI API Key 里粘贴上面的 Key，并打开 Override OpenAI Base URL。",
-                "Paste the key into OpenAI API Key and enable Override OpenAI Base URL.",
+                "在 OpenAI API Key 里填入上面的演示 token，并打开 Override OpenAI Base URL。",
+                "Enter the demo token above into OpenAI API Key and enable Override OpenAI Base URL.",
             ),
             self.text(
-                "填入上面的 Base URL 和模型名，保存后新建一次对话测试。",
-                "Enter the Base URL and model above, save, then start a new chat to test.",
+                "填入上面的 Base URL 和模型名后保存；本预览不会真的写入或发起请求。",
+                "Enter the Base URL and model above and save; this preview never writes or sends a request.",
             ),
         ]
     }
@@ -663,35 +722,35 @@ impl Copy {
     pub fn cline_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "打开 Cline 的设置，API Provider 选 OpenAI Compatible。",
-                "Open Cline settings and choose OpenAI Compatible as the API Provider.",
+                "模拟步骤：打开 Cline 的设置，API Provider 选 OpenAI Compatible。",
+                "Simulated step: open Cline settings and choose OpenAI Compatible as the API Provider.",
             ),
             self.text(
-                "填入上面的 Base URL、Key 和模型名。",
-                "Enter the Base URL, key, and model above.",
+                "填入上面的 Base URL、演示 token 和模型名。",
+                "Enter the Base URL, demo token, and model above.",
             ),
             self.text(
-                "保存后新建一次对话测试；Cline 目前不支持 Alloto 自动写入。",
-                "Save and start a new chat to test. Alloto does not write Cline configuration yet.",
+                "保存即可；本预览不会真的写入，Cline 目前也不支持 Alloto 自动写入。",
+                "Save only; this preview never writes, and Alloto does not write Cline configuration yet.",
             ),
         ]
     }
 
     pub fn settings_key_heading(self) -> &'static str {
-        self.text("API Key", "API key")
+        self.text("演示 token", "Demo token")
     }
 
     pub fn settings_key_present(self) -> &'static str {
         self.text(
-            "本次会话已有一个验证过的 Key（仅在内存中）。",
-            "A validated key is present for this session (memory only).",
+            "本次会话已有一个验证过的演示 token（仅在内存中）。",
+            "A validated demo token is present for this session (memory only).",
         )
     }
 
     pub fn settings_key_missing(self) -> &'static str {
         self.text(
-            "本次会话还没有验证过的 Key。回到连接页粘贴 Key。",
-            "No validated key in this session. Return to the connect screen and paste one.",
+            "本次会话还没有验证过演示 token。回到连接页使用演示 token。",
+            "No validated demo token in this session. Return to the connect screen and use the demo token.",
         )
     }
 
@@ -701,8 +760,8 @@ impl Copy {
 
     pub fn settings_sync_note(self) -> &'static str {
         self.text(
-            "开启后，启动时重新获取模型清单；清单仍只请求一次。",
-            "When on, the model list is refreshed at launch; it is still fetched only once per refresh.",
+            "开启后，启动时重新获取模拟模型清单；清单仍只请求一次。",
+            "When on, the simulated model list is refreshed at launch; it is still fetched only once per refresh.",
         )
     }
 
@@ -721,8 +780,8 @@ impl Copy {
 
     pub fn settings_update_note(self) -> &'static str {
         self.text(
-            "正式版通过 dl.alloto.ai 检查签名更新；本预览不发请求。",
-            "The production build checks signed updates at dl.alloto.ai; this preview makes no request.",
+            "正式版通过更新服务检查签名更新；本预览不发请求。",
+            "The production build checks signed updates through the update service; this preview makes no request.",
         )
     }
 
@@ -748,7 +807,7 @@ impl Copy {
     }
 
     pub fn settings_backup_heading(self) -> &'static str {
-        self.text("备份", "Backups")
+        self.text("备份（模拟）", "Backups (simulated)")
     }
 
     pub fn settings_language_heading(self) -> &'static str {
@@ -821,17 +880,17 @@ impl Copy {
             Language::Chinese => match issue.code {
                 ErrorCode::InvalidKey => ErrorText {
                     title: "API Key 无效（401）".to_owned(),
-                    guidance: "到 Alloto 控制台复制完整 Key，确认没有多余空格后重试。".to_owned(),
+                    guidance: "演示 token 无效。点 Use demo token（使用演示 token）重新验证。".to_owned(),
                     original: None,
                 },
                 ErrorCode::Network => ErrorText {
                     title: "网络不通".to_owned(),
-                    guidance: "检查网络或代理，确认能访问 api.alloto.ai 后重试。".to_owned(),
+                    guidance: "检查网络或代理后重试；本预览可用 --scenario full 查看正常流程。".to_owned(),
                     original: None,
                 },
                 ErrorCode::NoModels => ErrorText {
                     title: "套餐里没有可用模型".to_owned(),
-                    guidance: "在 Alloto 控制台确认套餐含模型；刚购买可稍等几分钟再试。".to_owned(),
+                    guidance: "确认套餐含模型后重试；本预览可用 --scenario full 跳过这个模拟失败。".to_owned(),
                     original: None,
                 },
                 ErrorCode::InvalidConfig => ErrorText {
@@ -886,21 +945,21 @@ impl Copy {
             Language::English => match issue.code {
                 ErrorCode::InvalidKey => ErrorText {
                     title: "The API key is invalid (401)".to_owned(),
-                    guidance: "Copy the complete key from the Alloto console, make sure there are no stray spaces, and try again."
+                    guidance: "The demo token is invalid. Choose Use demo token to validate again."
                         .to_owned(),
                     original: None,
                 },
                 ErrorCode::Network => ErrorText {
                     title: "No network".to_owned(),
                     guidance:
-                        "Check the connection or proxy, make sure api.alloto.ai is reachable, and try again."
+                        "Check the connection or proxy and retry; in this preview, --scenario full shows the normal flow."
                             .to_owned(),
                     original: None,
                 },
                 ErrorCode::NoModels => ErrorText {
                     title: "The plan has no available models".to_owned(),
                     guidance:
-                        "Confirm the plan has models in the Alloto console; if you just purchased it, wait a few minutes and retry."
+                        "Confirm the plan has models and retry; in this preview, --scenario full bypasses this simulated failure."
                             .to_owned(),
                     original: None,
                 },

@@ -30,6 +30,6 @@ pub use contract::{
 #[allow(unused_imports)]
 pub use copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
 #[allow(unused_imports)]
-pub use mock::{DEMO_KEY, FakeCore, Scenario};
+pub use mock::{DEMO_TOKEN, FakeCore, Scenario};
 #[allow(unused_imports)]
 pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
