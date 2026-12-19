@@ -327,15 +327,14 @@ impl CertMaterial {
             .with_safe_default_protocol_versions()
             .expect("safe protocol versions")
             .with_no_client_auth()
-            .with_single_cert(vec![cert.clone()], key)
+            // The ephemeral issuer may not be discoverable by a native chain
+            // builder. Sending it makes it a candidate, not a trust anchor.
+            .with_single_cert(vec![cert.clone(), self.ca_der.clone()], key)
             .expect("valid server certificate and key");
         Arc::new(config)
     }
 
     /// The exact leaf certificate the loopback TLS server presents for `host`.
-    /// The native macOS harness writes this DER to a temporary file so the real
-    /// `security verify-cert` command can verify the same leaf the production
-    /// client sees, without adding an extra root or borrowing another cert.
     fn leaf_der(&self, host: &str) -> Option<&CertificateDer<'static>> {
         self.leaves.get(host).map(|(cert, _)| cert)
     }
@@ -990,6 +989,58 @@ fn header_value(headers: &[(String, String)], name: &str) -> Option<String> {
         .iter()
         .find(|(header, _)| header == name)
         .map(|(_, value)| value.clone())
+}
+
+#[test]
+fn fixture_origin_sends_the_ephemeral_issuer_on_the_wire() {
+    let material = CertMaterial::generate();
+    let mut world = World::start(Scenario::ProxyUsed, &material).expect("start loopback origin");
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let connect = |root: Option<CertificateDer<'static>>| {
+        // This wire test uses an in-memory store, never the local OS trust settings.
+        let mut roots = rustls::RootCertStore::empty();
+        if let Some(root) = root {
+            roots.add(root).expect("add in-memory trust anchor");
+        }
+        let config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .expect("safe protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(config),
+            "dl.alloto.ai".try_into().expect("valid server name"),
+        )
+        .expect("create TLS client");
+        let mut stream = TcpStream::connect(world.dl_addr).expect("connect to loopback origin");
+        stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+        stream.set_write_timeout(Some(READ_TIMEOUT)).unwrap();
+        client.complete_io(&mut stream)?;
+        Ok::<_, io::Error>(client)
+    };
+
+    let client =
+        connect(Some(material.ca_der.clone())).expect("handshake with the trusted fixture");
+    let chain = client
+        .peer_certificates()
+        .expect("server certificate chain");
+    assert_eq!(chain.len(), 2, "the origin must send its leaf and issuer");
+    assert_eq!(chain.first(), material.leaf_der("dl.alloto.ai"));
+    assert_eq!(chain.get(1), Some(&material.ca_der));
+
+    let error =
+        connect(None).expect_err("receiving the issuer on the wire must not make it trusted");
+    assert!(
+        matches!(
+            error.get_ref().and_then(|error| error.downcast_ref()),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
+        ),
+        "expected an unknown issuer, got {error:?}"
+    );
+    world.stop();
 }
 
 #[test]

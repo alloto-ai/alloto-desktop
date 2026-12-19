@@ -25,7 +25,7 @@
 //! credential-store entry is injected into the native path.
 //!
 //! On macOS the harness also runs the real `security verify-cert` against the
-//! exact fixture leaf, and a direct production `/probe` immediately after the
+//! exact fixture chain, and a direct production `/probe` immediately after the
 //! temporary Admin trust entry is installed. That direct positive has no
 //! `CONNECT` and no injected root, so it separates native trust visibility from
 //! proxy routing. Trust removal is best-effort and bounded on the disposable
@@ -94,6 +94,8 @@ const MISMATCH_HOST: &str = "wrong-host.invalid";
 const MISMATCH_PROBE: &str = "https://wrong-host.invalid/probe";
 const NON_MATCHING_BYPASS: &str = "example.invalid";
 const FIXTURE_TEMP_PREFIX: &str = "alloto-native-platform-";
+#[cfg(any(target_os = "macos", windows))]
+const FIXTURE_CA_FILE: &str = "native-ca.der";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(target_os = "macos")]
 const VERIFY_CERT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -325,12 +327,12 @@ fn run_hosted() -> Result<(), String> {
         // uses no injected root and reads the actual native proxy settings.
         //
         // The separate `security verify-cert` run is diagnostic only: it uses
-        // the exact leaf DER, asks the OS for its own reason, and never adds an
-        // extra root. Its output is printed on success and on failure.
+        // the same chain candidates as the wire and lets the OS choose which
+        // anchors to trust. Its output is printed on success and on failure.
         #[cfg(target_os = "macos")]
         {
             clear_records(&world);
-            let verify_report = verify_fixture_leaf(&material, &temp, NATIVE_HOST);
+            let verify_report = verify_fixture_chain(&material, &temp, NATIVE_HOST);
             eprintln!("{verify_report}");
             match run_child_with_evidence(
                 &world,
@@ -610,13 +612,11 @@ fn run_child_with_evidence(
         .map_err(|error| format!("{error}\nobserved {}", describe_observed(world)))
 }
 
-/// Run the real OS verifier against the exact fixture leaf. The leaf is signed
-/// directly by the ephemeral fixture CA, so no intermediate file is needed and
-/// `-r`/an extra root is deliberately never passed: the root must come from the
-/// actual runner trust context (the temporary Admin trust record and keychain
-/// search list installed by this harness). Output is diagnostic only.
+/// Feed the OS verifier the same leaf and issuer as the TLS peer. Repeated
+/// `-c` supplies chain candidates, not anchors (`-r`); trust still has to come
+/// from the runner's installed Admin trust record. Output is diagnostic only.
 #[cfg(target_os = "macos")]
-fn verify_fixture_leaf(material: &CertMaterial, temp: &TempDir, host: &str) -> String {
+fn verify_fixture_chain(material: &CertMaterial, temp: &TempDir, host: &str) -> String {
     let Some(leaf) = material.leaf_der(host) else {
         return format!("security verify-cert {host}: skipped; fixture leaf is missing");
     };
@@ -629,9 +629,23 @@ fn verify_fixture_leaf(material: &CertMaterial, temp: &TempDir, host: &str) -> S
     let Some(path) = path.to_str() else {
         return format!("security verify-cert {host}: skipped; fixture leaf path is not UTF-8");
     };
+    let ca_path = temp.path().join(FIXTURE_CA_FILE);
+    let Some(ca_path) = ca_path.to_str() else {
+        return format!("security verify-cert {host}: skipped; fixture CA path is not UTF-8");
+    };
     match run_command_with_timeout(
         "security",
-        &["verify-cert", "-c", path, "-p", "ssl", "-s", host],
+        &[
+            "verify-cert",
+            "-c",
+            path,
+            "-c",
+            ca_path,
+            "-p",
+            "ssl",
+            "-s",
+            host,
+        ],
         None,
         VERIFY_CERT_TIMEOUT,
     ) {
@@ -2034,7 +2048,7 @@ mod macos {
                 );
             }
             let keychain = temp.path().join("native-trust.keychain-db");
-            let cert_file = temp.path().join("native-ca.der");
+            let cert_file = temp.path().join(FIXTURE_CA_FILE);
             fs::write(&cert_file, ca_der)
                 .map_err(|error| format!("write {}: {error}", cert_file.display()))?;
             let prior_search = read_search_list()?;
@@ -2315,7 +2329,7 @@ mod macos {
         );
         let mut command = Command::new("/usr/bin/security");
         match path.file_name().and_then(|name| name.to_str()) {
-            Some("native-ca.der") => command.args(["remove-trusted-cert", "-d"]),
+            Some(FIXTURE_CA_FILE) => command.args(["remove-trusted-cert", "-d"]),
             Some("native-trust.keychain-db") => command.arg("delete-keychain"),
             _ => panic!("not a fixture cleanup path"),
         };
@@ -2842,7 +2856,7 @@ mod windows {
                 "refusing to install a test root whose thumbprint already exists".to_owned(),
             );
         }
-        let ca_path = temp.path().join("native-ca.der");
+        let ca_path = temp.path().join(FIXTURE_CA_FILE);
         fs::write(&ca_path, ca_der)
             .map_err(|error| format!("write {}: {error}", ca_path.display()))?;
         let ca_path = ca_path.to_string_lossy().into_owned();
@@ -2853,9 +2867,16 @@ mod windows {
             sha1,
             installed: true,
         };
-        if let Err(error) = run_checked("certutil", &["-user", "-addstore", "Root", &ca_path]) {
+        // Microsoft documents -f for scripted Root imports. Keep this import
+        // in CurrentUser and verify the exact fixture thumbprint independently.
+        eprintln!(
+            "installing fixture CA {} via certutil -f -user -addstore Root",
+            state.thumbprint
+        );
+        if let Err(error) = run_checked("certutil", &["-f", "-user", "-addstore", "Root", &ca_path])
+        {
             return Err(combine_rollback(
-                format!("certutil addstore failed: {error}"),
+                format!("certutil -f -user -addstore Root failed: {error}"),
                 remove_trust(&mut state),
             ));
         }
