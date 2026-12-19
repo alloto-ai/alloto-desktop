@@ -5,10 +5,12 @@
 #   trial screenshot:    macos-15-intel, macos-26-intel, windows-11-arm
 #
 # Every call runs the whole platform gate on that image: formatting, clippy with
-# -D warnings, nextest, the updater crate tests, an explicitly opted-in
-# hosted-only native proxy/OS-trust harness, a build of the actual app binary,
-# the embedded OS-minimum check for that binary, and (by default) a real GPUI
-# probe window capture. The screenshot must pass the Rust PNG validator (probe
+# -D warnings, nextest, the updater crate tests, a build of the actual app
+# binary, the embedded OS-minimum check for that binary, (by default) a real
+# GPUI probe window capture, and finally the explicitly opted-in hosted-only
+# native proxy/OS-trust harness. The native harness runs after capture so its
+# system trust/proxy mutation (and any dialog it can cause) cannot perturb the
+# screenshot stage. The screenshot must pass the Rust PNG validator (probe
 # background plus three product-owned marker blocks in order) before it is
 # uploaded. The uploaded artifact URL is returned as a workflow output so
 # ci.yml can require it and label it by the exact image name.
@@ -219,20 +221,8 @@ jobs:
       # root `--workspace` run above does not include it. Run its locked tests,
       # including the loopback-only proxy/TLS integration test, on every image.
       - name: Run updater crate tests
+        id: updater-tests
         run: cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
-
-      # Hosted-only native harness. This step opts the process in explicitly;
-      # the test entry point independently requires GITHUB_ACTIONS=true and
-      # RUNNER_ENVIRONMENT=github-hosted before it snapshots or mutates any
-      # proxy, keychain, trust, or registry value. On a normal developer
-      # machine the test returns before touching the host.
-      - name: Run native updater platform trust and proxy tests
-        if: inputs.native_platform_tests
-        env:
-          ALLOTO_NATIVE_PLATFORM_TEST: "1"
-        run: >-
-          cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
-          native_platform_tests -- --nocapture --test-threads=1
 
       # Builds the app binary and the screenshot validator. The minimum check
       # and the capture both inspect this same executable.
@@ -476,3 +466,25 @@ jobs:
             ""
           ) + $mode
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      # Hosted-only native harness. It runs last, after the screenshot capture,
+      # validation, upload and summary, so the system proxy/keychain/trust
+      # mutation (and any dialog it can cause) cannot perturb the screenshot
+      # stage. It still runs when a screenshot failed, as long as the baseline
+      # updater tests succeeded and the job was not cancelled, so every image
+      # keeps native coverage with strict (never continue-on-error) failures.
+      # This step opts the process in explicitly; the test entry point
+      # independently requires GITHUB_ACTIONS=true and
+      # RUNNER_ENVIRONMENT=github-hosted before it snapshots or mutates any
+      # proxy, keychain, trust, or registry value. On a normal developer
+      # machine the test returns before touching the host.
+      - name: Run native updater platform trust and proxy tests
+        if: >-
+          inputs.native_platform_tests &&
+          !cancelled() &&
+          steps.updater-tests.outcome == 'success'
+        env:
+          ALLOTO_NATIVE_PLATFORM_TEST: "1"
+        run: >-
+          cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
+          native_platform_tests -- --nocapture --test-threads=1

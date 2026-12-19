@@ -353,6 +353,22 @@ struct World {
 
 impl World {
     fn start(scenario: Scenario, material: &CertMaterial) -> io::Result<Self> {
+        Self::start_scoped(scenario, material, false)
+    }
+
+    /// The native harness changes the host-wide system proxy, so unrelated
+    /// runner processes also reach this loopback proxy. Route only the fixture
+    /// catalog host there; every other target keeps the proxy's 502 denial and
+    /// can never become ambient tunnel evidence.
+    fn start_native(scenario: Scenario, material: &CertMaterial) -> io::Result<Self> {
+        Self::start_scoped(scenario, material, true)
+    }
+
+    fn start_scoped(
+        scenario: Scenario,
+        material: &CertMaterial,
+        fixture_only: bool,
+    ) -> io::Result<Self> {
         let dl = TcpListener::bind("127.0.0.1:0")?;
         let gh = TcpListener::bind("127.0.0.1:0")?;
         let obj = TcpListener::bind("127.0.0.1:0")?;
@@ -363,8 +379,9 @@ impl World {
         let direct_port = direct.local_addr()?.port();
         let dl_addr = dl.local_addr()?;
 
-        let routes = BTreeMap::from([
-            ("dl.alloto.ai".to_owned(), dl.local_addr()?),
+        let fixture_host = "dl.alloto.ai";
+        let mut routes = BTreeMap::from([
+            (fixture_host.to_owned(), dl.local_addr()?),
             ("github.com".to_owned(), gh.local_addr()?),
             (
                 "objects.githubusercontent.com".to_owned(),
@@ -373,6 +390,9 @@ impl World {
             ("127.0.0.1".to_owned(), direct.local_addr()?),
             (SYSTEM_HOST.to_owned(), direct.local_addr()?),
         ]);
+        if fixture_only {
+            routes.retain(|host, _| host == fixture_host);
+        }
 
         let records = Arc::new(Mutex::new(Records::default()));
         let stop = Arc::new(AtomicBool::new(false));

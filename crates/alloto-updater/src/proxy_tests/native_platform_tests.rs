@@ -240,6 +240,63 @@ fn loopback_dns_mapping_keeps_the_ephemeral_port() {
 }
 
 #[test]
+fn native_scope_denies_every_other_connect_target() {
+    let material = CertMaterial::generate();
+    let mut world =
+        World::start_native(Scenario::ProxyUsed, &material).expect("start scoped loopback proxy");
+
+    fn connect(proxy: SocketAddr, authority: &str) -> Vec<u8> {
+        let mut client = std::net::TcpStream::connect(proxy).expect("connect loopback proxy");
+        client
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .expect("set read timeout");
+        write!(
+            client,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )
+        .expect("write CONNECT");
+        super::read_head(&mut client).expect("read proxy response")
+    }
+
+    let denied = connect(world.proxy_addr, "github.com:443");
+    assert!(
+        denied.starts_with(b"HTTP/1.1 502"),
+        "{}",
+        String::from_utf8_lossy(&denied)
+    );
+    let fixture = connect(world.proxy_addr, "dl.alloto.ai:443");
+    assert!(
+        fixture.starts_with(b"HTTP/1.1 200"),
+        "{}",
+        String::from_utf8_lossy(&fixture)
+    );
+
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            {
+                let records = world.records.lock().expect("records");
+                if records.connects.len() == 2
+                    && records.connects[0].response_status == Some(502)
+                    && records.connects[1].response_status == Some(200)
+                {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                let records = world.records.lock().expect("records");
+                panic!(
+                    "the proxy did not record the expected CONNECT statuses: {}",
+                    describe_records(&records)
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    world.stop();
+}
+
+#[test]
 fn platform_verifier_rejects_a_fixture_signed_by_a_different_ca() {
     let server_material = CertMaterial::generate();
     let wrong_ca = CertMaterial::generate();
@@ -294,7 +351,7 @@ fn settle() {
 
 fn run_hosted() -> Result<(), String> {
     let material = CertMaterial::generate();
-    let mut world = World::start(Scenario::ProxyUsed, &material)
+    let mut world = World::start_native(Scenario::ProxyUsed, &material)
         .map_err(|error| format!("could not start loopback proxy/origin: {error}"))?;
 
     let temp = TempDir::new()?;
@@ -477,23 +534,43 @@ fn describe_records(records: &super::Records) -> String {
     format!("CONNECTs [{connects}]; origins [{origins}]")
 }
 
+/// A CONNECT response counts as tunnel evidence only after the loopback proxy
+/// wrote an established status. A 502 for an unrouted target, a 407/405
+/// rejection, or a missing response is rejected ambient runner traffic that
+/// shares the native system proxy; it must never be counted as a fixture
+/// request. The proxy still tunnels only to loopback fixture origins.
+fn connect_established(status: Option<u16>) -> bool {
+    status.is_some_and(|status| (200..300).contains(&status))
+}
+
+const PROXIED_FIXTURE_TUNNELS: usize = 2;
+
 fn assert_proxied(world: &World) -> Result<(), String> {
     let records = world.records.lock().expect("records");
+    assert_proxied_records(&records)
+}
+
+fn assert_proxied_records(records: &super::Records) -> Result<(), String> {
     let authority = format!("{NATIVE_HOST}:443");
-    if records.connects.len() < 2 {
+    if records.connects.iter().any(|connect| {
+        connect.authority != authority && connect_established(connect.response_status)
+    }) {
         return Err(format!(
-            "expected catalog and artifact CONNECTs; observed {}",
-            describe_records(&records)
+            "an unrelated CONNECT was accepted by the fixture proxy; observed {}",
+            describe_records(records)
         ));
     }
-    if records
+    let fixture_tunnels = records
         .connects
         .iter()
-        .any(|connect| connect.authority != authority)
-    {
+        .filter(|connect| {
+            connect.authority == authority && connect_established(connect.response_status)
+        })
+        .count();
+    if fixture_tunnels != PROXIED_FIXTURE_TUNNELS {
         return Err(format!(
-            "a CONNECT escaped the fixed catalog host; observed {}",
-            describe_records(&records)
+            "expected exactly {PROXIED_FIXTURE_TUNNELS} established fixture CONNECTs; observed {}",
+            describe_records(records)
         ));
     }
     require_origin(&records.origins, NATIVE_HOST, "/desktop/latest.json")?;
@@ -509,10 +586,18 @@ fn assert_proxied(world: &World) -> Result<(), String> {
 
 fn assert_bypassed(world: &World) -> Result<(), String> {
     let records = world.records.lock().expect("records");
-    if !records.connects.is_empty() {
+    assert_bypassed_records(&records)
+}
+
+fn assert_bypassed_records(records: &super::Records) -> Result<(), String> {
+    if records
+        .connects
+        .iter()
+        .any(|connect| connect_established(connect.response_status))
+    {
         return Err(format!(
-            "the native exception still used the proxy; observed {}",
-            describe_records(&records)
+            "the native exception still established a CONNECT tunnel; observed {}",
+            describe_records(records)
         ));
     }
     require_origin(&records.origins, NATIVE_HOST, "/desktop/latest.json")?;
@@ -3113,6 +3198,128 @@ mod parser_tests {
         assert!(message.contains("fixture-catalog-host -> 200"));
         assert!(message.contains("other-origin"));
         assert!(message.contains("fixture-catalog"));
+    }
+
+    const FIXTURE_AUTHORITY: &str = "dl.alloto.ai:443";
+
+    fn synthetic_records(
+        connects: &[(&str, Option<u16>)],
+        origins: &[(&'static str, &str)],
+    ) -> super::super::Records {
+        super::super::Records {
+            connects: connects
+                .iter()
+                .map(
+                    |&(authority, response_status)| super::super::ConnectRecord {
+                        authority: authority.to_owned(),
+                        proxy_authorization: None,
+                        response_status,
+                    },
+                )
+                .collect(),
+            origins: origins
+                .iter()
+                .map(|&(host, path)| super::super::OriginRecord {
+                    host,
+                    path: path.to_owned(),
+                    headers: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn fixture_origins() -> [(&'static str, &'static str); 2] {
+        [
+            (NATIVE_HOST, "/desktop/latest.json"),
+            (NATIVE_HOST, FIXTURE_ARTIFACT_PATH),
+        ]
+    }
+
+    #[test]
+    fn proxied_evidence_counts_only_established_fixture_tunnels() {
+        let records = synthetic_records(
+            &[
+                (FIXTURE_AUTHORITY, Some(200)),
+                ("ambient.invalid:443", Some(502)),
+                (FIXTURE_AUTHORITY, Some(200)),
+                ("ambient.invalid:443", None),
+                ("ambient.invalid:443", Some(502)),
+            ],
+            &fixture_origins(),
+        );
+        assert_proxied_records(&records)
+            .expect("rejected ambient CONNECTs are not fixture evidence");
+        assert!(!describe_records(&records).contains("ambient.invalid"));
+    }
+
+    #[test]
+    fn proxied_evidence_rejects_an_accepted_ambient_tunnel() {
+        let records = synthetic_records(
+            &[
+                (FIXTURE_AUTHORITY, Some(200)),
+                ("ambient.invalid:443", Some(200)),
+                (FIXTURE_AUTHORITY, Some(200)),
+            ],
+            &fixture_origins(),
+        );
+        let error =
+            assert_proxied_records(&records).expect_err("an accepted unrelated tunnel must fail");
+        assert!(error.contains("unrelated CONNECT was accepted"), "{error}");
+        assert!(!error.contains("ambient.invalid"), "{error}");
+    }
+
+    #[test]
+    fn proxied_evidence_requires_the_exact_fixture_tunnel_count() {
+        for connects in [
+            vec![
+                (FIXTURE_AUTHORITY, Some(200)),
+                ("ambient.invalid:443", Some(502)),
+            ],
+            vec![
+                (FIXTURE_AUTHORITY, Some(200)),
+                (FIXTURE_AUTHORITY, Some(200)),
+                (FIXTURE_AUTHORITY, Some(200)),
+            ],
+        ] {
+            let records = synthetic_records(&connects, &fixture_origins());
+            let error = assert_proxied_records(&records).expect_err("a count mismatch must fail");
+            assert!(error.contains("established fixture CONNECTs"), "{error}");
+        }
+    }
+
+    #[test]
+    fn proxied_evidence_does_not_ignore_a_missing_fixture_request() {
+        let connects = [
+            (FIXTURE_AUTHORITY, Some(200)),
+            (FIXTURE_AUTHORITY, Some(200)),
+        ];
+        let records = synthetic_records(&connects, &[(NATIVE_HOST, "/desktop/latest.json")]);
+        let error =
+            assert_proxied_records(&records).expect_err("a missing artifact request must fail");
+        assert!(error.contains("signed artifact"), "{error}");
+    }
+
+    #[test]
+    fn bypass_evidence_counts_only_established_tunnels() {
+        let records = synthetic_records(
+            &[
+                ("ambient.invalid:443", Some(502)),
+                ("ambient.invalid:443", None),
+            ],
+            &fixture_origins(),
+        );
+        assert_bypassed_records(&records).expect("rejected ambient CONNECTs are not tunnels");
+    }
+
+    #[test]
+    fn bypass_evidence_rejects_every_established_tunnel() {
+        for authority in [FIXTURE_AUTHORITY, "ambient.invalid:443"] {
+            let records = synthetic_records(&[(authority, Some(200))], &fixture_origins());
+            let error = assert_bypassed_records(&records)
+                .expect_err("an established tunnel must fail the bypass phase");
+            assert!(error.contains("established a CONNECT tunnel"), "{error}");
+        }
     }
 
     #[test]
