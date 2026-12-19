@@ -1,10 +1,11 @@
 //! Alloto desktop core.
 //!
-//! D0 only provides the client registry that the README parity test and the
-//! window scaffold share. Configuration writing and installation detection
-//! belong to D1 and are intentionally absent here.
+//! D0 provides the client registry that the README parity test and the window
+//! scaffold share. D1 adds a read-only install inventory and the JSON `status`
+//! report. Configuration writing is intentionally still absent.
 
 mod clients;
+pub mod install;
 mod probe;
 
 pub use clients::{CLIENTS, ClientSpec};
