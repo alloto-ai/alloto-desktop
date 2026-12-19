@@ -48,13 +48,13 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::Arc,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
-    HttpRequest, HttpTransport, ReqwestTransport, TransportConfig,
+    HttpRequest, HttpResponse, HttpTransport, ReqwestTransport, TransportConfig, TransportFailure,
     proxy::{NoProxySource, PlatformProxySettings, ProxyEndpoint, ResolvedProxy},
 };
 
@@ -72,9 +72,21 @@ const CHILD_TEST_NAME: &str = "proxy_tests::native_platform_tests::native_child"
 const SENTINEL: &str = "ALLOTO_NATIVE_PLATFORM_CHILD_OK";
 #[cfg(target_os = "macos")]
 const MAC_PROXY_HELPER_ENV: &str = "ALLOTO_NATIVE_MAC_PROXY_HELPER";
+#[cfg(target_os = "macos")]
+const MAC_TRUST_HELPER_ENV: &str = "ALLOTO_NATIVE_MAC_TRUST_HELPER";
+#[cfg(target_os = "macos")]
+const MAC_TRUST_HELPER_CERT_ENV: &str = "ALLOTO_NATIVE_MAC_TRUST_CERT_FILE";
+#[cfg(target_os = "macos")]
+const MAC_TRUST_HELPER_TEST: &str =
+    "proxy_tests::native_platform_tests::macos::trust_cleanup_child";
+#[cfg(target_os = "macos")]
+const MAC_TRUST_HELPER_RESULT: &str = "ALLOTO_NATIVE_MAC_TRUST_RESULT";
+#[cfg(target_os = "macos")]
+const MAX_TRUST_CERT_BYTES: u64 = 64 * 1024;
 
 const NATIVE_HOST: &str = "dl.alloto.ai";
 const NATIVE_PROBE: &str = "https://dl.alloto.ai/probe";
+const FIXTURE_ARTIFACT_PATH: &str = "/v0.3.0/macos/aarch64/Alloto-macos-aarch64.dmg";
 const MISMATCH_HOST: &str = "wrong-host.invalid";
 const MISMATCH_PROBE: &str = "https://wrong-host.invalid/probe";
 const NON_MATCHING_BYPASS: &str = "example.invalid";
@@ -83,9 +95,15 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const VERIFY_CERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The disposable hosted VM only needs a bounded attempt. A stuck
 /// `security remove-trusted-cert` must not consume the whole job or trigger a
-/// second long retry from `Drop`.
+/// second long retry from `Drop`. Each lookup also runs in the bounded helper.
 #[cfg(target_os = "macos")]
-const TRUST_REMOVE_TIMEOUT: Duration = Duration::from_secs(20);
+const TRUST_REMOVE_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(target_os = "macos")]
+const TRUST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard deadline for the whole helper: both Security-framework lookups, the
+/// removal command, and process teardown.
+#[cfg(target_os = "macos")]
+const TRUST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -94,6 +112,7 @@ enum Phase {
     Proxied,
     Bypass,
     HostnameMismatch,
+    PostDelete,
 }
 
 impl Phase {
@@ -104,6 +123,7 @@ impl Phase {
             Self::Proxied => "proxied",
             Self::Bypass => "bypass",
             Self::HostnameMismatch => "hostname-mismatch",
+            Self::PostDelete => "post-delete",
         }
     }
 
@@ -114,6 +134,7 @@ impl Phase {
             "proxied" => Some(Self::Proxied),
             "bypass" => Some(Self::Bypass),
             "hostname-mismatch" => Some(Self::HostnameMismatch),
+            "post-delete" => Some(Self::PostDelete),
             _ => None,
         }
     }
@@ -355,7 +376,24 @@ fn run_hosted() -> Result<(), String> {
             Phase::HostnameMismatch,
             world.dl_addr.port(),
             world.proxy_addr.port(),
-        )
+        )?;
+
+        // Windows keeps the strong post-removal negative: removal is verified
+        // first, then a fresh process must reject the same fixture. macOS
+        // cleanup intentionally remains best-effort on the disposable runner.
+        #[cfg(windows)]
+        {
+            let trust = trust.as_mut().expect("trust installed");
+            trust.remove()?;
+            settle();
+            run_child_with_evidence(
+                &world,
+                Phase::PostDelete,
+                world.dl_addr.port(),
+                world.proxy_addr.port(),
+            )?;
+        }
+        Ok(())
     })();
 
     let cleanup = cleanup_all(&mut trust, &mut proxy, &mut world);
@@ -395,22 +433,40 @@ fn assert_direct_positive(world: &World) -> Result<(), String> {
 }
 
 fn describe_records(records: &super::Records) -> String {
+    let fixture_authority = format!("{NATIVE_HOST}:443");
     let connects = records
         .connects
         .iter()
         .map(|connect| {
+            let label = if connect.authority == fixture_authority {
+                "fixture-catalog-host"
+            } else {
+                "other"
+            };
             let status = connect
                 .response_status
                 .map(|status| status.to_string())
                 .unwrap_or_else(|| "no response".to_owned());
-            format!("{} -> {status}", connect.authority)
+            format!("{label} -> {status}")
         })
         .collect::<Vec<_>>()
         .join(", ");
     let origins = records
         .origins
         .iter()
-        .map(|origin| format!("{}{}", origin.host, origin.path))
+        .map(|origin| {
+            if origin.host != NATIVE_HOST {
+                "other-origin"
+            } else if origin.path == "/desktop/latest.json" {
+                "fixture-catalog"
+            } else if origin.path == FIXTURE_ARTIFACT_PATH {
+                "fixture-artifact"
+            } else if origin.path == "/probe" {
+                "fixture-probe"
+            } else {
+                "other-origin"
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("CONNECTs [{connects}]; origins [{origins}]")
@@ -421,12 +477,8 @@ fn assert_proxied(world: &World) -> Result<(), String> {
     let authority = format!("{NATIVE_HOST}:443");
     if records.connects.len() < 2 {
         return Err(format!(
-            "expected catalog and artifact CONNECTs, saw {:?}",
-            records
-                .connects
-                .iter()
-                .map(|connect| connect.authority.as_str())
-                .collect::<Vec<_>>()
+            "expected catalog and artifact CONNECTs; observed {}",
+            describe_records(&records)
         ));
     }
     if records
@@ -434,7 +486,10 @@ fn assert_proxied(world: &World) -> Result<(), String> {
         .iter()
         .any(|connect| connect.authority != authority)
     {
-        return Err("a CONNECT escaped the fixed catalog host".to_owned());
+        return Err(format!(
+            "a CONNECT escaped the fixed catalog host; observed {}",
+            describe_records(&records)
+        ));
     }
     require_origin(&records.origins, NATIVE_HOST, "/desktop/latest.json")?;
     if !records
@@ -451,12 +506,8 @@ fn assert_bypassed(world: &World) -> Result<(), String> {
     let records = world.records.lock().expect("records");
     if !records.connects.is_empty() {
         return Err(format!(
-            "the native exception still used the proxy: {:?}",
-            records
-                .connects
-                .iter()
-                .map(|connect| connect.authority.as_str())
-                .collect::<Vec<_>>()
+            "the native exception still used the proxy; observed {}",
+            describe_records(&records)
         ));
     }
     require_origin(&records.origins, NATIVE_HOST, "/desktop/latest.json")?;
@@ -622,7 +673,7 @@ fn child_run() -> Result<(), String> {
 
     let mapping = match phase {
         Phase::Proxied => LoopbackDns::deny_all(),
-        Phase::Untrusted | Phase::DirectPositive | Phase::Bypass => {
+        Phase::Untrusted | Phase::DirectPositive | Phase::Bypass | Phase::PostDelete => {
             LoopbackDns::new([(NATIVE_HOST, SocketAddr::from(([127, 0, 0, 1], port)))])
         }
         Phase::HostnameMismatch => {
@@ -637,7 +688,7 @@ fn child_run() -> Result<(), String> {
     .map_err(|error| format!("transport: {error}"))?;
 
     match phase {
-        Phase::Untrusted | Phase::HostnameMismatch => {
+        Phase::Untrusted | Phase::PostDelete | Phase::HostnameMismatch => {
             let url = if phase == Phase::HostnameMismatch {
                 MISMATCH_PROBE
             } else {
@@ -658,8 +709,9 @@ fn child_run() -> Result<(), String> {
                 })?;
             if !is_certificate_verification_failure(&message) {
                 return Err(format!(
-                    "{} did not fail in certificate verification: {message}",
-                    phase.as_str()
+                    "{} did not fail in certificate verification: {}",
+                    phase.as_str(),
+                    classify_native_transport_failure(&message)
                 ));
             }
         }
@@ -668,9 +720,12 @@ fn child_run() -> Result<(), String> {
                 url: NATIVE_PROBE.to_owned(),
                 headers: Vec::new(),
             };
-            let mut response = transport
-                .get_with_error_chain(request)
-                .map_err(|error| format!("direct positive /probe failed: {error}"))?;
+            let mut response = transport.get_with_error_chain(request).map_err(|error| {
+                format!(
+                    "direct positive /probe failed: {}",
+                    classify_native_transport_failure(&error)
+                )
+            })?;
             if response.status != 200 {
                 return Err(format!(
                     "direct positive /probe returned HTTP {}",
@@ -686,7 +741,19 @@ fn child_run() -> Result<(), String> {
                 return Err("direct positive /probe body differs from the fixture".to_owned());
             }
         }
-        Phase::Proxied | Phase::Bypass => check_fixture_update(&transport, &config)?,
+        Phase::Proxied | Phase::Bypass => {
+            let last_failure = Arc::new(Mutex::new(None));
+            let diagnostic = NativeDiagnosticTransport {
+                inner: &transport,
+                last_failure: Arc::clone(&last_failure),
+            };
+            check_fixture_update(&diagnostic, &config).map_err(|error| {
+                match last_failure.lock().ok().and_then(|mut slot| slot.take()) {
+                    Some(reason) => format!("{error}; native transport reason: {reason}"),
+                    None => error,
+                }
+            })?;
+        }
     }
     Ok(())
 }
@@ -699,6 +766,81 @@ fn is_certificate_verification_failure(message: &str) -> bool {
         || message.contains("unknownissuer")
         || message.contains("unknown issuer")
         || message.contains("invalid peer certificate")
+}
+
+/// Test-only adapter around the fixture client. It preserves the real
+/// reqwest/rustls source-chain category before returning the redacted
+/// production failure, and it never places the raw chain in the error.
+struct NativeDiagnosticTransport<'a> {
+    inner: &'a ReqwestTransport,
+    last_failure: Arc<Mutex<Option<String>>>,
+}
+
+impl HttpTransport for NativeDiagnosticTransport<'_> {
+    fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
+        match self.inner.get_with_error_chain(request) {
+            Ok(response) => Ok(response),
+            Err(detail) => {
+                let reason = classify_native_transport_failure(&detail);
+                if let Ok(mut slot) = self.last_failure.lock() {
+                    *slot = Some(reason);
+                }
+                // Keep the functional error redacted. The classified reason is
+                // logged only through the separate diagnostic sink.
+                Err(TransportFailure::new("request failed"))
+            }
+        }
+    }
+}
+
+/// Reduce a detailed reqwest/rustls source chain to a known, bounded category.
+/// Raw URLs, URIs, paths, query strings, credentials, and unrelated details are
+/// never returned.
+fn classify_native_transport_failure(detail: &str) -> String {
+    let lower = detail.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if has(&["unknownissuer", "unknown issuer"]) {
+        return "certificate verification failed: UnknownIssuer".to_owned();
+    }
+    if has(&["invalid peer certificate"]) {
+        return "certificate verification failed: invalid peer certificate".to_owned();
+    }
+    if has(&[
+        "notvalidforname",
+        "not valid for name",
+        "hostname mismatch",
+        "certificate not valid for name",
+    ]) {
+        return "certificate verification failed: hostname mismatch".to_owned();
+    }
+    if has(&["badsignature", "bad signature"]) {
+        return "certificate verification failed: bad signature".to_owned();
+    }
+    if has(&["expired", "notvalidyet", "not valid yet"]) {
+        return "certificate verification failed: validity period".to_owned();
+    }
+    if has(&["certificate", "cert verify", "x509"]) {
+        return "certificate verification failed".to_owned();
+    }
+    if has(&["tls", "handshake"]) {
+        return "TLS handshake failed".to_owned();
+    }
+    if has(&["proxy"]) {
+        return "proxy request failed".to_owned();
+    }
+    if has(&["dns", "resolve", "name or service not known"]) {
+        return "DNS resolution failed".to_owned();
+    }
+    if has(&["connection refused"]) {
+        return "connection refused".to_owned();
+    }
+    if has(&["connection reset", "connection closed", "unexpected eof"]) {
+        return "connection closed".to_owned();
+    }
+    if has(&["timed out", "timeout"]) {
+        return "request timed out".to_owned();
+    }
+    "request failed".to_owned()
 }
 
 fn validate_native_proxy(
@@ -732,7 +874,11 @@ fn validate_native_proxy(
     };
     let should_bypass = matches!(
         phase,
-        Phase::Untrusted | Phase::DirectPositive | Phase::Bypass | Phase::HostnameMismatch
+        Phase::Untrusted
+            | Phase::DirectPositive
+            | Phase::Bypass
+            | Phase::HostnameMismatch
+            | Phase::PostDelete
     );
     if crate::proxy::native_bypass_matches(value, NATIVE_HOST) != should_bypass {
         return Err(
@@ -1139,6 +1285,8 @@ mod macos {
     };
 
     use super::*;
+
+    use std::{os::unix::process::CommandExt, sync::mpsc};
 
     // Public SDK functions not bound by system-configuration 0.7.
     unsafe extern "C" {
@@ -1813,14 +1961,7 @@ mod macos {
     impl MacTrustState {
         pub(super) fn install(ca_der: &[u8], temp: &Rc<TempDir>) -> Result<Self, String> {
             require_hosted_opt_in()?;
-            let der = CFData::from_buffer(ca_der);
-            let cert = unsafe {
-                SecCertificateCreateWithData(std::ptr::null(), der.as_concrete_TypeRef())
-            };
-            if cert.is_null() {
-                return Err("Security could not decode the fixture certificate".to_owned());
-            }
-            let cert = unsafe { CFType::wrap_under_create_rule(cert) };
+            let cert = decode_cert(ca_der)?;
             if admin_trust_present(&cert)? {
                 return Err(
                     "refusing to replace a preexisting Admin trust record for the fixture CA"
@@ -1912,27 +2053,15 @@ mod macos {
             }
         }
 
-        /// Best-effort removal on the disposable hosted VM. Removal failure or
-        /// timeout is reported as a warning; it never becomes the test's own
-        /// result and is never retried from `Drop`.
+        /// Best-effort removal on the disposable hosted VM. The whole attempt
+        /// (both Security-framework lookups and removal) runs in one bounded,
+        /// hosted-guarded subprocess. Failure or timeout is a warning; it never
+        /// becomes the test's own result and is never retried from `Drop`.
         fn remove_best_effort(&mut self) -> Option<String> {
             if !self.trust_may_exist {
                 return None;
             }
-            let Some(cert_path) = self.cert_file.to_str() else {
-                return Some("fixture certificate path is not UTF-8".to_owned());
-            };
-            let warning = attempt_admin_trust_removal(
-                || admin_trust_present(&self.cert),
-                || {
-                    run_checked_with_timeout(
-                        "sudo",
-                        &["-n", "security", "remove-trusted-cert", "-d", cert_path],
-                        TRUST_REMOVE_TIMEOUT,
-                    )
-                    .map(|_| ())
-                },
-            );
+            let warning = run_bounded_trust_cleanup(&self.cert_file);
             if warning.is_none() {
                 self.trust_may_exist = false;
             }
@@ -2012,36 +2141,239 @@ mod macos {
         }
     }
 
-    /// Convert the exact Admin-trust removal attempt into a warning. A timeout,
-    /// command failure, or still-present record is diagnostic evidence only on
-    /// a disposable GitHub-hosted VM; the caller keeps the test's own result.
-    fn attempt_admin_trust_removal(
-        mut lookup: impl FnMut() -> Result<bool, String>,
-        remove: impl FnOnce() -> Result<(), String>,
-    ) -> Option<String> {
-        let initial = lookup();
-        if initial == Ok(false) {
-            return None;
+    /// Convert the bounded helper's single result token into a warning. The
+    /// helper never emits raw command output, URLs, paths, or certificate data.
+    fn trust_cleanup_warning(exit_success: bool, stdout: &str) -> Option<String> {
+        let result = stdout.lines().find_map(|line| {
+            line.trim()
+                .strip_prefix(MAC_TRUST_HELPER_RESULT)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::trim)
+        });
+        match result {
+            Some("absent" | "removed") if exit_success => None,
+            Some("absent" | "removed") => Some(
+                "bounded trust cleanup helper exited unsuccessfully after reporting cleanup"
+                    .to_owned(),
+            ),
+            Some("still-present") => {
+                Some("the fixture Admin trust record is still present".to_owned())
+            }
+            Some("lookup-inconclusive") => Some(
+                "the fixture Admin trust lookup was inconclusive; removal was attempted".to_owned(),
+            ),
+            Some("lookup-timeout" | "verify-lookup-timeout") => {
+                Some("Security-framework trust lookup timed out".to_owned())
+            }
+            Some("lookup-failed" | "verify-lookup-failed") => {
+                Some("Security-framework trust lookup failed".to_owned())
+            }
+            Some("removal-timeout") => Some("security remove-trusted-cert timed out".to_owned()),
+            Some("removal-failed") => Some("security remove-trusted-cert failed".to_owned()),
+            Some("removal-start-failed") => {
+                Some("could not start security remove-trusted-cert".to_owned())
+            }
+            Some("missing-cert-path" | "read-error" | "cert-decode-error") => {
+                Some("could not load the exact fixture certificate for cleanup".to_owned())
+            }
+            Some("helper-error") => {
+                Some("bounded trust cleanup helper failed its hosted guard".to_owned())
+            }
+            Some(_) => Some("bounded trust cleanup helper reported an unknown result".to_owned()),
+            None => Some("bounded trust cleanup helper did not report a result".to_owned()),
         }
-        let removal = remove();
-        let verified = lookup();
-        let mut warnings = Vec::new();
-        if let Err(error) = initial {
-            warnings.push(format!("initial lookup failed: {error}"));
+    }
+
+    /// Run both lookups and removal, all inside one hosted-guarded child. The
+    /// parent kills the child's process group at the hard deadline so a stuck
+    /// Security-framework call or `security` grandchild cannot exceed it.
+    fn run_bounded_trust_cleanup(cert_file: &Path) -> Option<String> {
+        let executable = match env::current_exe() {
+            Ok(executable) => executable,
+            Err(error) => {
+                return Some(format!("could not locate trust cleanup helper: {error}"));
+            }
+        };
+        let Some(executable) = executable.to_str() else {
+            return Some("trust cleanup helper path is not UTF-8".to_owned());
+        };
+        let Some(cert_file) = cert_file.to_str() else {
+            return Some("fixture certificate path is not UTF-8".to_owned());
+        };
+        let mut command = Command::new("/usr/bin/sudo");
+        command.args([
+            "-n",
+            "/usr/bin/env",
+            "GITHUB_ACTIONS=true",
+            "RUNNER_ENVIRONMENT=github-hosted",
+            "ALLOTO_NATIVE_PLATFORM_TEST=1",
+            &format!("{MAC_TRUST_HELPER_ENV}=1"),
+            &format!("{MAC_TRUST_HELPER_CERT_ENV}={cert_file}"),
+            executable,
+            "--exact",
+            MAC_TRUST_HELPER_TEST,
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // The helper is the process-group leader, so a deadline kill can also
+        // reach a sudo/security grandchild where the platform permits it.
+        command.process_group(0);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                return Some(format!(
+                    "could not start bounded trust cleanup helper: {error}"
+                ));
+            }
+        };
+        let deadline = Instant::now() + TRUST_ATTEMPT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    return match child.wait_with_output() {
+                        Ok(output) => {
+                            let stdout = String::from_utf8_lossy(&output.stdout);
+                            trust_cleanup_warning(output.status.success(), &stdout)
+                        }
+                        Err(error) => Some(format!(
+                            "could not read bounded trust cleanup helper output: {error}"
+                        )),
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        unsafe {
+                            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Some(format!(
+                            "bounded trust cleanup helper timed out after {:?}",
+                            TRUST_ATTEMPT_TIMEOUT
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Some(format!("wait for bounded trust cleanup helper: {error}"));
+                }
+            }
         }
-        if let Err(error) = removal {
-            warnings.push(format!("removal failed: {error}"));
+    }
+
+    fn decode_cert(ca_der: &[u8]) -> Result<CFType, String> {
+        let der = CFData::from_buffer(ca_der);
+        let cert =
+            unsafe { SecCertificateCreateWithData(std::ptr::null(), der.as_concrete_TypeRef()) };
+        if cert.is_null() {
+            return Err("Security could not decode the fixture certificate".to_owned());
         }
+        Ok(unsafe { CFType::wrap_under_create_rule(cert) })
+    }
+
+    enum LookupFailure {
+        Timeout,
+        Failed,
+    }
+
+    /// Bound one Security-framework call. If it never returns, the helper
+    /// prints its result and exits, which terminates the blocked thread.
+    fn bounded_admin_trust_present(
+        ca_der: &[u8],
+        timeout: Duration,
+    ) -> Result<bool, LookupFailure> {
+        let (sender, receiver) = mpsc::channel();
+        let der = ca_der.to_vec();
+        let spawned = thread::Builder::new()
+            .name("native-trust-lookup".to_owned())
+            .spawn(move || {
+                let result = decode_cert(&der)
+                    .and_then(|cert| admin_trust_present(&cert))
+                    .map_err(|_| ());
+                let _ = sender.send(result);
+            });
+        if spawned.is_err() {
+            return Err(LookupFailure::Failed);
+        }
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(present)) => Ok(present),
+            Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(LookupFailure::Failed),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(LookupFailure::Timeout),
+        }
+    }
+
+    fn run_trust_removal(cert_file: &Path) -> Result<(), &'static str> {
+        let Some(cert_file) = cert_file.to_str() else {
+            return Err("removal-start-failed");
+        };
+        match run_command_with_timeout(
+            "security",
+            &["remove-trusted-cert", "-d", cert_file],
+            None,
+            TRUST_REMOVE_TIMEOUT,
+        ) {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(_) => Err("removal-failed"),
+            Err(error) if error.contains("timed out") => Err("removal-timeout"),
+            Err(_) => Err("removal-start-failed"),
+        }
+    }
+
+    fn run_trust_cleanup_child() -> String {
+        if require_hosted_opt_in().is_err() {
+            return "helper-error".to_owned();
+        }
+        let Some(cert_file) = env::var_os(MAC_TRUST_HELPER_CERT_ENV).map(PathBuf::from) else {
+            return "missing-cert-path".to_owned();
+        };
+        let mut input = Vec::new();
+        let Ok(mut file) = fs::File::open(&cert_file) else {
+            return "read-error".to_owned();
+        };
+        if std::io::Read::by_ref(&mut file)
+            .take(MAX_TRUST_CERT_BYTES + 1)
+            .read_to_end(&mut input)
+            .is_err()
+            || input.len() as u64 > MAX_TRUST_CERT_BYTES
+        {
+            return "read-error".to_owned();
+        }
+        let initial = bounded_admin_trust_present(&input, TRUST_LOOKUP_TIMEOUT);
+        if matches!(initial, Ok(false)) {
+            return "absent".to_owned();
+        }
+        let removal = run_trust_removal(&cert_file);
+        let verified = bounded_admin_trust_present(&input, TRUST_LOOKUP_TIMEOUT);
         match verified {
-            Ok(true) => warnings.push("the fixture Admin trust record is still present".to_owned()),
-            Ok(false) => {}
-            Err(error) => warnings.push(format!("verification lookup failed: {error}")),
+            Ok(false) if initial.is_ok() => "removed".to_owned(),
+            Ok(false) => "lookup-inconclusive".to_owned(),
+            Ok(true) => "still-present".to_owned(),
+            Err(LookupFailure::Timeout) => match removal {
+                Err(kind) => kind.to_owned(),
+                Ok(()) => "verify-lookup-timeout".to_owned(),
+            },
+            Err(LookupFailure::Failed) => match removal {
+                Err(kind) => kind.to_owned(),
+                Ok(()) => "verify-lookup-failed".to_owned(),
+            },
         }
-        if warnings.is_empty() {
-            None
-        } else {
-            Some(warnings.join("; "))
+    }
+
+    #[test]
+    fn trust_cleanup_child() {
+        if env::var_os(MAC_TRUST_HELPER_ENV).is_none() {
+            return;
         }
+        let result = run_trust_cleanup_child();
+        println!("{MAC_TRUST_HELPER_RESULT}={result}");
+        let _ = std::io::stdout().flush();
+        std::process::exit(0);
     }
 
     fn combine_rollback(error: String, rollback: Result<(), String>) -> String {
@@ -2180,47 +2512,60 @@ mod macos {
         }
 
         #[test]
-        fn admin_trust_removal_warns_without_failing() {
-            let present = std::cell::Cell::new(true);
-            let lookup = || Ok(present.get());
-            let warning =
-                attempt_admin_trust_removal(lookup, || Ok(())).expect("still present warns");
-            assert!(warning.contains("still present"));
+        fn bounded_trust_cleanup_warning_is_category_only() {
             assert!(
-                attempt_admin_trust_removal(lookup, || {
-                    present.set(false);
-                    Ok(())
-                })
+                trust_cleanup_warning(
+                    true,
+                    "running 1 test\nALLOTO_NATIVE_MAC_TRUST_RESULT=removed\n"
+                )
                 .is_none()
             );
-            assert!(attempt_admin_trust_removal(lookup, || panic!("already absent")).is_none());
-
+            assert!(
+                trust_cleanup_warning(true, "ALLOTO_NATIVE_MAC_TRUST_RESULT=absent\n").is_none()
+            );
             let warning =
-                attempt_admin_trust_removal(|| Ok(true), || Err("sudo timed out".to_owned()))
-                    .expect("timeout warns");
-            assert!(warning.contains("sudo timed out"));
+                trust_cleanup_warning(true, "ALLOTO_NATIVE_MAC_TRUST_RESULT=still-present\n")
+                    .expect("still present warns");
             assert!(warning.contains("still present"));
-        }
 
-        #[test]
-        fn admin_trust_removal_preserves_every_diagnostic() {
-            let mut observations = [
-                Err("initial lookup failed".to_owned()),
-                Err("verification failed".to_owned()),
-            ]
-            .into_iter();
-            let warning = attempt_admin_trust_removal(
-                || observations.next().unwrap(),
-                || Err("removal failed".to_owned()),
-            )
-            .expect("diagnostics warn");
-            for expected in [
-                "initial lookup failed",
-                "removal failed",
-                "verification failed",
+            let warning = trust_cleanup_warning(false, "ALLOTO_NATIVE_MAC_TRUST_RESULT=removed\n")
+                .expect("unsuccessful exit warns");
+            assert!(warning.contains("unsuccessfully"));
+
+            for (result, expected) in [
+                ("lookup-timeout", "timed out"),
+                ("verify-lookup-timeout", "timed out"),
+                ("lookup-failed", "lookup failed"),
+                ("verify-lookup-failed", "lookup failed"),
+                ("lookup-inconclusive", "inconclusive"),
+                ("removal-timeout", "timed out"),
+                ("removal-failed", "failed"),
+                ("removal-start-failed", "could not start"),
+                ("read-error", "could not load"),
+                ("helper-error", "hosted guard"),
             ] {
-                assert!(warning.contains(expected));
+                let line = format!("ALLOTO_NATIVE_MAC_TRUST_RESULT={result}");
+                let warning = trust_cleanup_warning(true, &line).expect("warning");
+                assert!(warning.contains(expected), "{result}: {warning}");
             }
+
+            let warning = trust_cleanup_warning(
+                true,
+                "noise https://user:pass@host/path?token=loopback-test-credential\n",
+            )
+            .expect("missing result warns");
+            assert!(!warning.contains("https"));
+            assert!(!warning.contains("token"));
+            assert!(!warning.contains("user"));
+            assert!(warning.contains("did not report"));
+
+            let warning = trust_cleanup_warning(
+                true,
+                "ALLOTO_NATIVE_MAC_TRUST_RESULT=unexpected loopback-test-credential\n",
+            )
+            .expect("unknown result warns");
+            assert!(!warning.contains("{{SECRET_"));
+            assert!(warning.contains("unknown result"));
         }
 
         #[test]
@@ -2752,17 +3097,17 @@ mod parser_tests {
     }
 
     #[test]
-    fn native_phases_round_trip_without_a_post_delete_requirement() {
+    fn native_phases_round_trip_including_the_windows_post_delete() {
         for phase in [
             Phase::Untrusted,
             Phase::DirectPositive,
             Phase::Proxied,
             Phase::Bypass,
             Phase::HostnameMismatch,
+            Phase::PostDelete,
         ] {
             assert_eq!(Phase::parse(phase.as_str()), Some(phase));
         }
-        assert_eq!(Phase::parse("post-delete"), None);
     }
 
     #[test]
@@ -2787,10 +3132,80 @@ mod parser_tests {
             }],
         };
         let message = describe_records(&records);
-        assert!(message.contains("-> 200"));
-        assert!(message.contains("-> no response"));
-        assert!(message.contains("dl.alloto.ai/probe"));
+        assert!(message.contains("fixture-catalog-host -> 200"));
+        assert!(message.contains("fixture-catalog-host -> no response"));
+        assert!(message.contains("fixture-probe"));
         assert!(!message.contains("authorization"));
+        assert!(!message.contains(NATIVE_HOST));
+    }
+
+    #[test]
+    fn routing_evidence_redacts_unrelated_request_targets() {
+        let records = super::super::Records {
+            connects: vec![
+                super::super::ConnectRecord {
+                    authority:
+                        "https://user:pass@other.example/path?token=loopback-test-credential"
+                            .to_owned(),
+                    proxy_authorization: None,
+                    response_status: Some(407),
+                },
+                super::super::ConnectRecord {
+                    authority: format!("{NATIVE_HOST}:443"),
+                    proxy_authorization: None,
+                    response_status: Some(200),
+                },
+            ],
+            origins: vec![
+                super::super::OriginRecord {
+                    host: "other.example",
+                    path: "/path?token=loopback-test-credential".to_owned(),
+                    headers: vec![(
+                        "authorization".to_owned(),
+                        "Bearer loopback-test-credential".to_owned(),
+                    )],
+                },
+                super::super::OriginRecord {
+                    host: NATIVE_HOST,
+                    path: "/desktop/latest.json".to_owned(),
+                    headers: Vec::new(),
+                },
+            ],
+        };
+        let message = describe_records(&records);
+        for secret in [
+            "user",
+            "other.example",
+            "path?",
+            "token",
+            "{{SECRET_",
+            "Bearer",
+        ] {
+            assert!(!message.contains(secret), "{secret}: {message}");
+        }
+        assert!(message.contains("other -> 407"));
+        assert!(message.contains("fixture-catalog-host -> 200"));
+        assert!(message.contains("other-origin"));
+        assert!(message.contains("fixture-catalog"));
+    }
+
+    #[test]
+    fn native_transport_failure_classification_is_bounded_and_sanitized() {
+        let detail = "error sending request: invalid peer certificate: UnknownIssuer | https://user:pass@other.example/path?token=loopback-test-credential";
+        let reason = classify_native_transport_failure(detail);
+        assert_eq!(reason, "certificate verification failed: UnknownIssuer");
+        assert!(!reason.contains("http"));
+        assert!(!reason.contains("user"));
+        assert!(!reason.contains("token"));
+        assert!(!reason.contains("{{SECRET_"));
+        assert_eq!(
+            classify_native_transport_failure("error sending request"),
+            "request failed"
+        );
+        assert_eq!(
+            classify_native_transport_failure("proxy HTTP 407"),
+            "proxy request failed"
+        );
     }
 
     fn resolved_proxy(port: u16, bypass: &str) -> ResolvedProxy {
@@ -2821,6 +3236,7 @@ mod parser_tests {
             (Phase::Proxied, NON_MATCHING_BYPASS),
             (Phase::Bypass, "dl.alloto.ai;<local>"),
             (Phase::HostnameMismatch, "*;<local>"),
+            (Phase::PostDelete, "*"),
         ] {
             assert!(
                 validate_native_proxy(&resolved_proxy(3128, bypass), phase, 3128).is_ok(),

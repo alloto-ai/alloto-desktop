@@ -836,14 +836,16 @@ fn handle_proxy(
     };
 
     if method != "CONNECT" {
-        set_connect_status(records, record_index, 405);
-        write_status(&mut client, 405, "Method Not Allowed");
+        if write_status(&mut client, 405, "Method Not Allowed") {
+            set_connect_status(records, record_index, 405);
+        }
         return;
     }
 
     if require_auth && proxy_authorization.as_deref() != Some(expected_auth) {
-        set_connect_status(records, record_index, 407);
-        write_status(&mut client, 407, "Proxy Authentication Required");
+        if write_status(&mut client, 407, "Proxy Authentication Required") {
+            set_connect_status(records, record_index, 407);
+        }
         return;
     }
 
@@ -851,26 +853,30 @@ fn handle_proxy(
         .rsplit_once(':')
         .map_or(authority.as_str(), |(host, _)| host);
     let Some(target) = routes.get(host) else {
-        set_connect_status(records, record_index, 502);
-        write_status(&mut client, 502, "Bad Gateway");
+        if write_status(&mut client, 502, "Bad Gateway") {
+            set_connect_status(records, record_index, 502);
+        }
         return;
     };
 
     let Ok(mut upstream) = TcpStream::connect(target) else {
-        set_connect_status(records, record_index, 502);
-        write_status(&mut client, 502, "Bad Gateway");
+        if write_status(&mut client, 502, "Bad Gateway") {
+            set_connect_status(records, record_index, 502);
+        }
         return;
     };
     let _ = upstream.set_read_timeout(Some(READ_TIMEOUT));
     let _ = upstream.set_write_timeout(Some(READ_TIMEOUT));
 
-    set_connect_status(records, record_index, 200);
+    // Record `200` only after the proxy actually wrote the established
+    // response. A recorded code is routing evidence, never TLS evidence.
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .is_err()
     {
         return;
     }
+    set_connect_status(records, record_index, 200);
 
     let (mut client_reader, mut upstream_writer) = match (client.try_clone(), upstream.try_clone())
     {
@@ -892,11 +898,13 @@ fn set_connect_status(records: &Arc<Mutex<Records>>, index: usize, status: u16) 
     }
 }
 
-fn write_status(stream: &mut TcpStream, status: u16, reason: &str) {
-    let _ = stream.write_all(
-        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .as_bytes(),
-    );
+fn write_status(stream: &mut TcpStream, status: u16, reason: &str) -> bool {
+    stream
+        .write_all(
+            format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .is_ok()
 }
 
 fn read_head(reader: &mut impl Read) -> io::Result<Vec<u8>> {
@@ -1386,8 +1394,8 @@ fn probe(transport: &ReqwestTransport, url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn check_fixture_update(
-    transport: &ReqwestTransport,
+fn check_fixture_update<T: HttpTransport + ?Sized>(
+    transport: &T,
     config: &TransportConfig,
 ) -> Result<(), String> {
     let key = fixture_key()?;

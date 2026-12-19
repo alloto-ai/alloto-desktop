@@ -224,12 +224,14 @@ Known limitations of this trial slice:
   bytes. The same child then proves the fixture is rejected by TLS verification
   while untrusted, accepted for a signed catalog-and-artifact download over
   `CONNECT`, accepted directly when the native bypass matches (with no
-  `CONNECT`), rejected for a platform-trusted chain with the wrong hostname,
-  and rejected again in a fresh process after the trust entry is removed. Every
-  touched value, including absent values and registry types plus the prior
-  keychain search list, is restored and checked; the harness refuses to
-  overwrite authenticated proxy settings it cannot restore. PAC/WPAD, saved
-  credentials, and credential stores are unused.
+  `CONNECT`), and rejected for a platform-trusted chain with the wrong
+  hostname. macOS also proves a direct positive `/probe` immediately after the
+  temporary Admin trust entry is installed and treats removal as best-effort on
+  the disposable hosted VM; Windows verifies removal and then rejects the
+  fixture again in a fresh process. Every touched value, including absent
+  values and registry types plus the prior keychain search list, is restored and
+  checked; the harness refuses to overwrite authenticated proxy settings it
+  cannot restore. PAC/WPAD, saved credentials, and credential stores are unused.
 - Native discovery is intentionally narrow. macOS reads the HTTP/HTTPS
   enable/host/port, the manual `ExceptionsList`, and `ExcludeSimpleHostnames`
   from the `SystemConfiguration` proxy dictionary. Windows reads `ProxyEnable`,
