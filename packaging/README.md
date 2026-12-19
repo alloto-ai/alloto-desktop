@@ -23,6 +23,7 @@ scripts/release/check-packaging-config.py 共享静态检查与受保护的打�
 scripts/release/dry-run-packaging.sh      只打印命令和产物名，不构建、不打包
 scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存 .app.tar.gz
 scripts/release/package-windows.ps1       Windows 实际构建、per-user NSIS
+scripts/release/resolve-packaging-python.ps1 为 Windows 脚本选定唯一的 python.exe
 scripts/release/tests/                    以上工具的静态/离线测试
 .github/workflows/desktop-packaging-prototype.yml  手动、免费 runner、只构建不发布
 ```

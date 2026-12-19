@@ -134,6 +134,16 @@ jobs:
             throw "packaging config contract failed"
           }
 
+      - name: Offline interpreter regression (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File scripts/release/tests/test_package_windows_python.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "package-windows interpreter regression failed"
+          }
+
       - name: Install pinned cargo-packager (Unix)
         if: runner.os != 'Windows'
         shell: bash
