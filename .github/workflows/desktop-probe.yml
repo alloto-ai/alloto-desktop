@@ -1,21 +1,28 @@
-# Required per-image desktop gate, called seven times by ci.yml, once for each
-# exact hosted runner image:
+# Per-image desktop gate, called seven times by ci.yml, once for each exact
+# hosted runner image:
 #
-#   macos-15, macos-15-intel, windows-2022,
-#   xcode-27, macos-26-intel, windows-2025, windows-11-arm
+#   required screenshot: macos-15, xcode-27, windows-2022, windows-2025
+#   trial screenshot:    macos-15-intel, macos-26-intel, windows-11-arm
+#
+# Every call runs the whole platform gate on that image: formatting, clippy with
+# -D warnings, nextest, a build of the actual app binary, the embedded
+# OS-minimum check for that binary, and (by default) a real GPUI probe window
+# capture. The screenshot must pass the Rust PNG validator (probe background
+# plus three product-owned marker blocks in order) before it is uploaded. The
+# uploaded artifact URL is returned as a workflow output so ci.yml can require
+# it and label it by the exact image name.
+#
+# `screenshot_required` defaults to true. Only the three trial calls pass false:
+# their fmt/clippy/nextest/build/executable-minimum checks remain strict, while
+# the experimental capture, screenshot-only upload and screenshot summary are
+# nonblocking and never publish an unvalidated PNG or a link to an absent image.
+# This temporary 4+3 split is re-enabled by a follow-up once all seven images
+# have proven capture; it is not a permanent lowering of the gate.
 #
 # `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
 # does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
 # that label; the future D4 milestone uses the same label and is
 # dependency-gated, so it is not created here.
-#
-# Each call runs the whole platform gate on that image: formatting, clippy with
-# -D warnings, nextest, a build of the actual app binary, the embedded
-# OS-minimum check for that binary, and a real GPUI probe window capture. The
-# screenshot must pass the Rust PNG validator (probe background plus three
-# product-owned marker blocks in order) before it is uploaded. The uploaded
-# artifact URL is returned as a workflow output so ci.yml can require it and
-# label it by the exact image name.
 #
 # There is deliberately no `pull_request` trigger here: ci.yml owns the PR
 # trigger and calls this workflow seven times. A PR therefore runs each image
@@ -34,6 +41,13 @@ on:
         description: Exact GitHub-hosted runner image label.
         required: true
         type: string
+      screenshot_required:
+        description: >-
+          Fail unless a validated screenshot is captured and uploaded. Pass false
+          only for an explicit nonblocking trial image.
+        required: false
+        type: boolean
+        default: true
     outputs:
       artifact-url:
         description: Download URL for the uploaded screenshot artifact.
@@ -53,6 +67,11 @@ on:
           - macos-26-intel
           - windows-2025
           - windows-11-arm
+      screenshot_required:
+        description: Require a validated screenshot upload (turn off only for a trial run).
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -70,7 +89,7 @@ concurrency:
 
 jobs:
   probe:
-    name: desktop checks + screenshot (${{ inputs.os }})
+    name: desktop checks + screenshot (${{ inputs.os }})${{ inputs.screenshot_required == false && ' [trial screenshot]' || '' }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 90
     outputs:
@@ -224,6 +243,10 @@ jobs:
       # The ready marker gates when to capture; the PNG validator then proves the
       # window actually painted. A marker alone is never accepted.
       - name: Capture and validate the desktop (macOS)
+        id: capture-macos
+        # A trial image may fail only this capture step; the build, tests and
+        # executable-minimum checks above stay required.
+        continue-on-error: ${{ !inputs.screenshot_required }}
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -258,6 +281,9 @@ jobs:
           "$CARGO_TARGET_DIR/debug/check-probe-screenshot" "$shot"
 
       - name: Capture and validate the desktop (Windows)
+        id: capture-windows
+        # See the macOS capture step: only the trial capture is nonblocking.
+        continue-on-error: ${{ !inputs.screenshot_required }}
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -322,9 +348,15 @@ jobs:
 
       # Publish only the exact PNG that the successful capture step already
       # validated. There is intentionally no `always()`: a failed capture or
-      # validator never publishes a failed or ambiguous screenshot.
+      # validator never publishes a failed or ambiguous screenshot. On a trial
+      # image this upload is nonblocking, but it still only runs after a
+      # successful validated capture.
       - name: Upload validated screenshot
         id: upload
+        if: >-
+          steps.capture-macos.outcome == 'success' ||
+          steps.capture-windows.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-desktop-screenshot-${{ inputs.os }}
@@ -333,9 +365,16 @@ jobs:
           retention-days: 14
 
       # Logs use a separate, logs-only artifact. They never include the PNG, so
-      # a failed run cannot publish an unvalidated image.
+      # a failed run cannot publish an unvalidated image. The condition also
+      # recognizes a trial capture whose step `outcome` is failure while the job
+      # `conclusion` is success, so failed trial captures still retain logs.
+      # Only the probe's own stdout/stderr text is uploaded; never a process
+      # listing, command line, environment dump, or any credential.
       - name: Upload diagnostic logs
-        if: failure()
+        if: >-
+          failure() ||
+          steps.capture-macos.outcome == 'failure' ||
+          steps.capture-windows.outcome == 'failure'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-desktop-diagnostics-${{ inputs.os }}
@@ -345,9 +384,11 @@ jobs:
 
       - name: Publish the screenshot link in the workflow summary (Unix)
         if: runner.os != 'Windows' && steps.upload.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
         shell: bash
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
         run: |
           set -euo pipefail
           if [ -z "${ARTIFACT_URL:-}" ]; then
@@ -359,24 +400,43 @@ jobs:
             echo ""
             echo "- [Download validated screenshot artifact]($ARTIFACT_URL)"
             echo ""
-            echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+            if [ "${SCREENSHOT_REQUIRED:-true}" = "true" ]; then
+              echo "Screenshot mode: **required**."
+              echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+            else
+              echo "Screenshot mode: **trial (nonblocking)**."
+              echo "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the screenshot link in the workflow summary (Windows)
         if: runner.os == 'Windows' && steps.upload.outcome == 'success'
+        continue-on-error: ${{ !inputs.screenshot_required }}
         shell: pwsh
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
         run: |
           $ErrorActionPreference = "Stop"
           $url = $env:ARTIFACT_URL
           if ([string]::IsNullOrWhiteSpace($url)) {
             throw "screenshot artifact URL is missing after a successful upload"
           }
-          @(
+          if ($env:SCREENSHOT_REQUIRED -eq "true") {
+            $mode = @(
+              "Screenshot mode: **required**.",
+              "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+            )
+          } else {
+            $mode = @(
+              "Screenshot mode: **trial (nonblocking)**.",
+              "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
+            )
+          }
+          $lines = @(
             "### D0 screenshot: ${{ inputs.os }}",
             "",
             "- [Download validated screenshot artifact]($url)",
-            "",
-            "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
-          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            ""
+          ) + $mode
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

@@ -11,7 +11,8 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - 一个最小 Rust workspace；
 - 一个真实可运行的 GPUI 窗口（`cargo run -p alloto-desktop`）；
 - 一个客户端名单的代码注册表，以及 README 与它的对照测试；
-- CI 骨架，以及在七个固定版本的托管 runner 镜像上自动抓取并校验真实窗口截图的必需检查。
+- CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
+  其中四个已验证镜像的截图抓取与校验是必需检查，另外三个镜像的截图暂时是非阻塞试运行。
 
 **还没有产品功能。** 配置写入、安装检测、命令行模式、界面流程、自动更新和发布都还没有实现，本仓库当前不声称能配置任何客户端。`LICENSE` 是仓库初始文件，本里程碑没有改动它。
 
@@ -63,6 +64,12 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
   `macos-26-intel`（macOS 26，Intel）、`windows-2025`、`windows-11-arm`。标签写死具体版本，
   不用 `*-latest`；GitHub 下线最老镜像时，换成下一个最老的托管镜像。`xcode-27` 是当前
   GitHub 公开托管提供的 macOS 27（Apple 芯片）镜像标签，所以不以 `macos-` 开头。
+- 截图是 **临时的 4+3 安排**：`macos-15`、`xcode-27`、`windows-2022`、
+  `windows-2025` 的截图抓取、PNG 校验和上传是必需检查；`macos-15-intel`、
+  `macos-26-intel`、`windows-11-arm` 的截图只是明确标注的非阻塞试运行。三个试运行镜像的
+  fmt、clippy、nextest、构建和实际可执行文件最低系统检查同样是严格必需的，缺一不可。
+  等三个镜像的截图证明稳定后，用后续改动把截图重新变成七个全部必需；本地或本次改动
+  不会降低编译/测试/最低系统门槛，也不修改任何 GitHub 设置。
 - 维护者注意：等 GitHub 提供 `macos-27` 标签后，把 `xcode-27` 换成 `macos-27`。后续 D4
   里程碑使用同一个 `xcode-27` 标签；D4 受依赖门控，本次不创建。
 - macOS 12 和 Windows 10 1903 本身没有在 CI 里启动测试；上面的实测范围是当前能拿到的
@@ -112,13 +119,18 @@ D0 只做构建和纯逻辑测试；真实窗口只在 CI 的七个平台 job �
   `cargo fmt --all --check`、
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo nextest run --locked --workspace --profile ci`、构建真实可执行文件、检查
-  可执行文件里写死的最低系统、启动真实 GPUI 探针窗口抓屏并校验 PNG、上传截图。Rust
-  检查和截图在同一个 job 内完成，避免同一平台重复构建；
+  可执行文件里写死的最低系统。然后只有四个已验证镜像
+  （`macos-15`、`xcode-27`、`windows-2022`、`windows-2025`）
+  必须抓屏、校验 PNG 并上传；`macos-15-intel`、`macos-26-intel`、
+  `windows-11-arm` 也会尝试抓屏，但截图失败只保留日志、不发布无效 PNG、不阻塞 job，
+  它们的编译/测试/构建/最低系统检查仍然严格必需。Rust 检查和截图在同一个 job 内完成，
+  避免同一平台重复构建；
 - `ci-gate`：`always()` 汇总全部十个上游结果。`changes` 和 `actionlint` 必须是
   `success`；`readme-parity` 只允许“PR + 范围解析成功 + 明确为范围外”的 `skipped`；
-  七个平台 job 必须全部 `success` 且各自带有以 `https://` 开头的非空 artifact URL。
-  任一 runner 缺失、job 失败/取消/跳过、可执行文件检查失败、PNG 校验失败或上传缺失
-  都会失败；
+  七个平台 job 必须全部 `success`；其中四个截图必需镜像还必须各自带有以 `https://`
+  开头的非空 artifact URL，三个试运行镜像允许没有截图或截图失败（仍会明确标注为
+  试运行）。任一 runner 缺失、平台 job 失败/取消/跳过、可执行文件检查失败、必需截图
+  校验失败或必需上传缺失都会失败；
 - `ci`：`needs: ci-gate`，复核 `ci-gate.result == success`，作为 MergeSpan 和分支保护
   要求的唯一必需状态。
 
@@ -128,16 +140,22 @@ Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改�
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
 
-## 托管 runner 自动截图与窗口校验（必需检查）
+## 托管 runner 自动截图与窗口校验（临时 4 必需 + 3 试运行）
 
 `.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用七个具名 job 各调用
 一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`xcode-27`、
-`macos-26-intel`、`windows-2025`、`windows-11-arm`。它：
+`macos-26-intel`、`windows-2025`、`windows-11-arm`。可复用调用的布尔输入
+`screenshot_required` 默认 `true`；`ci.yml` 只对 `macos-15-intel`、
+`macos-26-intel`、`windows-11-arm` 传 `false`。它：
 
 - 由 `ci.yml` 在每个 PR、队列候选 push、定时和手动运行上调用，每次跑全部七个镜像；
-  候选和只改文档的 PR 都不依赖 diff 跳过截图；
-- 也可直接 `workflow_dispatch` 手动运行，并在输入里选择要排查的单个镜像；工作流本身
-  不再监听 `pull_request`，避免 PR 和可复用调用重复跑两遍；
+  候选和只改文档的 PR 都不依赖 diff 跳过任何平台检查。七个镜像的截图都会尝试，
+  但只有四个已验证镜像的截图失败会让检查失败；
+- 也可直接 `workflow_dispatch` 手动运行，并在输入里选择要排查的单个镜像和是否需要
+  截图；工作流本身不再监听 `pull_request`，避免 PR 和可复用调用重复跑两遍；
+- `screenshot_required: true` 时，抓屏、PNG 校验、上传和 summary 都 fail-closed；为
+  `false` 时，只有这三项截图工作允许失败（step 级 `continue-on-error`），job 的其余
+  检查仍然必需，且编译/测试/构建/最低系统失败照样让 job 失败；
 - 在每个镜像上先跑 fmt、clippy、nextest，再构建实际可执行文件；macOS 读取
   `LC_BUILD_VERSION` 的 minos（必须是 12.0），Windows 读取可执行文件里嵌入的清单
   （必须声明 Windows 10），不是只检查源文件或编译参数；
@@ -151,14 +169,21 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
   `CopyFromScreen`），随后运行 `check-probe-screenshot` 校验 PNG：必须找到探针窗口
   背景和三个标记块，且三块在同一行、顺序正确、间距合理。空白图、只有 runner 桌面、
   或无关桌面图都会失败；
-- 只有校验通过后才上传**那一张准确的 PNG**；上传步骤没有 `always()`，校验失败不会
-  发布失败或可疑的截图。失败时另传一个只含日志的 diagnostics artifact，不包含 PNG。
-  summary 只在截图上传成功后给出链接，artifact 名称和 summary 都带准确镜像名。上传
-  不到文件或拿不到 artifact URL 都会让 job 失败；`ci-gate` 再独立确认七个非空链接；
+- 只有校验通过后才上传**那一张准确的 PNG**；上传步骤既没有 `always()`，也要求抓屏
+  step 的 outcome 是 success，校验失败不会发布失败或可疑的截图。在四个必需镜像上，
+  上传不到文件或拿不到 artifact URL 都会让 job 失败；三个试运行镜像的抓屏或上传失败
+  只让截图步骤记为 failure outcome，job 仍可 success。失败时另传一个只含探针
+  stdout/stderr 日志的 diagnostics artifact（条件同时识别 job failure 和试运行抓屏的
+  outcome=failure），不包含 PNG、进程列表、命令行、环境变量或任何凭据。summary 只在
+  截图真正上传成功后给出链接，绝不链接不存在的图片，并明确标注 required 还是 trial；
+  `ci-gate` 再独立确认四个必需镜像的非空 `https://` 链接；
 - 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
   `pull_request_target`，只使用 GitHub 托管 runner；
 - 截图来自真实窗口，但通过只代表“截图里确实有探针窗口和标记”，不是完整 UI 测试，
-  也不代替后续功能验收。
+  也不代替后续功能验收；试运行通过也还没有把该镜像升级成必需截图。
+- 这是临时的 4+3 状态：三个试运行镜像证明截图稳定后，用后续改动把它们的
+  `screenshot_required` 改回 `true`，恢复七个截图全部必需。本次不改任何 GitHub
+  设置，不使用 secret 或写 token，不发布也不 push。
 
 本地调试探针本身（不会自动抓屏；仅在需要时手动执行）：
 
