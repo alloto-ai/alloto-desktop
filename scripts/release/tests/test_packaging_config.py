@@ -312,6 +312,25 @@ class ToolingTextTests(unittest.TestCase):
         self.assertIn("--version =0.11.8", text)
         self.assertNotIn("cargo packager", text)
 
+    def test_windows_packager_uses_the_single_path_resolver(self):
+        text = (REPO_ROOT / "scripts" / "release" / "package-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn("resolve-packaging-python.ps1", text)
+        self.assertRegex(text, r"(?m)^\$python = Resolve-PackagingPython$")
+        # Get-Command reports every match on PATH; taking `.Path` joined them all.
+        self.assertNotIn("Get-Command", text)
+
+    def test_resolver_prefers_python_location_and_requires_one_application(self):
+        text = (REPO_ROOT / "scripts" / "release" / "resolve-packaging-python.ps1").read_text(encoding="utf-8")
+        self.assertLess(text.index("$env:pythonLocation"), text.index("@(Get-Command"))
+        self.assertIn("-CommandType Application", text)
+        self.assertIn("Test-Path -LiteralPath", text)
+        self.assertIn("return $pinned", text)
+        self.assertIn("throw", text)
+
+    def test_windows_packaging_prototype_runs_the_inert_interpreter_regression(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("scripts/release/tests/test_package_windows_python.ps1", text)
+
 
 if __name__ == "__main__":
     unittest.main()

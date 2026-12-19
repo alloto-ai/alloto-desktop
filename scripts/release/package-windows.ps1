@@ -4,7 +4,8 @@
 param([switch]$DryRun)
 
 $ErrorActionPreference = 'Stop'
-$python = (Get-Command python -CommandType Application -ErrorAction Stop).Path
+. (Join-Path $PSScriptRoot 'resolve-packaging-python.ps1')
+$python = Resolve-PackagingPython
 $checker = Join-Path $PSScriptRoot 'check-packaging-config.py'
 if ($DryRun) {
     & $python -B $checker --dry-run windows
