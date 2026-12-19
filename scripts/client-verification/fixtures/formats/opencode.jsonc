@@ -1,0 +1,12 @@
+{
+  // Synthetic JSONC sample only.
+  "$schema": "https://opencode.ai/config.json",
+  "model": "alloto-sample-model",
+  "provider": {
+    "alloto": {
+      "options": {
+        "baseURL": "https://api.example.invalid/v1",
+      },
+    },
+  },
+}

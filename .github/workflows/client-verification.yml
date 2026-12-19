@@ -1,0 +1,151 @@
+# Manual, read-only client verification for the thirteen Alloto desktop clients.
+#
+# This workflow is intentionally dispatch-only. It is not part of ci.yml, it is
+# not a required check, and it does not run on pull requests, pushes, schedules,
+# or MergeSpan queue candidates. Keeping it out of the gate means a verification
+# run can never block or weaken the repository's normal CI.
+#
+# A `workflow_dispatch` entry only appears in the GitHub UI after this file is
+# registered on the default branch. The staged path is therefore: review, merge
+# this new-file-only branch, then dispatch this workflow manually. See
+# scripts/client-verification/README.md.
+#
+# What the job does:
+#   * runs on one explicitly chosen GitHub-hosted image from the seven D0 images;
+#   * optionally installs official CLI packages with npm into the disposable
+#     runner only, then records `--version` and the resolved command path;
+#   * detects desktop app bundles and editor extensions without launching them;
+#   * checks expected config paths with lstat only - it never opens a config,
+#     never reads auth.json or a keychain entry, and never writes client config;
+#   * parses repository-owned synthetic format samples, not real client files;
+#   * on Windows, only lists WSL distributions; it never creates or starts one.
+#
+# It uses no secrets, requests `contents: read`, never uses pull_request_target,
+# sends no client API traffic, and takes no paid action.
+
+name: client-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Exact GitHub-hosted runner image (the seven D0 images).
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - windows-2022
+          - xcode-27
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
+      install_cli:
+        description: Install official npm CLI packages in the disposable runner (no login).
+        required: false
+        type: boolean
+        default: true
+      probe_wsl:
+        description: On Windows, list WSL distributions (never creates or starts one).
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-verification-${{ inputs.image }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: client verification (${{ inputs.image }})
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show runner context (macOS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "image=${{ inputs.image }}"
+          echo "os=${{ runner.os }} arch=${{ runner.arch }}"
+          uname -a
+        if: runner.os != 'Windows'
+
+      - name: Show runner context (Windows)
+        shell: pwsh
+        run: |
+          Write-Output "image=${{ inputs.image }}"
+          Write-Output "os=${{ runner.os }} arch=${{ runner.arch }}"
+          [System.Environment]::OSVersion.VersionString
+        if: runner.os == 'Windows'
+
+      - name: Run read-only verification (macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ALLOTO_VERIFY_INSTALL_CLI: ${{ inputs.install_cli }}
+          ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          args=(--out client-verification-output --platform macos)
+          if [ "${ALLOTO_VERIFY_INSTALL_CLI}" = "true" ]; then
+            args+=(--install-cli)
+          else
+            args+=(--no-install-cli)
+          fi
+          python3 scripts/client-verification/verify.py "${args[@]}"
+
+      - name: Run read-only verification (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ALLOTO_VERIFY_INSTALL_CLI: ${{ inputs.install_cli }}
+          ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
+          ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = $null
+          foreach ($name in @('python', 'python3')) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) {
+              & $cmd.Source --version *> $null
+              if ($LASTEXITCODE -eq 0) { $python = $cmd.Source; break }
+            }
+          }
+          if ($null -eq $python) { throw 'Python 3 is required to run the verifier' }
+
+          $verifyArgs = @('scripts/client-verification/verify.py', '--out', 'client-verification-output', '--platform', 'windows')
+          if ($env:ALLOTO_VERIFY_INSTALL_CLI -eq 'true') {
+            $verifyArgs += '--install-cli'
+          } else {
+            $verifyArgs += '--no-install-cli'
+          }
+          if ($env:ALLOTO_VERIFY_PROBE_WSL -eq 'true') {
+            $verifyArgs += '--probe-wsl'
+          } else {
+            $verifyArgs += '--no-probe-wsl'
+          }
+
+          & $python @verifyArgs
+          if ($LASTEXITCODE -ne 0) { throw "verify.py exited with $LASTEXITCODE" }
+
+      - name: Upload observation report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: client-verification-${{ inputs.image }}-${{ github.run_id }}
+          path: client-verification-output/
+          if-no-files-found: warn
+          retention-days: 14
