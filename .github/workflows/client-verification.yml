@@ -1,0 +1,146 @@
+# Manual, metadata-only client verification for the thirteen Alloto desktop clients.
+#
+# This workflow is intentionally dispatch-only. It is not part of ci.yml, it is
+# not a required check, and it does not run on pull requests, pushes, schedules,
+# or MergeSpan queue candidates. A verification run can never block or weaken
+# the repository's normal CI.
+#
+# A `workflow_dispatch` entry only appears in the GitHub UI after this file is
+# registered on the default branch. The staged path is therefore: review, merge
+# this new-file-only branch, then dispatch manually. See
+# scripts/client-verification/README.md.
+#
+# Slice 1 is metadata/fixture only:
+#   * no client binary is executed, including `--version`;
+#   * no package or desktop app is installed;
+#   * no config, auth file, keychain, or credential is opened;
+#   * no client API traffic is sent;
+#   * PATH presence, fixed app/extension/registry metadata, and canonical config
+#     candidates' lstat metadata are reported;
+#   * only repository-owned synthetic format samples are parsed;
+#   * on Windows, exactly one fixed `wsl.exe --list --quiet` may run; it reports
+#     a count only for usable list output and always reports `provisioned: unknown`.
+#     It never verifies WSL2 or touches a distro.
+#
+# It uses no secrets, requests `contents: read`, never uses pull_request_target,
+# takes no paid action, and uploads exactly two known report files. Upload runs
+# only after the collection step succeeded and both files are known to exist.
+
+name: client-verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Exact GitHub-hosted runner image (the seven D0 images).
+        required: true
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+          - windows-2022
+          - xcode-27
+          - macos-26-intel
+          - windows-2025
+          - windows-11-arm
+      probe_wsl:
+        description: On Windows, count WSL distributions with one fixed `wsl --list --quiet` (never starts one).
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: client-verification-${{ inputs.image }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: client verification (${{ inputs.image }})
+    runs-on: ${{ inputs.image }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run metadata-only verification (macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -euo pipefail
+          python3 scripts/client-verification/verify.py \
+            --out client-verification-output \
+            --platform macos
+
+      - name: Run metadata-only verification (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = $null
+          foreach ($name in @('python', 'python3')) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { $python = $cmd.Source; break }
+          }
+          if ($null -eq $python) { throw 'Python 3 is required to run the verifier' }
+
+          $verifyArgs = @(
+            'scripts/client-verification/verify.py',
+            '--out', 'client-verification-output',
+            '--platform', 'windows'
+          )
+          if ($env:ALLOTO_VERIFY_PROBE_WSL -eq 'true') {
+            $verifyArgs += '--probe-wsl'
+          } else {
+            $verifyArgs += '--no-probe-wsl'
+          }
+
+          & $python @verifyArgs
+          if ($LASTEXITCODE -ne 0) { throw "verify.py exited with $LASTEXITCODE" }
+
+      - name: Assert both report files exist (macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s client-verification-output/report.md
+          test -s client-verification-output/observations.json
+
+      - name: Assert both report files exist (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @('report.md', 'observations.json')) {
+            $path = Join-Path 'client-verification-output' $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "missing report file: $name"
+            }
+            if ((Get-Item -LiteralPath $path).Length -le 0) {
+              throw "empty report file: $name"
+            }
+          }
+
+      - name: Upload the two known report files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: client-verification-${{ inputs.image }}-${{ github.run_id }}
+          path: |
+            client-verification-output/report.md
+            client-verification-output/observations.json
+          if-no-files-found: error
+          retention-days: 14

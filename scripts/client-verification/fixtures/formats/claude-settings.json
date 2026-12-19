@@ -1,0 +1,7 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.example.invalid",
+    "ANTHROPIC_AUTH_TOKEN": "SYNTHETIC-NOT-A-KEY",
+    "ANTHROPIC_MODEL": "alloto-sample-model"
+  }
+}

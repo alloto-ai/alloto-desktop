@@ -1,0 +1,183 @@
+# Alloto 桌面端打包原型（D3 第一切片）
+
+本目录只做**打包**：`cargo-packager` 0.11.8 的固定配置、静态校验工具、macOS 的
+DMG 与更新包 `.app.tar.gz`、Windows 的 per-user NSIS x64/ARM64 载荷，以及一个
+只能手动触发、只构建不发布的托管原型 workflow。
+
+**本切片不做**：签名与密钥生成、更新器集成、更新清单/目录生成、真实签名、真实
+tag/Release、R2 上传、DNS、secret/environment 创建、付费 runner、GUI 运行时验证。
+发布流程的设计见后文「未来的 tag-only 发布设计」，实现要等 updater 的 wire
+contract 定稿并经过协调者复核。
+
+> 签名格式已由独立的 updater 切片写定为**普通 Ed25519 原始 detached 字节**
+> （待独立复核），不是 Minisign 信封。生产用的标准库 keygen/sign helper 会与
+> 审查通过的 wire contract 一起在**另一个切片**交付。本切片不包含、也不推荐
+> `cargo-packager signer` 或 Minisign 作为生产签名方案。
+
+## 文件
+
+```text
+packaging/macos/Packager.toml             cargo-packager 0.11.8 的 macOS 配置
+packaging/windows/Packager.toml           cargo-packager 0.11.8 的 Windows 配置
+scripts/release/check-packaging-config.py 共享静态检查与受保护的打包入口（无参数仅检查）
+scripts/release/dry-run-packaging.sh      只打印命令和产物名，不构建、不打包
+scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存 .app.tar.gz
+scripts/release/package-windows.ps1       Windows 实际构建、per-user NSIS
+scripts/release/tests/                    以上工具的静态/离线测试
+.github/workflows/desktop-packaging-prototype.yml  手动、免费 runner、只构建不发布
+```
+
+## 固定版本与产物名
+
+- 打包工具：`cargo-packager` **0.11.8**（`cargo install cargo-packager --version '=0.11.8' --locked`）。
+  脚本从 PATH 查找独立的 `cargo-packager` 可执行文件，要求其版本**恰好**是 `0.11.8`，
+  并直接使用同一路径打包（不通过 Cargo 别名）。配置按 0.11.8 的 camelCase schema 写。
+- 两个配置都显式写 `name = "alloto-desktop"`，静态检查会核对。
+- 应用版本：当前配置固定为 `0.1.0`，必须与根 `Cargo.toml` 的
+  `[workspace.package].version` 一致。未来发布工具会在不提交的临时副本里注入 tag
+  版本；本切片不实现该注入。
+- macOS（Apple 芯片或 Intel 原生构建，**未签名**），在 `target/packager/macos-<随机>/out/`：
+  - `Alloto.app`
+  - `Alloto_<version>_aarch64.dmg`（Apple 芯片）或 `Alloto_<version>_x64.dmg`（Intel）
+  - `Alloto.app.tar.gz`（更新包载荷，本切片只暂存，不签名）
+- Windows（原生 x64 或 ARM64 构建，**未签名**），在 `target/packager/windows-<随机>/out/`：
+  - `alloto-desktop_<version>_x64-setup.exe` 或 `alloto-desktop_<version>_arm64-setup.exe`
+  - `installMode = "currentUser"`：per-user 安装，不要求管理员权限。
+
+macOS 的 `minimumSystemVersion` 固定为 `12.0`，与 D0 的编译最低系统一致。Windows
+安装器本身不改变 D0 已验证的 Windows 10 清单。
+
+## 本地静态检查（不构建、不联网、不读密钥）
+
+```sh
+python3 scripts/release/check-packaging-config.py
+bash scripts/release/dry-run-packaging.sh
+```
+
+预期：第一条输出 `PASS  packaging configs are safe for cargo-packager 0.11.8 ...`；
+第二条打印打包计划后输出 `ok    dry run complete; nothing was built...`。
+`--require-tool` 只探测独立可执行文件的版本，不触发构建、签名或上传。静态检查拒绝原型
+不需要的键、`targetTriple`、偏离暂存布局的路径、重定向的配置路径，以及看起来像密钥的值。
+
+离线测试：
+
+```sh
+python3 -m unittest discover -s scripts/release/tests -p 'test_*.py'
+bash scripts/release/tests/test_dry_run.sh
+```
+
+测试只做静态/假工具验证，不生成密钥，不访问网络。
+
+## 本地实际打包
+
+请从受信任的本地检出目录运行，并使用受信任的 PATH 和 Rust 工具链。
+
+macOS（需要 Xcode 命令行工具和 Python 3.11+，未签名）：
+
+```sh
+cargo install cargo-packager --version '=0.11.8' --locked   # 只需一次
+bash scripts/release/package-macos.sh
+# 或者 --dry-run
+```
+
+Windows（PowerShell 7 + Python 3.12.4+，未签名）：
+
+```powershell
+cargo install cargo-packager --version '=0.11.8' --locked
+pwsh -NoProfile -File scripts/release/package-windows.ps1
+# 或者 -DryRun
+```
+
+两个脚本在打包前都会：
+
+- 使用同一个 `scripts/release/check-packaging-config.py` 验证配置并执行打包；不要直接
+  运行配置模板；
+- 拒绝任何继承来的 `CARGO_PACKAGER_SIGN_PRIVATE_KEY` /
+  `CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD`（0.11.8 会把它们当成签名配置），也拒绝
+  `CARGO_BUILD_TARGET`；
+- 在私有的全新暂存目录中以显式的原生 Rust target 构建，不打包以前的二进制。打包同一份
+  已经通过 D0 的 macOS 最低版本检查及 Mach-O 架构检查，或 Windows 清单及原生 PE 检查
+  的二进制；
+- 构建后复制已验证的配置，按 cargo-packager 实际使用的规范路径再次检查配置、二进制
+  和空输出目录；拒绝符号链接、Windows 重解析点和重定向路径；
+- 要求 `.app`、DMG、`.app.tar.gz`（或 NSIS setup.exe）全部存在；若出现 `.sig` 则失败。
+
+脚本保留暂存目录（包括构建中间产物）；不递归删除以前的输出。Windows 上游工具使用
+系统 LocalAppData 下的 `.cargo-packager`，可能重建 NSIS 缓存。脚本只允许使用本次新建
+的空缓存；若已有该目录（包括本次运行后），请先检查并手动移走，再运行。macOS 将工具
+缓存隔离在本次暂存目录中。首次打包时上游工具可能下载 DMG/NSIS 辅助工具。
+
+脚本打印 SHA-256，**不读密钥、不签名、不上传、不创建 Release**。macOS 脚本用标准 `tar`
+把 `Alloto.app` 暂存为 `Alloto.app.tar.gz`，
+作为未来更新器签名的唯一载荷；签名 helper 由独立切片提供。
+
+## 签名与密钥（不在本切片）
+
+- 不在本仓库生成、读取、打印或提交任何生产密钥。
+- 不提供 Minisign 兼容层；上游 0.11.8 的 `signer` 输出**不是**生产 handoff。
+- 生产 helper 将使用标准库实现普通 Ed25519 原始 detached 签名，并以独立 updater
+  切片审查通过的 `crates/alloto-updater/WIRE_FORMAT.md` 为准（待独立复核）。
+  secret 名称、签名覆盖范围、清单字段都由那个切片定义。
+- 在那之前，`Alloto.app.tar.gz` 和 NSIS 安装包只有未签名的字节，不能用于真实发布。
+
+## 托管原型构建路径
+
+`.github/workflows/desktop-packaging-prototype.yml` 只能 `workflow_dispatch` 手动触发，
+用四个**免费标准**托管镜像：
+
+| 目标 | runner 标签 |
+| --- | --- |
+| macOS Apple 芯片 | `macos-15` |
+| macOS Intel | `macos-15-intel` |
+| Windows x64 | `windows-2022` |
+| Windows ARM64 | `windows-11-arm` |
+
+不使用 `xlarge`/付费镜像、不用 self-hosted、不读 secrets、没有 environment、没有
+artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置（不添加 Defender 排除项）。
+各 job 用 `actions/setup-python` 装 Python 3.12，并运行同一配置检查；产物只留在 runner 上，
+summary 只写说明。
+这是原型验证；真正发版 workflow 必须是 tag-only，且在本切片里**不创建**。
+本切片没有手动触发过它；首次手动运行若在某个 ARM/Intel 镜像上暴露工具链差异，
+按实际输出记录并在后续切片修正，不影响主 CI 的 `ci-gate`。
+
+## 未来的 tag-only 发布设计（只记录，不实现）
+
+满足 D3 原文的约束，等 updater wire contract 和协调者复核后再写 workflow/脚本：
+
+1. 只由 `v*` tag 触发；四个平台并行构建：Windows x64、Windows ARM、macOS 两个架构。
+2. 上传 R2 照 `cc-switch` 的 `sync-r2.yml`：
+   - 带版本号的目录缓存一年；
+   - `latest.json` **最后**上传、缓存 5 分钟；
+   - 上传前再次确认该 tag 仍是最新稳定版；
+   - 同时发版时串行排队（`concurrency`，不取消）；
+   - 清理旧版本；
+   - 上传和切换 `latest.json` 的 job 挂 `environment: release`，需要用户批准。
+3. 更新清单在 `https://dl.alloto.ai/desktop/latest.json`，GitHub Releases 作备用。
+   签名使用独立切片定稿的 Ed25519 原始 detached 签名；每个平台条目写
+   `version`、`url`、`signature`、`format`（macOS `app`、Windows `nsis`），并额外写
+   该版本要求的最低系统。**最低系统字段是上游 0.11.8 清单没有的扩展，必须先在
+   wire contract 里定稿**；老系统停在最后一个能用的版本。
+4. CI 端到端（后续）：构建新旧两版，本机起清单服务，静默装旧版、触发更新、确认
+   跑起来的是新版；被篡改的包和指向不存在文件的清单必须拒绝并保持旧版。
+5. 本切片不生成更新清单、不构造目录、不写 promotion 脚本、不生成密钥。
+
+## 不做代码签名时的首次打开
+
+第一版不买证书。文档要写清（README 正文落地时同步）：
+
+- macOS：应用未签名/未公证，首次可能被 Gatekeeper 拦。可在 Finder 里右键
+  「打开」→「打开」，或到「系统设置 → 隐私与安全性」点「仍要打开」。不建议全局
+  关闭 Gatekeeper；不要建议 `spctl --master-disable`。
+- Windows：SmartScreen 可能提示「Windows 已保护你的电脑」。点「更多信息」→
+  「仍要运行」。不建议关闭 Defender/SmartScreen。
+- 不签名安装包不等于不校验更新；更新包仍需按最终 wire contract 校验 Ed25519 签名。
+
+## 已知限制
+
+- 只有打包配置和工具，没有 updater 集成；`.app.tar.gz` 目前只是按正确格式暂存，
+  尚未被任何程序消费。若最终 wire contract 要求由更新器工具链自己生成 tar.gz，
+  这个暂存步骤会替换；当前只保证 `.app` 目录内容与命名。
+- 未配置图标、资源、文件关联、深链、hook；静态检查会拒绝这些键，避免原型悄悄
+  执行命令或引用不存在的文件。
+- 代码签名、公证、Windows 安装包签名都未实现。
+- 不含任何 Zed GPL 代码；`cargo-packager` 以工具方式使用（MIT/Apache-2.0）。

@@ -1,0 +1,3 @@
+# Synthetic sample only. This is not a real client configuration.
+model = "alloto-sample-model"
+openai_base_url = "https://api.example.invalid/v1"

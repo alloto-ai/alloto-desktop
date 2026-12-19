@@ -1,0 +1,29 @@
+# cargo-packager 0.11.8 configuration for the Windows payload.
+#
+# Use only scripts/release/package-windows.ps1. It copies this template into a
+# fresh attempt directory, which becomes the base for the paths below.
+#
+# Builds natively on the target host: windows-2022 (x64) produces
+# alloto-desktop_<version>_x64-setup.exe and windows-11-arm (ARM64) produces
+# alloto-desktop_<version>_arm64-setup.exe. `installMode = "currentUser"` keeps
+# the installer per-user (no elevation), matching the first-release policy.
+#
+# No signing identity, icons, hooks, or resources are configured in this
+# prototype. `version` must stay identical to [workspace.package].version in
+# the root Cargo.toml; scripts/release/check-packaging-config.py enforces that.
+
+productName = "Alloto"
+version = "0.1.0"
+identifier = "ai.alloto.desktop"
+publisher = "Alloto"
+name = "alloto-desktop"
+
+binaries = [{ path = "alloto-desktop", main = true }]
+
+outDir = "out"
+binariesDir = "bin"
+formats = ["nsis"]
+
+[nsis]
+installMode = "currentUser"
+compression = "lzma"

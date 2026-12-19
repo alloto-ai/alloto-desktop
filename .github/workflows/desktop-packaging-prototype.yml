@@ -1,0 +1,200 @@
+# Manually dispatched packaging prototype for the D3 slice.
+#
+# This is NOT the release workflow. It exists so a maintainer can prove the
+# cargo-packager 0.11.8 configs and tooling on real hosted images before the
+# updater wire contract and the tag-only release path are designed.
+#
+# Guarantees enforced here:
+#   * workflow_dispatch only (no tag, no pull_request, no schedule),
+#   * standard free hosted labels: macos-15, macos-15-intel, windows-2022,
+#     windows-11-arm. No xlarge/paid image, no self-hosted runner,
+#   * permissions: contents: read, no secrets, no environment, no write token,
+#   * no artifact upload, no GitHub Release, no R2/DNS/registry step, and no
+#     publication of any kind. Outputs stay on the runner and are printed as
+#     names and SHA-256 digests only,
+#   * no machine-wide configuration (no Defender exclusions), and the exact
+#     cargo-packager 0.11.8 release (never a pre-release) is required.
+#
+# The future release workflow will be tag-only and will reuse the same configs;
+# it is intentionally not created in this slice.
+
+name: desktop-packaging-prototype
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The prototype is unsigned and not shipped; skip DWARF to keep disk use down.
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+concurrency:
+  group: desktop-packaging-prototype-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: package (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: macos-arm64
+          - os: macos-15-intel
+            target: macos-x64
+          - os: windows-2022
+            target: windows-x64
+          - os: windows-11-arm
+            target: windows-arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain (Unix)
+        id: rust-toolchain-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned Rust toolchain (Windows)
+        id: rust-toolchain-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (Unix)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
+
+      - name: Setup Rust (Windows, native rustup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-packaging
+          save-if: false
+
+      - name: Setup Python for the guarded packaging scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Static config contract (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/release/check-packaging-config.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "packaging config contract failed"
+          }
+
+      - name: Install pinned cargo-packager (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Install pinned cargo-packager (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install cargo-packager --version '=0.11.8' --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo install cargo-packager failed"
+          }
+
+      - name: Static config contract (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/release/dry-run-packaging.sh --require-tool
+
+      - name: Offline tooling tests (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m unittest discover -s scripts/release/tests -p 'test_*.py'
+          bash scripts/release/tests/test_dry_run.sh
+
+      - name: Build and package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/release/package-macos.sh
+
+      - name: Build and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -NoProfile -File scripts/release/package-windows.ps1
+
+      - name: Record that nothing was published (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: |
+          {
+            echo "### Packaging prototype: ${{ matrix.target }}"
+            echo ""
+            echo "This manual prototype builds and packages only. It has no secrets,"
+            echo "no artifact upload, no Release, no R2/DNS step, and no publication."
+            echo "See packaging/README.md for the future tag-only release design."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record that nothing was published (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $lines = @(
+            "### Packaging prototype: ${{ matrix.target }}",
+            "",
+            "This manual prototype builds and packages only. It has no secrets,",
+            "no artifact upload, no Release, no R2/DNS step, and no publication.",
+            "See packaging/README.md for the future tag-only release design."
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

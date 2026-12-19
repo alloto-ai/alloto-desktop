@@ -1,0 +1,12 @@
+{
+  // Synthetic Kilo JSONC sample only.
+  "$schema": "https://kilo.ai/config.json",
+  "model": "alloto-sample-model",
+  "provider": {
+    "alloto": {
+      "options": {
+        "baseURL": "https://api.example.invalid/v1"
+      }
+    }
+  }
+}
