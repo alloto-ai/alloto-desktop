@@ -1,0 +1,705 @@
+//! Pure UI state machine for the D2 trial.
+//!
+//! This module intentionally has no GPUI types. It is exercised directly by
+//! integration tests and by the GPUI view, so the transitions can be checked
+//! without opening a window.
+
+use std::collections::BTreeSet;
+
+use super::contract::{
+    ApiKey, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope, Selection, Target,
+};
+use super::copy::{Copy, ErrorText, Language, LanguageSetting};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Screen {
+    Key,
+    Clients,
+    Results,
+    Steps,
+    Settings,
+}
+
+impl Screen {
+    pub const ALL: [Screen; 5] = [
+        Screen::Key,
+        Screen::Clients,
+        Screen::Results,
+        Screen::Steps,
+        Screen::Settings,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Clients => "clients",
+            Self::Results => "results",
+            Self::Steps => "steps",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|screen| screen.name() == value)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyState {
+    Missing,
+    Ready,
+    Validating,
+    Valid,
+    Invalid(Issue),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(String),
+    Failed(Issue),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SettingsState {
+    pub sync_new_models: bool,
+    pub auto_update: bool,
+    pub update: UpdateState,
+    pub last_sync: Option<String>,
+    pub notice: Option<String>,
+}
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            sync_new_models: true,
+            auto_update: true,
+            update: UpdateState::Idle,
+            last_sync: None,
+            notice: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiState {
+    pub screen: Screen,
+    pub language_setting: LanguageSetting,
+    pub system_language: Language,
+    pub language: Language,
+    pub key_input: String,
+    pub key_state: KeyState,
+    pub catalog: Option<Catalog>,
+    pub status: Report,
+    pub results: Option<Report>,
+    pub selected: BTreeSet<Target>,
+    pub show_uninstalled: bool,
+    pub steps_focus: Option<ClientId>,
+    pub settings: SettingsState,
+    pub notice: Option<String>,
+    /// True for any preview session. The preview is a fake-data slice.
+    pub simulated: bool,
+    /// The fixed offline preview scenario, which must explain itself instead of
+    /// asking the user to reach a real endpoint or retry a network operation.
+    pub simulated_offline: bool,
+}
+
+pub struct UiSession {
+    pub state: UiState,
+    key: Option<ApiKey>,
+    core: Box<dyn CoreApi>,
+}
+
+impl UiSession {
+    pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
+        let status = core.status();
+        let language_setting = LanguageSetting::System;
+        let language = language_setting.resolve(system_language);
+        let mut state = UiState {
+            screen: Screen::Key,
+            language_setting,
+            system_language,
+            language,
+            key_input: String::new(),
+            key_state: KeyState::Missing,
+            catalog: None,
+            status,
+            results: None,
+            selected: BTreeSet::new(),
+            show_uninstalled: false,
+            steps_focus: None,
+            settings: SettingsState::default(),
+            notice: None,
+            simulated: false,
+            simulated_offline: false,
+        };
+        state.key_state = KeyState::Missing;
+        Self {
+            state,
+            key: None,
+            core,
+        }
+    }
+
+    pub fn copy(&self) -> Copy {
+        Copy::new(self.state.language)
+    }
+
+    pub fn set_screen(&mut self, screen: Screen) {
+        self.state.screen = screen;
+        self.state.notice = None;
+    }
+
+    pub fn set_language_setting(&mut self, setting: LanguageSetting) {
+        self.state.language_setting = setting;
+        self.state.language = setting.resolve(self.state.system_language);
+    }
+
+    /// Mark this session as the fake preview. The view must not accept a real
+    /// key, so this is set by the preview constructor, not by UI input.
+    pub fn mark_preview(&mut self, offline: bool) {
+        self.state.simulated = true;
+        self.state.simulated_offline = offline;
+    }
+
+    /// Test-only seam for the pure state tests. The preview never calls this;
+    /// its only key path is the fixed demo token below. Production key input is
+    /// an integration TODO for the D1 credential work.
+    #[cfg(test)]
+    pub fn set_test_key_input(&mut self, value: impl Into<String>) {
+        self.state.key_input = value.into();
+        self.state.key_state = if self.state.key_input.trim().is_empty() {
+            KeyState::Missing
+        } else {
+            KeyState::Ready
+        };
+    }
+
+    pub fn use_demo_token(&mut self) -> Result<(), Issue> {
+        if self.key.is_some() && self.state.catalog.is_some() {
+            self.state.key_state = KeyState::Valid;
+            self.state.screen = Screen::Clients;
+            self.state.notice = None;
+            return Ok(());
+        }
+        self.state.key_input = super::mock::DEMO_TOKEN.to_owned();
+        self.state.key_state = KeyState::Ready;
+        self.submit_key()
+    }
+
+    pub fn error_text(&self, issue: &Issue) -> ErrorText {
+        if self.state.simulated {
+            match issue.code {
+                super::contract::ErrorCode::Network => {
+                    return self.copy().simulated_offline_guidance();
+                }
+                super::contract::ErrorCode::InvalidKey => {
+                    return self.copy().simulated_invalid_token_guidance();
+                }
+                super::contract::ErrorCode::NoModels => {
+                    return self.copy().simulated_no_models_guidance();
+                }
+                _ => {}
+            }
+        }
+        self.copy().error(issue)
+    }
+
+    pub fn network_guidance_text(&self) -> &'static str {
+        if self.state.simulated_offline {
+            self.copy().simulated_offline_guidance_text()
+        } else {
+            self.copy().network_guidance()
+        }
+    }
+
+    pub fn masked_key(&self) -> Option<String> {
+        self.key.as_ref().map(ApiKey::masked)
+    }
+
+    /// The raw key is only exposed to the copy button on the manual-steps
+    /// screen. It is never written to disk or logs.
+    pub fn key_for_copy(&self) -> Option<&str> {
+        self.key.as_ref().map(ApiKey::expose)
+    }
+
+    /// Validate the key with exactly one `fetch_models` call and reuse the
+    /// returned catalog for all later configuration in this session.
+    pub fn submit_key(&mut self) -> Result<(), Issue> {
+        let trimmed = self.state.key_input.trim().to_owned();
+        if trimmed.is_empty() {
+            if self.key.is_some() {
+                self.state.key_state = KeyState::Valid;
+                self.state.screen = Screen::Clients;
+                return Ok(());
+            }
+            self.state.key_state = KeyState::Missing;
+            return Err(Issue::new(super::contract::ErrorCode::InvalidKey));
+        }
+
+        let candidate = ApiKey::new(trimmed);
+        self.state.key_state = KeyState::Validating;
+        match self.core.fetch_models(&candidate) {
+            Ok(catalog) => {
+                self.state.catalog = Some(catalog);
+                self.state.key_state = KeyState::Valid;
+                self.state.key_input.clear();
+                self.key = Some(candidate);
+                self.state.settings.last_sync = Some("2026-12-19 10:20".to_owned());
+                self.init_selection_from_status();
+                self.state.screen = Screen::Clients;
+                self.state.notice = None;
+                Ok(())
+            }
+            Err(issue) => {
+                self.state.key_state = KeyState::Invalid(issue.clone());
+                Err(issue)
+            }
+        }
+    }
+
+    fn init_selection_from_status(&mut self) {
+        self.state.selected.clear();
+        for client in self
+            .state
+            .status
+            .clients
+            .iter()
+            .filter(|client| client.installed)
+        {
+            for scope in &client.scopes {
+                self.state.selected.insert(Target {
+                    client: client.client,
+                    scope: scope.clone(),
+                });
+            }
+        }
+    }
+
+    pub fn installed_clients(&self) -> Vec<&ClientStatus> {
+        self.state
+            .status
+            .clients
+            .iter()
+            .filter(|client| client.installed)
+            .collect()
+    }
+
+    pub fn uninstalled_clients(&self) -> Vec<&ClientStatus> {
+        self.state
+            .status
+            .clients
+            .iter()
+            .filter(|client| !client.installed)
+            .collect()
+    }
+
+    pub fn visible_clients(&self) -> Vec<&ClientStatus> {
+        self.state
+            .status
+            .clients
+            .iter()
+            .filter(|client| client.installed || self.state.show_uninstalled)
+            .collect()
+    }
+
+    pub fn uninstalled_count(&self) -> usize {
+        self.state
+            .status
+            .clients
+            .iter()
+            .filter(|client| !client.installed)
+            .count()
+    }
+
+    pub fn toggle_uninstalled(&mut self) {
+        self.state.show_uninstalled = !self.state.show_uninstalled;
+    }
+
+    pub fn status_for(&self, client: ClientId) -> Option<&ClientStatus> {
+        self.state
+            .status
+            .clients
+            .iter()
+            .find(|status| status.client == client)
+    }
+
+    pub fn is_client_selected(&self, client: ClientId) -> bool {
+        self.state
+            .selected
+            .iter()
+            .any(|target| target.client == client)
+    }
+
+    pub fn is_scope_selected(&self, target: &Target) -> bool {
+        self.state.selected.contains(target)
+    }
+
+    pub fn toggle_client(&mut self, client: ClientId) {
+        if self.is_client_selected(client) {
+            self.state.selected.retain(|target| target.client != client);
+            return;
+        }
+        let scopes = self
+            .status_for(client)
+            .filter(|status| status.installed)
+            .map(|status| status.scopes.clone())
+            .unwrap_or_default();
+        for scope in scopes {
+            self.state.selected.insert(Target { client, scope });
+        }
+    }
+
+    pub fn toggle_scope(&mut self, target: Target) {
+        if !self.state.selected.remove(&target) {
+            self.state.selected.insert(target);
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.state.selected.clear();
+    }
+
+    pub fn select_all_installed(&mut self) {
+        self.init_selection_from_status();
+    }
+
+    pub fn selected_targets(&self) -> Vec<Target> {
+        self.state.selected.iter().cloned().collect()
+    }
+
+    pub fn selected_target_count(&self) -> usize {
+        self.state.selected.len()
+    }
+
+    pub fn configure(&mut self) -> Option<&Report> {
+        let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return None;
+        };
+        let targets = self.selected_targets();
+        if targets.is_empty() {
+            self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
+            return None;
+        }
+
+        let report = self.core.configure(key, catalog, &targets);
+        self.state.results = Some(report);
+        self.state.screen = Screen::Results;
+        self.state.notice = None;
+        self.state.results.as_ref()
+    }
+
+    pub fn open_steps(&mut self, client: ClientId) {
+        self.state.steps_focus = Some(client);
+        self.state.screen = Screen::Steps;
+        self.state.notice = None;
+    }
+
+    pub fn retry_target(&mut self, target: Target) {
+        let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return;
+        };
+        let report = self.core.configure(key, catalog, &[target]);
+        if let Some(results) = self.state.results.as_mut() {
+            results.replace_outcomes(report);
+        } else {
+            self.state.results = Some(report);
+        }
+        self.state.notice = None;
+    }
+
+    pub fn back_to_results(&mut self) {
+        self.state.screen = Screen::Results;
+        self.state.notice = None;
+    }
+
+    pub fn back_to_clients(&mut self) {
+        self.state.screen = Screen::Clients;
+        self.state.notice = None;
+    }
+
+    pub fn undo_target(&mut self, target: Target) {
+        let report = self.core.undo(Selection::new([target]));
+        if let Some(results) = self.state.results.as_mut() {
+            results.replace_outcomes(report);
+        } else {
+            self.state.results = Some(report);
+        }
+        self.state.notice = Some(self.copy().undo_next_step().to_owned());
+    }
+
+    pub fn undo_all(&mut self) {
+        // D1's `undo --all` means every recorded change, not only the rows
+        // currently rendered. The adapter owns that lookup.
+        let report = self.core.undo(Selection::all_recorded());
+        if let Some(results) = self.state.results.as_mut() {
+            results.replace_outcomes(report);
+        } else {
+            self.state.results = Some(report);
+        }
+        self.state.notice = Some(self.copy().undo_note().to_owned());
+    }
+
+    pub fn refresh_status(&mut self) {
+        let previous = self.state.selected.clone();
+        self.state.status = self.core.status();
+        let available: BTreeSet<Target> = self
+            .state
+            .status
+            .clients
+            .iter()
+            .filter(|client| client.installed)
+            .flat_map(|client| {
+                client.scopes.iter().map(move |scope| Target {
+                    client: client.client,
+                    scope: scope.clone(),
+                })
+            })
+            .collect();
+        self.state.selected = previous
+            .into_iter()
+            .filter(|target| available.contains(target))
+            .collect();
+    }
+
+    pub fn request_restart(&mut self, client: ClientId) {
+        self.state.notice = Some(format!(
+            "{}：{}",
+            self.copy().client_name(client),
+            self.copy().restart_note()
+        ));
+    }
+
+    pub fn request_cherry_confirmation(&mut self) {
+        self.state.notice = Some(self.copy().cherry_note().to_owned());
+    }
+
+    pub fn check_for_updates(&mut self) {
+        self.state.settings.update = UpdateState::Checking;
+        self.state.settings.update = UpdateState::UpToDate;
+        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::UpToDate));
+    }
+
+    pub fn sync_models_now(&mut self) {
+        self.state.settings.last_sync = Some("2026-12-19 10:20".to_owned());
+        self.state.settings.notice = Some(self.copy().settings_sync_last(Some("2026-12-19 10:20")));
+    }
+
+    pub fn toggle_sync_new_models(&mut self) {
+        self.state.settings.sync_new_models = !self.state.settings.sync_new_models;
+    }
+
+    pub fn toggle_auto_update(&mut self) {
+        self.state.settings.auto_update = !self.state.settings.auto_update;
+    }
+
+    pub fn set_steps_focus(&mut self, client: ClientId) {
+        self.state.steps_focus = Some(client);
+    }
+
+    /// Warnings required on both the list and results screens.
+    pub fn visible_warnings(&self) -> Vec<String> {
+        let copy = self.copy();
+        let clients: Vec<ClientId> = match self.state.screen {
+            Screen::Clients => self
+                .visible_clients()
+                .into_iter()
+                .map(|status| status.client)
+                .collect(),
+            Screen::Results => self
+                .state
+                .results
+                .as_ref()
+                .map(|report| {
+                    report
+                        .outcomes
+                        .iter()
+                        .map(|outcome| outcome.target.client)
+                        .filter(|client| matches!(client.as_str(), "claude-desktop" | "codex"))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mut warnings = Vec::new();
+        for client in clients {
+            if let Some(warning) = copy.client_warning(client)
+                && !warnings.contains(&warning)
+            {
+                warnings.push(warning);
+            }
+        }
+        warnings
+    }
+
+    /// A plain-text view of the current screen. The GPUI view uses the same
+    /// copy methods; tests use this snapshot to assert guidance is present.
+    pub fn text_snapshot(&self) -> Vec<String> {
+        let copy = self.copy();
+        let mut lines = vec![
+            format!("Alloto — {}", copy.screen_title(self.state.screen)),
+            copy.screen_subtitle(self.state.screen).to_owned(),
+            copy.trial_badge().to_owned(),
+        ];
+        if self.state.screen != Screen::Results {
+            lines.extend(self.visible_warnings());
+        }
+        if self.state.status.network == super::contract::NetworkState::Offline {
+            lines.push(self.network_guidance_text().to_owned());
+        }
+
+        match self.state.screen {
+            Screen::Key => {
+                lines.push(copy.key_heading().to_owned());
+                lines.push(copy.key_guidance().to_owned());
+                lines.push(copy.key_storage_note().to_owned());
+                lines.push(copy.key_validation_note().to_owned());
+                if self.key.is_none() {
+                    lines.push(copy.no_key_guidance().to_owned());
+                }
+                if matches!(self.state.key_state, KeyState::Validating) {
+                    lines.push(copy.text("正在验证…", "Validating…").to_owned());
+                }
+                if let KeyState::Invalid(issue) = &self.state.key_state {
+                    let error = self.error_text(issue);
+                    lines.push(error.title);
+                    lines.push(error.guidance);
+                }
+            }
+            Screen::Clients => {
+                if self.installed_clients().is_empty() {
+                    lines.push(copy.clients_empty_title().to_owned());
+                    lines.push(copy.clients_empty_guidance().to_owned());
+                } else {
+                    lines.push(copy.installed_heading().to_owned());
+                    for status in self.installed_clients() {
+                        lines.push(copy.client_name(status.client).to_owned());
+                    }
+                }
+                if !self.state.show_uninstalled {
+                    lines.push(copy.uninstalled_summary(self.uninstalled_count()));
+                    lines.push(copy.uninstalled_disclosure(self.uninstalled_count()));
+                } else {
+                    lines.push(copy.uninstalled_heading().to_owned());
+                    for status in self.uninstalled_clients() {
+                        lines.push(format!(
+                            "{} — {}",
+                            copy.client_name(status.client),
+                            copy.not_installed_note()
+                        ));
+                    }
+                }
+                lines.push(copy.selection_summary(
+                    self.selected_target_count(),
+                    self.installed_clients().len(),
+                ));
+                if self.selected_target_count() == 0 {
+                    lines.push(copy.no_selection_guidance().to_owned());
+                }
+                if self.state.key_state != KeyState::Valid {
+                    lines.push(copy.no_key_guidance().to_owned());
+                }
+            }
+            Screen::Results => {
+                if let Some(report) = &self.state.results {
+                    if let Some(issue) = &report.issue {
+                        let error = self.error_text(issue);
+                        lines.push(error.title);
+                        lines.push(error.guidance);
+                    }
+                    lines.push(copy.results_summary(
+                        report.configured_count(),
+                        report.failed_count(),
+                        report.manual_count(),
+                    ));
+                    for outcome in &report.outcomes {
+                        lines.push(format!(
+                            "{} — {}",
+                            copy.client_name(outcome.target.client),
+                            copy.result_status(outcome.status)
+                        ));
+                        lines.push(copy.result_next_step(outcome));
+                        if let Some(warning) = copy.client_warning(outcome.target.client) {
+                            lines.push(warning);
+                        }
+                    }
+                    lines.push(copy.undo_note().to_owned());
+                } else {
+                    lines.push(copy.results_empty_title().to_owned());
+                    lines.push(copy.results_empty_guidance().to_owned());
+                    if self.key.is_none() {
+                        lines.push(copy.no_key_guidance().to_owned());
+                    }
+                }
+            }
+            Screen::Steps => {
+                lines.push(copy.steps_intro().to_owned());
+                if self.key.is_none() {
+                    lines.push(copy.steps_no_key().to_owned());
+                } else {
+                    lines.push(format!(
+                        "{}: {}",
+                        copy.base_url_label(),
+                        super::model::STEPS_BASE_URL
+                    ));
+                    if let Some(model) = self
+                        .state
+                        .catalog
+                        .as_ref()
+                        .and_then(|catalog| catalog.first_model_id())
+                    {
+                        lines.push(format!("{}: {model}", copy.model_label()));
+                    }
+                    lines.extend(copy.cursor_steps().into_iter().map(str::to_owned));
+                    lines.extend(copy.cline_steps().into_iter().map(str::to_owned));
+                }
+            }
+            Screen::Settings => {
+                lines.push(copy.settings_key_heading().to_owned());
+                lines.push(if self.key.is_some() {
+                    copy.settings_key_present().to_owned()
+                } else {
+                    copy.settings_key_missing().to_owned()
+                });
+                lines.push(copy.settings_sync_heading().to_owned());
+                lines.push(copy.settings_sync_note().to_owned());
+                lines.push(copy.settings_sync_last(self.state.settings.last_sync.as_deref()));
+                lines.push(copy.settings_update_heading().to_owned());
+                lines.push(copy.settings_update_note().to_owned());
+                lines.push(copy.update_state(&self.state.settings.update));
+                lines.push(copy.settings_backup_heading().to_owned());
+                if self.state.status.backups.is_empty() {
+                    lines.push(copy.backup_empty().to_owned());
+                } else {
+                    for backup in &self.state.status.backups {
+                        lines.push(format!(
+                            "{} · {}",
+                            backup.client.as_str(),
+                            backup.created_at
+                        ));
+                    }
+                }
+                lines.push(copy.settings_language_heading().to_owned());
+                lines.push(copy.language_current(self.state.language));
+                lines.push(copy.settings_about_heading().to_owned());
+                lines.extend(copy.about_lines().into_iter().map(str::to_owned));
+            }
+        }
+
+        if let Some(notice) = &self.state.notice {
+            lines.push(notice.clone());
+        }
+        lines
+    }
+}
+
+pub const STEPS_BASE_URL: &str = "https://api.example.invalid/v1";
+
+/// Scopes a result row can show, flattened and de-duplicated for rendering.
+pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {
+    status.scopes.clone()
+}
