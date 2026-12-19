@@ -371,6 +371,9 @@ jobs:
       # Only the probe's own stdout/stderr text is uploaded; never a process
       # listing, command line, environment dump, or any credential.
       - name: Upload diagnostic logs
+        # A trial capture's logs are best-effort for the trial job; the required
+        # run stays fail-closed if this artifact upload itself fails.
+        continue-on-error: ${{ !inputs.screenshot_required }}
         if: >-
           failure() ||
           steps.capture-macos.outcome == 'failure' ||
