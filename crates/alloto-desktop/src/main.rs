@@ -9,6 +9,7 @@
 //! image or an unrelated desktop image fails instead of passing silently. The
 //! probe never touches any client or user configuration.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -112,26 +113,34 @@ enum Invocation {
     Help,
 }
 
-fn parse_invocation() -> Result<Invocation, String> {
+fn parse_invocation(arguments: &[OsString]) -> Result<Invocation, String> {
     let mut probe = ProbeOptions::default();
-    let mut args = std::env::args().skip(1);
     let mut saw_probe_argument = false;
+    let mut index = 0;
 
-    while let Some(argument) = args.next() {
-        match argument.as_str() {
+    while index < arguments.len() {
+        let argument = arguments[index]
+            .to_str()
+            .ok_or_else(|| "argument must be valid Unicode".to_owned())?;
+        match argument {
             "--help" | "-h" => return Ok(Invocation::Help),
             "--probe" => saw_probe_argument = true,
             "--probe-ready-file" => {
-                let path = args
-                    .next()
+                index += 1;
+                let path = arguments
+                    .get(index)
                     .ok_or_else(|| "--probe-ready-file needs a path".to_owned())?;
-                probe.ready_file = Some(PathBuf::from(path));
+                probe.ready_file = Some(PathBuf::from(path.as_os_str()));
                 saw_probe_argument = true;
             }
             "--probe-hold-seconds" => {
-                let value = args
-                    .next()
+                index += 1;
+                let value = arguments
+                    .get(index)
                     .ok_or_else(|| "--probe-hold-seconds needs a number".to_owned())?;
+                let value = value
+                    .to_str()
+                    .ok_or_else(|| "--probe-hold-seconds value must be valid Unicode".to_owned())?;
                 let seconds = value
                     .parse::<u64>()
                     .map_err(|_| format!("invalid --probe-hold-seconds value: {value}"))?;
@@ -140,6 +149,7 @@ fn parse_invocation() -> Result<Invocation, String> {
             }
             other => return Err(format!("unknown argument: {other}")),
         }
+        index += 1;
     }
 
     if saw_probe_argument {
@@ -174,15 +184,15 @@ fn arm_probe_shutdown(hold_seconds: u64) {
 }
 
 fn main() {
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments
         .first()
-        .is_some_and(|argument| argument == "status")
+        .is_some_and(|argument| argument.as_os_str() == OsStr::new("status"))
     {
         std::process::exit(status_cli::run(&arguments[1..]));
     }
 
-    let invocation = match parse_invocation() {
+    let invocation = match parse_invocation(&arguments) {
         Ok(invocation) => invocation,
         Err(error) => {
             eprintln!("{error}");

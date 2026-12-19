@@ -15,10 +15,22 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
   其中五个已验证镜像的截图抓取与校验是必需检查，另外两个镜像的截图暂时是非阻塞试运行。
 
-**这是安装状态里程碑，不是完整产品。** `status` 只用只读元数据判断客户端是否已安装：
-macOS 看 `/Applications`、`~/Applications` 里的 app bundle 和 `PATH`；Windows 看卸载
-注册表 `DisplayName` 和 `PATH`。它不读客户端配置、不启动客户端、不联网、不写文件。
-WSL2 清单在本里程碑是 `unsupported_or_unverified`，留给 D4 用真实的 WSL2 环境验证。
+**这是安装状态里程碑，不是完整产品。** `status` 只用只读元数据判断有没有受支持的
+“已安装”证据：
+
+- macOS：`/Applications`、`~/Applications` 里的 `.app` 必须同时有 `Contents/Info.plist`
+  和 `Contents/MacOS` 下的普通可执行文件；命令行工具必须在 `PATH` 上是带执行位的普通文件。
+- Windows：卸载注册表的 `DisplayName`（用户/机器、32/64 位视图分别精确读取）或 `PATH`
+  上的期望类型普通可执行文件（按 `PATHEXT`，不启动）。
+- `PATH` 采用失败即跳过：UNC、设备、`\\?\`、WSL 重定向、映射/重定向的远程盘、未知盘类型、
+  `..`、相对路径、符号链接/重解析点都不会被探测。Windows 还会检查盘符是否为本地固定盘，
+  macOS 用内核缓存的挂载表确认挂载点是本地卷（不联系服务器），避免触发网络或重定向。
+  Linux 只是开发主机，只有路径语法和符号链接检查，没有本地挂载证明。
+- 它不读客户端配置、不打开文件内容、不启动客户端、不联网、不写文件。
+
+`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。Cline、Roo Code 是
+VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为 `false`，不根据 VS Code 或配置
+目录猜测。WSL2 清单同样是 `unsupported_or_unverified`，留给 D4 用真实的 WSL2 环境验证。
 配置写入、撤销、界面流程、自动更新和发布都还没有实现，本仓库当前不声称能配置任何客户端。
 `LICENSE` 是仓库初始文件，本里程碑没有改动它。
 
