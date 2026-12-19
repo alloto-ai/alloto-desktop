@@ -5,5 +5,7 @@
 //! belong to D1 and are intentionally absent here.
 
 mod clients;
+mod probe;
 
 pub use clients::{CLIENTS, ClientSpec};
+pub use probe::{PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};

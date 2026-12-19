@@ -1,11 +1,15 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# Two check names matter:
-#   * `ci`      is required by main's ruleset and by the MergeSpan queue. It is
-#               a thin job that passes only when the real aggregate `ci-gate`
-#               passed.
-#   * `ci-gate` is the fail-closed aggregate that verifies every upstream job
-#               ended as success or skipped.
+# Three check names matter:
+#   * `ci`        is required by main's ruleset and by the MergeSpan queue. It is
+#                 a thin job that passes only when the real aggregate `ci-gate`
+#                 passed.
+#   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
+#                 ended as success or skipped.
+#   * `screenshots` calls the reusable desktop-probe workflow. On pull requests
+#                 that touch the desktop build it captures and validates a real
+#                 window on all three hosted runners; queue candidates, scheduled
+#                 runs and manual runs always execute it. `ci-gate` requires it.
 #
 # Path filtering applies to pull requests only. Queue candidate pushes,
 # scheduled runs and manual runs always execute the full matrix, so a candidate
@@ -62,6 +66,7 @@ jobs:
     outputs:
       rust: ${{ steps.scope.outputs.rust }}
       readme: ${{ steps.scope.outputs.readme }}
+      screenshots: ${{ steps.scope.outputs.screenshots }}
     steps:
       # Changed paths are only used for pull requests, where the action reads
       # the file list through the API and needs no checkout. Queue
@@ -87,6 +92,14 @@ jobs:
               - "Cargo.lock"
               - "rust-toolchain.toml"
               - ".github/workflows/ci.yml"
+            screenshots:
+              - "crates/**"
+              - "Cargo.toml"
+              - "Cargo.lock"
+              - "rust-toolchain.toml"
+              - ".config/nextest.toml"
+              - ".github/workflows/ci.yml"
+              - ".github/workflows/desktop-probe.yml"
 
       # Pull requests keep the changed-path scope. Everything else is full:
       # queue candidate pushes, schedule and workflow_dispatch never depend on
@@ -99,17 +112,23 @@ jobs:
           REF: ${{ github.ref }}
           FILTER_RUST: ${{ steps.filter.outputs.rust }}
           FILTER_README: ${{ steps.filter.outputs.readme }}
+          FILTER_SCREENSHOTS: ${{ steps.filter.outputs.screenshots }}
         run: |
           set -euo pipefail
           rust=true
           readme=true
+          screenshots=true
           if [ "$EVENT_NAME" = "pull_request" ]; then
             rust="${FILTER_RUST:-true}"
             readme="${FILTER_README:-true}"
+            screenshots="${FILTER_SCREENSHOTS:-true}"
           fi
-          echo "rust=$rust" >> "$GITHUB_OUTPUT"
-          echo "readme=$readme" >> "$GITHUB_OUTPUT"
-          echo "scope: event=$EVENT_NAME ref=$REF rust=$rust readme=$readme"
+          {
+            echo "rust=$rust"
+            echo "readme=$readme"
+            echo "screenshots=$screenshots"
+          } >> "$GITHUB_OUTPUT"
+          echo "scope: event=$EVENT_NAME ref=$REF rust=$rust readme=$readme screenshots=$screenshots"
 
   actionlint:
     name: actionlint
@@ -257,13 +276,36 @@ jobs:
       - name: Run tests
         run: cargo nextest run --workspace --profile ci
 
+  # Real hosted-runner screenshot capture on all three platforms. The reusable
+  # workflow launches the GPUI probe window, captures the screen with the
+  # commands proven by the D0 experiment, validates the marker row in the PNG,
+  # uploads the artifact and links it in the job summary. Pull requests run it
+  # only when desktop-relevant paths change; queue candidates, schedules and
+  # manual runs always run it. ci-gate treats a failure or missing result as a
+  # failure, so a candidate cannot pass without the capture.
+  screenshots:
+    name: screenshots
+    needs: changes
+    if: >-
+      always() &&
+      ((github.event_name == 'push' &&
+        github.event.created == false &&
+        startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+       github.event_name == 'pull_request' ||
+       github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch') &&
+      needs.changes.outputs.screenshots == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/desktop-probe.yml
+
   # The real fail-closed aggregate. It is not path-scoped itself: it always
   # inspects every upstream result. `always()` is essential; without it an
   # upstream failure would skip this job, and GitHub treats a skipped required
   # check as passing.
   ci-gate:
     name: ci-gate
-    needs: [changes, actionlint, readme-parity, rust]
+    needs: [changes, actionlint, readme-parity, rust, screenshots]
     if: >-
       always() &&
       ((github.event_name == 'push' &&
@@ -284,7 +326,7 @@ jobs:
           set -euo pipefail
           echo "$NEEDS" | jq -S .
 
-          expected=(changes actionlint readme-parity rust)
+          expected=(changes actionlint readme-parity rust screenshots)
           actual_count=$(jq 'length' <<< "$NEEDS")
           if [ "$actual_count" -ne "${#expected[@]}" ]; then
             echo "::error::expected ${#expected[@]} upstream jobs, got $actual_count"

@@ -1,31 +1,26 @@
-# D0 capture-only experiment: can GitHub-hosted runners run a real GPUI app and
-# capture the desktop with the OS screenshot tool?
+# Required D0 screenshot job, called by ci.yml for pull requests that touch the
+# desktop build and for every MergeSpan queue candidate. It can also be run
+# directly with workflow_dispatch for debugging.
 #
-# This is NOT proof that a visible, painted Alloto window exists. The marker
-# only means the window's frame callback ran, and a screenshot can be blank or
-# show only the runner desktop. A human must open the uploaded PNG and confirm
-# a visible Alloto Desktop window before calling the result positive evidence.
+# Each hosted runner launches the real GPUI probe window, captures the screen
+# with the same commands validated by the D0 experiment, and then runs a small
+# Rust validator over the PNG. The validator fails closed unless it finds the
+# probe window background and the three product-owned marker blocks, in order,
+# on one row. A blank or unrelated desktop screenshot therefore cannot pass.
 #
-# This workflow is deliberately NOT a required check and does not attach a
-# screenshot to the PR. It is manual or PR-triggerable so evidence can be
-# collected first; a later change may promote it into required CI only if the
-# hosted-runner evidence supports it.
+# There is deliberately no `pull_request` trigger here: ci.yml owns the PR
+# trigger and calls this workflow, so a PR never runs the capture twice.
 #
-# It uses pull_request (not pull_request_target), contents: read only, no
-# secrets, no self-hosted runners, and never reads or writes client/user config.
+# The job uses pull_request (never pull_request_target), contents: read only, no
+# secrets, hosted runners only, and never reads or writes client/user config.
+# The uploaded artifact and its link are added to the workflow summary, which is
+# visible from the PR's checks page.
 
 name: desktop-probe
 
 on:
+  workflow_call:
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - ".github/workflows/desktop-probe.yml"
 
 permissions:
   contents: read
@@ -36,7 +31,7 @@ concurrency:
 
 jobs:
   probe:
-    name: capture-only probe (${{ matrix.os }})
+    name: screenshot (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -80,13 +75,13 @@ jobs:
           shared-key: alloto-desktop
           save-if: false
 
-      - name: Build the probe binary
+      - name: Build the probe and screenshot validator
         run: cargo build -p alloto-desktop
 
       # Xvfb gives GPUI an X11 display. WGPU_BACKEND=gl plus llvmpipe asks wgpu
-      # for a software-rendered OpenGL adapter. The marker only gates when to
-      # capture; it does not assert that the window rendered.
-      - name: Capture the desktop (Linux/Xvfb, capture-only)
+      # for a software-rendered OpenGL adapter. The ready marker gates when to
+      # capture; the screenshot validator then proves the window painted.
+      - name: Capture and validate the desktop (Linux/Xvfb)
         if: runner.os == 'Linux'
         shell: bash
         run: |
@@ -127,9 +122,9 @@ jobs:
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
           cat "$marker" "$log"
-          echo "::warning::Linux capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
+          ./target/debug/check-probe-screenshot "$shot"
 
-      - name: Capture the desktop (macOS, capture-only)
+      - name: Capture and validate the desktop (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
@@ -161,9 +156,9 @@ jobs:
           kill "$app_pid" 2>/dev/null || true
           wait "$app_pid" 2>/dev/null || true
           cat "$marker" "$log"
-          echo "::warning::macOS capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
+          ./target/debug/check-probe-screenshot "$shot"
 
-      - name: Capture the desktop (Windows, capture-only)
+      - name: Capture and validate the desktop (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -218,30 +213,44 @@ jobs:
           Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue
           Get-Content -LiteralPath $outLog -ErrorAction SilentlyContinue
           Get-Content -LiteralPath $errLog -ErrorAction SilentlyContinue
-          Write-Warning "Windows capture is capture-only; inspect the PNG for a visible Alloto Desktop window before treating it as positive evidence."
 
-      - name: Record capture-only summary
-        if: always()
-        shell: bash
-        run: |
-          echo "::warning::Capture-only result for ${{ matrix.os }}: a passing job and a marker file do not prove a visible window. Inspect the uploaded PNG and confirm the Alloto Desktop window is visible before calling this positive evidence."
-          {
-            echo "### GPUI hosted-runner capture: ${{ matrix.os }}"
-            echo ""
-            echo "**CAPTURE ONLY.** The marker only means the frame callback ran; the screenshot can be blank or show only the runner desktop."
-            echo ""
-            echo "Open the artifact \`alloto-desktop-probe-${{ matrix.os }}\` and confirm a visible **Alloto Desktop — D0 probe** window before treating this as positive evidence."
-            echo ""
-            echo "This workflow is experimental and is not a required check."
-          } >> "$GITHUB_STEP_SUMMARY"
+          cargo run --quiet -p alloto-desktop --bin check-probe-screenshot -- $shot
+          if ($LASTEXITCODE -ne 0) {
+            throw "screenshot validation failed"
+          }
 
       - name: Upload screenshot and logs
+        id: upload
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: alloto-desktop-probe-${{ matrix.os }}
+          name: alloto-desktop-screenshot-${{ matrix.os }}
           path: |
             ${{ runner.temp }}/alloto-probe*.png
             ${{ runner.temp }}/alloto-probe*.log
             ${{ runner.temp }}/xvfb.log
-          if-no-files-found: warn
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish the screenshot link in the workflow summary
+        if: always()
+        shell: bash
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### D0 screenshot: ${{ matrix.os }}"
+            echo ""
+            if [ -n "${ARTIFACT_URL:-}" ]; then
+              echo "- [Download screenshot artifact]($ARTIFACT_URL)"
+            else
+              echo "- **Screenshot artifact upload produced no URL.**"
+            fi
+            echo ""
+            echo "This job ends green only when the validator found the probe window background and all three marker blocks in the PNG."
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -z "${ARTIFACT_URL:-}" ]; then
+            echo "::error::screenshot artifact URL is missing"
+            exit 1
+          fi

@@ -12,3 +12,6 @@ path = "src/main.rs"
 alloto-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+# Used only by the CI screenshot validator; png is already in Cargo.lock as a
+# transitive dependency of GPUI.
+png = "0.18.1"

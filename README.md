@@ -11,7 +11,7 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - 一个最小 Rust workspace；
 - 一个真实可运行的 GPUI 窗口（`cargo run -p alloto-desktop`）；
 - 一个客户端名单的代码注册表，以及 README 与它的对照测试；
-- CI 骨架与一个不挡合并的托管 runner 截图探针。
+- CI 骨架，以及在三个托管 runner 上自动抓取并校验真实窗口截图的必需检查。
 
 **还没有产品功能。** 配置写入、安装检测、命令行模式、界面流程、自动更新和发布都还没有实现，本仓库当前不声称能配置任何客户端。`LICENSE` 是仓库初始文件，本里程碑没有改动它。
 
@@ -45,7 +45,7 @@ rust-toolchain.toml           固定的 Rust 工具链
 crates/alloto-core/           客户端注册表（D1 在此扩展配置写入）
 crates/alloto-desktop/        GPUI 窗口与探针模式
 .github/workflows/ci.yml      必过检查与 ci-gate 汇总
-.github/workflows/desktop-probe.yml  不挡合并的托管 runner 真窗口截图实验
+.github/workflows/desktop-probe.yml  PR/候选构建调用的必需截图与校验工作流
 ```
 
 GPUI 来自 `zed-industries/gpui`，固定在完整 commit
@@ -70,7 +70,7 @@ cargo build -p alloto-desktop
 cargo run -p alloto-desktop
 ```
 
-D0 只做构建和纯逻辑测试；窗口本身不在本机 CI 之外自动启动。
+D0 只做构建和纯逻辑测试；真实窗口只在 CI 的截图 job 和手动运行时启动。
 
 ## CI
 
@@ -85,6 +85,9 @@ D0 只做构建和纯逻辑测试；窗口本身不在本机 CI 之外自动启�
   `cargo clippy --workspace --all-targets -- -D warnings` 和
   `cargo nextest run --workspace --profile ci`；
 - `readme-parity`：只编译 `alloto-core`，运行 README 与代码注册表的对照测试；
+- `screenshots`：调用可复用的 `desktop-probe.yml`，在三个平台启动真实 GPUI 探针窗口、
+  抓屏、校验 PNG 里的产品标记，并上传截图 artifact。PR 只在桌面相关路径改动时运行，
+  队列候选 push、定时和手动运行一律运行；
 - `ci-gate`：`always()` 汇总，逐个确认上游 job 是 `success` 或 `skipped`，其余结果（失败、取消、缺失）都失败；
 - `ci`：`needs: ci-gate`，复核 `ci-gate.result == success`，作为 MergeSpan 和分支保护要求的检查。
 
@@ -94,28 +97,39 @@ Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改�
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
 
-## 托管 runner 捕获实验（capture-only，不挡合并）
+## 托管 runner 自动截图与窗口校验（必需检查）
 
-`.github/workflows/desktop-probe.yml` 是 D0 的实验，用来回答：GitHub 托管 runner
-能否运行 GPUI app 并用系统截图工具抓取桌面。它：
+`.github/workflows/desktop-probe.yml` 是 `ci.yml` 里的 `screenshots` job 调用的可复用
+工作流，用来证明三个托管 runner 都能运行真实 GPUI 窗口并把它画进截图。它：
 
-- 可以手动 `workflow_dispatch`，也会在改动 Rust/构建文件的 PR 上自动运行；
-- 三个平台各自启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`；
-- 应用在帧回调触发后写标记文件，workflow 随后用各平台自带截图命令抓屏，并把
-  截图和应用日志作为 artifact 上传；
-- **标记文件和截图都只是 capture-only 证据**：标记只说明帧回调运行过，不证明窗口
-  可见或已经画出内容；截图也可能只有 runner 桌面或全黑。必须人工打开 PNG，
-  确认里面确实有可见的 `Alloto Desktop — D0 probe` 窗口，才能算正面证据；
-- 不修改任何客户端或用户配置，不读 secret，没有 `pull_request_target`；
-- **不是必需检查**，也不自动给 PR 附截图；只有拿到人工确认过的平台证据后，才会
-  另开改动决定是否把截图接入必需的 CI。job 变绿不等于窗口可见。
+- 由 `ci.yml` 在桌面相关路径改动的 PR 上调用；MergeSpan 队列候选 push、定时和手动
+  运行都会执行，因此候选不依赖 diff 也会抓图；
+- 也可直接 `workflow_dispatch` 手动运行，用于排查；工作流本身不再监听
+  `pull_request`，避免 PR 和可复用调用重复跑两遍；
+- 三个平台各自启动 `alloto-desktop --probe-ready-file ... --probe-hold-seconds ...`，
+  探针窗口除原有内容外还会画出一排三个产品自有颜色的标记块；
+- 用 D0 实验验证过的系统命令抓屏（Linux/Xvfb + `import`、macOS `screencapture`、
+  Windows `CopyFromScreen`），随后运行 `check-probe-screenshot` 校验 PNG：必须找到
+  探针窗口背景和三个标记块，且三块在同一行、顺序正确、间距合理。空白图、只有 runner
+  桌面、或无关桌面图都会失败；
+- 通过校验后上传截图和日志；PR 的 Checks 页面里，该 job 的 summary 会直接给出
+  artifact 下载链接。上传不到文件或拿不到 artifact URL 都会让 job 失败；
+- 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
+  `pull_request_target`，只使用 GitHub 托管 runner；
+- 通过代表“截图里确实有探针窗口和标记”，不是完整 UI 测试，也不代替后续功能验收。
 
-探针也可以本地执行（仅用于调试探针本身，不要在日常桌面自动跑）：
+本地调试探针本身（不会自动抓屏；仅在需要时手动执行）：
 
 ```sh
 cargo run -p alloto-desktop -- \
   --probe-ready-file /tmp/alloto-probe-marker.txt \
   --probe-hold-seconds 15
+```
+
+校验已有截图（用于排查）：
+
+```sh
+cargo run -p alloto-desktop --bin check-probe-screenshot -- path/to/screenshot.png
 ```
 
 ## 许可证

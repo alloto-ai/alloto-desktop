@@ -2,16 +2,17 @@
 //!
 //! The default mode opens one real GPUI window and stays until it is closed.
 //! `--probe-ready-file` and `--probe-hold-seconds` let a hosted CI job capture
-//! the desktop while the app runs. The marker file only records that the
-//! window's frame callback fired; it is not proof that the window is visible
-//! or painted. A human must inspect the captured image before calling the
-//! probe positive. The probe never touches any client or user configuration.
+//! the desktop while the app runs. The marker file only gates when to capture.
+//! The probe window also paints a product-owned three-color marker row; the CI
+//! screenshot validator requires that row in the PNG, so a blank image or an
+//! unrelated desktop image fails instead of passing silently. The probe never
+//! touches any client or user configuration.
 
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use alloto_core::CLIENTS;
+use alloto_core::{CLIENTS, PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, Styled,
@@ -22,6 +23,12 @@ use gpui_platform::application;
 const WINDOW_TITLE: &str = "Alloto Desktop";
 const PROBE_WINDOW_TITLE: &str = "Alloto Desktop — D0 probe";
 const DEFAULT_PROBE_HOLD_SECONDS: u64 = 30;
+const MARKER_BLOCK_WIDTH: f32 = 96.0;
+const MARKER_BLOCK_HEIGHT: f32 = 40.0;
+
+fn rgb_from(color: [u8; 3]) -> gpui::Rgba {
+    rgb(u32::from_be_bytes([0, color[0], color[1], color[2]]))
+}
 
 struct AllotoDesktop {
     title: &'static str,
@@ -42,7 +49,7 @@ impl Render for AllotoDesktop {
             .justify_center()
             .items_center()
             .gap_4()
-            .bg(rgb(0x111827))
+            .bg(rgb_from(WINDOW_BACKGROUND_RGB))
             .text_color(rgb(0xf9fafb))
             .child(div().text_3xl().child(self.title))
             .child(
@@ -56,7 +63,31 @@ impl Render for AllotoDesktop {
                     div()
                         .text_xl()
                         .text_color(rgb(0xfbbf24))
-                        .child("Capture-only probe: confirm this window is visible in the image"),
+                        .child("Automated CI capture marker below"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .child(
+                            div()
+                                .w(px(MARKER_BLOCK_WIDTH))
+                                .h(px(MARKER_BLOCK_HEIGHT))
+                                .bg(rgb_from(PROBE_MARKER_COLORS[0])),
+                        )
+                        .child(
+                            div()
+                                .w(px(MARKER_BLOCK_WIDTH))
+                                .h(px(MARKER_BLOCK_HEIGHT))
+                                .bg(rgb_from(PROBE_MARKER_COLORS[1])),
+                        )
+                        .child(
+                            div()
+                                .w(px(MARKER_BLOCK_WIDTH))
+                                .h(px(MARKER_BLOCK_HEIGHT))
+                                .bg(rgb_from(PROBE_MARKER_COLORS[2])),
+                        ),
                 )
             })
             .child(div().text_xl().text_color(rgb(0x60a5fa)).child(format!(
@@ -121,7 +152,7 @@ fn print_help() {
          \n\
          Usage: alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
          \n\
-         --probe-ready-file PATH  Write a marker after the frame callback (capture-only; not proof of a visible window).\n\
+         --probe-ready-file PATH  Write a marker after the frame callback (gates the screenshot; the captured PNG is still validated).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help."
     );
