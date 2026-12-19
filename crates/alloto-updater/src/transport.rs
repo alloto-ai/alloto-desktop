@@ -441,25 +441,8 @@ impl ReqwestTransport {
     pub(crate) fn get_with_error_chain(
         &self,
         request: HttpRequest,
-    ) -> Result<HttpResponse, String> {
-        self.send(request).map_err(|error| {
-            let error = error.without_url();
-            // Include both the display chain and the debug form. Platform
-            // verifiers wrap the operating-system code, and the debug form is
-            // the reliable way for the fixture test to distinguish a real
-            // certificate failure from DNS or proxy setup. This path is
-            // test-only and the URL has already been removed.
-            let mut message = error.to_string();
-            message.push_str(" | ");
-            message.push_str(&format!("{error:?}"));
-            let mut source = StdError::source(&error);
-            while let Some(error) = source {
-                message.push_str(": ");
-                message.push_str(&error.to_string());
-                source = error.source();
-            }
-            message
-        })
+    ) -> Result<HttpResponse, reqwest::Error> {
+        self.send(request).map_err(reqwest::Error::without_url)
     }
 }
 

@@ -244,6 +244,16 @@ struct OriginRecord {
 struct Records {
     connects: Vec<ConnectRecord>,
     origins: Vec<OriginRecord>,
+    first_connect_id: usize,
+}
+
+impl Records {
+    fn clear(&mut self) {
+        // In-flight writes may finish after a clear. Never reuse their IDs.
+        self.first_connect_id += self.connects.len();
+        self.connects.clear();
+        self.origins.clear();
+    }
 }
 
 struct CertMaterial {
@@ -825,26 +835,25 @@ fn handle_proxy(
     let authority = parts.next().unwrap_or_default().to_owned();
     let proxy_authorization = header_value(&headers, "proxy-authorization");
 
-    let record_index = {
-        let mut records = records.lock().expect("records");
-        records.connects.push(ConnectRecord {
+    let record_id = record_connect(
+        records,
+        ConnectRecord {
             authority: authority.clone(),
             proxy_authorization: proxy_authorization.clone(),
             response_status: None,
-        });
-        records.connects.len() - 1
-    };
+        },
+    );
 
     if method != "CONNECT" {
         if write_status(&mut client, 405, "Method Not Allowed") {
-            set_connect_status(records, record_index, 405);
+            set_connect_status(records, record_id, 405);
         }
         return;
     }
 
     if require_auth && proxy_authorization.as_deref() != Some(expected_auth) {
         if write_status(&mut client, 407, "Proxy Authentication Required") {
-            set_connect_status(records, record_index, 407);
+            set_connect_status(records, record_id, 407);
         }
         return;
     }
@@ -854,14 +863,14 @@ fn handle_proxy(
         .map_or(authority.as_str(), |(host, _)| host);
     let Some(target) = routes.get(host) else {
         if write_status(&mut client, 502, "Bad Gateway") {
-            set_connect_status(records, record_index, 502);
+            set_connect_status(records, record_id, 502);
         }
         return;
     };
 
     let Ok(mut upstream) = TcpStream::connect(target) else {
         if write_status(&mut client, 502, "Bad Gateway") {
-            set_connect_status(records, record_index, 502);
+            set_connect_status(records, record_id, 502);
         }
         return;
     };
@@ -876,7 +885,7 @@ fn handle_proxy(
     {
         return;
     }
-    set_connect_status(records, record_index, 200);
+    set_connect_status(records, record_id, 200);
 
     let (mut client_reader, mut upstream_writer) = match (client.try_clone(), upstream.try_clone())
     {
@@ -892,10 +901,39 @@ fn handle_proxy(
     let _ = reader.join();
 }
 
-fn set_connect_status(records: &Arc<Mutex<Records>>, index: usize, status: u16) {
-    if let Some(record) = records.lock().expect("records").connects.get_mut(index) {
+fn record_connect(records: &Mutex<Records>, record: ConnectRecord) -> usize {
+    let mut records = records.lock().expect("records");
+    records.connects.push(record);
+    records.first_connect_id + records.connects.len() - 1
+}
+
+fn set_connect_status(records: &Mutex<Records>, id: usize, status: u16) {
+    let mut records = records.lock().expect("records");
+    if let Some(index) = id.checked_sub(records.first_connect_id)
+        && let Some(record) = records.connects.get_mut(index)
+    {
         record.response_status = Some(status);
     }
+}
+
+#[test]
+fn late_connect_status_does_not_update_a_reused_slot() {
+    let records = Arc::new(Mutex::new(Records::default()));
+    let record = || ConnectRecord {
+        authority: "fixture.invalid:443".to_owned(),
+        proxy_authorization: None,
+        response_status: None,
+    };
+    let old = record_connect(&records, record());
+    records.lock().unwrap().clear();
+    let current = record_connect(&records, record());
+    set_connect_status(&records, old, 200);
+    assert_eq!(records.lock().unwrap().connects[0].response_status, None);
+    set_connect_status(&records, current, 502);
+    assert_eq!(
+        records.lock().unwrap().connects[0].response_status,
+        Some(502)
+    );
 }
 
 fn write_status(stream: &mut TcpStream, status: u16, reason: &str) -> bool {

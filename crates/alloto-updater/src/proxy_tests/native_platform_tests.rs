@@ -29,8 +29,8 @@
 //! temporary Admin trust entry is installed. That direct positive has no
 //! `CONNECT` and no injected root, so it separates native trust visibility from
 //! proxy routing. Trust removal is best-effort and bounded on the disposable
-//! hosted VM: a timeout or a still-present record is reported as a warning, not
-//! as the test's result. Proxy and keychain search-list restoration remain
+//! hosted VM: a timeout or a failed removal is reported as a warning, not as
+//! the test's result. Proxy and keychain search-list restoration remain
 //! independent, and `Drop` never repeats the long removal attempt.
 //!
 //! The opt-in is deliberately checked before any snapshot or command runs.
@@ -42,13 +42,16 @@
 #[cfg(target_os = "macos")]
 use std::rc::Rc;
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
-    env, fs,
+    env,
+    error::Error as StdError,
+    fs,
     io::{self, Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -75,33 +78,31 @@ const MAC_PROXY_HELPER_ENV: &str = "ALLOTO_NATIVE_MAC_PROXY_HELPER";
 #[cfg(target_os = "macos")]
 const MAC_TRUST_HELPER_ENV: &str = "ALLOTO_NATIVE_MAC_TRUST_HELPER";
 #[cfg(target_os = "macos")]
-const MAC_TRUST_HELPER_CERT_ENV: &str = "ALLOTO_NATIVE_MAC_TRUST_CERT_FILE";
+const MAC_TRUST_HELPER_PATH_ENV: &str = "ALLOTO_NATIVE_MAC_TRUST_PATH";
 #[cfg(target_os = "macos")]
 const MAC_TRUST_HELPER_TEST: &str =
     "proxy_tests::native_platform_tests::macos::trust_cleanup_child";
-#[cfg(target_os = "macos")]
-const MAC_TRUST_HELPER_RESULT: &str = "ALLOTO_NATIVE_MAC_TRUST_RESULT";
-#[cfg(target_os = "macos")]
-const MAX_TRUST_CERT_BYTES: u64 = 64 * 1024;
-
 const NATIVE_HOST: &str = "dl.alloto.ai";
 const NATIVE_PROBE: &str = "https://dl.alloto.ai/probe";
-const FIXTURE_ARTIFACT_PATH: &str = "/v0.3.0/macos/aarch64/Alloto-macos-aarch64.dmg";
+const FIXTURE_ARTIFACT_PATH: &str = "/desktop/v0.3.0/macos/aarch64/Alloto-macos-aarch64.dmg";
+const FIXTURE_PRIMARY: &str =
+    "https://dl.alloto.ai/desktop/v0.3.0/macos/aarch64/Alloto-macos-aarch64.dmg";
+const FIXTURE_FALLBACK: &str = "https://github.com/alloto-labs/alloto-desktop/releases/download/v0.3.0/Alloto-macos-aarch64.dmg";
+const FIXTURE_REDIRECT: &str = "https://objects.githubusercontent.com/alloto-test/artifact";
+const HOP_EVIDENCE: &str = "native fixture hop";
 const MISMATCH_HOST: &str = "wrong-host.invalid";
 const MISMATCH_PROBE: &str = "https://wrong-host.invalid/probe";
 const NON_MATCHING_BYPASS: &str = "example.invalid";
+const FIXTURE_TEMP_PREFIX: &str = "alloto-native-platform-";
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 #[cfg(target_os = "macos")]
 const VERIFY_CERT_TIMEOUT: Duration = Duration::from_secs(30);
 /// The disposable hosted VM only needs a bounded attempt. A stuck
 /// `security remove-trusted-cert` must not consume the whole job or trigger a
-/// second long retry from `Drop`. Each lookup also runs in the bounded helper.
+/// second long retry from `Drop`.
 #[cfg(target_os = "macos")]
 const TRUST_REMOVE_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(target_os = "macos")]
-const TRUST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
-/// Hard deadline for the whole helper: both Security-framework lookups, the
-/// removal command, and process teardown.
+/// Separately bound the caller's wait, including sudo and helper startup.
 #[cfg(target_os = "macos")]
 const TRUST_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -260,12 +261,16 @@ fn platform_verifier_rejects_a_fixture_signed_by_a_different_ca() {
         url: NATIVE_PROBE.to_owned(),
         headers: Vec::new(),
     };
-    let message = transport
+    let error = transport
         .get_with_error_chain(request)
         .expect_err("a certificate signed by a different CA was accepted");
     assert!(
-        is_certificate_verification_failure(&message),
-        "untrusted fixture did not fail certificate verification: {message}"
+        matches!(
+            native_tls_error(&error),
+            Some(rustls::Error::InvalidCertificate(_))
+        ),
+        "untrusted fixture did not fail certificate verification: {}",
+        classify_native_transport_failure(&error)
     );
     assert!(world.records.lock().expect("records").connects.is_empty());
     world.stop();
@@ -407,9 +412,7 @@ fn run_hosted() -> Result<(), String> {
 }
 
 fn clear_records(world: &World) {
-    let mut records = world.records.lock().expect("records");
-    records.connects.clear();
-    records.origins.clear();
+    world.records.lock().expect("records").clear();
 }
 
 /// Describe only the fixture-visible routing outcome. It never includes proxy
@@ -589,6 +592,11 @@ fn run_child(phase: Phase, dl_port: u16, proxy_port: u16) -> Result<(), String> 
             String::from_utf8_lossy(&output.stderr)
         ));
     }
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if line.starts_with(HOP_EVIDENCE) {
+            eprintln!("{}: {line}", phase.as_str());
+        }
+    }
     Ok(())
 }
 
@@ -698,7 +706,7 @@ fn child_run() -> Result<(), String> {
                 url: url.to_owned(),
                 headers: Vec::new(),
             };
-            let message = transport
+            let error = transport
                 .get_with_error_chain(request)
                 .err()
                 .ok_or_else(|| {
@@ -707,11 +715,15 @@ fn child_run() -> Result<(), String> {
                         phase.as_str()
                     )
                 })?;
-            if !is_certificate_verification_failure(&message) {
+            let reason = classify_native_transport_failure(&error);
+            println!("{HOP_EVIDENCE} {}: {reason}", fixture_hop(url));
+            if !matches!(
+                native_tls_error(&error),
+                Some(rustls::Error::InvalidCertificate(_))
+            ) {
                 return Err(format!(
-                    "{} did not fail in certificate verification: {}",
-                    phase.as_str(),
-                    classify_native_transport_failure(&message)
+                    "{} did not fail in certificate verification: {reason}",
+                    phase.as_str()
                 ));
             }
         }
@@ -726,6 +738,7 @@ fn child_run() -> Result<(), String> {
                     classify_native_transport_failure(&error)
                 )
             })?;
+            println!("{HOP_EVIDENCE} fixture-probe: HTTP {}", response.status);
             if response.status != 200 {
                 return Err(format!(
                     "direct positive /probe returned HTTP {}",
@@ -733,39 +746,41 @@ fn child_run() -> Result<(), String> {
                 ));
             }
             let mut body = Vec::new();
-            response
-                .body
-                .read_to_end(&mut body)
-                .map_err(|error| format!("direct positive /probe body: {error}"))?;
+            response.body.read_to_end(&mut body).map_err(|error| {
+                format!(
+                    "direct positive fixture-probe body: {}",
+                    classify_native_transport_failure(&error)
+                )
+            })?;
             if body != ARTIFACT {
                 return Err("direct positive /probe body differs from the fixture".to_owned());
             }
         }
         Phase::Proxied | Phase::Bypass => {
-            let last_failure = Arc::new(Mutex::new(None));
             let diagnostic = NativeDiagnosticTransport {
                 inner: &transport,
-                last_failure: Arc::clone(&last_failure),
+                hops: RefCell::default(),
             };
-            check_fixture_update(&diagnostic, &config).map_err(|error| {
-                match last_failure.lock().ok().and_then(|mut slot| slot.take()) {
-                    Some(reason) => format!("{error}; native transport reason: {reason}"),
-                    None => error,
-                }
-            })?;
+            let result = check_fixture_update(&diagnostic, &config);
+            for (index, (source, outcome)) in diagnostic.hops.into_inner().into_iter().enumerate() {
+                println!("{HOP_EVIDENCE} {} {source}: {outcome}", index + 1);
+            }
+            result?;
         }
     }
     Ok(())
 }
 
-/// Only an actual certificate verification failure satisfies the untrusted
-/// phase. A DNS or proxy failure is not enough.
-fn is_certificate_verification_failure(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("certificate")
-        || message.contains("unknownissuer")
-        || message.contains("unknown issuer")
-        || message.contains("invalid peer certificate")
+fn fixture_hop(url: &str) -> &'static str {
+    match url {
+        crate::CATALOG_URL => "fixture-catalog",
+        FIXTURE_PRIMARY => "fixture-primary-artifact",
+        FIXTURE_FALLBACK => "fixture-github-fallback",
+        FIXTURE_REDIRECT => "fixture-github-redirect",
+        NATIVE_PROBE => "fixture-probe",
+        MISMATCH_PROBE => "fixture-mismatch-probe",
+        _ => "other-request",
+    }
 }
 
 /// Test-only adapter around the fixture client. It preserves the real
@@ -773,74 +788,138 @@ fn is_certificate_verification_failure(message: &str) -> bool {
 /// production failure, and it never places the raw chain in the error.
 struct NativeDiagnosticTransport<'a> {
     inner: &'a ReqwestTransport,
-    last_failure: Arc<Mutex<Option<String>>>,
+    hops: RefCell<Vec<(&'static str, String)>>,
 }
 
 impl HttpTransport for NativeDiagnosticTransport<'_> {
     fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
-        match self.inner.get_with_error_chain(request) {
-            Ok(response) => Ok(response),
-            Err(detail) => {
-                let reason = classify_native_transport_failure(&detail);
-                if let Ok(mut slot) = self.last_failure.lock() {
-                    *slot = Some(reason);
-                }
-                // Keep the functional error redacted. The classified reason is
-                // logged only through the separate diagnostic sink.
-                Err(TransportFailure::new("request failed"))
-            }
-        }
+        let source = fixture_hop(&request.url);
+        let result = self.inner.get_with_error_chain(request);
+        let outcome = match &result {
+            Ok(response) => format!("HTTP {}", response.status),
+            Err(error) => classify_native_transport_failure(error),
+        };
+        self.hops.borrow_mut().push((source, outcome));
+        result.map_err(|_| TransportFailure::new("request failed"))
     }
 }
 
-/// Reduce a detailed reqwest/rustls source chain to a known, bounded category.
-/// Raw URLs, URIs, paths, query strings, credentials, and unrelated details are
-/// never returned.
-fn classify_native_transport_failure(detail: &str) -> String {
-    let lower = detail.to_ascii_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
-    if has(&["unknownissuer", "unknown issuer"]) {
-        return "certificate verification failed: UnknownIssuer".to_owned();
+fn error_chain<'a>(
+    error: &'a (dyn StdError + 'static),
+) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
+    std::iter::successors(Some(error), |&error| {
+        // io::Error::source() can skip the inner rustls error itself.
+        error
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn StdError + 'static))
+            .or_else(|| error.source())
+    })
+}
+
+fn native_tls_error<'a>(error: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+    error_chain(error).find_map(|source| source.downcast_ref::<rustls::Error>())
+}
+
+/// Never render a raw source, URL, peer name or other contextual field.
+fn classify_native_transport_failure(error: &(dyn StdError + 'static)) -> String {
+    if let Some(tls) = native_tls_error(error) {
+        use rustls::Error::*;
+        return match tls {
+            InvalidCertificate(reason) => format!(
+                "certificate verification failed: {}",
+                certificate_reason(reason)
+            ),
+            AlertReceived(alert) => format!("TLS handshake failed: AlertReceived({alert:?})"),
+            InvalidMessage(reason) => format!("TLS handshake failed: InvalidMessage({reason:?})"),
+            PeerIncompatible(reason) => {
+                format!("TLS handshake failed: PeerIncompatible({reason:?})")
+            }
+            NoCertificatesPresented => "TLS handshake failed: NoCertificatesPresented".to_owned(),
+            NoApplicationProtocol => "TLS handshake failed: NoApplicationProtocol".to_owned(),
+            _ => "TLS handshake failed (specific reason unavailable)".to_owned(),
+        };
     }
-    if has(&["invalid peer certificate"]) {
-        return "certificate verification failed: invalid peer certificate".to_owned();
-    }
-    if has(&[
-        "notvalidforname",
-        "not valid for name",
-        "hostname mismatch",
-        "certificate not valid for name",
-    ]) {
-        return "certificate verification failed: hostname mismatch".to_owned();
-    }
-    if has(&["badsignature", "bad signature"]) {
-        return "certificate verification failed: bad signature".to_owned();
-    }
-    if has(&["expired", "notvalidyet", "not valid yet"]) {
-        return "certificate verification failed: validity period".to_owned();
-    }
-    if has(&["certificate", "cert verify", "x509"]) {
-        return "certificate verification failed".to_owned();
-    }
-    if has(&["tls", "handshake"]) {
-        return "TLS handshake failed".to_owned();
-    }
-    if has(&["proxy"]) {
-        return "proxy request failed".to_owned();
-    }
-    if has(&["dns", "resolve", "name or service not known"]) {
-        return "DNS resolution failed".to_owned();
-    }
-    if has(&["connection refused"]) {
-        return "connection refused".to_owned();
-    }
-    if has(&["connection reset", "connection closed", "unexpected eof"]) {
-        return "connection closed".to_owned();
-    }
-    if has(&["timed out", "timeout"]) {
+    if error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_timeout)
+    {
         return "request timed out".to_owned();
     }
-    "request failed".to_owned()
+    for source in error_chain(error) {
+        match source.downcast_ref::<io::Error>().map(io::Error::kind) {
+            Some(io::ErrorKind::ConnectionRefused) => return "connection refused".to_owned(),
+            Some(io::ErrorKind::ConnectionReset) => return "connection reset".to_owned(),
+            Some(io::ErrorKind::UnexpectedEof) => return "unexpected EOF".to_owned(),
+            Some(io::ErrorKind::TimedOut) => return "request timed out".to_owned(),
+            _ => {}
+        }
+        match source.to_string().as_str() {
+            "dns error" | "test DNS disabled" | "native test DNS name is not allowlisted" => {
+                return "DNS resolution failed".to_owned();
+            }
+            "tunnel error: proxy authorization required" => {
+                return "CONNECT proxy authorization required (HTTP 407)".to_owned();
+            }
+            "tunnel error: unsuccessful" => {
+                return "CONNECT rejected (status unavailable in client)".to_owned();
+            }
+            _ => {}
+        }
+    }
+    "request failed (specific reason unavailable)".to_owned()
+}
+
+fn certificate_reason(reason: &rustls::CertificateError) -> &'static str {
+    use rustls::CertificateError::*;
+    #[allow(deprecated)]
+    match reason {
+        BadEncoding => "BadEncoding",
+        Expired | ExpiredContext { .. } => "Expired",
+        NotValidYet | NotValidYetContext { .. } => "NotValidYet",
+        Revoked => "Revoked",
+        UnhandledCriticalExtension => "UnhandledCriticalExtension",
+        UnknownIssuer => "UnknownIssuer",
+        UnknownRevocationStatus => "UnknownRevocationStatus",
+        ExpiredRevocationList | ExpiredRevocationListContext { .. } => "ExpiredRevocationList",
+        BadSignature => "BadSignature",
+        UnsupportedSignatureAlgorithm | UnsupportedSignatureAlgorithmContext { .. } => {
+            "UnsupportedSignatureAlgorithm"
+        }
+        UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => {
+            "UnsupportedSignatureAlgorithmForPublicKey"
+        }
+        NotValidForName | NotValidForNameContext { .. } => "NotValidForName",
+        InvalidPurpose | InvalidPurposeContext { .. } => "InvalidPurpose",
+        InvalidOcspResponse => "InvalidOcspResponse",
+        ApplicationVerificationFailure => "ApplicationVerificationFailure",
+        Other(error) => platform_certificate_reason(&error.0.to_string()),
+        _ => "specific certificate reason unavailable",
+    }
+}
+
+fn platform_certificate_reason(message: &str) -> &'static str {
+    // The pinned verifier flattens unmapped CFError/HRESULT values into these
+    // two display formats. Accept only known codes from the exact suffix.
+    if let Some((_, status)) = message.rsplit_once(": ") {
+        match status {
+            "-67843" => return "errSecNotTrusted (OSStatus -67843)",
+            "-67818" => return "errSecCertificateExpired (OSStatus -67818)",
+            "-67819" => return "errSecCertificateNotValidYet (OSStatus -67819)",
+            _ => {}
+        }
+    }
+    match message
+        .strip_suffix(')')
+        .and_then(|message| message.rsplit_once(" (os error "))
+    {
+        Some((_, "-2146762486")) => "CERT_E_CHAINING (HRESULT 0x800B010A)",
+        Some((_, "-2146762483")) => "CERT_E_UNTRUSTEDTESTROOT (HRESULT 0x800B010D)",
+        _ if message == "certificate had invalid extensions" => {
+            "InvalidPurpose (invalid extended key usage)"
+        }
+        _ => "platform certificate reason unavailable",
+    }
 }
 
 fn validate_native_proxy(
@@ -1122,7 +1201,7 @@ impl TempDir {
             .map_err(|error| format!("system clock: {error}"))?
             .as_nanos();
         let path = base.join(format!(
-            "alloto-native-platform-{}-{unique}",
+            "{FIXTURE_TEMP_PREFIX}{}-{unique}",
             std::process::id()
         ));
         #[cfg(target_os = "macos")]
@@ -1161,20 +1240,6 @@ fn run_command(program: &str, args: &[&str]) -> Result<Output, String> {
 
 fn run_checked(program: &str, args: &[&str]) -> Result<Output, String> {
     let output = run_command(program, args)?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(command_failure(program, &output))
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn run_checked_with_timeout(
-    program: &str,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Output, String> {
-    let output = run_command_with_timeout(program, args, None, timeout)?;
     if output.status.success() {
         Ok(output)
     } else {
@@ -1286,7 +1351,7 @@ mod macos {
 
     use super::*;
 
-    use std::{os::unix::process::CommandExt, sync::mpsc};
+    use std::process::{Child, ExitStatus};
 
     // Public SDK functions not bound by system-configuration 0.7.
     unsafe extern "C" {
@@ -2053,19 +2118,17 @@ mod macos {
             }
         }
 
-        /// Best-effort removal on the disposable hosted VM. The whole attempt
-        /// (both Security-framework lookups and removal) runs in one bounded,
-        /// hosted-guarded subprocess. Failure or timeout is a warning; it never
-        /// becomes the test's own result and is never retried from `Drop`.
+        /// Best-effort removal on the disposable hosted VM. No follow-up
+        /// Security lookup is needed. Failure or timeout is never retried.
         fn remove_best_effort(&mut self) -> Option<String> {
             if !self.trust_may_exist {
                 return None;
             }
-            let warning = run_bounded_trust_cleanup(&self.cert_file);
-            if warning.is_none() {
+            let result = run_bounded_fixture_cleanup(&self.cert_file);
+            if result.is_ok() {
                 self.trust_may_exist = false;
             }
-            warning
+            result.err()
         }
 
         pub(super) fn cleanup(&mut self) -> Result<(), String> {
@@ -2128,12 +2191,7 @@ mod macos {
             if !exists()? {
                 return Ok(());
             }
-            let keychain_path = self.keychain.to_string_lossy();
-            run_checked_with_timeout(
-                "sudo",
-                &["-n", "security", "delete-keychain", &keychain_path],
-                TRUST_REMOVE_TIMEOUT,
-            )?;
+            run_bounded_fixture_cleanup(&self.keychain)?;
             if exists()? {
                 return Err("the temporary keychain still exists after deletion".to_owned());
             }
@@ -2141,129 +2199,61 @@ mod macos {
         }
     }
 
-    /// Convert the bounded helper's single result token into a warning. The
-    /// helper never emits raw command output, URLs, paths, or certificate data.
-    fn trust_cleanup_warning(exit_success: bool, stdout: &str) -> Option<String> {
-        let result = stdout.lines().find_map(|line| {
-            line.trim()
-                .strip_prefix(MAC_TRUST_HELPER_RESULT)
-                .and_then(|rest| rest.strip_prefix('='))
-                .map(str::trim)
-        });
-        match result {
-            Some("absent" | "removed") if exit_success => None,
-            Some("absent" | "removed") => Some(
-                "bounded trust cleanup helper exited unsuccessfully after reporting cleanup"
-                    .to_owned(),
-            ),
-            Some("still-present") => {
-                Some("the fixture Admin trust record is still present".to_owned())
+    // sudo returns the invoked helper's exit status. No pipes or status reads
+    // can block after the launcher exits or outlive the caller's deadline.
+    const CLEANUP_TIMEOUT: i32 = 124;
+    const CLEANUP_STOP_FAILED: i32 = 125;
+
+    fn run_bounded_fixture_cleanup(path: &Path) -> Result<(), String> {
+        require_hosted_opt_in()?;
+        let executable = env::current_exe().map_err(|error| format!("cleanup helper: {error}"))?;
+        let path = path.to_str().ok_or("fixture cleanup path is not UTF-8")?;
+        let mut command = Command::new("/usr/bin/sudo");
+        command
+            .args([
+                "-n",
+                "/usr/bin/env",
+                "GITHUB_ACTIONS=true",
+                "RUNNER_ENVIRONMENT=github-hosted",
+                "ALLOTO_NATIVE_PLATFORM_TEST=1",
+                &format!("{MAC_TRUST_HELPER_ENV}=1"),
+                &format!("{MAC_TRUST_HELPER_PATH_ENV}={path}"),
+            ])
+            .arg(executable)
+            .args(["--exact", MAC_TRUST_HELPER_TEST, "--test-threads=1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("start cleanup helper: {error}"))?;
+        match wait_before(&mut child, TRUST_ATTEMPT_TIMEOUT) {
+            Ok(Some(status)) if status.success() => Ok(()),
+            Ok(Some(status)) if status.code() == Some(CLEANUP_TIMEOUT) => Err(format!(
+                "fixture security command timed out after {TRUST_REMOVE_TIMEOUT:?}"
+            )),
+            Ok(Some(status)) if status.code() == Some(CLEANUP_STOP_FAILED) => {
+                Err("fixture security command timed out and could not be stopped".to_owned())
             }
-            Some("lookup-inconclusive") => Some(
-                "the fixture Admin trust lookup was inconclusive; removal was attempted".to_owned(),
-            ),
-            Some("lookup-timeout" | "verify-lookup-timeout") => {
-                Some("Security-framework trust lookup timed out".to_owned())
-            }
-            Some("lookup-failed" | "verify-lookup-failed") => {
-                Some("Security-framework trust lookup failed".to_owned())
-            }
-            Some("removal-timeout") => Some("security remove-trusted-cert timed out".to_owned()),
-            Some("removal-failed") => Some("security remove-trusted-cert failed".to_owned()),
-            Some("removal-start-failed") => {
-                Some("could not start security remove-trusted-cert".to_owned())
-            }
-            Some("missing-cert-path" | "read-error" | "cert-decode-error") => {
-                Some("could not load the exact fixture certificate for cleanup".to_owned())
-            }
-            Some("helper-error") => {
-                Some("bounded trust cleanup helper failed its hosted guard".to_owned())
-            }
-            Some(_) => Some("bounded trust cleanup helper reported an unknown result".to_owned()),
-            None => Some("bounded trust cleanup helper did not report a result".to_owned()),
+            Ok(Some(status)) => Err(format!("fixture cleanup helper failed ({status})")),
+            Ok(None) => Err(format!(
+                "fixture cleanup helper timed out after {TRUST_ATTEMPT_TIMEOUT:?}"
+            )),
+            Err(error) => Err(format!("wait for fixture cleanup helper: {error}")),
         }
     }
 
-    /// Run both lookups and removal, all inside one hosted-guarded child. The
-    /// parent kills the child's process group at the hard deadline so a stuck
-    /// Security-framework call or `security` grandchild cannot exceed it.
-    fn run_bounded_trust_cleanup(cert_file: &Path) -> Option<String> {
-        let executable = match env::current_exe() {
-            Ok(executable) => executable,
-            Err(error) => {
-                return Some(format!("could not locate trust cleanup helper: {error}"));
-            }
-        };
-        let Some(executable) = executable.to_str() else {
-            return Some("trust cleanup helper path is not UTF-8".to_owned());
-        };
-        let Some(cert_file) = cert_file.to_str() else {
-            return Some("fixture certificate path is not UTF-8".to_owned());
-        };
-        let mut command = Command::new("/usr/bin/sudo");
-        command.args([
-            "-n",
-            "/usr/bin/env",
-            "GITHUB_ACTIONS=true",
-            "RUNNER_ENVIRONMENT=github-hosted",
-            "ALLOTO_NATIVE_PLATFORM_TEST=1",
-            &format!("{MAC_TRUST_HELPER_ENV}=1"),
-            &format!("{MAC_TRUST_HELPER_CERT_ENV}={cert_file}"),
-            executable,
-            "--exact",
-            MAC_TRUST_HELPER_TEST,
-            "--nocapture",
-            "--test-threads=1",
-        ]);
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        // The helper is the process-group leader, so a deadline kill can also
-        // reach a sudo/security grandchild where the platform permits it.
-        command.process_group(0);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(error) => {
-                return Some(format!(
-                    "could not start bounded trust cleanup helper: {error}"
-                ));
-            }
-        };
-        let deadline = Instant::now() + TRUST_ATTEMPT_TIMEOUT;
+    fn wait_before(child: &mut Child, timeout: Duration) -> io::Result<Option<ExitStatus>> {
+        let deadline = Instant::now() + timeout;
         loop {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    return match child.wait_with_output() {
-                        Ok(output) => {
-                            let stdout = String::from_utf8_lossy(&output.stdout);
-                            trust_cleanup_warning(output.status.success(), &stdout)
-                        }
-                        Err(error) => Some(format!(
-                            "could not read bounded trust cleanup helper output: {error}"
-                        )),
-                    };
-                }
-                Ok(None) => {
-                    if Instant::now() >= deadline {
-                        unsafe {
-                            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Some(format!(
-                            "bounded trust cleanup helper timed out after {:?}",
-                            TRUST_ATTEMPT_TIMEOUT
-                        ));
-                    }
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Some(format!("wait for bounded trust cleanup helper: {error}"));
-                }
+            if let Some(status) = child.try_wait()? {
+                return Ok(Some(status));
             }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            thread::sleep(remaining.min(Duration::from_millis(20)));
         }
     }
 
@@ -2277,91 +2267,31 @@ mod macos {
         Ok(unsafe { CFType::wrap_under_create_rule(cert) })
     }
 
-    enum LookupFailure {
-        Timeout,
-        Failed,
-    }
-
-    /// Bound one Security-framework call. If it never returns, the helper
-    /// prints its result and exits, which terminates the blocked thread.
-    fn bounded_admin_trust_present(
-        ca_der: &[u8],
-        timeout: Duration,
-    ) -> Result<bool, LookupFailure> {
-        let (sender, receiver) = mpsc::channel();
-        let der = ca_der.to_vec();
-        let spawned = thread::Builder::new()
-            .name("native-trust-lookup".to_owned())
-            .spawn(move || {
-                let result = decode_cert(&der)
-                    .and_then(|cert| admin_trust_present(&cert))
-                    .map_err(|_| ());
-                let _ = sender.send(result);
-            });
-        if spawned.is_err() {
-            return Err(LookupFailure::Failed);
-        }
-        match receiver.recv_timeout(timeout) {
-            Ok(Ok(present)) => Ok(present),
-            Ok(Err(())) | Err(mpsc::RecvTimeoutError::Disconnected) => Err(LookupFailure::Failed),
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(LookupFailure::Timeout),
-        }
-    }
-
-    fn run_trust_removal(cert_file: &Path) -> Result<(), &'static str> {
-        let Some(cert_file) = cert_file.to_str() else {
-            return Err("removal-start-failed");
+    // Called in the elevated helper, which can signal its own security child.
+    // Even a failed kill only gets a short, nonblocking reap attempt.
+    fn run_cleanup_command(command: &mut Command, timeout: Duration) -> i32 {
+        let Ok(mut child) = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return 1;
         };
-        match run_command_with_timeout(
-            "security",
-            &["remove-trusted-cert", "-d", cert_file],
-            None,
-            TRUST_REMOVE_TIMEOUT,
-        ) {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(_) => Err("removal-failed"),
-            Err(error) if error.contains("timed out") => Err("removal-timeout"),
-            Err(_) => Err("removal-start-failed"),
-        }
-    }
-
-    fn run_trust_cleanup_child() -> String {
-        if require_hosted_opt_in().is_err() {
-            return "helper-error".to_owned();
-        }
-        let Some(cert_file) = env::var_os(MAC_TRUST_HELPER_CERT_ENV).map(PathBuf::from) else {
-            return "missing-cert-path".to_owned();
-        };
-        let mut input = Vec::new();
-        let Ok(mut file) = fs::File::open(&cert_file) else {
-            return "read-error".to_owned();
-        };
-        if std::io::Read::by_ref(&mut file)
-            .take(MAX_TRUST_CERT_BYTES + 1)
-            .read_to_end(&mut input)
-            .is_err()
-            || input.len() as u64 > MAX_TRUST_CERT_BYTES
-        {
-            return "read-error".to_owned();
-        }
-        let initial = bounded_admin_trust_present(&input, TRUST_LOOKUP_TIMEOUT);
-        if matches!(initial, Ok(false)) {
-            return "absent".to_owned();
-        }
-        let removal = run_trust_removal(&cert_file);
-        let verified = bounded_admin_trust_present(&input, TRUST_LOOKUP_TIMEOUT);
-        match verified {
-            Ok(false) if initial.is_ok() => "removed".to_owned(),
-            Ok(false) => "lookup-inconclusive".to_owned(),
-            Ok(true) => "still-present".to_owned(),
-            Err(LookupFailure::Timeout) => match removal {
-                Err(kind) => kind.to_owned(),
-                Ok(()) => "verify-lookup-timeout".to_owned(),
-            },
-            Err(LookupFailure::Failed) => match removal {
-                Err(kind) => kind.to_owned(),
-                Ok(()) => "verify-lookup-failed".to_owned(),
-            },
+        match wait_before(&mut child, timeout) {
+            Ok(Some(status)) => i32::from(!status.success()),
+            result => {
+                let stopped = child.kill().is_ok();
+                let reaped = matches!(
+                    wait_before(&mut child, Duration::from_millis(250)),
+                    Ok(Some(_))
+                );
+                match result {
+                    Ok(None) if stopped || reaped => CLEANUP_TIMEOUT,
+                    Ok(None) => CLEANUP_STOP_FAILED,
+                    _ => 1,
+                }
+            }
         }
     }
 
@@ -2370,10 +2300,26 @@ mod macos {
         if env::var_os(MAC_TRUST_HELPER_ENV).is_none() {
             return;
         }
-        let result = run_trust_cleanup_child();
-        println!("{MAC_TRUST_HELPER_RESULT}={result}");
-        let _ = std::io::stdout().flush();
-        std::process::exit(0);
+        require_hosted_opt_in().unwrap_or_else(|error| panic!("{error}"));
+        let path = env::var_os(MAC_TRUST_HELPER_PATH_ENV)
+            .map(PathBuf::from)
+            .expect("missing fixture cleanup path");
+        assert!(
+            path.is_absolute()
+                && path
+                    .parent()
+                    .and_then(Path::file_name)
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(FIXTURE_TEMP_PREFIX)),
+            "not a fixture cleanup directory"
+        );
+        let mut command = Command::new("/usr/bin/security");
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("native-ca.der") => command.args(["remove-trusted-cert", "-d"]),
+            Some("native-trust.keychain-db") => command.arg("delete-keychain"),
+            _ => panic!("not a fixture cleanup path"),
+        };
+        std::process::exit(run_cleanup_command(command.arg(path), TRUST_REMOVE_TIMEOUT));
     }
 
     fn combine_rollback(error: String, rollback: Result<(), String>) -> String {
@@ -2512,60 +2458,16 @@ mod macos {
         }
 
         #[test]
-        fn bounded_trust_cleanup_warning_is_category_only() {
-            assert!(
-                trust_cleanup_warning(
-                    true,
-                    "running 1 test\nALLOTO_NATIVE_MAC_TRUST_RESULT=removed\n"
-                )
-                .is_none()
+        fn fixture_cleanup_watchdog_stops_a_stalled_same_user_child() {
+            let start = Instant::now();
+            assert_eq!(
+                run_cleanup_command(
+                    Command::new("/bin/sleep").arg("5"),
+                    Duration::from_millis(30)
+                ),
+                CLEANUP_TIMEOUT,
             );
-            assert!(
-                trust_cleanup_warning(true, "ALLOTO_NATIVE_MAC_TRUST_RESULT=absent\n").is_none()
-            );
-            let warning =
-                trust_cleanup_warning(true, "ALLOTO_NATIVE_MAC_TRUST_RESULT=still-present\n")
-                    .expect("still present warns");
-            assert!(warning.contains("still present"));
-
-            let warning = trust_cleanup_warning(false, "ALLOTO_NATIVE_MAC_TRUST_RESULT=removed\n")
-                .expect("unsuccessful exit warns");
-            assert!(warning.contains("unsuccessfully"));
-
-            for (result, expected) in [
-                ("lookup-timeout", "timed out"),
-                ("verify-lookup-timeout", "timed out"),
-                ("lookup-failed", "lookup failed"),
-                ("verify-lookup-failed", "lookup failed"),
-                ("lookup-inconclusive", "inconclusive"),
-                ("removal-timeout", "timed out"),
-                ("removal-failed", "failed"),
-                ("removal-start-failed", "could not start"),
-                ("read-error", "could not load"),
-                ("helper-error", "hosted guard"),
-            ] {
-                let line = format!("ALLOTO_NATIVE_MAC_TRUST_RESULT={result}");
-                let warning = trust_cleanup_warning(true, &line).expect("warning");
-                assert!(warning.contains(expected), "{result}: {warning}");
-            }
-
-            let warning = trust_cleanup_warning(
-                true,
-                "noise https://user:pass@host/path?token=loopback-test-credential\n",
-            )
-            .expect("missing result warns");
-            assert!(!warning.contains("https"));
-            assert!(!warning.contains("token"));
-            assert!(!warning.contains("user"));
-            assert!(warning.contains("did not report"));
-
-            let warning = trust_cleanup_warning(
-                true,
-                "ALLOTO_NATIVE_MAC_TRUST_RESULT=unexpected loopback-test-credential\n",
-            )
-            .expect("unknown result warns");
-            assert!(!warning.contains("{{SECRET_"));
-            assert!(warning.contains("unknown result"));
+            assert!(start.elapsed() < Duration::from_secs(4));
         }
 
         #[test]
@@ -3056,17 +2958,18 @@ mod parser_tests {
     use super::*;
 
     #[test]
-    fn certificate_failure_detection_accepts_platform_messages() {
-        assert!(is_certificate_verification_failure(
-            "error sending request: invalid peer certificate: UnknownIssuer"
+    fn certificate_detection_uses_the_io_wrapped_rustls_type() {
+        let error = io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
         ));
-        assert!(is_certificate_verification_failure(
-            "The certificate for this server is invalid."
+        assert!(matches!(
+            native_tls_error(&error),
+            Some(rustls::Error::InvalidCertificate(_))
         ));
-        assert!(!is_certificate_verification_failure(
-            "proxy configuration is invalid"
-        ));
-        assert!(!is_certificate_verification_failure("test DNS disabled"));
+        assert!(
+            native_tls_error(&io::Error::other("invalid peer certificate: UnknownIssuer"))
+                .is_none()
+        );
     }
 
     #[test]
@@ -3130,6 +3033,7 @@ mod parser_tests {
                 path: "/probe".to_owned(),
                 headers: Vec::new(),
             }],
+            ..Default::default()
         };
         let message = describe_records(&records);
         assert!(message.contains("fixture-catalog-host -> 200"));
@@ -3171,6 +3075,7 @@ mod parser_tests {
                     headers: Vec::new(),
                 },
             ],
+            ..Default::default()
         };
         let message = describe_records(&records);
         for secret in [
@@ -3190,21 +3095,88 @@ mod parser_tests {
     }
 
     #[test]
-    fn native_transport_failure_classification_is_bounded_and_sanitized() {
-        let detail = "error sending request: invalid peer certificate: UnknownIssuer | https://user:pass@other.example/path?token=loopback-test-credential";
-        let reason = classify_native_transport_failure(detail);
-        assert_eq!(reason, "certificate verification failed: UnknownIssuer");
-        assert!(!reason.contains("http"));
-        assert!(!reason.contains("user"));
-        assert!(!reason.contains("token"));
-        assert!(!reason.contains("{{SECRET_"));
+    fn native_transport_failure_reports_sanitized_typed_reasons() {
+        use rustls::{CertificateError, Error, pki_types::ServerName};
+        let mismatch = Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("other.example").unwrap(),
+            presented: vec!["https://user:pass@example.invalid/?token=fake".to_owned()],
+        });
         assert_eq!(
-            classify_native_transport_failure("error sending request"),
-            "request failed"
+            classify_native_transport_failure(&mismatch),
+            "certificate verification failed: NotValidForName"
         );
         assert_eq!(
-            classify_native_transport_failure("proxy HTTP 407"),
-            "proxy request failed"
+            classify_native_transport_failure(&io::Error::other(
+                "tunnel error: proxy authorization required"
+            )),
+            "CONNECT proxy authorization required (HTTP 407)"
+        );
+    }
+
+    #[test]
+    fn native_certificate_reason_keeps_the_macos_untrusted_status() {
+        for (detail, expected) in [
+            (
+                "certificate is not trusted: -67843",
+                "certificate verification failed: errSecNotTrusted (OSStatus -67843)",
+            ),
+            (
+                "could not build chain (os error -2146762486)",
+                "certificate verification failed: CERT_E_CHAINING (HRESULT 0x800B010A)",
+            ),
+            (
+                "https://user:pass@example.invalid/?token=fake (os error -1)",
+                "certificate verification failed: platform certificate reason unavailable",
+            ),
+        ] {
+            let detail =
+                rustls::OtherError(Arc::from(Box::<dyn StdError + Send + Sync>::from(detail)));
+            let error = rustls::Error::InvalidCertificate(rustls::CertificateError::Other(detail));
+            assert_eq!(classify_native_transport_failure(&error), expected);
+        }
+    }
+
+    #[test]
+    fn native_hop_log_keeps_primary_and_fallback_without_request_targets() {
+        // Explicitly no proxy discovery. DNS denial stops these fixed-host
+        // requests before any socket, TLS check or platform trust lookup.
+        let transport = ReqwestTransport::new_with_resolved_proxy_and_loopback(
+            &TransportConfig::default(),
+            ResolvedProxy::default(),
+            Arc::new(LoopbackDns::deny_all()),
+        )
+        .expect("build DNS-denying fixture transport");
+        let diagnostic = NativeDiagnosticTransport {
+            inner: &transport,
+            hops: RefCell::default(),
+        };
+        for url in [
+            FIXTURE_PRIMARY,
+            FIXTURE_FALLBACK,
+            "https://user:pass@example.invalid/?token=fake",
+        ] {
+            assert!(
+                diagnostic
+                    .get(HttpRequest {
+                        url: url.to_owned(),
+                        headers: vec![]
+                    })
+                    .is_err()
+            );
+        }
+        assert_eq!(
+            diagnostic.hops.into_inner(),
+            [
+                (
+                    "fixture-primary-artifact",
+                    "DNS resolution failed".to_owned()
+                ),
+                (
+                    "fixture-github-fallback",
+                    "DNS resolution failed".to_owned()
+                ),
+                ("other-request", "DNS resolution failed".to_owned()),
+            ]
         );
     }
 
