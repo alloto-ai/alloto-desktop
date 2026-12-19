@@ -4,17 +4,44 @@ Desktop app for Alloto.
 
 Pull requests merge through the MergeSpan queue: add the `queue` label once CI passes.
 
-## 当前状态：D0 仓库骨架
+## 当前状态：D0 仓库骨架 + D1 安装状态
 
-这是 D0 的仓库骨架，只包含：
+这是 D0 的仓库骨架，加上 D1 的**只读安装状态**里程碑，包含：
 
 - 一个最小 Rust workspace；
 - 一个真实可运行的 GPUI 窗口（`cargo run -p alloto-desktop`）；
 - 一个客户端名单的代码注册表，以及 README 与它的对照测试；
+- `alloto-desktop status`：不开窗口，只输出一个 JSON 安装报告；
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
   其中五个已验证镜像的截图抓取与校验是必需检查，另外两个镜像的截图暂时是非阻塞试运行。
 
-**还没有产品功能。** 配置写入、安装检测、命令行模式、界面流程、自动更新和发布都还没有实现，本仓库当前不声称能配置任何客户端。`LICENSE` 是仓库初始文件，本里程碑没有改动它。
+**这是安装状态里程碑，不是完整产品。** 目前唯一受支持的安装证据是 Windows 卸载注册表中
+匹配的 `DisplayName`（只读，分别查询当前用户、本机的 32/64 位视图）。不会探测任何文件系统
+路径，包括应用程序包和 `PATH` 上的命令：只有能在查找前确认路径位于本地文件系统、并能用
+固定的句柄逐级查找且不跟随链接时，才会启用这类探测。macOS 和 Linux 的 13 项均返回 `false`；
+Windows 上只有匹配到卸载注册表名称的客户端才返回 `true`。它不读客户端配置或凭据、不启动
+客户端、不联网、不写文件。
+
+`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。Cline、Roo Code 是
+VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为 `false`，不根据 VS Code 或配置
+目录猜测。WSL2 清单同样是 `unsupported_or_unverified`，留给 D4 用真实的 WSL2 环境验证。
+配置写入、撤销、界面流程、自动更新和发布都还没有实现，本仓库当前不声称能配置任何客户端。
+`LICENSE` 是仓库初始文件，本里程碑没有改动它。
+
+### 安装状态（命令行）
+
+```sh
+cargo run -p alloto-desktop -- status
+```
+
+输出一个 JSON 对象，按 13 个客户端 id 列出，不含原始路径或显示名称（以下为 Windows 示例，省略部分条目）：
+
+```json
+{"schema_version":1,"command":"status","results":[{"client_id":"claude-code","scope":"native","installed":false},{"client_id":"claude-desktop","scope":"native","installed":true},…]}
+```
+
+`scope` 目前只有 `native`；WSL2 的发行版清单不在本里程碑猜测或预演。出错时保留同一
+外层结构并带 `error`，进程退出码为 1。
 
 ## 目标客户端（13 个）
 
@@ -43,8 +70,8 @@ Cargo.toml                    workspace 与 GPUI 钉死的 Git rev
 Cargo.lock                    锁定全部依赖（含 GPUI 及其传递依赖）
 rust-toolchain.toml           固定的 Rust 工具链
 .config/nextest.toml          CI 的 nextest 超时与失败汇总
-crates/alloto-core/           客户端注册表（D1 在此扩展配置写入）
-crates/alloto-desktop/        GPUI 窗口与探针模式
+crates/alloto-core/           客户端注册表与只读安装状态
+crates/alloto-desktop/        GPUI 窗口、探针模式与 `status` 命令
 .github/workflows/ci.yml      必过检查与 ci-gate 汇总
 .github/workflows/desktop-probe.yml  PR/候选构建调用的必需截图与校验工作流
 ```
