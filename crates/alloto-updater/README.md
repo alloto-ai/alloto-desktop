@@ -72,6 +72,13 @@ Do not load a public key or download URL from the catalog itself.
 
 ## API sketch
 
+Rust-like pseudocode: `persist_acceptance_durably`, `download_bounded`,
+`install`, `DownloadError`, and `CheckOutcome` are app-side placeholders, not
+crate APIs. `download_bounded` enforces the wire contract's transport rules:
+`TransportUnavailable` means an availability failure, and `NotFound` means
+HTTP 404 from a trusted endpoint. Size violations, rejected redirects, and
+other trust failures are terminal errors, not availability failures.
+
 ```rust
 use alloto_updater::{
     Arch, Os, OsVersion, ReleaseSources, Target, UpdateKey, UpdateTrust,
@@ -83,20 +90,39 @@ let catalog = verify_catalog(&envelope_bytes, &key)?; // verifies before parsing
 
 let trust = UpdateTrust::new(installed_version, persisted_last_accepted);
 let target = Target::new(Os::Macos, Arch::Aarch64, OsVersion::new(12, 0, 0, 0));
-if let Some(plan) = select_update(&catalog, target, &trust)? {
-    let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
-    for download in sources.download_targets(&plan) {
-        // bounded HTTPS GET of download.url
-        let bytes = download_bounded(&download.url, plan.artifact().size)?;
-        verify_artifact(&plan, &bytes, &key)?;
-        // install(bytes), then persist catalog.acceptance() as documented
-        break;
+let selection = select_update(&catalog, target, &trust)?;
+// Keep the rollback floor even if there is no update or a later download fails.
+persist_acceptance_durably(catalog.acceptance())?;
+
+let Some(plan) = selection else {
+    return Ok(CheckOutcome::NoUpdate);
+};
+
+let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
+let [primary, github_mirror] = sources.download_targets(&plan);
+let size = plan.artifact().size;
+let bytes = match download_bounded(&primary, size) {
+    Ok(bytes) => bytes,
+    Err(primary_error @ (DownloadError::TransportUnavailable | DownloadError::NotFound)) => {
+        match download_bounded(&github_mirror, size) {
+            Err(DownloadError::NotFound) if matches!(primary_error, DownloadError::NotFound) => {
+                return Ok(CheckOutcome::NoUpdate);
+            }
+            result => result?,
+        }
     }
-}
+    Err(error) => return Err(error.into()),
+};
+
+verify_artifact(&plan, &bytes, &key)?;
+install(bytes)?;
+Ok(CheckOutcome::Installed)
 ```
 
-`verify_artifact` accepts both the primary and the mirror body because it checks
-the body against the plan, never against the URL that produced it.
+No compatible update or a 404 from both hosts leaves the current installation
+in place. The mirror uses the same plan; never reselect another version. Every
+downloaded body is checked against that plan, regardless of its source. Any
+size, hash, or signature mismatch stops the check without a retry or install.
 
 ## Tests
 
