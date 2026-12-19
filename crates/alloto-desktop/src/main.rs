@@ -1,12 +1,13 @@
-//! D0 window scaffold.
+//! D0 window scaffold plus the D1 install-status command.
 //!
 //! The default mode opens one real GPUI window and stays until it is closed.
-//! `--probe-ready-file` and `--probe-hold-seconds` let a hosted CI job capture
-//! the desktop while the app runs. The marker file only gates when to capture.
-//! The probe window also paints a product-owned three-color marker row; the CI
-//! screenshot validator requires that row in the PNG, so a blank image or an
-//! unrelated desktop image fails instead of passing silently. The probe never
-//! touches any client or user configuration.
+//! `status` prints a read-only JSON install report and exits without opening a
+//! window. `--probe-ready-file` and `--probe-hold-seconds` let a hosted CI job
+//! capture the desktop while the app runs. The marker file only gates when to
+//! capture. The probe window also paints a product-owned three-color marker
+//! row; the CI screenshot validator requires that row in the PNG, so a blank
+//! image or an unrelated desktop image fails instead of passing silently. The
+//! probe never touches any client or user configuration.
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,6 +20,8 @@ use gpui::{
     TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 use gpui_platform::application;
+
+mod status_cli;
 
 const WINDOW_TITLE: &str = "Alloto Desktop";
 const PROBE_WINDOW_TITLE: &str = "Alloto Desktop — D0 probe";
@@ -148,13 +151,17 @@ fn parse_invocation() -> Result<Invocation, String> {
 
 fn print_help() {
     println!(
-        "Alloto Desktop D0 window scaffold\n\
+        "Alloto Desktop\n\
          \n\
-         Usage: alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
+         Usage: alloto-desktop status\n\
+         \x20      alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
          \n\
+         status                   Print one read-only JSON install report and exit; no window.\n\
          --probe-ready-file PATH  Write a marker after the frame callback (gates the screenshot; the captured PNG is still validated).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
-         --help                   Show this help."
+         --help                   Show this help.\n\
+         \n\
+         WSL2 inventory is unsupported_or_unverified in this install-only build."
     );
 }
 
@@ -167,6 +174,14 @@ fn arm_probe_shutdown(hold_seconds: u64) {
 }
 
 fn main() {
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    if arguments
+        .first()
+        .is_some_and(|argument| argument == "status")
+    {
+        std::process::exit(status_cli::run(&arguments[1..]));
+    }
+
     let invocation = match parse_invocation() {
         Ok(invocation) => invocation,
         Err(error) => {
