@@ -1,0 +1,35 @@
+# cargo-packager 0.11.8 configuration for the macOS payloads.
+#
+# Use only scripts/release/package-macos.sh. It copies this template into a
+# fresh attempt directory, which becomes the base for the paths below.
+#
+# `app` produces Alloto.app and `dmg` wraps it as Alloto_<version>_<arch>.dmg.
+# scripts/release/package-macos.sh then derives the updater payload
+# Alloto.app.tar.gz from the same Alloto.app, unsigned. No signing identity, notarization
+# credentials, icons, hooks, or resources are configured in this prototype.
+#
+# `version` must stay identical to [workspace.package].version in the root
+# Cargo.toml; scripts/release/check-packaging-config.py enforces that. The
+# future promotion tooling renders an uncommitted copy of this file with the
+# tag version; that tooling waits for the updater wire contract.
+
+productName = "Alloto"
+version = "0.1.0"
+identifier = "ai.alloto.desktop"
+publisher = "Alloto"
+name = "alloto-desktop"
+
+binaries = [{ path = "alloto-desktop", main = true }]
+
+outDir = "out"
+binariesDir = "bin"
+formats = ["app", "dmg"]
+
+[macos]
+# Keep the bundle's declared minimum in step with the D0 compile minimum.
+minimumSystemVersion = "12.0"
+
+[dmg]
+windowSize = { width = 660, height = 400 }
+appPosition = { x = 180, y = 170 }
+appFolderPosition = { x = 480, y = 170 }
