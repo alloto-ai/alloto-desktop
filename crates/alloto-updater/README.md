@@ -40,6 +40,9 @@ payload bytes, and signs exact artifact bytes. It never uses the network,
 uploads anything, creates a release or tag, or reads a production secret.
 
 ```sh
+# Create an owner-only directory first (the tool refuses group/other access).
+install -d -m 700 "$HOME/.config/alloto"
+
 # Generate a new seed. The public key (standard padded base64 of the raw
 # 32-byte key) is printed to stdout; the seed is written only to the path.
 cargo run --offline --bin alloto-update-sign -- keygen \
@@ -60,28 +63,45 @@ cargo run --offline --bin alloto-update-sign -- sign-artifact \
 
 `keygen`:
 
-- requires an explicit absolute `--private-key-out`; the parent directory must
-  already exist;
-- creates the file with `create_new` (no overwrite) and, on Unix, mode `0600`
-  before writing any bytes, then verifies the mode;
-- on Unix, refuses a parent directory that is group/world writable;
+- is supported only on macOS. On any other platform every key command fails
+  closed before reading or creating a key file;
+- requires an explicit absolute `--private-key-out`; the destination directory
+  must already exist and be owner-only (no group/other bits);
+- resolves the path from `/` with `openat` and `O_NOFOLLOW`. Every ancestor must
+  be owned by the effective user or root, must not be writable by group or
+  others, and must have no allow ACL entries. Paths containing `.`/`..`,
+  symlinked components, or too many components are refused. Because macOS
+  `/tmp` and `/var` are symlinks, put the key under a real home-directory path;
+- creates the file through the verified parent-directory descriptor with
+  `O_CREAT | O_EXCL` (no overwrite), sets mode `0600` before writing, and checks
+  the opened file itself for owner, mode, and allow ACL entries;
 - refuses an existing path or symlink;
 - writes one line: standard padded base64 of the 32-byte Ed25519 seed;
-- prints only the public key, never the seed.
+- prints only the public key. It never echoes the seed, the private path, or an
+  offending byte. If the private file is saved but stdout delivery fails, the
+  error says the private file was saved and the public key was not delivered.
+
+Deny-only ACL entries (such as the standard `group:everyone deny delete` on a
+home directory) are accepted; any allow ACL entry is refused.
 
 `sign-catalog` signs
 `"alloto-desktop-update-catalog/v1" || 0x00 || <exact payload bytes>` and emits
 an envelope with standard padded base64 for the payload and 64-byte signature.
 `sign-artifact` signs the exact artifact bytes with no context prefix. Both
-commands validate their output bounds, write standard padded base64, and refuse
-to overwrite or follow a symlink. Signature and key files are one line each;
-the trailing newline is not part of the wire value.
+commands open the key through the same verified descriptor and never echo the
+private path or seed. They validate their output bounds, write standard padded
+base64, and refuse to overwrite or follow a symlink. Signature and key files are
+one line each; the trailing newline is not part of the wire value.
 
-On Windows the private file inherits the user profile's ACL; this tool does not
-create a hardened Windows DACL. Keep the key in a user-private directory and
-move the value into the release secret store offline. The seed is not
-passphrase-encrypted, so the directory permissions and offline backup are the
-protection. No test or CI path generates a production key or reads a real
+The local signer budgets are deliberately fixed: 128 bytes for the key text,
+512 KiB for the catalog payload, and 512 MiB for an artifact. The wire format
+allows 4 GiB artifacts, but Ed25519 signing needs the whole message in memory.
+Every read is bounded on the opened handle with `limit + 1`, not trusted
+metadata alone.
+
+The seed is not passphrase-encrypted. Keep it in an owner-only directory and
+back it up offline. On non-macOS there is no claimed key-file support; commands
+fail closed. No test or CI path generates a production key or reads a real
 secret.
 
 ## Deliberately not implemented
@@ -209,8 +229,10 @@ Coverage includes:
   an artifact signed by the wrong key;
 - a checked-in inert fixture verified end to end, with an ignored regeneration
   test;
-- the local signing CLI: padded key and signature shapes, owner-only mode, no
-  seed printing, no overwrite/symlink/relative/insecure-directory destinations,
+- the local signing CLI: macOS-only fail-closed behavior, padded key and
+  signature shapes, owner-only mode, macOS allow-ACL rejection, no seed/path or
+  offending-byte echo, no overwrite/symlink/relative/`..`/writable-ancestor
+  destinations, bounded key and payload reads, stdout write and flush reporting,
   and a generated-key envelope plus artifact signature that the verifier
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
   inert fixture signatures from the inert test seed.

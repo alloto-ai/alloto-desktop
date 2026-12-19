@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 mod support;
 
 use std::{
@@ -10,8 +12,8 @@ use std::{
 };
 
 use alloto_updater::{
-    Arch, Artifact, CatalogPayload, MACOS_MINIMUM, Os, Sha256Digest, Target, UpdateKey,
-    UpdateTrust, select_update, verify_artifact, verify_catalog,
+    Arch, Artifact, CatalogPayload, MACOS_MINIMUM, MAX_PAYLOAD_BYTES, Os, Sha256Digest, Target,
+    UpdateKey, UpdateTrust, select_update, verify_artifact, verify_catalog,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use semver::Version;
@@ -36,6 +38,9 @@ impl TempDir {
             std::process::id()
         ));
         fs::create_dir(&path).expect("create unique temporary directory");
+        // macOS /var is a symlink to /private/var. The tool deliberately
+        // refuses symlinked ancestors, so tests use the resolved real path.
+        let path = fs::canonicalize(&path).expect("canonicalize temporary directory");
 
         #[cfg(unix)]
         {
@@ -67,29 +72,24 @@ fn keygen(path: &Path) -> Output {
         .expect("run keygen")
 }
 
+fn write_owner_only_file(path: &Path, contents: &[u8]) {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options.open(path).expect("create owner-only test file");
+    file.write_all(contents)
+        .expect("write owner-only test file");
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .expect("owner-only test file permissions");
+}
+
 fn write_test_seed_file(path: &Path) {
     let mut contents = STANDARD
         .encode(support::TEST_ONLY_SIGNING_SEED)
         .into_bytes();
     contents.push(b'\n');
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).expect("create inert test key file");
-    file.write_all(&contents)
-        .expect("write inert test key file");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .expect("inert test key file is owner-only");
-    }
+    write_owner_only_file(path, &contents);
 }
 
 fn sign_catalog(key: &Path, payload: &Path, out: &Path) -> Output {
@@ -137,6 +137,19 @@ fn assert_failure(output: &Output, label: &str) {
     );
 }
 
+fn assert_no_private_path(output: &Output, path: &Path) {
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let path = path.to_string_lossy();
+    assert!(
+        !text.contains(path.as_ref()),
+        "tool output must not echo the private key path"
+    );
+}
+
 #[test]
 fn keygen_writes_owner_only_seed_and_never_prints_it() {
     let dir = TempDir::new();
@@ -144,7 +157,7 @@ fn keygen_writes_owner_only_seed_and_never_prints_it() {
     let output = keygen(&key_path);
     assert_success(&output, "keygen");
 
-    let stdout_text = String::from_utf8(output.stdout).expect("public key is UTF-8");
+    let stdout_text = String::from_utf8(output.stdout.clone()).expect("public key is UTF-8");
     let public_key = stdout_text.trim().to_owned();
     let public_key_bytes = STANDARD
         .decode(public_key.as_bytes())
@@ -175,6 +188,7 @@ fn keygen_writes_owner_only_seed_and_never_prints_it() {
         !stderr.contains(seed),
         "stderr must not contain the private seed"
     );
+    assert_no_private_path(&output, &key_path);
 
     #[cfg(unix)]
     {
@@ -197,6 +211,7 @@ fn keygen_refuses_existing_relative_and_symlink_destinations() {
 
     let second = keygen(&key_path);
     assert_failure(&second, "second keygen");
+    assert_no_private_path(&second, &key_path);
     assert_eq!(
         fs::read(&key_path).expect("read key after refusal"),
         before,
@@ -218,7 +233,9 @@ fn keygen_refuses_existing_relative_and_symlink_destinations() {
         let target = dir.path().join("symlink-target.key");
         let link = dir.path().join("release-link.key");
         symlink(&target, &link).expect("create output symlink");
-        assert_failure(&keygen(&link), "symlink keygen");
+        let linked = keygen(&link);
+        assert_failure(&linked, "symlink keygen");
+        assert_no_private_path(&linked, &link);
         assert!(!target.exists(), "a symlink target must not be created");
 
         let open_dir = dir.path().join("open-directory");
@@ -226,9 +243,265 @@ fn keygen_refuses_existing_relative_and_symlink_destinations() {
         fs::set_permissions(&open_dir, fs::Permissions::from_mode(0o777))
             .expect("make the directory group/world writable");
         let open_key = open_dir.join("release.key");
-        assert_failure(&keygen(&open_key), "insecure directory keygen");
+        let opened = keygen(&open_key);
+        assert_failure(&opened, "insecure directory keygen");
+        assert_no_private_path(&opened, &open_key);
         assert!(!open_key.exists());
     }
+}
+
+#[test]
+fn signing_refuses_a_key_file_with_an_allow_acl() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("release.key");
+    assert_success(&keygen(&key_path), "keygen");
+
+    let chmod = Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow read")
+        .arg(&key_path)
+        .output()
+        .expect("run chmod +a");
+    assert_success(&chmod, "chmod +a");
+
+    let artifact_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+    let out = dir.path().join("artifact.sig");
+    let result = sign_artifact(&key_path, &artifact_path, &out);
+    assert_failure(&result, "allow ACL key");
+    assert!(!out.exists());
+    assert_no_private_path(&result, &key_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("allow ACL entries"),
+        "expected the fixed ACL error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_refuses_a_directory_with_an_allow_acl() {
+    let dir = TempDir::new();
+    let key_dir = dir.path().join("key-dir");
+    fs::create_dir(&key_dir).expect("create key directory");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700))
+            .expect("key directory is owner-only");
+    }
+
+    let chmod = Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone allow read")
+        .arg(&key_dir)
+        .output()
+        .expect("run chmod +a on directory");
+    assert_success(&chmod, "chmod +a directory");
+
+    let key_path = key_dir.join("release.key");
+    let result = keygen(&key_path);
+    assert_failure(&result, "directory allow ACL keygen");
+    assert!(!key_path.exists());
+    assert_no_private_path(&result, &key_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("allow ACL entries"),
+        "expected the fixed directory ACL error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_accepts_a_deny_only_acl_on_the_key_file() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("release.key");
+    assert_success(&keygen(&key_path), "keygen");
+
+    let chmod_add = Command::new("/bin/chmod")
+        .arg("+a")
+        .arg("everyone deny write")
+        .arg(&key_path)
+        .output()
+        .expect("run chmod +a deny");
+    assert_success(&chmod_add, "chmod +a deny");
+
+    let artifact_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+    let out = dir.path().join("artifact.sig");
+    let result = sign_artifact(&key_path, &artifact_path, &out);
+    assert_success(&result, "deny-only ACL key");
+    assert!(out.exists());
+
+    // Remove the ACL so temporary-directory cleanup can remove the file.
+    let chmod_remove = Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(&key_path)
+        .output()
+        .expect("run chmod -N");
+    assert_success(&chmod_remove, "chmod -N");
+}
+
+#[test]
+fn signing_refuses_a_symlinked_parent_directory() {
+    let dir = TempDir::new();
+    let real_parent = dir.path().join("real-parent");
+    fs::create_dir(&real_parent).expect("create real parent");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&real_parent, fs::Permissions::from_mode(0o700))
+            .expect("real parent is owner-only");
+    }
+
+    let key_path = real_parent.join("release.key");
+    assert_success(&keygen(&key_path), "keygen under real parent");
+
+    let linked_parent = dir.path().join("linked-parent");
+    std::os::unix::fs::symlink(&real_parent, &linked_parent).expect("create parent symlink");
+    let linked_key = linked_parent.join("release.key");
+    let artifact_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+    let out = dir.path().join("artifact.sig");
+    let result = sign_artifact(&linked_key, &artifact_path, &out);
+    assert_failure(&result, "symlinked parent");
+    assert!(!out.exists());
+    assert_no_private_path(&result, &linked_key);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("private key path is not acceptable"),
+        "expected the fixed path error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_refuses_a_writable_ancestor_directory() {
+    let dir = TempDir::new();
+    let open = dir.path().join("open-ancestor");
+    fs::create_dir(&open).expect("create open ancestor");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o777))
+            .expect("open ancestor is group/world writable");
+    }
+    let private = open.join("private");
+    fs::create_dir(&private).expect("create private child");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700))
+            .expect("private child is owner-only");
+    }
+
+    let key_path = private.join("release.key");
+    let result = keygen(&key_path);
+    assert_failure(&result, "writable ancestor keygen");
+    assert!(!key_path.exists());
+    assert_no_private_path(&result, &key_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("not writable by group or others"),
+        "expected the fixed directory error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_refuses_parent_components_in_the_private_path() {
+    let dir = TempDir::new();
+    let target_name = format!(
+        "{}-escape.key",
+        dir.path()
+            .file_name()
+            .expect("temporary directory has a name")
+            .to_string_lossy()
+    );
+    let escaped_path = dir.path().join("..").join(&target_name);
+    let escaped_target = dir
+        .path()
+        .parent()
+        .expect("temporary parent")
+        .join(&target_name);
+
+    let result = keygen(&escaped_path);
+    assert_failure(&result, "parent component keygen");
+    assert!(!escaped_target.exists());
+    assert_no_private_path(&result, &escaped_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("private key path is not acceptable"),
+        "expected the fixed path error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_refuses_an_oversized_key_file() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("oversized.key");
+    write_owner_only_file(&key_path, &[b'A'; 129]);
+
+    let artifact_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+    let out = dir.path().join("artifact.sig");
+    let result = sign_artifact(&key_path, &artifact_path, &out);
+    assert_failure(&result, "oversized key");
+    assert!(!out.exists());
+    assert_no_private_path(&result, &key_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("not a valid owner-only Ed25519 seed"),
+        "expected the fixed key-format error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn signing_refuses_a_malformed_key_without_echoing_it() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("malformed.key");
+    let marker = "inert-not-a-seed-7f3a";
+    write_owner_only_file(&key_path, format!("{marker}\n").as_bytes());
+
+    let artifact_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/sample-artifact.bin");
+    let out = dir.path().join("artifact.sig");
+    let result = sign_artifact(&key_path, &artifact_path, &out);
+    assert_failure(&result, "malformed key");
+    assert!(!out.exists());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !text.contains(marker),
+        "offending key bytes must not be echoed"
+    );
+    assert_no_private_path(&result, &key_path);
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("not a valid owner-only Ed25519 seed"),
+        "expected the fixed key-format error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn sign_catalog_refuses_an_oversized_payload() {
+    let dir = TempDir::new();
+    let key_path = dir.path().join("release.key");
+    assert_success(&keygen(&key_path), "keygen");
+
+    let payload_path = dir.path().join("payload.json");
+    fs::write(&payload_path, vec![b' '; MAX_PAYLOAD_BYTES + 1]).expect("write oversized payload");
+    let out = dir.path().join("latest.json");
+    let result = sign_catalog(&key_path, &payload_path, &out);
+    assert_failure(&result, "oversized payload");
+    assert!(!out.exists());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains(&format!(
+            "exceeds the {MAX_PAYLOAD_BYTES}-byte signing budget"
+        )),
+        "expected the fixed payload budget error: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[test]
+fn help_warns_against_passing_the_seed_on_the_command_line() {
+    let output = Command::new(BIN).arg("--help").output().expect("run help");
+    assert_success(&output, "help");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("never put the private seed itself on a command line")
+    );
 }
 
 #[test]

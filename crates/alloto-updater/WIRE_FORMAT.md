@@ -285,16 +285,27 @@ All errors are structured variants in `alloto_updater::Error`.
   The user-run `alloto-update-sign` helper in this crate provides `keygen`,
   `sign-catalog`, and `sign-artifact`; it is not wired into the app, CI, or the
   release workflow.
-- `keygen` writes one line of standard padded base64 for the 32-byte Ed25519
-  seed to an explicit absolute path with `create_new` and, on Unix, mode `0600`
-  before writing. It refuses existing paths, symlinks, and group/world-writable
-  parent directories, and prints only the standard-base64 raw 32-byte public
-  key. On Windows the file inherits the user profile ACL; this helper does not
-  harden a Windows DACL.
+- Key operations are macOS-only. On any other platform the helper fails closed
+  before reading or creating a key file.
+- `keygen` resolves the explicit absolute path from `/` through opened directory
+  descriptors with `O_NOFOLLOW`. Every ancestor must be owned by the effective
+  user or root, must not be writable by group or others, and must have no allow
+  ACL entries. The destination directory must be owner-only. `.`/`..`
+  components, symlinked components, and over-budget paths are refused. The key
+  file is created with `O_EXCL`, mode `0600` before writing, and verified
+  through the same open descriptor for owner, mode, and allow ACL entries.
+  Deny-only ACLs are accepted. Only the raw 32-byte public key in standard
+  padded base64 is printed; private paths, seeds, and offending bytes are never
+  echoed. If the file is saved but stdout delivery fails, the error says the
+  private file was saved and the public key was not delivered.
 - `sign-catalog` signs the exact payload bytes prefixed by
   `alloto-desktop-update-catalog/v1\0`; `sign-artifact` signs the exact artifact
-  bytes with no prefix. Both emit standard padded base64 and refuse to
-  overwrite or follow a symlink.
+  bytes with no prefix. Both open the key through the same verified descriptor,
+  emit standard padded base64, and refuse to overwrite or follow a symlink.
+- The local signer uses fixed read budgets on the opened handle with
+  `limit + 1`: 128 bytes for the key text, 512 KiB for the payload, and 512 MiB
+  for an artifact. The wire format allows 4 GiB artifacts; the local tool uses
+  a smaller in-memory signing budget.
 - `fixtures/test-public-key.txt` and the test seeds in `tests/support/mod.rs`
   are inert and must never sign a real release or be shipped as production
   configuration.

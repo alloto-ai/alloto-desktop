@@ -7,16 +7,24 @@
 //! system CSPRNG, signs the exact catalog payload bytes with the domain
 //! separator, and signs exact artifact bytes with a raw detached signature.
 //!
-//! The private seed is written only to an explicit absolute path. On Unix the
-//! file is created with mode 0600 before any bytes are written and the parent
-//! directory must not be group/world writable. Existing paths and symlinks are
-//! refused. The seed is never printed; only the raw 32-byte public key in
-//! standard padded base64 goes to stdout.
+//! Private-key operations are macOS-only. On any other platform every command
+//! fails closed before a key file is read or created. On macOS, the private
+//! path is resolved through trusted directory file descriptors (`openat` with
+//! `O_NOFOLLOW`). Every ancestor must be owned by the effective user or root,
+//! must not be writable by group or others, and must have no allow ACL entries.
+//! The explicit key directory must be owner-only. The key file itself is
+//! checked through the same opened file descriptor for owner, mode, and the
+//! absence of allow ACL entries. Deny-only ACL entries are accepted.
+//!
+//! The private seed is written only to an explicit absolute path. It is never
+//! printed. Only the raw 32-byte public key in standard padded base64 goes to
+//! stdout, with an explicit write and flush check. If the key file is saved but
+//! stdout delivery fails, the error says so.
 
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, Write as _},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -27,13 +35,69 @@ use alloto_updater::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
+#[cfg(target_os = "macos")]
 use rand_core::{OsRng, RngCore as _};
 
+#[cfg(target_os = "macos")]
+use std::{
+    ffi::{CString, OsStr, OsString},
+    os::fd::{AsRawFd as _, FromRawFd as _},
+    os::unix::ffi::OsStrExt as _,
+    os::unix::fs::MetadataExt as _,
+    os::unix::fs::PermissionsExt as _,
+    path::Component,
+};
+
 /// Ed25519 seeds and raw public keys are both 32 bytes.
+#[cfg(target_os = "macos")]
 const KEY_BYTES: usize = 32;
 
+/// Fixed budget for the private-key text file. A 32-byte seed is 44 base64
+/// characters plus one newline.
+#[cfg(target_os = "macos")]
+const MAX_KEY_FILE_BYTES: u64 = 128;
+
+/// Local signing budget for an artifact. The wire format allows 4 GiB, but
+/// Ed25519 signing needs the whole message in memory, so this tool refuses
+/// larger files rather than risking an unbounded allocation.
+const MAX_SIGNING_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Budget for path components before opening the private path.
+#[cfg(target_os = "macos")]
+const MAX_PATH_COMPONENTS: usize = 128;
+
+#[cfg(not(target_os = "macos"))]
+const UNSUPPORTED_PLATFORM_ERROR: &str =
+    "private-key operations are supported only on macOS; nothing was read or written";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_PATH_ERROR: &str = "the private key path is not acceptable";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_SECURITY_ERROR: &str = "the private key file and its parent directories must be owner-controlled, not writable by group or others, and free of allow ACL entries";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_FORMAT_ERROR: &str =
+    "the private key file is not a valid owner-only Ed25519 seed";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_READ_ERROR: &str = "could not read the private key securely";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_CREATE_ERROR: &str = "could not create the private key securely";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_WRITE_ERROR: &str = "could not write the private key securely";
+
+#[cfg(target_os = "macos")]
+const PRIVATE_KEY_CLEANUP_ERROR: &str = "the private key operation failed and the partial file could not be removed; inspect the destination directory";
+
+#[cfg(target_os = "macos")]
+const PUBLIC_KEY_DELIVERY_ERROR: &str =
+    "the private key file was saved, but the public key could not be delivered to stdout";
+
 const HELP: &str = "\
-alloto-update-sign: local Ed25519 signing helper for alloto-updater
+alloto-update-sign: local macOS Ed25519 signing helper for alloto-updater
 
 Usage:
   alloto-update-sign keygen --private-key-out <ABSOLUTE_PATH>
@@ -42,18 +106,24 @@ Usage:
   alloto-update-sign --help
 
 keygen generates a new Ed25519 seed with the OS CSPRNG and writes it as one
-line of standard padded base64 to an explicit absolute path. On Unix the file is
-created with mode 0600 before its contents are written. Existing paths and
-symlinks are refused. Only the raw 32-byte public key (standard padded base64)
-is printed.
+line of standard padded base64 to an explicit absolute path. On macOS the
+destination and all of its parent directories are opened and verified through
+directory file descriptors; the key file is created with O_EXCL and mode 0600
+before its contents are written. Existing paths and symlinks are refused. Only
+the raw 32-byte public key (standard padded base64) is printed.
+
+Warning: never put the private seed itself on a command line. Pass only a path
+to a seed file; process listings and shell history can expose arguments.
 
 sign-catalog signs \"alloto-desktop-update-catalog/v1\\0\" followed by the exact
 payload bytes and writes a standard-base64 envelope. sign-artifact signs the
 exact artifact bytes with a raw detached signature and writes standard-base64
 64-byte output.
 
-This is a local, non-activating packaging-owner tool. It does not publish,
-upload, create releases or tags, or read production secrets.
+Private-key operations are supported only on macOS and fail closed elsewhere
+before any key file is read or created. This is a local, non-activating
+packaging-owner tool. It does not publish, upload, create releases or tags, or
+read production secrets.
 ";
 
 fn main() -> ExitCode {
@@ -81,15 +151,19 @@ fn run(mut args: impl Iterator<Item = String>) -> Result<(), ToolError> {
             print!("{HELP}");
             Ok(())
         }
-        other => Err(ToolError::usage(format!(
-            "unknown command {other:?}; run alloto-update-sign --help"
-        ))),
+        _ => Err(ToolError::usage(
+            "unknown command; run alloto-update-sign --help",
+        )),
     }
 }
 
+#[cfg(target_os = "macos")]
 fn keygen(flags: Flags) -> Result<(), ToolError> {
     let private_path = flags.required("--private-key-out")?;
-    ensure_private_key_destination(private_path)?;
+    let destination = open_trusted_parent(private_path)?;
+    if private_key_exists(&destination)? {
+        return Err(ToolError::message(PRIVATE_KEY_CREATE_ERROR));
+    }
 
     let mut seed = [0_u8; KEY_BYTES];
     let mut rng = OsRng;
@@ -102,50 +176,75 @@ fn keygen(flags: Flags) -> Result<(), ToolError> {
     let encoded_private = STANDARD.encode(private_seed);
     private_seed.fill(0);
 
-    write_private_key(private_path, encoded_private.as_bytes())?;
+    let mut file = create_private_file_at(&destination)?;
+    let write_result = (|| -> Result<(), ToolError> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))?;
+        validate_private_file(&file)?;
+        file.write_all(encoded_private.as_bytes())
+            .map_err(|_| ToolError::message(PRIVATE_KEY_WRITE_ERROR))?;
+        file.write_all(b"\n")
+            .map_err(|_| ToolError::message(PRIVATE_KEY_WRITE_ERROR))?;
+        file.sync_all()
+            .map_err(|_| ToolError::message(PRIVATE_KEY_WRITE_ERROR))?;
+        Ok(())
+    })();
 
-    // Public data only. The seed above is never printed or logged.
-    println!("{}", STANDARD.encode(public_key));
-    eprintln!(
-        "wrote a new Ed25519 private seed to {}",
-        private_path.display()
-    );
-    eprintln!("back it up offline; it was not printed");
+    if let Err(error) = write_result {
+        drop(file);
+        if unlink_private_file(&destination).is_err() {
+            return Err(ToolError::message(PRIVATE_KEY_CLEANUP_ERROR));
+        }
+        return Err(error);
+    }
+    drop(file);
+    let _ = destination.dir.sync_all();
+
+    let public_key_text = STANDARD.encode(public_key);
+    let mut stdout = std::io::stdout().lock();
+    deliver_public_key(&mut stdout, &public_key_text)?;
+
+    eprintln!("wrote a new Ed25519 private seed to the requested path; it was not printed");
+    eprintln!("back it up offline and never put the seed itself on a command line");
     Ok(())
 }
 
+#[cfg(not(target_os = "macos"))]
+fn keygen(_flags: Flags) -> Result<(), ToolError> {
+    Err(ToolError::message(UNSUPPORTED_PLATFORM_ERROR))
+}
+
 fn sign_catalog(flags: Flags) -> Result<(), ToolError> {
+    ensure_secure_key_io_supported()?;
+
     let key_path = flags.required("--key")?;
     let payload_path = flags.required("--payload")?;
     let out_path = flags.required("--out")?;
 
     let key = load_signing_key(key_path)?;
-    let payload_bytes = fs::read(payload_path).map_err(|source| {
-        ToolError::io(
-            format!("could not read payload {}", payload_path.display()),
-            source,
-        )
-    })?;
+    let payload_bytes =
+        read_public_file_bounded(payload_path, MAX_PAYLOAD_BYTES as u64, "catalog payload")?;
 
     if payload_bytes.is_empty() {
-        return Err(ToolError::message("catalog payload must not be empty"));
+        return Err(ToolError::message("the catalog payload is empty"));
     }
     if payload_bytes.len() > MAX_PAYLOAD_BYTES {
         return Err(ToolError::message(format!(
-            "catalog payload is {} bytes; the wire limit is {MAX_PAYLOAD_BYTES}",
-            payload_bytes.len()
+            "the catalog payload exceeds the {MAX_PAYLOAD_BYTES}-byte signing budget"
         )));
     }
 
     // Validate the exact bytes before signing so a typo does not produce an
     // envelope that the client must reject.
     let payload: CatalogPayload = serde_json::from_slice(&payload_bytes)
-        .map_err(|source| ToolError::message(format!("catalog payload is invalid: {source}")))?;
+        .map_err(|_| ToolError::message("the catalog payload is not valid JSON"))?;
     validate_payload(&payload)
-        .map_err(|source| ToolError::message(format!("catalog payload is invalid: {source}")))?;
+        .map_err(|_| ToolError::message("the catalog payload is not a valid update catalog"))?;
     if payload.schema != CATALOG_SCHEMA {
         // validate_payload checks this too; keep the contract local and clear.
-        return Err(ToolError::message("catalog payload schema is invalid"));
+        return Err(ToolError::message(
+            "the catalog payload schema is not supported",
+        ));
     }
 
     let mut message = Vec::with_capacity(CATALOG_SIGNING_CONTEXT.len() + payload_bytes.len());
@@ -159,62 +258,38 @@ fn sign_catalog(flags: Flags) -> Result<(), ToolError> {
         "signature": STANDARD.encode(signature),
     });
     let mut envelope_bytes = serde_json::to_vec_pretty(&envelope)
-        .map_err(|source| ToolError::message(format!("could not serialize envelope: {source}")))?;
+        .map_err(|_| ToolError::message("could not serialize the signed envelope"))?;
     envelope_bytes.push(b'\n');
 
     if envelope_bytes.len() > MAX_ENVELOPE_BYTES {
         return Err(ToolError::message(format!(
-            "signed envelope is {} bytes; the wire limit is {MAX_ENVELOPE_BYTES}",
-            envelope_bytes.len()
+            "the signed envelope exceeds the {MAX_ENVELOPE_BYTES}-byte signing budget"
         )));
     }
 
     write_new_file(out_path, &envelope_bytes, "signed envelope")?;
-    eprintln!(
-        "wrote a signed envelope for generation {} to {}",
-        payload.generation,
-        out_path.display()
-    );
+    eprintln!("wrote a signed envelope");
     Ok(())
 }
 
 fn sign_artifact(flags: Flags) -> Result<(), ToolError> {
+    ensure_secure_key_io_supported()?;
+
     let key_path = flags.required("--key")?;
     let artifact_path = flags.required("--artifact")?;
     let out_path = flags.required("--out")?;
 
     let key = load_signing_key(key_path)?;
-    let metadata = fs::metadata(artifact_path).map_err(|source| {
-        ToolError::io(
-            format!("could not inspect artifact {}", artifact_path.display()),
-            source,
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(ToolError::message(format!(
-            "artifact {} is not a regular file",
-            artifact_path.display()
-        )));
+    let artifact = read_public_file_bounded(artifact_path, MAX_SIGNING_ARTIFACT_BYTES, "artifact")?;
+    if artifact.is_empty() {
+        return Err(ToolError::message("the artifact is empty"));
     }
-    let size = metadata.len();
-    if size == 0 || size > MAX_ARTIFACT_BYTES {
+    if artifact.len() as u64 > MAX_ARTIFACT_BYTES {
         return Err(ToolError::message(format!(
-            "artifact size {size} is outside the wire bounds (1..={MAX_ARTIFACT_BYTES})"
+            "the artifact exceeds the {MAX_ARTIFACT_BYTES}-byte wire limit"
         )));
     }
 
-    let artifact = fs::read(artifact_path).map_err(|source| {
-        ToolError::io(
-            format!("could not read artifact {}", artifact_path.display()),
-            source,
-        )
-    })?;
-    if artifact.len() as u64 != size {
-        return Err(ToolError::message(format!(
-            "artifact {} changed while it was being read",
-            artifact_path.display()
-        )));
-    }
     let signature = key.sign(&artifact).to_bytes();
 
     let mut output = STANDARD.encode(signature).into_bytes();
@@ -223,149 +298,404 @@ fn sign_artifact(flags: Flags) -> Result<(), ToolError> {
 
     eprintln!("artifact size: {}", artifact.len());
     eprintln!("artifact sha256: {}", Sha256Digest::of(&artifact));
-    eprintln!(
-        "wrote a detached Ed25519 signature to {}",
-        out_path.display()
-    );
+    eprintln!("wrote a detached Ed25519 signature");
     Ok(())
 }
 
-fn load_signing_key(path: &Path) -> Result<SigningKey, ToolError> {
-    let metadata = fs::symlink_metadata(path).map_err(|source| {
-        ToolError::io(
-            format!("could not inspect private key {}", path.display()),
-            source,
-        )
-    })?;
-    if metadata.file_type().is_symlink() {
-        return Err(ToolError::message(format!(
-            "refusing to read a private key through a symlink: {}",
-            path.display()
-        )));
-    }
-    if !metadata.is_file() {
-        return Err(ToolError::message(format!(
-            "private key {} is not a regular file",
-            path.display()
-        )));
-    }
-
-    #[cfg(unix)]
+fn ensure_secure_key_io_supported() -> Result<(), ToolError> {
+    #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(ToolError::message(format!(
-                "private key {} must be owner-only (mode 0600), found {mode:03o}",
-                path.display()
-            )));
-        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(ToolError::message(UNSUPPORTED_PLATFORM_ERROR))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn load_signing_key(path: &Path) -> Result<SigningKey, ToolError> {
+    let parent = open_trusted_parent(path)?;
+    let mut file = open_private_file_at(&parent)?;
+    validate_private_file(&file)?;
+
+    let metadata = file
+        .metadata()
+        .map_err(|_| ToolError::message(PRIVATE_KEY_READ_ERROR))?;
+    if metadata.len() > MAX_KEY_FILE_BYTES {
+        return Err(ToolError::message(PRIVATE_KEY_FORMAT_ERROR));
     }
 
-    let text = fs::read_to_string(path).map_err(|source| {
-        ToolError::io(
-            format!("could not read private key {}", path.display()),
-            source,
-        )
+    let bytes = read_bounded(&mut file, MAX_KEY_FILE_BYTES).map_err(|error| match error {
+        BoundedReadError::TooLarge { .. } => ToolError::message(PRIVATE_KEY_FORMAT_ERROR),
+        BoundedReadError::Io(_) => ToolError::message(PRIVATE_KEY_READ_ERROR),
     })?;
-    let mut decoded = STANDARD.decode(text.trim().as_bytes()).map_err(|source| {
-        ToolError::message(format!(
-            "private key {} is not standard base64: {source}",
-            path.display()
-        ))
-    })?;
+    parse_private_seed(&bytes)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn load_signing_key(_path: &Path) -> Result<SigningKey, ToolError> {
+    Err(ToolError::message(UNSUPPORTED_PLATFORM_ERROR))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_private_seed(bytes: &[u8]) -> Result<SigningKey, ToolError> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| ToolError::message(PRIVATE_KEY_FORMAT_ERROR))?;
+    let text = text.trim();
+    let mut decoded = STANDARD
+        .decode(text.as_bytes())
+        .map_err(|_| ToolError::message(PRIVATE_KEY_FORMAT_ERROR))?;
     if decoded.len() != KEY_BYTES {
-        let actual = decoded.len();
-        return Err(ToolError::message(format!(
-            "private key {} must be {KEY_BYTES} bytes, found {actual}",
-            path.display()
-        )));
+        return Err(ToolError::message(PRIVATE_KEY_FORMAT_ERROR));
     }
 
     let Ok(seed) = <[u8; KEY_BYTES]>::try_from(decoded.as_slice()) else {
-        return Err(ToolError::message(format!(
-            "private key {} could not be decoded",
-            path.display()
-        )));
+        return Err(ToolError::message(PRIVATE_KEY_FORMAT_ERROR));
     };
     decoded.fill(0);
     Ok(SigningKey::from_bytes(&seed))
 }
 
-fn write_private_key(path: &Path, encoded: &[u8]) -> Result<(), ToolError> {
-    let mut file = create_private_file(path)?;
-    let result = file
-        .write_all(encoded)
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(source) = result {
-        let _ = fs::remove_file(path);
-        return Err(ToolError::io(
-            format!("could not write private key {}", path.display()),
-            source,
-        ));
-    }
-    Ok(())
+#[derive(Debug)]
+enum BoundedReadError {
+    Io(io::Error),
+    TooLarge { limit: u64 },
 }
 
-fn create_private_file(path: &Path) -> Result<File, ToolError> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+fn read_bounded(reader: &mut impl Read, limit: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let mut bytes = Vec::new();
+    let read_limit = limit.saturating_add(1);
+    reader
+        .by_ref()
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+
+    if bytes.len() as u64 > limit {
+        return Err(BoundedReadError::TooLarge { limit });
     }
-
-    let file = options.open(path).map_err(|source| {
-        ToolError::io(
-            format!("could not create private key {}", path.display()),
-            source,
-        )
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Err(source) = file.set_permissions(fs::Permissions::from_mode(0o600)) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(ToolError::io(
-                format!("could not set owner-only permissions on {}", path.display()),
-                source,
-            ));
-        }
-        if let Err(error) = verify_owner_only(&file, path) {
-            drop(file);
-            let _ = fs::remove_file(path);
-            return Err(error);
-        }
-    }
-
-    Ok(file)
+    Ok(bytes)
 }
 
-#[cfg(unix)]
-fn verify_owner_only(file: &File, path: &Path) -> Result<(), ToolError> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let metadata = file.metadata().map_err(|source| {
-        ToolError::io(
-            format!(
-                "could not verify permissions on newly created {}",
-                path.display()
-            ),
-            source,
-        )
-    })?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
+fn read_public_file_bounded(
+    path: &Path,
+    limit: u64,
+    description: &str,
+) -> Result<Vec<u8>, ToolError> {
+    let mut file = File::open(path)
+        .map_err(|_| ToolError::message(format!("could not read the {description}")))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| ToolError::message(format!("could not inspect the {description}")))?;
+    if !metadata.is_file() {
         return Err(ToolError::message(format!(
-            "new private key {} has mode {mode:03o}, not owner-only (0600); refusing to write",
-            path.display()
+            "the {description} is not a regular file"
         )));
     }
-    Ok(())
+    if metadata.len() > limit {
+        return Err(ToolError::message(format!(
+            "the {description} exceeds the {limit}-byte signing budget"
+        )));
+    }
+
+    read_bounded(&mut file, limit).map_err(|error| match error {
+        BoundedReadError::TooLarge { limit } => ToolError::message(format!(
+            "the {description} exceeds the {limit}-byte signing budget"
+        )),
+        BoundedReadError::Io(source) => ToolError::message(format!(
+            "could not read the {description} ({})",
+            source.kind()
+        )),
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn write_public_key(writer: &mut impl Write, public_key: &str) -> io::Result<()> {
+    writer.write_all(public_key.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
+#[cfg(target_os = "macos")]
+fn deliver_public_key(writer: &mut impl Write, public_key: &str) -> Result<(), ToolError> {
+    write_public_key(writer, public_key).map_err(|_| ToolError::message(PUBLIC_KEY_DELIVERY_ERROR))
+}
+
+#[cfg(target_os = "macos")]
+struct TrustedParent {
+    dir: File,
+    file_name: CString,
+}
+
+#[cfg(target_os = "macos")]
+fn open_trusted_parent(path: &Path) -> Result<TrustedParent, ToolError> {
+    if !path.is_absolute() {
+        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
+    }
+
+    let mut components = path.components();
+    if !matches!(components.next(), Some(Component::RootDir)) {
+        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
+    }
+
+    let mut directories: Vec<OsString> = Vec::new();
+    for component in components {
+        match component {
+            Component::Normal(name) => directories.push(name.to_os_string()),
+            _ => return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR)),
+        }
+    }
+    if directories.len() > MAX_PATH_COMPONENTS {
+        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
+    }
+
+    let Some(file_name) = directories.pop() else {
+        return Err(ToolError::message(PRIVATE_KEY_PATH_ERROR));
+    };
+    let file_name = cstring_component(&file_name)?;
+
+    let mut current = open_root()?;
+    validate_trusted_directory(&current, directories.is_empty())?;
+    for (index, name) in directories.iter().enumerate() {
+        let name = cstring_component(name)?;
+        let child = open_directory_at(&current, &name)?;
+        let is_final_parent = index + 1 == directories.len();
+        validate_trusted_directory(&child, is_final_parent)?;
+        current = child;
+    }
+
+    Ok(TrustedParent {
+        dir: current,
+        file_name,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn cstring_component(name: &OsStr) -> Result<CString, ToolError> {
+    CString::new(name.as_bytes()).map_err(|_| ToolError::message(PRIVATE_KEY_PATH_ERROR))
+}
+
+#[cfg(target_os = "macos")]
+fn open_root() -> Result<File, ToolError> {
+    let root = cstring_component(OsStr::new("/"))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    let fd = unsafe { libc::open(root.as_ptr(), flags) };
+    file_from_fd(fd, PRIVATE_KEY_PATH_ERROR)
+}
+
+#[cfg(target_os = "macos")]
+fn open_directory_at(parent: &File, name: &CString) -> Result<File, ToolError> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
+    file_from_fd(fd, PRIVATE_KEY_PATH_ERROR)
+}
+
+#[cfg(target_os = "macos")]
+fn open_private_file_at(parent: &TrustedParent) -> Result<File, ToolError> {
+    let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+    let fd = unsafe { libc::openat(parent.dir.as_raw_fd(), parent.file_name.as_ptr(), flags) };
+    file_from_fd(fd, PRIVATE_KEY_READ_ERROR)
+}
+
+#[cfg(target_os = "macos")]
+fn create_private_file_at(parent: &TrustedParent) -> Result<File, ToolError> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    let fd = unsafe {
+        libc::openat(
+            parent.dir.as_raw_fd(),
+            parent.file_name.as_ptr(),
+            flags,
+            0o600 as libc::c_uint,
+        )
+    };
+    file_from_fd(fd, PRIVATE_KEY_CREATE_ERROR)
+}
+
+#[cfg(target_os = "macos")]
+fn file_from_fd(fd: libc::c_int, error: &'static str) -> Result<File, ToolError> {
+    if fd < 0 {
+        Err(ToolError::message(error))
+    } else {
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn private_key_exists(parent: &TrustedParent) -> Result<bool, ToolError> {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::fstatat(
+            parent.dir.as_raw_fd(),
+            parent.file_name.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if result == 0 {
+        Ok(true)
+    } else {
+        let errno = unsafe { *libc::__error() };
+        if errno == libc::ENOENT {
+            Ok(false)
+        } else {
+            Err(ToolError::message(PRIVATE_KEY_PATH_ERROR))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn unlink_private_file(parent: &TrustedParent) -> io::Result<()> {
+    let result = unsafe { libc::unlinkat(parent.dir.as_raw_fd(), parent.file_name.as_ptr(), 0) };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn validate_trusted_directory(dir: &File, is_final_parent: bool) -> Result<(), ToolError> {
+    let metadata = dir
+        .metadata()
+        .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))?;
+    if !metadata.is_dir() {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let owner = metadata.uid();
+    if owner != euid && owner != 0 {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    let mode = metadata.mode() & 0o777;
+    let forbidden = if is_final_parent { 0o077 } else { 0o022 };
+    if mode & forbidden != 0 {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    ensure_no_allow_acl(dir.as_raw_fd())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_private_file(file: &File) -> Result<(), ToolError> {
+    let metadata = file
+        .metadata()
+        .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))?;
+    if !metadata.is_file() {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    let mode = metadata.mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(ToolError::message(PRIVATE_KEY_SECURITY_ERROR));
+    }
+
+    ensure_no_allow_acl(file.as_raw_fd())
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_no_allow_acl(fd: libc::c_int) -> Result<(), ToolError> {
+    macos_acl::ensure_no_allow_entries(fd)
+        .map_err(|_| ToolError::message(PRIVATE_KEY_SECURITY_ERROR))
+}
+
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::{ffi::c_void, ptr};
+
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
+    const ACL_EXTENDED_ALLOW: libc::c_int = 1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    // A page-sized extended ACL holds at most this many entries on macOS.
+    const ACL_MAX_ENTRIES: libc::c_int = 128;
+
+    unsafe extern "C" {
+        fn acl_get_fd_np(fd: libc::c_int, acl_type: libc::c_int) -> Acl;
+        fn acl_valid(acl: Acl) -> libc::c_int;
+        fn acl_get_entry(acl: Acl, entry_id: libc::c_int, entry_p: *mut AclEntry) -> libc::c_int;
+        fn acl_get_tag_type(entry: AclEntry, tag_p: *mut libc::c_int) -> libc::c_int;
+        fn acl_free(object: *mut c_void) -> libc::c_int;
+    }
+
+    /// Accept no ACL, or an ACL made only of deny entries. Any allow entry, an
+    /// unknown entry type, an invalid ACL, an ACL read error other than the
+    /// normal "no extended ACL" result, or an over-budget entry count is a
+    /// fail-closed error.
+    pub(super) fn ensure_no_allow_entries(fd: libc::c_int) -> Result<(), ()> {
+        let acl = unsafe {
+            *libc::__error() = 0;
+            acl_get_fd_np(fd, ACL_TYPE_EXTENDED)
+        };
+        if acl.is_null() {
+            let errno = unsafe { *libc::__error() };
+            // macOS reports ENOENT when the object has no extended ACL.
+            return if errno == libc::ENOENT {
+                Ok(())
+            } else {
+                Err(())
+            };
+        }
+
+        let result = unsafe {
+            if acl_valid(acl) != 0 {
+                Err(())
+            } else {
+                let mut result = Ok(());
+                let mut saw_end = false;
+                for index in 0..=ACL_MAX_ENTRIES {
+                    let mut entry: AclEntry = ptr::null_mut();
+                    *libc::__error() = 0;
+                    let got = acl_get_entry(acl, index, &mut entry);
+                    if got != 0 {
+                        let errno = *libc::__error();
+                        // EINVAL after the last entry is the normal end.
+                        if errno == libc::EINVAL {
+                            saw_end = true;
+                        } else {
+                            result = Err(());
+                        }
+                        break;
+                    }
+
+                    let mut tag: libc::c_int = 0;
+                    if acl_get_tag_type(entry, &mut tag) != 0 {
+                        result = Err(());
+                        break;
+                    }
+                    match tag {
+                        ACL_EXTENDED_DENY => {}
+                        ACL_EXTENDED_ALLOW => {
+                            result = Err(());
+                            break;
+                        }
+                        _ => {
+                            result = Err(());
+                            break;
+                        }
+                    }
+                }
+                if !saw_end {
+                    result = Err(());
+                }
+                result
+            }
+        };
+
+        unsafe {
+            acl_free(acl);
+        }
+        result
+    }
 }
 
 fn write_new_file(path: &Path, contents: &[u8], description: &str) -> Result<(), ToolError> {
@@ -374,90 +704,42 @@ fn write_new_file(path: &Path, contents: &[u8], description: &str) -> Result<(),
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|source| {
-            ToolError::io(
-                format!("could not create {description} {}", path.display()),
-                source,
-            )
-        })?;
+        .map_err(|_| ToolError::message(format!("could not create the {description}")))?;
     let result = file.write_all(contents).and_then(|()| file.sync_all());
     drop(file);
-    if let Err(source) = result {
+    if result.is_err() {
         let _ = fs::remove_file(path);
-        return Err(ToolError::io(
-            format!("could not write {description} {}", path.display()),
-            source,
-        ));
+        return Err(ToolError::message(format!(
+            "could not write the {description}"
+        )));
     }
-    Ok(())
-}
-
-fn ensure_private_key_destination(path: &Path) -> Result<(), ToolError> {
-    if !path.is_absolute() {
-        return Err(ToolError::usage(
-            "--private-key-out must be an explicit absolute path",
-        ));
-    }
-    ensure_new_file(path)?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let parent = parent_dir(path);
-        let metadata = fs::metadata(parent).map_err(|source| {
-            ToolError::io(
-                format!(
-                    "could not inspect private key directory {}",
-                    parent.display()
-                ),
-                source,
-            )
-        })?;
-        let mode = metadata.permissions().mode() & 0o777;
-        if mode & 0o022 != 0 {
-            return Err(ToolError::message(format!(
-                "private key directory {} is group/world writable (mode {mode:03o}); choose a private directory",
-                parent.display()
-            )));
-        }
-    }
-
     Ok(())
 }
 
 fn ensure_new_file(path: &Path) -> Result<(), ToolError> {
     if path.as_os_str().is_empty() {
-        return Err(ToolError::usage("an output path must not be empty"));
+        return Err(ToolError::message("an output path must not be empty"));
     }
 
     match fs::symlink_metadata(path) {
         Ok(_) => {
-            return Err(ToolError::message(format!(
-                "refusing to use existing path {}; remove it first",
-                path.display()
-            )));
-        }
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
-        Err(source) => {
-            return Err(ToolError::io(
-                format!("could not inspect output path {}", path.display()),
-                source,
+            return Err(ToolError::message(
+                "refusing to use an existing output path; remove it first",
             ));
+        }
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ToolError::message("could not inspect the output path"));
         }
     }
 
     let parent = parent_dir(path);
-    let metadata = fs::metadata(parent).map_err(|source| {
-        ToolError::io(
-            format!("could not inspect output directory {}", parent.display()),
-            source,
-        )
-    })?;
+    let metadata = fs::metadata(parent)
+        .map_err(|_| ToolError::message("could not inspect the output directory"))?;
     if !metadata.is_dir() {
-        return Err(ToolError::message(format!(
-            "output directory {} is not a directory",
-            parent.display()
-        )));
+        return Err(ToolError::message(
+            "the output directory is not a directory",
+        ));
     }
     Ok(())
 }
@@ -496,9 +778,9 @@ fn parse_flags(
 
     while let Some(flag) = args.next() {
         if !allowed.contains(&flag.as_str()) {
-            return Err(ToolError::usage(format!(
-                "unrecognized option {flag:?}; run alloto-update-sign --help"
-            )));
+            return Err(ToolError::usage(
+                "an unrecognized option was provided; run alloto-update-sign --help",
+            ));
         }
         let Some(value) = args.next() else {
             return Err(ToolError::usage(format!("missing value for {flag}")));
@@ -521,13 +803,6 @@ enum ToolError {
 
     #[error("{0}")]
     Message(String),
-
-    #[error("{context}: {source}")]
-    Io {
-        context: String,
-        #[source]
-        source: io::Error,
-    },
 }
 
 impl ToolError {
@@ -538,11 +813,84 @@ impl ToolError {
     fn message(message: impl Into<String>) -> Self {
         Self::Message(message.into())
     }
+}
 
-    fn io(context: impl Into<String>, source: io::Error) -> Self {
-        Self::Io {
-            context: context.into(),
-            source,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    #[cfg(target_os = "macos")]
+    use std::io::Write;
+
+    #[test]
+    fn bounded_reads_accept_the_limit_and_reject_limit_plus_one() {
+        let exact = vec![7_u8; 16];
+        let mut reader = Cursor::new(exact.clone());
+        assert_eq!(
+            read_bounded(&mut reader, 16).expect("exact limit is accepted"),
+            exact
+        );
+
+        let mut reader = Cursor::new(vec![7_u8; 17]);
+        assert!(matches!(
+            read_bounded(&mut reader, 16),
+            Err(BoundedReadError::TooLarge { limit: 16 })
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn public_key_delivery_reports_write_and_flush_failures() {
+        struct WriteFails;
+        impl Write for WriteFails {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "test"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
         }
+
+        struct FlushFails {
+            wrote: bool,
+        }
+        impl Write for FlushFails {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.wrote = true;
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "test"))
+            }
+        }
+
+        let mut output = Vec::new();
+        write_public_key(&mut output, "abc").expect("vec accepts public key");
+        assert_eq!(output, b"abc\n");
+
+        let mut write_fails = WriteFails;
+        assert!(write_public_key(&mut write_fails, "abc").is_err());
+        assert_eq!(
+            deliver_public_key(&mut write_fails, "abc")
+                .expect_err("write failure must be reported")
+                .to_string(),
+            PUBLIC_KEY_DELIVERY_ERROR
+        );
+
+        let mut flush_fails = FlushFails { wrote: false };
+        assert!(write_public_key(&mut flush_fails, "abc").is_err());
+        assert!(flush_fails.wrote, "the key bytes were written before flush");
+        assert_eq!(
+            deliver_public_key(&mut flush_fails, "abc")
+                .expect_err("flush failure must be reported")
+                .to_string(),
+            PUBLIC_KEY_DELIVERY_ERROR
+        );
+        assert!(
+            PUBLIC_KEY_DELIVERY_ERROR.contains("private key file was saved"),
+            "the error must explicitly say the private file was saved"
+        );
     }
 }
