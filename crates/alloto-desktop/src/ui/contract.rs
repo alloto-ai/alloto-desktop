@@ -151,6 +151,17 @@ impl Capabilities {
         sync_models: false,
         check_updates: false,
     };
+
+    /// The ordinary launch today: the explicit Key lifecycle can run one
+    /// read-only model-list sync, while demo, writes, undo, and update checks
+    /// remain unavailable.
+    pub const ORDINARY: Self = Self {
+        demo_token: false,
+        configure: false,
+        undo: false,
+        sync_models: true,
+        check_updates: false,
+    };
 }
 
 /// A single client + scope pair. This is the unit D1 configures and undoes.
@@ -615,7 +626,10 @@ pub trait CoreApi {
     }
 
     /// The last successful model sync, for the settings screen. The preview
-    /// core supplies its fixed clock; a real adapter supplies the real time.
+    /// core supplies its fixed clock and answers inline. The ordinary launch
+    /// does not use this method for its explicit sync: it sends one request
+    /// through [`KeyValidator`] with the active Key so a stale result can be
+    /// tied to the key revision.
     fn sync_models(&mut self) -> Result<Option<String>, Issue> {
         Err(Issue::new(ErrorCode::UnsupportedReplace))
     }
