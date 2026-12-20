@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use alloto_core::CLIENTS;
 
@@ -346,7 +347,14 @@ pub enum NetworkState {
 /// The catalog and, when wired, service evidence from one request using the
 /// supplied key. A demo or an adapter without request-scoped evidence uses `None`.
 pub struct KeyValidation {
+    /// The display list drawn by the Key screen.
     pub catalog: Catalog,
+    /// The actual `alloto_core::models::Catalog` that this one request produced,
+    /// still bound to the key that fetched it. A demo or fixture leaves this
+    /// `None`; it must never be rebuilt from [`Catalog`] or another presentation
+    /// copy, because only the transport's catalog carries the key association a
+    /// configuration write needs.
+    pub shared_catalog: Option<alloto_core::models::Catalog>,
     pub endpoint: Option<ValidatedEndpoint>,
 }
 
@@ -356,6 +364,15 @@ pub struct ValidatedEndpoint {
     /// `Online` requires proof from that same request, not from a status report,
     /// a cache, or a check against another endpoint.
     pub network: NetworkState,
+}
+
+/// A blocking key check that can be moved to a background executor.
+///
+/// The ordinary Key screen uses this so one explicit submit performs exactly
+/// one `GET /v1/models` off the UI thread. Implementations must not log,
+/// serialize, or otherwise expose the supplied key.
+pub trait KeyValidator: Send + Sync {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue>;
 }
 
 /// Whether the report could consult the supported install evidence sources.
@@ -592,11 +609,36 @@ pub trait CoreApi {
     fn status(&self) -> Report;
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue>;
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report;
+
+    /// Configure from the actual catalog that an accepted explicit Test
+    /// produced, together with the key that produced it.
+    ///
+    /// The default returns `None`, so a core that cannot write — including the
+    /// ordinary launch whose `capabilities().configure` is false — never falls
+    /// back to a presentation catalog. A synthetic recording core uses this
+    /// boundary to prove which key and catalog reach configuration without
+    /// touching the filesystem. A future real adapter must still keep its
+    /// public writes disabled until isolation is proven.
+    fn configure_validated(
+        &mut self,
+        _key: &ApiKey,
+        _catalog: &alloto_core::models::Catalog,
+        _targets: &[Target],
+    ) -> Option<Report> {
+        None
+    }
+
     fn undo(&mut self, selection: Selection) -> Report;
 
     /// What this core can actually do. Every core states it explicitly so a
     /// not-yet-wired build cannot inherit a demo success by accident.
     fn capabilities(&self) -> Capabilities;
+
+    /// The blocking model-list validator for the ordinary Key screen. A preview
+    /// or synchronous fake returns `None` and keeps using `fetch_models`.
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        None
+    }
 
     /// The last successful model sync, for the settings screen. The preview
     /// core supplies its fixed clock; a real adapter supplies the real time.

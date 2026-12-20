@@ -361,11 +361,30 @@ impl AllotoApp {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
+                // A save or load result is never a validation result. The user
+                // must press Test explicitly, so retained storage status never
+                // starts network I/O.
                 this.session.apply_key_outcome(outcome);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_key_test(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.session.begin_key_test() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { job.execute() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_key_test(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
@@ -475,6 +494,11 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
         self.start_key_save(cx);
+    }
+
+    #[cfg(test)]
+    pub fn start_key_test_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_test(cx);
     }
 
     /// Put the state machine into the real in-flight save state without calling
@@ -805,6 +829,8 @@ impl AllotoApp {
             .unwrap_or(KeyEntryStatus::Idle);
         let key_pending = self.session.key_entry_is_pending();
         let key_accepts_edits = self.session.key_entry_accepts_edits();
+        let key_validating = self.session.key_entry_is_validating();
+        let can_test = self.session.key_entry_can_test();
         let can_save = key_entry
             && key_accepts_edits
             && self.session.key_entry_has_draft()
@@ -1015,39 +1041,67 @@ impl AllotoApp {
                     copy.text("处理中…", "Working…").to_owned(),
                     theme,
                 ));
-            } else if can_save {
-                let label = if availability == CredentialAvailability::SessionOnly {
-                    ButtonLabel::UseSessionKey
-                } else {
-                    ButtonLabel::SaveKey
-                };
-                field = field.child(primary_button(
-                    "btn-save-key".to_owned(),
-                    self.focus_for("btn-save-key", cx),
-                    self.focus_probe("btn-save-key"),
-                    label.text(copy.language),
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_key_save(cx);
-                    }),
-                ));
             } else {
-                let label = if availability == CredentialAvailability::SessionOnly {
-                    ButtonLabel::UseSessionKey
+                if can_save {
+                    let label = if availability == CredentialAvailability::SessionOnly {
+                        ButtonLabel::UseSessionKey
+                    } else {
+                        ButtonLabel::SaveKey
+                    };
+                    field = field.child(primary_button(
+                        "btn-save-key".to_owned(),
+                        self.focus_for("btn-save-key", cx),
+                        self.focus_probe("btn-save-key"),
+                        label.text(copy.language),
+                        Some(assets::ICON_CHECK_CIRCLE),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_key_save(cx);
+                        }),
+                    ));
                 } else {
-                    ButtonLabel::SaveKey
-                };
-                field = field.child(disabled_button(
-                    "btn-save-key-disabled",
-                    label.text(copy.language),
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    theme,
-                ));
+                    let label = if availability == CredentialAvailability::SessionOnly {
+                        ButtonLabel::UseSessionKey
+                    } else {
+                        ButtonLabel::SaveKey
+                    };
+                    field = field.child(disabled_button(
+                        "btn-save-key-disabled",
+                        label.text(copy.language),
+                        Some(assets::ICON_CHECK_CIRCLE),
+                        theme,
+                    ));
+                }
+                // Test is an explicit action independent of saving/loading.
+                // Only this button can start the one model-list request.
+                if key_validating {
+                    field = field.child(loading_button(
+                        ButtonLabel::Validating.text(copy.language),
+                        theme,
+                    ));
+                } else if can_test {
+                    field = field.child(secondary_button(
+                        "btn-test-key".to_owned(),
+                        self.focus_for("btn-test-key", cx),
+                        self.focus_probe("btn-test-key"),
+                        ButtonLabel::TestKey.text(copy.language),
+                        Some(assets::ICON_BOLT),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_key_test(cx);
+                        }),
+                    ));
+                } else {
+                    field = field.child(disabled_button(
+                        "btn-test-key-disabled",
+                        ButtonLabel::TestKey.text(copy.language),
+                        Some(assets::ICON_BOLT),
+                        theme,
+                    ));
+                }
             }
-            // Model fetch and configuration are still deferred, so Continue
-            // remains visibly unavailable even though the key itself can be
-            // entered and saved.
+            // Model fetch is available through Test; configuration writes and
+            // undo are still deferred, so Continue remains visibly unavailable.
             field = field.child(disabled_button(
                 "btn-continue-unavailable",
                 ButtonLabel::Continue.text(copy.language),
@@ -1127,6 +1181,91 @@ impl AllotoApp {
                     .min_h(px(36.))
                     .child(helper),
             );
+
+        if key_entry {
+            match &state.key_state {
+                KeyState::Validating => {
+                    content = content.child(
+                        div()
+                            .id("key-validation-running")
+                            .debug_selector(|| "key-validation-running".to_owned())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(color(theme.muted))
+                            .child(spinner_icon(16.0, theme.muted))
+                            .child(copy.key_validation_running()),
+                    );
+                }
+                KeyState::Invalid(issue) => {
+                    let error = self.session.error_text(issue);
+                    content = content.child(error_panel(theme, copy, &error)).child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(color(theme.muted))
+                            .child(copy.key_not_copyable_note()),
+                    );
+                }
+                KeyState::Valid => {
+                    if let Some(catalog) = &state.catalog {
+                        content = content.child(
+                            div()
+                                .id("key-validation-success")
+                                .debug_selector(|| "key-validation-success".to_owned())
+                                .px(px(4.))
+                                .text_size(px(13.))
+                                .text_color(color(theme.success))
+                                .child(copy.key_validation_success(catalog.models.len())),
+                        );
+                        let mut rows = Vec::with_capacity(catalog.models.len());
+                        for model in &catalog.models {
+                            let mut row = div()
+                                .id(format!("key-model-{}", model.id))
+                                .debug_selector({
+                                    let id = model.id.clone();
+                                    move || format!("key-model-{id}")
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .px(px(18.))
+                                .py(px(9.))
+                                .text_size(px(13.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .font(mono())
+                                        .text_color(color(theme.text))
+                                        .child(model.id.clone()),
+                                );
+                            if model.display_name != model.id {
+                                row = row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .text_color(color(theme.muted))
+                                        .child(model.display_name.clone()),
+                                );
+                            }
+                            rows.push(row.into_any_element());
+                        }
+                        if !rows.is_empty() {
+                            content = content.child(
+                                list_card(theme)
+                                    .debug_selector(|| "key-model-list".to_owned())
+                                    .children(rows),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if key_entry && key_accepts_edits {
             let mut actions = div()
@@ -2136,13 +2275,6 @@ impl AllotoApp {
             .as_ref()
             .map(|config| config.value(ManualField::Model).to_owned())
             .unwrap_or_else(|_| "—".to_owned());
-        let key_display = if manual_available {
-            self.session
-                .masked_key()
-                .unwrap_or_else(|| "••••••••".to_owned())
-        } else {
-            "—".to_owned()
-        };
 
         let cursor_id = ClientId::from_static("cursor");
         let cline_id = ClientId::from_static("cline");
@@ -2167,19 +2299,6 @@ impl AllotoApp {
                 self.focus_for("btn-copy-base-url", cx),
                 self.focus_probe("btn-copy-base-url"),
                 None,
-                theme,
-                cx,
-            ))
-            .child(divider(theme))
-            .child(self.manual_value_row(
-                copy.key_label(),
-                key_display,
-                ManualField::Key,
-                manual_available,
-                "btn-copy-key".to_owned(),
-                self.focus_for("btn-copy-key", cx),
-                self.focus_probe("btn-copy-key"),
-                Some(assets::ICON_EYE),
                 theme,
                 cx,
             ))

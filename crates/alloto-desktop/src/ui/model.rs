@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 
+use alloto_core::models as model_api;
+
 use super::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, KeyValidation,
     NetworkState, Report, Scope, Selection, Target, ValidatedEndpoint,
@@ -13,7 +15,7 @@ use super::contract::{
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEditError, KeyEntry, KeyEntryStatus,
+    KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
 };
 use super::preferences::{PreferenceApi, SettingsPreferences};
 
@@ -103,12 +105,11 @@ impl ManualField {
     pub const ALL: [Self; 3] = [Self::BaseUrl, Self::Key, Self::Model];
 }
 
-/// The three values copied from the manual setup screen. They are only built
-/// from the key and catalog that produced the current validated connection.
+/// The three values copied from the manual setup screen. Only the non-secret
+/// address and model are ever produced; the key is not stored here.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ManualConfig {
     base_url: String,
-    key: String,
     model: String,
 }
 
@@ -116,7 +117,6 @@ impl std::fmt::Debug for ManualConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ManualConfig")
             .field("base_url", &self.base_url)
-            .field("key", &"••••")
             .field("model", &self.model)
             .finish()
     }
@@ -126,23 +126,28 @@ impl ManualConfig {
     pub fn value(&self, field: ManualField) -> &str {
         match field {
             ManualField::BaseUrl => &self.base_url,
-            ManualField::Key => &self.key,
+            // A key never leaves the credential lifecycle for the manual
+            // steps screen. The variant stays for a clear disabled action.
+            ManualField::Key => "",
             ManualField::Model => &self.model,
         }
     }
 }
 
-/// The values and online proof captured by one successful key validation.
+/// The values and online proof captured by one explicit Test result.
 ///
-/// A catalog is bound to the key that produced it, and manual setup may only
-/// copy all three values together. Keeping the exact validation result here
-/// means a later status refresh, catalog sync, or core change cannot mix a new
-/// address or model with an old key. Losing online proof is permanent for this
-/// evidence: the user must validate again instead of restoring a stale pair.
+/// Evidence is bound to the exact Test request and key revision that produced
+/// it. It never stores the key. A later edit, replacement, clear, save result,
+/// or failed Test clears it, and a revision mismatch fails closed.
 struct ManualEvidence {
     endpoint: Option<ValidatedEndpoint>,
-    key: ApiKey,
     model: Option<String>,
+    /// The transport's actual catalog, bound to the key that produced it. It
+    /// stays private here (never in the cloneable [`UiState`]) and is the only
+    /// catalog a configuration or retry may pass on.
+    shared_catalog: Option<model_api::Catalog>,
+    request: u64,
+    revision: u64,
 }
 
 /// Why the manual setup screen cannot offer real values to copy. Every reason
@@ -159,6 +164,8 @@ pub enum ManualCopyUnavailable {
     Offline,
     /// This build has no real service address wired, so no value is real.
     NotWired,
+    /// The key is held by the credential lifecycle and is never copyable here.
+    KeyNotCopyable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +174,9 @@ pub struct UiState {
     pub language_setting: LanguageSetting,
     pub system_language: Language,
     pub language: Language,
+    /// Preview/test-only input for the synchronous demo path. The ordinary
+    /// launch uses the private credential draft instead and never writes a real
+    /// key here; this field never holds a credential-lifecycle key.
     pub key_input: String,
     pub key_state: KeyState,
     pub catalog: Option<Catalog>,
@@ -186,9 +196,10 @@ pub struct UiState {
 
 pub struct UiSession {
     pub state: UiState,
-    key: Option<ApiKey>,
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
+    validator: Option<std::sync::Arc<dyn super::contract::KeyValidator>>,
+    evidence_request: u64,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
     /// attached but leaves every switch non-interactive, so a blank default can
@@ -200,6 +211,7 @@ pub struct UiSession {
 impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
+        let validator = core.key_validator();
         let language_setting = LanguageSetting::System;
         let language = language_setting.resolve(system_language);
         let mut state = UiState {
@@ -223,9 +235,10 @@ impl UiSession {
         state.key_state = KeyState::Missing;
         Self {
             state,
-            key: None,
             manual: None,
             key_entry: None,
+            validator,
+            evidence_request: 0,
             preferences: None,
             preferences_loaded: false,
             core,
@@ -320,9 +333,10 @@ impl UiSession {
     /// change the key. Cancelling or navigating away does not restore them;
     /// only a new successful validation does.
     pub fn change_key(&mut self) {
-        self.key = None;
-        self.state.catalog = None;
-        self.manual = None;
+        if let Some(entry) = &mut self.key_entry {
+            entry.invalidate_validation();
+        }
+        self.withdraw_validation_evidence();
         self.state.key_input.clear();
         self.state.key_state = KeyState::Missing;
         self.state.screen = Screen::Key;
@@ -335,7 +349,7 @@ impl UiSession {
             // keeps a future wiring mistake from producing a demo success.
             return Err(Issue::new(super::contract::ErrorCode::UnsupportedReplace));
         }
-        if self.key.is_some() && self.state.catalog.is_some() {
+        if self.manual.is_some() && self.state.catalog.is_some() {
             self.state.key_state = KeyState::Valid;
             self.state.screen = Screen::Clients;
             self.state.notice = None;
@@ -376,20 +390,19 @@ impl UiSession {
         if let Some(mask) = self.key_entry_mask() {
             return Some(mask.to_owned());
         }
-        self.key.as_ref().map(ApiKey::masked)
+        (self.manual.is_some() || self.state.key_state == KeyState::Valid)
+            .then(|| KEY_MASK.to_owned())
     }
 
-    /// Whether a key has been validated in this run.
+    /// Whether an explicit Test produced the current evidence.
     pub fn has_key(&self) -> bool {
-        self.key.is_some()
+        self.manual.is_some()
     }
 
-    /// The real values manual-client setup may offer. All three values come
-    /// from one successful validation: the address the request used, the
-    /// key that produced the catalog, and the model that catalog first named.
-    /// The current catalog must still contain that model, and the online proof
-    /// captured by that validation must still hold. A demo window never
-    /// qualifies, even when its fake core has a catalog.
+    /// The non-secret values manual-client setup may offer. The address and model
+    /// come from the latest explicit Test result for the current key revision.
+    /// The key itself stays in the credential lifecycle and is never offered.
+    /// A demo window never qualifies, even when its fake core has a catalog.
     pub fn manual_config(&self) -> Result<ManualConfig, ManualCopyUnavailable> {
         if self.state.simulated {
             return Err(ManualCopyUnavailable::DemoData);
@@ -397,10 +410,15 @@ impl UiSession {
         let Some(evidence) = self.manual.as_ref() else {
             return Err(ManualCopyUnavailable::NoKey);
         };
-        let Some(key) = self.key.as_ref() else {
+        if evidence.request != self.evidence_request || evidence.request == 0 {
+            // The evidence does not belong to the current accepted Test.
             return Err(ManualCopyUnavailable::NoKey);
-        };
-        if &evidence.key != key {
+        }
+        if let Some(entry) = &self.key_entry
+            && evidence.revision != entry.revision()
+        {
+            // A save/load result, edit, clear, rejected paste, or replacement
+            // changed the key after this evidence was captured.
             return Err(ManualCopyUnavailable::NoKey);
         }
         let Some(model) = self
@@ -426,30 +444,31 @@ impl UiSession {
         }
         Ok(ManualConfig {
             base_url: endpoint.base_url.clone(),
-            key: key.expose().to_owned(),
             model: model.to_owned(),
         })
     }
 
     /// Resolve one manual value and hand the exact clipboard text to the
-    /// caller's sink. A disabled action writes nothing.
+    /// caller's sink. A disabled action writes nothing. The Key field is always
+    /// disabled: only the non-secret address and model are copyable.
     pub fn copy_manual_value(
         &self,
         field: ManualField,
         mut write: impl FnMut(&str),
     ) -> Result<String, ManualCopyUnavailable> {
         let config = self.manual_config()?;
+        if field == ManualField::Key {
+            return Err(ManualCopyUnavailable::KeyNotCopyable);
+        }
         let value = config.value(field).to_owned();
         write(&value);
         Ok(value)
     }
 
-    /// The raw key is only exposed to the copy button on the manual-steps
-    /// screen for the fixed preview token. A Key saved through the explicit
-    /// credential lifecycle is never returned here, so the Steps screen cannot
-    /// reveal or copy a real value.
+    /// No generic accessor may return a key. The credential lifecycle keeps the
+    /// real value and the manual steps screen only copies non-secret values.
     pub fn key_for_copy(&self) -> Option<&str> {
-        self.key.as_ref().map(ApiKey::expose)
+        None
     }
 
     pub fn key_entry_enabled(&self) -> bool {
@@ -490,57 +509,163 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
     }
 
+    pub fn key_entry_is_validating(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_validating)
+    }
+
+    /// Whether the explicit Test action is active. It does not depend on a
+    /// retained save/load status.
+    pub fn key_entry_can_test(&self) -> bool {
+        self.key_entry
+            .as_ref()
+            .is_some_and(KeyEntry::can_start_test)
+    }
+
     pub fn key_entry_mask(&self) -> Option<&'static str> {
         self.key_entry.as_ref().and_then(KeyEntry::mask)
     }
 
+    fn key_entry_revision(&self) -> Option<u64> {
+        self.key_entry.as_ref().map(KeyEntry::revision)
+    }
+
+    /// Withdraw evidence whenever the key-entry revision changed, including a
+    /// rejected input or a save/load result. A no-op edit changes nothing.
+    fn sync_key_entry_revision(&mut self, before: Option<u64>) {
+        if before != self.key_entry_revision() {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+        }
+    }
+
     pub fn append_key_text(&mut self, text: &str) {
+        let before = self.key_entry_revision();
         if let Some(entry) = &mut self.key_entry {
             let _ = entry.append_text(text);
         }
+        self.sync_key_entry_revision(before);
     }
 
     pub fn backspace_key(&mut self) {
+        let before = self.key_entry_revision();
         if let Some(entry) = &mut self.key_entry {
             entry.backspace();
         }
+        self.sync_key_entry_revision(before);
     }
 
     pub fn paste_key_text(&mut self, text: &str) -> Result<(), KeyEditError> {
-        match &mut self.key_entry {
+        let before = self.key_entry_revision();
+        let result = match &mut self.key_entry {
             Some(entry) => entry.paste_text(text),
             None => Err(KeyEditError::Invalid(alloto_credentials::KeyIssue::Empty)),
-        }
+        };
+        self.sync_key_entry_revision(before);
+        result
     }
 
     pub fn clear_key_draft(&mut self) {
+        let before = self.key_entry_revision();
         if let Some(entry) = &mut self.key_entry {
             entry.clear_draft();
         }
+        self.sync_key_entry_revision(before);
     }
 
     pub fn begin_key_load(&mut self) -> Option<CredentialJob> {
-        self.key_entry.as_mut().and_then(KeyEntry::begin_load)
+        let before = self.key_entry_revision();
+        let job = self.key_entry.as_mut().and_then(KeyEntry::begin_load);
+        self.sync_key_entry_revision(before);
+        job
     }
 
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
-        self.key_entry.as_mut().and_then(KeyEntry::begin_save)
+        let before = self.key_entry_revision();
+        let job = self.key_entry.as_mut().and_then(KeyEntry::begin_save);
+        self.sync_key_entry_revision(before);
+        job
     }
 
     /// Apply a background result. Returns false when a newer request or edit
-    /// made it stale.
+    /// made it stale. Any accepted save/load result also clears evidence that
+    /// belonged to an earlier Test, because the key-entry revision moved.
     pub fn apply_key_outcome(&mut self, outcome: CredentialOutcome) -> bool {
-        self.key_entry
+        let applied = self
+            .key_entry
             .as_mut()
-            .is_some_and(|entry| entry.apply(outcome))
+            .is_some_and(|entry| entry.apply(outcome));
+        if applied {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+        }
+        applied
     }
 
-    /// Validate the key with exactly one `fetch_models` call and reuse the
-    /// returned catalog for all later configuration in this session.
+    /// Withdraw the current Test result and everything copyable from it. The
+    /// key itself stays in the credential lifecycle and is never copied here.
+    fn withdraw_validation_evidence(&mut self) {
+        self.state.catalog = None;
+        self.manual = None;
+        self.evidence_request = 0;
+    }
+
+    /// Start exactly one explicit Test check. The private draft is checked when
+    /// present; otherwise the explicitly loaded/active key is checked. No save
+    /// or native write is performed. Starting a second check before the first
+    /// lands returns `None`.
+    pub fn begin_key_test(&mut self) -> Option<KeyValidationJob> {
+        let validator = self.validator.clone()?;
+        let job = self.key_entry.as_mut()?.begin_test(validator)?;
+        self.withdraw_validation_evidence();
+        self.state.key_state = KeyState::Validating;
+        self.state.notice = None;
+        Some(job)
+    }
+
+    /// Apply one Test result. The request id and key revision in the outcome
+    /// must still match; a late result for a replaced key is discarded.
+    pub fn apply_key_test(&mut self, outcome: KeyValidationOutcome) -> bool {
+        let Some(accepted) = self
+            .key_entry
+            .as_mut()
+            .and_then(|entry| entry.apply_validation(outcome))
+        else {
+            return false;
+        };
+        match accepted.result {
+            Ok(validation) => {
+                let KeyValidation {
+                    catalog,
+                    shared_catalog,
+                    endpoint,
+                } = validation;
+                self.evidence_request = accepted.request;
+                self.manual = Some(ManualEvidence {
+                    endpoint,
+                    model: catalog.first_model_id().map(str::to_owned),
+                    shared_catalog,
+                    request: accepted.request,
+                    revision: accepted.revision,
+                });
+                self.state.catalog = Some(catalog);
+                self.state.key_state = KeyState::Valid;
+                self.init_selection_from_status();
+                self.state.notice = None;
+            }
+            Err(issue) => {
+                // A failed Test leaves no address, model, or copyable value.
+                self.state.key_state = KeyState::Invalid(issue);
+            }
+        }
+        true
+    }
+
+    /// Synchronous preview/test key validation. The ordinary launch uses the
+    /// explicit Test action above and never stores its key here.
     pub fn submit_key(&mut self) -> Result<(), Issue> {
         let trimmed = self.state.key_input.trim().to_owned();
         if trimmed.is_empty() {
-            if self.key.is_some() {
+            if self.manual.is_some() {
                 self.state.key_state = KeyState::Valid;
                 self.state.screen = Screen::Clients;
                 return Ok(());
@@ -554,21 +679,25 @@ impl UiSession {
         // core, including a repeated attempt with the same key. If validation
         // fails, the manual steps must not keep showing the previous account's
         // values.
-        self.key = None;
-        self.state.catalog = None;
-        self.manual = None;
+        self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
-            Ok(KeyValidation { catalog, endpoint }) => {
+            Ok(KeyValidation {
+                catalog,
+                shared_catalog,
+                endpoint,
+            }) => {
+                self.evidence_request = self.evidence_request.wrapping_add(1);
                 self.manual = Some(ManualEvidence {
                     endpoint,
-                    key: candidate.clone(),
                     model: catalog.first_model_id().map(str::to_owned),
+                    shared_catalog,
+                    request: self.evidence_request,
+                    revision: 0,
                 });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
-                self.key = Some(candidate);
                 self.init_selection_from_status();
                 self.state.screen = Screen::Clients;
                 self.state.notice = None;
@@ -706,22 +835,82 @@ impl UiSession {
         self.state.selected.len()
     }
 
+    /// The exact key/catalog pair an accepted explicit Test left for
+    /// configuration and retry.
+    ///
+    /// It fails closed unless the evidence still belongs to the current
+    /// request, the key revision did not move, a transport catalog was actually
+    /// retained, and that catalog is bound to the key the Test would pick now
+    /// (the private unsaved draft is preferred over the saved/active key). The
+    /// returned key is a transient copy; nothing stores it.
+    fn verified_handoff(&self) -> Option<(ApiKey, model_api::Catalog)> {
+        let evidence = self.manual.as_ref()?;
+        if evidence.request == 0 || evidence.request != self.evidence_request {
+            return None;
+        }
+        let entry = self.key_entry.as_ref()?;
+        if evidence.revision != entry.revision() {
+            return None;
+        }
+        let catalog = evidence.shared_catalog.as_ref()?;
+        let key = entry.test_candidate()?;
+        let parsed = model_api::ApiKey::parse(key.expose()).ok()?;
+        if !catalog.belongs_to(&parsed) {
+            return None;
+        }
+        Some((key, catalog.clone()))
+    }
+
     pub fn configure(&mut self) -> Option<&Report> {
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
             return None;
         }
-        let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
+
+        if let Some((key, catalog)) = self.verified_handoff() {
+            let targets = self.selected_targets();
+            if targets.is_empty() {
+                self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
+                return None;
+            }
+            let Some(mut report) = self.core.configure_validated(&key, &catalog, &targets) else {
+                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+                return None;
+            };
+            // One row per client + scope keeps the summary and the detail equal.
+            report.dedupe_outcomes();
+            self.observe_network(report.network);
+            self.state.results = Some(report);
+            self.state.screen = Screen::Results;
+            self.state.notice = None;
+            return self.state.results.as_ref();
+        }
+
+        // Only the explicit preview fake may fall back to its fixed token and
+        // presentation catalog. A real ordinary core never configures from
+        // display data.
+        if !self.capabilities().demo_token {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return None;
+        }
+        let Some(catalog) = self.state.catalog.as_ref() else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return None;
         };
+        if self.manual.is_none() {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return None;
+        }
         let targets = self.selected_targets();
         if targets.is_empty() {
             self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
             return None;
         }
 
-        let mut report = self.core.configure(key, catalog, &targets);
+        // The ordinary launch never reaches this path because configure is
+        // disabled. Preview/test cores ignore the key value.
+        let key = ApiKey::new(super::mock::DEMO_TOKEN);
+        let mut report = self.core.configure(&key, catalog, &targets);
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
         self.observe_network(report.network);
@@ -742,11 +931,42 @@ impl UiSession {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
             return;
         }
-        let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
+
+        if let Some((key, catalog)) = self.verified_handoff() {
+            let Some(mut report) =
+                self.core
+                    .configure_validated(&key, &catalog, std::slice::from_ref(&target))
+            else {
+                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+                return;
+            };
+            report.dedupe_outcomes();
+            self.observe_network(report.network);
+            let issue = report.issue.clone();
+            if let Some(results) = self.state.results.as_mut() {
+                results.replace_outcomes(report);
+            } else {
+                self.state.results = Some(report);
+            }
+            // A request-level failure keeps every existing row and is shown once.
+            self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
+            return;
+        }
+
+        if !self.capabilities().demo_token {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return;
+        }
+        let Some(catalog) = self.state.catalog.as_ref() else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return;
         };
-        let mut report = self.core.configure(key, catalog, &[target]);
+        if self.manual.is_none() {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+            return;
+        }
+        let key = ApiKey::new(super::mock::DEMO_TOKEN);
+        let mut report = self.core.configure(&key, catalog, &[target]);
         report.dedupe_outcomes();
         self.observe_network(report.network);
         let issue = report.issue.clone();
@@ -1075,17 +1295,30 @@ impl UiSession {
                         lines.push(copy.key_unavailable_guidance().to_owned());
                     }
                     lines.push(copy.key_storage_note().to_owned());
-                    if self.key.is_none() && capabilities.demo_token {
+                    if self.manual.is_none() && capabilities.demo_token {
                         lines.push(copy.no_key_guidance().to_owned());
                     }
                 }
                 if matches!(self.state.key_state, KeyState::Validating) {
-                    lines.push(copy.text("正在验证…", "Validating…").to_owned());
+                    lines.push(if self.key_entry_enabled() {
+                        copy.key_validation_running().to_owned()
+                    } else {
+                        copy.text("正在验证…", "Validating…").to_owned()
+                    });
                 }
                 if let KeyState::Invalid(issue) = &self.state.key_state {
                     let error = self.error_text(issue);
                     lines.push(error.title);
                     lines.push(error.guidance);
+                }
+                if self.key_entry_enabled()
+                    && self.state.key_state == KeyState::Valid
+                    && let Some(catalog) = &self.state.catalog
+                {
+                    lines.push(copy.key_validation_success(catalog.models.len()));
+                    for model in &catalog.models {
+                        lines.push(format!("{}: {}", copy.model_label(), model.id));
+                    }
                 }
             }
             Screen::Clients => {
@@ -1165,7 +1398,7 @@ impl UiSession {
                     lines.push(copy.results_empty_guidance().to_owned());
                     if !capabilities.configure {
                         lines.push(copy.configure_unavailable_guidance().to_owned());
-                    } else if self.key.is_none() {
+                    } else if self.manual.is_none() {
                         lines.push(copy.no_key_guidance().to_owned());
                     }
                     if self.key_entry_enabled() && self.masked_key().is_none() {
@@ -1192,7 +1425,7 @@ impl UiSession {
                         let unavailable = copy.manual_copy_unavailable(reason);
                         lines.push(unavailable.title);
                         lines.push(unavailable.guidance);
-                        if self.key.is_none() {
+                        if self.manual.is_none() {
                             if self.key_entry_enabled() {
                                 lines.push(if self.masked_key().is_none() {
                                     copy.key_entry_missing_guidance().to_owned()
@@ -1209,7 +1442,7 @@ impl UiSession {
                         }
                     }
                 }
-                if self.key.is_some() {
+                if self.has_key() {
                     lines.extend(copy.cursor_steps().into_iter().map(str::to_owned));
                     lines.extend(copy.cline_steps().into_iter().map(str::to_owned));
                 }

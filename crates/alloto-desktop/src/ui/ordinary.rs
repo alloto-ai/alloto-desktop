@@ -6,38 +6,156 @@
 //! installed list, backup, sync time, update state, or write result. The preview
 //! example and the tests keep using the explicit fake in [`super::mock`].
 //!
-//! Nothing in this core reads client configuration, opens a credential store,
-//! reaches the network, or writes to disk. The ordinary session separately
-//! attaches the explicit Key lifecycle in [`super::credentials`]; that module
-//! touches the platform store only after a user reads or saves the key.
+//! Nothing in this core's status path reads client configuration, opens a
+//! credential store, reaches the network, or writes to disk. The ordinary
+//! session separately attaches the explicit Key lifecycle in
+//! [`super::credentials`]; after a user saves or loads a key, the session runs
+//! exactly one read-only model-list request through
+//! [`KeyValidator`] to validate that key. That module touches the platform
+//! store only after a user reads or saves the key.
+
+use std::sync::Arc;
 
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
+use alloto_core::models as model_api;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, KeyValidation,
-    NetworkState, Report, Scope, Selection, Target, configure_method,
+    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, ErrorCode, InstallDetection, Issue,
+    KeyValidation, KeyValidator, Model, NetworkState, Report, Scope, Selection, Target,
+    ValidatedEndpoint, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
+
+/// Where the ordinary model check may go.
+///
+/// `new()` (the real app) always uses the immutable #35 HTTPS route. An
+/// injected detection/library fixture is `Disabled` unless it was built with
+/// the explicit literal loopback address, so it can never make live I/O.
+enum ModelRoute {
+    Production,
+    Disabled,
+    #[cfg(any(test, feature = "test-endpoint"))]
+    Loopback(model_api::Endpoint),
+}
+
+/// The single read-only model request used by the ordinary launch.
+struct ModelValidator {
+    route: ModelRoute,
+}
+
+impl ModelValidator {
+    fn production() -> Self {
+        Self {
+            route: ModelRoute::Production,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            route: ModelRoute::Disabled,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-endpoint"))]
+    fn loopback(endpoint: model_api::Endpoint) -> Self {
+        Self {
+            route: ModelRoute::Loopback(endpoint),
+        }
+    }
+
+    fn fetch(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
+        let catalog = match &self.route {
+            ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
+            ModelRoute::Disabled => Err(not_wired()),
+            #[cfg(any(test, feature = "test-endpoint"))]
+            ModelRoute::Loopback(endpoint) => {
+                model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue)
+            }
+        };
+
+        let catalog = catalog?;
+        // Keep the transport's actual catalog, which is bound to this key, for
+        // the no-write configuration handoff. The presentation list below is
+        // display-only and is never rebuilt into a catalog later.
+        let models = catalog
+            .models()
+            .iter()
+            .map(|model| Model {
+                id: model.id.clone(),
+                display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            })
+            .collect();
+        let endpoint = Some(ValidatedEndpoint {
+            base_url: catalog.endpoint().v1(),
+            network: NetworkState::Online,
+        });
+        Ok(KeyValidation {
+            catalog: Catalog { models },
+            shared_catalog: Some(catalog),
+            // The successful request is the only source of the service address
+            // and online proof. Neither comes from a status report or a cache.
+            endpoint,
+        })
+    }
+}
+
+impl KeyValidator for ModelValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.fetch(key)
+    }
+}
+
+/// Map the transport's stable codes onto the UI contract. No message, endpoint,
+/// response byte, or key is copied into the UI error.
+fn map_models_issue(issue: model_api::Issue) -> Issue {
+    let code = match issue.code {
+        model_api::ErrorCode::InvalidKey => ErrorCode::InvalidKey,
+        model_api::ErrorCode::Network => ErrorCode::Network,
+        model_api::ErrorCode::NoModels => ErrorCode::NoModels,
+        model_api::ErrorCode::InvalidConfig => ErrorCode::InvalidConfig,
+    };
+    Issue::new(code)
+}
 
 /// A core whose credential and setup work is not wired yet.
 pub struct OrdinaryCore {
     /// A supplied read-only detection result, used by tests so they never probe
     /// this host. `None` means the real inventory is read on each status call.
     detection: Option<Detection>,
+    validator: Arc<dyn KeyValidator>,
 }
 
 impl OrdinaryCore {
     pub fn new() -> Self {
-        Self { detection: None }
+        Self {
+            detection: None,
+            validator: Arc::new(ModelValidator::production()),
+        }
     }
 
     /// Build a core from a supplied detection result. Tests use this to exercise
     /// partial, WSL and undetermined inventories without reading host state.
+    /// The model route is Disabled unless the caller also supplies the literal
+    /// test endpoint, so an injected fixture never performs live I/O.
     pub fn with_detection(detection: Detection) -> Self {
         Self {
             detection: Some(detection),
+            validator: Arc::new(ModelValidator::disabled()),
         }
+    }
+
+    /// The test-only literal loopback endpoint. This constructor is compiled
+    /// only for tests and the explicit `test-endpoint` feature; production has
+    /// no endpoint override at all.
+    #[cfg(any(test, feature = "test-endpoint"))]
+    pub fn with_test_endpoint(detection: Detection, port: u16) -> Result<Self, Issue> {
+        let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::loopback(endpoint)),
+        })
     }
 }
 
@@ -151,8 +269,8 @@ impl CoreApi for OrdinaryCore {
             .unwrap_or_else(status_report)
     }
 
-    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
-        Err(not_wired())
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.validator.validate(key)
     }
 
     fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
@@ -173,6 +291,10 @@ impl CoreApi for OrdinaryCore {
     fn capabilities(&self) -> Capabilities {
         Capabilities::UNWIRED
     }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::clone(&self.validator))
+    }
 }
 
 /// Build the session the ordinary window starts on.
@@ -183,11 +305,16 @@ pub fn ordinary_session() -> UiSession {
     )
 }
 
-/// Same as [`ordinary_session`] with an explicit UI language, for tests.
+/// Same as [`ordinary_session`] with an explicit UI language, for tests. It
+/// uses an injected detection snapshot and the Disabled model route, so a test
+/// cannot reach the production endpoint by accident.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
     attach_platform_preferences(
-        UiSession::new(Box::new(OrdinaryCore::new()), language)
-            .with_key_entry(super::credentials::platform_credentials()),
+        UiSession::new(
+            Box::new(OrdinaryCore::with_detection(current_detection())),
+            language,
+        )
+        .with_key_entry(super::credentials::platform_credentials()),
     )
 }
 

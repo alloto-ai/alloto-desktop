@@ -8,8 +8,10 @@
 //!
 //! The ordinary Key screen can explicitly save or load the Alloto key through
 //! the platform credential module (`credentials`), on the background executor
-//! and only after a user action. No other screen persists a key, performs
-//! network I/O, writes a user configuration, or starts a client application.
+//! and only after a user action. After that action it makes exactly one
+//! read-only model-list request to validate the key. No other screen persists a
+//! key, performs network I/O, writes a user configuration, or starts a client
+//! application.
 
 // The preview example intentionally exposes the whole slice while exercising
 // only a subset of it. The production entry point and the tests use the rest.
