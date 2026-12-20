@@ -207,6 +207,81 @@ class MutationTests(unittest.TestCase):
         self.assertTrue(any("unexpected key 'args'" in e for e in errors_for(CHECKER_MODULE, "common", cfg)))
 
 
+class PayloadEvidenceTests(unittest.TestCase):
+    def test_updater_payload_names_cover_all_four_matrix_targets(self):
+        expected = {
+            "macos-arm64": ("macos", "Alloto_0.1.0_aarch64.app.tar.gz"),
+            "macos-x64": ("macos", "Alloto_0.1.0_x64.app.tar.gz"),
+            "windows-x64": ("windows", "alloto-desktop_0.1.0_x64-setup.exe"),
+            "windows-arm64": ("windows", "alloto-desktop_0.1.0_arm64-setup.exe"),
+        }
+        self.assertEqual(set(CHECKER_MODULE.MATRIX_TARGETS), set(expected))
+        for target, (label, name) in expected.items():
+            self.assertEqual(CHECKER_MODULE.MATRIX_TARGETS[target][0], label)
+            arch = CHECKER_MODULE.MATRIX_TARGETS[target][1]
+            self.assertEqual(CHECKER_MODULE.updater_payload_name(label, "0.1.0", arch), name)
+
+    def test_observed_payload_must_be_nonempty_and_within_the_configured_ceiling(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp).resolve() / "payload"
+            payload.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "is empty"):
+                CHECKER_MODULE.verify_payload_size(payload)
+            payload.write_bytes(b"0123456789")
+            with patch.object(CHECKER_MODULE, "CONFIGURED_UPDATER_MAX_BYTES", 10):
+                self.assertEqual(CHECKER_MODULE.verify_payload_size(payload), 10)
+                payload.write_bytes(b"0123456789a")
+                with self.assertRaisesRegex(ValueError, "above the configured 10 byte"):
+                    CHECKER_MODULE.verify_payload_size(payload)
+
+    def test_markdown_keeps_configured_contract_and_observed_bytes_separate(self):
+        cfg = {"macos": {"minimumSystemVersion": "12.0"}}
+        text = CHECKER_MODULE.payload_evidence_markdown(
+            "macos-arm64", "macos", cfg, Path("Alloto_0.1.0_aarch64.app.tar.gz"), 1234, "a" * 64
+        )
+        configured = text.index("#### Configured contract")
+        observed = text.index("#### Observed in this run")
+        self.assertLess(configured, observed)
+        self.assertIn("128 MiB", text[configured:observed])
+        self.assertIn("12.0", text[configured:observed])
+        self.assertNotIn("bytes: 1234", text[configured:observed])
+        self.assertIn("bytes: 1234", text[observed:])
+        self.assertIn("nothing was installed", text[observed:])
+
+    def test_verify_payload_requires_exactly_one_fresh_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            stage.mkdir(parents=True)
+            with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage):
+                with self.assertRaisesRegex(ValueError, "found 0"):
+                    CHECKER_MODULE.find_packaging_attempt("macos")
+                first = stage / "macos-first"
+                (first / "out").mkdir(parents=True)
+                self.assertEqual(CHECKER_MODULE.find_packaging_attempt("macos"), first.resolve())
+                second = stage / "macos-second"
+                (second / "out").mkdir(parents=True)
+                with self.assertRaisesRegex(ValueError, "found 2"):
+                    CHECKER_MODULE.find_packaging_attempt("macos")
+
+    def test_verify_payload_appends_observed_evidence_and_rejects_oversize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            out = stage / "macos-demo" / "out"
+            out.mkdir(parents=True)
+            payload = out / "Alloto_0.1.0_aarch64.app.tar.gz"
+            payload.write_bytes(b"payload")
+            summary = Path(tmp).resolve() / "summary.md"
+            with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage):
+                CHECKER_MODULE.verify_payload("macos-arm64", summary)
+                text = summary.read_text(encoding="utf-8")
+                self.assertIn("Updater payload evidence: macos-arm64", text)
+                self.assertIn("bytes: 7", text)
+                self.assertIn("128 MiB", text)
+                with patch.object(CHECKER_MODULE, "CONFIGURED_UPDATER_MAX_BYTES", 5):
+                    with self.assertRaisesRegex(ValueError, "above the configured 5 byte"):
+                        CHECKER_MODULE.verify_payload("macos-arm64", summary)
+
+
 class RunnerTests(unittest.TestCase):
     @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
     def test_fresh_native_input_and_direct_pinned_argv_leave_old_output_alone(self):
@@ -264,6 +339,43 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(calls, [cargo, packager, cargo])
             self.assertEqual(previous.read_text(), "preexisting")
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
+    def test_package_stages_architecture_specific_updater_archive(self):
+        runner = CHECKER_MODULE
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            packager = Path("/fixture/cargo-packager")
+            cargo = Path("/fixture/cargo")
+
+            def run(argv, **kwargs):
+                if argv[0] == cargo:
+                    build = argv[argv.index("--target-dir") + 1]
+                    exe = build / "aarch64-apple-darwin/release/alloto-desktop"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fresh build")
+                elif argv[0] == packager:
+                    out = kwargs["cwd"] / "out"
+                    app = out / "Alloto.app/Contents/MacOS"
+                    app.mkdir(parents=True)
+                    (app / "alloto-desktop").write_bytes(b"fresh build")
+                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                elif argv[0] == "/usr/bin/tar":
+                    kwargs["stdout"].write(b"archive")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(runner, "STAGE_ROOT", stage), patch.object(runner.sys, "platform", "darwin"),
+                  patch.object(runner, "executable", return_value=cargo),
+                  patch.object(runner, "packager_executable", return_value=packager),
+                  patch.object(runner.subprocess, "check_output", return_value="1\n"),
+                  patch.object(runner.subprocess, "run", side_effect=run),
+                  patch.object(runner, "verify_macos_binary")):
+                runner.package("macos")
+            archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
+            self.assertEqual([path.name for path in archives], ["Alloto_0.1.0_aarch64.app.tar.gz"])
+            self.assertEqual(archives[0].read_bytes(), b"archive")
+            self.assertFalse((archives[0].parent / "Alloto.app.tar.gz").exists())
+
     def test_wrong_or_fat_mach_o_is_rejected_before_the_d0_check(self):
         for reported in ("x86_64", "x86_64 arm64"):
             with self.subTest(reported=reported), patch.object(CHECKER_MODULE.subprocess, "check_output", return_value=reported):
@@ -311,6 +423,15 @@ class ToolingTextTests(unittest.TestCase):
         self.assertIn("python scripts/release/check-packaging-config.py", text)
         self.assertIn("--version =0.11.8", text)
         self.assertNotIn("cargo packager", text)
+
+    def test_workflow_verifies_each_matrix_payload_and_summarizes_configured_versus_observed(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(text.count("--verify-payload \"${{ matrix.target }}\""), 2)
+        self.assertIn('--github-summary "$GITHUB_STEP_SUMMARY"', text)
+        self.assertIn('--github-summary "$env:GITHUB_STEP_SUMMARY"', text)
+        self.assertIn("Verify and summarize updater payload (Unix)", text)
+        self.assertIn("Verify and summarize updater payload (Windows)", text)
+        self.assertNotIn("upload-artifact", text)
 
     def test_windows_packager_uses_the_single_path_resolver(self):
         text = (REPO_ROOT / "scripts" / "release" / "package-windows.ps1").read_text(encoding="utf-8")
