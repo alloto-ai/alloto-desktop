@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -1044,6 +1045,8 @@ class SyntheticGitTests(unittest.TestCase):
             ("http.followRedirects", "false"),
             ("http.proxy", ""),
             ("http.sslVerify", "true"),
+            ("http.emptyAuth", "false"),
+            ("http.proactiveAuth", "false"),
             ("credential.helper", ""),
             ("transfer.fsckObjects", "true"),
         ):
@@ -1254,6 +1257,111 @@ class SyntheticGitTests(unittest.TestCase):
                 with mock.patch.object(intake, constant, value):
                     with self.assertRaisesRegex(intake.PreflightError, "bound"):
                         self.verify(scratch, self.fixture, self.packages)
+
+
+@unittest.skipUnless(os.name == "posix", "requires a POSIX child shell")
+class BoundedRunGitTests(unittest.TestCase):
+    def setUp(self):
+        self._base = tempfile.TemporaryDirectory()
+        self.base = Path(self._base.name)
+        self.scratch = self.base / "scratch"
+        self.scratch.mkdir(mode=0o700)
+        intake.create_scratch_layout(self.scratch)
+        self.env = intake.git_environment(self.scratch, allowed_protocol="file")
+
+    def tearDown(self):
+        self._base.cleanup()
+
+    def script(self, name: str, body: str) -> Path:
+        path = self.base / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        os.chmod(path, 0o700)
+        return path
+
+    def run_child(
+        self,
+        script: Path,
+        *,
+        argv=(),
+        timeout: int = 10,
+        max_output: int = 1024,
+    ):
+        with mock.patch.object(intake, "GIT_BIN", script):
+            return intake.run_git(
+                list(argv),
+                cwd=self.scratch,
+                env=self.env,
+                label="synthetic git",
+                timeout=timeout,
+                max_output=max_output,
+            )
+
+    def assert_child_reaped(self, pidfile: Path) -> None:
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_output_overflow_is_detected_while_reading_and_child_is_reaped(self):
+        for stream, redirect in (("stdout", ""), ("stderr", " >&2")):
+            with self.subTest(stream=stream):
+                pidfile = self.base / f"{stream}.pid"
+                script = self.script(
+                    f"overflow-{stream}.sh",
+                    'echo $$ > "$1"\n'
+                    f"head -c 4096 /dev/zero | tr '\\0' x{redirect}\n"
+                    "exec sleep 30\n",
+                )
+                started = time.monotonic()
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "output exceeded its bound"
+                ):
+                    self.run_child(
+                        script,
+                        argv=[str(pidfile)],
+                        timeout=20,
+                        max_output=1024,
+                    )
+                self.assertLess(time.monotonic() - started, 5)
+                self.assert_child_reaped(pidfile)
+
+    def test_timeout_terminates_and_reaps_the_direct_child(self):
+        pidfile = self.base / "timeout.pid"
+        script = self.script(
+            "timeout.sh",
+            'echo $$ > "$1"\n'
+            "exec sleep 30\n",
+        )
+        started = time.monotonic()
+        with self.assertRaisesRegex(intake.PreflightError, "timed out"):
+            self.run_child(
+                script, argv=[str(pidfile)], timeout=1, max_output=4096
+            )
+        self.assertLess(time.monotonic() - started, 6)
+        self.assert_child_reaped(pidfile)
+
+    def test_failure_message_is_bounded_and_does_not_echo_captured_output(self):
+        script = self.script(
+            "failure.sh",
+            "printf 'TOKEN=do-not-log\\n' >&2\n"
+            "exit 7\n",
+        )
+        with self.assertRaises(intake.PreflightError) as caught:
+            self.run_child(script, max_output=4096)
+        message = str(caught.exception)
+        self.assertIn("failed (exit 7)", message)
+        self.assertNotIn("do-not-log", message)
+        self.assertLessEqual(len(message), 200)
+
+    def test_in_limit_output_is_returned_from_both_streams(self):
+        script = self.script(
+            "small.sh",
+            "printf 'out'\n"
+            "printf 'err' >&2\n",
+        )
+        result = self.run_child(script, max_output=1024)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"out")
+        self.assertEqual(result.stderr, b"err")
 
 
 class RunIntakeTests(unittest.TestCase):
@@ -1534,9 +1642,13 @@ class RefusalTests(unittest.TestCase):
             "redirects refused",
             "no proxy",
             "credential helper",
+            "http.emptyAuth=false",
+            "http.proactiveAuth=false",
             "SHA-1",
             "not independently pinned",
-            "streaming byte cap",
+            "terminated and reaped",
+            "not a cap on the fetch transport",
+            "oversized report",
             "removed after the run",
         ):
             self.assertTrue(
@@ -1544,7 +1656,8 @@ class RefusalTests(unittest.TestCase):
             )
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
-            intake.finish(report)
+            written = intake.finish(report)
+        self.assertTrue(written)
         document = json.loads(out.getvalue())
         self.assertEqual(document["check"], "git-source-intake")
         self.assertNotIn("Path", out.getvalue())
@@ -1560,12 +1673,69 @@ class RefusalTests(unittest.TestCase):
             mock.patch("sys.stdout", out),
             mock.patch.object(intake, "MAX_REPORT_BYTES", 256),
         ):
-            intake.finish(report)
+            written = intake.finish(report)
+        self.assertFalse(written)
         document = json.loads(out.getvalue())
         self.assertEqual(document["status"], "failed")
         self.assertIn("report exceeded", document["reason"])
         self.assertLessEqual(
             len(out.getvalue().encode("utf-8")), intake.MAX_REPORT_BYTES
+        )
+
+    def test_main_exits_nonzero_when_a_passed_report_overflows(self):
+        def fake_verify(
+            scratch,
+            *,
+            url,
+            rev,
+            packages,
+            approved_urls,
+            approved_revs,
+            allowed_protocol,
+            report,
+        ):
+            report["git"] = {
+                "url": url,
+                "commit": rev,
+                "tree": "b" * 40,
+                "count": len(packages),
+                "matched": len(packages),
+                "current": None,
+                "retained": False,
+                "packages": [],
+                "padding": "x" * 4096,
+            }
+            report["stage"] = "manifest"
+            return report["git"]
+
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw)
+            with (
+                mock.patch("sys.stdout", out),
+                mock.patch.object(intake, "TEMP_PARENT", parent),
+                mock.patch.object(intake, "MAX_REPORT_BYTES", 256),
+                mock.patch.object(
+                    intake, "verify_fixed_git_source", side_effect=fake_verify
+                ),
+            ):
+                code = intake.main(
+                    [],
+                    system="Darwin",
+                    machine="arm64",
+                    euid=501,
+                    environ=dict(GUARD_ENVIRON),
+                )
+            leftovers = list(parent.glob(intake.SCRATCH_PREFIX + "*"))
+        self.assertEqual(code, intake.EXIT_FAILED)
+        self.assertEqual(leftovers, [])
+        text = out.getvalue()
+        self.assertNotIn("Traceback", text)
+        document = json.loads(text)
+        self.assertEqual(document["status"], "failed")
+        self.assertIn("report exceeded", document["reason"])
+        self.assertEqual(
+            set(document), {"schema", "kind", "status", "reason"}
         )
 
 
@@ -1704,7 +1874,9 @@ class ScriptBoundaryTests(unittest.TestCase):
     def test_script_has_no_shell_candidate_or_unsafe_git_path(self):
         for forbidden in (
             "os.system",
-            "Popen",
+            "subprocess.run",
+            "capture_output=True",
+            "communicate(",
             "shell=True",
             "add_argument",
             "eval(",
@@ -1743,6 +1915,8 @@ class ScriptBoundaryTests(unittest.TestCase):
             "http.followRedirects=false",
             "http.proxy=",
             "http.sslVerify=true",
+            "http.emptyAuth=false",
+            "http.proactiveAuth=false",
             "credential.helper=",
             "transfer.fsckObjects=true",
             "GIT_CONFIG_GLOBAL",
@@ -1753,6 +1927,15 @@ class ScriptBoundaryTests(unittest.TestCase):
             "GIT_ASKPASS",
             "GIT_ALLOW_PROTOCOL",
             "APPROVED_GIT_SOURCE_REVS",
+            "Popen",
+            "selectors",
+            "terminate()",
+            "kill()",
+            "CHILD_REAP_TIMEOUT",
+            "output exceeded its bound",
+            "output could not be read",
+            "timed out",
+            "failed (exit",
             "--depth=1",
             "--no-tags",
             "--no-recurse-submodules",

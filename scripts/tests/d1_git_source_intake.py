@@ -18,9 +18,15 @@ For the exact reviewed public origin and commit the script:
 * creates a private ``0700`` scratch directory under the fixed Darwin temp
   parent, initialises a bare SHA-1 repository from an empty template and runs
   one shallow fetch of the pinned commit only: no tags, no submodules, no
-  redirects, no proxy, no credential helper or askpass prompt, no ambient
-  configuration and only the approved protocol.  Hooks are pointed at an empty
-  scratch directory and nothing is ever checked out;
+  redirects, no proxy, no credential helper or askpass prompt, HTTP empty and
+  proactive authentication disabled, no ambient configuration and only the
+  approved protocol.  Hooks are pointed at an empty scratch directory and
+  nothing is ever checked out;
+* runs every Git command as a bounded child: stdout and stderr are capped
+  while they are read, and the direct child is terminated and reaped on
+  overflow or timeout with a bounded error that never echoes captured output;
+  the command-output cap is distinct from the post-fetch accepted-store bounds
+  and is not a cap on the fetch transport itself;
 * rehashes the raw commit and root tree objects with Git's own SHA-1 object
   format and requires the commit to equal the reviewed pin, requires an empty
   ref namespace and a shallow boundary at that commit, bounds the accepted
@@ -47,11 +53,13 @@ import json
 import os
 import platform as platform_module
 import re
+import selectors
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import urllib.parse
 from datetime import datetime, timezone
@@ -106,9 +114,12 @@ SCRATCH_PREFIX = "alloto-git-source-intake-"
 # per-command subprocess wall-clock bound; the workflow's job timeout bounds
 # the whole run.  The byte/object bounds are enforced on the fetched store
 # before any manifest is read; the Python layer does not impose a streaming
-# byte cap on Git's HTTP transport itself.
+# byte cap on Git's HTTP transport itself.  Git child stdout/stderr are capped
+# while they are read by run_git(), which is a separate command-output bound.
 FETCH_TIMEOUT = 300
 GIT_TIMEOUT = 60
+CHILD_REAP_TIMEOUT = 5
+READ_CHUNK_BYTES = 64 * 1024
 MAX_FETCHED_BYTES = 256 * 1024 * 1024
 MAX_FETCHED_OBJECTS = 50000
 MAX_REPOSITORY_FILES = 4096
@@ -465,6 +476,36 @@ def git_environment(scratch: Path, *, allowed_protocol: str) -> dict[str, str]:
     }
 
 
+def _stop_child(process: subprocess.Popen) -> None:
+    """Terminate and reap the direct fixed child without reading its streams.
+
+    Only the direct Git process is signalled and reaped; this is not a
+    process-tree or transport-byte guarantee.
+    """
+    if process.poll() is None:
+        try:
+            process.terminate()
+        except OSError:
+            pass
+    try:
+        process.wait(timeout=CHILD_REAP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            process.kill()
+        except OSError:
+            pass
+        try:
+            process.wait(timeout=CHILD_REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass
+    for stream in (process.stdout, process.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def run_git(
     argv: list[str],
     *,
@@ -474,33 +515,78 @@ def run_git(
     timeout: int = GIT_TIMEOUT,
     max_output: int = MAX_GIT_OUTPUT,
 ) -> subprocess.CompletedProcess:
+    """Run the fixed Git binary with output caps enforced while reading.
+
+    stdout and stderr are read through a selector and each stream is bounded
+    to ``max_output`` bytes while it is being read; an overflow or timeout
+    terminates and reaps the direct child before raising a bounded error that
+    never echoes captured output.
+    """
     require(
         GIT_BIN.is_file() and os.access(str(GIT_BIN), os.X_OK),
         "the reviewed Git binary is missing",
     )
+    command = [str(GIT_BIN), *argv]
     try:
-        result = subprocess.run(
-            [str(GIT_BIN), *argv],
+        process = subprocess.Popen(
+            command,
             cwd=str(cwd),
             env=env,
-            capture_output=True,
-            check=False,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise PreflightError(f"{label} timed out") from exc
     except OSError as exc:
         raise PreflightError(f"{label} could not start: {type(exc).__name__}") from exc
-    require(
-        len(result.stdout) <= max_output and len(result.stderr) <= max_output,
-        f"{label} output exceeded its bound",
+    selector = selectors.DefaultSelector()
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + timeout
+    try:
+        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise PreflightError(f"{label} timed out")
+            for key, _ in selector.select(timeout=remaining):
+                name = key.data
+                try:
+                    chunk = os.read(key.fileobj.fileno(), READ_CHUNK_BYTES)
+                except InterruptedError:
+                    continue
+                except OSError as exc:
+                    raise PreflightError(
+                        f"{label} output could not be read"
+                    ) from exc
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    key.fileobj.close()
+                    continue
+                buffer = buffers[name]
+                if len(buffer) + len(chunk) > max_output:
+                    raise PreflightError(f"{label} output exceeded its bound")
+                buffer.extend(chunk)
+        remaining = deadline - time.monotonic()
+        try:
+            returncode = process.wait(timeout=max(remaining, 0.0))
+        except subprocess.TimeoutExpired as exc:
+            raise PreflightError(f"{label} timed out") from exc
+    except BaseException:
+        _stop_child(process)
+        raise
+    finally:
+        selector.close()
+        if process.poll() is None:
+            _stop_child(process)
+    if returncode != 0:
+        raise PreflightError(f"{label} failed (exit {returncode})")
+    return subprocess.CompletedProcess(
+        command,
+        returncode,
+        bytes(buffers["stdout"]),
+        bytes(buffers["stderr"]),
     )
-    if result.returncode != 0:
-        tail = result.stderr[-400:].decode("utf-8", "replace").strip()
-        raise PreflightError(
-            f"{label} failed (exit {result.returncode}): {tail}"
-        )
-    return result
 
 
 def git_isolation_config(scratch: Path) -> list[str]:
@@ -521,6 +607,10 @@ def git_isolation_config(scratch: Path) -> list[str]:
         "-c",
         "http.sslVerify=true",
         "-c",
+        "http.emptyAuth=false",
+        "-c",
+        "http.proactiveAuth=false",
+        "-c",
         "credential.helper=",
         "-c",
         "transfer.fsckObjects=true",
@@ -538,8 +628,7 @@ def init_scratch_repository(scratch: Path, *, env: dict[str, str]) -> Path:
     )
     run_git(
         [
-            "-c",
-            f"core.hooksPath={scratch / 'hooks'}",
+            *git_isolation_config(scratch),
             "-c",
             "init.defaultBranch=main",
             "init",
@@ -1590,14 +1679,22 @@ def new_report() -> dict:
             "hook, script, filter, submodule or asset execution",
             "one depth-1 fetch of only the pinned commit from the fixed HTTPS "
             "origin with redirects refused, no proxy, no credential helper or "
-            "askpass prompt, no tags, no submodules, no fallback origin and "
-            "only the approved transport protocol",
+            "askpass prompt, netrc/credential-store use disabled by the empty "
+            "environment and cleared helper, HTTP empty and proactive "
+            "authentication explicitly disabled (http.emptyAuth=false, "
+            "http.proactiveAuth=false), no tags, no submodules, no fallback "
+            "origin and only the approved transport protocol",
             "the per-command subprocess timeout and the workflow job timeout "
-            "bound wall-clock time; the 256 MiB object-store, 50000-object, "
-            "20000-entry tree and 256 KiB manifest bounds are enforced on the "
-            "accepted fetched store before manifest reads, and the Python layer "
-            "does not impose a streaming byte cap on Git's HTTP transport; "
-            "process-tree cleanup and cancellation on timeout are not proved",
+            "bound wall-clock time; each Git command's stdout and stderr are "
+            "capped while they are read and the direct child is terminated and "
+            "reaped on overflow or timeout with a bounded error that never "
+            "echoes captured output; that output cap is not a cap on the fetch "
+            "transport's pack download, and the 256 MiB object-store, 50000-"
+            "object, 20000-entry tree and 256 KiB manifest bounds are enforced "
+            "only on the accepted fetched store before manifest reads. "
+            "Process-tree cleanup and cancellation on timeout are not proved",
+            "an oversized report falls back to a bounded failed document and "
+            "the process exits nonzero even if verification otherwise passed",
             "the commit and root tree object IDs are rehashed from raw object "
             "bytes with Git's SHA-1 object format; the tree ID is recorded, not "
             "independently pinned by the #42 ledger",
@@ -1610,7 +1707,8 @@ def new_report() -> dict:
     }
 
 
-def write_report(report: dict) -> None:
+def write_report(report: dict) -> bool:
+    """Write the bounded report; return False when the fallback was used."""
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if len(text.encode("utf-8")) > MAX_REPORT_BYTES:
         text = (
@@ -1625,12 +1723,15 @@ def write_report(report: dict) -> None:
             )
             + "\n"
         )
+        print(text, end="")
+        return False
     print(text, end="")
+    return True
 
 
-def finish(report: dict) -> None:
+def finish(report: dict) -> bool:
     report["finished_at"] = timestamp()
-    write_report(report)
+    return write_report(report)
 
 
 def run_intake(report: dict) -> None:
@@ -1786,7 +1887,8 @@ def main(
         report["reason"] = detail[:MAX_FAILURE_MESSAGE]
         exit_code = EXIT_FAILED
     finally:
-        finish(report)
+        if not finish(report):
+            exit_code = EXIT_FAILED
     return exit_code
 
 

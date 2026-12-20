@@ -345,11 +345,14 @@ directories are pinned to the scratch root, and only the `https` transport
 protocol is allowed. `core.hooksPath` points at an empty scratch directory;
 there are no tags, no submodules, no checkout, no repo-controlled hook,
 filter, script or asset execution, no proxy, no credential helper or askpass
-prompt, no redirects (`http.followRedirects=false`), no fallback origin and no
-weaker TLS policy (`http.sslVerify=true`). The scratch repository must contain
-no refs, no `FETCH_HEAD`, no packed refs, no remote/url/hook config keys and
-only the empty-template object store layout (an empty legacy `branches`
-directory is tolerated).
+prompt, netrc/credential-store use is unavailable through the empty
+environment and cleared helper, HTTP empty and proactive authentication are
+explicitly disabled (`http.emptyAuth=false`, `http.proactiveAuth=false`), no
+redirects (`http.followRedirects=false`), no fallback origin and no weaker TLS
+policy (`http.sslVerify=true`). The scratch repository must contain no refs,
+no `FETCH_HEAD`, no packed refs, no remote/url/hook config keys and only the
+empty-template object store layout (an empty legacy `branches` directory is
+tolerated).
 
 The script rehashes the raw commit and root tree objects with Git's own SHA-1
 object format, requires the commit to equal the reviewed pin, and bounds the
@@ -362,13 +365,18 @@ and requires every one of the 18 ledger identities to match exactly one
 workspace manifest in the pinned commit tree. The tree ID is recorded, not
 independently pinned by the `#42` ledger. The 300-second fetch and 60-second
 plumbing subprocess timeouts bound each command's wall-clock time and the
-workflow's 30-minute job timeout bounds the run; process-tree cleanup and
-cancellation on timeout are not proved. The accepted-store bounds are enforced
-after the single fixed-origin shallow fetch and before any manifest is read;
-the Python layer does not impose a streaming byte cap on Git's HTTP transport.
-The private scratch repository is removed after the run and nothing is retained
-for a build or cache. The bounded report goes directly to the job log and no
-report file is written.
+workflow's 30-minute job timeout bounds the run. Each Git command's stdout and
+stderr are capped while they are read, and the direct child is terminated and
+reaped on overflow or timeout with a bounded error that never echoes captured
+output; that output cap is not a cap on the fetch transport's pack download.
+The accepted-store bounds are enforced only after the single fixed-origin
+shallow fetch and before any manifest is read; the Python layer does not impose
+a streaming byte cap on Git's HTTP transport, and process-tree cleanup and
+cancellation on timeout are not proved. An oversized report falls back to a
+bounded failed document and the process exits nonzero even if verification
+otherwise passed. The private scratch repository is removed after the run and
+nothing is retained for a build or cache. The bounded report goes directly to
+the job log and no report file is written.
 
 When manually dispatched, this slice is limited to verifying the fixed commit,
 its root tree and the 18 workspace package manifest identities; the 638
