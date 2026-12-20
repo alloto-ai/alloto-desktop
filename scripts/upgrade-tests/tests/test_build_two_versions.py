@@ -222,6 +222,42 @@ class BuildEvidenceValidationTests(unittest.TestCase):
         self.assertTrue(any("payload must be" in error for error in errors), errors)
 
 
+class BuildSideEvidenceValidationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
+
+    def _side(self, side: str) -> dict:
+        version = self.matrix[side]["version"]
+        requested_ref = self.matrix["old"]["ref"] if side == "old" else "b" * 64
+        return {
+            "schema": 1,
+            "kind": um.BUILD_SIDE_EVIDENCE_KIND,
+            "status": "built-not-installed",
+            "target": "macos-arm64",
+            "side": side,
+            "requested_ref": requested_ref,
+            "version": version,
+            "payload": um.payload_name("macos-arm64", version),
+            "payload_sha256": "1" * 64,
+            "payload_bytes": 1,
+            "installed": False,
+            "launched": False,
+            "upgraded": False,
+            "non_claims": ["not installed"],
+        }
+
+    def test_each_side_evidence_is_accepted(self) -> None:
+        self.assertEqual(um.validate_build_side_evidence(self._side("old"), self.matrix), [])
+        self.assertEqual(um.validate_build_side_evidence(self._side("new"), self.matrix), [])
+
+    def test_wrong_side_version_is_rejected(self) -> None:
+        side = self._side("new")
+        side["version"] = self.matrix["old"]["version"]
+        side["payload"] = um.payload_name("macos-arm64", side["version"])
+        errors = um.validate_build_side_evidence(side, self.matrix)
+        self.assertTrue(any("expected matrix.new.version" in error for error in errors), errors)
+
+
 class FakeBuildFlowTests(unittest.TestCase):
     def setUp(self) -> None:
         self.base = Path(tempfile.mkdtemp(prefix="alloto-upgrade-v-test-"))
@@ -302,21 +338,29 @@ PLIST
             "new": {"ref": "HEAD", "version": "0.1.1"},
         }
 
-    def test_fake_build_flow_writes_built_not_installed_evidence(self) -> None:
-        root = um.check_root(self.base / "alloto-upgrade-v-fake-build", local=True, create=True)
+    def test_fake_build_sides_pair_into_built_not_installed_evidence(self) -> None:
+        old_root = um.check_root(self.base / "alloto-upgrade-v-fake-old", local=True, create=True)
+        new_root = um.check_root(self.base / "alloto-upgrade-v-fake-new", local=True, create=True)
         with mock.patch.object(builder.um, "ensure_hosted"), mock.patch.object(builder.um, "check_runner_target"):
-            result = builder.build(self.matrix, "macos-arm64", root, None, repo=self.repo)
-        self.assertEqual(result["status"], "built-not-installed")
-        self.assertEqual(result["old"]["version"], "0.1.0")
-        self.assertEqual(result["new"]["version"], "0.1.1")
-        self.assertEqual(result["old"]["app_version_witness"], "CFBundleShortVersionString=0.1.0")
-        self.assertEqual(result["new"]["app_version_witness"], "CFBundleShortVersionString=0.1.1")
-        self.assertNotEqual(result["old"]["payload_sha256"], result["new"]["payload_sha256"])
-        self.assertFalse(result["installed"])
-        self.assertFalse(result["launched"])
-        self.assertFalse(result["upgraded"])
-        evidence = um.load_json(root / "build-evidence-macos-arm64.json")
-        self.assertEqual(um.validate_build_evidence(evidence, self.matrix), [])
+            old = builder.build_side(self.matrix, "macos-arm64", "old", old_root, None, repo=self.repo)
+            new = builder.build_side(self.matrix, "macos-arm64", "new", new_root, None, repo=self.repo)
+        self.assertEqual(old["side"], "old")
+        self.assertEqual(new["side"], "new")
+        self.assertEqual(old["version"], "0.1.0")
+        self.assertEqual(new["version"], "0.1.1")
+        self.assertEqual(old["app_version_witness"], "CFBundleShortVersionString=0.1.0")
+        self.assertEqual(new["app_version_witness"], "CFBundleShortVersionString=0.1.1")
+        self.assertNotEqual(old["payload_sha256"], new["payload_sha256"])
+        for side in (old, new):
+            self.assertFalse(side["installed"])
+            self.assertFalse(side["launched"])
+            self.assertFalse(side["upgraded"])
+            self.assertEqual(um.validate_build_side_evidence(side, self.matrix), [])
+        paired = builder.pair_build_evidence(old, new, self.matrix, "macos-arm64")
+        self.assertEqual(paired["status"], "built-not-installed")
+        self.assertEqual(um.validate_build_evidence(paired, self.matrix), [])
+        old_evidence = um.load_json(old_root / "build-evidence-macos-arm64-old.json")
+        self.assertEqual(um.validate_build_side_evidence(old_evidence, self.matrix), [])
 
 
 class BuildEnvTests(unittest.TestCase):

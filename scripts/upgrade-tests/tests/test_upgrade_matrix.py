@@ -58,13 +58,13 @@ class MatrixValidationTests(unittest.TestCase):
         errors = um.validate_matrix(broken)
         self.assertTrue(any("duplicate cell" in error for error in errors), errors)
 
-    def test_passed_without_evidence_is_rejected(self) -> None:
+    def test_passed_status_is_refused_even_with_url_and_version(self) -> None:
         broken = copy.deepcopy(self.matrix)
         broken["cells"][0]["status"] = "passed"
-        broken["cells"][0].pop("reason", None)
+        broken["cells"][0]["run_url"] = "https://github.com/alloto-ai/alloto-desktop/actions/runs/1"
+        broken["cells"][0]["startup_version"] = broken["new"]["version"]
         errors = um.validate_matrix(broken)
-        self.assertTrue(any("passed without a GitHub run_url" in error for error in errors), errors)
-        self.assertTrue(any("passed without a startup_version" in error for error in errors), errors)
+        self.assertTrue(any("cannot be 'passed'" in error for error in errors), errors)
 
     def test_blocked_without_reason_is_rejected(self) -> None:
         broken = copy.deepcopy(self.matrix)
@@ -215,19 +215,7 @@ class RecordAndRenderTests(unittest.TestCase):
         )
         self.assertEqual(cell["status"], "blocked")
 
-    def test_passed_requires_run_url_and_startup_version(self) -> None:
-        with self.assertRaises(um.HarnessError):
-            um.record(
-                self.matrix,
-                self.evidence,
-                target="macos-arm64",
-                mode="auto-update-restart",
-                status="passed",
-                reason=None,
-                run_url=None,
-                startup_version="0.1.1",
-                artifact_url=None,
-            )
+    def test_record_refuses_passed_even_with_url_and_matching_semver(self) -> None:
         with self.assertRaises(um.HarnessError):
             um.record(
                 self.matrix,
@@ -237,9 +225,10 @@ class RecordAndRenderTests(unittest.TestCase):
                 status="passed",
                 reason=None,
                 run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
-                startup_version=None,
+                startup_version=self.matrix["new"]["version"],
                 artifact_url=None,
             )
+        self.assertFalse(self.evidence.exists())
 
     def test_failed_requires_run_url(self) -> None:
         with self.assertRaises(um.HarnessError):
@@ -266,24 +255,29 @@ class RecordAndRenderTests(unittest.TestCase):
             artifact_url=None,
         )
 
-    def test_valid_passed_record_is_rendered_with_evidence(self) -> None:
-        url = "https://github.com/alloto-ai/alloto-desktop/actions/runs/123"
-        um.record(
-            self.matrix,
-            self.evidence,
-            target="macos-arm64",
-            mode="auto-update-restart",
-            status="passed",
-            reason=None,
-            run_url=url,
-            startup_version="0.1.1",
-            artifact_url=f"{url}/artifacts/1",
-        )
-        recorded = um.load_json(self.evidence)
-        markdown = um.render_markdown(self.matrix, recorded)
-        self.assertIn("passed", markdown)
-        self.assertIn("startup_version: 0.1.1", markdown)
-        self.assertIn(url, markdown)
+    def test_passed_is_never_rendered_and_evidence_rejects_it(self) -> None:
+        broken = copy.deepcopy(self.matrix)
+        broken["cells"][0]["status"] = "passed"
+        broken["cells"][0]["run_url"] = "https://github.com/alloto-ai/alloto-desktop/actions/runs/123"
+        broken["cells"][0]["startup_version"] = self.matrix["new"]["version"]
+        markdown = um.render_markdown(broken, None)
+        self.assertNotIn("passed", markdown)
+        self.assertIn("blocked (not verifiable)", markdown)
+
+        evidence = {
+            "schema": um.SCHEMA,
+            "kind": um.EVIDENCE_KIND,
+            "cells": {
+                "macos-arm64|auto-update-restart": {
+                    "status": "passed",
+                    "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/123",
+                    "startup_version": self.matrix["new"]["version"],
+                }
+            },
+            "builds": {},
+        }
+        errors = um.validate_evidence(evidence, self.matrix)
+        self.assertTrue(any("cannot be 'passed'" in error for error in errors), errors)
 
     def test_record_rejects_unknown_cell(self) -> None:
         with self.assertRaises(um.HarnessError):

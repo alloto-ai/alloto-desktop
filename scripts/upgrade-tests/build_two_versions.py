@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the pinned old version and the checked-out new version for V.
+"""Build one side (pinned old or checked-out new) of the V two-version pair.
 
 The tool only calls the repository's existing guarded packaging entry points
 (`scripts/release/package-macos.sh` / `package-windows.ps1`) on source snapshots
@@ -7,11 +7,20 @@ inside an explicit disposable root. It never installs, mounts, launches, or
 upgrades the produced packages, and it never touches a real client config,
 credential, keychain item, or production update source.
 
-On a GitHub-hosted runner it snapshots the pinned old commit and HEAD, injects
-distinct packaging versions into the copies only, builds one unsigned payload
-per version, and records filename, bytes, SHA-256, and (on macOS) the app
-bundle's version witness. The committed matrix is never edited: the result is a
-separate evidence file and a job summary.
+Old and new are built as two separate jobs on separate fresh hosted runners.
+This is required on Windows: the packaging validator reserves
+`%LOCALAPPDATA%\\.cargo-packager` and refuses a second native run in the same
+account. The workflow therefore splits the platform/version matrix with
+`target` + `side` labels and never builds both versions in one account, reuses
+a cache, or modifies the packaging script. Each job records one side's
+filename, bytes, and SHA-256; pairing is by the target + side labels, and one
+side alone is never a completed two-version build.
+
+On a GitHub-hosted runner it snapshots the requested commit (the pinned old
+commit or HEAD), injects the distinct packaging version into the copy only,
+builds one unsigned payload, and records filename, bytes, SHA-256, and (on
+macOS) the app bundle's version witness. The committed matrix is never edited:
+the result is a separate evidence file and a job summary.
 
 Installed upgrade behavior is not claimed. The build evidence status is
 `built-not-installed`; every installed-upgrade matrix cell stays blocked until
@@ -339,60 +348,44 @@ def build_plan_only(matrix: dict[str, Any], target_id: str | None, root: Path, s
     return plan
 
 
-def build(
+def build_side(
     matrix: dict[str, Any],
     target_id: str,
+    side: str,
     root: Path,
     summary: Path | None,
     *,
     repo: Path = REPO_ROOT,
 ) -> dict[str, Any]:
+    """Build one side of the pair on this job's fresh runner."""
+    if side not in ("old", "new"):
+        raise um.HarnessError(f"unknown build side: {side!r}")
     um.ensure_hosted()
     um.check_runner_target(target_id)
     require_clean_tree(repo)
-    old_commit = git_commit(repo, matrix["old"]["ref"])
-    new_commit = git_commit(repo, matrix["new"]["ref"])
-    if old_commit == new_commit:
-        raise um.HarnessError("old and new resolve to the same commit; distinct builds are impossible")
-    if matrix["old"]["version"] == matrix["new"]["version"]:
-        raise um.HarnessError("old and new versions are identical")
+    commit = git_commit(repo, matrix[side]["ref"])
+    version = matrix[side]["version"]
 
     work = root / "workspace"
     work.mkdir(mode=0o700)
     env = _build_env(work)
-    old = build_one(
+    built = build_one(
         repo,
         target_id,
-        matrix["old"]["version"],
-        commit=old_commit,
-        destination=work / "old-src",
+        version,
+        commit=commit,
+        destination=work / f"{side}-src",
         work=work,
         env=env,
     )
-    new = build_one(
-        repo,
-        target_id,
-        matrix["new"]["version"],
-        commit=new_commit,
-        destination=work / "new-src",
-        work=work,
-        env=env,
-    )
-    if old["payload"] == new["payload"]:
-        raise um.HarnessError("old and new payload names are identical")
-    if old["version"] == new["version"]:
-        raise um.HarnessError("old and new built versions are identical")
-    if old["payload_sha256"] == new["payload_sha256"]:
-        raise um.HarnessError("old and new payload bytes are identical; version injection did not take effect")
 
     result = {
         "schema": um.SCHEMA,
-        "kind": um.BUILD_EVIDENCE_KIND,
+        "kind": um.BUILD_SIDE_EVIDENCE_KIND,
         "status": "built-not-installed",
         "target": target_id,
-        "old": old,
-        "new": new,
-        "distinct_versions": True,
+        "side": side,
+        **built,
         "installed": False,
         "launched": False,
         "upgraded": False,
@@ -401,29 +394,90 @@ def build(
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "non_claims": [
             "The package was not installed, mounted, launched, or upgraded.",
+            "This is one side of a two-version build; the other version is built on a separate fresh hosted runner.",
             "No startup version was observed; app_version_witness is a bundle/config witness only.",
             "No real client config, credential, keychain item, or production endpoint was read or written.",
             "Installed-upgrade matrix cells remain blocked until U/I/J (and #17 for undo) land.",
         ],
     }
-    errors = um.validate_build_evidence(result, matrix)
+    errors = um.validate_build_side_evidence(result, matrix)
     if errors:
         raise um.HarnessError(um.summary_of(errors))
-    evidence_path = root / f"build-evidence-{target_id}.json"
+    evidence_path = root / f"build-evidence-{target_id}-{side}.json"
     um.write_json(evidence_path, result, mode=0o600)
+    sibling = "new" if side == "old" else "old"
     um.append_summary(
         summary,
-        f"### Two-version build evidence: {target_id}\n\n"
-        f"- status: **{result['status']}** (not an upgrade result)\n"
-        f"- old: `{old['version']}` @ `{old['requested_ref']}`, payload `{old['payload']}`, "
-        f"{old['payload_bytes']} bytes, sha256 `{old['payload_sha256']}`\n"
-        f"- new: `{new['version']}` @ `{new['requested_ref']}`, payload `{new['payload']}`, "
-        f"{new['payload_bytes']} bytes, sha256 `{new['payload_sha256']}`\n"
-        f"- version witness: old `{old['app_version_witness']}`, new `{new['app_version_witness']}`\n"
+        f"### Two-version build evidence: {target_id} ({side})\n\n"
+        f"- status: **{result['status']}** (one side only; not an upgrade result)\n"
+        f"- {side}: `{built['version']}` @ `{built['requested_ref']}`, payload `{built['payload']}`, "
+        f"{built['payload_bytes']} bytes, sha256 `{built['payload_sha256']}`\n"
+        f"- version witness: `{built['app_version_witness']}`\n"
+        f"- pair: the `{sibling}` side is built on a separate fresh hosted runner; one side alone is not a "
+        "completed two-version build\n"
         f"- evidence: `{evidence_path}`\n"
         "- not claimed: installed, launched, upgraded, rolled back, signed, notarized, uploaded, or published\n\n",
     )
     return result
+
+
+def pair_build_evidence(
+    old_side: dict[str, Any],
+    new_side: dict[str, Any],
+    matrix: dict[str, Any],
+    target_id: str,
+) -> dict[str, Any]:
+    """Combine the two labeled side records into the paired evidence contract.
+
+    This validates that each side is well formed and that the pair is genuinely
+    distinct. It never installs or launches anything.
+    """
+    for side_evidence, expected_side in ((old_side, "old"), (new_side, "new")):
+        if side_evidence.get("side") != expected_side:
+            raise um.HarnessError(f"pairing requires the {expected_side} side record")
+        errors = um.validate_build_side_evidence(side_evidence, matrix)
+        if errors:
+            raise um.HarnessError(um.summary_of(errors))
+    if old_side.get("target") != target_id or new_side.get("target") != target_id:
+        raise um.HarnessError("both side records must target the same target")
+    for field in ("requested_ref", "version", "payload", "payload_sha256"):
+        if old_side.get(field) == new_side.get(field):
+            raise um.HarnessError(f"old and new {field} must differ")
+
+    combined = {
+        "schema": um.SCHEMA,
+        "kind": um.BUILD_EVIDENCE_KIND,
+        "status": "built-not-installed",
+        "target": target_id,
+        "old": {
+            "requested_ref": old_side["requested_ref"],
+            "version": old_side["version"],
+            "payload": old_side["payload"],
+            "payload_sha256": old_side["payload_sha256"],
+            "payload_bytes": old_side["payload_bytes"],
+        },
+        "new": {
+            "requested_ref": new_side["requested_ref"],
+            "version": new_side["version"],
+            "payload": new_side["payload"],
+            "payload_sha256": new_side["payload_sha256"],
+            "payload_bytes": new_side["payload_bytes"],
+        },
+        "distinct_versions": old_side["version"] != new_side["version"],
+        "installed": False,
+        "launched": False,
+        "upgraded": False,
+        "non_claims": [
+            "The package was not installed, mounted, launched, or upgraded.",
+            "No startup version was observed; app_version_witness is a bundle/config witness only.",
+            "No real client config, credential, keychain item, or production endpoint was read or written.",
+            "Installed-upgrade matrix cells remain blocked until U/I/J (and #17 for undo) land.",
+        ],
+    }
+    errors = um.validate_build_evidence(combined, matrix)
+    if errors:
+        raise um.HarnessError(um.summary_of(errors))
+    return combined
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -431,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
     parser.add_argument("--target", required=True, choices=tuple(um.EXPECTED_TARGETS))
     parser.add_argument("--root", required=True)
+    parser.add_argument("--side", choices=("old", "new"), help="build only this side; required unless --plan-only")
     parser.add_argument("--github-summary", type=Path)
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--local", action="store_true", help="only valid with --plan-only; never acceptance evidence")
@@ -444,8 +499,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.local:
             raise um.HarnessError("--local is only valid with --plan-only")
+        if not args.side:
+            raise um.HarnessError("--side old|new is required; each side must run on its own fresh hosted runner")
         root = um.check_root(args.root, local=False, create=True)
-        build(matrix, args.target, root, args.github_summary)
+        build_side(matrix, args.target, args.side, root, args.github_summary)
         return 0
     except um.HarnessError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

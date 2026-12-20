@@ -16,7 +16,10 @@ local, explicitly non-evidence mode), refuses symlinks, and never writes client
 config, credentials, or a real user path.
 
 Installed upgrade cells stay `blocked` until U/I/J (and #17 for undo) land.
-A build or a synthetic fixture is never rendered as a product pass.
+A build or a synthetic fixture is never rendered as a product pass. Because no
+run in this slice can observe a real installed upgrade, a `passed` result is
+refused everywhere (schema, recorder, and render): an arbitrary GitHub URL or a
+matching semver is not acceptance evidence.
 """
 
 from __future__ import annotations
@@ -41,7 +44,14 @@ SCHEMA = 1
 MATRIX_KIND = "alloto-desktop-upgrade-matrix"
 EVIDENCE_KIND = "alloto-upgrade-evidence"
 BUILD_EVIDENCE_KIND = "alloto-upgrade-build-evidence"
+BUILD_SIDE_EVIDENCE_KIND = "alloto-upgrade-build-side-evidence"
 PLAN_KIND = "alloto-upgrade-build-plan"
+
+# This slice can build payloads and prepare synthesized fixtures, but it cannot
+# install, launch, or upgrade a package, so it cannot observe a real installed
+# upgrade. Until U/I/J (#17 for undo) land, a `passed` result is always a
+# placeholder and is refused by the schema, the recorder, and the renderer.
+INSTALLED_UPGRADE_VERIFIABLE = False
 
 VALID_STATUSES = {"blocked", "pending", "failed", "passed"}
 VALID_BUILD_STATUSES = {"pending", "blocked", "failed", "planned-not-built", "built-not-installed"}
@@ -206,6 +216,16 @@ def _require_string(value: Any, where: str, errors: list[str]) -> str:
     return value
 
 
+def _passed_refusal(where: str) -> list[str]:
+    """A `passed` cell is never acceptance evidence in this slice."""
+    if INSTALLED_UPGRADE_VERIFIABLE:
+        return []
+    return [
+        f"{where} cannot be 'passed': installed upgrade is not verifiable in this slice, so even a "
+        "GitHub run URL and a matching semver are not acceptance evidence; keep it blocked"
+    ]
+
+
 def _validate_failure_modes(root: dict[str, Any], errors: list[str]) -> None:
     modes = root.get("failure_modes")
     if not isinstance(modes, list) or len(modes) != len(EXPECTED_FAILURE_MODES):
@@ -236,10 +256,12 @@ def _validate_failure_modes(root: dict[str, Any], errors: list[str]) -> None:
             if not isinstance(mode.get("run_url"), str) or not mode["run_url"].startswith("https://github.com/"):
                 errors.append(f"matrix.failure_modes[{mode_id}] failed without a GitHub run_url")
         if status == "passed":
-            if not isinstance(mode.get("run_url"), str) or not mode["run_url"].startswith("https://github.com/"):
-                errors.append(f"matrix.failure_modes[{mode_id}] passed without a GitHub run_url")
-            if not isinstance(mode.get("startup_version"), str) or not SEMVER.fullmatch(mode["startup_version"]):
-                errors.append(f"matrix.failure_modes[{mode_id}] passed without a startup_version")
+            errors.extend(_passed_refusal(f"matrix.failure_modes[{mode_id}]"))
+            if INSTALLED_UPGRADE_VERIFIABLE:
+                if not isinstance(mode.get("run_url"), str) or not mode["run_url"].startswith("https://github.com/"):
+                    errors.append(f"matrix.failure_modes[{mode_id}] passed without a GitHub run_url")
+                if not isinstance(mode.get("startup_version"), str) or not SEMVER.fullmatch(mode["startup_version"]):
+                    errors.append(f"matrix.failure_modes[{mode_id}] passed without a startup_version")
     missing = sorted(set(EXPECTED_FAILURE_MODES) - seen)
     if missing:
         errors.append(f"missing failure modes: {missing}")
@@ -356,10 +378,12 @@ def validate_matrix(matrix: Any) -> list[str]:
             if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
                 errors.append(f"matrix.cells[{target_id}|{mode_id}] failed without a GitHub run_url")
         if status == "passed":
-            if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a GitHub run_url")
-            if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
-                errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a startup_version")
+            errors.extend(_passed_refusal(f"matrix.cells[{target_id}|{mode_id}]"))
+            if INSTALLED_UPGRADE_VERIFIABLE:
+                if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
+                    errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a GitHub run_url")
+                if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
+                    errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a startup_version")
     expected_cells = {(target, mode) for target in EXPECTED_TARGETS for mode in EXPECTED_MODES}
     for target, mode in sorted(expected_cells - seen_cells):
         errors.append(f"missing cell: {target}|{mode}")
@@ -414,10 +438,12 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
             if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
                 errors.append(f"evidence.cells[{key}] failed without a GitHub run_url")
         if status == "passed":
-            if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                errors.append(f"evidence.cells[{key}] passed without a GitHub run_url")
-            if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
-                errors.append(f"evidence.cells[{key}] passed without a startup_version")
+            errors.extend(_passed_refusal(f"evidence.cells[{key}]"))
+            if INSTALLED_UPGRADE_VERIFIABLE:
+                if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
+                    errors.append(f"evidence.cells[{key}] passed without a GitHub run_url")
+                if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
+                    errors.append(f"evidence.cells[{key}] passed without a startup_version")
     builds = _require_mapping(root.get("builds", {}), "evidence.builds", errors)
     for target, raw in builds.items():
         if target not in EXPECTED_TARGETS:
@@ -492,6 +518,61 @@ def validate_build_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
     return errors
 
 
+def validate_build_side_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
+    """Validate one side (old or new) of a two-version build.
+
+    Old and new are built on separate fresh hosted runners, so each job can only
+    prove its own side. Pairing is by the target + side labels.
+    """
+    errors: list[str] = []
+    root = _require_mapping(evidence, "build_side_evidence", errors)
+    if not root:
+        return errors
+    if root.get("schema") != SCHEMA:
+        errors.append(f"build_side_evidence.schema must be {SCHEMA}")
+    if root.get("kind") != BUILD_SIDE_EVIDENCE_KIND:
+        errors.append(f"build_side_evidence.kind must be {BUILD_SIDE_EVIDENCE_KIND!r}")
+    target = _require_string(root.get("target"), "build_side_evidence.target", errors)
+    if target and target not in EXPECTED_TARGETS:
+        errors.append(f"build_side_evidence.target is unknown: {target!r}")
+    side = _require_string(root.get("side"), "build_side_evidence.side", errors)
+    if side and side not in ("old", "new"):
+        errors.append(f"build_side_evidence.side must be 'old' or 'new', got {side!r}")
+    if root.get("status") != "built-not-installed":
+        errors.append("build_side_evidence.status must be 'built-not-installed'")
+    for field in ("installed", "launched", "upgraded"):
+        if root.get(field) is not False:
+            errors.append(f"build_side_evidence.{field} must be false")
+    requested_ref = _require_string(root.get("requested_ref"), "build_side_evidence.requested_ref", errors)
+    if requested_ref and not FULL_SHA.fullmatch(requested_ref):
+        errors.append("build_side_evidence.requested_ref must be a 40- or 64-hex commit")
+    version = _require_string(root.get("version"), "build_side_evidence.version", errors)
+    if version and not SEMVER.fullmatch(version):
+        errors.append("build_side_evidence.version must be semver")
+    if side in ("old", "new") and version:
+        expected_version = matrix[side]["version"]
+        if version != expected_version:
+            errors.append(
+                f"build_side_evidence.version is {version!r}, expected matrix.{side}.version {expected_version!r}"
+            )
+    if side == "old" and requested_ref and requested_ref != matrix["old"]["ref"]:
+        errors.append("build_side_evidence.requested_ref must match the pinned matrix.old.ref")
+    digest = root.get("payload_sha256")
+    if isinstance(digest, str) and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        errors.append("build_side_evidence.payload_sha256 must be 64 lowercase hex")
+    if not isinstance(root.get("payload_bytes"), int) or root.get("payload_bytes", 0) <= 0:
+        errors.append("build_side_evidence.payload_bytes must be positive")
+    payload = _require_string(root.get("payload"), "build_side_evidence.payload", errors)
+    if target and version and payload:
+        expected_payload = payload_name(target, version)
+        if payload != expected_payload:
+            errors.append(f"build_side_evidence.payload must be {expected_payload!r}")
+    if not isinstance(root.get("non_claims"), list) or not root["non_claims"]:
+        errors.append("build_side_evidence.non_claims must be a non-empty list")
+    errors.extend(find_secret_markers(root, "build_side_evidence"))
+    return errors
+
+
 def summary_of(errors: list[str]) -> str:
     return "\n".join(f"FAIL  {error}" for error in errors)
 
@@ -510,6 +591,13 @@ def run_url_from_env(env: dict[str, str] | None = None) -> str | None:
 
 def md_escape(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ")
+
+
+def _display_status(status: str) -> str:
+    """Never render a placeholder `passed` result as a pass in this slice."""
+    if status == "passed" and not INSTALLED_UPGRADE_VERIFIABLE:
+        return "blocked (not verifiable)"
+    return status
 
 
 def render_markdown(
@@ -556,7 +644,7 @@ def render_markdown(
                 for cell in matrix["cells"]
                 if cell["target"] == target["id"] and cell["mode"] == mode["id"]
             )
-            row.append(status)
+            row.append(_display_status(status))
         lines.append("| " + " | ".join(row) + " |")
     lines.extend(["", "#### Build evidence", ""])
     if evidence_builds:
@@ -623,7 +711,7 @@ def render_markdown(
                 extra += f" run: {result['run_url']}"
             if result.get("startup_version"):
                 extra += f" startup_version: {result['startup_version']}"
-            lines.append(f"- `{target['id']}|{mode['id']}`: **{status}** — {reason}{extra}")
+            lines.append(f"- `{target['id']}|{mode['id']}`: **{_display_status(status)}** — {reason}{extra}")
     lines.extend(["", "</details>", ""])
     lines.extend(
         [
@@ -936,6 +1024,11 @@ def record(
 ) -> dict[str, Any]:
     if status not in VALID_STATUSES:
         raise HarnessError(f"invalid status: {status!r}")
+    if status == "passed" and not INSTALLED_UPGRADE_VERIFIABLE:
+        raise HarnessError(
+            "status 'passed' is refused: installed upgrade cannot be verified in this slice, so even a "
+            "GitHub --run-url and a matching semver are not acceptance evidence. Record 'blocked' with a reason."
+        )
     key = cell_key(target, mode)
     valid_keys = {
         cell_key(cell["target"], cell["mode"])

@@ -77,6 +77,29 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("build_two_versions.py", self.text)
         self.assertIn("--github-summary", self.text)
 
+    def test_build_matrix_splits_old_and_new_onto_fresh_rows(self) -> None:
+        build_block = self.text.split("  build:", 1)[1]
+        self.assertIn("side: old", build_block)
+        self.assertIn("side: new", build_block)
+        self.assertIn('--side "$UPGRADE_SIDE"', build_block)
+        self.assertIn('--side "$env:UPGRADE_SIDE"', build_block)
+        for target in ("macos-arm64", "macos-x64", "windows-x64", "windows-arm64"):
+            self.assertEqual(build_block.count(f"target: {target}"), 2, target)
+        self.assertNotIn("Build the pinned old and checked-out new versions", self.text)
+
+    def test_always_run_build_summary_is_gated_on_build_outcome(self) -> None:
+        build_block = self.text.split("  build:", 1)[1]
+        self.assertIn("steps.build-unix.outcome", build_block)
+        self.assertIn("steps.build-windows.outcome", build_block)
+        self.assertIn("Build did not complete", build_block)
+        self.assertIn("no payload is claimed as built", build_block)
+
+    def test_always_run_prepare_summary_is_gated_on_prepare_outcome(self) -> None:
+        prepare_block = self.text.split("  prepare:", 1)[1].split("  build:", 1)[0]
+        self.assertIn("steps.prepare-unix.outcome", prepare_block)
+        self.assertIn("steps.prepare-windows.outcome", prepare_block)
+        self.assertIn("Preparation did not complete", prepare_block)
+
 
 if __name__ == "__main__":
     unittest.main()

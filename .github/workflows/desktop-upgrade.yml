@@ -22,8 +22,14 @@
 #     caches; no real client config, credential, keychain item, or production
 #     update source is read or written.
 #
-# The build job is opt-in because it compiles two unsigned packages per target.
-# A build digest is not upgrade evidence.
+# The build job is opt-in because it compiles one unsigned package per
+# target/version job. The platform/version matrix is split with target + side
+# labels so old and new build on separate fresh hosted runners: on Windows the
+# packaging validator reserves %LOCALAPPDATA%\.cargo-packager and refuses a
+# second native run in the same account. This workflow never builds both
+# versions in one account, reuses a cache, or modifies the packaging script.
+# Evidence is paired by the target + side labels; one side alone is not a
+# two-version build. A build digest is not upgrade evidence.
 
 name: desktop-upgrade
 
@@ -105,6 +111,7 @@ jobs:
           python-version: '3.12'
 
       - name: Prepare synthesized baseline and build plan (Unix)
+        id: prepare-unix
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -118,6 +125,7 @@ jobs:
             --github-summary "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare synthesized baseline and build plan (Windows)
+        id: prepare-windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
@@ -131,48 +139,77 @@ jobs:
             --github-summary "$env:GITHUB_STEP_SUMMARY"
           if ($LASTEXITCODE -ne 0) { throw 'upgrade baseline preparation failed' }
 
-      - name: Record that no upgrade was attempted (Unix)
+      - name: Record the preparation outcome (Unix)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare-unix.outcome }}
         run: |
           {
             echo ""
-            echo "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only."
+            if [ "$PREPARE_OUTCOME" = "success" ]; then
+              echo "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only."
+            else
+              echo "Preparation did not complete: no synthesized baseline or witness is claimed as written."
+            fi
             echo "No package was installed, launched, or upgraded and no real client config was read."
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Record that no upgrade was attempted (Windows)
+      - name: Record the preparation outcome (Windows)
         if: always() && runner.os == 'Windows'
         shell: pwsh
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare-windows.outcome }}
         run: |
-          $lines = @(
-            "",
-            "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only.",
-            "No package was installed, launched, or upgraded and no real client config was read.",
-            ""
-          )
+          $lines = @("")
+          if ($env:PREPARE_OUTCOME -eq 'success') {
+            $lines += "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only."
+          } else {
+            $lines += "Preparation did not complete: no synthesized baseline or witness is claimed as written."
+          }
+          $lines += "No package was installed, launched, or upgraded and no real client config was read."
+          $lines += ""
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
   build:
-    name: build two versions (${{ matrix.id }})
+    name: build (${{ matrix.target }} ${{ matrix.side }})
     if: ${{ inputs.build_two_versions }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - id: macos-arm64
+          - target: macos-arm64
+            side: old
             os: macos-15
-          - id: macos-x64
+          - target: macos-arm64
+            side: new
+            os: macos-15
+          - target: macos-x64
+            side: old
             os: macos-15-intel
-          - id: windows-x64
+          - target: macos-x64
+            side: new
+            os: macos-15-intel
+          - target: windows-x64
+            side: old
             os: windows-2022
-          - id: windows-arm64
+          - target: windows-x64
+            side: new
+            os: windows-2022
+          - target: windows-arm64
+            side: old
+            os: windows-11-arm
+          - target: windows-arm64
+            side: new
             os: windows-11-arm
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     permissions:
       contents: read
+    env:
+      UPGRADE_TARGET: ${{ matrix.target }}
+      UPGRADE_SIDE: ${{ matrix.side }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -262,54 +299,70 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'cargo install cargo-packager failed' }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:CARGO_HOME 'bin')
 
-      - name: Build the pinned old and checked-out new versions (Unix)
+      - name: Build one side of the pair (Unix)
+        id: build-unix
         if: runner.os != 'Windows'
         shell: bash
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
-          UPGRADE_TARGET: ${{ matrix.id }}
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/alloto-upgrade-v-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UPGRADE_TARGET"
+          root="$RUNNER_TEMP/alloto-upgrade-v-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UPGRADE_TARGET-$UPGRADE_SIDE"
           python3 scripts/upgrade-tests/build_two_versions.py \
             --target "$UPGRADE_TARGET" \
+            --side "$UPGRADE_SIDE" \
             --root "$root" \
             --github-summary "$GITHUB_STEP_SUMMARY"
 
-      - name: Build the pinned old and checked-out new versions (Windows)
+      - name: Build one side of the pair (Windows)
+        id: build-windows
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
-          UPGRADE_TARGET: ${{ matrix.id }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $root = Join-Path $env:RUNNER_TEMP "alloto-upgrade-v-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:UPGRADE_TARGET"
+          $root = Join-Path $env:RUNNER_TEMP "alloto-upgrade-v-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:UPGRADE_TARGET-$env:UPGRADE_SIDE"
           python scripts/upgrade-tests/build_two_versions.py `
             --target "$env:UPGRADE_TARGET" `
+            --side "$env:UPGRADE_SIDE" `
             --root "$root" `
             --github-summary "$env:GITHUB_STEP_SUMMARY"
           if ($LASTEXITCODE -ne 0) { throw 'two-version build failed' }
 
-      - name: Record that nothing was installed or upgraded (Unix)
+      - name: Record the build outcome (Unix)
         if: always() && runner.os != 'Windows'
         shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build-unix.outcome }}
         run: |
           {
             echo ""
-            echo "This job built two unsigned payload names only. It did not install, mount, launch, or upgrade either one."
-            echo "A payload digest is build evidence, not upgrade evidence; installed-upgrade cells stay blocked."
+            if [ "$BUILD_OUTCOME" = "success" ]; then
+              echo "Built one unsigned payload for $UPGRADE_TARGET ($UPGRADE_SIDE) on this fresh runner only."
+              echo "The sibling side runs in a separate fresh hosted job; pairing is by target + side labels."
+            else
+              echo "Build did not complete for $UPGRADE_TARGET ($UPGRADE_SIDE); no payload is claimed as built."
+            fi
+            echo "Nothing was installed, mounted, launched, or upgraded; a payload digest is build evidence, not upgrade evidence."
+            echo "Installed-upgrade cells stay blocked."
             echo ""
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Record that nothing was installed or upgraded (Windows)
+      - name: Record the build outcome (Windows)
         if: always() && runner.os == 'Windows'
         shell: pwsh
+        env:
+          BUILD_OUTCOME: ${{ steps.build-windows.outcome }}
         run: |
-          $lines = @(
-            "",
-            "This job built two unsigned payload names only. It did not install, mount, launch, or upgrade either one.",
-            "A payload digest is build evidence, not upgrade evidence; installed-upgrade cells stay blocked.",
-            ""
-          )
+          $lines = @("")
+          if ($env:BUILD_OUTCOME -eq 'success') {
+            $lines += "Built one unsigned payload for $env:UPGRADE_TARGET ($env:UPGRADE_SIDE) on this fresh runner only."
+            $lines += "The sibling side runs in a separate fresh hosted job; pairing is by target + side labels."
+          } else {
+            $lines += "Build did not complete for $env:UPGRADE_TARGET ($env:UPGRADE_SIDE); no payload is claimed as built."
+          }
+          $lines += "Nothing was installed, mounted, launched, or upgraded; a payload digest is build evidence, not upgrade evidence."
+          $lines += "Installed-upgrade cells stay blocked."
+          $lines += ""
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

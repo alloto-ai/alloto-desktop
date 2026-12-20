@@ -33,7 +33,8 @@ scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、�
 - 合成 Key 是每次随机生成的 `alloto-synthetic-not-a-key-…`，只保存在 0600 临时文件里，证据只记录 SHA-256。
 - 测试签名是 HMAC-SHA256 测试见证，明确标为 `not-updater-ed25519`；不是更新器 Ed25519 签名，也不证明更新包真实性。
 - 构建只调用仓库已有的 `scripts/release/package-macos.sh` / `package-windows.ps1`，不改打包脚本。源快照和版本注入只发生在临时副本里。
-- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 从不执行。
+- 旧版与新版**分别**在独立的、全新的托管 runner 上构建（矩阵按 target + side 标注）。这是必须的：Windows 打包校验器会保留 `%LOCALAPPDATA%\.cargo-packager`，同一账户里第二次原生构建会被拒绝。本切片绝不在同一账户里连续构建两版，也不复用或清理真实缓存。
+- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 从不执行。证据按 target + side 配对，单独一侧不算完成两版构建。
 - workflow 只有 `workflow_dispatch`、`permissions: contents: read`、无 `secrets`、无 `environment`、无 artifact 上传、无 Release/R2/DNS。它拒绝 PR head ref 和 `pull_request` 事件。
 
 ## 本地检查（不构建、不安装、不联网）
@@ -70,14 +71,14 @@ python3 scripts/upgrade-tests/upgrade_matrix.py render --local
 
 1. `harness`（ubuntu-24.04）跑矩阵校验、离线回归和结果表渲染。
 2. `prepare`（四个免费标准镜像）各准备一套合成基线，证明脚本在每个目标 OS 上能运行，并把摘要写进 job summary。
-3. 只有当 `build_two_versions = true` 时，`build` 才在四个镜像上分别：
-   - 从固定旧提交和 `HEAD` 生成源快照；
-   - 只在临时副本里把版本注入为 `0.1.0` / `0.1.1`（含 `Cargo.lock` 的本地包和两个 `Packager.toml`）；
+3. 只有当 `build_two_versions = true` 时，`build` 才按 `target × side` 分成 8 个独立 job（每个都在全新托管 runner 上），每个 job 只：
+   - 从固定旧提交或 `HEAD` 生成源快照；
+   - 只在临时副本里把版本注入为该侧的 `0.1.0` / `0.1.1`（含 `Cargo.lock` 的本地包和两个 `Packager.toml`）；
    - 调用现有打包入口生成未签名载荷；
    - 记录载荷名、字节数、SHA-256，以及 macOS app bundle 的版本见证；
-   - 状态写 `built-not-installed`。不安装、不启动、不升级。
+   - 状态写 `built-not-installed`，只算该侧；不安装、不启动、不升级。旧/新两侧按 target + side 标注配对，单侧不是完整的两版构建。
 
-构建需要网络拉取锁定的依赖和打包工具；不使用 secrets、生产更新源或生产凭据。`CARGO_HOME` 放在 `RUNNER_TEMP`，应用状态变量指向临时根；Windows/cargo-packager 自己的工具缓存仍可能落在一次性 runner 账户的已知目录，这属于工具缓存，不是用户数据。
+构建需要网络拉取锁定的依赖和打包工具；不使用 secrets、生产更新源或生产凭据。`CARGO_HOME` 放在 `RUNNER_TEMP`，应用状态变量指向临时根。Windows 打包校验器会在该 job 的 runner 账户里保留 `%LOCALAPPDATA%\.cargo-packager`，所以两版必须分到两个全新 job；本 workflow 不改打包脚本、不复用也不清理该缓存。若构建失败，always-run 的 job summary 只写“未完成、不声称已构建”，不会声称构建成功。
 
 ## 结果记录
 
@@ -96,7 +97,7 @@ python3 scripts/upgrade-tests/upgrade_matrix.py render \
   --github-summary "$GITHUB_STEP_SUMMARY"
 ```
 
-`passed` 必须同时有 GitHub `--run-url` 和实际启动的 `--startup-version`；缺一个就拒绝。`blocked`/`pending`/`failed` 必须有原因。这样合成 fixture、构建摘要或 mock 不会被记成产品通过。
+`blocked`/`pending`/`failed` 必须有原因；`failed` 还要有 GitHub `--run-url`。`passed` 在本切片被**完全拒绝**：这里没有任何路径能真正安装、启动并升级产品包，所以即使给出任意 GitHub `--run-url` 和与新版匹配的 semver，也不是验收证据。录制器、矩阵/证据校验和渲染都会把它当成 `blocked`，格子保持未通过。这样合成 fixture、构建摘要或 mock 不会被记成产品通过。
 
 ## 当前未验项
 
