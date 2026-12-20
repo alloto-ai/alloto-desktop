@@ -50,6 +50,8 @@ impl Wire<'_> {
 pub struct Snapshot {
     pub raw: Option<Vec<u8>>,
     pub hash: Option<ContentHash>,
+    /// Object identity of the exact inode whose bytes were read.
+    pub identity: Option<super::fsops::ObjectIdentity>,
     pub style: TextStyle,
     pub text: String,
 }
@@ -61,6 +63,9 @@ pub struct PlannedWrite {
     /// Exact bytes the adapter parsed before planning. The executor commits
     /// only if the file still hashes to this value.
     pub expected: Option<ContentHash>,
+    /// Object identity captured with those bytes; checked before and after a
+    /// displacement.
+    pub expected_identity: Option<super::fsops::ObjectIdentity>,
     pub input: Option<Vec<u8>>,
     /// Sensitive credential content (Codex's new `auth.json`). The executor
     /// stages it and records an inode identity instead of ever hashing the
@@ -102,6 +107,7 @@ impl Plan {
             bytes,
             private,
             expected: snapshot.hash,
+            expected_identity: snapshot.identity,
             input: snapshot.raw.clone(),
             opaque: false,
             format,
@@ -116,6 +122,7 @@ impl Plan {
             bytes,
             private,
             expected: None,
+            expected_identity: None,
             input: None,
             opaque: true,
             format: ManagedFormat::None,
@@ -459,8 +466,8 @@ fn managed(path: &str, value: &str) -> ManagedField {
 }
 
 pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issue> {
-    match super::fsops::read_optional(path)? {
-        Some(bytes) => {
+    match super::fsops::read_optional_with_identity(path)? {
+        Some((bytes, identity)) => {
             let (style, _) = TextStyle::detect(&bytes);
             // Reject invalid UTF-8 instead of silently replacing bytes.
             let text = String::from_utf8(bytes_without_bom(&bytes).to_vec()).map_err(|_| {
@@ -472,6 +479,7 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
             })?;
             Ok(Snapshot {
                 hash: Some(super::fsops::hash_bytes(&bytes)),
+                identity: Some(identity),
                 raw: Some(bytes),
                 style,
                 text,
@@ -480,6 +488,7 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
         None => Ok(Snapshot {
             raw: None,
             hash: None,
+            identity: None,
             style: TextStyle {
                 bom: false,
                 newline: super::text::Newline::Lf,

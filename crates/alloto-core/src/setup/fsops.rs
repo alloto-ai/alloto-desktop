@@ -1,8 +1,17 @@
 //! Filesystem primitives used by the setup executor.
 //!
-//! Client writes use same-directory, no-replace renames. Displaced files stay
-//! named because a client may still write to the old inode through an open
-//! handle. Codex's `auth.json` is moved and checked by metadata only.
+//! Client writes use same-directory, no-replace renames. The parent chain is
+//! reopened from the filesystem root with no-follow directory descriptors and
+//! every move is descriptor-relative, so a swapped parent path cannot redirect
+//! a staged publish or a retained sibling. Displaced files stay named because
+//! a client may still write to the old inode through an open handle. Codex's
+//! `auth.json` is moved and checked by metadata only.
+//!
+//! New stages are created owner-only through the pinned parent; an inherited
+//! ACL is stripped before any key-bearing bytes are written. Records persist
+//! the source, stage and backup object identities plus the parent chain, and a
+//! legacy record without that proof is recovery-only rather than being trusted
+//! through a path or a hash alone.
 //!
 //! A retained sibling can contain credentials and edits saved later through an
 //! editor's open handle. Retention is therefore refused unless the existing
@@ -20,6 +29,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::types::{ErrorCode, Issue};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::os::fd::{AsRawFd, OwnedFd};
+
 #[cfg(windows)]
 mod private_win32;
 
@@ -33,8 +45,13 @@ mod macos_acl {
 
     unsafe extern "C" {
         pub fn acl_get_fd_np(fd: RawFd, acl_type: i32) -> AclT;
+        pub fn acl_set_fd_np(fd: RawFd, acl: AclT, acl_type: i32) -> i32;
+        pub fn acl_init(count: i32) -> AclT;
+        pub fn acl_get_entry(acl: AclT, entry_id: i32, entry: *mut AclT) -> i32;
         pub fn acl_free(obj: *mut c_void) -> i32;
     }
+
+    pub const ACL_FIRST_ENTRY: i32 = 0;
 }
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -77,7 +94,123 @@ pub fn hash_bytes(bytes: &[u8]) -> ContentHash {
     ContentHash(hasher.finalize().into())
 }
 
+/// Stable identity of one filesystem object. It deliberately excludes size and
+/// timestamps: a stage's bytes change after its identity is recorded, while the
+/// inode that will be renamed into place does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObjectIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+impl ObjectIdentity {
+    pub fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "device": self.device,
+            "inode": self.inode,
+        })
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            device: value.get("device")?.as_u64()?,
+            inode: value.get("inode")?.as_u64()?,
+        })
+    }
+}
+
+/// One directory in the pinned parent chain from the filesystem root to a
+/// client file's immediate parent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectoryIdentity {
+    pub path: String,
+    pub device: u64,
+    pub inode: u64,
+}
+
+pub fn object_identity(path: &Path) -> Result<ObjectIdentity, Issue> {
+    let identity = identity(path)?;
+    Ok(ObjectIdentity {
+        device: identity.device,
+        inode: identity.inode,
+    })
+}
+
+pub fn object_identity_matches(path: &Path, expected: ObjectIdentity) -> Result<bool, Issue> {
+    if !path.try_exists().map_err(|error| Issue::io(path, &error))? {
+        return Ok(false);
+    }
+    match object_identity(path) {
+        Ok(current) => Ok(current == expected),
+        Err(issue) => Err(issue),
+    }
+}
+
+pub fn capture_parent_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        Ok(PinnedParent::open(parent)?.chain)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
+/// Remove exactly the recorded object, through a pinned parent. A path that now
+/// names another inode is left untouched and reported for recovery.
+pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result<bool, Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        check_path(path)?;
+        let parent_path = path
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        PinnedParent::open(parent_path)?.unlink_if_object(name, expected)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (path, expected);
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
+pub fn verify_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        if chain.is_empty() {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        let current = PinnedParent::open(Path::new(&chain[chain.len() - 1].path))?;
+        if current.chain == chain {
+            Ok(())
+        } else {
+            Err(Issue::code(ErrorCode::RecoveryRequired))
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = chain;
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
 pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
+    Ok(read_optional_with_identity(path)?.map(|(bytes, _)| bytes))
+}
+
+/// Read a file through a no-follow descriptor and capture the object identity
+/// of the exact inode whose bytes were returned.
+pub fn read_optional_with_identity(
+    path: &Path,
+) -> Result<Option<(Vec<u8>, ObjectIdentity)>, Issue> {
     check_path(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -100,10 +233,17 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
     if !metadata.is_file() || super::paths::is_link(&metadata) || !single_link(&file, &metadata) {
         return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
     }
+    let identity = identity_platform(path, &metadata)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| Issue::io(path, &error))?;
-    Ok(Some(bytes))
+    Ok(Some((
+        bytes,
+        ObjectIdentity {
+            device: identity.device,
+            inode: identity.inode,
+        },
+    )))
 }
 
 fn check_path(path: &Path) -> Result<(), Issue> {
@@ -285,90 +425,144 @@ pub struct StagedWrite {
     pub bytes: Vec<u8>,
     pub private: bool,
     pub expected: Option<ContentHash>,
+    /// Object identity captured from the exact source inode read by the
+    /// adapter. A hash alone cannot prove the same object was displaced.
+    pub expected_identity: Option<ObjectIdentity>,
 }
 
 pub struct StagedFile {
     pub temp: PathBuf,
-    pub identity: FileIdentity,
+    /// Stable identity of the stage inode, recorded before any secret bytes
+    /// are written into it.
+    pub object: ObjectIdentity,
+    /// Full identity after the bytes were written; used for opaque writes.
+    pub file_identity: Option<FileIdentity>,
+    /// Hash of the bytes actually written into the stage, if known.
+    pub hash: Option<ContentHash>,
+    parent: PinnedParent,
+    name: std::ffi::OsString,
+    private: bool,
+    final_mode: u32,
+}
+
+impl StagedFile {
+    pub fn parent_chain(&self) -> &[DirectoryIdentity] {
+        self.parent.chain()
+    }
+
+    pub fn written_identity(&self) -> Result<FileIdentity, Issue> {
+        self.file_identity.ok_or_else(|| {
+            Issue::code(ErrorCode::RecoveryRequired).at_path(self.temp.display().to_string())
+        })
+    }
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
         // Successful commits rename the stage away. Any other path must not
         // leave credential-bearing bytes behind; only remove the exact inode
-        // Alloto staged.
-        if matches!(identity(&self.temp), Ok(current) if current == self.identity) {
-            let _ = fs::remove_file(&self.temp);
-        }
+        // Alloto staged, through the pinned parent descriptor.
+        let _ = self.parent.unlink_if_object(&self.name, self.object);
     }
 }
 
-struct StagedTemp {
-    path: PathBuf,
-    identity: FileIdentity,
-}
-
-/// Stage sensitive bytes in the target directory before the journal begins.
-/// The staged inode is the one that will appear at the destination, so its
-/// identity can be recorded without ever reading the destination later.
-pub fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<StagedFile, Issue> {
-    let staged = stage_new(path, bytes, private)?;
-    Ok(StagedFile {
-        temp: staged.path,
-        identity: staged.identity,
-    })
-}
-
-fn stage_new(path: &Path, bytes: &[u8], private: bool) -> Result<StagedTemp, Issue> {
+/// Stage an empty, owner-only file in the target directory. Its identity is
+/// durable before any key-bearing bytes are written into it.
+pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
     check_path(path)?;
-    let parent = path
+    let parent_path = path
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
-    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    fs::create_dir_all(parent_path).map_err(|error| Issue::io(parent_path, &error))?;
+    let parent = PinnedParent::open(parent_path)?;
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "alloto".to_owned());
-    let temp = parent.join(format!(
-        ".alloto-stage-{}-{counter}-{file_name}",
-        std::process::id()
-    ));
-    write_new(&temp, path, bytes, private)?;
-    match identity(&temp) {
-        Ok(identity) => Ok(StagedTemp {
-            path: temp,
-            identity,
-        }),
-        Err(mut issue) => {
-            // The stage was just created with `create_new`; a failure to read
-            // its identity must not leave key-bearing bytes behind.
-            if fs::remove_file(&temp).is_err() && temp.exists() {
-                issue
-                    .message
-                    .push_str(" A staged copy could not be removed and needs review.");
-                issue.path = Some(temp.display().to_string());
+    let final_mode = desired_mode(path, private);
+    for _ in 0..32 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = std::ffi::OsString::from(format!(
+            ".alloto-stage-{}-{counter}-{file_name}",
+            std::process::id()
+        ));
+        match parent.create(&name, 0o600) {
+            Ok((_, object)) => {
+                return Ok(StagedFile {
+                    temp: parent_path.join(&name),
+                    object,
+                    file_identity: None,
+                    hash: None,
+                    parent,
+                    name,
+                    private,
+                    final_mode,
+                });
             }
-            Err(issue)
+            Err(issue) if issue.code == ErrorCode::Conflict => continue,
+            Err(issue) => return Err(issue),
         }
     }
+    Err(Issue::new(
+        ErrorCode::FileBusy,
+        "A staged file name could not be reserved.",
+    )
+    .at_path(path.display().to_string()))
+}
+
+/// Write the actual bytes into an already journaled empty stage. The stage
+/// object identity is checked first, so a swapped path is never written.
+pub fn fill_staged(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
+    let mut file = staged.parent.open_existing(&staged.name)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| Issue::io(&staged.temp, &error))?;
+    let current = object_identity_from_metadata(&metadata);
+    if current != staged.object {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The staged file identity changed before its bytes were written.",
+        )
+        .at_path(staged.temp.display().to_string()));
+    }
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| Issue::io(&staged.temp, &error))?;
+    if !staged.private {
+        staged
+            .parent
+            .set_mode(&file, staged.final_mode)
+            .map_err(|error| Issue::io(&staged.temp, &error))?;
+    }
+    let metadata = file
+        .metadata()
+        .map_err(|error| Issue::io(&staged.temp, &error))?;
+    staged.file_identity = Some(identity_from_metadata(&metadata));
+    staged.hash = Some(hash_bytes(bytes));
+    Ok(())
+}
+
+/// Stage sensitive bytes. The journaled transaction uses [`stage_empty`] and
+/// [`fill_staged`] separately so the stage identity exists before secrets do.
+pub fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<StagedFile, Issue> {
+    let mut staged = stage_empty(path, private)?;
+    fill_staged(&mut staged, bytes)?;
+    Ok(staged)
 }
 
 /// Remove a staged file only while it is still the inode Alloto created. A
 /// mismatched or unreadable path is left untouched and reported, so user
 /// content is never deleted.
-fn discard_staged(staged: &StagedTemp, mut issue: Issue) -> Issue {
-    let removed = match identity(&staged.path) {
-        Ok(current) if current == staged.identity => fs::remove_file(&staged.path).is_ok(),
-        Ok(_) => false,
-        Err(_) if !staged.path.exists() => true,
-        Err(_) => false,
-    };
+fn discard_staged(staged: &StagedFile, mut issue: Issue) -> Issue {
+    let removed = staged
+        .parent
+        .unlink_if_object(&staged.name, staged.object)
+        .is_ok();
     if !removed {
         issue
             .message
             .push_str(" A staged copy could not be removed and needs review.");
-        issue.path = Some(staged.path.display().to_string());
+        issue.path = Some(staged.temp.display().to_string());
     }
     issue
 }
@@ -376,13 +570,30 @@ fn discard_staged(staged: &StagedTemp, mut issue: Issue) -> Issue {
 /// Commit a staged file only when the destination is still absent. Used for
 /// the API-key `auth.json` Alloto creates after moving official auth aside.
 pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
-    let cleanup = StagedTemp {
-        path: staged.temp.clone(),
-        identity: staged.identity,
-    };
-    if path.exists() {
+    let to_parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if to_parent_path != staged.parent.path() {
         return Err(discard_staged(
-            &cleanup,
+            staged,
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged file and its destination are not in the same directory.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    if staged
+        .parent
+        .object_identity(to_name)
+        .map_err(|issue| discard_staged(staged, issue))?
+        .is_some()
+    {
+        return Err(discard_staged(
+            staged,
             Issue::new(
                 ErrorCode::Conflict,
                 "The destination appeared while Alloto staged the new file.",
@@ -390,13 +601,349 @@ pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
             .at_path(path.display().to_string()),
         ));
     }
-    if let Err(issue) = rename_noclobber(&staged.temp, path) {
-        return Err(discard_staged(&cleanup, issue));
+    if let Err(issue) = staged
+        .parent
+        .rename_noclobber_to(&staged.name, &staged.parent, to_name)
+    {
+        return Err(discard_staged(staged, issue));
     }
-    if let Some(parent) = path.parent() {
-        sync_parent(parent);
+    match staged.parent.object_identity(to_name) {
+        Ok(Some(current)) if current == staged.object => {}
+        Ok(_) => {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged credential did not keep its object identity.",
+            )
+            .at_path(path.display().to_string()));
+        }
+        Err(issue) => return Err(issue),
     }
+    if let Some(expected) = staged.hash
+        && file_hash(path)? != Some(expected)
+    {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The staged bytes changed before the file became visible.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    sync_parent(to_parent_path);
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Debug)]
+struct PinnedParent {
+    dir: OwnedFd,
+    path: PathBuf,
+    chain: Vec<DirectoryIdentity>,
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[derive(Debug)]
+struct PinnedParent {
+    path: PathBuf,
+    chain: Vec<DirectoryIdentity>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+impl PinnedParent {
+    fn open(path: &Path) -> Result<Self, Issue> {
+        use rustix::fs::{FileType, Mode, OFlags};
+        use std::path::Component;
+
+        if !path.is_absolute() {
+            return Err(Issue::code(ErrorCode::UnsafePath));
+        }
+        let relative = path
+            .strip_prefix("/")
+            .map_err(|_| Issue::code(ErrorCode::UnsafePath))?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(Issue::code(ErrorCode::UnsafePath));
+        }
+        let root = rustix::fs::open("/", OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+            .map_err(|error| io_issue(path, error))?;
+        let root_stat = rustix::fs::fstat(&root).map_err(|error| io_issue(path, error))?;
+        let mut chain = vec![DirectoryIdentity {
+            path: "/".to_owned(),
+            device: root_stat.st_dev as u64,
+            inode: root_stat.st_ino,
+        }];
+        let mut dir = root;
+        let mut current = PathBuf::from("/");
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                unreachable!()
+            };
+            let next = rustix::fs::openat(
+                &dir,
+                name,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|error| io_issue(path, error))?;
+            let stat = rustix::fs::fstat(&next).map_err(|error| io_issue(path, error))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+                return Err(Issue::code(ErrorCode::UnsafePath));
+            }
+            current.push(name);
+            chain.push(DirectoryIdentity {
+                path: current.display().to_string(),
+                device: stat.st_dev as u64,
+                inode: stat.st_ino,
+            });
+            dir = next;
+        }
+        Ok(Self {
+            dir,
+            path: path.to_path_buf(),
+            chain,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn chain(&self) -> &[DirectoryIdentity] {
+        &self.chain
+    }
+
+    fn create(&self, name: &std::ffi::OsStr, mode: u32) -> Result<(File, ObjectIdentity), Issue> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(mode as u16),
+        )
+        .map_err(|error| {
+            if error == rustix::io::Errno::EXIST {
+                Issue::code(ErrorCode::Conflict)
+            } else {
+                io_issue(&self.path.join(name), error)
+            }
+        })?;
+        let file = File::from(fd);
+        let metadata = file
+            .metadata()
+            .map_err(|error| Issue::io(&self.path.join(name), &error))?;
+        use std::os::unix::fs::MetadataExt;
+        let euid = unsafe { libc::geteuid() } as u32;
+        let private = metadata.is_file()
+            && metadata.uid() == euid
+            && metadata.mode() & 0o077 == 0
+            && metadata.nlink() == 1;
+        #[cfg(target_os = "macos")]
+        let acl_clear = private && clear_inherited_acl(file.as_raw_fd());
+        #[cfg(target_os = "linux")]
+        let acl_clear = private && native_acl_is_clear(file.as_raw_fd());
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let acl_clear = private;
+        if !acl_clear {
+            let _ = rustix::fs::unlinkat(&self.dir, name, rustix::fs::AtFlags::empty());
+            return Err(Issue::new(
+                ErrorCode::UnsafePath,
+                "A new private file could not be created owner-only without an inherited ACL.",
+            )
+            .at_path(self.path.join(name).display().to_string()));
+        }
+        Ok((
+            file,
+            ObjectIdentity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+        ))
+    }
+
+    fn open_existing(&self, name: &std::ffi::OsStr) -> Result<File, Issue> {
+        use rustix::fs::{Mode, OFlags};
+        let fd = rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|error| io_issue(&self.path.join(name), error))?;
+        Ok(File::from(fd))
+    }
+
+    fn set_mode(&self, file: &File, mode: u32) -> std::io::Result<()> {
+        use rustix::fs::Mode;
+        rustix::fs::fchmod(file, Mode::from_bits_truncate(mode as u16))
+            .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
+    }
+
+    fn object_identity(&self, name: &std::ffi::OsStr) -> Result<Option<ObjectIdentity>, Issue> {
+        use rustix::fs::{AtFlags, FileType};
+        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(Issue::code(ErrorCode::UnsafePath));
+                }
+                Ok(Some(ObjectIdentity {
+                    device: stat.st_dev as u64,
+                    inode: stat.st_ino,
+                }))
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
+            Err(error) => Err(io_issue(&self.path.join(name), error)),
+        }
+    }
+
+    fn unlink_if_object(
+        &self,
+        name: &std::ffi::OsStr,
+        expected: ObjectIdentity,
+    ) -> Result<bool, Issue> {
+        match self.object_identity(name)? {
+            Some(current) if current == expected => {
+                rustix::fs::unlinkat(&self.dir, name, rustix::fs::AtFlags::empty())
+                    .map_err(|error| io_issue(&self.path.join(name), error))?;
+                Ok(true)
+            }
+            Some(_) => Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "A staged path no longer names the inode Alloto created; it was left in place.",
+            )
+            .at_path(self.path.join(name).display().to_string())),
+            None => Ok(false),
+        }
+    }
+
+    fn rename_noclobber_to(
+        &self,
+        from: &std::ffi::OsStr,
+        to_parent: &PinnedParent,
+        to: &std::ffi::OsStr,
+    ) -> Result<(), Issue> {
+        rustix::fs::renameat_with(
+            &self.dir,
+            from,
+            &to_parent.dir,
+            to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .map_err(|error| rename_issue(&to_parent.path.join(to), error))
+    }
+
+    fn rename_replace_to(
+        &self,
+        from: &std::ffi::OsStr,
+        to_parent: &PinnedParent,
+        to: &std::ffi::OsStr,
+    ) -> Result<(), Issue> {
+        rustix::fs::renameat(&self.dir, from, &to_parent.dir, to)
+            .map_err(|error| rename_issue(&to_parent.path.join(to), error))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+impl PinnedParent {
+    fn open(path: &Path) -> Result<Self, Issue> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            chain: Vec::new(),
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn chain(&self) -> &[DirectoryIdentity] {
+        &self.chain
+    }
+
+    fn create(&self, _name: &std::ffi::OsStr, _mode: u32) -> Result<(File, ObjectIdentity), Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn open_existing(&self, _name: &std::ffi::OsStr) -> Result<File, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn set_mode(&self, _file: &File, _mode: u32) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "private staged writes are not supported on this platform",
+        ))
+    }
+
+    fn object_identity(&self, _name: &std::ffi::OsStr) -> Result<Option<ObjectIdentity>, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn unlink_if_object(
+        &self,
+        _name: &std::ffi::OsStr,
+        _expected: ObjectIdentity,
+    ) -> Result<bool, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn rename_noclobber_to(
+        &self,
+        _from: &std::ffi::OsStr,
+        _to_parent: &PinnedParent,
+        _to: &std::ffi::OsStr,
+    ) -> Result<(), Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn rename_replace_to(
+        &self,
+        _from: &std::ffi::OsStr,
+        _to_parent: &PinnedParent,
+        _to: &std::ffi::OsStr,
+    ) -> Result<(), Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn object_identity_from_metadata(metadata: &fs::Metadata) -> ObjectIdentity {
+    use std::os::unix::fs::MetadataExt;
+    ObjectIdentity {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn object_identity_from_metadata(_metadata: &fs::Metadata) -> ObjectIdentity {
+    ObjectIdentity {
+        device: 0,
+        inode: 0,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn io_issue(path: &Path, error: rustix::io::Errno) -> Issue {
+    let raw = error.raw_os_error();
+    if raw == libc::ELOOP || raw == libc::ENOTDIR {
+        return Issue::new(
+            ErrorCode::UnsafePath,
+            "A link or non-directory is not allowed in a client path.",
+        )
+        .at_path(path.display().to_string());
+    }
+    Issue::io(path, &std::io::Error::from_raw_os_error(raw))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn rename_issue(path: &Path, error: rustix::io::Errno) -> Issue {
+    let raw = error.raw_os_error();
+    let code = if raw == libc::EEXIST || raw == libc::ENOTEMPTY {
+        ErrorCode::Conflict
+    } else {
+        ErrorCode::UnsupportedReplace
+    };
+    Issue::new(code, error.to_string()).at_path(path.display().to_string())
 }
 
 pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Issue> {
@@ -475,16 +1022,43 @@ fn open_pinned(path: &Path, directory: bool) -> std::io::Result<File> {
 #[cfg(target_os = "macos")]
 fn native_acl_is_clear(fd: std::os::fd::RawFd) -> bool {
     // macOS exposes ACLs only through the extended (NFSv4-style) type. A
-    // missing ACL is reported as NULL/ENOENT; any other result means an ACL is
-    // present or could not be inspected, so it is not provably clear.
+    // missing ACL is reported as NULL/ENOENT; an ACL with no entries grants
+    // nothing and is as safe as absent. Any entry is a refusal.
+    acl_is_empty_or_missing(fd)
+}
+
+/// A newly created file may inherit an ACL from its parent directory. Strip it
+/// before any key-bearing bytes are written; an empty ACL is accepted.
+#[cfg(target_os = "macos")]
+fn clear_inherited_acl(fd: std::os::fd::RawFd) -> bool {
+    if acl_is_empty_or_missing(fd) {
+        return true;
+    }
+    let empty = unsafe { macos_acl::acl_init(0) };
+    if empty.is_null() {
+        return false;
+    }
+    let result = unsafe { macos_acl::acl_set_fd_np(fd, empty, macos_acl::ACL_TYPE_EXTENDED) };
+    unsafe {
+        macos_acl::acl_free(empty);
+    }
+    result == 0 && acl_is_empty_or_missing(fd)
+}
+
+#[cfg(target_os = "macos")]
+fn acl_is_empty_or_missing(fd: std::os::fd::RawFd) -> bool {
     let acl = unsafe { macos_acl::acl_get_fd_np(fd, macos_acl::ACL_TYPE_EXTENDED) };
     if acl.is_null() {
         return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
     }
+    let mut entry: macos_acl::AclT = std::ptr::null_mut();
+    let first = unsafe { macos_acl::acl_get_entry(acl, macos_acl::ACL_FIRST_ENTRY, &mut entry) };
+    let error = std::io::Error::last_os_error();
     unsafe {
         macos_acl::acl_free(acl);
     }
-    false
+    // An empty ACL reports EINVAL for its first entry; a real entry returns 0.
+    first != 0 && error.raw_os_error() == Some(libc::EINVAL)
 }
 
 #[cfg(target_os = "linux")]
@@ -514,28 +1088,88 @@ fn retention_refused(path: &Path) -> Issue {
 /// `displaced` is the transaction's reserved sibling for the old file.
 /// `None` for the expected hash requires the target to remain absent.
 pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> {
-    let path = &write.path;
-    if file_hash(path)? != write.expected {
+    // Refuse before staging whenever possible, so a failed preflight cannot
+    // leave key-bearing bytes in the client directory.
+    if file_hash(&write.path)? != write.expected {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The file changed after Alloto read it.",
         )
-        .at_path(path.display().to_string()));
+        .at_path(write.path.display().to_string()));
     }
-    // Check before staging so a refusal cannot leave a secret-bearing temp file
-    // in the client directory. Every displaced config is validated, whether or
-    // not Alloto's replacement bytes are marked private.
+    if let Some(expected) = write.expected_identity
+        && !object_identity_matches(&write.path, expected)?
+    {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file object changed after Alloto read it; nothing was changed.",
+        )
+        .at_path(write.path.display().to_string()));
+    }
     if write.expected.is_some() {
-        ensure_retention_eligible(path)?;
+        ensure_retention_eligible(&write.path)?;
+    }
+    let mut staged = stage_empty(&write.path, write.private)?;
+    fill_staged(&mut staged, &write.bytes)?;
+    write_atomic_prepared(write, &staged, displaced)
+}
+
+/// Place an already journaled stage without overwriting a concurrent save at
+/// the live path. The captured source object identity, not only its hash, is
+/// checked before and after the displacement.
+pub fn write_atomic_prepared(
+    write: &StagedWrite,
+    staged: &StagedFile,
+    displaced: &Path,
+) -> Result<(), Issue> {
+    let path = &write.path;
+    if staged.parent.path() != path.parent().unwrap_or_else(|| Path::new("")) {
+        return Err(discard_staged(
+            staged,
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged file is not beside its destination.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    if file_hash(path)? != write.expected {
+        return Err(discard_staged(
+            staged,
+            Issue::new(
+                ErrorCode::Conflict,
+                "The file changed after Alloto read it.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    if let Some(expected) = write.expected_identity
+        && !object_identity_matches(path, expected)?
+    {
+        return Err(discard_staged(
+            staged,
+            Issue::new(
+                ErrorCode::Conflict,
+                "The file was replaced after Alloto read it; nothing was changed.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    // Check before publishing so a refusal cannot leave a secret-bearing temp
+    // file in the client directory. Every displaced config is validated,
+    // whether or not Alloto's replacement bytes are marked private.
+    if write.expected.is_some()
+        && let Err(issue) = ensure_retention_eligible(path)
+    {
+        return Err(discard_staged(staged, issue));
     }
 
-    let staged = stage_new(path, &write.bytes, write.private)?;
     let result = (|| {
         if let Some(expected) = write.expected {
-            displace_verified(path, displaced, expected)?;
+            displace_verified(path, displaced, expected, write.expected_identity)?;
         }
         // No-replace also protects a new file created after the displacement.
-        archive_noclobber(&staged.path, path).map_err(|mut issue| {
+        commit_staged(staged, path).map_err(|mut issue| {
             if write.expected.is_some() {
                 issue
                     .message
@@ -545,10 +1179,20 @@ pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> 
             issue
         })
     })();
-    result.map_err(|issue| discard_staged(&staged, issue))
+    result.map_err(|issue| discard_staged(staged, issue))
 }
 
+#[cfg(test)]
 pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> Result<(), Issue> {
+    preserve_owned_verified(path, displaced, expected, None)
+}
+
+pub fn preserve_owned_verified(
+    path: &Path,
+    displaced: &Path,
+    expected: ContentHash,
+    expected_identity: Option<ObjectIdentity>,
+) -> Result<(), Issue> {
     if file_hash(path)? != Some(expected) {
         return Err(Issue::new(
             ErrorCode::Conflict,
@@ -557,10 +1201,25 @@ pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> R
         .at_path(path.display().to_string()));
     }
     ensure_retention_eligible(path)?;
-    displace_verified(path, displaced, expected)
+    displace_verified(path, displaced, expected, expected_identity)
 }
 
-fn displace_verified(path: &Path, displaced: &Path, expected: ContentHash) -> Result<(), Issue> {
+fn displace_verified(
+    path: &Path,
+    displaced: &Path,
+    expected: ContentHash,
+    expected_identity: Option<ObjectIdentity>,
+) -> Result<(), Issue> {
+    let captured = object_identity(path)?;
+    if let Some(expected) = expected_identity
+        && captured != expected
+    {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file object changed after Alloto captured it; nothing was moved.",
+        )
+        .at_path(path.display().to_string()));
+    }
     archive_noclobber(path, displaced)?;
     let moved = match file_hash(displaced) {
         Ok(hash) => hash,
@@ -572,7 +1231,10 @@ fn displace_verified(path: &Path, displaced: &Path, expected: ContentHash) -> Re
             .at_path(displaced.display().to_string()));
         }
     };
-    if moved != Some(expected) {
+    let moved_identity = object_identity(displaced).ok();
+    if moved != Some(expected)
+        || expected_identity.is_some_and(|expected| moved_identity != Some(expected))
+    {
         // An external save landed after preflight. Put exactly those bytes
         // back when the name is still free; never overwrite anything.
         let restored = archive_noclobber(displaced, path).is_ok();
@@ -601,7 +1263,8 @@ pub fn replace_locked_state(
     bytes: &[u8],
     expected: Option<ContentHash>,
 ) -> Result<(), Issue> {
-    let staged = stage_new(path, bytes, true)?;
+    let mut staged = stage_empty(path, true)?;
+    fill_staged(&mut staged, bytes)?;
     let current = match file_hash(path) {
         Ok(current) => current,
         Err(issue) => return Err(discard_staged(&staged, issue)),
@@ -612,12 +1275,35 @@ pub fn replace_locked_state(
             Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
         ));
     }
-    if let Err(error) = fs::rename(&staged.path, path) {
-        return Err(discard_staged(&staged, Issue::io(path, &error)));
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if parent_path != staged.parent.path() {
+        return Err(discard_staged(
+            &staged,
+            Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
+        ));
     }
-    if let Some(parent) = path.parent() {
-        sync_parent(parent);
+    if let Err(issue) = staged
+        .parent
+        .rename_replace_to(&staged.name, &staged.parent, name)
+    {
+        return Err(discard_staged(&staged, issue));
     }
+    if staged
+        .hash
+        .is_some_and(|hash| file_hash(path).ok().flatten() != Some(hash))
+    {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The internal state bytes changed before they became visible.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    sync_parent(parent_path);
     Ok(())
 }
 
@@ -636,37 +1322,13 @@ fn desired_mode(target: &Path, private: bool) -> u32 {
 
 fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<(), Issue> {
     check_path(path)?;
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(desired_mode(target, private))
-            .open(path)
-            .map_err(|error| Issue::io(path, &error))?
-    };
-    #[cfg(windows)]
-    let mut file = {
-        let _ = (target, private);
-        // Even ordinary config baselines/replacements can contain secrets.
-        private_win32::create(path)?
-    };
-    #[cfg(not(any(unix, windows)))]
-    let mut file: File = return Err(Issue::code(ErrorCode::UnsupportedReplace));
-    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let mut issue = Issue::io(path, &error);
-        // The file did not exist before this `create_new`; remove the partial
-        // stage rather than leaving secret bytes behind.
-        if fs::remove_file(path).is_err() && path.exists() {
-            issue
-                .message
-                .push_str(" A staged copy could not be removed and needs review.");
-        }
-        return Err(issue);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
     }
-    Ok(())
+    // `stage_bytes` creates the file owner-only and only then writes the
+    // key-bearing bytes. The final rename refuses to replace an existing name.
+    let staged = stage_bytes(path, bytes, private)?;
+    commit_staged(&staged, path)
 }
 
 fn sync_parent(parent: &Path) {
@@ -755,6 +1417,25 @@ pub fn restore_opaque(target: &Path, backup: &Path, expected: FileIdentity) -> R
 pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
     check_path(from)?;
     check_path(to)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let from_parent = from
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let to_parent = to
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let from_name = from
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let to_name = to
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let from_pinned = PinnedParent::open(from_parent)?;
+        let to_pinned = PinnedParent::open(to_parent)?;
+        from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name)?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     rename_noclobber(from, to)?;
     for parent in [from.parent(), to.parent()].into_iter().flatten() {
         sync_parent(parent);
@@ -764,57 +1445,28 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
 
 /// Rename without replacing an existing destination. This is the only move
 /// used for Codex's opaque auth file: the source inode is preserved and no
-/// bytes are read or copied.
-#[cfg(target_os = "macos")]
+/// bytes are read or copied. On Unix the parents are opened as pinned
+/// descriptors and the move is `renameat`-relative, so a swapped parent path
+/// cannot redirect it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Issue::code(ErrorCode::UnsafePath))?;
-    let to_c =
-        CString::new(to.as_os_str().as_bytes()).map_err(|_| Issue::code(ErrorCode::UnsafePath))?;
-    let result = unsafe { libc::renamex_np(from_c.as_ptr(), to_c.as_ptr(), libc::RENAME_EXCL) };
-    if result == 0 {
-        Ok(())
-    } else {
-        let error = std::io::Error::last_os_error();
-        let code = if error.kind() == std::io::ErrorKind::AlreadyExists {
-            ErrorCode::Conflict
-        } else {
-            ErrorCode::UnsupportedReplace
-        };
-        Err(Issue::new(code, error.to_string()).at_path(to.display().to_string()))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let from_c = CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| Issue::code(ErrorCode::UnsafePath))?;
-    let to_c =
-        CString::new(to.as_os_str().as_bytes()).map_err(|_| Issue::code(ErrorCode::UnsafePath))?;
-    let result = unsafe {
-        libc::renameat2(
-            libc::AT_FDCWD,
-            from_c.as_ptr(),
-            libc::AT_FDCWD,
-            to_c.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    };
-    if result == 0 {
-        Ok(())
-    } else {
-        let error = std::io::Error::last_os_error();
-        let code = if error.kind() == std::io::ErrorKind::AlreadyExists {
-            ErrorCode::Conflict
-        } else {
-            ErrorCode::UnsupportedReplace
-        };
-        Err(Issue::new(code, error.to_string()).at_path(to.display().to_string()))
-    }
+    let from_parent = from
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_parent = to
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let from_name = from
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = to
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    PinnedParent::open(from_parent)?.rename_noclobber_to(
+        from_name,
+        &PinnedParent::open(to_parent)?,
+        to_name,
+    )
 }
 
 #[cfg(windows)]
@@ -918,6 +1570,7 @@ mod tests {
             bytes: b"alloto".to_vec(),
             private: true,
             expected: Some(hash_bytes(b"previous")),
+            expected_identity: None,
         };
         let error = write_atomic(&write, &dir.path().join(".alloto-displaced-test")).unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
@@ -942,6 +1595,7 @@ mod tests {
             bytes: b"alloto".to_vec(),
             private: true,
             expected: Some(hash_bytes(b"previous")),
+            expected_identity: None,
         };
         write_atomic(&write, &displaced).unwrap();
         editor.write_all(b" and a later save").unwrap();
@@ -1034,6 +1688,7 @@ mod tests {
             bytes: b"alloto".to_vec(),
             private: true,
             expected: Some(hash_bytes(&secret)),
+            expected_identity: None,
         };
 
         assert!(write_atomic(&write, &displaced).is_err());
@@ -1043,6 +1698,71 @@ mod tests {
             b"user's displaced content"
         );
         assert_no_staged_leftovers(dir.path());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_descriptor_relative_move_never_replaces_an_existing_destination() {
+        let dir = super::super::execute::test_tempdir();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        std::fs::write(&from, b"original").unwrap();
+        std::fs::write(&to, b"destination").unwrap();
+
+        assert_eq!(
+            rename_noclobber(&from, &to).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(std::fs::read(&from).unwrap(), b"original");
+        assert_eq!(std::fs::read(&to).unwrap(), b"destination");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_pinned_parent_refuses_a_symlinked_component() {
+        use std::os::unix::fs::symlink;
+        let dir = super::super::execute::test_tempdir();
+        let link = dir.path().join("linked-dir");
+        symlink(dir.path(), &link).unwrap();
+        let error = PinnedParent::open(&link).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stage_object_identity_is_stable_across_writing_bytes() {
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("settings.json");
+        let mut staged = stage_empty(&path, true).unwrap();
+        let before = staged.object;
+        fill_staged(&mut staged, b"sk-synthetic-secret").unwrap();
+        assert_eq!(staged.object, before);
+        assert_eq!(object_identity(&staged.temp).unwrap(), before);
+        assert!(staged.temp.exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_inherited_acl_is_cleared_before_key_bytes_are_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(dir.path())
+            .status()
+            .expect("run chmod");
+        assert!(status.success(), "add a synthetic inheritable ACL");
+        let path = dir.path().join("settings.json");
+        let mut staged = stage_empty(&path, true).unwrap();
+        let acl_clear = {
+            use std::os::fd::AsRawFd;
+            let file = File::open(&staged.temp).unwrap();
+            acl_is_empty_or_missing(file.as_raw_fd())
+        };
+        assert!(acl_clear, "a new stage must not inherit an ACL");
+        fill_staged(&mut staged, b"sk-synthetic-secret").unwrap();
+        let metadata = fs::metadata(&staged.temp).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
     }
 
     #[cfg(unix)]
@@ -1144,6 +1864,7 @@ mod tests {
             bytes: b"alloto".to_vec(),
             private: true,
             expected: Some(hash_bytes(secret)),
+            expected_identity: None,
         };
 
         let error = write_atomic(&write, &displaced).unwrap_err();
