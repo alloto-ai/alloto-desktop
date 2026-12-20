@@ -26,6 +26,11 @@ use super::json::{self, FieldSnapshot};
 use super::{EditOutcome, Error, ErrorCode, plan_edit};
 use crate::models::Catalog;
 
+/// Test-only real-disk round trip over the fixed synthetic tree. It is
+/// compiled for macOS unit tests only and has no production call site.
+#[cfg(all(test, target_os = "macos"))]
+mod disk_trial;
+
 /// The proof of which target a transaction may touch.
 ///
 /// The revisions are backend-issued identifiers, not credential bytes. The

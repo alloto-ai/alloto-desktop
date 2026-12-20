@@ -1,0 +1,63 @@
+{
+  "schema": 1,
+  "kind": "alloto-desktop-d-claude-disk-trial",
+  "approved": true,
+  "candidate_execution": false,
+  "write_suite": false,
+  "isolation": {
+    "harness": "d_claude_isolation.py",
+    "manifest_sha256": "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984",
+    "fixture_sha256": "8c79f982f9aa7f57431b7c83e0d5321d6fcf92bbf34f8d88b31ed35b08c9221e"
+  },
+  "workload": {
+    "source": "crates/alloto-core/src/claude_desktop/transition/disk_trial.rs",
+    "source_sha256": "cf7dd5527cb03ca28feb86674f137a49723845fbdef32f721a5b5792fc4b4d94",
+    "package": "alloto-core",
+    "package_version": "0.1.0",
+    "manifest": "crates/alloto-core/Cargo.toml",
+    "source_root": "crates/alloto-core/src/lib.rs",
+    "test_name": "claude_desktop::transition::disk_trial::d_disk_round_trip",
+    "artifact_report": "target/alloto-d-claude-disk-artifacts.jsonl",
+    "target_dir": "target",
+    "profile": "debug"
+  },
+  "fixture": {
+    "seed_sha256": "69f6783c2470e0a955677a52c4803fd5b7e080dbcf31c1ebf87f3581052ccca6",
+    "applied_sha256": "5e123fa1509d28cf065432cc78638fb774e456203089b273d35900508b3c4623",
+    "seed_field_hex": "5b2022636c617564652d70726576696f75732d6d6f64656c22205d",
+    "applied_field_hex": "5b22636c617564652d61222c22636c617564652d62225d",
+    "stale_field_hex": "5b22636c617564652d64225d"
+  },
+  "allowed": {
+    "config_library": ".config/Claude-3p/configLibrary",
+    "config_file": "inferenceModels.json",
+    "backup_root": ".alloto/backups/Claude-3p/configLibrary"
+  },
+  "protected": {
+    "synthetic_host_home": "synthetic-host-home",
+    "home_read_deny_dirs": [
+      ".ssh",
+      ".claude",
+      ".config/Claude"
+    ],
+    "home_canaries": [
+      ".ssh/id_synthetic",
+      ".claude/settings.json",
+      ".config/Claude/settings.json"
+    ],
+    "host_canaries": [
+      ".ssh/id_synthetic",
+      ".config/Claude-3p/configLibrary/inferenceModels.json"
+    ]
+  },
+  "network": {
+    "loopback": "allowed",
+    "external_host": "192.0.2.1",
+    "external_port": 9,
+    "external": "denied"
+  },
+  "trial": {
+    "isolation_env": "ALLOTO_D_CLAUDE_ISOLATION_TRIAL",
+    "disk_env": "ALLOTO_D_CLAUDE_DISK_TRIAL"
+  }
+}
