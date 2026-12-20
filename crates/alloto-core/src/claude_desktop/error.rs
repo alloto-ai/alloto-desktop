@@ -16,6 +16,18 @@ pub enum ErrorCode {
     RootNotObject,
     /// An existing `inferenceModels` value is not an array.
     InferenceModelsNotArray,
+    /// The active target's identity, incarnation, owner, or revisions changed.
+    StaleTarget,
+    /// The owned field no longer contains the exact bytes this transaction wrote.
+    StaleField,
+    /// The persisted undo receipt is missing or does not match this transaction.
+    StaleBackup,
+    /// The backend rejected the compare-and-swap before writing.
+    CommitRejected,
+    /// The backend cannot prove whether the compare-and-swap wrote.
+    CommitUncertain,
+    /// The injected storage boundary could not read or persist a required value.
+    StorageUnavailable,
 }
 
 impl ErrorCode {
@@ -26,6 +38,12 @@ impl ErrorCode {
             Self::DuplicateKey => "duplicate_key",
             Self::RootNotObject => "root_not_object",
             Self::InferenceModelsNotArray => "inference_models_not_array",
+            Self::StaleTarget => "stale_target",
+            Self::StaleField => "stale_field",
+            Self::StaleBackup => "stale_backup",
+            Self::CommitRejected => "commit_rejected",
+            Self::CommitUncertain => "commit_uncertain",
+            Self::StorageUnavailable => "storage_unavailable",
         }
     }
 
@@ -35,6 +53,18 @@ impl ErrorCode {
             Self::DuplicateKey => "The configuration repeats an object key.",
             Self::RootNotObject => "The configuration root is not an object.",
             Self::InferenceModelsNotArray => "The existing inferenceModels value is not an array.",
+            Self::StaleTarget => "The active target identity or revision changed.",
+            Self::StaleField => {
+                "The inferenceModels field changed after this transaction wrote it."
+            }
+            Self::StaleBackup => "The persisted undo receipt does not match this transaction.",
+            Self::CommitRejected => {
+                "The compare-and-swap found a different active target or document."
+            }
+            Self::CommitUncertain => {
+                "The compare-and-swap result is unknown; the undo receipt was kept."
+            }
+            Self::StorageUnavailable => "The injected configuration store is unavailable.",
         }
     }
 }
