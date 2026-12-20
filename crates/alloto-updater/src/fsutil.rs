@@ -1,31 +1,12 @@
-//! Small filesystem helpers shared by the durable catalog state and the
-//! install-trial seam.
-//!
-//! Writes go to a uniquely named temporary file in the destination directory,
-//! are flushed, and are then renamed over the destination. Readers reject
-//! symlinks and require a regular file, and always bound the bytes they consume
-//! instead of trusting metadata.
-//!
-//! Durability note: on Unix the destination directory is flushed after the
-//! rename, so the replacement itself is durable. On Windows the flushed
-//! temporary file is renamed atomically, but std exposes no directory handle to
-//! flush, so durability of the directory entry across a crash is **not
-//! proven**; the replacement is atomic, not guaranteed durable.
+//! Scoped updater storage. Paths are resolved component by component; after
+//! opening a directory, only single-component names are used relative to it.
 
 use std::{
-    fs,
-    io::{self, Read as _, Write as _},
+    fs::File,
+    io::{self, Read as _},
     path::Path,
-    sync::atomic::{AtomicU64, Ordering},
 };
 
-static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
-
-/// The directory that contains `path`.
-///
-/// A bare file name has an empty parent; normalize it to `.` so directory
-/// flushes and temporary files target the process working directory instead of
-/// the empty path.
 pub(crate) fn parent_directory(path: &Path) -> &Path {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -33,110 +14,275 @@ pub(crate) fn parent_directory(path: &Path) -> &Path {
     }
 }
 
-/// Read at most `limit` bytes from a regular file, without following symlinks.
-///
-/// A symlink, a directory, or any other non-regular file is refused before any
-/// byte is read. A returned buffer longer than `limit` (at most one byte longer)
-/// means the file is oversized.
-pub(crate) fn read_bounded(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a regular file (symlinks are not followed)",
-        ));
-    }
-
-    let file = fs::File::open(path)?;
-    // Close the check/open race on Unix: the opened handle must be the same
-    // file that was checked, so a swap to a symlink is detected.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let opened = file.metadata()?;
-        if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "file changed while it was opened (symlinks are not followed)",
-            ));
-        }
-    }
-
+/// Return up to one byte over the limit so the caller can detect overflow.
+pub(crate) fn read_bounded(file: &File, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
-/// Atomically replace `path` with `contents`.
-///
-/// The temporary file is created with `create_new` (never following a symlink)
-/// and mode `0600` on Unix. The rename is atomic within the destination
-/// directory and replaces a symlink at `path` itself rather than its target; on
-/// Unix the directory is then flushed so the replacement is durable. A failure
-/// before the rename leaves the destination untouched. A rename error is
-/// reported to the caller, which must treat the outcome as ambiguous and
-/// confirm the durable value before trusting in-memory state.
-pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
-    let parent = parent_directory(path);
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination path has no usable file name",
-            )
-        })?;
+pub(crate) use platform::ScopedDir;
 
-    let mut created = None;
-    for _ in 0..8 {
-        let temporary = parent.join(format!(
-            ".{name}.{}.{}.tmp",
-            std::process::id(),
-            NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        match options.open(&temporary) {
-            Ok(file) => {
-                created = Some((temporary, file));
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    }
-
-    let Some((temporary, mut file)) = created else {
-        return Err(io::Error::other(
-            "could not create a unique temporary file for the atomic write",
-        ));
+#[cfg(unix)]
+mod platform {
+    use std::{
+        ffi::OsStr,
+        fs::File,
+        io::{self, Write as _},
+        os::unix::{ffi::OsStrExt as _, fs::MetadataExt as _},
+        path::{Component, Path},
+        sync::atomic::{AtomicU64, Ordering},
     };
 
-    let written = (|| -> io::Result<()> {
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
+    use rustix::{
+        fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
+        io::Errno,
+    };
 
-    if let Err(error) = written {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
+    const DIR: OFlags = OFlags::RDONLY
+        .union(OFlags::CLOEXEC)
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW);
+    const LEAF: OFlags = OFlags::CLOEXEC
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::NONBLOCK);
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug)]
+    pub(crate) struct ScopedDir(File);
+
+    impl ScopedDir {
+        pub(crate) fn open(absolute: &Path) -> io::Result<Self> {
+            let mut components = absolute.components();
+            if components.next() != Some(Component::RootDir) {
+                return Err(invalid("scoped storage requires an absolute path"));
+            }
+            let mut dir = Self(fs::open("/", DIR, Mode::empty())?.into());
+            for component in components {
+                match component {
+                    Component::Normal(name) => dir = dir.child(name)?,
+                    _ => return Err(invalid("scoped storage refuses parent traversal")),
+                }
+            }
+            Ok(dir)
+        }
+
+        pub(crate) fn child(&self, name: &OsStr) -> io::Result<Self> {
+            let fd = fs::openat(&self.0, component(name)?, DIR, Mode::empty()).map_err(scope)?;
+            Ok(Self(fd.into()))
+        }
+
+        pub(crate) fn create_child(&self, name: &OsStr) -> io::Result<Self> {
+            fs::mkdirat(&self.0, component(name)?, Mode::RWXU)?;
+            self.child(name)
+        }
+
+        pub(crate) fn same_directory(&self, other: &Self) -> io::Result<bool> {
+            let left = self.0.metadata()?;
+            let right = other.0.metadata()?;
+            Ok((left.dev(), left.ino()) == (right.dev(), right.ino()))
+        }
+
+        pub(crate) fn file(&self) -> &File {
+            &self.0
+        }
+
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            self.0.sync_all()
+        }
+
+        pub(crate) fn open_regular(&self, name: &OsStr, lock: bool) -> io::Result<File> {
+            self.check_regular_or_missing(name)?;
+            let name = component(name)?;
+            let access = if lock { OFlags::RDWR } else { OFlags::RDONLY };
+            let open = || fs::openat(&self.0, name, LEAF | access, Mode::empty());
+            let fd = match open() {
+                Err(Errno::NOENT) if lock => match fs::openat(
+                    &self.0,
+                    name,
+                    LEAF | access | OFlags::CREATE | OFlags::EXCL,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Err(Errno::EXIST) => open(),
+                    result => result,
+                },
+                result => result,
+            }
+            .map_err(scope)?;
+            let file = File::from(fd);
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.nlink() > 1 || (lock && metadata.nlink() == 0) {
+                return Err(invalid("not a plain, singly linked file"));
+            }
+            Ok(file)
+        }
+
+        pub(crate) fn check_regular_or_missing(&self, name: &OsStr) -> io::Result<()> {
+            match fs::statat(&self.0, component(name)?, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat)
+                    if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                        && stat.st_nlink == 1 =>
+                {
+                    Ok(())
+                }
+                Err(Errno::NOENT) => Ok(()),
+                Err(error) => Err(error.into()),
+                Ok(_) => Err(invalid("not a plain, singly linked file")),
+            }
+        }
+
+        pub(crate) fn write_atomic(&self, name: &OsStr, contents: &[u8]) -> io::Result<()> {
+            let name = component(name)?;
+            for _ in 0..8 {
+                let temporary = format!(
+                    ".alloto-{}-{}.tmp",
+                    std::process::id(),
+                    NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed)
+                );
+                let fd = match fs::openat(
+                    &self.0,
+                    temporary.as_str(),
+                    LEAF | OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+                    Mode::RUSR | Mode::WUSR,
+                ) {
+                    Ok(fd) => fd,
+                    Err(Errno::EXIST) => continue,
+                    Err(error) => return Err(error.into()),
+                };
+                let mut file = File::from(fd);
+                let written = (|| -> io::Result<()> {
+                    file.write_all(contents)?;
+                    file.sync_all()?;
+                    fs::renameat(&self.0, temporary.as_str(), &self.0, name)?;
+                    Ok(())
+                })();
+                if written.is_err() {
+                    let _ = fs::unlinkat(&self.0, temporary.as_str(), AtFlags::empty());
+                }
+                written?;
+                #[cfg(test)]
+                super::fault::after_rename(name)?;
+                return self.sync();
+            }
+            Err(io::Error::other("could not create a unique temporary file"))
+        }
+
+        /// Nonrecursive cleanup: refuse unexpected entries instead of descending
+        /// into anything beneath the version directory.
+        pub(crate) fn remove_payload_directory(&self, name: &OsStr) -> io::Result<()> {
+            let directory = match self.child(name) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
+            let mut files = Vec::new();
+            for entry in Dir::read_from(&directory.0)? {
+                let entry = entry?;
+                let leaf = OsStr::from_bytes(entry.file_name().to_bytes());
+                if leaf != "." && leaf != ".." {
+                    directory.check_regular_or_missing(leaf)?;
+                    files.push(leaf.to_os_string());
+                }
+            }
+            for file in files {
+                // Unlink the entry itself; even a concurrent link is not followed.
+                fs::unlinkat(&directory.0, file.as_os_str(), AtFlags::empty())?;
+            }
+            directory.sync()?;
+            if !directory.same_directory(&self.child(name)?)? {
+                return Err(invalid("payload directory changed during cleanup"));
+            }
+            fs::unlinkat(&self.0, component(name)?, AtFlags::REMOVEDIR).map_err(scope)?;
+            self.sync()
+        }
     }
 
-    #[cfg(unix)]
-    {
-        // Flush the directory entry too, so the rename is durable.
-        fs::File::open(parent)?.sync_all()?;
+    fn component(name: &OsStr) -> io::Result<&OsStr> {
+        match Path::new(name).components().next() {
+            Some(Component::Normal(single)) if name == single => Ok(name),
+            _ => Err(invalid("expected a single scoped path component")),
+        }
     }
 
-    Ok(())
+    fn invalid(reason: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidInput, reason)
+    }
+
+    fn scope(error: Errno) -> io::Error {
+        match error {
+            Errno::LOOP | Errno::NOTDIR => invalid("symlink or unexpected path type"),
+            _ => error.into(),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod platform {
+    use std::{ffi::OsStr, fs::File, io, path::Path};
+
+    fn unsupported<T>() -> io::Result<T> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "descriptor-relative scoped storage is unavailable on this host",
+        ))
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct ScopedDir(File);
+
+    impl ScopedDir {
+        pub(crate) fn open(_: &Path) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn child(&self, _: &OsStr) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn create_child(&self, _: &OsStr) -> io::Result<Self> {
+            unsupported()
+        }
+        pub(crate) fn same_directory(&self, _: &Self) -> io::Result<bool> {
+            unsupported()
+        }
+        pub(crate) fn file(&self) -> &File {
+            &self.0
+        }
+        pub(crate) fn sync(&self) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn open_regular(&self, _: &OsStr, _: bool) -> io::Result<File> {
+            unsupported()
+        }
+        pub(crate) fn check_regular_or_missing(&self, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn write_atomic(&self, _: &OsStr, _: &[u8]) -> io::Result<()> {
+            unsupported()
+        }
+        pub(crate) fn remove_payload_directory(&self, _: &OsStr) -> io::Result<()> {
+            unsupported()
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod fault {
+    use std::{cell::Cell, ffi::OsStr, io};
+
+    thread_local! {
+        pub(crate) static FAIL_SYNC_AFTER_RENAME: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn after_rename(name: &OsStr) -> io::Result<()> {
+        FAIL_SYNC_AFTER_RENAME.with(|fault| {
+            if fault.get().is_some_and(|target| name == target) {
+                fault.set(None);
+                return Err(io::Error::other(
+                    "synthetic directory sync failure after rename",
+                ));
+            }
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -147,9 +293,5 @@ mod tests {
     fn a_bare_file_name_uses_the_current_directory() {
         assert_eq!(parent_directory(Path::new("state.json")), Path::new("."));
         assert_eq!(parent_directory(Path::new("./state.json")), Path::new("."));
-        assert_eq!(
-            parent_directory(Path::new("/tmp/alloto/state.json")),
-            Path::new("/tmp/alloto")
-        );
     }
 }

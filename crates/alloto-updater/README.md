@@ -98,33 +98,33 @@ workspace. It never installs or activates a release.
   ambiguously durable earlier write is re-established rather than trusted; the
   same generation with different bytes is a conflict; a corrupt record fails
   closed and is never overwritten. Stale or conflicted manifests are rejected
-  **before** any artifact request. A bare state file name is normalized to the
-  working directory, and a symlinked state or lock file fails closed.
-  Durability is qualified: on Unix the file and directory entry are flushed; on
-  Windows the flush happens before an atomic rename, but std has no directory
-  flush, so directory-entry durability across a crash is **not proven** there.
+  **before** any artifact request. On Unix the store resolves each path
+  component without following symlinks, then locks, reads, replaces, and
+  flushes relative to one held directory handle per record operation. A bare
+  name uses the working directory at the start of the operation. Hosts without
+  this backend (including Windows) refuse persisted checks rather than claim
+  durable acceptance. The callback API remains available for callers with an
+  independently proven durable store.
 - A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
   seam accepts. It can only be built after exact size, SHA-256, and detached
   Ed25519 verification with the trusted key.
 - An install-trial seam (`InstallTrial`) stages those verified bytes into a
-  dedicated, owner-only trial root. One handle owns the root for its lifetime
-  through a process-wide registry plus an exclusive advisory lock file; a second
-  handle fails closed with `TrialError::Locked` until the first drops. macOS
+  dedicated, owner-only Unix trial root. Each handle locks and operates on the
+  same directory identity for its lifetime; resolving a relative path at open
+  or create cannot retarget I/O after a working-directory change. A second
+  handle fails with `TrialError::Locked` until the first drops. macOS
   staging retains the active version and its payload until a verified startup,
   promotes it only after re-verifying the staged bytes on disk, and can clear a
   failed startup so the same verified update is retried; a retained previous
-  version can then be discarded (its reference is cleared before deletion). A
-  version that is not strictly newer than the active one is refused, so a
-  delayed download cannot downgrade the installation. Every write and remove is
-  scoped to the root with no-follow checks on the root, payload directories,
-  payload files, and state/lock files; a symlink or other unexpected object
-  fails closed and nothing outside the root is read, replaced, or removed.
-  Next state is written durably before memory changes, and an ambiguous write
-  error is reconciled by re-reading the durable state. Windows staging is
-  verification plus an explicit handoff only: startup verification and
-  transactional rollback fail closed as unproven rather than claiming support,
-  and Windows state replacement is atomic but its directory-entry durability is
-  not proven. Nothing in this seam executes an installer, elevates privileges,
+  version can then be discarded after its cleared reference is flushed. Stage
+  and promotion both require a strictly newer version; a restored equal or
+  older pending macOS version can still be cleared. Reads, writes and
+  nonrecursive removal are descriptor-relative and do not follow links.
+  A failed state write always returns an error, leaves memory unchanged, and
+  requires reopening; interrupted cleanup may leave an orphan. Windows targets
+  can only be staged for an explicit handoff on a supported host. On Windows
+  hosts scoped disk operations are unsupported; verified bytes are available
+  in memory only. Nothing in this seam executes an installer, elevates privileges,
   launches a process, writes to a real application bundle, or activates a
   release. Rolling back or discarding an install never clears the catalog
   acceptance record.
@@ -248,18 +248,11 @@ Known limitations of this trial slice:
   packages by the separate package-acceptance task.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
-- The install-trial root is a dedicated directory the caller creates. This slice
-  does not locate or write a real application bundle, does not elevate, and
-  does not prove any Windows startup/rollback transaction; Windows staging ends
-  at an explicit handoff. A handle holds an exclusive lock for its lifetime, so
-  only one process/handle drives a root at a time. A failed startup's payload is
-  retained for retry and is pruned only by an explicit `discard_previous` of a
-  retained previous version, never automatically.
-- Durability is qualified per platform. On Unix, state replacement flushes the
-  file and the directory entry. On Windows the temporary file is flushed and the
-  rename is atomic, but there is no directory flush through std, so
-  directory-entry durability across a crash is not proven; the exact-retry
-  rewrite repairs a lost record on the next run.
+- Use private, local storage with working OS directory flush and advisory
+  locks. These APIs do not authenticate arbitrary edits by another writer to
+  that private storage. Paths returned in staging outcomes are diagnostic, not
+  handles to verified files. There is no automatic pruning or real application
+  activation, and no Windows disk backend or startup/rollback transaction.
 - The durable state store expects one application writer per data directory. A
   crashed writer's lock is released by the operating system when its handle
   closes; the lock file itself may remain as an empty file. Cross-process
@@ -369,9 +362,9 @@ Do not load a public key or download URL from the catalog itself.
 
 ## API sketch
 
-Rust-like pseudocode: `install` is an app-side placeholder, not a crate API. The
-crate supplies the verifier, the inert transport, the durable state store, the
-read-only orchestration, and the install-trial seam.
+Rust-like pseudocode for the Unix storage backend: `install` is an app-side
+placeholder, not a crate API. The crate supplies the verifier, the inert
+transport, the durable state store, and the install-trial seam.
 
 ```rust
 use alloto_updater::{
@@ -499,15 +492,12 @@ Coverage includes:
   tampered pending payload, clears a failed startup back to the retained version
   and allows the exact retry, survives reopening, treats an exact restage as
   idempotent and re-establishes a deleted state file, refuses a different
-  pending install, refuses an equal or older version so a delayed download cannot
-  downgrade, refuses a second handle until the first drops, does not advance
-  memory on a failed durable write, and is idempotent/atomic in a scoped
-  owner-only root; symlinked root, payload directory, version directory, and
-  previous-version directory fail closed while a symlinked payload file is
-  replaced without following it, and nothing outside the root is read, written,
-  or removed; Windows staging returns an explicit handoff with an on-disk
-  verified payload while startup confirmation and rollback fail as unproven;
-  existing and missing roots and corrupt trial state fail closed;
+  pending install, refuses promotion of a restored equal or older pending
+  version but permits cleanup, and refuses a second handle until the first
+  drops. Checks cover absolute identity after a working-directory change,
+  no-follow storage, and a directory-sync error after rename that leaves the
+  previous payload intact. Windows targets are handoff-only on supported
+  hosts; unsupported hosts do not read or write state;
 - trust availability: this trial reports updates unavailable with no production
   key, from a nullary build-time-only entry point.
 - trust availability: this trial reports updates unavailable with no production

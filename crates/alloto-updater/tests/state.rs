@@ -4,6 +4,8 @@
 //! Every test uses an isolated temporary directory under the platform temporary
 //! directory. No test reads or writes real application configuration.
 
+#![cfg(unix)]
+
 mod support;
 
 use std::{
@@ -21,6 +23,30 @@ use support::TempRoot;
 
 fn acceptance(generation: u64, bytes: &[u8]) -> LastAcceptedCatalog {
     LastAcceptedCatalog::new(generation, Sha256Digest::of(bytes))
+}
+
+#[test]
+fn catalog_storage_refuses_a_link_in_its_parent_path() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("state-parent-link");
+    let real_parent = root.join("real/app");
+    fs::create_dir_all(&real_parent).unwrap();
+    let direct = CatalogStateStore::new(real_parent.join("state.json"));
+    let original = acceptance(7, b"original");
+    direct.record(original).unwrap();
+    symlink(root.join("real"), root.join("aliased")).unwrap();
+    let aliased = CatalogStateStore::new(root.join("aliased/app/state.json"));
+
+    for error in [
+        aliased.load().unwrap_err(),
+        aliased.record(acceptance(8, b"later")).unwrap_err(),
+    ] {
+        assert!(
+            matches!(error, StateError::Io(ref source) if source.kind() == std::io::ErrorKind::InvalidInput)
+        );
+    }
+    assert_eq!(direct.load().unwrap(), Some(original.into()));
 }
 
 fn read_state_file(path: &std::path::Path) -> Vec<u8> {

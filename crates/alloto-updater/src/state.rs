@@ -20,12 +20,10 @@
 //! * a corrupt record fails closed. It is never treated as a first run and it is
 //!   never overwritten.
 //!
-//! Durability: on Unix the replacement and its directory entry are flushed, so
-//! an accepted record is durable across a crash. Windows has no directory-handle
-//! flush through std: the temporary file is flushed and the rename is atomic,
-//! but directory-entry durability across a crash is **not proven**. Do not claim
-//! crash-durable replacement on Windows; the exact-retry rewrite above repairs a
-//! lost record on the next run.
+//! On Unix the replacement and its directory entry are flushed. Storage runs
+//! relative to an open directory handle without following symlinks. Hosts
+//! without this backend (including Windows) return an unsupported I/O error;
+//! they must not treat the catalog as accepted or the state as missing.
 //!
 //! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
 //! decided only by the generation and identity above; this crate makes no
@@ -35,6 +33,7 @@
 //! records the caller's accepted identity.
 
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     thread,
@@ -44,7 +43,10 @@ use std::{
 use serde::Deserialize;
 use thiserror::Error;
 
-use crate::{LastAcceptedCatalog, Sha256Digest, fsutil};
+use crate::{
+    LastAcceptedCatalog, Sha256Digest,
+    fsutil::{self, ScopedDir},
+};
 
 /// Exact schema string of the durable state file.
 pub const STATE_SCHEMA: &str = "alloto-desktop-update-state/v1";
@@ -181,11 +183,23 @@ impl CatalogStateStore {
     /// A present but invalid file is [`StateError::Corrupt`]; missing is the
     /// only case that means "first run".
     pub fn load(&self) -> Result<Option<CatalogState>, StateError> {
-        let bytes = match fsutil::read_bounded(&self.path, MAX_STATE_BYTES) {
-            Ok(bytes) => bytes,
+        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let name = state_name(&path)?;
+        let directory = match ScopedDir::open(fsutil::parent_directory(&path)) {
+            Ok(directory) => directory,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StateError::Io(error)),
         };
+        Self::load_in(&directory, name)
+    }
+
+    fn load_in(directory: &ScopedDir, name: &OsStr) -> Result<Option<CatalogState>, StateError> {
+        let file = match directory.open_regular(name, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StateError::Io(error)),
+        };
+        let bytes = fsutil::read_bounded(&file, MAX_STATE_BYTES).map_err(StateError::Io)?;
         if bytes.len() > MAX_STATE_BYTES {
             return Err(StateError::Corrupt {
                 reason: "exceeds the 4096-byte limit",
@@ -229,9 +243,13 @@ impl CatalogStateStore {
         if acceptance.generation == 0 {
             return Err(StateError::InvalidGeneration);
         }
-        let _guard = self.lock()?;
+        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let name = state_name(&path)?;
+        let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
+        let lock_path = self.lock_path();
+        let _guard = Self::lock(&directory, state_name(&lock_path)?)?;
 
-        let outcome = match self.load()? {
+        let outcome = match Self::load_in(&directory, name)? {
             Some(current) => match current.generation.cmp(&acceptance.generation) {
                 std::cmp::Ordering::Greater => {
                     return Err(StateError::Stale {
@@ -257,33 +275,17 @@ impl CatalogStateStore {
             acceptance.generation,
             acceptance.payload_sha256.to_hex()
         );
-        fsutil::write_atomic(&self.path, wire.as_bytes()).map_err(StateError::Io)?;
+        directory
+            .check_regular_or_missing(name)
+            .map_err(StateError::Io)?;
+        directory
+            .write_atomic(name, wire.as_bytes())
+            .map_err(StateError::Io)?;
         Ok(outcome)
     }
 
-    fn lock(&self) -> Result<StateLock, StateError> {
-        let path = self.lock_path();
-        // The lock file is an implementation detail beside the state file. A
-        // symlink there is never followed and always fails closed.
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if !metadata.file_type().is_file() => {
-                return Err(StateError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "state lock path is not a regular file (symlinks are not followed)",
-                )));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(StateError::Io(error)),
-        }
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let file = options.open(&path).map_err(StateError::Io)?;
+    fn lock(directory: &ScopedDir, name: &OsStr) -> Result<StateLock, StateError> {
+        let file = directory.open_regular(name, true).map_err(StateError::Io)?;
 
         let deadline = Instant::now() + LOCK_WAIT;
         loop {
@@ -299,6 +301,15 @@ impl CatalogStateStore {
             }
         }
     }
+}
+
+fn state_name(path: &Path) -> Result<&OsStr, StateError> {
+    path.file_name().ok_or_else(|| {
+        StateError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state path has no file name",
+        ))
+    })
 }
 
 struct StateLock {

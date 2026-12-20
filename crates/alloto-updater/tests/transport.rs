@@ -1138,6 +1138,7 @@ fn catalog_redirect_off_the_primary_origin_is_terminal() {
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
 }
 
+#[cfg(unix)]
 #[test]
 fn a_stale_catalog_is_rejected_before_any_artifact_request() {
     let root = TempRoot::new("transport-stale");
@@ -1185,6 +1186,7 @@ fn a_stale_catalog_is_rejected_before_any_artifact_request() {
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn a_same_generation_conflict_is_rejected_before_any_artifact_request() {
     let root = TempRoot::new("transport-conflict");
@@ -1220,6 +1222,7 @@ fn a_same_generation_conflict_is_rejected_before_any_artifact_request() {
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
 }
 
+#[cfg(unix)]
 #[test]
 fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_retry() {
     use std::fs;
@@ -1279,6 +1282,7 @@ fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_r
     );
 }
 
+#[cfg(unix)]
 #[test]
 fn an_accepted_manifest_survives_an_artifact_failure_and_the_same_retry_works() {
     let root = TempRoot::new("transport-retry");
@@ -1324,6 +1328,7 @@ fn an_accepted_manifest_survives_an_artifact_failure_and_the_same_retry_works() 
     assert!(matches!(retried, CheckOutcome::ArtifactReady { .. }));
 }
 
+#[cfg(unix)]
 #[test]
 fn a_state_write_failure_aborts_before_any_artifact_request() {
     let root = TempRoot::new("transport-state-failure");
@@ -1356,4 +1361,39 @@ fn a_state_write_failure_aborts_before_any_artifact_request() {
         vec![CATALOG_URL.to_owned()],
         "no artifact may be fetched before the accepted identity is durable"
     );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn unproven_disk_storage_is_refused_before_any_update_request() {
+    use alloto_updater::{InstallTrial, TrialError};
+
+    let root = TempRoot::new("unsupported-storage");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let error = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &ReleaseSources::new(REPO_OWNER, REPO_NAME).unwrap(),
+        Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM),
+        version("0.1.0"),
+        &store,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, CheckError::State(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
+    );
+    assert!(transport.urls().is_empty());
+    assert!(
+        matches!(store.record(LastAcceptedCatalog::new(1, Sha256Digest::of(b"synthetic"))), Err(StateError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
+    );
+    let path = root.join("trial");
+    assert!(
+        matches!(InstallTrial::create(&path), Err(TrialError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
+    );
+    assert!(
+        matches!(InstallTrial::open(&path), Err(TrialError::Io(ref source)) if source.kind() == io::ErrorKind::Unsupported)
+    );
+    assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
 }

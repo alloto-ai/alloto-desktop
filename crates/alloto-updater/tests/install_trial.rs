@@ -6,6 +6,8 @@
 //! process. These tests exercise only the filesystem state machine in an
 //! isolated temporary root.
 
+#![cfg(unix)]
+
 mod support;
 
 use std::fs;
@@ -219,6 +221,128 @@ fn trial_state_survives_reopening_between_stage_and_startup() {
         version("0.3.0")
     );
     assert!(reopened.state().pending.is_none());
+}
+
+#[test]
+fn a_restored_equal_or_older_pending_version_can_only_be_cleared() {
+    let root = TempRoot::new("install-restored-order");
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    for active in ["0.4.0", "0.5.0"] {
+        let path = root.join(active);
+        let mut trial = InstallTrial::create(&path).unwrap();
+        trial.stage(&update).unwrap();
+        drop(trial);
+
+        let state_path = path.join("state.json");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        fixture["active"] = serde_json::json!({"version": active, "sha256": "ab".repeat(32)});
+        fs::write(&state_path, serde_json::to_vec(&fixture).unwrap()).unwrap();
+
+        let mut restored =
+            InstallTrial::open(&path).expect("restored state must permit pending cleanup");
+        assert!(matches!(
+            restored.confirm_startup(),
+            Err(TrialError::NotNewer { .. })
+        ));
+        assert!(restored.state().pending.is_some());
+        restored
+            .rollback_failed_startup()
+            .expect("clear invalid pending state");
+        drop(restored);
+
+        let reopened = InstallTrial::open(&path).unwrap();
+        assert_eq!(
+            reopened.state().active.as_ref().unwrap().version,
+            version(active)
+        );
+        assert!(reopened.state().pending.is_none());
+        assert!(payload_path(&path, "0.4.0", "Alloto-installer.dmg").is_file());
+    }
+}
+
+#[test]
+fn relative_trial_stays_bound_after_a_cwd_change() {
+    // Isolate process-wide CWD from other tests.
+    const CHILD: &str = "ALLOTO_TEST_CWD_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let root = TempRoot::new("install-relative");
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "relative_trial_stays_bound_after_a_cwd_change"])
+            .env(CHILD, "1")
+            .current_dir(root.path())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        return;
+    }
+
+    let original = std::env::current_dir().unwrap().join("trial");
+    let mut trial = InstallTrial::create(std::path::Path::new("trial")).unwrap();
+    fs::create_dir("second").unwrap();
+    std::env::set_current_dir("second").unwrap();
+    let other = InstallTrial::create(std::path::Path::new("trial")).unwrap();
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    let StageOutcome::Staged(staged) = trial.stage(&update).unwrap() else {
+        panic!("macOS staging")
+    };
+    assert_eq!(
+        staged.payload_path,
+        payload_path(&original, "0.4.0", "Alloto-installer.dmg")
+    );
+    assert!(matches!(
+        InstallTrial::open(&original),
+        Err(TrialError::Locked { .. })
+    ));
+    assert!(!std::path::Path::new("trial/payloads").exists());
+    assert!(other.state().pending.is_none());
+}
+
+#[test]
+fn an_existing_trial_handle_refuses_a_replaced_root_name() {
+    let root = TempRoot::new("install-replaced-root");
+    let original = root.join("trial");
+    let relocated = root.join("relocated");
+    let mut trial = InstallTrial::create(&original).unwrap();
+    fs::rename(&original, &relocated).unwrap();
+    assert!(matches!(
+        InstallTrial::open(&relocated),
+        Err(TrialError::Locked { .. })
+    ));
+    let replacement = InstallTrial::create(&original).unwrap();
+
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    assert!(matches!(
+        trial.stage(&update),
+        Err(TrialError::ScopeViolation { .. })
+    ));
+    assert!(!original.join("payloads").exists());
+    assert!(!relocated.join("payloads").exists());
+    assert!(replacement.state().pending.is_none());
+}
+
+#[test]
+fn an_aliased_parent_is_refused_when_creating_or_opening_a_trial() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-parent-link");
+    let parent = root.join("parent");
+    fs::create_dir(&parent).unwrap();
+    InstallTrial::create(&parent.join("existing")).unwrap();
+    symlink(&parent, root.join("alias")).unwrap();
+    assert!(matches!(
+        InstallTrial::open(&root.join("alias/existing")),
+        Err(TrialError::ScopeViolation { .. })
+    ));
+    assert!(matches!(
+        InstallTrial::create(&root.join("alias/new")),
+        Err(TrialError::ScopeViolation { .. })
+    ));
+    assert!(!parent.join("new").exists());
 }
 
 #[test]
@@ -727,6 +851,43 @@ fn discarding_a_symlinked_previous_payload_clears_the_reference_and_removes_noth
         "nothing may be removed outside the trial root"
     );
     assert_eq!(trial.discard_previous().expect("retry is a no-op"), None);
+}
+
+#[test]
+fn confirmation_and_cleanup_refuse_a_linked_payload_parent() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-payload-parent-link");
+    let path = root.join("trial");
+    let mut trial = InstallTrial::create(&path).unwrap();
+    let first = verified_update(Os::Macos, Arch::Aarch64, "0.3.0");
+    let second = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    trial.stage(&first).unwrap();
+    trial.confirm_startup().unwrap();
+    trial.stage(&second).unwrap();
+    trial.confirm_startup().unwrap();
+    let third = verified_update(Os::Macos, Arch::Aarch64, "0.5.0");
+    trial.stage(&third).unwrap();
+
+    let original = root.join("relocated-payloads");
+    fs::rename(path.join("payloads"), &original).unwrap();
+    symlink(&original, path.join("payloads")).unwrap();
+    assert!(matches!(
+        trial.confirm_startup(),
+        Err(TrialError::ScopeViolation { .. })
+    ));
+    assert_eq!(
+        trial.state().active.as_ref().unwrap().version,
+        version("0.4.0")
+    );
+    assert!(matches!(
+        trial.discard_previous(),
+        Err(TrialError::ScopeViolation { .. })
+    ));
+    assert_eq!(
+        fs::read(original.join("0.3.0/Alloto-installer.dmg")).unwrap(),
+        first.bytes()
+    );
 }
 
 #[cfg(unix)]

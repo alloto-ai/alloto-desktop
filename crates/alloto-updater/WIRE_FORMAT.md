@@ -317,16 +317,15 @@ accepted identity (`generation` plus authenticated payload SHA-256), and
 
 The state file is independent of the installed application version, so rolling
 the application back does not erase it and cannot re-accept a stale manifest. It
-is written under an exclusive advisory lock and replaced atomically; a corrupt
-file or a symlinked state/lock file fails closed, and a bare file name is
-normalized to the working directory. The callback-based
+is written under an exclusive advisory lock and replaced atomically. On Unix
+the record uses descriptor-relative I/O with no symlink traversal, and flushes
+the file and directory entry. Corrupt state fails closed. The callback-based
 `check_and_download_update` remains available for callers that already own a
 durable store.
 
-Durability is qualified by platform: Unix flushes the file and the directory
-entry after the rename; Windows flushes the temporary file and renames
-atomically, but std cannot flush the directory, so directory-entry durability
-across a crash is not proven there.
+Windows hosts refuse this disk backend rather than claim scoped or durable
+persistence. The persisted check returns a state error before requesting the
+catalog there.
 
 V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
 is decided only by the generation and authenticated payload identity; the client
@@ -340,12 +339,13 @@ only input to the install-trial seam. That seam stages bytes into a dedicated,
 owner-only root owned exclusively by one handle. On macOS it retains the active
 version and its payload until a verified startup, re-verifies the staged bytes
 before promotion, and can clear a failed startup so the same update is retried.
-A version that is not strictly newer than the active one is refused, so a
-delayed download cannot downgrade. All writes and removes are scoped with
-no-follow checks, and next state is written durably before memory changes. On
-Windows it stops at an explicit handoff; startup verification and transactional
-rollback are not claimed until proven. It never executes an installer or
-activates a release.
+Stage and promotion require a strictly newer version; a restored non-newer
+pending version can still be cleared. I/O is relative to held directory
+handles without following links. A failed state flush is never treated as
+success based on readable files, and cleanup needs a confirmed clear before
+deletion. Windows targets are explicit handoffs only on supported hosts;
+Windows hosts retain the in-memory verified handoff but do not write trial
+state. The seam never executes an installer or activates a release.
 
 ## 5. Rejection matrix
 

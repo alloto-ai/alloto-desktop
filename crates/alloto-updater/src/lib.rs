@@ -23,15 +23,16 @@
 //!   enforced on the bytes actually read, and a separate 128 MiB trial
 //!   in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on;
-//! * a durable, locked, atomically replaced record of the highest accepted
+//! * a Unix durable, locked, atomically replaced record of the highest accepted
 //!   catalog generation and authenticated manifest identity, with exact-retry
 //!   idempotency and fail-closed corrupt-state handling; the record is
 //!   independent of the installed application version, so it survives an app
 //!   rollback;
 //! * a guarded [`VerifiedUpdate`] handoff and an install-trial seam that stages
 //!   verified bytes into a scoped root, retains the previous macOS version until
-//!   a verified startup, models a startup failure/rollback, and offers only an
-//!   explicit handoff on Windows (no unproven rollback claim);
+//!   a verified startup, and models a startup failure/rollback. Windows
+//!   targets are handoff-only; Windows hosts refuse the scoped disk backend
+//!   and retain the in-memory verified handoff;
 //! * build-time-only trust availability; this trial ships no production public
 //!   key, so updates report unavailable and there is no runtime override.
 //!
