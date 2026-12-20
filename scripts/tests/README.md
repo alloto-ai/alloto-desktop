@@ -104,9 +104,11 @@ automatic-expansion input.
 The module does not prepare a fixture, freeze files, fetch, build, or use a
 cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
 below exercises the fixture-scale download/vendor/offline boundary; it does not
-prove the full closure. The full 659-package closure (638 registry, 18 Git, 3
-workspace), hosted toolchain provenance, network isolation, process cleanup,
-and cancellation remain unproved. Synthetic coverage:
+prove the full closure. The later registry-intake slice derives and verifies
+only the 638 immutable crates.io archives when manually dispatched from `main`.
+The full 659-package closure, the 18 Git pins, 3 workspace packages, cold
+offline build, hosted toolchain provenance, network isolation, process
+cleanup, and cancellation remain unproved. Synthetic coverage:
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
@@ -235,6 +237,55 @@ the benign synthetic tests and actionlint on a host:
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_trial.py' -v
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
 actionlint .github/workflows/d1-dependency-trial.yml
+```
+
+## Registry intake — Round 4 A2 continuation
+
+Workflow: `.github/workflows/d1-registry-intake.yml`
+Check: `registry-intake`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref and 64-character SHA; the
+action checks out that exact SHA and a post-check binds `HEAD` to it. The job
+uses a read-only token. It does not use a candidate, `#17`, `#31`, `#36`,
+`sudo`, new accounts, a build, a cache, publish, deploy, or client/user
+configuration.
+
+The script verifies the `#42` module bytes before import/exec and requires the
+exact reviewed `5c2d40d` lock and ledger pins. It filters the ledger to the 638
+registry packages and derives exactly one lower-case URL of the form
+`https://static.crates.io/crates/<name>/<name>-<version>.crate` from each exact
+ledger name and version; there is no URL, path, flag or environment override.
+Any non-approved source, unsafe identity character, non-HTTPS URL, userinfo,
+port, query, fragment, percent escape or uppercase URL fails before transport.
+
+For every archive the downloader uses an empty proxy handler and the standard
+unauthenticated opener with no auth, cookie or netrc handler, sends only one
+fixed User-Agent, refuses redirects before following them, requires status 200
+and the exact response URL, and streams into a private `0700` scratch file. It
+bounds each archive to 64 MiB, the total to 2 GiB and each request to 60
+seconds, verifies the pinned Cargo.lock SHA-256, makes the file read-only and
+then discards it. Nothing is retained for a later build; the bounded JSON
+report goes directly to the job log and no report file is written. TLS uses the
+runner's system trust store: integrity rests on the pinned SHA-256 metadata,
+not certificate pinning. The redirect/proxy rule is an application-level
+policy, not OS per-host egress control.
+
+When manually dispatched, this slice is limited to showing that the 638
+immutable registry archives are available at their fixed crates.io URLs and
+match the reviewed checksums; the hosted run has not happened yet. The 18
+Git-pinned packages, three workspace packages, cold offline build, lifecycle,
+cancellation, process cleanup, accounts, candidate execution and the full
+closure remain separate unproved work. The workflow is not dispatched by this
+branch; it must be merged and manually dispatched from `main`. Run only the
+benign synthetic tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_registry_intake.py' -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-registry-intake.yml
 ```
 
 ## Verification
