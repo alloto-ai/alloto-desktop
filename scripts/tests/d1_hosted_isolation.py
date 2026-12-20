@@ -1,43 +1,9 @@
 #!/usr/bin/env python3
-"""Hosted-proof runner for the isolated D1 config mutation suite.
+"""Inert hosted D1 isolation scaffold; the CLI only refuses (exit 2).
 
-The #22 wrapper (``d1_config_isolation.py``) remains the local/default guard and
-keeps its failure semantics.  On some hosted macOS images its policy query
-cannot distinguish a fresh create from a lookup failure, so it correctly
-refuses to run a command.  This runner is the independent hosted boundary for
-that case.  It does not replace or weaken the wrapper and it never launches a
-candidate under the provisioner account.
-
-The workflow that calls this file is dispatch-only from ``main``.  It pins the
-exact reviewed same-repository ``#17`` commit and records git provenance before
-any candidate source is built.  This script, which is reviewed on ``main``:
-
-1. requires root only for the provisioning phase and refuses everywhere except
-   macOS; it creates two throw-away non-admin OS identities (build and test);
-2. gives each identity its own directory, denies the real runner home to every
-   candidate process, and starts candidate build/test commands only through
-   ``sudo -u`` with a cleared environment (no tokens, agent, proxy or real HOME);
-3. keeps a sealed, root-owned synthetic account home plus a distinct writable
-   scratch, checks canonical paths and ordinary ownership/modes, and proves
-   scratch read/write/fresh-create success against protected open-read,
-   open-write and fresh-create denial using actual OS permission checks;
-4. takes a metadata-and-content snapshot of only the synthetic protected tree
-   before the proof/build/test phases and verifies it again in ``finally`` even
-   when a phase fails;
-5. builds with ``cargo test ... --no-run --message-format=json``, accepts
-   exactly one ``alloto-core`` ``profile.test`` compiler artifact, validates its
-   path inside the owned tree, stages that exact executable outside the real
-   HOME, lists and runs the ignored ``setup::`` tests in the same isolation, and
-   requires the unique 21-test baseline (``execute`` 16, ``fsops`` 3,
-   ``store`` 2) with zero failures and zero refusals;
-6. executes the file-only suite under an OS-enforced deny-all network profile.
-   The suite is never opted into (``ALLOTO_ISOLATED_MUTATION_TESTS=1``) until
-   every boundary proof above has passed.  Loopback client verification belongs
-   to B and is not attempted here.
-
-Exit codes: ``0`` proved and ran, ``2`` unavailable/refused before a command,
-``3`` isolation proof or postcheck failed, ``4`` build/list/test contract
-failure.  Refusal is always preferable to fabricating a pass.
+The draft provisioning and offline build/test functions are not a hosted
+proof or a launcher. See README.md for the trust and cleanup blockers. The
+#22 wrapper (d1_config_isolation.py) remains unchanged.
 """
 
 from __future__ import annotations
@@ -79,10 +45,17 @@ CANDIDATE_ORIGINS = {
     "https://github.com/alloto-ai/alloto-desktop.git",
 }
 APPROVED_HOSTED_LAUNCH = "github-hosted-macos-15"
+# Source-controlled refusal, not a dispatch input or an environment opt-in.
+HOSTED_EXECUTION_PROVED = False
+HOSTED_REFUSAL = (
+    "Hosted execution refused; not a hosted proof. Independent cold dependency/toolchain "
+    "trust and full process-tree shutdown/account cleanup are unproved."
+)
+# Both immutable approved commits inherit this exact workspace package version.
+REVIEWED_CORE_VERSION = "0.1.0"
 EXPECTED_MACOS_BASELINE = 21
 
 MAX_BUILD_OUTPUT_BYTES = 16 * 1024 * 1024
-MAX_FETCH_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_TEST_OUTPUT_BYTES = 8 * 1024 * 1024
 MAX_HELPER_OUTPUT_BYTES = 1024 * 1024
 MAX_ARTIFACT_BYTES = 256 * 1024 * 1024
@@ -126,7 +99,7 @@ RESULT_LINE_PATTERN = re.compile(
 )
 RESULT_SUMMARY_PATTERN = re.compile(
     r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; "
-    r"(\d+) ignored; (\d+) measured; (\d+) filtered out; finished in ([\d.]+)s$"
+    r"(\d+) ignored; (\d+) measured; (\d+) filtered out; finished in \d+\.\d+s$"
 )
 
 # Keep this list in lockstep with d1_config_isolation.ISOLATED_KEYS.  The
@@ -202,35 +175,26 @@ class TestArtifact:
 
 @dataclass
 class CleanupJournal:
-    user_names: list[str] = field(default_factory=list)
+    users: list[tuple[str, int]] = field(default_factory=list)
     paths: list[Path] = field(default_factory=list)
 
-    def add_user(self, name: str) -> None:
-        self.user_names.append(name)
+    def add_user(self, name: str, uid: int) -> None:
+        self.users.append((name, uid))
 
     def add_path(self, path: Path) -> None:
         self.paths.append(path)
 
     def rollback(self) -> list[str]:
         errors: list[str] = []
-        try:
-            import pwd
-        except ImportError:  # pragma: no cover - Windows
-            pwd = None
-        for name in reversed(self.user_names):
+        for name, uid in reversed(self.users):
             try:
                 cleanup_identity_name(name)
             except Exception as exc:  # pragma: no cover - defensive
-                exists = True
-                if pwd is not None:
-                    try:
-                        pwd.getpwnam(name)
-                    except KeyError:
-                        exists = False
-                    except OSError:
-                        pass
-                if exists:
-                    errors.append(f"delete user {name}: {type(exc).__name__}")
+                errors.append(f"delete user {name}: {type(exc).__name__}")
+            try:
+                verify_identity_absent(name, uid)
+            except Exception as exc:
+                errors.append(f"verify deletion of {name}: {exc}")
         for path in reversed(self.paths):
             try:
                 if path.exists() or path.is_symlink():
@@ -256,6 +220,7 @@ class Report:
     artifact_bytes: int = 0
     listed: int = 0
     test_names: list = field(default_factory=list)
+    test_results: dict[str, str] = field(default_factory=dict)
     by_module: dict = field(default_factory=dict)
     passed: int = 0
     failed: int = 0
@@ -279,7 +244,7 @@ class Report:
             "pins": self.pins,
             "pin_list_sha256": self.pin_list_sha256,
             "archive_sha256": self.archive_sha256,
-            "isolation": {
+            "isolation": None if self.stage == "hosted-readiness" else {
                 "kind": "fresh hosted macOS + two non-admin OS identities",
                 "network": "OS-enforced deny-all for the file-only suite",
                 "runner_home": "denied by the sandbox profile",
@@ -291,6 +256,7 @@ class Report:
             "artifact_bytes": self.artifact_bytes,
             "listed": self.listed,
             "test_names": self.test_names,
+            "test_results": self.test_results,
             "by_module": self.by_module,
             "passed": self.passed,
             "failed": self.failed,
@@ -539,6 +505,7 @@ def select_test_artifact(
     """
     expected_manifest = source_dir / "crates/alloto-core/Cargo.toml"
     expected_source = source_dir / "crates/alloto-core/src/lib.rs"
+    expected_package_id = f"path+{expected_manifest.parent.as_uri()}#{REVIEWED_CORE_VERSION}"
     matches: list[TestArtifact] = []
     for row in parse_compiler_artifacts(stdout):
         target = row.get("target")
@@ -565,14 +532,17 @@ def select_test_artifact(
         manifest_path = lexical_under(manifest, source_dir)
         source_path = lexical_under(src_path, source_dir)
         executable_path = lexical_under(executable, target_dir)
-        if "#" not in package_id or not (
-            "alloto-core" in package_id or "alloto_core" in package_id
-        ):
-            raise GuardFailed("the compiler artifact is not the alloto-core package")
-        if manifest_path != expected_manifest:
+        if package_id != expected_package_id:
+            raise GuardFailed("the compiler artifact does not match the exact reviewed Cargo package ID")
+        if manifest != str(expected_manifest):
             raise GuardFailed("the compiler artifact manifest is not the alloto-core crate")
-        if source_path != expected_source:
+        if src_path != str(expected_source):
             raise GuardFailed("the compiler artifact source is not alloto-core's lib.rs")
+        if (
+            executable_path.parent != target_dir / "debug/deps"
+            or not re.fullmatch(r"alloto_core-[0-9a-f]{16}", executable_path.name)
+        ):
+            raise GuardFailed("the compiler artifact is not the expected alloto-core unit-test executable")
         matches.append(
             TestArtifact(
                 executable=executable_path,
@@ -634,68 +604,42 @@ def verify_test_manifest(names: list[str]) -> dict[str, int]:
 def parse_libtest_results(
     stdout: str,
     *,
-    allow_terse: bool = False,
     listed_names: list[str] | None = None,
 ) -> dict:
+    if listed_names is not None:
+        verify_test_manifest(listed_names)
+    lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+    if lines and lines[0] == f"running {EXPECTED_MACOS_BASELINE} tests":
+        lines.pop(0)
+    footer = RESULT_SUMMARY_PATTERN.fullmatch(lines[-1]) if lines else None
+    if footer is None:
+        raise GuardFailed("the test suite did not end with a parseable result summary")
+    status, *counts = footer.groups()
+    passed, failed, ignored, measured, filtered = map(int, counts)
+
     results: dict[str, str] = {}
-    summary: tuple[int, int, int, int] | None = None
-    for raw in stdout.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
+    for line in lines[:-1]:
         match = RESULT_LINE_PATTERN.fullmatch(line)
-        if match:
-            name, result = match.groups()
-            if name in results:
-                raise GuardFailed(f"duplicate test result row: {name}")
-            results[name] = result
-            continue
-        summary_match = RESULT_SUMMARY_PATTERN.fullmatch(line)
-        if summary_match:
-            summary = tuple(
-                int(summary_match.group(index)) for index in (2, 3, 4, 6)
-            )
-    if summary is None:
-        raise GuardFailed("the test suite did not emit a parseable result summary")
-    passed, failed, ignored, filtered = summary
-    # `filtered out` counts the rest of the lib test binary, so it is reported
-    # but never added to the 21-test setup baseline.
-    if results:
-        if len(results) != EXPECTED_MACOS_BASELINE:
-            raise GuardFailed(
-                f"expected {EXPECTED_MACOS_BASELINE} per-test result rows, got {len(results)}"
-            )
-        if set(results) != set(EXPECTED_TESTS):
-            raise GuardFailed("the executed tests differ from the listed baseline")
-        if listed_names is not None and set(listed_names) != set(EXPECTED_TESTS):
-            raise GuardFailed("the run names disagree with the listed baseline")
-        actual_passed = sum(result == "ok" for result in results.values())
-        actual_failed = sum(result == "FAILED" for result in results.values())
-        actual_ignored = sum(result == "ignored" for result in results.values())
-        if (actual_passed, actual_failed, actual_ignored) != (passed, failed, ignored):
-            raise GuardFailed("the per-test rows disagree with the suite summary")
-        failures = sorted(name for name, result in results.items() if result != "ok")
-    else:
-        # Actual libtest can be forced to terse output, which has only the
-        # independent footer.  The exact list was already proved separately, so
-        # the footer must account for all 21 matching tests.
-        if not allow_terse:
-            raise GuardFailed("terse libtest output is accepted only from the terse lane")
-        if listed_names is None or set(listed_names) != set(EXPECTED_TESTS):
-            raise GuardFailed("terse output has no independent 21-test list")
-        if passed + failed + ignored != EXPECTED_MACOS_BASELINE:
-            raise GuardFailed(
-                "terse footer does not account for exactly the 21 listed tests"
-            )
-        failures = []
+        if match is None:
+            raise GuardFailed(f"unexpected --format pretty result row: {line!r}")
+        name, result = match.groups()
+        if name in results:
+            raise GuardFailed(f"duplicate test result row: {name}")
+        results[name] = result
+    verify_test_manifest(list(results))
+    actual = tuple(
+        sum(result == value for result in results.values())
+        for value in ("ok", "FAILED", "ignored")
+    )
+    if actual != (passed, failed, ignored) or measured != 0 or (status == "ok") != (failed == 0):
+        raise GuardFailed("the named terminal rows disagree with the suite footer")
     return {
         "passed": passed,
         "failed": failed,
         "ignored": ignored,
         "filtered": filtered,
-        "failures": failures,
+        "failures": sorted(name for name, result in results.items() if result != "ok"),
         "results": results,
-        "terse": not results,
     }
 
 
@@ -736,7 +680,7 @@ def build_environment(
             "RUSTUP_TOOLCHAIN": channel,
             "CARGO_TARGET_DIR": str(target_dir),
             "CARGO_TERM_COLOR": "never",
-            "CARGO_NET_RETRY": "2",
+            "CARGO_NET_OFFLINE": "true",
             "GIT_TERMINAL_PROMPT": "0",
         }
     )
@@ -763,13 +707,11 @@ def assert_clean_environment(env: dict[str, str]) -> None:
             raise GuardFailed(f"inherited sensitive environment variable: {key}")
 
 
-def sandbox_profile(*, deny_network: bool, denied_roots: list[Path]) -> str:
+def sandbox_profile(*, denied_roots: list[Path]) -> str:
     def quote(path: Path) -> str:
         return str(path).replace("\\", "\\\\").replace('"', '\\"')
 
-    lines = ["(version 1)", "(allow default)"]
-    if deny_network:
-        lines.append("(deny network*)")
+    lines = ["(version 1)", "(allow default)", "(deny network*)"]
     unique = []
     for root in denied_roots:
         root = canonical_existing(root)
@@ -990,7 +932,7 @@ def run_bounded(
     max_bytes: int,
     timeout: int = SUBPROCESS_TIMEOUT_SECONDS,
 ) -> tuple[int, Path, int]:
-    """Stream one confined child output into a fresh root-owned file, bounded."""
+    """Bound and seal output; direct-child cleanup is not process-tree proof."""
     assert_clean_environment(env)
     command = [
         "/usr/bin/sudo",
@@ -1152,7 +1094,7 @@ def create_identity(
     else:
         raise IsolationUnavailable("generated synthetic account name already exists")
     # Record before creation so a partially created account is still removed.
-    journal.add_user(name)
+    journal.add_user(name, uid)
     password = secrets.token_hex(SYNTHETIC_PASSWORD_BYTES)
     try:
         _run_checked(
@@ -1420,40 +1362,6 @@ def import_candidate_source(
         raise GuardFailed("could not make the imported source readable")
 
 
-def fetch_dependencies(
-    *,
-    build: Identity,
-    source_dir: Path,
-    base: Path,
-    toolchain_bin: Path,
-    rustup_home: Path,
-    target_dir: Path,
-    channel: str,
-    fetch_profile: Path,
-) -> None:
-    cargo = toolchain_bin / "cargo"
-    if not cargo.is_file():
-        raise IsolationUnavailable("the pinned cargo shim is missing")
-    env = build_environment(
-        build=build,
-        toolchain_bin=toolchain_bin,
-        rustup_home=rustup_home,
-        target_dir=target_dir,
-        channel=channel,
-    )
-    return_code, _, _ = run_bounded(
-        build,
-        [cargo, "fetch", "--locked"],
-        env=env,
-        cwd=source_dir,
-        profile=fetch_profile,
-        destination=base / "build" / "fetch.log",
-        max_bytes=MAX_FETCH_OUTPUT_BYTES,
-    )
-    if return_code != 0:
-        raise GuardFailed("locked dependency fetch failed")
-
-
 def build_candidate(
     *,
     build: Identity,
@@ -1476,7 +1384,6 @@ def build_candidate(
         target_dir=target_dir,
         channel=channel,
     )
-    env["CARGO_NET_OFFLINE"] = "true"
     return_code, output, output_size = run_bounded(
         build,
         [
@@ -1586,9 +1493,8 @@ def list_and_run(
     run_text = read_bounded_text(run_path, max_bytes=MAX_TEST_OUTPUT_BYTES)
     if not run_text:
         raise GuardFailed("the suite produced no result output")
-    summary = parse_libtest_results(
-        run_text, allow_terse=True, listed_names=names
-    )
+    summary = parse_libtest_results(run_text, listed_names=names)
+    report.test_results = summary["results"]
     report.passed = summary["passed"]
     report.failed = summary["failed"]
     report.ignored = summary["ignored"]
@@ -1627,12 +1533,34 @@ def cleanup_identity_name(name: str) -> None:
         raise IsolationUnavailable(f"could not delete synthetic identity {name}")
 
 
+def verify_identity_absent(name: str, uid: int) -> None:
+    import pwd
+
+    for lookup, key in ((pwd.getpwnam, name), (pwd.getpwuid, uid)):
+        try:
+            lookup(key)
+        except KeyError:
+            continue
+        raise GuardFailed(f"synthetic account still resolves for {key!r}")
+
+
 def main(
     argv: list[str] | None = None,
     *,
     platform: str | None = None,
     euid: int | None = None,
 ) -> int:
+    if not HOSTED_EXECUTION_PROVED:
+        report = Report(
+            started_at=current_timestamp(),
+            status="refused",
+            stage="hosted-readiness",
+            reason=HOSTED_REFUSAL,
+            blocked=[HOSTED_REFUSAL],
+        )
+        write_report(None, report)
+        return EXIT_ISOLATION_UNAVAILABLE
+
     parser = argparse.ArgumentParser(
         description="Prove the independent hosted D1 isolation boundary and run the ignored setup suite."
     )
@@ -1846,29 +1774,23 @@ def main(
 
         test_profile_path = base / "test.sb"
         build_profile_path = base / "build.sb"
-        fetch_profile_path = base / "fetch.sb"
         source_profile_path = base / "source.sb"
         denied = [runner_home, Path("/Users")]
         write_private_text(
             test_profile_path,
-            sandbox_profile(deny_network=True, denied_roots=denied),
+            sandbox_profile(denied_roots=denied),
         )
         write_private_text(
             build_profile_path,
-            sandbox_profile(deny_network=True, denied_roots=denied),
-        )
-        write_private_text(
-            fetch_profile_path,
-            sandbox_profile(deny_network=False, denied_roots=denied),
+            sandbox_profile(denied_roots=denied),
         )
         write_private_text(
             source_profile_path,
-            sandbox_profile(deny_network=True, denied_roots=denied),
+            sandbox_profile(denied_roots=denied),
         )
         for profile in (
             test_profile_path,
             build_profile_path,
-            fetch_profile_path,
             source_profile_path,
         ):
             os.chown(profile, 0, 0)
@@ -1898,22 +1820,6 @@ def main(
         channel_match = re.search(r'channel\s*=\s*"([^"]+)"', channel_text)
         if return_code != 0 or not channel_match or channel_match.group(1) != args.toolchain_channel:
             raise GuardFailed("candidate toolchain channel is not the reviewed pin")
-        manifest_path = base / "build" / "alloto-core-Cargo.toml"
-        return_code, _, _ = run_bounded(
-            build,
-            ["/bin/cat", source_dir / "crates" / "alloto-core" / "Cargo.toml"],
-            env=source_env,
-            cwd=base,
-            profile=source_profile_path,
-            destination=manifest_path,
-            max_bytes=MAX_HELPER_OUTPUT_BYTES,
-        )
-        manifest_text = read_bounded_text(manifest_path, max_bytes=MAX_HELPER_OUTPUT_BYTES)
-        if return_code != 0 or not re.search(
-            r'(?m)^\s*name\s*=\s*"alloto-core"\s*$', manifest_text
-        ):
-            raise GuardFailed("reviewed source is not the alloto-core package")
-
         report.stage = "boundary-proof"
         observed = run_boundary_proof(
             test=test,
@@ -1933,18 +1839,6 @@ def main(
         target_dir.mkdir(mode=0o700, exist_ok=True)
         os.chown(target_dir, build.uid, build.gid)
         os.chmod(target_dir, 0o700)
-
-        report.stage = "dependency-fetch"
-        fetch_dependencies(
-            build=build,
-            source_dir=source_dir,
-            base=base,
-            toolchain_bin=toolchain_bin,
-            rustup_home=rustup_home,
-            target_dir=target_dir,
-            channel=args.toolchain_channel,
-            fetch_profile=fetch_profile_path,
-        )
 
         report.stage = "build"
         staged, staged_digest, cargo_bytes, artifact_bytes = build_candidate(

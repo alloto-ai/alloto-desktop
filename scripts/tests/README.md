@@ -48,70 +48,58 @@ postcheck returns `3`. Otherwise the guard returns the command's exit status
 (`0` for a successful `--check-only`). A missing or changed private macOS SPI
 is not a reason to fall back to environment-only isolation.
 
-## Independent hosted boundary
+## Hosted boundary scaffold — disabled
 
-`d1_hosted_isolation.py` is the independent hosted proof used when the #22
-policy query above cannot prove the current macOS runtime. It is not a
-replacement and does not change the wrapper's exit semantics. It is called only
-by `.github/workflows/d1-isolation.yml`, a manual `workflow_dispatch` workflow
-that runs only from `main` and is never a required check or part of `ci.yml`.
+**No hosted isolation proof exists. This scaffold does not authorize candidate
+execution or config-writing tests.** The #22 wrapper and required CI are
+unchanged. `.github/workflows/d1-isolation.yml` is dispatch-only from `main` and
+contains only a refusal step: it reports `refused` and exits `2` without
+checkout, candidate fetch, toolchain installation, `sudo`, or test execution.
+The `d1_hosted_isolation.py` CLI also exits `2` before using any arguments or
+opening any paths, including its draft internal helper modes. No flag,
+environment variable, or candidate SHA can open either gate.
 
-The workflow checks out reviewed `main`, requires an explicit exact
-`candidate_sha` input, and accepts it only when it appears in the tracked
-`scripts/tests/d1_trusted_pins.json`. The list documents the earlier reviewed
-`45d1ad4` guards and the current approved `29b0da0` merge that preserves them;
-no pull-request head is trusted automatically and unreviewed follow-up work is
-not listed. The workflow fetches only `refs/pull/17/head`, verifies the exact
-SHA, proves the preserved base with `git merge-base`, records git and pin-list
-provenance, and writes one `git archive` with its SHA-256. It never executes
-candidate bootstrap; the reviewed helper then:
+The immutable list in `scripts/tests/d1_trusted_pins.json` still contains only
+the reviewed `45d1ad4` guard commit and the `29b0da0` merge that preserves it.
+The new #17 head `582c923` is not authorized. No moving PR ref can grant trust.
 
-- creates two throw-away, non-admin macOS identities (build and test);
-- requires an explicit approved hosted-launch marker, runner OS account home,
-  runner uid, hosted-runner environment and repository;
-- keeps a sealed root-owned synthetic account/config tree and a distinct
-  writable scratch, with canonical paths and ordinary ownership/mode checks;
-- proves scratch read/write/fresh-create success and protected open-read,
-  open-write and fresh-create denial with real OS permission checks;
-- denies the real runner home and `/Users` to the candidate processes and
-  starts every candidate command through `sudo -u` with a cleared environment;
-- snapshots only the synthetic protected tree before the proof and verifies it
-  in `finally`, even when a phase fails;
-- imports the single archive as the confined build identity, runs only
-  `cargo fetch --locked` in a separate network-enabled fetch phase, and runs the
-  candidate compile under `--offline` plus OS deny-all networking;
-- accepts exactly one `alloto-core` `profile.test` compiler artifact bound to
-  the package, manifest and `src/lib.rs`; streams those exact artifact bytes
-  once from the confined build identity, bounded, into a fresh root-owned
-  destination outside the real HOME; and lists/runs the ignored `setup::` tests
-  in the same isolation;
-- requires the unique 21-test baseline (`execute` 16, `fsops` 3, `store` 2)
-  with zero failures and zero ignored/refused rows, handles the actual libtest
-  pretty footer and explicit terse footer fixtures, and sets
-  `ALLOTO_ISOLATED_MUTATION_TESTS=1` only after the boundary proof; and
-- executes the file-only suite under an OS-enforced deny-all network profile.
-  Loopback client verification belongs to B; no production traffic is sent.
+The dormant helper keeps the draft synthetic-account/scratch checks, snapshot,
+bounded artifact staging, and offline build/test logic. Its artifact selector
+requires one `profile.test` library artifact with the exact path Cargo ID
+`path+file://<reviewed-source>/crates/alloto-core#0.1.0`, the corresponding
+manifest and `src/lib.rs`, and the unit-test executable under `target/debug/deps`.
+Result accounting requires each of the 21 named terminal rows exactly once
+(`execute` 16, `fsops` 3, `store` 2), a single final footer consistent with those
+rows, and zero failures/ignored tests for success. A terse or summary-only result
+is not evidence. These checks have synthetic coverage only.
 
-Cleanup is independent of the test outcome: every recorded path and partial
-identity is rolled back in `finally`, and cleanup errors are reported rather
-than hidden. A successful run also removes the users and synthetic base.
+Do not enable the workflow or helper until a separate review verifies both:
 
-Windows and Linux exit `2` before any account or probe. A proof/postcheck
-failure exits `3`; a build/list/test contract failure exits `4`. The report is
-published even when a phase fails. Never run the helper locally: account
-creation and real permission probes happen only in the reviewed hosted script.
+1. **Cold dependency and toolchain provenance.** The network-enabled candidate
+   fetch and mutable toolchain action were removed, not replaced by a proven
+   fetcher. Cold preparation must use independently reviewed, allowlisted and
+   pinned dependency inputs (including transitive registry and git sources),
+   verify their checksums/revisions, and use an independently pinned toolchain
+   and immutable installer or artifacts. Candidate Cargo manifests, lockfiles,
+   config, and environment must not drive a network-enabled command. The
+   candidate build and test must stay offline and OS-denied network access.
+2. **Full process-tree shutdown and account cleanup.** The draft bounded runner
+   only waits for and can kill its direct child. It does not prove descendant
+   termination before staging, postchecks, or cleanup, including on timeout,
+   output overflow, or cancellation. Draft deletion checks account absence by
+   both name and UID after deletion, but that lookup has not been verified on
+   the hosted image and does not prove process quiescence. A hosted proof needs
+   OS-backed containment and verified teardown of both throwaway accounts.
 
 ## Verification
 
+Run only the hosted scaffold's synthetic tests on a real host:
+
 ```sh
-python3 -B -m unittest discover -s scripts/tests -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_hosted_isolation.py' -v
 ```
 
-The tests use disposable, synthetic account homes and client roots. On macOS
-they exercise the real policy query and verify that an unproven fresh-create
-result prevents a command from running. The macOS integration tests are skipped
-if `sandbox-exec` is unavailable. Use `--check-only` only in a disposable guest
-when evaluating a potential backend; it does not launch a test command. The
-hosted helper's own tests are synthetic too: they create no accounts, run no
-sudo, never read a real HOME, and exercise only parsers, environment contracts,
-snapshots, refusal paths and workflow text.
+This command creates no accounts, runs no `sudo` or native probes, and executes
+no candidate code. The #22 wrapper's separate macOS integration tests exercise
+the native policy query; run them only in a disposable guest, not as part of
+the hosted scaffold verification.

@@ -13,7 +13,6 @@ import io
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -107,7 +106,7 @@ class ArtifactTests(unittest.TestCase):
         self.lib.parent.mkdir(parents=True)
         self.manifest.write_text("[package]\nname = \"alloto-core\"\n", encoding="utf-8")
         self.lib.write_text("// synthetic\n", encoding="utf-8")
-        self.executable = self.target / "debug" / "deps" / "alloto_core-abc"
+        self.executable = self.target / "debug" / "deps" / "alloto_core-0123456789abcdef"
         self.executable.parent.mkdir(parents=True)
         self.executable.write_bytes(b"#!/bin/sh\n")
         self.executable.chmod(0o755)
@@ -115,7 +114,7 @@ class ArtifactTests(unittest.TestCase):
     def artifact(self, **overrides) -> str:
         row = {
             "reason": "compiler-artifact",
-            "package_id": f"path+file://{self.source}/crates/alloto-core#0.1.0",
+            "package_id": f"path+{self.manifest.parent.as_uri()}#0.1.0",
             "target": {
                 "name": "alloto-core",
                 "kind": ["lib"],
@@ -168,7 +167,12 @@ class ArtifactTests(unittest.TestCase):
     def test_package_manifest_and_source_identity_are_bound(self):
         for overrides in (
             {"package_id": "path+file:///other#0.1.0"},
+            {"package_id": "path+file:///other/alloto-core#0.1.0"},
+            {"package_id": "registry+https://example.invalid/index#alloto-core@0.1.0"},
+            {"package_id": f"path+{self.manifest.parent.as_uri()}#0.2.0"},
             {"manifest_path": str(self.tmp / "foreign.toml")},
+            {"manifest_path": str(self.source / "Cargo.toml")},
+            {"executable": str(self.target / "debug" / "deps" / "other-abc")},
             {"target": {"name": "alloto-core", "kind": ["lib"],
                         "src_path": str(self.tmp / "foreign.rs")}},
         ):
@@ -226,33 +230,23 @@ class ArtifactStreamTests(unittest.TestCase):
         self.target.mkdir()
         self.artifact = self.target / "alloto_core-abc"
         self.artifact.write_bytes(b"synthetic-artifact-bytes")
-        self.script = HERE / "d1_hosted_isolation.py"
 
     def invoke(self, spec: dict):
-        return subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-B",
-                "-S",
-                str(self.script),
-                "--_stream-artifact",
-                json.dumps(spec),
-            ],
-            capture_output=True,
-            check=False,
-        )
+        output = io.BytesIO()
+        with mock.patch.object(hosted, "write_all", side_effect=lambda _, data: output.write(data)):
+            code = hosted.stream_artifact_main(json.dumps(spec))
+        return code, output.getvalue()
 
     def test_confined_stream_emits_exact_owned_bytes(self):
-        result = self.invoke(
+        code, output = self.invoke(
             {
                 "path": str(self.artifact),
                 "target_dir": str(self.target),
                 "max_bytes": 1024,
             }
         )
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, b"synthetic-artifact-bytes")
+        self.assertEqual(code, 0)
+        self.assertEqual(output, b"synthetic-artifact-bytes")
 
     def test_confined_stream_refuses_escape_symlink_and_oversize(self):
         outside = self.tmp / "outside"
@@ -262,18 +256,16 @@ class ArtifactStreamTests(unittest.TestCase):
             {"path": str(self.artifact), "target_dir": str(self.target), "max_bytes": 1},
         ):
             with self.subTest(spec=spec):
-                result = self.invoke(spec)
-                self.assertEqual(result.returncode, 2)
-                self.assertEqual(result.stdout, b"")
+                self.assertEqual(self.invoke(spec), (2, b""))
         link = self.target / "link"
         try:
             os.symlink(self.artifact, link)
         except (OSError, NotImplementedError):
             self.skipTest("this platform cannot create symlinks")
-        result = self.invoke(
+        code, output = self.invoke(
             {"path": str(link), "target_dir": str(self.target), "max_bytes": 1024}
         )
-        self.assertEqual(result.returncode, 2)
+        self.assertEqual((code, output), (2, b""))
 
 
 class ManifestAndResultTests(unittest.TestCase):
@@ -337,31 +329,46 @@ class ManifestAndResultTests(unittest.TestCase):
         results = {name: "ok" for name in hosted.EXPECTED_TESTS}
         rows = "\n".join(f"test {name} ... ok" for name in hosted.EXPECTED_TESTS)
         summary = hosted.parse_libtest_results(
-            rows + "\n" + footer, listed_names=list(hosted.EXPECTED_TESTS)
+            f"running 21 tests\n{rows}\n{footer}", listed_names=list(hosted.EXPECTED_TESTS)
         )
         self.assertEqual(summary["passed"], 21)
         self.assertEqual(summary["failed"], 0)
 
-    def test_actual_terse_fixture_is_explicitly_handled(self):
+    def test_terse_footer_cannot_substitute_for_named_terminal_results(self):
         terse = (HERE / "fixtures" / "libtest" / "terse.txt").read_text(
             encoding="utf-8"
         )
-        summary = hosted.parse_libtest_results(
-            terse,
-            allow_terse=True,
-            listed_names=list(hosted.EXPECTED_TESTS),
-        )
-        self.assertEqual(
-            (summary["passed"], summary["failed"], summary["ignored"]),
-            (21, 0, 0),
-        )
         with self.assertRaises(hosted.GuardFailed):
             hosted.parse_libtest_results(terse)
+
+    def test_footer_must_be_unique_consistent_and_last(self):
+        results = {name: "ok" for name in hosted.EXPECTED_TESTS}
+        text = result_text(results)
+        footer = text.splitlines()[-1]
+        for stdout in (
+            text.replace("result: ok", "result: FAILED"),
+            text.replace("0 measured", "1 measured"),
+            text.replace("21 passed", "20 passed"),
+            text + footer + "\n",
+            footer + "\n" + text,
+            text + "test other::tests::unexpected ... ok\n",
+        ):
+            with self.subTest(stdout=stdout):
+                with self.assertRaises(hosted.GuardFailed):
+                    hosted.parse_libtest_results(stdout)
+
+    def test_named_results_must_be_terminal_unique_and_exact(self):
+        results = {name: "ok" for name in hosted.EXPECTED_TESTS}
+        text = result_text(results)
+        first = f"test {hosted.EXPECTED_TESTS[0]} ... ok\n"
+        for row in (first, "test other::tests::unexpected ... ok\n",
+                    f"test {hosted.EXPECTED_TESTS[0]} ... unknown\n"):
+            with self.subTest(row=row):
+                with self.assertRaises(hosted.GuardFailed):
+                    hosted.parse_libtest_results(row + text)
         with self.assertRaises(hosted.GuardFailed):
             hosted.parse_libtest_results(
-                terse,
-                allow_terse=True,
-                listed_names=list(hosted.EXPECTED_TESTS[:-1]),
+                text, listed_names=[*hosted.EXPECTED_TESTS, hosted.EXPECTED_TESTS[0]],
             )
 
 
@@ -410,7 +417,6 @@ class ProfileTests(unittest.TestCase):
 
     def test_file_only_suite_profile_denies_all_network_and_runner_roots(self):
         profile = hosted.sandbox_profile(
-            deny_network=True,
             denied_roots=[self.tmp / "one", self.tmp / "two"],
         )
         self.assertIn("(deny network*)", profile)
@@ -418,16 +424,16 @@ class ProfileTests(unittest.TestCase):
         self.assertIn(str(self.tmp / "two"), profile)
         self.assertIn("(deny file-read* file-write*", profile)
 
-    def test_build_profile_keeps_network_but_still_denies_runner_roots(self):
-        profile = hosted.sandbox_profile(
-            deny_network=False,
-            denied_roots=[self.tmp / "one"],
+    def test_build_environment_is_offline(self):
+        build = hosted.Identity("synthetic", 4500, 20, self.tmp, self.tmp, self.tmp, self.tmp)
+        env = hosted.build_environment(
+            build=build, toolchain_bin=self.tmp, rustup_home=self.tmp,
+            target_dir=self.tmp, channel="1.100.1",
         )
-        self.assertNotIn("(deny network*)", profile)
-        self.assertIn(str(self.tmp / "one"), profile)
+        self.assertEqual(env["CARGO_NET_OFFLINE"], "true")
 
     def test_filesystem_root_is_never_used_as_a_protected_subpath(self):
-        profile = hosted.sandbox_profile(deny_network=True, denied_roots=[Path("/")])
+        profile = hosted.sandbox_profile(denied_roots=[Path("/")])
         self.assertNotIn('(subpath "/")', profile)
 
 
@@ -571,72 +577,59 @@ class RefusalTests(unittest.TestCase):
             code = hosted.main(argv, platform=platform, euid=euid)
         return code
 
-    def test_linux_and_windows_refuse_before_any_account_or_probe(self):
-        with mock.patch.object(hosted, "create_identity",
-                               side_effect=AssertionError("must not provision")):
-            self.assertEqual(self.invoke([], platform="linux", euid=0),
-                             hosted.EXIT_ISOLATION_UNAVAILABLE)
-            self.assertEqual(self.invoke([], platform="win32", euid=0),
-                             hosted.EXIT_ISOLATION_UNAVAILABLE)
+    def test_closed_gate_precedes_dispatch_to_native_probe(self):
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(out),
+            mock.patch.object(hosted, "probe_main", return_value=0) as probe,
+            mock.patch.object(hosted, "stream_artifact_main", return_value=0) as stream,
+        ):
+            code = hosted.main(["--_probe", "{}"], platform="darwin", euid=0)
+            stream_code = hosted.main(["--_stream-artifact", "{}"], platform="darwin", euid=0)
+        self.assertEqual(code, hosted.EXIT_ISOLATION_UNAVAILABLE)
+        self.assertEqual(stream_code, hosted.EXIT_ISOLATION_UNAVAILABLE)
+        probe.assert_not_called()
+        stream.assert_not_called()
+        self.assertIn("not a hosted proof", out.getvalue())
 
-    def test_darwin_requires_the_reviewed_root_provisioner(self):
-        self.assertEqual(self.invoke([], platform="darwin", euid=501),
-                         hosted.EXIT_ISOLATION_UNAVAILABLE)
+    def test_exact_pin_and_hosted_launch_labels_do_not_open_gate(self):
+        argv = [
+            "--runner-uid", "501",
+            "--approved-hosted-launch", hosted.APPROVED_HOSTED_LAUNCH,
+            "--hosted-runner-environment", "github-hosted",
+            "--hosted-runner-os", "macOS",
+            "--hosted-github-actions", "true",
+            "--hosted-repository", hosted.CANDIDATE_REPOSITORY,
+            "--candidate-sha", hosted.CURRENT_APPROVED_SHA,
+            "--workflow-sha", "b" * 64,
+            "--candidate-archive", "/synthetic/candidate.tar",
+            "--provenance", "/synthetic/provenance.json",
+            "--pins", str(HERE / "d1_trusted_pins.json"),
+            "--runner-home", "/synthetic/runner",
+            "--runner-rustup-home", "/synthetic/rustup",
+            "--runner-cargo-bin", "/synthetic/cargo/bin",
+            "--report", "/synthetic/report.json",
+        ]
+        out = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            mock.patch.dict(os.environ, {"SUDO_UID": "501", "HOSTED_EXECUTION_PROVED": "1"}),
+            mock.patch.object(hosted, "canonical_existing") as inspect_path,
+            mock.patch.object(hosted, "prepare_identities") as provision,
+            mock.patch.object(hosted.subprocess, "run") as run,
+        ):
+            self.assertEqual(hosted.main(argv, platform="darwin", euid=0), 2)
+        inspect_path.assert_not_called()
+        provision.assert_not_called()
+        run.assert_not_called()
+        report = json.loads(out.getvalue())
+        self.assertEqual((report["status"], report["stage"]), ("refused", "hosted-readiness"))
+        self.assertIsNone(report["isolation"])
 
-    def test_darwin_root_without_sudo_refuses(self):
-        with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertEqual(self.invoke([], platform="darwin", euid=0),
-                             hosted.EXIT_ISOLATION_UNAVAILABLE)
-
-    def test_darwin_sudo_root_without_required_arguments_refuses(self):
-        with mock.patch.dict(os.environ, {"SUDO_UID": "501"}):
-            self.assertEqual(
-                self.invoke(["--runner-uid", "501"], platform="darwin", euid=0),
-                hosted.EXIT_ISOLATION_UNAVAILABLE,
-            )
-
-    def test_sudo_uid_must_match_the_runner_uid(self):
-        with mock.patch.dict(os.environ, {"SUDO_UID": "501"}):
-            self.assertEqual(
-                self.invoke(["--runner-uid", "502"], platform="darwin", euid=0),
-                hosted.EXIT_ISOLATION_UNAVAILABLE,
-            )
-
-    def test_approved_hosted_launch_without_required_arguments_refuses(self):
-        with mock.patch.dict(os.environ, {"SUDO_UID": "501"}):
-            self.assertEqual(
-                self.invoke(
-                    [
-                        "--runner-uid", "501",
-                        "--approved-hosted-launch", hosted.APPROVED_HOSTED_LAUNCH,
-                        "--hosted-runner-environment", "github-hosted",
-                        "--hosted-runner-os", "macOS",
-                        "--hosted-github-actions", "true",
-                        "--hosted-repository", hosted.CANDIDATE_REPOSITORY,
-                    ],
-                    platform="darwin",
-                    euid=0,
-                ),
-                hosted.EXIT_ISOLATION_UNAVAILABLE,
-            )
-
-    def test_approved_hosted_launch_marker_is_required(self):
-        with mock.patch.dict(os.environ, {"SUDO_UID": "501"}):
-            self.assertEqual(
-                self.invoke(
-                    [
-                        "--runner-uid", "501",
-                        "--approved-hosted-launch", "local",
-                        "--hosted-runner-environment", "github-hosted",
-                        "--hosted-runner-os", "macOS",
-                        "--hosted-github-actions", "true",
-                        "--hosted-repository", hosted.CANDIDATE_REPOSITORY,
-                    ],
-                    platform="darwin",
-                    euid=0,
-                ),
-                hosted.EXIT_ISOLATION_UNAVAILABLE,
-            )
+    def test_other_platforms_fail_closed(self):
+        for platform in ("linux", "win32"):
+            self.assertEqual(self.invoke([], platform=platform, euid=0), 2)
 
 
 @unittest.skipIf(os.name == "nt", "POSIX ownership modes are not meaningful on Windows")
@@ -689,11 +682,13 @@ class CleanupJournalTests(unittest.TestCase):
 
     def test_partial_creation_rolls_back_every_recorded_user_then_path(self):
         journal = hosted.CleanupJournal()
-        journal.add_user("build_user")
-        journal.add_user("test_user")
+        journal.add_user("build_user", 4500)
+        journal.add_user("test_user", 4501)
         journal.add_path(self.tmp / "base")
         with (
             mock.patch.object(hosted, "cleanup_identity_name") as delete,
+            mock.patch("pwd.getpwnam", side_effect=KeyError) as by_name,
+            mock.patch("pwd.getpwuid", side_effect=KeyError) as by_uid,
             mock.patch.object(hosted.shutil, "rmtree") as rmtree,
         ):
             errors = journal.rollback()
@@ -702,20 +697,23 @@ class CleanupJournalTests(unittest.TestCase):
             [call.args[0] for call in delete.call_args_list],
             ["test_user", "build_user"],
         )
+        self.assertEqual(by_name.call_args_list, [mock.call("test_user"), mock.call("build_user")])
+        self.assertEqual(by_uid.call_args_list, [mock.call(4501), mock.call(4500)])
         self.assertEqual(rmtree.call_count, 1)
         self.assertEqual(rmtree.call_args.args[0], self.tmp / "base")
 
     def test_cleanup_errors_are_reported_without_stopping_the_rest(self):
         journal = hosted.CleanupJournal()
-        journal.add_user("a")
-        journal.add_user("b")
+        journal.add_user("a", 4500)
+        journal.add_user("b", 4501)
         journal.add_path(self.tmp / "base")
         with (
             mock.patch.object(
                 hosted, "cleanup_identity_name",
                 side_effect=[hosted.IsolationUnavailable("x"), None],
             ),
-            mock.patch("pwd.getpwnam", return_value=object()),
+            mock.patch("pwd.getpwnam", side_effect=KeyError),
+            mock.patch("pwd.getpwuid", side_effect=KeyError),
             mock.patch.object(
                 hosted.shutil, "rmtree",
                 side_effect=OSError("y"),
@@ -725,6 +723,18 @@ class CleanupJournalTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertIn("delete user b", errors[0])
         self.assertIn("remove base", errors[1])
+
+    def test_zero_exit_does_not_prove_account_absent_by_name_and_uid(self):
+        journal = hosted.CleanupJournal()
+        journal.add_user("test_user", 4501)
+        for by_name, by_uid in ((None, KeyError), (KeyError, None), (OSError, None)):
+            with (
+                self.subTest(by_name=by_name, by_uid=by_uid),
+                mock.patch.object(hosted, "cleanup_identity_name"),
+                mock.patch("pwd.getpwnam", side_effect=by_name),
+                mock.patch("pwd.getpwuid", side_effect=by_uid),
+            ):
+                self.assertIn("verify deletion of test_user", " ".join(journal.rollback()))
 
 
 class ProbeContractTests(unittest.TestCase):
@@ -757,6 +767,16 @@ class WorkflowTests(unittest.TestCase):
             if not line.lstrip().startswith("#")
         )
 
+    def test_dispatch_is_an_explicit_refusal_with_no_candidate_execution_steps(self):
+        self.assertIn("status: refused", self.active)
+        self.assertIn("not a hosted proof", self.active)
+        self.assertIn("config-writing tests: not authorized", self.active)
+        self.assertIn("$GITHUB_STEP_SUMMARY", self.active)
+        self.assertIn("exit 2", self.active)
+        self.assertEqual(self.active.count("- name:"), 1)
+        for command in ("uses:", "git ", "sudo ", "cargo ", "rustup ", "if: always()"):
+            self.assertNotIn(command, self.active)
+
     def test_workflow_is_dispatch_only_and_never_runs_from_other_refs(self):
         self.assertIn("workflow_dispatch:", self.text)
         self.assertIn("github.ref == 'refs/heads/main'", self.text)
@@ -772,36 +792,20 @@ class WorkflowTests(unittest.TestCase):
         for forbidden in ("ci-gate", "ci.yml", "desktop-probe", "required by main"):
             self.assertNotIn(forbidden, self.active)
 
-    def test_workflow_uses_explicit_input_and_tracked_pins_not_a_self_pin(self):
+    def test_workflow_does_not_consume_or_expand_the_candidate_pin(self):
         self.assertIn("candidate_sha:", self.text)
-        self.assertIn("inputs.candidate_sha", self.text)
+        self.assertNotIn("inputs.candidate_sha", self.active)
         self.assertIn("scripts/tests/d1_trusted_pins.json", self.text)
-        self.assertIn("refs/pull/17/head", self.text)
         self.assertIn("alloto-ai/alloto-desktop", self.text)
-        self.assertIn("git fetch --no-tags origin", self.text)
-        self.assertIn("git merge-base --is-ancestor", self.text)
-        self.assertIn("git archive --format=tar -o", self.text)
-        # The workflow must not hard-code a candidate; the reviewed pin list is
-        # the independent source of truth.
         self.assertNotIn(hosted.CURRENT_APPROVED_SHA, self.text)
         self.assertNotIn(hosted.REVIEWED_BASE_SHA, self.text)
 
-    def test_workflow_is_read_only_macos_without_secrets(self):
-        self.assertIn("permissions:\n  contents: read", self.text)
+    def test_workflow_requests_no_permissions_or_secrets(self):
+        self.assertIn("permissions: {}", self.text)
         self.assertNotIn("secrets.", self.text)
         self.assertNotIn("contents: write", self.text)
         self.assertIn("runs-on: macos-15", self.text)
         self.assertNotIn("-latest", self.text)
-
-    def test_only_the_reviewed_harness_runs_under_sudo(self):
-        sudo_lines = [
-            line.strip() for line in self.active.splitlines()
-            if "sudo " in line
-        ]
-        self.assertEqual(len(sudo_lines), 1, sudo_lines)
-        self.assertIn("sudo python3 scripts/tests/d1_hosted_isolation.py", sudo_lines[0])
-        for forbidden in ("sudo bash", "sudo ./", "sudo sh", "sudo zsh"):
-            self.assertNotIn(forbidden, self.active)
 
     def test_no_production_probe_push_or_pull_request_automation(self):
         for forbidden in (
@@ -814,38 +818,6 @@ class WorkflowTests(unittest.TestCase):
             "pull_request_target",
         ):
             self.assertNotIn(forbidden, self.active)
-
-    def test_report_is_published_even_when_the_suite_fails(self):
-        self.assertEqual(self.text.count("if: always()"), 3)
-        self.assertIn("d1-isolation-report", self.text)
-        self.assertIn("if-no-files-found: error", self.text)
-        self.assertIn("isolation report is not a passing proof", self.text)
-        self.assertIn('"passed": 21', self.text)
-        self.assertIn('"listed": 21', self.text)
-        self.assertIn("cleanup errors", self.text)
-
-    def test_workflow_passes_archive_pins_and_explicit_hosted_identity(self):
-        for expected in (
-            "ALLOTO_D1_ARCHIVE",
-            "ALLOTO_D1_PINS",
-            "--candidate-archive",
-            "--pins",
-            "--approved-hosted-launch",
-            "--hosted-runner-environment",
-            "--hosted-runner-os",
-            "--hosted-github-actions",
-            "--hosted-repository",
-            "--candidate-sha",
-            "--workflow-sha",
-            "--provenance",
-            "--runner-home",
-            "--runner-uid",
-            "--toolchain-channel",
-        ):
-            self.assertIn(expected, self.text)
-        self.assertIn('test "$channel" = "1.100.1"', self.text)
-        self.assertIn("rm -f \"/private/var/tmp/alloto-d1-candidate-", self.text)
-
 
 if __name__ == "__main__":
     unittest.main()

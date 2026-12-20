@@ -1,304 +1,39 @@
-# Manual, fail-closed hosted proof for the D1 config mutation suite.
-#
-# This workflow is deliberately dispatch-only and only runs from `main`. It is
-# not part of ci.yml, not a required check, and never runs on pull requests,
-# pushes, schedules, or MergeSpan queue candidates. It cannot weaken or block
-# normal CI.
-#
-# The caller checks out reviewed `main` and accepts one explicit exact SHA. The
-# SHA is accepted only when it appears in the tracked, independently reviewed
-# `scripts/tests/d1_trusted_pins.json`; no pull-request head is trusted
-# automatically. The current approved #17 merge preserves the earlier reviewed
-# guard commit. The workflow records explicit git provenance, extracts the
-# commit to a single archive without executing candidate code, and records the
-# archive hash. The reviewed harness in `scripts/tests/d1_hosted_isolation.py`
-# then creates two throw-away non-admin macOS identities, a sealed root-owned
-# synthetic account/config tree, and a distinct writable scratch. A confined
-# build identity imports the archived source and runs `cargo fetch --locked`
-# separately from compilation; the candidate compile, list and test phases are
-# offline and under deny-all networking. The compiler artifact is streamed once
-# by that confined identity, with bounded bytes into a fresh root-owned
-# destination; the file-only suite runs as the non-admin test identity.
-# `ALLOTO_ISOLATED_MUTATION_TESTS=1` is set only after the boundary proof:
-# scratch read/write/fresh-create succeed, protected open-read/open-write/
-# fresh-create are denied against synthetic targets, the real runner home is
-# denied, and before/after snapshots match.
-#
-# The harness also requires exactly one `alloto-core` `profile.test` compiler
-# artifact, lists and runs the ignored `setup::` tests in the same isolation,
-# and compares them with the unique 21-test baseline (execute 16, fsops 3,
-# store 2). Zero listed tests, zero executed tests, a skipped/refused proof, a
-# nonzero failure count, a nonzero ignored count, or any failed postcheck exits
-# non-zero. Windows and Linux fail closed in the harness; it is never dispatched
-# there.
-#
-# This file uses `workflow_dispatch` only (never `pull_request_target`), asks
-# for `contents: read`, uses no secrets, installs no client, sends no production
-# traffic, changes no system proxy/trust, and does not touch a real user config.
-# The original #22 wrapper and its exit semantics are untouched. The wrapper
-# remains the local/default gate; its documented policy-query ambiguity on the
-# tested macOS runtime is exactly why this workflow uses the independent
-# boundary instead of weakening the wrapper or treating a refusal as a pass.
-
+# Inert D1 scaffold. No input, environment variable, or pin can enable a run.
+# Reopening requires independent review of the cold dependency/toolchain inputs
+# and full process-tree shutdown/account cleanup; see scripts/tests/README.md.
 name: d1-isolation
 
 on:
   workflow_dispatch:
     inputs:
       candidate_sha:
-        description: Exact full 64-hex SHA from scripts/tests/d1_trusted_pins.json.
+        description: Exact full 64-hex SHA from scripts/tests/d1_trusted_pins.json (execution disabled).
         required: true
         type: string
 
-permissions:
-  contents: read
-
-concurrency:
-  group: d1-isolation
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
   isolated-setup-suite:
-    name: D1 isolated setup suite
+    name: D1 hosted isolation (disabled)
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
       github.repository == 'alloto-ai/alloto-desktop'
     runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
+    timeout-minutes: 5
     steps:
-      - name: Check out reviewed main
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-
-      - name: Verify trusted dispatch and the tracked approved pin
-        shell: bash
-        env:
-          REQUESTED_SHA: ${{ inputs.candidate_sha }}
-          PIN_LIST: scripts/tests/d1_trusted_pins.json
-          CANDIDATE_REF: refs/pull/17/head
-          CANDIDATE_REPOSITORY: alloto-ai/alloto-desktop
-        run: |
-          set -euo pipefail
-          test "$GITHUB_EVENT_NAME" = workflow_dispatch
-          test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_REPOSITORY" = "$CANDIDATE_REPOSITORY"
-          test "$(id -u)" != 0
-
-          base_sha=$(python3 - "$PIN_LIST" "$REQUESTED_SHA" <<'PY'
-          import json
-          import re
-          import sys
-
-          pin_list, requested = sys.argv[1], sys.argv[2]
-          with open(pin_list, encoding="utf-8") as handle:
-              document = json.load(handle)
-          if document.get("schema") != 1:
-              raise SystemExit("trusted pin list schema is not 1")
-          if document.get("repository") != "alloto-ai/alloto-desktop":
-              raise SystemExit("trusted pin list is for another repository")
-          if document.get("candidate_ref") != "refs/pull/17/head":
-              raise SystemExit("trusted pin list is for another candidate ref")
-          pins = document.get("pins")
-          if not isinstance(pins, dict):
-              raise SystemExit("trusted pin list has no pins")
-          if not re.fullmatch(r"[0-9a-f]{64}", requested or ""):
-              raise SystemExit("candidate_sha must be an exact 64-hex commit")
-          entry = pins.get(requested)
-          if not isinstance(entry, dict) or entry.get("approved") is not True:
-              raise SystemExit("candidate_sha is not an approved tracked pin")
-          base = entry.get("preserves")
-          if base is not None:
-              if not re.fullmatch(r"[0-9a-f]{64}", base) or base not in pins:
-                  raise SystemExit("preserved base pin is invalid")
-          if not base:
-              base = ""
-          print(base)
-          PY
-          )
-          pin_list_sha256=$(shasum -a 256 "$PIN_LIST" | awk '{print $1}')
-
-          workflow_sha=$(git rev-parse HEAD)
-          test "$workflow_sha" = "$GITHUB_SHA"
-          origin_url=$(git remote get-url origin)
-          case "$origin_url" in
-            https://github.com/alloto-ai/alloto-desktop|https://github.com/alloto-ai/alloto-desktop.git) ;;
-            *)
-              echo "::error::origin is not the reviewed same repository"
-              exit 1
-              ;;
-          esac
-
-          git fetch --no-tags origin "$CANDIDATE_REF"
-          candidate_sha=$(git rev-parse FETCH_HEAD)
-          if [ "$candidate_sha" != "$REQUESTED_SHA" ]; then
-            echo "::error::#17 head is not the explicitly requested approved pin"
-            exit 1
-          fi
-          base_is_ancestor=false
-          if [ -n "$base_sha" ]; then
-            if ! git cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-              git fetch --no-tags origin "$base_sha"
-            fi
-            git merge-base --is-ancestor "$base_sha" "$candidate_sha"
-            base_is_ancestor=true
-          fi
-
-          archive_path="/private/var/tmp/alloto-d1-candidate-${GITHUB_RUN_ID}.tar"
-          git archive --format=tar -o "$archive_path" "$candidate_sha"
-          chmod 0644 "$archive_path"
-          archive_sha256=$(shasum -a 256 "$archive_path" | awk '{print $1}')
-          provenance_path="$RUNNER_TEMP/d1-provenance.json"
-          export CANDIDATE_SHA="$candidate_sha"
-          export BASE_SHA="$base_sha"
-          export BASE_IS_ANCESTOR="$base_is_ancestor"
-          export ORIGIN_URL="$origin_url"
-          export PIN_LIST_SHA256="$pin_list_sha256"
-          export ARCHIVE_SHA256="$archive_sha256"
-          python3 - "$provenance_path" <<'PY'
-          import json
-          import os
-          import sys
-
-          document = {
-              "repository": os.environ["GITHUB_REPOSITORY"],
-              "event": os.environ["GITHUB_EVENT_NAME"],
-              "workflow_ref": os.environ["GITHUB_REF"],
-              "workflow_sha": os.environ["GITHUB_SHA"],
-              "candidate_ref": os.environ["CANDIDATE_REF"],
-              "candidate_sha": os.environ["CANDIDATE_SHA"],
-              "base_sha": os.environ["BASE_SHA"],
-              "base_is_ancestor": os.environ["BASE_IS_ANCESTOR"] == "true",
-              "pin_list_sha256": os.environ["PIN_LIST_SHA256"],
-              "archive_sha256": os.environ["ARCHIVE_SHA256"],
-              "origin_url": os.environ["ORIGIN_URL"],
-              "archive": "git archive",
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as handle:
-              json.dump(document, handle, indent=2, sort_keys=True)
-              handle.write("\n")
-          PY
-
-      - name: Read the reviewed toolchain pin
-        id: toolchain
+      - name: Refuse unproved hosted execution
         shell: bash
         run: |
           set -euo pipefail
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test "$channel" = "1.100.1"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo '::error::D1 hosted execution refused; not a hosted proof. No candidate fetched or run.'
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### D1 hosted isolation — disabled
 
-      - name: Install the pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.toolchain.outputs.channel }}
-
-      - name: Prove the hosted boundary and run the ignored setup suite
-        shell: bash
-        env:
-          ALLOTO_D1_ARCHIVE: /private/var/tmp/alloto-d1-candidate-${{ github.run_id }}.tar
-          ALLOTO_D1_PINS: ${{ github.workspace }}/scripts/tests/d1_trusted_pins.json
-          ALLOTO_D1_PROVENANCE: ${{ runner.temp }}/d1-provenance.json
-          ALLOTO_D1_REPORT: ${{ runner.temp }}/d1-isolation-report.json
-          ALLOTO_D1_CANDIDATE_SHA: ${{ inputs.candidate_sha }}
-          ALLOTO_D1_TOOLCHAIN: ${{ steps.toolchain.outputs.channel }}
-          ALLOTO_D1_APPROVED_LAUNCH: github-hosted-macos-15
-        run: |
-          set -euo pipefail
-          sudo python3 scripts/tests/d1_hosted_isolation.py \
-            --candidate-archive "$ALLOTO_D1_ARCHIVE" \
-            --pins "$ALLOTO_D1_PINS" \
-            --approved-hosted-launch "$ALLOTO_D1_APPROVED_LAUNCH" \
-            --hosted-runner-environment "$RUNNER_ENVIRONMENT" \
-            --hosted-runner-os "$RUNNER_OS" \
-            --hosted-github-actions "$GITHUB_ACTIONS" \
-            --hosted-repository "$GITHUB_REPOSITORY" \
-            --candidate-sha "$ALLOTO_D1_CANDIDATE_SHA" \
-            --workflow-sha "$GITHUB_SHA" \
-            --provenance "$ALLOTO_D1_PROVENANCE" \
-            --runner-home "$HOME" \
-            --runner-uid "$(id -u)" \
-            --runner-rustup-home "${RUSTUP_HOME:-$HOME/.rustup}" \
-            --runner-cargo-bin "${CARGO_HOME:-$HOME/.cargo}/bin" \
-            --toolchain-channel "$ALLOTO_D1_TOOLCHAIN" \
-            --report "$ALLOTO_D1_REPORT"
-
-      - name: Remove the candidate archive
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -f "/private/var/tmp/alloto-d1-candidate-${GITHUB_RUN_ID}.tar"
-
-      - name: Publish the isolation report summary
-        if: always()
-        shell: bash
-        env:
-          ALLOTO_D1_REPORT: ${{ runner.temp }}/d1-isolation-report.json
-        run: |
-          set -euo pipefail
-          if [ ! -s "$ALLOTO_D1_REPORT" ]; then
-            echo "::error::the isolation harness produced no report"
-            exit 1
-          fi
-          python3 - "$ALLOTO_D1_REPORT" "$GITHUB_STEP_SUMMARY" <<'PY'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as handle:
-              report = json.load(handle)
-          lines = [
-              "### D1 hosted isolation",
-              "",
-              f"- status: `{report.get('status')}`",
-              f"- stage: `{report.get('stage')}`",
-              f"- listed: `{report.get('listed')}`",
-              f"- passed: `{report.get('passed')}`",
-              f"- failed: `{report.get('failed')}`",
-              f"- ignored/refused: `{report.get('ignored')}`",
-              f"- blocked: `{len(report.get('blocked') or [])}`",
-              f"- cleanup errors: `{len(report.get('cleanup', {}).get('errors') or [])}`",
-              f"- pin list sha256: `{report.get('pin_list_sha256')}`",
-              f"- archive sha256: `{report.get('archive_sha256')}`",
-              f"- postcheck unchanged: `{report.get('postcheck', {}).get('unchanged')}`",
-              f"- reason: {report.get('reason') or '(none)'}",
-          ]
-          with open(sys.argv[2], "a", encoding="utf-8") as handle:
-              handle.write("\n".join(lines) + "\n")
-
-          expected = {
-              "status": "passed",
-              "listed": 21,
-              "passed": 21,
-              "failed": 0,
-              "ignored": 0,
-          }
-          actual = {key: report.get(key) for key in expected}
-          if (
-              actual != expected
-              or report.get("by_module") != {"execute": 16, "fsops": 3, "store": 2}
-              or report.get("postcheck", {}).get("unchanged") is not True
-              or report.get("cleanup", {}).get("errors")
-              or not report.get("build_artifact_sha256")
-              or not report.get("staged_executable_sha256")
-              or not report.get("pin_list_sha256")
-              or not report.get("archive_sha256")
-              or report.get("pins", {}).get("candidate_sha")
-              != report.get("provenance", {}).get("candidate_sha")
-          ):
-              print(f"::error::isolation report is not a passing proof: {actual}")
-              sys.exit(1)
-          PY
-
-      - name: Upload the isolation report
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: d1-isolation-report-${{ github.run_id }}
-          path: ${{ runner.temp }}/d1-isolation-report.json
-          if-no-files-found: error
-          retention-days: 14
+          - status: refused
+          - candidate fetched or run: no
+          - reason: independent cold dependency/toolchain trust and full process-tree/account cleanup are unproved
+          - config-writing tests: not authorized
+          EOF
+          exit 2
