@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "slice": 2,
-  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with relative evidence.",
+  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with fixed evidence ids. Windows CLI clients also declare wsl_config_candidates (Linux home templates) so a WSL report can never borrow a native Windows path.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
@@ -40,6 +40,11 @@
           "%USERPROFILE%\\.claude\\settings.json",
           "%USERPROFILE%\\.claude\\settings.local.json",
           "%USERPROFILE%\\.claude.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.claude/settings.json",
+          "~/.claude/settings.local.json",
+          "~/.claude.json"
         ]
       },
       "format": {
@@ -136,6 +141,10 @@
         "config_candidates": [
           "%USERPROFILE%\\.codex\\config.toml",
           "%USERPROFILE%\\.codex\\auth.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.codex/config.toml",
+          "~/.codex/auth.json"
         ]
       },
       "format": {
@@ -182,6 +191,10 @@
         "config_candidates": [
           "%USERPROFILE%\\.config\\opencode\\opencode.json",
           "%USERPROFILE%\\.config\\opencode\\opencode.jsonc"
+        ],
+        "wsl_config_candidates": [
+          "~/.config/opencode/opencode.json",
+          "~/.config/opencode/opencode.jsonc"
         ]
       },
       "format": {
@@ -238,6 +251,12 @@
           "%USERPROFILE%\\.config\\kilo\\kilo.json",
           "%USERPROFILE%\\.config\\kilo\\opencode.json",
           "%USERPROFILE%\\.config\\kilo\\opencode.jsonc"
+        ],
+        "wsl_config_candidates": [
+          "~/.config/kilo/kilo.jsonc",
+          "~/.config/kilo/kilo.json",
+          "~/.config/kilo/opencode.json",
+          "~/.config/kilo/opencode.jsonc"
         ]
       },
       "format": {
@@ -474,6 +493,9 @@
         "extension_globs": [],
         "config_candidates": [
           "%USERPROFILE%\\.openclaw\\openclaw.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.openclaw/openclaw.json"
         ]
       },
       "format": {
@@ -519,6 +541,9 @@
         "config_candidates": [
           "%LOCALAPPDATA%\\hermes\\config.yaml",
           "%USERPROFILE%\\.hermes\\config.yaml"
+        ],
+        "wsl_config_candidates": [
+          "~/.hermes/config.yaml"
         ]
       },
       "format": {
@@ -564,6 +589,10 @@
         "config_candidates": [
           "%USERPROFILE%\\.codebuddy\\models.json",
           "%USERPROFILE%\\.codebuddy\\settings.json"
+        ],
+        "wsl_config_candidates": [
+          "~/.codebuddy/models.json",
+          "~/.codebuddy/settings.json"
         ]
       },
       "format": {

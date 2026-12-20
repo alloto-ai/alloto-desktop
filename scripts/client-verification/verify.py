@@ -61,7 +61,8 @@ WSL_STATUSES = ("not_applicable", "not_requested", "listed", "unknown")
 # Slice 2 manual matrix. Every item below needs a real install, a real config
 # read, GUI interaction, a login, or a paid/keyed request. None of them can be
 # established by this metadata-only harness, so they stay ``pending_manual``
-# with a fixed reason until a human observation pack is supplied.
+# with a fixed reason until a human supplies a manual report in an observation
+# pack. A ``reported`` value is a human assertion, never a machine observation.
 MANUAL_ITEMS = (
     "version",
     "config_path",
@@ -70,6 +71,9 @@ MANUAL_ITEMS = (
     "session_visibility_after_switch_back",
     "gateway_request",
 )
+
+ITEM_STATUSES = ("reported", "pending_manual")
+ROW_STATUSES = ("pending_manual", "partially_reported", "reported")
 
 PENDING_REASONS = (
     "requires_client_execution",
@@ -82,25 +86,51 @@ PENDING_REASONS = (
     "requires_wsl_distribution",
 )
 
+# Evidence is a fixed, check-scoped identifier. A pack carries no file name, no
+# path, and no attachment; the verifier never opens one. ``EVIDENCE_BY_ITEM`` is
+# the full vocabulary: an About-dialog id can never back a config-read claim.
+EVIDENCE_BY_ITEM = {
+    "version": ("about-dialog", "cli-version", "package-metadata"),
+    "config_path": ("path-listing",),
+    "config_read": ("config-effect", "config-log"),
+    "restart": ("restart-prompt", "no-restart-observed"),
+    "session_visibility_after_switch_back": ("session-list",),
+}
 OBSERVATION_SOURCES = ("about_dialog", "cli_output", "package_manager")
+VERSION_SOURCE_EVIDENCE = {
+    "about_dialog": "about-dialog",
+    "cli_output": "cli-version",
+    "package_manager": "package-metadata",
+}
+EVIDENCE_FIELDS = {
+    "version": "version_evidence",
+    "config_path": "path_evidence",
+    "config_read": "read_evidence",
+    "restart": "restart_evidence",
+    "session_visibility_after_switch_back": "session_evidence",
+}
 RESTART_MODES = ("none", "reload", "quit_reopen", "reopen")
 VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+_-]{0,63}$")
-EVIDENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
 OBSERVATION_ENTRY_KEYS = frozenset(
     {
         "client_id",
         "platform",
         "scope",
         "checked_by",
-        "evidence",
+        "redaction_attested",
         "version",
         "version_source",
+        "version_evidence",
         "path_declared",
         "path_matches_declared",
+        "path_evidence",
         "config_read",
+        "read_evidence",
         "restart_needed",
         "restart_mode",
+        "restart_evidence",
         "session_visible_after_switch_back",
+        "session_evidence",
     }
 )
 OBSERVED_FIELDS = (
@@ -144,6 +174,15 @@ def load_manifest(path: Path) -> dict[str, Any]:
         for key in ("id", "display_name", "kind", "macos", "windows"):
             if key not in client:
                 raise VerificationError("manifest_missing_fields")
+        wsl_candidates = client["windows"].get("wsl_config_candidates")
+        if wsl_candidates is not None:
+            if not isinstance(wsl_candidates, list) or not all(
+                isinstance(item, str) and item.startswith("~/")
+                for item in wsl_candidates
+            ):
+                raise VerificationError("manifest_wsl_candidates_invalid")
+        if client["kind"] == "cli" and not wsl_candidates:
+            raise VerificationError("manifest_wsl_candidates_missing")
         format_config = client.get("format")
         if format_config is not None:
             if not isinstance(format_config, dict):
@@ -475,14 +514,13 @@ def probe_wsl(ctx: RunContext) -> dict[str, Any]:
     return interpret_wsl_result(completed.returncode, completed.stdout, completed.stderr)
 
 
-def _valid_evidence(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and 0 < len(value) <= 128
-        and ".." not in value
-        and "\\" not in value
-        and EVIDENCE_RE.match(value) is not None
-    )
+OBSERVED_KEY_BY_ITEM = {
+    "version": "version",
+    "config_path": "path_declared",
+    "config_read": "config_read",
+    "restart": "restart_needed",
+    "session_visibility_after_switch_back": "session_visible_after_switch_back",
+}
 
 
 def _has_observed_fields(entry: dict[str, Any]) -> bool:
@@ -492,20 +530,23 @@ def _has_observed_fields(entry: dict[str, Any]) -> bool:
 def _validate_observation(
     entry: Any, clients: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
-    """Validate one human-supplied observation before it can appear in a report.
+    """Validate one human-supplied manual report before it can be emitted.
 
-    The pack is the only way a slice-2 field becomes ``observed``. Strict keys,
-    fixed enums, manifest-declared paths, and relative evidence names keep a
-    typo or an absolute path from leaking into a hosted artifact.
+    A pack is the only way a slice-2 item becomes ``reported``. Evidence is a
+    fixed, check-scoped identifier, not a file name: the verifier never opens an
+    attachment. ``redaction_attested`` is a human claim that screenshots or logs
+    were redacted before the pack was committed; schema checks cannot guarantee
+    that, so the README says so explicitly.
     """
 
     if not isinstance(entry, dict):
         raise VerificationError("observations_entry_invalid")
-    unknown = set(entry) - OBSERVATION_ENTRY_KEYS
-    if unknown:
+    if set(entry) - OBSERVATION_ENTRY_KEYS:
         raise VerificationError("observations_unknown_field")
 
     client_id = entry.get("client_id")
+    if not isinstance(client_id, str):
+        raise VerificationError("observations_client_id_invalid")
     if client_id not in clients:
         raise VerificationError("observations_unknown_client")
     platform = entry.get("platform")
@@ -520,11 +561,30 @@ def _validate_observation(
     if entry.get("checked_by", "manual") != "manual":
         raise VerificationError("observations_checked_by_invalid")
 
-    evidence = entry.get("evidence", [])
-    if not isinstance(evidence, list) or not all(_valid_evidence(item) for item in evidence):
-        raise VerificationError("observations_evidence_invalid")
-    if _has_observed_fields(entry) and not evidence:
-        raise VerificationError("observations_evidence_required")
+    if "redaction_attested" in entry and not isinstance(
+        entry["redaction_attested"], bool
+    ):
+        raise VerificationError("observations_redaction_attestation_invalid")
+    reported_items = _has_observed_fields(entry)
+    if reported_items:
+        if "redaction_attested" not in entry:
+            raise VerificationError("observations_redaction_attestation_required")
+        if entry["redaction_attested"] is not True:
+            raise VerificationError("observations_redaction_attestation_required")
+
+    for item, evidence_field in EVIDENCE_FIELDS.items():
+        reported = OBSERVED_KEY_BY_ITEM[item] in entry
+        if reported and evidence_field not in entry:
+            raise VerificationError("observations_evidence_required")
+        if not reported and evidence_field in entry:
+            raise VerificationError("observations_evidence_without_assertion")
+        if evidence_field in entry:
+            value = entry[evidence_field]
+            if (
+                not isinstance(value, str)
+                or value not in EVIDENCE_BY_ITEM[item]
+            ):
+                raise VerificationError("observations_evidence_invalid")
 
     if ("version" in entry) != ("version_source" in entry):
         raise VerificationError("observations_version_source_invalid")
@@ -533,14 +593,22 @@ def _validate_observation(
             raise VerificationError("observations_version_invalid")
         if entry["version_source"] not in OBSERVATION_SOURCES:
             raise VerificationError("observations_version_source_invalid")
+        if entry["version_evidence"] != VERSION_SOURCE_EVIDENCE[entry["version_source"]]:
+            raise VerificationError("observations_version_evidence_mismatch")
 
     if ("path_declared" in entry) != ("path_matches_declared" in entry):
         raise VerificationError("observations_path_incomplete")
     if "path_declared" in entry:
-        if (
-            not isinstance(entry["path_declared"], str)
-            or entry["path_declared"] not in client[platform]["config_candidates"]
-        ):
+        declared = entry["path_declared"]
+        if not isinstance(declared, str):
+            raise VerificationError("observations_path_incomplete")
+        if scope == "wsl":
+            # A WSL observation uses the Linux home template, never a native
+            # Windows %VARIABLE% template. WSL candidates are declared in the
+            # manifest's windows.wsl_config_candidates.
+            if declared not in client["windows"].get("wsl_config_candidates", []):
+                raise VerificationError("observations_path_not_wsl_scoped")
+        elif declared not in client[platform]["config_candidates"]:
             raise VerificationError("observations_path_not_declared")
         if not isinstance(entry["path_matches_declared"], bool):
             raise VerificationError("observations_path_incomplete")
@@ -557,6 +625,11 @@ def _validate_observation(
             raise VerificationError("observations_restart_mode_invalid")
         if entry["restart_needed"] != (entry["restart_mode"] != "none"):
             raise VerificationError("observations_restart_inconsistent")
+        expected_evidence = (
+            "restart-prompt" if entry["restart_needed"] else "no-restart-observed"
+        )
+        if entry["restart_evidence"] != expected_evidence:
+            raise VerificationError("observations_restart_evidence_mismatch")
 
     if "session_visible_after_switch_back" in entry and not isinstance(
         entry["session_visible_after_switch_back"], bool
@@ -630,10 +703,10 @@ def manual_default_reason(client: dict[str, Any], item: str, scope: str) -> str:
 
 def _row_status(items: dict[str, Any]) -> str:
     statuses = [item["status"] for item in items.values()]
-    if all(status == "observed" for status in statuses):
-        return "observed"
-    if any(status == "observed" for status in statuses):
-        return "partially_observed"
+    if all(status == "reported" for status in statuses):
+        return "reported"
+    if any(status == "reported" for status in statuses):
+        return "partially_reported"
     return "pending_manual"
 
 
@@ -650,43 +723,51 @@ def build_manual_row(
         }
         for name in MANUAL_ITEMS
     }
-    evidence: list[str] = []
     if observation:
-        evidence = list(observation.get("evidence", []))
         if "version" in observation:
             items["version"] = {
-                "status": "observed",
+                "status": "reported",
                 "value": observation["version"],
                 "source": observation["version_source"],
-                "verified_by": "manual",
+                "evidence": observation["version_evidence"],
+                "assertion": "manual_report",
+                "reported_by": "manual",
             }
         if "path_declared" in observation:
             items["config_path"] = {
-                "status": "observed",
+                "status": "reported",
                 "declared": observation["path_declared"],
                 "matches_declared": bool(observation["path_matches_declared"]),
-                "verified_by": "manual",
+                "evidence": observation["path_evidence"],
+                "assertion": "manual_report",
+                "reported_by": "manual",
             }
         if "config_read" in observation:
             items["config_read"] = {
-                "status": "observed",
+                "status": "reported",
                 "read": bool(observation["config_read"]),
-                "verified_by": "manual",
+                "evidence": observation["read_evidence"],
+                "assertion": "manual_report",
+                "reported_by": "manual",
             }
         if "restart_needed" in observation:
             items["restart"] = {
-                "status": "observed",
+                "status": "reported",
                 "needed": bool(observation["restart_needed"]),
                 "mode": observation["restart_mode"],
-                "verified_by": "manual",
+                "evidence": observation["restart_evidence"],
+                "assertion": "manual_report",
+                "reported_by": "manual",
             }
         if "session_visible_after_switch_back" in observation:
             items["session_visibility_after_switch_back"] = {
-                "status": "observed",
+                "status": "reported",
                 "visible_after_switch_back": bool(
                     observation["session_visible_after_switch_back"]
                 ),
-                "verified_by": "manual",
+                "evidence": observation["session_evidence"],
+                "assertion": "manual_report",
+                "reported_by": "manual",
             }
 
     status = _row_status(items)
@@ -694,8 +775,8 @@ def build_manual_row(
         "platform": ctx.platform,
         "scope": scope,
         "status": status,
+        "assertion": "manual_report" if status != "pending_manual" else None,
         "checked_by": "manual" if status != "pending_manual" else None,
-        "evidence": evidence if status != "pending_manual" else [],
         "items": items,
     }
 
@@ -724,10 +805,10 @@ def build_manual_verification(
         }
     )
     statuses = {row["status"] for row in rows}
-    if statuses == {"observed"}:
-        status = "observed"
-    elif statuses & {"observed", "partially_observed"}:
-        status = "partially_observed"
+    if statuses == {"reported"}:
+        status = "reported"
+    elif statuses & {"reported", "partially_reported"}:
+        status = "partially_reported"
     else:
         status = "pending_manual"
     return {"status": status, "pending_reasons": reasons, "rows": rows}
@@ -955,11 +1036,11 @@ def collect(
         row for item in observations for row in item["manual_verification"]["rows"]
     ]
     manual_total = sum(len(row["items"]) for row in manual_rows)
-    manual_observed = sum(
+    manual_reported = sum(
         1
         for row in manual_rows
         for entry in row["items"].values()
-        if entry["status"] == "observed"
+        if entry["status"] == "reported"
     )
     pending_by_reason: dict[str, int] = {}
     for row in manual_rows:
@@ -1004,12 +1085,12 @@ def collect(
             "install_checks_deferred": len(observations),
             "version_checks_deferred": len(observations),
             "manual_checks_total": manual_total,
-            "manual_checks_observed": manual_observed,
-            "manual_checks_pending": manual_total - manual_observed,
+            "manual_checks_reported": manual_reported,
+            "manual_checks_pending": manual_total - manual_reported,
             "manual_clients_pending": sum(
                 1
                 for item in observations
-                if item["manual_verification"]["status"] != "observed"
+                if item["manual_verification"]["status"] != "reported"
             ),
         },
         "manual_verification": {
@@ -1017,8 +1098,8 @@ def collect(
             "entries_used": len(manual_observations or {}),
             "entries_ignored_other_platform": ignored_observation_entries,
             "checks_total": manual_total,
-            "checks_observed": manual_observed,
-            "checks_pending": manual_total - manual_observed,
+            "checks_reported": manual_reported,
+            "checks_pending": manual_total - manual_reported,
             "pending_by_reason": dict(sorted(pending_by_reason.items())),
         },
         "manifest": {
@@ -1039,8 +1120,9 @@ def collect(
             "That any real client config has the synthetic format shown here.",
             "That switching accounts preserves sessions, that signed thinking is accepted, or that keychain access is non-interactive.",
             "That WSL2 is present or usable; WSL is a failed-safe list/count only and is never started.",
-            "That an item in the manual matrix is real unless a human observation pack supplied it with evidence; without a pack every item is a pending checklist entry.",
-            "That a real absolute client path, version, or session result is contained in this artifact; the matrix records declared templates and match booleans. Raw paths belong to the outer report, outside this workflow.",
+            "That an item in the manual matrix is a machine observation; a reported value is a human manual report tied to a fixed evidence id, not something this workflow verified.",
+            "That the evidence ids correspond to redacted artifacts; no attachment is read or uploaded, and redaction is only a human attestation, not something the schema can guarantee.",
+            "That a real absolute client path, version, or session result is contained in this artifact; the matrix records declared templates and match booleans. Raw paths and any redacted artifacts belong to the outer report, outside this workflow.",
         ],
     }
 
@@ -1078,25 +1160,26 @@ def _detection_details(client: dict[str, Any]) -> list[str]:
 
 
 def _manual_item_cell(item: dict[str, Any]) -> str:
-    if item["status"] != "observed":
+    if item["status"] != "reported":
         return f"待核对 (`{item['reason']}`)"
     if "value" in item:
-        return f"`{item['value']}`"
-    if "declared" in item:
-        return f"`{item['declared']}` match={str(item['matches_declared']).lower()}"
-    if "read" in item:
-        return "已读取" if item["read"] else "未读取"
-    if "needed" in item:
-        if item["needed"]:
-            return f"需要重启（`{item['mode']}`）"
-        return "无需重启"
-    if "visible_after_switch_back" in item:
-        return (
-            "可见"
-            if item["visible_after_switch_back"]
-            else "不可见"
+        value = f"`{item['value']}`"
+    elif "declared" in item:
+        value = (
+            f"`{item['declared']}` match={str(item['matches_declared']).lower()}"
         )
-    return "observed"
+    elif "read" in item:
+        value = "已读取" if item["read"] else "未读取"
+    elif "needed" in item:
+        value = f"需要重启（`{item['mode']}`）" if item["needed"] else "无需重启"
+    elif "visible_after_switch_back" in item:
+        value = "可见" if item["visible_after_switch_back"] else "不可见"
+    else:
+        return "人工报告（无字段）"
+    evidence = item.get("evidence")
+    if evidence:
+        return f"{value}（人工报告，证据 `{evidence}`）"
+    return f"{value}（人工报告）"
 
 
 def _manual_row_reasons(row: dict[str, Any]) -> str:
@@ -1159,7 +1242,7 @@ def render_markdown(doc: dict[str, Any]) -> str:
     )
     lines.append(
         f"- 人工核对项：共 {summary['manual_checks_total']} 项，"
-        f"已有人工证据 {summary['manual_checks_observed']} 项，"
+        f"已有人工报告 {summary['manual_checks_reported']} 项，"
         f"待人工 {summary['manual_checks_pending']} 项；"
         f"待人工客户端 {summary['manual_clients_pending']} 家"
     )
@@ -1227,7 +1310,10 @@ def render_markdown(doc: dict[str, Any]) -> str:
     lines.append("")
     lines.append(
         "每个“客户端 × 系统 × 作用域”一行。`pending` 是待办清单，不是实测；"
-        "只有带人工证据的 observation pack 才能把某项变成 observed。"
+        "只有人工 observation pack 才能把某项变成 `reported`。"
+        "`reported` 是人工填写的报告，不是本工作流实测；括号里是固定的证据编号，"
+        "附件本身不读取、不上传。WSL 作用域只接受 Linux 家目录模板（例如 "
+        "`~/.codex/config.toml`），不接受原生 Windows `%VAR%` 模板。"
         "版本、真实路径匹配、是否读取、是否重启、切回后会话可见这五项都需要"
         "真实安装、客户端交互、登录或带 Key 的请求，本工作流不执行这些动作。"
     )
@@ -1252,7 +1338,12 @@ def render_markdown(doc: dict[str, Any]) -> str:
                         _manual_item_cell(items["session_visibility_after_switch_back"])
                     ),
                     status=_md_cell(
-                        row["status"] + ("；" + _manual_row_reasons(row) if row["status"] != "observed" else "")
+                        row["status"]
+                        + (
+                            "；" + _manual_row_reasons(row)
+                            if row["status"] != "reported"
+                            else "；人工报告"
+                        )
                     ),
                 )
             )

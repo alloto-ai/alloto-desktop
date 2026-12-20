@@ -25,9 +25,12 @@
 # Slice 2 keeps the same metadata/fixture collection and adds a per-client,
 # per-system, per-scope manual checklist. Every version, real-path, config-read,
 # restart, session-visibility and gateway item stays `pending_manual` with a
-# fixed reason unless a human supplies a validated observation pack. This
-# workflow still executes no client, installs nothing, reads no real config,
-# and sends no client traffic.
+# fixed reason unless a human supplies a validated observation pack. A reported
+# item is a human manual report with a fixed evidence id; no attachment is read
+# or uploaded, and redaction is only a human attestation. WSL rows use Linux
+# home templates from the manifest, never native Windows paths. This workflow
+# still executes no client, installs nothing, reads no real config, and sends no
+# client traffic.
 #
 # Its remaining manual-only scope:
 #   * version from a client's About dialog or CLI output (typed by a human);
@@ -62,7 +65,7 @@ on:
         type: boolean
         default: true
       observations_path:
-        description: Optional repo-relative JSON pack of human observations; validated, runs nothing.
+        description: Optional repo-relative JSON pack of human manual reports (validated; no attachments).
         required: false
         type: string
         default: ""
@@ -147,19 +150,8 @@ jobs:
           set -euo pipefail
           test -s client-verification-output/report.md
           test -s client-verification-output/observations.json
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          doc = json.loads(
-              Path("client-verification-output/observations.json").read_text(
-                  encoding="utf-8"
-              )
-          )
-          rows = doc.get("manual_verification", {}).get("rows", [])
-          if doc.get("slice") != 2 or not rows:
-              raise SystemExit("manual verification matrix missing")
-          PY
+          python3 scripts/client-verification/validate_output.py \
+            --out client-verification-output
 
       - name: Assert both report files exist (Windows)
         if: runner.os == 'Windows'
@@ -175,10 +167,14 @@ jobs:
               throw "empty report file: $name"
             }
           }
-          $doc = Get-Content -Raw -LiteralPath 'client-verification-output/observations.json' | ConvertFrom-Json
-          if ($null -eq $doc.manual_verification -or @($doc.manual_verification.rows).Count -eq 0) {
-            throw 'manual verification matrix missing'
+          $python = $null
+          foreach ($name in @('python', 'python3')) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { $python = $cmd.Source; break }
           }
+          if ($null -eq $python) { throw 'Python 3 is required to validate the artifact' }
+          & $python scripts/client-verification/validate_output.py --out client-verification-output
+          if ($LASTEXITCODE -ne 0) { throw "validate_output.py exited with $LASTEXITCODE" }
 
       - name: Upload the two known report files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

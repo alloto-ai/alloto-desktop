@@ -68,6 +68,18 @@ class ManifestTests(unittest.TestCase):
                     self.assertNotIn("state_5.sqlite", lowered)
                     self.assertNotIn("state.vscdb", lowered)
 
+    def test_cli_clients_declare_wsl_scoped_paths(self) -> None:
+        for client in manifest()["clients"]:
+            candidates = client["windows"].get("wsl_config_candidates")
+            if client["kind"] != "cli":
+                self.assertIsNone(candidates, client["id"])
+                continue
+            self.assertTrue(candidates, client["id"])
+            for candidate in candidates:
+                self.assertTrue(candidate.startswith("~/"), candidate)
+                self.assertNotIn("%", candidate)
+                self.assertNotIn("\\\\", candidate)
+
 
 class JsoncTests(unittest.TestCase):
     def test_comments_and_trailing_commas_are_accepted(self) -> None:
@@ -240,7 +252,11 @@ class FixtureHarness(unittest.TestCase):
         return sentinel
 
     def _run_fixture(
-        self, root: Path, out: Path, extra_args: tuple[str, ...] = ()
+        self,
+        root: Path,
+        out: Path,
+        extra_args: tuple[str, ...] = (),
+        platform: str = "macos",
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("GITHUB_ACTIONS", None)
@@ -256,7 +272,7 @@ class FixtureHarness(unittest.TestCase):
                 str(root),
                 "--allow-local-fixture",
                 "--platform",
-                "macos",
+                platform,
                 "--no-probe-wsl",
                 *extra_args,
             ],
@@ -421,17 +437,24 @@ class WorkflowTests(unittest.TestCase):
             "ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}", self.text
         )
         self.assertEqual(self.text.count("--observations"), 2)
-        self.assertIn("manual verification matrix missing", self.text)
+        self.assertIn("validate_output.py", self.text)
 
-    def test_the_assert_step_checks_the_manual_matrix(self) -> None:
-        assert_step = self.text.split("Assert both report files exist (macOS)", 1)[1]
-        assert_step = assert_step.split("Upload the two known report files", 1)[0]
-        self.assertIn('doc.get("slice") != 2', assert_step)
+    def test_both_assert_steps_run_the_actual_structure_validator(self) -> None:
+        macos_step = self.text.split("Assert both report files exist (macOS)", 1)[1]
+        macos_step = macos_step.split("Assert both report files exist (Windows)", 1)[0]
+        self.assertIn("validate_output.py", macos_step)
+        self.assertIn("--out client-verification-output", macos_step)
+
         windows_step = self.text.split("Assert both report files exist (Windows)", 1)[1]
         windows_step = windows_step.split(
-            "Assert both report files exist (macOS)", 1
+            "Upload the two known report files", 1
         )[0]
-        self.assertIn("manual_verification.rows", windows_step)
+        self.assertIn("validate_output.py", windows_step)
+        self.assertIn("--out client-verification-output", windows_step)
+        # The matrix lives under clients[*], so no top-level or ad-hoc parse.
+        self.assertNotIn("ConvertFrom-Json", self.text)
+        self.assertNotIn('doc.get("slice")', self.text)
+        self.assertNotIn('"rows" in top', self.text)
 
 
 class ManualMatrixTests(unittest.TestCase):
@@ -455,6 +478,7 @@ class ManualMatrixTests(unittest.TestCase):
                 row = result["rows"][0]
                 self.assertEqual(row["scope"], "native")
                 self.assertEqual(row["status"], "pending_manual")
+                self.assertIsNone(row["assertion"])
                 self.assertEqual(set(row["items"]), set(verify.MANUAL_ITEMS))
                 for item, entry in row["items"].items():
                     self.assertEqual(entry["status"], "pending_manual")
@@ -485,50 +509,50 @@ class ManualMatrixTests(unittest.TestCase):
                 else:
                     self.assertEqual(scopes, ["native"])
 
-    def test_gateway_stays_pending_even_with_a_full_observation(self) -> None:
+    def test_reported_items_are_marked_as_manual_reports_with_evidence(self) -> None:
         ctx = SimpleNamespace(platform="macos")
         client = self._client("claude-code")
-        observation = _entry(
-            version="1.2.3-test",
-            version_source="cli_output",
-            path_declared="~/.claude/settings.json",
-            path_matches_declared=True,
-            config_read=True,
-            restart_needed=False,
-            restart_mode="none",
-            session_visible_after_switch_back=True,
-        )
         result = verify.build_manual_verification(
-            ctx, client, {("claude-code", "macos", "native"): observation}
+            ctx,
+            client,
+            {("claude-code", "macos", "native"): _report_entry()},
         )
         row = result["rows"][0]
+        for item in ("version", "config_path", "config_read", "restart",
+                     "session_visibility_after_switch_back"):
+            self.assertEqual(row["items"][item]["status"], "reported")
+            self.assertEqual(row["items"][item]["assertion"], "manual_report")
+            self.assertEqual(row["items"][item]["reported_by"], "manual")
+            self.assertIn(
+                row["items"][item]["evidence"], verify.EVIDENCE_BY_ITEM[item]
+            )
         self.assertEqual(row["items"]["gateway_request"]["status"], "pending_manual")
         self.assertEqual(
             row["items"]["gateway_request"]["reason"], "requires_paid_request"
         )
-        self.assertEqual(row["status"], "partially_observed")
-        self.assertEqual(result["status"], "partially_observed")
+        self.assertEqual(row["status"], "partially_reported")
+        self.assertEqual(result["status"], "partially_reported")
+        self.assertEqual(row["assertion"], "manual_report")
         self.assertEqual(row["checked_by"], "manual")
-        self.assertEqual(row["evidence"], ["claude-code-version.txt"])
 
-    def test_a_pack_cannot_mark_a_row_fully_observed(self) -> None:
+    def test_a_pack_cannot_mark_a_row_fully_reported(self) -> None:
         ctx = SimpleNamespace(platform="macos")
         for client in manifest()["clients"]:
-            observation = _entry(
-                version="1.2.3-test",
-                version_source="about_dialog",
+            observation = _report_entry(
+                client_id=client["id"],
                 path_declared=client["macos"]["config_candidates"][0],
                 path_matches_declared=False,
                 config_read=False,
                 restart_needed=True,
                 restart_mode="reopen",
+                restart_evidence="restart-prompt",
                 session_visible_after_switch_back=False,
             )
             result = verify.build_manual_verification(
                 ctx, client, {(client["id"], "macos", "native"): observation}
             )
             with self.subTest(client=client["id"]):
-                self.assertNotEqual(result["status"], "observed")
+                self.assertNotEqual(result["status"], "reported")
 
 
 class ObservationValidationTests(unittest.TestCase):
@@ -540,43 +564,107 @@ class ObservationValidationTests(unittest.TestCase):
             self._validate(entry)
         self.assertEqual(str(caught.exception), code)
 
-    def test_a_complete_manual_entry_is_accepted(self) -> None:
-        entry = _entry(
-            version="1.2.3-test",
-            version_source="cli_output",
-            path_declared="~/.claude/settings.json",
-            path_matches_declared=True,
-            config_read=True,
-            restart_needed=False,
-            restart_mode="none",
-            session_visible_after_switch_back=True,
-        )
+    def test_a_complete_manual_report_is_accepted(self) -> None:
+        entry = _report_entry()
         self.assertEqual(self._validate(entry), entry)
 
-    def test_observed_fields_require_relative_evidence(self) -> None:
-        self._assert_error(
-            "observations_evidence_required",
-            _entry(version="1.2.3", version_source="cli_output", evidence=[]),
+    def test_each_reported_field_requires_its_own_evidence_id(self) -> None:
+        pairs = (
+            ("version", "version_evidence"),
+            ("path_declared", "path_evidence"),
+            ("config_read", "read_evidence"),
+            ("restart_needed", "restart_evidence"),
+            ("session_visible_after_switch_back", "session_evidence"),
         )
+        for _, evidence_field in pairs:
+            entry = _report_entry()
+            del entry[evidence_field]
+            with self.subTest(evidence_field=evidence_field):
+                self._assert_error("observations_evidence_required", entry)
 
-        for evidence in (
-            ["/tmp/result.txt"],
-            ["../result.txt"],
-            ["C:\\temp\\result.txt"],
-            ["with space.txt"],
-            [""],
-            "not-a-list",
-        ):
-            with self.subTest(evidence=evidence):
+    def test_evidence_ids_are_fixed_and_check_scoped(self) -> None:
+        # An About-dialog id can never back a config-read claim.
+        self._assert_error(
+            "observations_evidence_invalid",
+            _report_entry(read_evidence="about-dialog"),
+        )
+        self._assert_error(
+            "observations_evidence_invalid",
+            _report_entry(version_evidence="session-list"),
+        )
+        self._assert_error(
+            "observations_evidence_invalid",
+            _report_entry(path_evidence="cli-version"),
+        )
+        for value in ("evidence.txt", "/Users/someone/evidence.png", 7, None):
+            with self.subTest(value=value):
                 self._assert_error(
                     "observations_evidence_invalid",
-                    _entry(version="1.2.3", evidence=evidence),
+                    _report_entry(read_evidence=value),
                 )
 
-    def test_unknown_client_platform_scope_and_checker_are_refused(self) -> None:
+    def test_evidence_without_an_assertion_is_refused(self) -> None:
+        self._assert_error(
+            "observations_evidence_without_assertion",
+            _entry(read_evidence="config-effect"),
+        )
+
+    def test_redaction_attestation_is_required_for_every_report(self) -> None:
+        missing = _report_entry()
+        del missing["redaction_attested"]
+        self._assert_error("observations_redaction_attestation_required", missing)
+        self._assert_error(
+            "observations_redaction_attestation_required",
+            _report_entry(redaction_attested=False),
+        )
+        self._assert_error(
+            "observations_redaction_attestation_invalid",
+            _report_entry(redaction_attested="yes"),
+        )
+        # A pack with no reported field needs no attestation and reports nothing.
+        self.assertEqual(self._validate(_entry()), _entry())
+
+    def test_version_evidence_must_match_its_source(self) -> None:
+        self._assert_error(
+            "observations_version_evidence_mismatch",
+            _report_entry(version_source="about_dialog"),
+        )
+        accepted = _report_entry(
+            version_source="about_dialog", version_evidence="about-dialog"
+        )
+        self.assertEqual(self._validate(accepted), accepted)
+
+    def test_restart_evidence_must_match_the_outcome(self) -> None:
+        self._assert_error(
+            "observations_restart_evidence_mismatch",
+            _report_entry(
+                restart_needed=True,
+                restart_mode="reload",
+                restart_evidence="no-restart-observed",
+            ),
+        )
+        self._assert_error(
+            "observations_restart_evidence_mismatch",
+            _report_entry(restart_evidence="restart-prompt"),
+        )
+        accepted = _report_entry(
+            restart_needed=True,
+            restart_mode="reload",
+            restart_evidence="restart-prompt",
+        )
+        self.assertEqual(self._validate(accepted), accepted)
+
+    def test_client_id_type_is_checked_before_lookup(self) -> None:
+        for value in (["claude-code"], {"id": "claude-code"}, 7, None, True):
+            with self.subTest(value=value):
+                self._assert_error(
+                    "observations_client_id_invalid", _entry(client_id=value)
+                )
         self._assert_error(
             "observations_unknown_client", _entry(client_id="not-a-client")
         )
+
+    def test_unknown_platform_scope_and_checker_are_refused(self) -> None:
         self._assert_error("observations_platform_invalid", _entry(platform="linux"))
         self._assert_error("observations_scope_invalid", _entry(scope="container"))
         self._assert_error(
@@ -590,22 +678,63 @@ class ObservationValidationTests(unittest.TestCase):
             _entry(client_id="cursor", platform="windows", scope="wsl"),
         )
         accepted = _entry(
-            client_id="claude-code", platform="windows", scope="wsl"
+            client_id="codex",
+            platform="windows",
+            scope="wsl",
+            redaction_attested=True,
+            path_declared="~/.codex/config.toml",
+            path_matches_declared=True,
+            path_evidence="path-listing",
         )
         self.assertEqual(self._validate(accepted), accepted)
+
+    def test_wsl_paths_use_linux_home_and_never_windows_templates(self) -> None:
+        self._assert_error(
+            "observations_path_not_wsl_scoped",
+            _entry(
+                client_id="codex",
+                platform="windows",
+                scope="wsl",
+                redaction_attested=True,
+                path_declared="%USERPROFILE%\\.codex\\config.toml",
+                path_matches_declared=True,
+                path_evidence="path-listing",
+            ),
+        )
+        # A Linux home template is not a native Windows candidate either.
+        self._assert_error(
+            "observations_path_not_declared",
+            _entry(
+                client_id="codex",
+                platform="windows",
+                redaction_attested=True,
+                path_declared="~/.codex/config.toml",
+                path_matches_declared=True,
+                path_evidence="path-listing",
+            ),
+        )
 
     def test_unknown_keys_and_bad_enums_are_refused(self) -> None:
         self._assert_error("observations_unknown_field", _entry(guess="value"))
         self._assert_error(
             "observations_version_source_invalid",
-            _entry(version="1.2.3", version_source="guess"),
+            _entry(
+                version="1.2.3",
+                version_source="guess",
+                version_evidence="cli-version",
+                redaction_attested=True,
+            ),
         )
         self._assert_error(
             "observations_unknown_field", _entry(gateway_request="succeeded")
         )
         self._assert_error(
             "observations_restart_mode_invalid",
-            _entry(restart_needed=True, restart_mode="reboot"),
+            _report_entry(
+                restart_needed=True,
+                restart_mode="reboot",
+                restart_evidence="restart-prompt",
+            ),
         )
 
     def test_version_must_be_bounded_and_never_a_path(self) -> None:
@@ -619,49 +748,83 @@ class ObservationValidationTests(unittest.TestCase):
             with self.subTest(version=version):
                 self._assert_error(
                     "observations_version_invalid",
-                    _entry(version=version, version_source="cli_output"),
+                    _entry(
+                        version=version,
+                        version_source="cli_output",
+                        version_evidence="cli-version",
+                        redaction_attested=True,
+                    ),
                 )
         self._assert_error(
-            "observations_version_source_invalid", _entry(version="1.2.3")
+            "observations_version_source_invalid",
+            _entry(
+                version="1.2.3",
+                version_evidence="cli-version",
+                redaction_attested=True,
+            ),
         )
 
     def test_path_must_be_a_declared_candidate_and_paired(self) -> None:
         self._assert_error(
             "observations_path_not_declared",
             _entry(
+                redaction_attested=True,
                 path_declared="~/.claude/not-a-candidate.json",
                 path_matches_declared=True,
+                path_evidence="path-listing",
             ),
         )
         self._assert_error(
-            "observations_path_incomplete", _entry(path_declared="~/.claude/settings.json")
+            "observations_path_incomplete",
+            _entry(
+                redaction_attested=True,
+                path_declared="~/.claude/settings.json",
+                path_evidence="path-listing",
+            ),
         )
+        # Evidence with no paired assertion is refused before the path check.
         self._assert_error(
-            "observations_path_incomplete", _entry(path_matches_declared=True)
+            "observations_evidence_without_assertion",
+            _entry(
+                redaction_attested=True,
+                path_matches_declared=True,
+                path_evidence="path-listing",
+            ),
         )
 
     def test_restart_flag_and_mode_must_agree(self) -> None:
         self._assert_error(
             "observations_restart_inconsistent",
-            _entry(restart_needed=False, restart_mode="reload"),
+            _report_entry(restart_needed=False, restart_mode="reload"),
         )
         self._assert_error(
             "observations_restart_inconsistent",
-            _entry(restart_needed=True, restart_mode="none"),
+            _report_entry(restart_needed=True, restart_mode="none"),
         )
         self._assert_error(
             "observations_restart_mode_invalid",
-            _entry(restart_needed=True, restart_mode="reboot"),
+            _report_entry(
+                restart_needed=True,
+                restart_mode="reboot",
+                restart_evidence="restart-prompt",
+            ),
         )
         self._assert_error(
-            "observations_restart_incomplete", _entry(restart_needed=True)
+            "observations_restart_incomplete",
+            _entry(
+                restart_needed=True,
+                restart_evidence="restart-prompt",
+                redaction_attested=True,
+            ),
         )
 
     def test_boolean_fields_reject_strings(self) -> None:
-        self._assert_error("observations_read_invalid", _entry(config_read="yes"))
+        self._assert_error(
+            "observations_read_invalid", _report_entry(config_read="yes")
+        )
         self._assert_error(
             "observations_session_invalid",
-            _entry(session_visible_after_switch_back="visible"),
+            _report_entry(session_visible_after_switch_back="visible"),
         )
 
 
@@ -673,7 +836,7 @@ class ObservationPackTests(unittest.TestCase):
             return verify.load_observations(path, manifest(), platform)
 
     def test_duplicate_entries_are_refused(self) -> None:
-        pack = _pack([_entry(version="1.2.3", version_source="cli_output")] * 2)
+        pack = _pack([_entry(), _entry()])
         with self.assertRaises(verify.VerificationError) as caught:
             self._load(pack)
         self.assertEqual(str(caught.exception), "observations_duplicate_entry")
@@ -681,10 +844,19 @@ class ObservationPackTests(unittest.TestCase):
     def test_other_platform_entries_are_counted_not_used(self) -> None:
         pack = _pack(
             [
-                _entry(version="1.2.3", version_source="cli_output"),
                 _entry(
-                    client_id="codex", platform="windows", version="1.2.4",
+                    version="1.2.3",
                     version_source="cli_output",
+                    version_evidence="cli-version",
+                    redaction_attested=True,
+                ),
+                _entry(
+                    client_id="codex",
+                    platform="windows",
+                    version="1.2.4",
+                    version_source="cli_output",
+                    version_evidence="cli-version",
+                    redaction_attested=True,
                 ),
             ]
         )
@@ -714,22 +886,8 @@ class ObservationEndToEndTests(FixtureHarness):
         with tempfile.TemporaryDirectory(prefix="bob-secret-user-") as tmp_name:
             root = Path(tmp_name)
             sentinel = self._make_fixture(root)
-            pack = _pack(
-                [
-                    _entry(
-                        version="1.2.3-test",
-                        version_source="cli_output",
-                        path_declared="~/.claude/settings.json",
-                        path_matches_declared=True,
-                        config_read=True,
-                        restart_needed=False,
-                        restart_mode="none",
-                        session_visible_after_switch_back=True,
-                    )
-                ]
-            )
             pack_path = root / "observations.json"
-            pack_path.write_text(json.dumps(pack), encoding="utf-8")
+            pack_path.write_text(json.dumps(_pack([_report_entry()])), encoding="utf-8")
             out = root / "out"
             completed = self._run_fixture(
                 root, out, ("--observations", str(pack_path))
@@ -740,17 +898,25 @@ class ObservationEndToEndTests(FixtureHarness):
             doc = json.loads((out / "observations.json").read_text(encoding="utf-8"))
             self.assertTrue(doc["manual_verification"]["pack_provided"])
             self.assertEqual(doc["manual_verification"]["entries_used"], 1)
-            self.assertEqual(doc["summary"]["manual_checks_observed"], 5)
+            self.assertEqual(doc["summary"]["manual_checks_reported"], 5)
             self.assertGreater(doc["summary"]["manual_checks_pending"], 0)
             for flag, value in doc["safety"].items():
                 self.assertFalse(value, flag)
 
             by_id = {client["id"]: client for client in doc["clients"]}
             claude = by_id["claude-code"]["manual_verification"]["rows"][0]
-            self.assertEqual(claude["status"], "partially_observed")
+            self.assertEqual(claude["status"], "partially_reported")
+            self.assertEqual(claude["assertion"], "manual_report")
             self.assertEqual(claude["items"]["version"]["value"], "1.2.3-test")
+            self.assertEqual(claude["items"]["version"]["evidence"], "cli-version")
             self.assertEqual(claude["items"]["config_read"]["read"], True)
+            self.assertEqual(
+                claude["items"]["config_read"]["evidence"], "config-effect"
+            )
             self.assertEqual(claude["items"]["restart"]["mode"], "none")
+            self.assertEqual(
+                claude["items"]["restart"]["evidence"], "no-restart-observed"
+            )
             self.assertEqual(
                 claude["items"]["session_visibility_after_switch_back"][
                     "visible_after_switch_back"
@@ -759,6 +925,9 @@ class ObservationEndToEndTests(FixtureHarness):
             )
             self.assertEqual(
                 claude["items"]["config_path"]["declared"], "~/.claude/settings.json"
+            )
+            self.assertEqual(
+                claude["items"]["config_path"]["evidence"], "path-listing"
             )
             codex = by_id["codex"]["manual_verification"]["rows"][0]
             self.assertEqual(codex["status"], "pending_manual")
@@ -771,7 +940,12 @@ class ObservationEndToEndTests(FixtureHarness):
             self.assertIn("已读取", report)
             self.assertIn("无需重启", report)
             self.assertIn("可见", report)
-            self.assertIn("partially_observed", report)
+            self.assertIn("人工报告", report)
+            self.assertIn("`cli-version`", report)
+            self.assertIn("`no-restart-observed`", report)
+            self.assertIn("partially_reported", report)
+            # The About-dialog id is not reused for other checks.
+            self.assertNotIn("about-dialog", report)
             for forbidden in (str(root), "bob-secret-user", "SENTINEL_CONFIG_CONTENT"):
                 self.assertNotIn(forbidden, combined)
 
@@ -784,10 +958,8 @@ class ObservationEndToEndTests(FixtureHarness):
                 json.dumps(
                     _pack(
                         [
-                            _entry(
-                                version="1.2.3",
-                                version_source="cli_output",
-                                evidence=["/absolute/evidence.txt"],
+                            _report_entry(
+                                version_evidence="/absolute/evidence.txt"
                             )
                         ]
                     )
@@ -802,11 +974,43 @@ class ObservationEndToEndTests(FixtureHarness):
             self.assertIn("observations_evidence_invalid", completed.stderr)
             self.assertFalse((out / "observations.json").exists())
 
+    def test_malformed_pack_types_exit_two(self) -> None:
+        cases = (
+            ("client-id-list", _pack([_entry(client_id=["claude-code"])]),
+             "observations_client_id_invalid"),
+            ("entry-not-object", _pack([["claude-code"]]),
+             "observations_entry_invalid"),
+        )
+        for label, pack, code in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp_name:
+                root = Path(tmp_name)
+                self._make_fixture(root)
+                pack_path = root / "observations.json"
+                pack_path.write_text(json.dumps(pack), encoding="utf-8")
+                out = root / "out"
+                completed = self._run_fixture(
+                    root, out, ("--observations", str(pack_path))
+                )
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertIn(code, completed.stderr)
+                self.assertFalse((out / "observations.json").exists())
+
     def test_repo_confinement_applies_outside_fixture_mode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             pack_path = Path(tmp_name) / "pack.json"
             pack_path.write_text(
-                json.dumps(_pack([_entry(version="1.2.3", version_source="cli_output")])),
+                json.dumps(
+                    _pack(
+                        [
+                            _entry(
+                                version="1.2.3",
+                                version_source="cli_output",
+                                version_evidence="cli-version",
+                                redaction_attested=True,
+                            )
+                        ]
+                    )
+                ),
                 encoding="utf-8",
             )
             env = os.environ.copy()
@@ -834,6 +1038,145 @@ class ObservationEndToEndTests(FixtureHarness):
         self.assertIn("observations_path_outside_repo", completed.stderr)
 
 
+class EmittedOutputValidationTests(FixtureHarness):
+    def _run_validator(self, out: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                str(VERIFY_DIR / "validate_output.py"),
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    def _emit(self, root: Path, platform: str) -> Path:
+        self._make_fixture(root)
+        out = root / "out"
+        completed = self._run_fixture(root, out, platform=platform)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return out
+
+    def _tamper(self, out: Path, mutate) -> None:
+        path = out / "observations.json"
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        mutate(doc)
+        path.write_text(json.dumps(doc), encoding="utf-8")
+
+    def test_validator_accepts_the_real_emitted_macos_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "macos")
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("valid: clients=13", completed.stdout)
+
+    def test_validator_accepts_the_real_emitted_windows_structure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "windows")
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("manual_rows=20", completed.stdout)
+
+    def test_validator_rejects_rows_at_the_top_level(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "macos")
+
+            def mutate(doc: dict) -> None:
+                doc["manual_verification"]["rows"] = doc["clients"][0][
+                    "manual_verification"
+                ].pop("rows")
+
+            self._tamper(out, mutate)
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("manual_rows_at_top_level", completed.stderr)
+
+    def test_validator_rejects_a_client_without_a_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "macos")
+            self._tamper(
+                out, lambda doc: doc["clients"][0].pop("manual_verification")
+            )
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("manual_matrix_missing", completed.stderr)
+
+    def test_validator_rejects_a_wsl_row_with_a_windows_template(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "windows")
+
+            def mutate(doc: dict) -> None:
+                for client in doc["clients"]:
+                    for row in client["manual_verification"]["rows"]:
+                        if row["scope"] == "wsl":
+                            item = row["items"]["config_path"]
+                            item.update(
+                                {
+                                    "status": "reported",
+                                    "assertion": "manual_report",
+                                    "reported_by": "manual",
+                                    "declared": "%USERPROFILE%\\.codex\\config.toml",
+                                    "matches_declared": True,
+                                    "evidence": "path-listing",
+                                }
+                            )
+                            row["status"] = "partially_reported"
+                            row["assertion"] = "manual_report"
+                            row["checked_by"] = "manual"
+                            return
+                raise AssertionError("no wsl row emitted")
+
+            self._tamper(out, mutate)
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("manual_wsl_path_not_scoped", completed.stderr)
+
+    def test_validator_rejects_evidence_from_another_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            self._make_fixture(root)
+            pack_path = root / "pack.json"
+            pack_path.write_text(
+                json.dumps(_pack([_report_entry()])), encoding="utf-8"
+            )
+            out = root / "out"
+            completed = self._run_fixture(
+                root, out, ("--observations", str(pack_path))
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self._tamper(
+                out,
+                lambda doc: doc["clients"][0]["manual_verification"]["rows"][0][
+                    "items"
+                ]["version"].update({"evidence": "session-list"}),
+            )
+            completed = self._run_validator(out)
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("manual_item_evidence_invalid", completed.stderr)
+
+    def test_validator_rejects_a_summary_mismatch_and_blank_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            out = self._emit(Path(tmp_name), "macos")
+            self._tamper(
+                out,
+                lambda doc: doc["summary"].update({"manual_checks_reported": 1}),
+            )
+            completed = self._run_validator(out)
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("manual_summary_mismatch", completed.stderr)
+
+            (out / "observations.json").write_text(
+                (out / "observations.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (out / "report.md").write_text("", encoding="utf-8")
+            blank = self._run_validator(out)
+        self.assertEqual(blank.returncode, 2)
+        self.assertIn("report_empty", blank.stderr)
+
+
 def _clients() -> dict:
     return {client["id"]: client for client in manifest()["clients"]}
 
@@ -844,8 +1187,28 @@ def _entry(**overrides) -> dict:
         "platform": "macos",
         "scope": "native",
         "checked_by": "manual",
-        "evidence": ["claude-code-version.txt"],
     }
+    entry.update(overrides)
+    return entry
+
+
+def _report_entry(**overrides) -> dict:
+    entry = _entry(
+        redaction_attested=True,
+        version="1.2.3-test",
+        version_source="cli_output",
+        version_evidence="cli-version",
+        path_declared="~/.claude/settings.json",
+        path_matches_declared=True,
+        path_evidence="path-listing",
+        config_read=True,
+        read_evidence="config-effect",
+        restart_needed=False,
+        restart_mode="none",
+        restart_evidence="no-restart-observed",
+        session_visible_after_switch_back=True,
+        session_evidence="session-list",
+    )
     entry.update(overrides)
     return entry
 
