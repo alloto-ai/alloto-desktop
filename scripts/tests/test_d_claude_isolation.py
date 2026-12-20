@@ -9,6 +9,7 @@ with temporary synthetic paths only.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import importlib.util
 import io
@@ -38,6 +39,11 @@ isolation = load_module("d_claude_isolation", HERE / "d_claude_isolation.py")
 # Verify the fixed manifest and fixture hashes before importing the fixture.
 isolation.load_manifest()
 fixture = load_module("d_claude_fixture", HERE / "d_claude_fixture.py")
+
+DIRECT_INTERPRETER = Path(
+    "/Library/Developer/CommandLineTools/Library/Frameworks/"
+    "Python3.framework/Versions/3.9/bin/python3.9"
+)
 
 
 def read_manifest() -> dict:
@@ -368,9 +374,313 @@ class RedirectAndSnapshotTests(unittest.TestCase):
         )
 
 
+class InterpreterTests(unittest.TestCase):
+    @staticmethod
+    def _stat(mode: int, *, uid: int = 0) -> os.stat_result:
+        return os.stat_result((mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+
+    def test_candidates_are_literal_paths_in_the_fixed_root_layouts(self):
+        candidates = isolation.approved_interpreter_candidates()
+        self.assertEqual(
+            isolation.APPROVED_INTERPRETER_ROOTS,
+            (
+                Path(
+                    "/Library/Developer/CommandLineTools/Library/Frameworks/"
+                    "Python3.framework"
+                ),
+            ),
+        )
+        self.assertEqual(len(candidates), 1)
+        for candidate, root in zip(candidates, isolation.APPROVED_INTERPRETER_ROOTS):
+            self.assertTrue(candidate.is_absolute())
+            self.assertTrue(candidate.is_relative_to(root))
+            self.assertEqual(
+                candidate,
+                root
+                / "Versions"
+                / isolation.APPROVED_INTERPRETER_VERSION
+                / "bin"
+                / f"python{isolation.APPROVED_INTERPRETER_VERSION}",
+            )
+            self.assertNotEqual(candidate, Path("/usr/bin/python3"))
+            self.assertNotIn(Path("/Applications"), candidate.parents)
+
+    def test_trusted_walk_accepts_a_root_owned_fixed_layout(self):
+        path = Path("/approved/framework/bin/python3.9")
+        final = path
+
+        def fake_lstat(candidate):
+            if candidate == final:
+                return self._stat(stat.S_IFREG | 0o755)
+            return self._stat(stat.S_IFDIR | 0o755)
+
+        with (
+            mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(isolation, "_require_no_extended_acl"),
+        ):
+            isolation._require_trusted_components(path, executable=True)
+
+    def test_trusted_walk_refuses_a_link_without_following_it(self):
+        path = Path("/Applications/Xcode.app/Contents/Python3.framework/python3.9")
+        link = Path("/Applications/Xcode.app")
+
+        def fake_lstat(candidate):
+            if candidate == link:
+                return self._stat(stat.S_IFLNK | 0o777)
+            if candidate == path:
+                return self._stat(stat.S_IFREG | 0o755)
+            return self._stat(stat.S_IFDIR | 0o755)
+
+        with (
+            mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(isolation, "_require_no_extended_acl"),
+        ):
+            with self.assertRaisesRegex(isolation.IsolationUnavailable, "link"):
+                isolation._require_trusted_components(path, executable=True)
+
+    def test_trusted_walk_rejects_an_unsafe_component_or_binary(self):
+        path = Path("/approved/framework/bin/python3.9")
+        cases = (
+            ("ancestor-owner", 0o755, 501, 0, stat.S_IFREG | 0o755),
+            ("ancestor-writable", 0o775, 0, 0, stat.S_IFREG | 0o755),
+            ("binary-owner", 0o755, 0, 501, stat.S_IFREG | 0o755),
+            ("binary-writable", 0o755, 0, 0, stat.S_IFREG | 0o775),
+            ("binary-not-executable", 0o755, 0, 0, stat.S_IFREG | 0o644),
+            ("binary-not-regular", 0o755, 0, 0, stat.S_IFDIR | 0o755),
+        )
+        for name, ancestor_mode, ancestor_uid, binary_uid, binary_mode in cases:
+            with self.subTest(name=name):
+                def fake_lstat(candidate):
+                    if candidate == path:
+                        return self._stat(binary_mode, uid=binary_uid)
+                    return self._stat(
+                        stat.S_IFDIR | ancestor_mode, uid=ancestor_uid
+                    )
+
+                with (
+                    mock.patch.object(os, "lstat", side_effect=fake_lstat),
+                    mock.patch.object(isolation, "_require_no_extended_acl"),
+                ):
+                    with self.assertRaises(isolation.IsolationUnavailable):
+                        isolation._require_trusted_components(path, executable=True)
+
+    def test_resolver_refuses_before_identity_or_execution_for_an_unsafe_path(self):
+        with (
+            mock.patch.object(
+                isolation,
+                "approved_interpreter_candidates",
+                return_value=[DIRECT_INTERPRETER],
+            ),
+            mock.patch.object(
+                isolation,
+                "_require_trusted_components",
+                side_effect=isolation.IsolationUnavailable("unsafe synthetic path"),
+            ),
+            mock.patch.object(isolation, "_verify_interpreter_identity") as verify,
+            mock.patch.object(isolation, "_probe_direct_interpreter") as probe,
+            mock.patch.object(isolation.subprocess, "run") as run,
+        ):
+            with self.assertRaisesRegex(isolation.IsolationUnavailable, "unsafe"):
+                isolation.resolve_direct_interpreter()
+        verify.assert_not_called()
+        probe.assert_not_called()
+        run.assert_not_called()
+
+    def test_resolver_refuses_acl_or_unreadable_acl_before_any_subprocess(self):
+        components = [*reversed(DIRECT_INTERPRETER.parents), DIRECT_INTERPRETER]
+        for component, result, error, message in (
+            (Path("/"), 1, 0, "extended ACL"),
+            (Path("/Library/Developer"), 1, 0, "extended ACL"),
+            (DIRECT_INTERPRETER, 1, 0, "extended ACL"),
+            (Path("/Library/Developer"), None, errno.EACCES, "ACL status"),
+            (Path("/"), None, errno.EOPNOTSUPP, "ACL status"),
+            (DIRECT_INTERPRETER, None, 0, "ACL status"),
+        ):
+            with self.subTest(component=component, result=result, error=error):
+                def fake_lstat(path):
+                    kind = stat.S_IFREG if path == DIRECT_INTERPRETER else stat.S_IFDIR
+                    return self._stat(kind | 0o755)
+
+                def get_acl(fd, _acl_type):
+                    if components[fd] == component:
+                        ctypes.set_errno(error)
+                        return result
+                    ctypes.set_errno(errno.ENOENT)
+                    return None
+
+                library = mock.Mock()
+                library.acl_get_fd_np.side_effect = get_acl
+                with (
+                    mock.patch.object(ctypes, "CDLL", return_value=library),
+                    mock.patch.object(sys, "platform", "darwin"),
+                    mock.patch.object(os, "RTLD_NOLOAD", 0x10, create=True),
+                    mock.patch.object(os, "O_EVTONLY", 0x8000, create=True),
+                    mock.patch.object(os, "O_NOFOLLOW", 0x100, create=True),
+                    mock.patch.object(os, "lstat", side_effect=fake_lstat),
+                    mock.patch.object(
+                        os, "open", side_effect=lambda path, flags: components.index(path)
+                    ),
+                    mock.patch.object(
+                        os, "fstat", side_effect=lambda fd: fake_lstat(components[fd])
+                    ),
+                    mock.patch.object(os, "close"),
+                    mock.patch.object(isolation.subprocess, "run") as run,
+                ):
+                    with self.assertRaisesRegex(isolation.IsolationUnavailable, message):
+                        isolation.resolve_direct_interpreter()
+                run.assert_not_called()
+                checked = range(components.index(component) + 1)
+                self.assertEqual(
+                    library.acl_get_fd_np.call_args_list,
+                    [mock.call(fd, 0x100) for fd in checked],  # Darwin ACL_TYPE_EXTENDED
+                )
+
+    def test_resolver_verifies_identity_before_the_compatibility_probe(self):
+        order = []
+        with (
+            mock.patch.object(
+                isolation,
+                "approved_interpreter_candidates",
+                return_value=[DIRECT_INTERPRETER],
+            ),
+            mock.patch.object(isolation, "_require_trusted_components"),
+            mock.patch.object(
+                isolation,
+                "_verify_interpreter_identity",
+                side_effect=lambda path: order.append(("identity", path)),
+            ),
+            mock.patch.object(
+                isolation,
+                "_probe_direct_interpreter",
+                side_effect=lambda path: order.append(("probe", path)),
+            ),
+        ):
+            self.assertEqual(isolation.resolve_direct_interpreter(), DIRECT_INTERPRETER)
+        self.assertEqual(
+            order,
+            [("identity", DIRECT_INTERPRETER), ("probe", DIRECT_INTERPRETER)],
+        )
+
+    def test_identity_failure_prevents_the_candidate_execution(self):
+        completed = mock.Mock(
+            returncode=3,
+            stderr="test-requirement: code failed to satisfy specified code requirement(s)\n",
+            stdout="",
+        )
+        with (
+            mock.patch.object(
+                isolation,
+                "approved_interpreter_candidates",
+                return_value=[DIRECT_INTERPRETER],
+            ),
+            mock.patch.object(isolation, "_require_trusted_components"),
+            mock.patch.object(isolation, "_probe_direct_interpreter") as probe,
+            mock.patch.object(
+                isolation.subprocess, "run", return_value=completed
+            ) as run,
+        ):
+            with self.assertRaisesRegex(
+                isolation.IsolationUnavailable, "pinned Apple identity"
+            ):
+                isolation.resolve_direct_interpreter()
+        probe.assert_not_called()
+        self.assertEqual(run.call_count, 1)
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], str(isolation.CODESIGN_EXEC))
+        self.assertIn(str(DIRECT_INTERPRETER), command)
+        self.assertNotEqual(command[0], str(DIRECT_INTERPRETER))
+
+    def test_identity_verification_uses_the_pinned_requirement_and_fixed_env(self):
+        completed = mock.Mock(returncode=0, stderr="", stdout="")
+        with mock.patch.object(
+            isolation.subprocess, "run", return_value=completed
+        ) as run:
+            isolation._verify_interpreter_identity(DIRECT_INTERPRETER)
+        command = run.call_args.args[0]
+        self.assertEqual(command[0], str(isolation.CODESIGN_EXEC))
+        self.assertIn("--verify", command)
+        self.assertIn("--strict=all", command)
+        self.assertIn("--all-architectures", command)
+        self.assertIn(
+            f"-R={isolation.APPROVED_INTERPRETER_REQUIREMENT}", command
+        )
+        self.assertEqual(command[-1], str(DIRECT_INTERPRETER))
+        self.assertEqual(
+            run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+        )
+
+    def test_identity_verification_reports_a_rejected_binary(self):
+        completed = mock.Mock(
+            returncode=3, stderr="test-requirement: rejected\n", stdout=""
+        )
+        with mock.patch.object(isolation.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(
+                isolation.IsolationUnavailable, "pinned Apple identity"
+            ):
+                isolation._verify_interpreter_identity(DIRECT_INTERPRETER)
+
+    def test_resolver_never_falls_back_to_path_or_env(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "python3"
+            fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake.chmod(0o755)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": raw, "PYTHONEXECUTABLE": str(fake)},
+                ),
+                mock.patch.object(
+                    isolation, "approved_interpreter_candidates", return_value=[]
+                ),
+            ):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    isolation.resolve_direct_interpreter()
+
+    def test_probe_rejects_a_shim_that_reports_another_executable(self):
+        completed = mock.Mock(returncode=0, stderr="", stdout="/usr/bin/python3\n")
+        with mock.patch.object(isolation.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(isolation.IsolationUnavailable, "shim"):
+                isolation._probe_direct_interpreter(DIRECT_INTERPRETER)
+
+    def test_probe_uses_a_fixed_environment_outside_confinement(self):
+        completed = mock.Mock(
+            returncode=0, stderr="", stdout=f"{DIRECT_INTERPRETER}\n"
+        )
+        with mock.patch.object(
+            isolation.subprocess, "run", return_value=completed
+        ) as run:
+            isolation._probe_direct_interpreter(DIRECT_INTERPRETER)
+        self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin"})
+        self.assertNotIn("/usr/bin/python3", run.call_args.args[0])
+
+    def test_run_fixture_launches_the_direct_interpreter_under_sandbox(self):
+        completed = mock.Mock(
+            returncode=0, stderr="", stdout='{"config_write": "allowed"}'
+        )
+        profile = Path("/private/var/tmp/alloto-d-claude-run/enforcing.sb")
+        with mock.patch.object(
+            isolation.subprocess, "run", return_value=completed
+        ) as run:
+            observed = isolation.run_fixture(
+                spec={"operations": ["config_write"]},
+                profile=profile,
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=profile.parent,
+                interpreter=DIRECT_INTERPRETER,
+            )
+        self.assertEqual(observed, {"config_write": "allowed"})
+        command = run.call_args.args[0]
+        self.assertEqual(
+            command[:3], [str(isolation.SANDBOX_EXEC), "-f", str(profile)]
+        )
+        self.assertEqual(command[3], str(DIRECT_INTERPRETER))
+        self.assertNotIn("/usr/bin/python3", command)
+
+
 class EnforcingPathVerificationTests(unittest.TestCase):
     def run_mocked_trial(self, calls, *, changed_at=None):
-        def mocked_fixture(*, spec, profile, env, cwd):
+        def mocked_fixture(*, spec, profile, env, cwd, interpreter):
+            assert interpreter == DIRECT_INTERPRETER
             step = len(calls) + 1
             calls.append((profile.name, Path(env["HOME"]).name))
             root = Path(spec["synthetic_root"])
@@ -399,6 +709,9 @@ class EnforcingPathVerificationTests(unittest.TestCase):
             mock.patch.object(isolation, "_loopback_listener", side_effect=[
                 (mock.Mock(), 50001), (mock.Mock(), 50002),
             ]),
+            mock.patch.object(
+                isolation, "resolve_direct_interpreter", return_value=DIRECT_INTERPRETER
+            ),
             mock.patch.object(isolation, "run_fixture", side_effect=mocked_fixture),
         ):
             return isolation.prove_boundary()

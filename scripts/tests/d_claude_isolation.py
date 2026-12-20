@@ -28,6 +28,8 @@ macOS workflow on refs/heads/main. No arguments can change that.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 import shutil
@@ -54,6 +56,27 @@ FIXTURE_PATH = HERE / "d_claude_fixture.py"
 APPROVED_MANIFEST_SHA256 = "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984"
 DEFAULT_PARENT = Path("/private/var/tmp")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+CODESIGN_EXEC = Path("/usr/bin/codesign")
+# The confined fixture must not be launched through Apple's /usr/bin/python3
+# developer shim: it writes an xcrun_db cache outside the synthetic tree, which
+# the enforcing policy denies. This is the only fixed framework root whose path
+# stays root-owned and not group/world writable from / through the binary. The
+# hosted macOS image installs the Command Line Tools (install-xcode-clt.sh), and
+# its Python3.framework ships the 3.9 interpreter. The Xcode layout is refused:
+# /Applications is group-writable by admin, so it cannot satisfy the same
+# requirement. PATH, PYTHON* variables and any other ambient executable are
+# never consulted.
+APPROVED_INTERPRETER_ROOTS = (
+    Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework"),
+)
+APPROVED_INTERPRETER_VERSION = "3.9"
+# Apple's own designated requirement, read from the approved framework
+# interpreter with `codesign -d --requirements -`. It binds the binary to
+# Apple's anchor and the com.apple.python3 identifier; a path, filename, magic
+# or sys.executable value is never accepted as identity on its own.
+APPROVED_INTERPRETER_REQUIREMENT = 'identifier "com.apple.python3" and anchor apple'
+INTERPRETER_IDENTITY_TIMEOUT_SECONDS = 15
+INTERPRETER_PROBE_TIMEOUT_SECONDS = 15
 MAX_FIXTURE_OUTPUT_BYTES = 64 * 1024
 EXPECTED_KIND = "alloto-desktop-d-claude-config"
 EXPECTED_REPOSITORY = "alloto-ai/alloto-desktop"
@@ -277,18 +300,227 @@ def verify_outcomes(observed: dict[str, str], expected: dict[str, str]) -> None:
         )
 
 
+def approved_interpreter_candidates() -> list[Path]:
+    """Return literal direct interpreter paths under the fixed approved roots."""
+    return [
+        root
+        / "Versions"
+        / APPROVED_INTERPRETER_VERSION
+        / "bin"
+        / f"python{APPROVED_INTERPRETER_VERSION}"
+        for root in APPROVED_INTERPRETER_ROOTS
+    ]
+
+
+def _require_no_extended_acl(path: Path, expected: os.stat_result) -> None:
+    """Refuse any extended ACL or an inconclusive macOS metadata read."""
+    try:
+        if sys.platform != "darwin":
+            raise OSError("macOS ACL inspection is unavailable")
+        # RTLD_FIRST limits lookup to this already loaded system image and its re-exports.
+        rtld_first = 0x100  # Darwin <dlfcn.h>
+        library = ctypes.CDLL(
+            "/usr/lib/libSystem.B.dylib",
+            mode=os.RTLD_NOLOAD | rtld_first,
+            use_errno=True,
+        )
+        get_acl = library.acl_get_fd_np
+        get_acl.argtypes = [ctypes.c_int, ctypes.c_int]
+        get_acl.restype = ctypes.c_void_p
+        free_acl = library.acl_free
+        free_acl.argtypes = [ctypes.c_void_p]
+        free_acl.restype = ctypes.c_int
+
+        fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW)
+        try:
+            ctypes.set_errno(0)
+            acl = get_acl(fd, 0x100)  # Darwin ACL_TYPE_EXTENDED
+            if acl is not None:
+                free_acl(acl)
+                raise IsolationUnavailable(
+                    f"an approved interpreter component has an extended ACL: {path}"
+                )
+            error = ctypes.get_errno()
+            # ENOENT on a valid descriptor means no extended ACL, not a missing path.
+            if error != errno.ENOENT:
+                raise OSError(f"acl_get_fd_np returned no result (errno {error})")
+            actual = os.fstat(fd)
+            if (
+                not os.path.samestat(expected, actual)
+                or not actual.st_nlink
+                or (actual.st_uid, actual.st_mode) != (expected.st_uid, expected.st_mode)
+            ):
+                raise OSError("component metadata changed during inspection")
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError) as exc:
+        raise IsolationUnavailable(f"cannot verify ACL status for {path}: {exc}") from exc
+
+
+def _require_trusted_components(path: Path, *, executable: bool) -> None:
+    """Walk every fixed component with lstat and follow no links.
+
+    Every component from / through the binary must be root-owned, not
+    group/world writable, and free of extended ACLs. A link anywhere is refused
+    rather than resolved; this fixed layout does not need one.
+    """
+    if not path.is_absolute() or ".." in path.parts or "." in path.parts[1:]:
+        raise IsolationUnavailable("the approved interpreter path is not fixed")
+    parts = path.parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        if index:
+            current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise IsolationUnavailable(
+                f"cannot inspect an approved interpreter component: {exc}"
+            ) from exc
+        last = index == len(parts) - 1
+        if stat.S_ISLNK(info.st_mode):
+            raise IsolationUnavailable(
+                f"an approved interpreter component is a link: {current}"
+            )
+        if last and executable:
+            if not stat.S_ISREG(info.st_mode):
+                raise IsolationUnavailable(
+                    "the approved interpreter is not a regular file"
+                )
+        elif not stat.S_ISDIR(info.st_mode):
+            raise IsolationUnavailable(
+                f"an approved interpreter ancestor is not a directory: {current}"
+            )
+        if info.st_uid != 0:
+            raise IsolationUnavailable(
+                f"an approved interpreter component is not root-owned: {current}"
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o022:
+            raise IsolationUnavailable(
+                "an approved interpreter component is group or world writable: "
+                f"{current}"
+            )
+        if last and executable and not mode & 0o111:
+            raise IsolationUnavailable(
+                "the approved interpreter is not executable"
+            )
+        _require_no_extended_acl(current, info)
+
+
+def _verify_interpreter_identity(path: Path) -> None:
+    """Verify the pinned Apple designated requirement before any execution."""
+    try:
+        result = subprocess.run(
+            [
+                str(CODESIGN_EXEC),
+                "--verify",
+                "--strict=all",
+                "--all-architectures",
+                f"-R={APPROVED_INTERPRETER_REQUIREMENT}",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            cwd="/",
+            timeout=INTERPRETER_IDENTITY_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IsolationUnavailable(
+            f"the approved Python identity check cannot run: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip()[:200]
+        raise IsolationUnavailable(
+            "the approved direct Python interpreter does not carry the pinned "
+            f"Apple identity: {detail}"
+        )
+
+
+def _probe_direct_interpreter(path: Path) -> None:
+    """Compatibility check after identity verification; never trust its output.
+
+    Apple's /usr/bin/python3 trampoline reports a different sys.executable and
+    creates an xcrun cache; a real framework interpreter reports exactly the
+    path it was invoked as. The probe uses a fixed environment so no ambient
+    PYTHON* or PATH setting can change which binary runs. It runs only after
+    the path and code signature have been validated.
+    """
+    try:
+        result = subprocess.run(
+            [
+                str(path),
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                "import sys; print(sys.executable)",
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin"},
+            cwd="/",
+            timeout=INTERPRETER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IsolationUnavailable(
+            f"the approved direct Python interpreter cannot run: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise IsolationUnavailable(
+            f"the approved direct Python interpreter exited {result.returncode}"
+        )
+    if result.stderr.strip():
+        raise IsolationUnavailable(
+            "the approved direct Python interpreter wrote to stderr"
+        )
+    if result.stdout.strip() != str(path):
+        raise IsolationUnavailable(
+            "the approved Python path is a developer shim, not a direct interpreter"
+        )
+
+
+def resolve_direct_interpreter() -> Path:
+    """Resolve and validate one direct interpreter before any confinement.
+
+    Nothing here reads PATH, an env override or a caller-supplied path. Each
+    fixed candidate is walked without following links, must be root-owned and
+    neither group/world writable nor ACL-bearing from / through the binary.
+    Only after it satisfies Apple's pinned designated requirement is it run for
+    the compatibility probe. Failure is reported instead of falling back to the
+    developer shim or any ambient executable.
+    """
+    for candidate in approved_interpreter_candidates():
+        try:
+            _require_trusted_components(candidate, executable=True)
+        except FileNotFoundError:
+            continue
+        _verify_interpreter_identity(candidate)
+        _probe_direct_interpreter(candidate)
+        return candidate
+    raise IsolationUnavailable(
+        "no approved direct Python interpreter is available outside the shim"
+    )
+
+
 def run_fixture(
     *,
     spec: dict,
     profile: Path,
     env: dict[str, str],
     cwd: Path,
+    interpreter: Path,
 ) -> dict[str, str]:
     command = [
         str(SANDBOX_EXEC),
         "-f",
         str(profile),
-        "/usr/bin/python3",
+        str(interpreter),
         "-I",
         "-B",
         "-S",
@@ -450,6 +682,7 @@ def prove_boundary(
     manifest = load_manifest()
     fixture_hash = manifest["fixture"]["sha256"]
     manifest_hash = hosted.sha256_file(MANIFEST_PATH)
+    interpreter = resolve_direct_interpreter()
 
     old_umask = os.umask(0o077)
     base: Path | None = None
@@ -600,7 +833,13 @@ def prove_boundary(
         def run_enforcing(*, spec: dict, env: dict[str, str]) -> dict[str, str]:
             check_protected_paths()
             try:
-                return run_fixture(spec=spec, profile=profile, env=env, cwd=run_dir)
+                return run_fixture(
+                    spec=spec,
+                    profile=profile,
+                    env=env,
+                    cwd=run_dir,
+                    interpreter=interpreter,
+                )
             finally:
                 check_protected_paths()
 
@@ -609,6 +848,7 @@ def prove_boundary(
             profile=control_profile,
             env=base_env,
             cwd=run_dir,
+            interpreter=interpreter,
         )
         verify_outcomes(observed_control_before, control_expected)
 
@@ -628,6 +868,7 @@ def prove_boundary(
             profile=control_profile,
             env=base_env,
             cwd=run_dir,
+            interpreter=interpreter,
         )
         verify_outcomes(observed_control_after, control_expected)
 
@@ -659,6 +900,7 @@ def prove_boundary(
             "write_suite": False,
             "manifest_sha256": manifest_hash,
             "fixture_sha256": fixture_hash,
+            "interpreter": str(interpreter),
             "checks": {
                 "allowed_writes": ["config_write", "backup_write"],
                 "denied_canaries": [
