@@ -1,134 +1,254 @@
-//! Byte-preserving `inferenceModels` transactions for Claude Desktop 3P mode.
+//! Pure Claude Desktop `inferenceModels` profile edit and field restore.
 //!
-//! Scope and boundaries:
+//! This slice is deliberately private and inert: it has no filesystem, profile
+//! eligibility, backup, restart, or native writer code. It owns only:
 //!
-//! * Only the already-active `configLibrary` profile is touched. `_meta.json`
-//!   must contain exactly one `appliedId`, that id must be a single safe path
-//!   component, it must appear exactly once in `entries`, and `<id>.json` must
-//!   be the canonical Alloto gateway profile. A missing, dangling, duplicate,
-//!   managed-looking, or bootstrap profile is refused.
-//! * Only `inferenceModels` is replaced or inserted. Every other byte in the
-//!   profile is copied through, including an opaque wrapped
-//!   `inferenceGatewayApiKey`. The key string is never decoded or compared.
-//! * Rows are accepted already normalized and filtered by the caller. This
-//!   contract still refuses an empty list, more than 200 rows, duplicate model
-//!   names, and empty row fields. It never writes `supports1m`.
-//! * A restore puts back the previous field only when the current field still
-//!   equals the exact bytes this writer produced. Later edits to the field are
-//!   retained, and unrelated edits never block a restore.
-//! * The native writer is private, macOS-only, and not constructed by any
-//!   caller. Windows and other hosts fail closed until an ACL plus atomic
-//!   replacement proof exists. No default writer is active.
+//! * a byte-preserving replacement of the single `inferenceModels` member,
+//!   leaving every unrelated byte - including an opaque wrapped
+//!   `inferenceGatewayApiKey` - untouched;
+//! * a field-only, conflict-aware in-memory restore that keeps later edits;
+//! * integration with the catalog helper's exact ordered-ID plan.
 //!
-//! The pure editor and the injected [`ConfigStore`] seam are testable without
-//! touching a real home directory.
+//! The catalog helper (`crate::models::plan_inference_models`) owns model
+//! selection. Equivalent existing strings or objects with unknown metadata and
+//! formatting are `Unchanged`, and a zero-eligible catalog is
+//! `NoEligibleModels`; both are a no-op with no write or restart signal. A
+//! replacement is serialized only after that comparison.
+
+#![allow(dead_code)]
 
 mod error;
 mod json;
-mod native;
-mod profile;
-mod transaction;
 
-use std::path::PathBuf;
+use crate::models::{Catalog, InferenceModelsUpdate, plan_inference_models};
 
-pub use error::{Error, ErrorCode};
-pub use json::{
-    EditedConfig, FieldSnapshot, INFERENCE_MODELS, RestoreOutcome, RestoredConfig,
-    replace_inference_models, restore_inference_models,
-};
-pub use profile::{ALLOTO_GATEWAY_BASE_URL, META_FILE, valid_profile_id, validate_active_profile};
-pub use transaction::{
-    ActiveProfile, ApplyOutcome, ConfigStore, Receipt, apply_models, restore_models,
-};
+pub(crate) use error::{Error, ErrorCode};
 
-/// Claude Desktop's schema limit for `inferenceModels`.
-pub const MAX_INFERENCE_MODELS: usize = 200;
-
-/// One already-normalized model row.
-///
-/// The normalization worker owns Claude-only filtering, official-id handling,
-/// and display names. This type only carries the three writable fields.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelRow {
-    pub name: String,
-    pub behaves_as: Option<String>,
-    pub label_override: Option<String>,
+/// What the caller should do with the profile.
+pub(crate) enum EditOutcome {
+    /// No eligible Claude rows, or the existing ordered ids already match.
+    /// Nothing is written and nothing needs a restart.
+    NoChange,
+    /// The owned member was replaced; the receipt-like fields allow a restore.
+    Replaced(json::EditedConfig),
 }
 
-/// The two documented `configLibrary` locations.
-///
-/// Constructing a layout never reads the environment. The caller supplies the
-/// already-resolved home or local-app-data directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostLayout {
-    MacOs { home: PathBuf },
-    Windows { local_app_data: PathBuf },
+impl EditOutcome {
+    /// Whether this outcome should write the profile.
+    pub(crate) fn should_write(&self) -> bool {
+        matches!(self, Self::Replaced(_))
+    }
+
+    /// Whether this outcome should recommend a Claude Desktop restart.
+    pub(crate) fn should_restart(&self) -> bool {
+        matches!(self, Self::Replaced(_))
+    }
 }
 
-impl HostLayout {
-    /// A macOS home directory (`$HOME`).
-    pub fn macos(home: impl Into<PathBuf>) -> Self {
-        Self::MacOs { home: home.into() }
-    }
-
-    /// A Windows `%LOCALAPPDATA%` directory.
-    pub fn windows(local_app_data: impl Into<PathBuf>) -> Self {
-        Self::Windows {
-            local_app_data: local_app_data.into(),
-        }
-    }
-
-    /// The documented `Claude-3p/configLibrary` directory for this layout.
-    ///
-    /// macOS: `~/Library/Application Support/Claude-3p/configLibrary`.
-    /// Windows: `%LOCALAPPDATA%/Claude-3p/configLibrary`.
-    pub fn config_library(&self) -> PathBuf {
-        match self {
-            Self::MacOs { home } => home
-                .join("Library")
-                .join("Application Support")
-                .join("Claude-3p")
-                .join("configLibrary"),
-            Self::Windows { local_app_data } => {
-                local_app_data.join("Claude-3p").join("configLibrary")
+/// Plan and apply the byte-preserving edit for one already-read profile.
+///
+/// The existing owned value is parsed and compared with the catalog helper's
+/// ordered-ID plan before any replacement is serialized. Equivalent strings or
+/// objects with unknown metadata/formatting stay untouched.
+pub(crate) fn plan_edit(profile: &[u8], catalog: &Catalog) -> Result<EditOutcome, Error> {
+    let parsed = json::parse_object(profile)?;
+    let existing = parsed
+        .members
+        .iter()
+        .find(|member| member.key == json::INFERENCE_MODELS);
+    let existing_value = match existing {
+        Some(member) => {
+            if !member.is_array {
+                return Err(Error::new(ErrorCode::InferenceModelsNotArray));
             }
+            Some(
+                serde_json::from_slice::<serde_json::Value>(
+                    &profile[member.value_start..member.value_end],
+                )
+                .map_err(|_| Error::new(ErrorCode::InvalidJson))?,
+            )
+        }
+        None => None,
+    };
+    match plan_inference_models(catalog, existing_value.as_ref()) {
+        InferenceModelsUpdate::NoEligibleModels | InferenceModelsUpdate::Unchanged => {
+            Ok(EditOutcome::NoChange)
+        }
+        InferenceModelsUpdate::Replace(models) => {
+            let replacement = serde_json::to_vec(&models.to_json())
+                .map_err(|_| Error::new(ErrorCode::InvalidJson))?;
+            Ok(EditOutcome::Replaced(json::replace_inference_models(
+                profile,
+                &replacement,
+            )?))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use crate::models::{ApiKey, Catalog, Endpoint, Model};
 
+    use super::json;
     use super::*;
 
-    #[test]
-    fn macos_library_is_the_documented_location() {
-        let home = PathBuf::from("/Users/example");
-        assert_eq!(
-            HostLayout::macos(home.clone()).config_library(),
-            home.join("Library")
-                .join("Application Support")
-                .join("Claude-3p")
-                .join("configLibrary")
-        );
+    fn catalog(ids: &[&str]) -> Catalog {
+        let key = ApiKey::parse("sk-test").unwrap();
+        let models = ids
+            .iter()
+            .map(|id| Model {
+                id: (*id).to_owned(),
+                name: None,
+            })
+            .collect();
+        Catalog::new(models, Endpoint::production(), &key)
     }
 
-    #[test]
-    fn windows_library_is_under_local_app_data() {
-        let local = PathBuf::from(r"C:\Users\example\AppData\Local");
-        assert_eq!(
-            HostLayout::windows(local.clone()).config_library(),
-            local.join("Claude-3p").join("configLibrary")
-        );
-    }
-
-    #[test]
-    fn profile_ids_remain_one_safe_component() {
-        assert!(valid_profile_id("00000000-0000-4000-8000-000000157210"));
-        assert!(valid_profile_id("active_profile"));
-        for id in ["", ".", "..", "_meta", "../x", "a/b", r"a\b", "a.json"] {
-            assert!(!valid_profile_id(id), "{id}");
+    fn replaced(outcome: EditOutcome) -> json::EditedConfig {
+        match outcome {
+            EditOutcome::Replaced(edited) => edited,
+            EditOutcome::NoChange => panic!("expected a replacement"),
         }
+    }
+
+    fn error_code(result: Result<EditOutcome, Error>) -> ErrorCode {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.code(),
+        }
+    }
+
+    #[test]
+    fn equivalent_strings_and_objects_with_metadata_are_a_no_op() {
+        let existing = br#"{
+  "inferenceGatewayApiKey": "opaque-wrapped",
+  "inferenceModels": [
+    "claude-a",
+    {"name": "claude-b", "extra": {"nested": true}, "behavesAs": "claude-old"}
+  ]
+}"#;
+        let outcome = plan_edit(existing, &catalog(&["claude-a", "claude-b"])).unwrap();
+        assert!(matches!(outcome, EditOutcome::NoChange));
+        assert!(!outcome.should_write());
+        assert!(!outcome.should_restart());
+    }
+
+    #[test]
+    fn zero_eligible_models_leave_the_existing_list_untouched() {
+        let existing = br#"{"inferenceModels":["claude-old"]}"#;
+        let outcome = plan_edit(existing, &catalog(&["gpt-5", "claude-", "Claude-opus"])).unwrap();
+        assert!(matches!(outcome, EditOutcome::NoChange));
+        assert!(!outcome.should_write());
+        assert!(!outcome.should_restart());
+    }
+
+    #[test]
+    fn a_changed_order_replaces_only_the_owned_member() {
+        let original = br#"{
+  "inferenceGatewayApiKey": "opaque-wrapped",
+  "inferenceModels" : [ "claude-b", {"name":"claude-a","extra":"keep? no"} ],
+  "tail": true
+}"#;
+        let edited = replaced(plan_edit(original, &catalog(&["claude-a", "claude-b"])).unwrap());
+        assert!(edited.previous.present);
+        assert!(edited.new_value == br#"["claude-a","claude-b"]"#);
+        assert!(
+            edited.bytes
+                == br#"{
+  "inferenceGatewayApiKey": "opaque-wrapped",
+  "inferenceModels" : ["claude-a","claude-b"],
+  "tail": true
+}"#
+        );
+        assert!(
+            !edited
+                .bytes
+                .windows(10)
+                .any(|window| window == b"supports1m")
+        );
+        assert!(
+            !edited
+                .bytes
+                .windows(10)
+                .any(|window| window == b"behavesAs\"")
+        );
+    }
+
+    #[test]
+    fn a_missing_member_is_inserted_as_plain_strings() {
+        let original = b"{\n  \"keep\": true\n}";
+        let edited = replaced(plan_edit(original, &catalog(&["claude-a", "claude-b"])).unwrap());
+        assert!(!edited.previous.present);
+        assert!(edited.previous.bytes.is_empty());
+        assert!(edited.new_value == br#"["claude-a","claude-b"]"#);
+        assert!(
+            edited.bytes
+                == b"{\n  \"keep\": true,\"inferenceModels\":[\"claude-a\",\"claude-b\"]\n}"
+        );
+        assert!(
+            !edited
+                .bytes
+                .windows(11)
+                .any(|window| window == b"labelOverride")
+        );
+    }
+
+    #[test]
+    fn an_existing_non_array_field_is_refused_without_serializing() {
+        let original = br#"{"inferenceModels":{"name":"claude-a"}}"#;
+        assert_eq!(
+            error_code(plan_edit(original, &catalog(&["claude-a"]))),
+            ErrorCode::InferenceModelsNotArray
+        );
+    }
+
+    #[test]
+    fn malformed_or_duplicate_root_fields_are_refused() {
+        assert_eq!(
+            error_code(plan_edit(b"[]", &catalog(&["claude-a"]))),
+            ErrorCode::RootNotObject
+        );
+        assert_eq!(
+            error_code(plan_edit(
+                br#"{"inferenceModels":["claude-a"],"inferenceModels":["claude-b"]}"#,
+                &catalog(&["claude-a"])
+            )),
+            ErrorCode::DuplicateKey
+        );
+    }
+
+    #[test]
+    fn restore_after_edit_keeps_unrelated_later_edits() {
+        let original = b"{\n  \"keep\": 1,\n  \"inferenceModels\": [\"claude-b\",\"claude-a\"]\n}";
+        let edited = replaced(plan_edit(original, &catalog(&["claude-a", "claude-b"])).unwrap());
+        let mut later = edited.bytes.clone();
+        let needle = b"\"keep\": 1";
+        let replacement = b"\"keep\": 2";
+        let index = later
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap();
+        later.splice(index..index + needle.len(), replacement.iter().copied());
+        let restored =
+            json::restore_inference_models(&later, &edited.previous, &edited.new_value).unwrap();
+        assert_eq!(restored.outcome, json::RestoreOutcome::Restored);
+        assert!(
+            restored
+                .bytes
+                .windows(9)
+                .any(|window| window == b"\"keep\": 2")
+        );
+        assert!(
+            restored.bytes
+                == b"{\n  \"keep\": 2,\n  \"inferenceModels\": [\"claude-b\",\"claude-a\"]\n}"
+        );
+    }
+
+    #[test]
+    fn no_change_has_no_replacement_payload() {
+        let existing = br#"{"inferenceModels":["claude-a"]}"#;
+        let outcome = plan_edit(existing, &catalog(&["claude-a"])).unwrap();
+        assert!(!outcome.should_write());
+        assert!(!outcome.should_restart());
     }
 }

@@ -5,36 +5,37 @@
 //! last existing member. Every other byte - key order, whitespace, escapes, and
 //! opaque wrapped credential strings - is copied through unchanged.
 //!
-//! Values other than top-level object keys and the field being edited are
-//! validated structurally but never decoded. In particular, the wrapped
-//! `inferenceGatewayApiKey` value is skipped as opaque bytes.
+//! Values other than top-level object keys are validated structurally but
+//! never decoded. In particular, the wrapped `inferenceGatewayApiKey` value is
+//! skipped as opaque bytes.
+//!
+//! Returned structures deliberately do not implement `Debug`: they carry the
+//! complete profile or its owned value bytes, which may contain credential
+//! material.
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
-use serde_json::Value;
-
-use super::{Error, ErrorCode, ModelRow};
+use super::{Error, ErrorCode};
 
 /// The only profile member this module owns.
-pub const INFERENCE_MODELS: &str = "inferenceModels";
+pub(crate) const INFERENCE_MODELS: &str = "inferenceModels";
 
 /// Deep enough for any real Claude profile, shallow enough to fail closed on a
 /// hostile document instead of exhausting the stack.
 const MAX_DEPTH: usize = 128;
 
 /// The previous bytes of the owned member, or proof that it was absent.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FieldSnapshot {
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct FieldSnapshot {
     /// Whether the member existed before the change.
-    pub present: bool,
+    pub(crate) present: bool,
     /// The member's raw JSON value bytes when `present`; empty otherwise.
-    pub bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 impl FieldSnapshot {
     /// The member was absent.
-    pub fn absent() -> Self {
+    pub(crate) fn absent() -> Self {
         Self {
             present: false,
             bytes: Vec::new(),
@@ -45,7 +46,7 @@ impl FieldSnapshot {
     ///
     /// `bytes` must be one complete JSON value. Restore validates it before
     /// putting it back, so a forged empty snapshot cannot corrupt the profile.
-    pub fn present(bytes: Vec<u8>) -> Self {
+    pub(crate) fn present(bytes: Vec<u8>) -> Self {
         Self {
             present: true,
             bytes,
@@ -54,19 +55,18 @@ impl FieldSnapshot {
 }
 
 /// The result of a byte-preserving edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditedConfig {
+pub(crate) struct EditedConfig {
     /// The complete profile bytes after the edit.
-    pub bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
     /// What restore must put back.
-    pub previous: FieldSnapshot,
+    pub(crate) previous: FieldSnapshot,
     /// The exact member value bytes that were written.
-    pub new_value: Vec<u8>,
+    pub(crate) new_value: Vec<u8>,
 }
 
 /// Whether restore changed the document, kept a later edit, or found nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RestoreOutcome {
+pub(crate) enum RestoreOutcome {
     /// The previous bytes (or absence) were put back.
     Restored,
     /// The member differs from what this writer wrote, so a later edit was kept.
@@ -76,11 +76,10 @@ pub enum RestoreOutcome {
 }
 
 /// The result of a restore attempt.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestoredConfig {
-    pub outcome: RestoreOutcome,
+pub(crate) struct RestoredConfig {
+    pub(crate) outcome: RestoreOutcome,
     /// The complete profile bytes after restore; unchanged unless `Restored`.
-    pub bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
 }
 
 pub(crate) struct Member {
@@ -99,12 +98,18 @@ pub(crate) struct ParsedObject {
 
 /// Replace or insert only the `inferenceModels` member.
 ///
-/// `rows` must already be normalized and filtered by the caller. This function
-/// still refuses an empty list, more than 200 rows, duplicate names, and empty
-/// row fields. It never adds `supports1m` or any other member.
-pub fn replace_inference_models(config: &[u8], rows: &[ModelRow]) -> Result<EditedConfig, Error> {
-    validate_rows(rows)?;
-    let value = serialize_rows(rows);
+/// `replacement` is already selected and serialized by the catalog helper. It
+/// must be a complete JSON array. This function still refuses a non-object
+/// root, duplicate top-level keys, and an existing non-array value. It never
+/// adds `supports1m` or any other member.
+pub(crate) fn replace_inference_models(
+    config: &[u8],
+    replacement: &[u8],
+) -> Result<EditedConfig, Error> {
+    validate_value(replacement)?;
+    if replacement.first() != Some(&b'[') {
+        return Err(Error::new(ErrorCode::InferenceModelsNotArray));
+    }
     let parsed = parse_object(config)?;
     match parsed
         .members
@@ -117,19 +122,19 @@ pub fn replace_inference_models(config: &[u8], rows: &[ModelRow]) -> Result<Edit
             }
             let previous =
                 FieldSnapshot::present(config[member.value_start..member.value_end].to_vec());
-            let bytes = replace_span(config, member.value_start, member.value_end, &value);
+            let bytes = replace_span(config, member.value_start, member.value_end, replacement);
             Ok(EditedConfig {
                 bytes,
                 previous,
-                new_value: value,
+                new_value: replacement.to_vec(),
             })
         }
         None => {
-            let bytes = insert_member(config, &parsed, INFERENCE_MODELS, &value);
+            let bytes = insert_member(config, &parsed, INFERENCE_MODELS, replacement);
             Ok(EditedConfig {
                 bytes,
                 previous: FieldSnapshot::absent(),
-                new_value: value,
+                new_value: replacement.to_vec(),
             })
         }
     }
@@ -140,7 +145,7 @@ pub fn replace_inference_models(config: &[u8], rows: &[ModelRow]) -> Result<Edit
 /// The current member must still equal `written`, the exact value bytes this
 /// writer produced. If it differs, the later edit is retained and the document
 /// is returned unchanged. Unrelated members may change freely.
-pub fn restore_inference_models(
+pub(crate) fn restore_inference_models(
     config: &[u8],
     previous: &FieldSnapshot,
     written: &[u8],
@@ -192,62 +197,6 @@ fn retained(config: &[u8]) -> RestoredConfig {
         outcome: RestoreOutcome::Retained,
         bytes: config.to_vec(),
     }
-}
-
-fn validate_rows(rows: &[ModelRow]) -> Result<(), Error> {
-    if rows.is_empty() {
-        return Err(Error::new(ErrorCode::NoModels));
-    }
-    if rows.len() > super::MAX_INFERENCE_MODELS {
-        return Err(Error::new(ErrorCode::TooManyModels));
-    }
-    let mut names = BTreeSet::new();
-    for row in rows {
-        if row.name.is_empty()
-            || row.behaves_as.as_deref() == Some("")
-            || row.label_override.as_deref() == Some("")
-        {
-            return Err(Error::new(ErrorCode::EmptyModelField));
-        }
-        if !names.insert(row.name.as_str()) {
-            return Err(Error::new(ErrorCode::DuplicateModel));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Serialize)]
-#[serde(untagged)]
-enum RowValue<'a> {
-    Plain(&'a str),
-    Object(RowObject<'a>),
-}
-
-#[derive(Serialize)]
-struct RowObject<'a> {
-    name: &'a str,
-    #[serde(rename = "behavesAs", skip_serializing_if = "Option::is_none")]
-    behaves_as: Option<&'a str>,
-    #[serde(rename = "labelOverride", skip_serializing_if = "Option::is_none")]
-    label_override: Option<&'a str>,
-}
-
-fn serialize_rows(rows: &[ModelRow]) -> Vec<u8> {
-    let values: Vec<RowValue<'_>> = rows
-        .iter()
-        .map(|row| {
-            if row.behaves_as.is_none() && row.label_override.is_none() {
-                RowValue::Plain(&row.name)
-            } else {
-                RowValue::Object(RowObject {
-                    name: &row.name,
-                    behaves_as: row.behaves_as.as_deref(),
-                    label_override: row.label_override.as_deref(),
-                })
-            }
-        })
-        .collect();
-    serde_json::to_vec(&values).expect("serializing a list of strings cannot fail")
 }
 
 fn replace_span(config: &[u8], start: usize, end: usize, value: &[u8]) -> Vec<u8> {
@@ -369,20 +318,6 @@ pub(crate) fn parse_object(bytes: &[u8]) -> Result<ParsedObject, Error> {
         return Err(Error::new(ErrorCode::InvalidJson));
     }
     Ok(ParsedObject { members, close })
-}
-
-/// Parse any strict JSON value, rejecting duplicate keys at every depth.
-///
-/// Used for `_meta.json`, which contains no credential material.
-pub(crate) fn parse_strict_value(bytes: &[u8]) -> Result<Value, Error> {
-    let mut parser = Parser::new(bytes)?;
-    parser.skip_space();
-    let value = parser.parse_value(1)?;
-    parser.skip_space();
-    if parser.position() != bytes.len() {
-        return Err(Error::new(ErrorCode::InvalidJson));
-    }
-    Ok(value)
 }
 
 /// Validate exactly one JSON value without decoding its strings.
@@ -589,144 +524,48 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-
-    fn parse_value(&mut self, depth: usize) -> Result<Value, Error> {
-        if depth > MAX_DEPTH {
-            return Err(Error::new(ErrorCode::InvalidJson));
-        }
-        match self.peek() {
-            Some(b'"') => {
-                let start = self.position;
-                self.scan_string()?;
-                serde_json::from_slice(&self.bytes[start..self.position])
-                    .map_err(|_| Error::new(ErrorCode::InvalidJson))
-            }
-            Some(b'{') => {
-                self.advance();
-                let mut object = serde_json::Map::new();
-                self.skip_space();
-                if self.peek() == Some(b'}') {
-                    self.advance();
-                    return Ok(Value::Object(object));
-                }
-                loop {
-                    self.skip_space();
-                    let start = self.position;
-                    self.scan_string()?;
-                    let key: String = serde_json::from_slice(&self.bytes[start..self.position])
-                        .map_err(|_| Error::new(ErrorCode::InvalidJson))?;
-                    self.skip_space();
-                    self.expect(b':')?;
-                    self.skip_space();
-                    let value = self.parse_value(depth + 1)?;
-                    if object.insert(key, value).is_some() {
-                        return Err(Error::new(ErrorCode::DuplicateKey));
-                    }
-                    self.skip_space();
-                    match self.peek() {
-                        Some(b',') => self.advance(),
-                        Some(b'}') => {
-                            self.advance();
-                            return Ok(Value::Object(object));
-                        }
-                        _ => return Err(Error::new(ErrorCode::InvalidJson)),
-                    }
-                }
-            }
-            Some(b'[') => {
-                self.advance();
-                let mut array = Vec::new();
-                self.skip_space();
-                if self.peek() == Some(b']') {
-                    self.advance();
-                    return Ok(Value::Array(array));
-                }
-                loop {
-                    self.skip_space();
-                    array.push(self.parse_value(depth + 1)?);
-                    self.skip_space();
-                    match self.peek() {
-                        Some(b',') => self.advance(),
-                        Some(b']') => {
-                            self.advance();
-                            return Ok(Value::Array(array));
-                        }
-                        _ => return Err(Error::new(ErrorCode::InvalidJson)),
-                    }
-                }
-            }
-            Some(b't') => {
-                self.scan_literal(b"true")?;
-                Ok(Value::Bool(true))
-            }
-            Some(b'f') => {
-                self.scan_literal(b"false")?;
-                Ok(Value::Bool(false))
-            }
-            Some(b'n') => {
-                self.scan_literal(b"null")?;
-                Ok(Value::Null)
-            }
-            Some(b'-' | b'0'..=b'9') => {
-                let start = self.position;
-                self.scan_number()?;
-                serde_json::from_slice(&self.bytes[start..self.position])
-                    .map_err(|_| Error::new(ErrorCode::InvalidJson))
-            }
-            _ => Err(Error::new(ErrorCode::InvalidJson)),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn row(name: &str) -> ModelRow {
-        ModelRow {
-            name: name.to_owned(),
-            behaves_as: None,
-            label_override: None,
+    fn replace(config: &[u8], replacement: &[u8]) -> Result<EditedConfig, Error> {
+        replace_inference_models(config, replacement)
+    }
+
+    fn error_code(result: Result<EditedConfig, Error>) -> ErrorCode {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.code(),
         }
     }
 
-    fn equivalence(name: &str, behaves_as: &str, label: &str) -> ModelRow {
-        ModelRow {
-            name: name.to_owned(),
-            behaves_as: Some(behaves_as.to_owned()),
-            label_override: Some(label.to_owned()),
+    fn restore_error_code(result: Result<RestoredConfig, Error>) -> ErrorCode {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error.code(),
         }
     }
 
     #[test]
     fn inserts_into_an_empty_object_without_touching_braces() {
-        let edited = replace_inference_models(b"{   }", &[row("claude-opus-5-5")]).unwrap();
-        assert_eq!(
-            edited.bytes,
-            br#"{"inferenceModels":["claude-opus-5-5"]   }"#
-        );
-        assert_eq!(edited.previous, FieldSnapshot::absent());
-        assert_eq!(edited.new_value, br#"["claude-opus-5-5"]"#);
+        let edited = replace(b"{   }", br#"["claude-opus-5-5"]"#).unwrap();
+        assert!(edited.bytes == br#"{"inferenceModels":["claude-opus-5-5"]   }"#);
+        assert!(!edited.previous.present);
+        assert!(edited.previous.bytes.is_empty());
+        assert!(edited.new_value == br#"["claude-opus-5-5"]"#);
     }
 
     #[test]
     fn inserts_after_the_last_member_and_keeps_all_unrelated_bytes() {
         let original = b"{\n  \"alpha\" : 1,\n  \"note\":\"keep me\"\n}";
-        let edited = replace_inference_models(
-            original,
-            &[row("claude-opus-5-5"), row("claude-sonnet-5-5")],
-        )
-        .unwrap();
-        assert_eq!(
-            edited.bytes,
-            b"{\n  \"alpha\" : 1,\n  \"note\":\"keep me\",\"inferenceModels\":[\"claude-opus-5-5\",\"claude-sonnet-5-5\"]\n}"
-        );
+        let edited = replace(original, br#"["claude-opus-5-5","claude-sonnet-5-5"]"#).unwrap();
         assert!(
-            edited
-                .bytes
-                .starts_with(b"{\n  \"alpha\" : 1,\n  \"note\":\"keep me\",")
+            edited.bytes
+                == b"{\n  \"alpha\" : 1,\n  \"note\":\"keep me\",\"inferenceModels\":[\"claude-opus-5-5\",\"claude-sonnet-5-5\"]\n}"
         );
-        assert!(edited.bytes.ends_with(b"\n}"));
+        assert!(edited.previous.bytes.is_empty());
     }
 
     #[test]
@@ -737,78 +576,46 @@ mod tests {
   "inferenceModels" : [ "old", {"name":"old2","behavesAs":"x"} ] ,
   "tail": true
 }"#;
-        let edited = replace_inference_models(
-            original,
-            &[equivalence(
-                "claude-opus-5-5-eco",
-                "claude-opus-5-5",
-                "Opus 5.5 Eco",
-            )],
-        )
-        .unwrap();
-        assert_eq!(
-            edited.bytes,
-            br#"{
+        let edited = replace(original, br#"["claude-opus-5-5-eco"]"#).unwrap();
+        assert!(
+            edited.bytes
+                == br#"{
   "inferenceGatewayApiKey": "opaque-wrapped-value-not-decoded",
   "inferenceProvider": "gateway",
-  "inferenceModels" : [{"name":"claude-opus-5-5-eco","behavesAs":"claude-opus-5-5","labelOverride":"Opus 5.5 Eco"}] ,
+  "inferenceModels" : ["claude-opus-5-5-eco"] ,
   "tail": true
 }"#
         );
-        assert_eq!(
-            edited.previous,
-            FieldSnapshot::present(br#"[ "old", {"name":"old2","behavesAs":"x"} ]"#.to_vec())
-        );
-    }
-
-    #[test]
-    fn serializes_plain_rows_as_strings_and_never_adds_supports1m() {
-        let edited = replace_inference_models(
-            b"{}",
-            &[
-                row("claude-opus-5-5"),
-                equivalence("claude-opus-5-5-eco", "claude-opus-5-5", "Opus 5.5 Eco"),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            edited.new_value,
-            br#"["claude-opus-5-5",{"name":"claude-opus-5-5-eco","behavesAs":"claude-opus-5-5","labelOverride":"Opus 5.5 Eco"}]"#
-        );
-        assert!(
-            !edited
-                .bytes
-                .windows(10)
-                .any(|window| window == b"supports1m")
-        );
+        assert!(edited.previous.present);
+        assert!(edited.previous.bytes == br#"[ "old", {"name":"old2","behavesAs":"x"} ]"#);
     }
 
     #[test]
     fn restore_puts_back_the_exact_old_value_bytes() {
         let original = b"{\n \"keep\": 1,\n \"inferenceModels\": [ \"a\" ]\n}";
         let written = br#"["a","b"]"#;
-        let edited = replace_inference_models(original, &[row("a"), row("b")]).unwrap();
-        assert_eq!(edited.new_value, written);
+        let edited = replace(original, written).unwrap();
+        assert!(edited.new_value == written);
         let restored = restore_inference_models(&edited.bytes, &edited.previous, written).unwrap();
         assert_eq!(restored.outcome, RestoreOutcome::Restored);
-        assert_eq!(restored.bytes, original);
+        assert!(restored.bytes == original);
     }
 
     #[test]
     fn restore_retains_a_later_edit_to_the_owned_field() {
         let original = b"{\"inferenceModels\":[\"a\"]}";
         let written = br#"["a","b"]"#;
-        let edited = replace_inference_models(original, &[row("a"), row("b")]).unwrap();
-        let later = replace_inference_models(&edited.bytes, &[row("a"), row("c")]).unwrap();
+        let edited = replace(original, written).unwrap();
+        let later = replace(&edited.bytes, br#"["a","c"]"#).unwrap();
         let restored = restore_inference_models(&later.bytes, &edited.previous, written).unwrap();
         assert_eq!(restored.outcome, RestoreOutcome::Retained);
-        assert_eq!(restored.bytes, later.bytes);
+        assert!(restored.bytes == later.bytes);
     }
 
     #[test]
     fn restore_keeps_unrelated_later_edits_but_still_restores_the_field() {
         let original = b"{\n  \"keep\": 1,\n  \"inferenceModels\": [\"a\"]\n}";
-        let edited = replace_inference_models(original, &[row("a"), row("b")]).unwrap();
+        let edited = replace(original, br#"["a","b"]"#).unwrap();
         let later = {
             let mut bytes = edited.bytes.clone();
             let needle = b"\"keep\": 1";
@@ -841,11 +648,11 @@ mod tests {
     #[test]
     fn restore_absence_removes_only_the_inserted_member() {
         let original = b"{\n  \"keep\": 1\n}";
-        let edited = replace_inference_models(original, &[row("a")]).unwrap();
+        let edited = replace(original, br#"["a"]"#).unwrap();
         let restored =
             restore_inference_models(&edited.bytes, &edited.previous, &edited.new_value).unwrap();
         assert_eq!(restored.outcome, RestoreOutcome::Restored);
-        assert_eq!(restored.bytes, original);
+        assert!(restored.bytes == original);
     }
 
     #[test]
@@ -864,7 +671,7 @@ mod tests {
             let restored =
                 restore_inference_models(moved, &FieldSnapshot::absent(), written).unwrap();
             assert_eq!(restored.outcome, RestoreOutcome::Restored);
-            assert_eq!(restored.bytes, expected);
+            assert!(restored.bytes == expected);
         }
     }
 
@@ -873,9 +680,7 @@ mod tests {
         let config = br#"{"inferenceModels":["a"]}"#;
         let forged = FieldSnapshot::present(Vec::new());
         assert_eq!(
-            restore_inference_models(config, &forged, br#"["a"]"#)
-                .unwrap_err()
-                .code(),
+            restore_error_code(restore_inference_models(config, &forged, br#"["a"]"#)),
             ErrorCode::InvalidJson
         );
     }
@@ -883,86 +688,42 @@ mod tests {
     #[test]
     fn restore_absence_keeps_a_later_edit_to_the_owned_field() {
         let original = b"{\"keep\":1}";
-        let edited = replace_inference_models(original, &[row("a")]).unwrap();
-        let later = replace_inference_models(&edited.bytes, &[row("a"), row("b")]).unwrap();
+        let edited = replace(original, br#"["a"]"#).unwrap();
+        let later = replace(&edited.bytes, br#"["a","b"]"#).unwrap();
         let restored =
             restore_inference_models(&later.bytes, &edited.previous, &edited.new_value).unwrap();
         assert_eq!(restored.outcome, RestoreOutcome::Retained);
-        assert_eq!(restored.bytes, later.bytes);
+        assert!(restored.bytes == later.bytes);
     }
 
     #[test]
     fn refuses_malformed_or_duplicate_documents() {
         assert_eq!(
-            replace_inference_models(b"[]", &[row("a")])
-                .unwrap_err()
-                .code(),
+            error_code(replace(b"[]", br#"["a"]"#)),
             ErrorCode::RootNotObject
         );
         assert_eq!(
-            replace_inference_models(b"{\"a\":1,}", &[row("a")])
-                .unwrap_err()
-                .code(),
+            error_code(replace(b"{\"a\":1,}", br#"["a"]"#)),
             ErrorCode::InvalidJson
         );
         assert_eq!(
-            replace_inference_models(b"{\"a\":1,\"a\":2}", &[row("a")])
-                .unwrap_err()
-                .code(),
+            error_code(replace(b"{\"a\":1,\"a\":2}", br#"["a"]"#)),
             ErrorCode::DuplicateKey
         );
         assert_eq!(
-            replace_inference_models(b"{\"inferenceModels\":\"nope\"}", &[row("a")])
-                .unwrap_err()
-                .code(),
+            error_code(replace(b"{\"inferenceModels\":\"nope\"}", br#"["a"]"#)),
             ErrorCode::InferenceModelsNotArray
         );
     }
 
     #[test]
-    fn refuses_zero_duplicate_or_too_many_rows() {
+    fn refuses_non_array_replacement_or_trailing_bytes() {
         assert_eq!(
-            replace_inference_models(b"{}", &[]).unwrap_err().code(),
-            ErrorCode::NoModels
+            error_code(replace(b"{}", b"\"nope\"")),
+            ErrorCode::InferenceModelsNotArray
         );
         assert_eq!(
-            replace_inference_models(b"{}", &[row("a"), row("a")])
-                .unwrap_err()
-                .code(),
-            ErrorCode::DuplicateModel
-        );
-        let many: Vec<ModelRow> = (0..=super::super::MAX_INFERENCE_MODELS)
-            .map(|index| row(&format!("claude-model-{index}")))
-            .collect();
-        assert_eq!(
-            replace_inference_models(b"{}", &many).unwrap_err().code(),
-            ErrorCode::TooManyModels
-        );
-        let empty = ModelRow {
-            name: String::new(),
-            behaves_as: None,
-            label_override: None,
-        };
-        assert_eq!(
-            replace_inference_models(b"{}", &[empty])
-                .unwrap_err()
-                .code(),
-            ErrorCode::EmptyModelField
-        );
-    }
-
-    #[test]
-    fn parses_strict_meta_values_with_duplicate_detection() {
-        let value = parse_strict_value(br#"{"a":[1,true,null,{"b":"c"}]}"#).unwrap();
-        assert_eq!(value["a"][3]["b"], serde_json::json!("c"));
-        assert_eq!(
-            parse_strict_value(br#"{"a":1,"a":2}"#).unwrap_err().code(),
-            ErrorCode::DuplicateKey
-        );
-        assert_eq!(
-            parse_strict_value(br#"{"a":1} trailing"#)
-                .unwrap_err()
-                .code(),
+            error_code(replace(b"{}", br#"["a"] trailing"#)),
             ErrorCode::InvalidJson
         );
     }
