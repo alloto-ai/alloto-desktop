@@ -48,7 +48,8 @@ impl InferenceModels {
 pub enum InferenceModelsUpdate {
     /// No eligible Claude rows. Leave the existing value untouched.
     NoEligibleModels,
-    /// The existing entries already represent the same ordered ids.
+    /// The existing entries already represent the same ordered ids. Leave
+    /// them untouched, including any object metadata.
     Unchanged,
     /// Replace the whole value with this list.
     Replace(InferenceModels),
@@ -102,20 +103,22 @@ pub fn eligible_inference_model_ids(catalog: &Catalog) -> Vec<String> {
     ids
 }
 
-/// A base entry is exactly a string id or an object with only `name`.
-/// Anything else is invalid and must not compare equal to a valid list.
+/// A base entry is a string id or an object whose `name` is a string. Other
+/// object fields are ignored so existing metadata is preserved, but a
+/// missing or non-string `name` is invalid.
 fn entry_id(entry: &Value) -> Option<&str> {
     match entry {
         Value::String(id) => Some(id),
-        Value::Object(map) if map.len() == 1 => map.get("name").and_then(Value::as_str),
+        Value::Object(map) => map.get("name").and_then(Value::as_str),
         _ => None,
     }
 }
 
 /// Whether existing `inferenceModels` entries represent the same ordered ids.
 ///
-/// A string entry and a `{"name": "..."}` entry are equivalent. Missing,
-/// malformed, duplicate, or extra entries are not equivalent, so the caller
+/// A string entry and an object whose `name` is a string are equivalent;
+/// other object fields are ignored. A missing or non-string name, a different
+/// count, a duplicate, or a different order is not equivalent, so the caller
 /// rewrites rather than silently keeping an invalid list.
 pub fn inference_models_match(existing: Option<&Value>, models: &InferenceModels) -> bool {
     let Some(Value::Array(entries)) = existing else {
@@ -266,6 +269,8 @@ mod tests {
             json!([{"name": "claude-a"}, "claude-b"]),
             json!(["claude-a", {"name": "claude-b"}]),
             json!([{"name": "claude-a"}, {"name": "claude-b"}]),
+            json!([{"name": "claude-a", "extra": "x"}, "claude-b"]),
+            json!(["claude-a", {"name": "claude-b", "extra": {"nested": 1}}]),
         ] {
             assert!(
                 inference_models_match(Some(&existing), &models),
@@ -278,6 +283,7 @@ mod tests {
             json!(["claude-a"]),
             json!(["claude-a", "claude-b", "claude-c"]),
             json!(["claude-a", "claude-b", "claude-b"]),
+            json!(["claude-a", "claude-a"]),
             json!([]),
             json!("claude-a"),
             json!({"name": "claude-a"}),
@@ -296,20 +302,35 @@ mod tests {
     fn malformed_entries_are_not_silently_equivalent() {
         let models = models(&["claude-a"]);
         for existing in [
-            json!([{"name": "claude-a", "supports1m": false}]),
-            json!([{"name": "claude-a", "behavesAs": "claude-b"}]),
-            json!([{"name": "claude-a", "labelOverride": "A"}]),
-            json!([{"name": "claude-a", "extra": "x"}]),
+            json!([{"NAME": "claude-a"}]),
             json!([{"name": 7}]),
             json!([{"name": null}]),
             json!([{}]),
             json!([[]]),
+            json!([7]),
+            json!([null]),
         ] {
             assert!(
                 !inference_models_match(Some(&existing), &models),
                 "expected invalid entry to force a rewrite: {existing}"
             );
         }
+    }
+
+    #[test]
+    fn existing_object_metadata_is_unchanged_when_ordered_names_match() {
+        let catalog = catalog(&["claude-a", "claude-b"]);
+        let existing = json!([
+            {"name": "claude-a", "extra": "keep", "nested": {"flag": true}},
+            {"name": "claude-b", "extra": [1, 2]}
+        ]);
+        let before = existing.clone();
+
+        let update = plan_inference_models(&catalog, Some(&existing));
+        assert_eq!(update, InferenceModelsUpdate::Unchanged);
+        assert!(!update.should_write());
+        assert_eq!(update.replacement(), None);
+        assert_eq!(existing, before, "matching metadata must be left untouched");
     }
 
     #[test]
@@ -346,7 +367,7 @@ mod tests {
             json!(["claude-a"]),
             json!(["claude-b", "claude-a"]),
             json!([{"name": "claude-a"}]),
-            json!([{"name": "claude-a", "supports1m": true}]),
+            json!([{"name": "claude-a"}, {"name": "claude-c", "extra": "x"}]),
         ] {
             let update = plan_inference_models(&catalog, Some(&changed));
             assert!(
