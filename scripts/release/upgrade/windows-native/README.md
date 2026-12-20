@@ -13,8 +13,10 @@
 - 不修改 `.github/workflows/desktop-upgrade.yml` 或 `scripts/upgrade-tests/`；
 - 不修改 #17 的路径或运行时状态根；
 - 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。检测到已有
-  Alloto 安装目录、`AllotoData` 目录或 HKCU 安装键时，原生脚本在**任何写入之前拒绝**，
-  不碰真实用户数据。
+  Alloto 安装目录、`AllotoData` 目录、HKCU 安装键、原生开始菜单 Alloto 目标，或任何
+  安装/数据路径上的 symlink/junction/reparse point 时，原生脚本在**任何写入之前拒绝**，
+  不碰真实用户数据。观测文件只能写到 runner 临时根下的全新空目录，并以独占方式创建，
+  拒绝路径也不会跟随 symlink 覆盖调用方指定的文件。
 
 ## 文件
 
@@ -25,6 +27,8 @@ scripts/release/upgrade/windows-native/
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
   tests/                  两者的离线回归和 workflow 静态契约
+scripts/release/nsis_plugin_pins.py
+                          打包前必须复核的 NSIS 插件 SHA-256 钉死表（当前故意未解析）
 .github/workflows/desktop-windows-native-install-layout.yml
                           只能手动触发、仅 windows-2022、只读权限、无上传/发布
 ```
@@ -55,11 +59,28 @@ scripts/release/upgrade/windows-native/
 `layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
 的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
 
+## NSIS 插件链：未钉死，试验保持草稿且不得运行
+
+本目录只钉死了 cargo-packager 0.11.8 的 crate 归档和 `installer.nsi` 模板。真正的
+NSIS 插件由 cargo-packager 在打包时下载，其中：
+
+- `nsis_tauri_utils.dll` 只有 cargo-packager 源码里的 SHA-1，没有本仓库复核过的 SHA-256；
+- `NSIS-ApplicationID.zip`（提供 `ApplicationID.dll`）在 cargo-packager 0.11.8 里
+  **完全没有摘要**。
+
+因此不存在从已钉死 crate 到两个插件 SHA-256 的可信链。`scripts/release/nsis_plugin_pins.py`
+把两个 SHA-256 都留为 `None`；窗口打包入口在打包前会失败关闭（`check-packaging-config.py`），
+不会构建、安装或运行未验证插件链的安装包。要解除草稿状态，必须另行复核并钉死两个插件的
+SHA-256，并在 cargo-packager 使用缓存前提供可验证的插件预置步骤；在那之前不要手动触发
+`desktop-windows-native-install-layout`，也不要把它当成可运行/已通过的试验。
+
 ## 试验步骤（同一次全新 runner 内）
 
 1. 前置检查，全部必须为真，否则在写入前拒绝：
    `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
-   不存在、HKCU 两个 Alloto 安装键都不存在。
+   不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
+   （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point
+   别名。
 2. 显式创建 `<LocalAppData>\AllotoData\desktop` 和
    `synthetic-witness.json`（含随机 nonce，内容明确标注
    synthetic 测试数据），记录 SHA-256 与字节数。
@@ -117,7 +138,8 @@ python3 -B scripts/release/upgrade/windows-native/layout_contract.py --help
 `windows-2022`，`contents: read`，无 secrets/environment/artifact 上传/发布；先跑离线
 测试和现有打包配置检查，再安装钉死 `cargo-packager`、运行现有
 `scripts/release/package-windows.ps1`，然后执行原生试验并独立裁决。所有证据只写 job
-summary 和 runner 临时目录。
+summary 和 runner 临时目录。**注意：由于上面的 NSIS 插件链未钉死，打包入口目前会在
+打包前失败关闭；该 workflow 是草稿，不应运行。**
 
 在一次性 Windows VM/测试账户里手动复现：
 
@@ -131,6 +153,8 @@ python -B scripts/release/upgrade/windows-native/layout_contract.py `
   --observation $obs
 ```
 
-不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并可能创建开始菜单/桌面
-快捷方式；本试验用 `/NS` 避免静默模式下额外的快捷方式，但卸载键和保存位置仍会写。
-脚本会在发现已有 Alloto 安装/数据时拒绝，但这只是最后一道保护，不是隔离环境。
+不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
+`/NS` 只抑制静默模式额外创建的桌面/开始菜单快捷方式；钉死模板的 GUI 分支仍会写
+`$SMPROGRAMS\<文件夹>\Alloto.lnk`，所以本试验把原生（每用户和公共）开始菜单 Alloto
+目标列为写入前必须为空的前置条件。脚本会在发现已有 Alloto 安装/数据/开始菜单目标时
+拒绝，但这只是最后一道保护，不是隔离环境。

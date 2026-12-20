@@ -209,6 +209,18 @@ class WindowsPathTests(unittest.TestCase):
         with self.assertRaises(contract.ContractError):
             contract.unquote_registry_path(f'"{DEFAULT_ROOT}\\a"b"', "InstallLocation")
 
+    def test_start_menu_destinations_cover_silent_and_gui_writes(self) -> None:
+        root = KNOWN + r"\Start Menu\Programs"
+        destinations = contract.start_menu_destinations(root, "Alloto")
+        self.assertEqual(
+            destinations,
+            (
+                root + r"\Alloto.lnk",
+                root + r"\Alloto",
+                root + r"\Alloto\Alloto.lnk",
+            ),
+        )
+
 
 class VerdictTests(unittest.TestCase):
     def errors(self, mutate) -> tuple[list[str], list[str], list[str]]:
@@ -371,6 +383,24 @@ class VerdictTests(unittest.TestCase):
             observation["packager"]["template_sha256"] = "0" * 64  # type: ignore[index]
 
         self.assert_rejected(mutate, "NSIS installer template digest")
+
+    def test_mismatched_pin_is_not_reported_as_matched(self) -> None:
+        def mutate(observation):
+            observation["packager"]["template_sha256"] = "0" * 64  # type: ignore[index]
+
+        errors, facts, _notes = self.errors(mutate)
+        self.assertTrue(errors)
+        self.assertFalse(any("matched the committed pins" in fact for fact in facts))
+
+    def test_mismatched_executable_is_not_reported_as_matched(self) -> None:
+        def mutate(observation):
+            step(observation, "default_install")["install_files"][  # type: ignore[index]
+                "app_exe_sha256"
+            ] = "9" * 64
+
+        errors, facts, _notes = self.errors(mutate)
+        self.assertTrue(errors)
+        self.assertFalse(any("installed executable matched" in fact for fact in facts))
 
     def test_packaged_installer_name_must_match_target(self) -> None:
         def mutate(observation):

@@ -27,8 +27,19 @@
 #   * the packaged app is never launched. The installer runs only silently
 #     (/S /NS); /R is never passed. No runtime Windows app, real profile,
 #     credential, production endpoint, or uninstaller run is exercised.
-#   * the harness refuses if any Alloto install/data registry key or directory
-#     already exists, and never sets LOCALAPPDATA to fake isolation.
+#   * the harness refuses if any Alloto install/data registry key, native Start
+#     Menu Alloto destination, or symlink/junction/reparse install path already
+#     exists, and never sets LOCALAPPDATA to fake isolation. /NS does not
+#     suppress the template's GUI Start Menu shortcut write.
+#   * the observation file is confined to a fresh empty directory below the
+#     runner temp root and created exclusively, so a refusal cannot follow a
+#     symlink and overwrite a caller-supplied path.
+#
+# Draft status: cargo-packager 0.11.8 downloads NSIS-ApplicationID.zip with no
+# digest and pins only a SHA-1 for nsis_tauri_utils.dll, so no trusted SHA-256
+# plugin chain exists. scripts/release/nsis_plugin_pins.py leaves both pins
+# unresolved and the guarded packaging path fails closed before packaging. Do
+# not run this workflow until that chain is reviewed and pinned.
 #
 # Not claimed even on a green run: the app's runtime data root (#17), uninstall
 # cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
@@ -128,6 +139,15 @@ jobs:
           python -B scripts/release/check-packaging-config.py
           if ($LASTEXITCODE -ne 0) {
             throw "packaging config contract failed"
+          }
+
+      - name: Refuse an unpinned NSIS plugin chain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -c "import sys; sys.path.insert(0, 'scripts/release'); import nsis_plugin_pins; missing = nsis_plugin_pins.unresolved_pins(); print('unpinned NSIS plugins: ' + ', '.join(missing) if missing else 'NSIS plugin pins resolved'); sys.exit(1 if missing else 0)"
+          if ($LASTEXITCODE -ne 0) {
+            throw "NSIS plugin SHA-256 pins are unresolved; this trial is a draft and must not package or run"
           }
 
       - name: Install pinned cargo-packager

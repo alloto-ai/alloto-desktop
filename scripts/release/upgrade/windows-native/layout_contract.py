@@ -47,6 +47,8 @@ WORKSPACE_MANIFEST = REPO_ROOT / "Cargo.toml"
 
 SCHEMA = "alloto.windows-native-install-layout.observation.v1"
 FOLDERID_LOCAL_APPDATA = "F1B32785-6FBA-4FCF-9D55-7B8E7F157091"
+FOLDERID_PROGRAMS = "A77F5D77-2E2B-44C3-A6A2-ABA601054A51"
+FOLDERID_COMMON_PROGRAMS = "0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8"
 PINNED_PACKAGER_VERSION = "0.11.8"
 PINNED_TOOL_VERSION = "cargo-packager 0.11.8"
 # sha256 of cargo-packager-0.11.8.crate from static.crates.io, matching the
@@ -65,6 +67,8 @@ REQUIRED_PRECONDITIONS = (
     "custom_target_absent",
     "alloto_location_key_absent",
     "alloto_uninstall_key_absent",
+    "start_menu_destinations_absent",
+    "install_paths_not_redirected",
 )
 REGISTRY_VIEWS = ("view64", "view32")
 
@@ -90,6 +94,9 @@ PENDING = (
     "installation remains pending.",
     "No real user profile, credential, production endpoint, or signed/published package is "
     "read or written; the witness is synthetic test data.",
+    "The NSIS plugin chain (NSIS-ApplicationID.zip and nsis_tauri_utils.dll) has no reviewed "
+    "SHA-256 pin in this repository; the guarded packaging path refuses first, so this trial "
+    "is a draft and must not be run until that chain is pinned and provisioned.",
 )
 
 
@@ -251,6 +258,21 @@ def derive_roots(known_folder: WinPath, product_name: str) -> tuple[WinPath, Win
     return default_root, data_root
 
 
+def start_menu_destinations(programs_root: str, product_name: str) -> tuple[str, ...]:
+    """Native Start Menu paths the currentUser NSIS installer may write.
+
+    The pinned template writes ``$SMPROGRAMS\\$AppStartMenuFolder\\Alloto.lnk``
+    in its GUI branch even for a silent install; ``/NS`` only suppresses the
+    extra silent shortcut block. Every candidate must be checked before a write.
+    """
+    base = programs_root.rstrip("\\/")
+    return (
+        f"{base}\\{product_name}.lnk",
+        f"{base}\\{product_name}",
+        f"{base}\\{product_name}\\{product_name}.lnk",
+    )
+
+
 def _mapping(value: Any, label: str, errors: list[str]) -> dict[str, Any]:
     if not isinstance(value, dict):
         errors.append(f"{label}: expected an object")
@@ -393,6 +415,8 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
             )
 
     packager = _mapping(obs.get("packager"), "observation.packager", errors)
+    crate_pin_matched = packager.get("crate_archive_sha256") == PINNED_CRATE_SHA256
+    template_pin_matched = packager.get("template_sha256") == PINNED_NSIS_TEMPLATE_SHA256
     if packager.get("tool_version") != PINNED_TOOL_VERSION:
         errors.append(
             f"cargo-packager tool version is {packager.get('tool_version')!r}, "
@@ -400,12 +424,12 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         )
     if packager.get("tool_probe_exit_code") != 0:
         errors.append("the cargo-packager version probe did not exit 0")
-    if packager.get("crate_archive_sha256") != PINNED_CRATE_SHA256:
+    if not crate_pin_matched:
         errors.append(
             "the cargo-packager 0.11.8 crate archive digest does not match the pinned "
             f"{PINNED_CRATE_SHA256}"
         )
-    if packager.get("template_sha256") != PINNED_NSIS_TEMPLATE_SHA256:
+    if not template_pin_matched:
         errors.append(
             "the NSIS installer template digest does not match the pinned "
             f"{PINNED_NSIS_TEMPLATE_SHA256}"
@@ -563,9 +587,11 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
             by_name[name] = step
 
     step_roots: dict[str, WinPath | None] = {}
+    executables_matched = is_sha256(staged_binary_sha256)
     for name in STEP_ORDER:
         step = by_name.get(name)
         if step is None:
+            executables_matched = False
             continue
         kind = "custom" if name.startswith("custom") else "default"
         expected = custom_target if kind == "custom" else default_root
@@ -632,6 +658,7 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         if files.get("app_exe_exists") is not True:
             errors.append(f"{name}: alloto-desktop.exe is missing from the selected install root")
         if files.get("app_exe_sha256") != staged_binary_sha256:
+            executables_matched = False
             errors.append(
                 f"{name}: installed alloto-desktop.exe digest "
                 f"{files.get('app_exe_sha256')!r} does not match the staged packaged binary "
@@ -695,11 +722,12 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         facts.insert(1, f"native expected private data root: {data_root_expected}")
     if known is not None:
         facts.insert(0, f"native FOLDERID_LocalAppData: {known}")
-    if isinstance(staged_binary_sha256, str):
+    if executables_matched:
         facts.append(f"installed executable matched staged packaged binary: {staged_binary_sha256}")
-    facts.append(
-        "pinned cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
-    )
+    if crate_pin_matched and template_pin_matched:
+        facts.append(
+            "pinned cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
+        )
     return errors, facts, notes
 
 

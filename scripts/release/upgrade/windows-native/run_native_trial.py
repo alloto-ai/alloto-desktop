@@ -10,10 +10,16 @@ synthetic witness digest, then emits the PASS/FAIL verdict.
 Safety rules enforced before any write:
 
 * only a native Windows process runs it (``sys.platform == "win32"``);
+* the observation output is confined to a fresh, empty directory below the
+  runner-owned temp root and is created exclusively; a caller-supplied path can
+  never overwrite an existing file or follow a symlink/reparse point, including
+  on a refusal path;
 * refuse if ``%LOCALAPPDATA%\\AllotoData``, ``%LOCALAPPDATA%\\Alloto``, the custom
-  target, or either Alloto HKCU key already exists. A developer machine with a
-  real Alloto install is therefore never touched; use a fresh hosted runner or a
-  disposable VM;
+  target, either Alloto HKCU key, or an existing native Start Menu Alloto
+  destination already exists, or if any install/data path is a symlink, junction
+  or reparse point. The template writes a Start Menu shortcut even with ``/NS``.
+  A developer machine with a real Alloto install is therefore never touched; use
+  a fresh hosted runner or a disposable VM;
 * never set ``LOCALAPPDATA`` to fake isolation. The native known folder is read
   with ``SHGetKnownFolderPath(FOLDERID_LocalAppData)``; the environment value is
   recorded only so the verdict can show whether it matched;
@@ -45,8 +51,10 @@ import os
 import platform
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -85,6 +93,127 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+REPARSE_POINT_FLAG = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _observation_temp_root() -> Path:
+    """Return the runner-owned temp root; never a caller-selected directory."""
+    for name in ("RUNNER_TEMP", "TEMP", "TMP"):
+        value = os.environ.get(name)
+        if value:
+            return Path(value)
+    return Path(tempfile.gettempdir())
+
+
+def _is_strictly_inside(child: str | Path, parent: str | Path) -> bool:
+    child_text = os.path.normcase(os.path.abspath(str(child)))
+    parent_text = os.path.normcase(os.path.abspath(str(parent)))
+    try:
+        return (
+            os.path.commonpath([child_text, parent_text]) == parent_text
+            and child_text != parent_text
+        )
+    except ValueError:
+        return False
+
+
+def prepare_observation_path(path: Path, temp_root: Path | None = None) -> Path:
+    """Confine and exclusively prepare the observation output before any write.
+
+    A caller-supplied path must stay under the runner-owned temp root, in a fresh
+    directory, and must not already exist. Every component is canonicalized so a
+    symlink or junction cannot redirect the write, including on a refusal path.
+    """
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        raise TrialRefused(f"observation path must be absolute: {candidate}")
+    lexical_root = Path(os.path.abspath(temp_root or _observation_temp_root()))
+    root = Path(os.path.realpath(lexical_root))
+    if not root.is_dir():
+        raise TrialRefused(f"observation temp root is not a directory: {root}")
+    lexical_parent = Path(os.path.abspath(candidate.parent))
+    real_parent = Path(os.path.realpath(lexical_parent))
+    if not _is_strictly_inside(real_parent, root):
+        raise TrialRefused(
+            "observation path must be inside the fresh runner-owned temp directory "
+            f"{root}: {candidate}"
+        )
+
+    # Reject a redirected component on the caller's lexical path as well, even
+    # when it resolves to another directory below the same temp root.
+    for anchor in dict.fromkeys((lexical_root, root)):
+        if not _is_strictly_inside(lexical_parent, anchor):
+            continue
+        current = anchor
+        for part in Path(os.path.relpath(lexical_parent, anchor)).parts:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise TrialRefused(
+                    f"cannot inspect observation directory {current}: {exc}"
+                ) from exc
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
+                or getattr(info, "st_reparse_tag", 0)
+            ):
+                raise TrialRefused(
+                    f"observation directory must not be a symlink or reparse point: {current}"
+                )
+        break
+    else:
+        raise TrialRefused(
+            f"observation path is not relative to the runner temp root: {candidate}"
+        )
+
+    current = root
+    for part in real_parent.relative_to(root).parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            try:
+                os.mkdir(current, 0o700)
+            except OSError as exc:
+                raise TrialRefused(
+                    f"cannot create observation directory {current}: {exc}"
+                ) from exc
+            continue
+        except OSError as exc:
+            raise TrialRefused(
+                f"cannot inspect observation directory {current}: {exc}"
+            ) from exc
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
+            or getattr(info, "st_reparse_tag", 0)
+        ):
+            raise TrialRefused(
+                f"observation directory must not be a symlink or reparse point: {current}"
+            )
+        if not stat.S_ISDIR(info.st_mode):
+            raise TrialRefused(f"observation directory is not a directory: {current}")
+    try:
+        fresh = not any(real_parent.iterdir())
+    except OSError as exc:
+        raise TrialRefused(
+            f"cannot read observation directory {real_parent}: {exc}"
+        ) from exc
+    if not fresh:
+        raise TrialRefused(
+            f"observation directory must be fresh (empty): {real_parent}"
+        )
+    destination = real_parent / candidate.name
+    if os.path.lexists(destination):
+        raise TrialRefused(
+            f"observation output already exists and will not be overwritten: {destination}"
+        )
+    return destination
 
 
 def read_config(repo_root: Path) -> dict[str, Any]:
@@ -218,14 +347,16 @@ class WindowsBackend:
             "template_sha256": sha256_file(templates[0]),
         }
 
-    def resolve_known_folder(self) -> str:
-        """Read the real shell Known Folder; never derive it from an environment variable."""
+    def resolve_known_folder(
+        self, folder_id: str = FOLDERID_LOCAL_APPDATA
+    ) -> str:
+        """Read a real shell Known Folder; never derive it from an environment variable."""
         if os.name != "nt":  # pragma: no cover - main() refuses non-Windows first
-            raise TrialRefused("FOLDERID_LocalAppData requires native Windows")
+            raise TrialRefused(f"{folder_id} requires native Windows")
         import ctypes
         import uuid
 
-        guid = ctypes.create_string_buffer(uuid.UUID(FOLDERID_LOCAL_APPDATA).bytes_le, 16)
+        guid = ctypes.create_string_buffer(uuid.UUID(folder_id).bytes_le, 16)
         buffer = ctypes.c_wchar_p()
         result = ctypes.windll.shell32.SHGetKnownFolderPath(
             ctypes.byref(guid), 0, None, ctypes.byref(buffer)
@@ -233,14 +364,14 @@ class WindowsBackend:
         try:
             if result != 0:
                 raise TrialRefused(
-                    "SHGetKnownFolderPath(FOLDERID_LocalAppData) failed with "
+                    f"SHGetKnownFolderPath({folder_id}) failed with "
                     f"HRESULT 0x{result & 0xFFFFFFFF:08x}"
                 )
             value = buffer.value
         finally:
             ctypes.windll.ole32.CoTaskMemFree(ctypes.cast(buffer, ctypes.c_void_p))
         if not value:
-            raise TrialRefused("SHGetKnownFolderPath returned an empty path")
+            raise TrialRefused(f"SHGetKnownFolderPath({folder_id}) returned an empty path")
         return os.path.normpath(value)
 
     def env_local_appdata(self) -> str | None:
@@ -256,11 +387,70 @@ class WindowsBackend:
     def path_lexists(self, path: str) -> bool:
         return os.path.lexists(path)
 
-    def registry_keys(self) -> dict[str, bool]:
+    def redirected_component(self, path: str) -> str | None:
+        """Return the first existing symlink/reparse component, or None.
+
+        Canonicalizing alone hides junctions; this walks every existing
+        component from the drive root. An unreadable component fails closed.
+        """
+        candidate = Path(path)
+        if not candidate.is_absolute():
+            raise TrialRefused(f"expected an absolute path to inspect: {path}")
+        current = Path(candidate.anchor)
+        for part in candidate.parts[1:]:
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise TrialRefused(f"cannot inspect {current}: {exc}") from exc
+            if (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
+                or getattr(info, "st_reparse_tag", 0)
+            ):
+                return str(current)
+        return None
+
+    def redirected_install_paths(self, paths: list[str]) -> list[str]:
+        redirected: list[str] = []
+        for path in paths:
+            found = self.redirected_component(path)
+            if found is not None:
+                redirected.append(found)
+        return redirected
+
+    def start_menu_destinations(self, product_name: str) -> list[str]:
+        """Existing native Start Menu Alloto destinations, per-user and common."""
+        existing: list[str] = []
+        for folder_id in (
+            contract.FOLDERID_PROGRAMS,
+            contract.FOLDERID_COMMON_PROGRAMS,
+        ):
+            root = self.resolve_known_folder(folder_id)
+            for candidate in contract.start_menu_destinations(root, product_name):
+                if self.path_lexists(candidate) and candidate not in existing:
+                    existing.append(candidate)
+        return existing
+
+    def registry_keys(self) -> dict[str, Any]:
         import winreg
 
-        result = {"saved_location_key_exists": False, "uninstall_key_exists": False}
-        for flag in (winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+        result: dict[str, Any] = {
+            "saved_location_key_exists": False,
+            "uninstall_key_exists": False,
+            "views": {},
+        }
+        for label, flag in (
+            ("default", 0),
+            ("view64", winreg.KEY_WOW64_64KEY),
+            ("view32", winreg.KEY_WOW64_32KEY),
+        ):
+            entry = {
+                "saved_location_key_exists": False,
+                "uninstall_key_exists": False,
+            }
             for key, field in (
                 (SAVED_LOCATION_KEY, "saved_location_key_exists"),
                 (UNINSTALL_KEY, "uninstall_key_exists"),
@@ -272,7 +462,13 @@ class WindowsBackend:
                         pass
                 except FileNotFoundError:
                     continue
+                except OSError as exc:
+                    raise TrialRefused(
+                        f"cannot inspect HKCU\\{key} in the {label} registry view: {exc}"
+                    ) from exc
+                entry[field] = True
                 result[field] = True
+            result["views"][label] = entry
         return result
 
     def create_witness(
@@ -393,10 +589,20 @@ def _witness_payload(nonce: str) -> bytes:
 
 
 def _write_observation(path: Path, observation: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(observation, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    payload = (json.dumps(observation, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise TrialRefused(
+            f"observation output already exists and will not be overwritten: {path}"
+        ) from exc
+    except OSError as exc:
+        raise TrialRefused(
+            f"cannot create observation output exclusively at {path}: {exc}"
+        ) from exc
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(payload)
 
 
 def run_trial(
@@ -408,6 +614,7 @@ def run_trial(
     """Perform the four silent installs and return (observation, runtime errors)."""
     if target not in TARGETS:
         raise TrialRefused(f"target must be one of {TARGETS}, got {target!r}")
+    observation_path = prepare_observation_path(Path(observation_path))
     config = read_config(repo_root)
     probe = backend.packager_probe()
     inputs = backend.packaging_inputs(repo_root, target)
@@ -446,6 +653,10 @@ def run_trial(
         )
 
     keys = backend.registry_keys()
+    start_menu = backend.start_menu_destinations(config["productName"])
+    redirected = backend.redirected_install_paths(
+        [str(data_parent), str(default_root), str(custom.parent), str(custom)]
+    )
     preconditions = {
         "data_parent_absent": not backend.path_lexists(str(data_parent)),
         "default_install_root_absent": not backend.path_lexists(str(default_root)),
@@ -453,6 +664,8 @@ def run_trial(
         "custom_target_absent": not backend.path_lexists(str(custom)),
         "alloto_location_key_absent": not keys.get("saved_location_key_exists", True),
         "alloto_uninstall_key_absent": not keys.get("uninstall_key_exists", True),
+        "start_menu_destinations_absent": not start_menu,
+        "install_paths_not_redirected": not redirected,
     }
 
     observation: dict[str, Any] = {
@@ -476,6 +689,8 @@ def run_trial(
         "data_root": {"path": str(data_root), "existed_before": False, "created": False},
         "witness": {"path": str(witness), "nonce": None, "initial_sha256": None, "initial_bytes": None},
         "custom_target": custom_raw,
+        "start_menu": {"existing": start_menu},
+        "redirected_paths": redirected,
         "preconditions": preconditions,
         "steps": [],
     }
@@ -486,8 +701,9 @@ def run_trial(
         )
         _write_observation(observation_path, observation)
         raise TrialRefused(
-            "refusing to touch a host that already has an Alloto install or data "
-            "location: " + ", ".join(name for name, passed in preconditions.items() if not passed)
+            "refusing to touch a host that already has an Alloto install, data or Start "
+            "Menu entry, or a redirected install path: "
+            + ", ".join(name for name, passed in preconditions.items() if not passed)
         )
 
     run_errors: list[str] = []

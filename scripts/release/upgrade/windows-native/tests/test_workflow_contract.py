@@ -86,6 +86,16 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Evaluate observed layout, pins and synthetic witness\n        id: verdict\n        if: always()", self.text)
         self.assertIn("if ($LASTEXITCODE -ne 0)", self.text)
 
+    def test_draft_until_the_nsis_plugin_chain_is_pinned(self) -> None:
+        self.assertIn("Draft status:", self.text)
+        self.assertIn("NSIS-ApplicationID.zip", self.text)
+        self.assertIn("/NS does not", self.text)
+        self.assertIn("Refuse an unpinned NSIS plugin chain", self.text)
+        source = (
+            NATIVE_DIR.parents[1] / "nsis_plugin_pins.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("NSIS_PLUGIN_PINS", source)
+
     def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")
         helper = CONTRACT.read_text(encoding="utf-8")

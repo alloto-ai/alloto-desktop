@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 NATIVE_DIR = TESTS_DIR.parent
@@ -48,6 +50,9 @@ class FakeBackend:
         custom_parent_exists: bool = False,
         saved_key_exists: bool = False,
         uninstall_key_exists: bool = False,
+        default_view_key_exists: bool = False,
+        start_menu_destinations: list[str] | None = None,
+        redirected_paths: list[str] | None = None,
         nonzero_step: str | None = None,
         error_step: str | None = None,
     ) -> None:
@@ -59,6 +64,9 @@ class FakeBackend:
         self.custom_parent_exists = custom_parent_exists
         self.saved_key_exists = saved_key_exists
         self.uninstall_key_exists = uninstall_key_exists
+        self.default_view_key_exists = default_view_key_exists
+        self.start_menu = list(start_menu_destinations or [])
+        self.redirected = list(redirected_paths or [])
         self.nonzero_step = nonzero_step
         self.error_step = error_step
         self.saved_root: str | None = None
@@ -117,11 +125,33 @@ class FakeBackend:
             existing.add(_key(str(contract.parse_windows_path(self.custom, "custom").parent)))
         return key in existing
 
-    def registry_keys(self) -> dict[str, bool]:
+    def registry_keys(self) -> dict[str, object]:
+        saved = self.saved_key_exists or self.default_view_key_exists
+        uninstall = self.uninstall_key_exists or self.default_view_key_exists
         return {
-            "saved_location_key_exists": self.saved_key_exists,
-            "uninstall_key_exists": self.uninstall_key_exists,
+            "saved_location_key_exists": saved,
+            "uninstall_key_exists": uninstall,
+            "views": {
+                "default": {
+                    "saved_location_key_exists": self.default_view_key_exists,
+                    "uninstall_key_exists": self.default_view_key_exists,
+                },
+                "view64": {
+                    "saved_location_key_exists": self.saved_key_exists,
+                    "uninstall_key_exists": self.uninstall_key_exists,
+                },
+                "view32": {
+                    "saved_location_key_exists": False,
+                    "uninstall_key_exists": False,
+                },
+            },
         }
+
+    def start_menu_destinations(self, product_name: str) -> list[str]:
+        return list(self.start_menu)
+
+    def redirected_install_paths(self, paths: list[str]) -> list[str]:
+        return list(self.redirected)
 
     def create_witness(
         self, data_parent: str, data_root: str, witness_path: str, payload: bytes
@@ -214,6 +244,13 @@ class FakeBackend:
 
 
 class NativeTrialTests(unittest.TestCase):
+    def setUp(self) -> None:
+        environ = patch.dict(
+            os.environ, {"RUNNER_TEMP": str(Path(tempfile.gettempdir()))}
+        )
+        environ.start()
+        self.addCleanup(environ.stop)
+
     def run_fake(self, backend: FakeBackend | None = None) -> tuple[dict, list[str], FakeBackend, Path]:
         backend = backend or FakeBackend()
         directory = tempfile.mkdtemp(prefix="alloto-native-test-")
@@ -266,6 +303,24 @@ class NativeTrialTests(unittest.TestCase):
     def test_existing_registry_key_refuses(self) -> None:
         with self.assertRaises(trial.TrialRefused):
             self.run_fake(FakeBackend(saved_key_exists=True))
+
+    def test_registry_key_in_default_view_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(FakeBackend(default_view_key_exists=True))
+
+    def test_existing_start_menu_destination_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(
+                FakeBackend(
+                    start_menu_destinations=[KNOWN + r"\Start Menu\Programs\Alloto.lnk"]
+                )
+            )
+
+    def test_redirected_install_path_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(
+                FakeBackend(redirected_paths=[KNOWN + r"\AllotoData"])
+            )
 
     def test_custom_target_overlapping_data_root_refuses_before_write(self) -> None:
         backend = FakeBackend(custom=DATA_ROOT + r"\Alloto")
@@ -378,6 +433,68 @@ class NativeTrialTests(unittest.TestCase):
         self.assertIn("FOLDERID_LOCAL_APPDATA", source)
         self.assertNotRegex(source, r"(?i)\bLOCALAPPDATA\b\s*=")
         self.assertIn('if os.name != "nt" or sys.platform != "win32"', source)
+        self.assertIn("O_EXCL", source)
+        self.assertIn("O_NOFOLLOW", source)
+        self.assertIn("start_menu_destinations", source)
+        self.assertIn("redirected_component", source)
+
+
+class ObservationPathTests(unittest.TestCase):
+    """The observation write must be confined, fresh and exclusive on refusal too."""
+
+    def setUp(self) -> None:
+        self.temp_root = Path(tempfile.gettempdir())
+        environ = patch.dict(os.environ, {"RUNNER_TEMP": str(self.temp_root)})
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-observe-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def _refuse(self, path: Path, backend: FakeBackend | None = None) -> FakeBackend:
+        backend = backend or FakeBackend()
+        with self.assertRaises(trial.TrialRefused):
+            trial.run_trial(REPO_ROOT, "windows-x64", path, backend)
+        return backend
+
+    def test_outside_the_runner_temp_root_is_refused(self) -> None:
+        outside = REPO_ROOT / "observation-should-not-exist.json"
+        self.addCleanup(outside.unlink, missing_ok=True)
+        backend = self._refuse(outside)
+        self.assertEqual(backend.run_calls, [])
+        self.assertFalse(outside.exists())
+
+    def test_existing_output_is_not_overwritten(self) -> None:
+        path = self.root / "observation.json"
+        path.write_text("sentinel")
+        self._refuse(path)
+        self.assertEqual(path.read_text(), "sentinel")
+
+    def test_non_empty_directory_is_not_treated_as_fresh(self) -> None:
+        directory = self.root / "alloto-windows-native"
+        directory.mkdir()
+        (directory / "keep.txt").write_text("keep")
+        self._refuse(directory / "observation.json")
+        self.assertEqual((directory / "keep.txt").read_text(), "keep")
+        self.assertFalse((directory / "observation.json").exists())
+
+    @unittest.skipIf(sys.platform == "win32", "symlink fixtures require Windows privileges")
+    def test_existing_symlink_output_is_not_followed(self) -> None:
+        target = self.root / "target.json"
+        target.write_text("sentinel")
+        link = self.root / "observation.json"
+        link.symlink_to(target)
+        self._refuse(link)
+        self.assertEqual(target.read_text(), "sentinel")
+        self.assertTrue(os.path.islink(link))
+
+    @unittest.skipIf(sys.platform == "win32", "symlink fixtures require Windows privileges")
+    def test_symlinked_parent_must_not_escape_the_temp_root(self) -> None:
+        outside = Path(tempfile.mkdtemp(prefix="alloto-outside-"))
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        escaped = self.root / "escaped"
+        escaped.symlink_to(outside, target_is_directory=True)
+        self._refuse(escaped / "observation.json")
+        self.assertEqual(list(outside.iterdir()), [])
 
 
 class PackagingInputTests(unittest.TestCase):
