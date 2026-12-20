@@ -511,6 +511,17 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_syncing)
     }
 
+    /// The Settings notice to paint. A live sync takes its running message from
+    /// the request state itself, so an edit or key replacement that abandons
+    /// the request cannot leave a stale "Syncing" notice behind.
+    pub fn settings_notice(&self) -> Option<&str> {
+        if self.key_entry_is_syncing() {
+            Some(self.copy().settings_sync_running())
+        } else {
+            self.state.settings.notice.as_deref()
+        }
+    }
+
     /// Whether the explicit Test action is active. It does not depend on a
     /// retained save/load status.
     pub fn key_entry_can_test(&self) -> bool {
@@ -1025,11 +1036,12 @@ impl UiSession {
         }
         if let (Some(entry), Some(validator)) = (self.key_entry.as_mut(), self.validator.clone()) {
             let job = entry.begin_sync(validator);
-            self.state.settings.notice = Some(if job.is_some() {
-                self.copy().settings_sync_running().to_owned()
-            } else {
-                self.copy().settings_sync_busy().to_owned()
-            });
+            // While the request is live the running notice is derived from
+            // `key_entry_is_syncing`; storing it here would outlive an edit or
+            // replacement that abandons the request.
+            self.state.settings.notice = job
+                .is_none()
+                .then(|| self.copy().settings_sync_busy().to_owned());
             return job;
         }
 

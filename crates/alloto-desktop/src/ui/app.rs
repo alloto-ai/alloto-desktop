@@ -2866,7 +2866,7 @@ impl AllotoApp {
                 theme.warn,
             ));
         }
-        if let Some(notice) = &state.settings.notice {
+        if let Some(notice) = self.session.settings_notice() {
             content = content.child(guidance_panel(
                 theme,
                 copy.text("提示", "Notice"),

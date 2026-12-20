@@ -1844,6 +1844,137 @@ async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_veri
 }
 
 #[gpui::test]
+async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_notice(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("401 Unauthorized", ""),
+        harness_response("200 OK", r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
+        Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        },
+        port,
+    )
+    .expect("literal loopback endpoint");
+    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let job = session.begin_key_load().expect("explicit load starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    }));
+    session.set_screen(Screen::Settings);
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    let running = window
+        .read_with(cx, |app, _| app.session().copy().settings_sync_running())
+        .expect("window read");
+
+    // The first request is live, then an explicit replacement draft abandons it
+    // before its result can be applied.
+    let abandoned = window
+        .update(cx, |app, _window, cx| {
+            let job = app.session_mut().sync_models_now().expect("sync starts");
+            cx.notify();
+            job
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().key_entry_is_syncing());
+            assert_eq!(app.session().settings_notice(), Some(running));
+        })
+        .expect("window read");
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("replacement-draft")
+                .expect("single-line replacement");
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_is_syncing());
+            assert_eq!(app.session().settings_notice(), None);
+            assert_ne!(
+                app.session().state.settings.notice.as_deref(),
+                Some(running),
+                "an abandoned request must not leave a running notice"
+            );
+        })
+        .expect("window read");
+    window
+        .update(cx, |app, _window, cx| {
+            assert!(
+                !app.session_mut().apply_sync_outcome(abandoned.execute()),
+                "the abandoned result must be discarded"
+            );
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().settings_notice(), None);
+            assert!(app.session().state.settings.last_sync.is_none());
+        })
+        .expect("window read");
+
+    // A replacement request uses the still-active key and records only its own
+    // verified result; the abandoned failure must not surface.
+    let replacement = window
+        .update(cx, |app, _window, cx| {
+            let job = app.session_mut().sync_models_now().expect("sync restarts");
+            cx.notify();
+            job
+        })
+        .expect("window update");
+    window
+        .update(cx, |app, _window, cx| {
+            assert!(app.session_mut().apply_sync_outcome(replacement.execute()));
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_is_syncing());
+            assert!(app.session().state.settings.last_sync.is_some());
+            assert_ne!(app.session().settings_notice(), Some(running));
+            assert!(
+                app.session()
+                    .state
+                    .settings
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| !notice.contains("失败")),
+                "the replacement result must replace the abandoned request"
+            );
+        })
+        .expect("window read");
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 2, "one GET per request");
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                HARNESS_LOOPBACK_KEY.to_ascii_lowercase()
+            )),
+            "{request}"
+        );
+    }
+}
+
+#[gpui::test]
 async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut TestAppContext) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let session = UiSession::new(
