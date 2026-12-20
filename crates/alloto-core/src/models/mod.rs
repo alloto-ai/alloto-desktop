@@ -28,11 +28,20 @@
 //! The `test-endpoint` feature adds `Endpoint::test_loopback(u16)` and
 //! `fetch_models_at`. The address is the literal, nonzero `127.0.0.1:<port>`;
 //! no other test endpoint can be constructed.
+//!
+//! `plan_inference_models` is the pure Claude Desktop `inferenceModels` base
+//! mapping. It performs no I/O and reports no eligible Claude ids separately
+//! so a transaction writer never clears an existing list.
 
 mod http;
+mod inference;
 mod types;
 
 pub use http::fetch_models;
 #[cfg(any(test, feature = "test-endpoint"))]
 pub use http::fetch_models_at;
+pub use inference::{
+    INFERENCE_MODELS_LIMIT, InferenceModels, InferenceModelsUpdate, eligible_inference_model_ids,
+    inference_models_match, plan_inference_models,
+};
 pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
