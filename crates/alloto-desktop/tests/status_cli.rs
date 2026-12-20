@@ -57,11 +57,14 @@ fn non_status_non_unicode_argument_is_rejected_without_echo() {
     assert!(!stderr.contains("0xff"), "{stderr}");
 }
 
+#[cfg(unix)]
 #[test]
 fn status_prints_one_v1_envelope_for_this_host() {
-    // This runs real, read-only detection on the test host. It asserts the
-    // envelope contract and the client id sequence, not whether any client is
-    // installed: the fixture tests cover known positives.
+    // This runs real, read-only detection on macOS/Linux. It asserts the
+    // envelope contract and a registry-ordered native sequence, not whether any
+    // client is installed: fixture tests cover known positives and partial
+    // Windows runs. Windows CLI determinism is covered by the fixture-free
+    // argument tests and the core detection tests.
     let output = Command::new(env!("CARGO_BIN_EXE_alloto-desktop"))
         .arg("status")
         .output()
@@ -78,32 +81,37 @@ fn status_prints_one_v1_envelope_for_this_host() {
     );
     assert!(stdout.ends_with('}'), "{stdout}");
 
-    for client in alloto_core::CLIENTS {
+    // Parse the flat v1 rows without a JSON dependency. Omitted clients make
+    // the native sequence a registry-ordered subsequence, never a reorder.
+    let rows: Vec<&str> = stdout.split("{\"client_id\":\"").skip(1).collect();
+    let mut previous_native = None;
+    for row in &rows {
+        let (client_id, rest) = row.split_once('"').expect("client_id string");
+        let index = alloto_core::CLIENTS
+            .iter()
+            .position(|client| client.id == client_id)
+            .unwrap_or_else(|| panic!("unknown client id {client_id}"));
+        let rest = rest
+            .strip_prefix(",\"scope\":\"")
+            .expect("scope follows client_id");
+        let (scope, rest) = rest.split_once('"').expect("scope string");
         assert!(
-            stdout.contains(&format!("\"client_id\":\"{}\"", client.id)),
-            "{}",
-            client.id
+            scope == "native" || scope.starts_with("wsl:"),
+            "unexpected scope {scope}"
         );
-    }
-    assert_eq!(
-        stdout.matches("\"client_id\":").count(),
-        stdout.matches("\"scope\":").count()
-    );
-    assert_eq!(
-        stdout.matches("\"scope\":").count(),
-        stdout.matches("\"installed\":").count()
-    );
-    for scope in stdout.match_indices("\"scope\":\"") {
-        let rest = &stdout[scope.0 + "\"scope\":\"".len()..];
-        let end = rest.find('"').expect("scope is a JSON string");
-        let value = &rest[..end];
         assert!(
-            value == "native" || value.starts_with("wsl:"),
-            "unexpected scope {value}"
+            rest.starts_with(",\"installed\":true}") || rest.starts_with(",\"installed\":false}"),
+            "{rest}"
         );
+        if scope == "native" {
+            if let Some(previous) = previous_native {
+                assert!(index > previous, "native order drifted at {client_id}");
+            }
+            previous_native = Some(index);
+        }
     }
-
     if code == Some(0) {
+        assert_eq!(previous_native, Some(alloto_core::CLIENTS.len() - 1));
         assert!(!stdout.contains("\"error\":"), "{stdout}");
     } else {
         assert!(stdout.contains("\"error\":{\"code\":\""), "{stdout}");

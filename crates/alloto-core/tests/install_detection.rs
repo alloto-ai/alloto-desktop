@@ -3,7 +3,9 @@
 //! Every fixture lives in a unique temporary directory. The tests never read
 //! the real `/Applications`, the real home directory or any client
 //! configuration: they drive [`LocalHost`] with isolated roots, which is the
-//! same code path the native host uses.
+//! same code path the native host uses. Tests without a `cfg` gate run on
+//! every host platform so the locality and executable rules stay deterministic
+//! on Windows as well.
 
 use std::fs;
 use std::path::PathBuf;
@@ -46,8 +48,24 @@ impl TempTree {
         path
     }
 
-    fn canonical(&self, relative: &str) -> PathBuf {
-        fs::canonicalize(self.root.join(relative)).expect("canonical fixture root")
+    /// A native command file. Windows needs an executable suffix; Unix needs
+    /// an execute bit.
+    fn command(&self, directory: &str, command: &str) -> PathBuf {
+        let name = if cfg!(windows) {
+            format!("{command}.cmd")
+        } else {
+            command.to_owned()
+        };
+        let path = self.file(&format!("{directory}/{name}"));
+        make_executable(&path);
+        path
+    }
+
+    /// A bare Linux command file, as seen inside a WSL2 distribution.
+    fn linux_command(&self, directory: &str, command: &str) -> PathBuf {
+        let path = self.file(&format!("{directory}/{command}"));
+        make_executable(&path);
+        path
     }
 }
 
@@ -57,12 +75,26 @@ impl Drop for TempTree {
     }
 }
 
-fn host(tree: &TempTree) -> LocalHost {
+fn make_executable(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod fixture");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn host(tree: &TempTree, platform: Platform) -> LocalHost {
     LocalHost {
+        platform,
         app_roots: vec![tree.root.join("Applications")],
         path_dirs: vec![tree.root.join("home/.local/bin")],
         extension_roots: vec![tree.root.join("home/.vscode/extensions")],
-        trusted_roots: vec![tree.canonical("home")],
+        trusted_roots: vec![tree.root.join("home"), tree.root.join("Applications")],
     }
 }
 
@@ -75,24 +107,17 @@ fn installed(report: &Report, client_id: &str, scope: &str) -> Option<bool> {
 }
 
 #[test]
-fn isolated_roots_detect_bundles_commands_and_extensions_without_paths() {
+fn isolated_command_and_extension_roots_are_evidence_on_every_platform() {
     let tree = TempTree::new("combined");
-    tree.dir("Applications/Cursor.app");
-    tree.dir("Applications/Claude.app");
-    tree.file("home/.local/bin/codex");
+    tree.command("home/.local/bin", "codex");
     tree.dir("home/.vscode/extensions/saoudrizwan.claude-dev-3.2.1");
 
-    let report = status_with(Platform::MacOs, &host(&tree));
+    let platform = Platform::current();
+    let report = status_with(platform, &host(&tree, platform));
     assert_eq!(report.exit_code(), 0);
     assert!(report.error.is_none());
-    assert_eq!(installed(&report, "cursor", SCOPE_NATIVE), Some(true));
-    assert_eq!(
-        installed(&report, "claude-desktop", SCOPE_NATIVE),
-        Some(true)
-    );
     assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(true));
     assert_eq!(installed(&report, "cline", SCOPE_NATIVE), Some(true));
-    // No command shim: the bundle alone must not mark the CLI client.
     assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
     assert_eq!(installed(&report, "roo-code", SCOPE_NATIVE), Some(false));
 
@@ -100,6 +125,120 @@ fn isolated_roots_detect_bundles_commands_and_extensions_without_paths() {
     let root = tree.root.to_string_lossy();
     assert!(!json.contains(root.as_ref()), "{json}");
     assert!(!json.contains(".app"), "{json}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn isolated_application_bundle_is_evidence_on_macos() {
+    let tree = TempTree::new("bundle");
+    tree.dir("Applications/Cursor.app");
+    tree.dir("Applications/Claude.app");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "cursor", SCOPE_NATIVE), Some(true));
+    assert_eq!(
+        installed(&report, "claude-desktop", SCOPE_NATIVE),
+        Some(true)
+    );
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn path_directory_outside_trusted_roots_is_ignored() {
+    let tree = TempTree::new("path-trust");
+    tree.command("home/.local/bin", "claude");
+    tree.command("outside/bin", "codex");
+
+    let mut host = host(&tree, Platform::MacOs);
+    host.path_dirs.push(tree.root.join("outside/bin"));
+
+    let report = status_with(Platform::MacOs, &host);
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(true));
+    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_command_directory_inside_the_trusted_root_is_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("path-symlink-component");
+    tree.command("home/real-bin", "claude");
+    let link = tree.root.join("home/.local/bin");
+    fs::create_dir_all(link.parent().expect("parent")).expect("create parent");
+    symlink(tree.root.join("home/real-bin"), &link).expect("create path symlink");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    // The directory resolves inside the trusted home, but its final component
+    // is a link, so the conservative fallback is not to probe it.
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
+    assert_eq!(report.exit_code(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_command_outside_trusted_roots_is_not_evidence() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("path-escape");
+    tree.command("outside/bin", "claude");
+    let link = tree.root.join("home/.local/bin/claude");
+    fs::create_dir_all(link.parent().expect("parent")).expect("create parent");
+    symlink(tree.root.join("outside/bin/claude"), &link).expect("create command symlink");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
+}
+
+#[cfg(unix)]
+#[test]
+fn ordinary_local_launcher_link_is_evidence() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("safe-launcher");
+    tree.command("home/tools", "claude");
+    let link = tree.root.join("home/.local/bin/claude");
+    fs::create_dir_all(link.parent().expect("parent")).expect("create parent");
+    symlink(tree.root.join("home/tools/claude"), &link).expect("create command symlink");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_and_nonexecutable_command_entries_are_not_evidence() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tree = TempTree::new("stale-command");
+    let bin = tree.dir("home/.local/bin");
+    // A stale launcher link.
+    symlink(tree.root.join("missing/codex"), bin.join("codex")).expect("create dangling link");
+    // A non-executable regular file.
+    let not_executable = tree.file("home/.local/bin/opencode");
+    fs::set_permissions(&not_executable, fs::Permissions::from_mode(0o644))
+        .expect("chmod non-executable");
+    assert_eq!(
+        fs::symlink_metadata(&not_executable)
+            .expect("stat non-executable")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    // A link to a non-executable target.
+    let target = tree.file("home/tools/hermes");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).expect("chmod target");
+    symlink(&target, bin.join("hermes")).expect("create target link");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "opencode", SCOPE_NATIVE), Some(false));
+    assert_eq!(
+        installed(&report, "hermes-agent", SCOPE_NATIVE),
+        Some(false)
+    );
 }
 
 #[cfg(unix)]
@@ -118,7 +257,7 @@ fn symlinked_application_bundle_is_not_followed() {
             .is_symlink()
     );
 
-    let report = status_with(Platform::MacOs, &host(&tree));
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
     assert_eq!(
         installed(&report, "claude-desktop", SCOPE_NATIVE),
         Some(false)
@@ -144,40 +283,27 @@ fn dangling_symlink_and_symlinked_extension_root_are_not_evidence() {
     )
     .expect("create extension root link");
 
-    let report = status_with(Platform::MacOs, &host(&tree));
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
     assert_eq!(installed(&report, "cursor", SCOPE_NATIVE), Some(false));
     assert_eq!(installed(&report, "roo-code", SCOPE_NATIVE), Some(false));
 }
 
-#[test]
-fn path_directory_outside_trusted_roots_is_ignored() {
-    let tree = TempTree::new("path-trust");
-    tree.file("home/.local/bin/claude");
-    tree.file("outside/bin/codex");
-
-    let mut host = host(&tree);
-    host.path_dirs.push(tree.root.join("outside/bin"));
-
-    let report = status_with(Platform::MacOs, &host);
-    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(true));
-    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
-}
-
 #[cfg(unix)]
 #[test]
-fn symlinked_path_directory_that_escapes_trusted_roots_is_ignored() {
+fn symlinked_extension_parent_inside_the_trusted_root_is_not_followed() {
     use std::os::unix::fs::symlink;
 
-    let tree = TempTree::new("path-escape");
-    tree.file("outside/bin/codex");
-    let link = tree.root.join("home/bin-link");
-    symlink(tree.root.join("outside/bin"), &link).expect("create path symlink");
+    let tree = TempTree::new("extension-parent-link");
+    tree.dir("home/real-vscode/extensions/saoudrizwan.claude-dev-3.2.1");
+    symlink(
+        tree.root.join("home/real-vscode"),
+        tree.root.join("home/.vscode"),
+    )
+    .expect("create extension parent symlink");
 
-    let mut host = host(&tree);
-    host.path_dirs = vec![link];
-
-    let report = status_with(Platform::MacOs, &host);
-    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "cline", SCOPE_NATIVE), Some(false));
+    assert_eq!(report.exit_code(), 0);
 }
 
 #[test]
@@ -185,7 +311,7 @@ fn linux_platform_does_not_use_application_bundles() {
     let tree = TempTree::new("linux-gating");
     tree.dir("Applications/Cursor.app");
 
-    let report = status_with(Platform::Linux, &host(&tree));
+    let report = status_with(Platform::Linux, &host(&tree, Platform::Linux));
     assert_eq!(installed(&report, "cursor", SCOPE_NATIVE), Some(false));
     assert_eq!(report.exit_code(), 0);
 }
@@ -193,13 +319,13 @@ fn linux_platform_does_not_use_application_bundles() {
 #[test]
 fn linux_root_evidence_walks_homes_and_system_bins() {
     let tree = TempTree::new("linux-root");
-    tree.file("distro/home/alice/.local/bin/claude");
-    tree.file("distro/home/bob/.local/bin/codex");
+    tree.linux_command("distro/home/alice/.local/bin", "claude");
+    tree.linux_command("distro/home/bob/.local/bin", "codex");
     tree.dir("distro/home/bob/.vscode/extensions/rooveterinaryinc.roo-cline-3.0.0");
-    tree.file("distro/root/.local/bin/opencode");
-    tree.file("distro/usr/local/bin/openclaw");
+    tree.linux_command("distro/root/.local/bin", "opencode");
+    tree.linux_command("distro/usr/local/bin", "openclaw");
     // A symlinked home entry is not a user home and must not be traversed.
-    tree.file("outside/user/.local/bin/hermes");
+    tree.linux_command("outside/user/.local/bin", "hermes");
 
     #[cfg(unix)]
     std::os::unix::fs::symlink(
@@ -222,6 +348,41 @@ fn linux_root_evidence_walks_homes_and_system_bins() {
     assert!(!commands.iter().any(|name| name == "hermes"));
 }
 
+#[cfg(windows)]
+#[test]
+fn local_windows_drive_directory_outside_trusted_roots_is_probed() {
+    let tree = TempTree::new("windows-drive");
+    tree.command("outside/bin", "codex");
+
+    let mut host = host(&tree, Platform::Windows);
+    host.path_dirs = vec![tree.root.join("outside/bin")];
+
+    let report = status_with(Platform::Windows, &host);
+    // Temp lives on a proven local drive, so it is a probeable PATH root even
+    // though it is outside the trusted home.
+    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn wsl_launcher_links_are_not_evidence() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("wsl-link");
+    tree.linux_command("distro/home/alice/tools", "claude");
+    let link = tree.root.join("distro/home/alice/.local/bin");
+    fs::create_dir_all(&link).expect("create bin");
+    symlink(
+        tree.root.join("distro/home/alice/tools/claude"),
+        link.join("claude"),
+    )
+    .expect("create launcher link");
+
+    let (commands, _) = linux_evidence(&tree.root.join("distro")).expect("evidence");
+    // A Linux link target cannot be verified through the WSL mount.
+    assert!(!commands.iter().any(|name| name == "claude"));
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_extension_root_is_incomplete_not_absent() {
@@ -230,7 +391,7 @@ fn unreadable_extension_root_is_incomplete_not_absent() {
     let tree = TempTree::new("permission");
     tree.dir("home/.vscode/extensions/saoudrizwan.claude-dev-3.2.1");
     let extensions = tree.root.join("home/.vscode/extensions");
-    let host = host(&tree);
+    let host = host(&tree, Platform::MacOs);
 
     fs::set_permissions(&extensions, fs::Permissions::from_mode(0o000)).expect("chmod 000");
     let mode = fs::symlink_metadata(&extensions)

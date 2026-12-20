@@ -13,14 +13,7 @@ use alloto_core::install::{ErrorCode, Issue, Report, status};
 
 /// Run the status command with the arguments after `status`.
 pub fn run(args: &[OsString]) -> i32 {
-    let report = if args.is_empty() {
-        status()
-    } else {
-        Report::failed(
-            "status",
-            Issue::new(ErrorCode::InvalidConfig, "status takes no arguments."),
-        )
-    };
+    let report = report_for_args(args);
     let code = report.exit_code();
     match report.to_json() {
         Ok(json) => {
@@ -28,5 +21,36 @@ pub fn run(args: &[OsString]) -> i32 {
             code
         }
         Err(_) => 1,
+    }
+}
+
+/// Build the report for the arguments after `status`. Extra arguments are
+/// rejected without being echoed.
+fn report_for_args(args: &[OsString]) -> Report {
+    if args.is_empty() {
+        status()
+    } else {
+        Report::failed(
+            "status",
+            Issue::new(ErrorCode::InvalidConfig, "status takes no arguments."),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_arguments_produce_the_fixture_free_error_envelope() {
+        // No host facts are consulted, so this is deterministic on every
+        // platform, including Windows.
+        let report = report_for_args(&[OsString::from("unexpected")]);
+        assert_eq!(report.exit_code(), 1);
+        let json = report.to_json().expect("serialize");
+        assert!(json.starts_with("{\"schema_version\":1,\"command\":\"status\""));
+        assert!(json.contains("\"results\":[]"));
+        assert!(json.contains("\"code\":\"invalid_config\""));
+        assert!(!json.contains("unexpected"));
     }
 }
