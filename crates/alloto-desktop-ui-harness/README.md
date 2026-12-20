@@ -67,7 +67,7 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
    example/tests at `alloto_desktop::ui` instead of a `#[path]` include.
 2. Implement a `CoreApi` adapter over the frozen D1 `alloto_core::setup`
    surface. The mock's four calls mirror it:
-   `status() -> Report`, `fetch_models(&ApiKey) -> Result<Catalog, Issue>`,
+   `status() -> Report`, `fetch_models(&ApiKey) -> Result<KeyValidation, Issue>`,
    `configure(&ApiKey, &Catalog, &[Target]) -> Report`,
    `undo(Selection) -> Report`. Every core also states `capabilities()`; the
    ordinary launch answers `Capabilities::UNWIRED`, so nothing on screen claims
@@ -84,6 +84,8 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
      into every scope row, and do not add rows for a request that failed whole.
    - `Catalog` is opaque data bound to the validated `ApiKey`. Revalidate when
      the key changes and never pair a catalog with a different key.
+   - Manual copy requires the exact API base URL and online proof from the
+     same validation request. Do not source either from a separate status call.
    - `undo --all` (`Selection::all_recorded_changes`) means every change in
      D1's ownership records, not only the rows currently rendered.
    - Set `capabilities()` to the actions the real services can actually do in
@@ -92,9 +94,8 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 3. Replace the in-memory demo token with the D1 credential module and add the
    production key input. macOS Keychain and Windows Credential Manager; do not
    add a second key store in UI code. The preview deliberately has no editable
-   key field, never reads the OS clipboard, and only copies the fixed demo
-   token in the manual-steps screen. The ordinary launch disables Continue with
-   an explanation until this lands.
+   key field, never reads the OS clipboard, and does not offer copied values.
+   The ordinary launch disables Continue with an explanation until this lands.
 4. Add `gpui = { workspace = true, features = ["test-support"] }` as a
    dev-dependency when the shared Cargo files are free, then move the headless
    tests into the main workspace (the `UI harness` job already runs them).
@@ -109,8 +110,10 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
   "page not found"), so this is an implementation of the written flow, not a
   pixel-matched copy. Screenshot fidelity is unverified.
 - The preview has no editable key field and never reads the OS clipboard. It
-  uses the fixed `alloto-demo-token-invalid` value and a non-resolving
-  `https://api.example.invalid/v1` base URL. Production key input is a
+  uses the fixed `alloto-demo-token-invalid` value, but the manual
+  steps screen disables copying and shows the demo-only explanation instead of
+  a base URL or token. A core must return request-scoped endpoint evidence in
+  `KeyValidation` before any value is copyable. Production key input is a
   deliberate integration TODO, not a preview feature. Preview copy and error
   strings speak in terms of the demo token and should be revised with the real
   credential UX.

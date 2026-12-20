@@ -1,18 +1,18 @@
 //! The mocked core contract this D2 UI slice is written against.
 //!
-//! D1 owns the real implementation. These types deliberately mirror the frozen
-//! D1 surface named in the milestone brief:
+//! D1 owns the real implementation. The UI adapts the frozen D1 calls, with
+//! manual-copy evidence carried in the validation result:
 //!
 //! ```text
 //! status() -> Report
-//! fetch_models(&ApiKey) -> Result<Catalog, Issue>
+//! fetch_models(&ApiKey) -> Result<KeyValidation, Issue>
 //! configure(&ApiKey, &Catalog, &[Target]) -> Report
 //! undo(Selection) -> Report
 //! ```
 //!
-//! Nothing here writes to disk, talks to the network, or persists a key. The UI
-//! stores the key in memory for the lifetime of the session only; production
-//! credential storage belongs to D1 and is intentionally not wired yet.
+//! Nothing here writes to disk, talks to the network, or persists a key. The
+//! preview core stores its fixed demo key in memory for the session only; the
+//! ordinary Key screen uses the separate explicit `credentials` lifecycle.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -343,6 +343,21 @@ pub enum NetworkState {
     Unknown,
 }
 
+/// The catalog and, when wired, service evidence from one request using the
+/// supplied key. A demo or an adapter without request-scoped evidence uses `None`.
+pub struct KeyValidation {
+    pub catalog: Catalog,
+    pub endpoint: Option<ValidatedEndpoint>,
+}
+
+pub struct ValidatedEndpoint {
+    /// The exact API base URL used for this catalog request.
+    pub base_url: String,
+    /// `Online` requires proof from that same request, not from a status report,
+    /// a cache, or a check against another endpoint.
+    pub network: NetworkState,
+}
+
 /// Whether the report could consult the supported install evidence sources.
 ///
 /// `installed: false` always means "no supported evidence", never a confirmed
@@ -575,7 +590,7 @@ impl ReportStats {
 ///   recorded change in D1's ownership records, not only the rendered rows.
 pub trait CoreApi {
     fn status(&self) -> Report;
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue>;
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue>;
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report;
     fn undo(&mut self, selection: Selection) -> Report;
 

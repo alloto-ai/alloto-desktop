@@ -16,13 +16,64 @@ mod ui;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use alloto_core::install::Detection;
+use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
+use ui::contract::{
+    ApiKey, Catalog, CoreApi, Issue, KeyValidation, NetworkState, Report, Selection, Target,
+    ValidatedEndpoint,
+};
 use ui::copy::{Language, LanguageSetting};
+use ui::credentials::{KEY_MASK, KeyEditError, KeyEntryStatus, SyntheticCredentials};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
-use ui::model::{KeyState, Screen, UiSession};
-use ui::{AllotoApp, ErrorCode};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
+use ui::{AllotoApp, Capabilities, ErrorCode};
+
+/// A test core with a service address. It delegates the rest to the fixed
+/// preview fixture; ordinary launches never use it.
+struct ServiceCore {
+    inner: FakeCore,
+    base_url: &'static str,
+}
+
+impl ServiceCore {
+    fn new(base_url: &'static str) -> Self {
+        Self {
+            inner: FakeCore::new(Scenario::Full),
+            base_url,
+        }
+    }
+}
+
+impl CoreApi for ServiceCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let mut validation = self.inner.fetch_models(key)?;
+        validation.endpoint = Some(ValidatedEndpoint {
+            base_url: self.base_url.to_owned(),
+            network: NetworkState::Online,
+        });
+        Ok(validation)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
 
 fn keystrokes(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, keys: &str) {
     let handle: gpui::AnyWindowHandle = (*window).into();
@@ -48,6 +99,42 @@ fn focused(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> Option<
     window
         .update(cx, |_, window, cx| window.focused(cx))
         .expect("window update/read")
+}
+
+fn ordinary_key_session(api: Arc<SyntheticCredentials>) -> UiSession {
+    UiSession::new(
+        Box::new(ui::ordinary::OrdinaryCore::with_detection(Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        })),
+        Language::Chinese,
+    )
+    .with_key_entry(api)
+}
+
+fn type_text(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, text: &str) {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual.simulate_input(text);
+}
+
+fn type_shifted(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, key: &str, text: &str) {
+    let keystroke = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        key: key.to_owned(),
+        key_char: Some(text.to_owned()),
+    };
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
 }
 
 #[cfg(target_os = "macos")]
@@ -217,6 +304,83 @@ async fn network_error_renders_chinese_guidance(cx: &mut TestAppContext) {
             assert!(snapshot.iter().any(|line| line == "离线演示场景"));
             assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
             assert!(!snapshot.iter().any(|line| line.contains("Retry")));
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
+    cx: &mut TestAppContext,
+) {
+    let mut session = UiSession::new(
+        Box::new(ServiceCore::new("http://127.0.0.1:9443/v1")),
+        Language::Chinese,
+    );
+    session.set_test_key_input("sk-harness-key");
+    session.submit_key().expect("the service core validates");
+    session.set_screen(Screen::Steps);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    let activate = |cx: &mut TestAppContext, id| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    // The real button handler writes through the platform seam, which the GPUI
+    // test app backs with an in-memory clipboard.
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:9443/v1")
+    );
+
+    let sentinel = "clipboard sentinel before Change Key";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+
+    // Change Key withdraws the pair before any replacement is validated.
+    activate(cx, "nav-settings");
+    activate(cx, "btn-change-key");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(!app.session().has_key());
+            assert!(app.session().state.key_input.is_empty());
+            assert_eq!(
+                app.session().manual_config(),
+                Err(ManualCopyUnavailable::NoKey)
+            );
+        })
+        .expect("window update/read");
+
+    // Leaving the key screen without validating is the cancel path. The old
+    // button is gone, and pressing its stale handle writes nothing.
+    activate(cx, "nav-steps");
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "cancelling Change Key must not copy the withdrawn values again"
+    );
+    window
+        .read_with(cx, |app, _| {
+            for field in ManualField::ALL {
+                assert_eq!(
+                    app.session()
+                        .copy_manual_value(field, |_| panic!("withdrawn values must not write")),
+                    Err(ManualCopyUnavailable::NoKey)
+                );
+            }
         })
         .expect("window update/read");
 }
@@ -961,12 +1125,7 @@ async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestApp
 // one shared result count.
 // ---------------------------------------------------------------------------
 
-fn resize(
-    cx: &TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-    width: f32,
-    height: f32,
-) {
+fn resize(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, width: f32, height: f32) {
     let handle: gpui::AnyWindowHandle = (*window).into();
     {
         let visual = gpui::VisualTestContext::from_window(handle, cx);
@@ -977,17 +1136,15 @@ fn resize(
 
 /// Let every page/row/checkbox animation finish before asserting layout.
 fn settle(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
-    cx.dispatcher.advance_clock(std::time::Duration::from_millis(600));
+    cx.dispatcher
+        .advance_clock(std::time::Duration::from_millis(600));
     next_frame(cx, window);
     draw(window, cx);
     draw(window, cx);
 }
 
 #[cfg(target_os = "macos")]
-fn viewport(
-    cx: &mut TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-) -> gpui::Size<gpui::Pixels> {
+fn viewport(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> gpui::Size<gpui::Pixels> {
     let handle: gpui::AnyWindowHandle = (*window).into();
     cx.update_window(handle, |_, window, _| window.viewport_size())
         .expect("window open")
@@ -1077,14 +1234,13 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
             assert!(app.session().state.status.outcomes.is_empty());
             assert!(app.session().state.status.backups.is_empty());
             assert!(app.session().state.settings.last_sync.is_none());
-            assert_eq!(
-                app.session().state.settings.update,
-                ui::UpdateState::Idle
-            );
+            assert_eq!(app.session().state.settings.update, ui::UpdateState::Idle);
             assert!(
                 !app.is_focus_mounted("btn-demo-token"),
                 "the demo token action must not exist on the ordinary launch"
             );
+            assert!(app.session().key_entry_enabled());
+            assert!(app.session().masked_key().is_none());
             let snapshot = app.session().text_snapshot();
             assert!(
                 !snapshot.iter().any(|line| line == "演示数据"),
@@ -1092,6 +1248,12 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
             );
             assert!(
                 snapshot
+                    .iter()
+                    .any(|line| line.contains("可以输入并保存这份 Key")),
+                "the ordinary launch explains the explicit Key lifecycle"
+            );
+            assert!(
+                !snapshot
                     .iter()
                     .any(|line| line.contains("还没有接通 Key 输入和验证"))
             );
@@ -1101,6 +1263,7 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
     #[cfg(target_os = "macos")]
     {
         assert!(has_debug_bounds(cx, &window, "btn-continue-unavailable"));
+        assert!(has_debug_bounds(cx, &window, "btn-save-key-disabled"));
         assert!(!has_debug_bounds(cx, &window, "btn-demo-token"));
     }
 
@@ -1113,6 +1276,396 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
             assert_eq!(app.session().state.screen, Screen::Key);
             assert!(app.session().masked_key().is_none());
             assert!(app.session().state.results.is_none());
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(api.calls().is_empty(), "launch must not touch the store");
+            for id in [
+                "key-input-field",
+                "btn-load-key",
+                "btn-paste-key",
+                "btn-clear-key",
+            ] {
+                assert!(
+                    app.is_focus_mounted(id),
+                    "the explicit Key control {id} must be present"
+                );
+            }
+        })
+        .expect("window update/read");
+
+    // Five sidebar stops, then the editable field.
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    let field = window
+        .read_with(cx, |app, _| app.focus_handle_for("key-input-field"))
+        .expect("window update/read")
+        .expect("key field has a focus handle");
+    assert_eq!(focused(cx, &window), Some(field));
+
+    type_text(cx, &window, "sk-test-1234");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty(), "typing must not touch the store");
+            let snapshot = app.session().text_snapshot();
+            assert!(!snapshot.iter().any(|line| line.contains("sk-test-1234")));
+            assert!(snapshot.iter().any(|line| line.contains(KEY_MASK)));
+        })
+        .expect("window update/read");
+
+    press(cx, &window, "enter");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
+            );
+            assert_eq!(api.calls(), ["store"]);
+            assert!(api.stored_matches("sk-test-1234"));
+            assert!(app.session().key_for_copy().is_none());
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains("sk-test-1234"))
+            );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_accepts_shift_input_and_save_button_space_never_edits(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    type_text(cx, &window, "ab");
+    type_shifted(cx, &window, "c", "C");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_has_draft());
+        })
+        .expect("window update/read");
+
+    keystrokes(cx, &window, "tab");
+    let save = window
+        .read_with(cx, |app, _| app.focus_handle_for("btn-save-key"))
+        .expect("window update/read")
+        .expect("save control has a focus handle");
+    assert_eq!(focused(cx, &window), Some(save));
+    press(cx, &window, "space");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
+            );
+            assert!(
+                api.stored_matches("abC"),
+                "Shift input must be accepted and Space on Save must not edit"
+            );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("first-key")
+                .expect("first draft");
+            app.enter_saving_state_for_test(cx);
+            assert!(app.session().key_entry_is_saving());
+            assert!(!app.session().key_entry_accepts_edits());
+            assert_eq!(
+                app.session_mut().paste_key_text("other-key"),
+                Err(KeyEditError::Busy)
+            );
+            app.session_mut().backspace_key();
+            app.session_mut().clear_key_draft();
+            assert!(
+                app.session().key_entry_has_draft(),
+                "an in-flight save cannot clear the draft"
+            );
+            assert!(app.session_mut().begin_key_save().is_none());
+            cx.notify();
+        })
+        .expect("window update");
+
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saving)
+            );
+            assert!(app.session().text_snapshot().iter().any(|line| {
+                line.contains("关闭窗口后，已经开始的保存可能仍会完成")
+                    && line.contains("退出应用前未确认结果，则保存结果未知")
+            }));
+            assert!(api.calls().is_empty(), "no synthetic store call was made");
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintext(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "clipboard-secret-key".to_owned(),
+    ));
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(
+                app.session().masked_key().is_none(),
+                "launch must not read the clipboard"
+            );
+            assert!(api.calls().is_empty());
+        })
+        .expect("window update/read");
+
+    #[cfg(target_os = "macos")]
+    let paste = "cmd-v";
+    #[cfg(not(target_os = "macos"))]
+    let paste = "ctrl-v";
+
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_has_draft());
+            assert!(api.calls().is_empty());
+            assert!(
+                !app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains("clipboard-secret-key"))
+            );
+        })
+        .expect("window update/read");
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().clear_key_draft();
+            cx.notify();
+        })
+        .expect("window update");
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "line-one\nline-two".to_owned(),
+    ));
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_has_draft());
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Invalid(
+                    alloto_credentials::KeyIssue::ControlCharacter
+                ))
+            );
+            let snapshot = app.session().text_snapshot();
+            assert!(snapshot.iter().any(|line| line.contains("不能包含换行")));
+            assert!(!snapshot.iter().any(|line| line.contains("line-one")));
+            assert!(!snapshot.iter().any(|line| line.contains("line-two")));
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_paste_does_not_trust_a_lossy_clipboard_projection(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    #[cfg(target_os = "macos")]
+    let paste = "cmd-v";
+    #[cfg(not(target_os = "macos"))]
+    let paste = "ctrl-v";
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+
+    // GPUI can produce the same single text entry for each unsafe native shape.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("projected-text".into()));
+    let unsafe_shapes: [Option<(usize, &[&str])>; 5] = [
+        None,
+        Some((0, &[])),
+        Some((2, &["public.utf8-plain-text"])),
+        Some((1, &["public.utf8-plain-text", "public.file-url"])),
+        Some((1, &["public.utf8-plain-text", "public.png"])),
+    ];
+    for metadata in unsafe_shapes {
+        window
+            .update(cx, |app, _, _| {
+                app.set_key_clipboard_metadata_for_test(metadata)
+            })
+            .expect("window update");
+        keystrokes(cx, &window, paste);
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    !app.session().key_entry_has_draft(),
+                    "accepted {metadata:?}"
+                );
+                assert!(api.calls().is_empty());
+            })
+            .expect("window read");
+    }
+}
+
+#[gpui::test]
+async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_load_for_test(cx);
+        })
+        .expect("window update");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Loaded)
+            );
+        })
+        .expect("window update/read");
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("replacement-secret")
+                .expect("replacement draft");
+            cx.notify();
+        })
+        .expect("window update");
+    api.fail_next(CredentialError::AccessDenied);
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_save_for_test(cx);
+        })
+        .expect("window update");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(matches!(
+                app.session().key_entry_status(),
+                Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
+            ));
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_has_draft());
+            assert!(api.stored_matches("stored-secret-old"));
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("保存失败，保存结果未确认"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
+            );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("replacement-secret"))
+            );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("stored-secret-old"))
+            );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    type_text(cx, &window, "session-only-secret");
+    press(cx, &window, "enter");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::SessionOnly)
+            );
+            assert!(api.calls().is_empty(), "nothing may be persisted");
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("重启后需要重新输入"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("未写入任何持久存储"))
+            );
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("session-only-secret"))
+            );
         })
         .expect("window update/read");
 }
@@ -1136,8 +1689,16 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
             assert!(!app.is_focus_mounted("toggle-sync-models"));
             assert!(!app.is_focus_mounted("toggle-auto-update"));
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("还没有接通模型同步")));
-            assert!(snapshot.iter().any(|line| line.contains("还没有接通更新检查")));
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通模型同步"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通更新检查"))
+            );
             let up_to_date = app
                 .session()
                 .copy()
@@ -1312,9 +1873,13 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
                 (11, 8, 0, 2, 1)
             );
             assert_eq!(
-                app.session().text_snapshot().iter().filter(|line| {
-                    line.as_str() == app.session().copy().results_summary(&stats)
-                }).count(),
+                app.session()
+                    .text_snapshot()
+                    .iter()
+                    .filter(|line| {
+                        line.as_str() == app.session().copy().results_summary(&stats)
+                    })
+                    .count(),
                 1,
                 "the rendered summary and the snapshot must be one string"
             );
@@ -1327,13 +1892,8 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
 /// and long step text must wrap instead of overflowing.
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(
-    cx: &mut TestAppContext,
-) {
-    for appearance in [
-        gpui::WindowAppearance::Light,
-        gpui::WindowAppearance::Dark,
-    ] {
+async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(cx: &mut TestAppContext) {
+    for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
         cx.update(|cx| cx.set_window_appearance(Some(appearance)));
         for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
             for (width, height) in [(1080., 700.), (900., 480.), (760., 480.)] {

@@ -6,14 +6,16 @@
 //! installed list, backup, sync time, update state, or write result. The preview
 //! example and the tests keep using the explicit fake in [`super::mock`].
 //!
-//! Nothing here reads client configuration, opens a credential store, reaches
-//! the network, or writes to disk.
+//! Nothing in this core reads client configuration, opens a credential store,
+//! reaches the network, or writes to disk. The ordinary session separately
+//! attaches the explicit Key lifecycle in [`super::credentials`]; that module
+//! touches the platform store only after a user reads or saves the key.
 
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, NetworkState,
-    Report, Scope, Selection, Target, configure_method,
+    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, KeyValidation,
+    NetworkState, Report, Scope, Selection, Target, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -149,7 +151,7 @@ impl CoreApi for OrdinaryCore {
             .unwrap_or_else(status_report)
     }
 
-    fn fetch_models(&mut self, _key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
         Err(not_wired())
     }
 
@@ -176,16 +178,19 @@ impl CoreApi for OrdinaryCore {
 /// Build the session the ordinary window starts on.
 pub fn ordinary_session() -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::new()), language)
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 /// Same as [`ordinary_session_with_language`] with an injected detection result.
 pub fn ordinary_session_with_detection(detection: Detection, language: Language) -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 #[cfg(test)]
@@ -314,6 +319,55 @@ mod tests {
                 .any(|scope| matches!(scope, Scope::Wsl { .. }))),
             "a registration-only result must not claim a distribution interior was read"
         );
+    }
+
+    fn assert_native_status_rows(report: &Report, installed: &[&str]) {
+        assert_eq!(report.install_detection, InstallDetection::Supported);
+        assert_eq!(report.clients.len(), alloto_core::CLIENTS.len());
+        for (status, client) in report.clients.iter().zip(alloto_core::CLIENTS) {
+            assert_eq!(status.client.as_str(), client.id);
+            assert_eq!(
+                status.installed,
+                installed.contains(&client.id),
+                "{} must keep the detection row's installed flag",
+                client.id
+            );
+            assert_eq!(status.scopes, vec![Scope::Native]);
+            assert!(!status.configured);
+            assert_eq!(status.method, configure_method(status.client));
+        }
+        assert!(!report.key_present);
+        assert_eq!(report.network, NetworkState::Unknown);
+        assert!(report.outcomes.is_empty());
+        assert!(report.backups.is_empty());
+        assert!(report.issue.is_none());
+    }
+
+    #[test]
+    fn ordinary_status_maps_a_partial_install_row_for_row() {
+        // A machine with some clients present and others absent must show one
+        // row per registered client with the detector's flag, never a
+        // fabricated WSL scope, key, write outcome or backup.
+        let report = status_report_from(Detection {
+            rows: native_rows(&["cursor", "codebuddy"]),
+            issues: Vec::new(),
+        });
+
+        assert_native_status_rows(&report, &["cursor", "codebuddy"]);
+    }
+
+    #[test]
+    fn ordinary_status_with_no_install_evidence_keeps_every_row() {
+        // "No evidence" is not "missing": every client still gets a row with
+        // installed false and only the native scope, and the rest of the
+        // report stays unknown.
+        let report = status_report_from(Detection {
+            rows: native_rows(&[]),
+            issues: Vec::new(),
+        });
+
+        assert_native_status_rows(&report, &[]);
+        assert!(report.clients.iter().all(|status| !status.installed));
     }
 
     #[test]

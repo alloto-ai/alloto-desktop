@@ -1,0 +1,192 @@
+# Manual, non-release installed-package smoke for the macOS 15 ARM64 runner.
+#
+# This workflow proves the missing link between the D3 packaging prototype and
+# the D0 real-window probe: instead of launching the build-tree binary, it
+# packages with the existing guarded script, mounts the produced DMG read-only,
+# copies Alloto.app into a throwaway Applications root, and launches *that*
+# installed executable with the D0 probe flags. The run only passes when the
+# SHA-256 chain below holds, the probe marker is observed, exactly one on-screen
+# window is proven to belong to the launched PID, that exact window is captured
+# (never the desktop), and the D0 PNG validator accepts the image:
+#
+#   DMG bytes -> packaged app executable -> DMG-mounted executable
+#             -> installed executable -> the launched probe process
+#
+# It is deliberately separate from ci.yml and desktop-probe.yml: this is a
+# manual, optional acceptance harness, not a required check, and it never
+# changes the required merge gate.
+#
+# Guarantees and non-claims enforced here:
+#   * workflow_dispatch only (no tag, pull_request, schedule, or push),
+#   * standard free hosted macos-15 (ARM64) label only, contents: read, no
+#     secrets, no environment, no write token, no self-hosted or paid runner,
+#   * no installer upload, no GitHub Release, no R2/DNS/registry step, no
+#     publication of any kind; the only artifact is the already-validated
+#     screenshot of the single on-screen window owned by the launched PID
+#     (plus diagnostic probe logs on failure); a runner that cannot prove that
+#     owner/window fails closed and never uploads desktop content,
+#   * the package is unsigned and local; nothing is signed, notarized, or
+#     Gatekeeper/quarantine-tested,
+#   * no updater staging, promotion, activation, two-version native upgrade, or
+#     rollback is exercised or claimed, and the #18 safeguards are untouched,
+#   * the installed app is launched on a fresh disposable runner with an
+#     isolated per-run HOME/CFPREFERENCES/XDG/TMPDIR root and no client config,
+#     credentials, or production endpoint access; the D0 probe path performs no
+#     network request,
+#   * the build-tree app binary is never launched.
+#
+# Windows is intentionally absent, and that is a recorded capability limit, not
+# an oversight. The prototype NSIS installer is per-user: it chooses its own
+# %LOCALAPPDATA%\Alloto install directory and writes an HKCU uninstall entry and
+# a Start Menu shortcut. That cannot be confined to the explicit isolated roots
+# this harness requires, and silently running it would mutate machine state
+# outside those roots. Extracting the setup executable would not be an
+# installation and must not be presented as one. The Windows package bytes stay
+# covered by desktop-packaging-prototype.yml and `--verify-payload`; Windows
+# installation, launch, and screenshot remain unproven until a separately
+# designed, safely isolated installer harness lands.
+#
+# See scripts/release/smoke-installed-macos.sh for the evidence emitted to the
+# job summary.
+
+name: desktop-installed-smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Use the same explicit target directory as the other desktop jobs so the
+  # validator path never depends on a repo-level Cargo config.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  # The installed package is unsigned and not shipped; skip DWARF.
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-installed-smoke-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  macos-installed:
+    name: installed package smoke (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      # Matches the repo-level .cargo/config.toml and the D0 desktop gate.
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-installed-smoke
+          save-if: false
+
+      - name: Setup Python for the guarded packaging scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline installed-smoke fixture tests
+        shell: bash
+        run: bash scripts/release/tests/test_smoke_installed_macos.sh
+
+      - name: Install pinned cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      # Reuses the guarded entry point unchanged: fresh private attempt, native
+      # target, embedded minimum/architecture checks, no signing, no publication.
+      - name: Build the guarded macOS package
+        shell: bash
+        run: bash scripts/release/package-macos.sh
+
+      - name: Record observed updater payload bytes and digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/check-packaging-config.py \
+            --verify-payload macos-arm64 \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      # The validator is a CI tool, not the app. Building it does not launch or
+      # stage the build-tree app binary.
+      - name: Build the D0 screenshot validator
+        shell: bash
+        run: cargo build --locked -p alloto-desktop --bin check-probe-screenshot
+
+      - name: Install, launch, and validate the packaged app
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-installed-smoke.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --validator target/debug/check-probe-screenshot \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      # Publish only the exact PNG the validator already accepted. The capture
+      # step already failed closed unless the window was proven to belong to
+      # the launched PID before and after capture, so no desktop image can be
+      # uploaded. There is no `always()`: a failed smoke never uploads an
+      # unvalidated screenshot.
+      - name: Upload validated screenshot
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-installed-smoke-screenshot-macos-15
+          path: ${{ runner.temp }}/alloto-installed-smoke.png
+          if-no-files-found: error
+          retention-days: 14
+
+      # Logs are separate from the PNG and only carry the probe's own
+      # stdout/stderr and hdiutil output; never an environment dump, process
+      # listing, or credential.
+      - name: Upload diagnostic logs
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: alloto-installed-smoke-diagnostics-macos-15
+          path: |
+            ${{ runner.temp }}/alloto-installed-smoke-*/probe*.log
+            ${{ runner.temp }}/alloto-installed-smoke-*/hdiutil-attach.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Installed package smoke capability record"
+            echo ""
+            echo "- macOS 15 ARM64: DMG install, installed-executable launch, probe marker, proven owned-window capture, and validated screenshot are attempted by this job."
+            echo "- Windows: installation, launch, and screenshot were **not attempted** in this slice. The per-user NSIS installer writes %LOCALAPPDATA%, an HKCU uninstall entry, and a Start Menu shortcut, so it cannot be confined to this harness's isolated roots; extracting the setup executable is not an installation and is not claimed as one. Windows package bytes remain covered by desktop-packaging-prototype.yml."
+            echo "- Not claimed on any platform: updater activation, two-version native upgrade, rollback, signing, notarization, installer publication, or a production request."
+            echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
+          } >> "$GITHUB_STEP_SUMMARY"
