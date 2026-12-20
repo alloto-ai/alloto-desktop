@@ -11,18 +11,16 @@
 //! 2. plan the edit with the pure byte-preserving editor;
 //! 3. for a real replacement only, stage a distinguishable field-only undo
 //!    receipt bound to the target's identity, incarnation, owner, and committed
-//!    key/account revisions, then compare-and-swap the whole document. Staging
-//!    appends: a second attempt never replaces an earlier usable undo;
+//!    key/account revisions, then compare-and-swap the whole document and its
+//!    live undo pointer together. Staging appends without changing the pointer;
 //! 4. report a rejected commit without writing and return an opaque recovery
 //!    handle for an uncertain commit. Both outcomes leave every staged receipt
 //!    in place.
 //!
-//! Restore reopens both the target and the persisted receipt, proves the
-//! binding, and replaces only the owned field if it still contains the exact
-//! bytes this transaction wrote. Unrelated later edits are preserved by the
-//! byte-preserving editor. A changed field or target aborts without a write and
-//! leaves the undo receipt for inspection. [`recover`] resolves an uncertain
-//! apply to either the landed undo or the prior undo of a not-landed attempt.
+//! Restore requires the live receipt and its exact written field bytes. It
+//! preserves unrelated edits and makes the predecessor receipt live again in
+//! the same CAS. Recovery uses the last committed transaction ID to distinguish
+//! landed from not landed, and does not guess after an intervening commit.
 
 use super::json::{self, FieldSnapshot};
 use super::{EditOutcome, Error, ErrorCode, plan_edit};
@@ -47,27 +45,47 @@ pub(crate) struct TargetBinding {
     pub(crate) account_revision: u64,
 }
 
-/// A reopened target: the binding and the exact document bytes it described.
+/// A store-issued, single-use transaction ID. For an apply, also its receipt ID.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TransactionId(u64);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UndoState {
+    live_receipt: Option<TransactionId>,
+    last_commit: Option<TransactionId>,
+}
+
+impl UndoState {
+    fn committed(id: TransactionId, live_receipt: Option<TransactionId>) -> Self {
+        Self {
+            live_receipt,
+            last_commit: Some(id),
+        }
+    }
+}
+
+/// A reopened target: the binding, exact document bytes and authoritative undo.
 ///
-/// A storage implementation returns both values as one proof, so they cannot be
-/// paired from different reads.
+/// The store returns these as one snapshot, never paired from different reads.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Target {
     pub(crate) binding: TargetBinding,
     pub(crate) bytes: Vec<u8>,
+    pub(crate) undo: UndoState,
 }
 
 /// The private, field-only undo receipt.
 ///
 /// It carries the previous field bytes or absence and the exact bytes written.
-/// Receipts are staged by target and written value, so a second attempt never
-/// replaces an earlier usable undo before the attempt is resolved.
+/// The predecessor is captured from the live pointer, never by field value.
 ///
 /// It deliberately has no `Debug` or `Display` implementation: the only raw
 /// bytes it can contain are the owned `inferenceModels` value, never a whole
 /// profile and never the opaque profile key.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Receipt {
+    id: TransactionId,
+    predecessor: Option<TransactionId>,
     pub(crate) binding: TargetBinding,
     pub(crate) previous: FieldSnapshot,
     pub(crate) written: Vec<u8>,
@@ -76,9 +94,9 @@ pub(crate) struct Receipt {
 /// What a conditional replacement did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Commit {
-    /// The binding and original document matched and `new_bytes` was written.
+    /// The original snapshot matched and both document and undo state changed.
     Committed,
-    /// The binding or original document differed; nothing was written.
+    /// The original snapshot differed or the transaction was otherwise rejected.
     Rejected,
     /// The write may or may not have happened. The undo receipt must be kept.
     Uncertain,
@@ -120,23 +138,32 @@ impl ApplyOutcome {
 
 /// An opaque handle for an apply whose commit could not be proven.
 ///
-/// It carries the exact target binding and the attempted field states, never a
-/// whole profile or the opaque key. Pass it to [`recover`] to find which undo
-/// receipt applies to the live target.
+/// Pass it to [`recover`] to find which undo receipt applies to the live target.
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Recovery {
-    binding: TargetBinding,
-    previous: FieldSnapshot,
-    written: Vec<u8>,
+pub(crate) struct Recovery(PendingChange);
+
+#[derive(Clone, PartialEq, Eq)]
+struct PendingChange {
+    receipt: Receipt,
+    before: UndoState,
+    after: UndoState,
 }
 
-impl Recovery {
-    fn from_receipt(receipt: &Receipt) -> Self {
-        Self {
-            binding: receipt.binding.clone(),
-            previous: receipt.previous.clone(),
-            written: receipt.written.clone(),
+impl PendingChange {
+    fn reopen<S: TransactionStore + ?Sized>(&self, store: &mut S) -> Result<(Target, bool), Error> {
+        let target = store.read_target()?;
+        if target.binding != self.receipt.binding {
+            return Err(Error::new(ErrorCode::StaleTarget));
         }
+        let landed = if target.undo == self.after {
+            true
+        } else if target.undo == self.before {
+            false
+        } else {
+            return Err(Error::new(ErrorCode::CommitUncertain));
+        };
+        require_persisted(store, &self.receipt)?;
+        Ok((target, landed))
     }
 }
 
@@ -150,12 +177,29 @@ pub(crate) enum RecoveryOutcome {
 }
 
 /// What a restore did without carrying any profile bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RestoreOutcome {
     /// The previous field bytes or absence were put back.
     Restored,
-    /// The field was already absent and had been absent before the write.
+    /// The field was already absent. No write or prior restore is inferred.
     AlreadyAbsent,
+    /// The restore may have landed. Its opaque handle can resolve either case.
+    Uncertain(RestoreRecovery),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RestoreRecovery(PendingChange);
+
+impl std::fmt::Debug for RestoreRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestoreRecovery(..)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestoreRecoveryOutcome {
+    Restored,
+    NotRestored,
 }
 
 /// The explicit capability required before any transaction runs.
@@ -178,13 +222,18 @@ impl BackendLease {
 /// The one injected storage boundary for pure transaction sequencing.
 ///
 /// Implementations must be fail-closed. In particular, `compare_and_swap` must
-/// re-check the exact binding and original document immediately before it
-/// writes, and must return [`Commit::Uncertain`] rather than guessing when the
-/// outcome is not proven. The production value for this trait does not exist in
-/// this slice.
+/// re-check the entire target snapshot before replacing it, and must return
+/// [`Commit::Uncertain`] rather than guessing when the outcome is not proven.
+/// The production value for this trait does not exist in this slice.
 pub(crate) trait TransactionStore {
-    /// Reopen the active target and return its binding with its exact bytes.
+    /// Reopen the active target atomically with its exact bytes and undo state
+    /// for that binding.
+    /// Unrelated edits may preserve undo state. An out-of-band owned field edit
+    /// must invalidate the live pointer and change its token, even for an ABA.
     fn read_target(&mut self) -> Result<Target, Error>;
+
+    /// Allocate a fresh ID in this store, never reused even on rejection.
+    fn next_transaction_id(&mut self) -> Result<TransactionId, Error>;
 
     /// Durably stage the field-only undo receipt before any replacement.
     ///
@@ -193,24 +242,16 @@ pub(crate) trait TransactionStore {
     /// receipt intact.
     fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error>;
 
-    /// Typed lookup for a receipt bound to this exact target binding and
-    /// written field value.
-    ///
-    /// If more than one attempt wrote the same value, the latest staged receipt
-    /// is returned. The lookup must not return a receipt for a different
-    /// identity, incarnation, owner, or revision.
-    fn lookup_backup(
-        &mut self,
-        binding: &TargetBinding,
-        written: &[u8],
-    ) -> Result<Option<Receipt>, Error>;
+    /// Reopen an immutable staged receipt by its exact ID, not by value.
+    fn lookup_backup(&mut self, id: TransactionId) -> Result<Option<Receipt>, Error>;
 
-    /// Atomically compare the target binding and the exact original document
-    /// bytes with `expected`, then replace the document with `new_bytes`.
+    /// Atomically compare the entire `expected` snapshot, then replace both
+    /// the document and its undo state. Never publish a pointer at staging time.
     ///
     /// `Rejected` means nothing was written. `Uncertain` means the write may
-    /// have happened and the caller must keep every staged undo receipt.
-    fn compare_and_swap(&mut self, expected: &Target, new_bytes: &[u8]) -> Commit;
+    /// have happened; neither document nor undo state may land alone, and no
+    /// part of the attempt may still publish after a subsequent `read_target`.
+    fn compare_and_swap(&mut self, expected: &Target, bytes: Vec<u8>, undo: UndoState) -> Commit;
 }
 
 /// Plan and apply one catalog edit through the injected boundary.
@@ -240,61 +281,47 @@ pub(crate) fn apply<S: TransactionStore + ?Sized>(
         new_value,
     } = edited;
     let receipt = Receipt {
+        id: store.next_transaction_id()?,
+        predecessor: target.undo.live_receipt,
         binding: target.binding.clone(),
         previous,
         written: new_value,
     };
     store.stage_backup(&receipt)?;
-    match store.compare_and_swap(&target, &bytes) {
+    let after = UndoState::committed(receipt.id, Some(receipt.id));
+    match store.compare_and_swap(&target, bytes, after) {
         Commit::Committed => Ok(ApplyOutcome::Applied(receipt)),
         Commit::Rejected => Ok(ApplyOutcome::Rejected),
-        Commit::Uncertain => Ok(ApplyOutcome::Uncertain(Recovery::from_receipt(&receipt))),
+        Commit::Uncertain => Ok(ApplyOutcome::Uncertain(Recovery(PendingChange {
+            receipt,
+            before: target.undo,
+            after,
+        }))),
     }
 }
 
 /// Reopen an uncertain apply and report which staged undo receipt applies.
 ///
-/// The recovery handle binds the exact target/revision and both attempted field
-/// states. If the write landed, [`RecoveryOutcome::Applied`] carries the undo
-/// for the new value. If it did not land, [`RecoveryOutcome::NotApplied`]
-/// carries the prior usable undo when one exists. Any other live field is a
-/// stale field and aborts without a write.
+/// The authoritative commit token must identify either the attempt or the
+/// state it observed before CAS. The field bytes are checked only for conflicts.
 pub(crate) fn recover<S: TransactionStore + ?Sized>(
     _lease: &BackendLease,
     store: &mut S,
     recovery: &Recovery,
 ) -> Result<RecoveryOutcome, Error> {
-    let target = store.read_target()?;
-    if target.binding != recovery.binding {
-        return Err(Error::new(ErrorCode::StaleTarget));
-    }
+    let (target, landed) = recovery.0.reopen(store)?;
+    let receipt = &recovery.0.receipt;
     let current = owned_field(&target.bytes)?;
-    if current.present && current.bytes == recovery.written {
-        let receipt = store
-            .lookup_backup(&target.binding, &recovery.written)?
-            .ok_or_else(|| Error::new(ErrorCode::StaleBackup))?;
-        if receipt.binding != recovery.binding
-            || receipt.previous != recovery.previous
-            || receipt.written != recovery.written
-        {
-            return Err(Error::new(ErrorCode::StaleBackup));
+    if landed {
+        if !current.present || current.bytes != receipt.written {
+            return Err(Error::new(ErrorCode::StaleField));
         }
-        return Ok(RecoveryOutcome::Applied(receipt));
+        return Ok(RecoveryOutcome::Applied(receipt.clone()));
     }
-    if current == recovery.previous {
-        let prior = if recovery.previous.present {
-            store.lookup_backup(&target.binding, &recovery.previous.bytes)?
-        } else {
-            None
-        };
-        if let Some(receipt) = &prior
-            && (receipt.binding != target.binding || receipt.written != recovery.previous.bytes)
-        {
-            return Err(Error::new(ErrorCode::StaleBackup));
-        }
-        return Ok(RecoveryOutcome::NotApplied(prior));
+    if current != receipt.previous {
+        return Err(Error::new(ErrorCode::StaleField));
     }
-    Err(Error::new(ErrorCode::StaleField))
+    Ok(RecoveryOutcome::NotApplied(prior_receipt(store, receipt)?))
 }
 
 /// Reopen the target and its persisted receipt, then conditionally restore only
@@ -314,26 +341,83 @@ pub(crate) fn restore<S: TransactionStore + ?Sized>(
     if target.binding != receipt.binding {
         return Err(Error::new(ErrorCode::StaleTarget));
     }
-    let persisted = store
-        .lookup_backup(&target.binding, &receipt.written)?
-        .ok_or_else(|| Error::new(ErrorCode::StaleBackup))?;
-    if persisted.binding != receipt.binding
-        || persisted.previous != receipt.previous
-        || persisted.written != receipt.written
-    {
-        return Err(Error::new(ErrorCode::StaleBackup));
-    }
+    require_persisted(store, receipt)?;
     let restored =
-        json::restore_inference_models(&target.bytes, &persisted.previous, &persisted.written)?;
+        json::restore_inference_models(&target.bytes, &receipt.previous, &receipt.written)?;
     match restored.outcome {
         json::RestoreOutcome::Retained => Err(Error::new(ErrorCode::StaleField)),
         json::RestoreOutcome::AlreadyAbsent => Ok(RestoreOutcome::AlreadyAbsent),
-        json::RestoreOutcome::Restored => match store.compare_and_swap(&target, &restored.bytes) {
-            Commit::Committed => Ok(RestoreOutcome::Restored),
-            Commit::Rejected => Err(Error::new(ErrorCode::CommitRejected)),
-            Commit::Uncertain => Err(Error::new(ErrorCode::CommitUncertain)),
-        },
+        json::RestoreOutcome::Restored => {
+            if target.undo.live_receipt != Some(receipt.id) {
+                return Err(Error::new(ErrorCode::StaleBackup));
+            }
+            prior_receipt(store, receipt)?;
+            let after = UndoState::committed(store.next_transaction_id()?, receipt.predecessor);
+            match store.compare_and_swap(&target, restored.bytes, after) {
+                Commit::Committed => Ok(RestoreOutcome::Restored),
+                Commit::Rejected => Err(Error::new(ErrorCode::CommitRejected)),
+                Commit::Uncertain => {
+                    Ok(RestoreOutcome::Uncertain(RestoreRecovery(PendingChange {
+                        receipt: receipt.clone(),
+                        before: target.undo,
+                        after,
+                    })))
+                }
+            }
+        }
     }
+}
+
+/// Reopen an uncertain restore without making any further writes.
+pub(crate) fn recover_restore<S: TransactionStore + ?Sized>(
+    _lease: &BackendLease,
+    store: &mut S,
+    recovery: &RestoreRecovery,
+) -> Result<RestoreRecoveryOutcome, Error> {
+    let (target, landed) = recovery.0.reopen(store)?;
+    let receipt = &recovery.0.receipt;
+    let current = owned_field(&target.bytes)?;
+    if landed {
+        if current != receipt.previous {
+            return Err(Error::new(ErrorCode::StaleField));
+        }
+        prior_receipt(store, receipt)?;
+        Ok(RestoreRecoveryOutcome::Restored)
+    } else if current.present && current.bytes == receipt.written {
+        Ok(RestoreRecoveryOutcome::NotRestored)
+    } else {
+        Err(Error::new(ErrorCode::StaleField))
+    }
+}
+
+fn require_persisted<S: TransactionStore + ?Sized>(
+    store: &mut S,
+    receipt: &Receipt,
+) -> Result<(), Error> {
+    if store.lookup_backup(receipt.id)?.as_ref() != Some(receipt) {
+        return Err(Error::new(ErrorCode::StaleBackup));
+    }
+    Ok(())
+}
+
+fn prior_receipt<S: TransactionStore + ?Sized>(
+    store: &mut S,
+    receipt: &Receipt,
+) -> Result<Option<Receipt>, Error> {
+    let Some(id) = receipt.predecessor else {
+        return Ok(None);
+    };
+    let prior = store
+        .lookup_backup(id)?
+        .ok_or_else(|| Error::new(ErrorCode::StaleBackup))?;
+    if prior.id != id
+        || prior.binding != receipt.binding
+        || !receipt.previous.present
+        || prior.written != receipt.previous.bytes
+    {
+        return Err(Error::new(ErrorCode::StaleBackup));
+    }
+    Ok(Some(prior))
 }
 
 /// Read only the owned field's exact raw value, or its absence.
@@ -354,6 +438,8 @@ fn owned_field(bytes: &[u8]) -> Result<FieldSnapshot, Error> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use crate::models::{ApiKey, Endpoint, Model};
 
     use super::*;
@@ -430,6 +516,7 @@ mod tests {
         None,
         Binding,
         Document,
+        Undo,
     }
 
     struct MemoryStore {
@@ -451,6 +538,10 @@ mod tests {
                 target: Target {
                     binding: binding(),
                     bytes: bytes.to_vec(),
+                    undo: UndoState {
+                        live_receipt: None,
+                        last_commit: None,
+                    },
                 },
                 backups: Vec::new(),
                 sequence: Vec::new(),
@@ -474,6 +565,14 @@ mod tests {
             Ok(self.target.clone())
         }
 
+        fn next_transaction_id(&mut self) -> Result<TransactionId, Error> {
+            static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+            NEXT_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .map(TransactionId)
+                .map_err(|_| Error::new(ErrorCode::StorageUnavailable))
+        }
+
         fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error> {
             self.sequence.push("stage_backup");
             self.stage_calls += 1;
@@ -484,47 +583,47 @@ mod tests {
             Ok(())
         }
 
-        fn lookup_backup(
-            &mut self,
-            binding: &TargetBinding,
-            written: &[u8],
-        ) -> Result<Option<Receipt>, Error> {
+        fn lookup_backup(&mut self, id: TransactionId) -> Result<Option<Receipt>, Error> {
             self.sequence.push("lookup_backup");
             Ok(self
                 .backups
                 .iter()
-                .rev()
-                .find(|receipt| &receipt.binding == binding && receipt.written == written)
+                .find(|receipt| receipt.id == id)
                 .cloned())
         }
 
-        fn compare_and_swap(&mut self, expected: &Target, new_bytes: &[u8]) -> Commit {
+        fn compare_and_swap(
+            &mut self,
+            expected: &Target,
+            bytes: Vec<u8>,
+            undo: UndoState,
+        ) -> Commit {
             self.sequence.push("compare_and_swap");
             self.cas_calls += 1;
             match self.race {
                 Race::Binding => self.target.binding.identity.push_str("-raced"),
                 Race::Document => self.target.bytes.push(b'\n'),
+                Race::Undo => {
+                    let external_change = self.next_transaction_id().unwrap();
+                    self.target.undo = UndoState::committed(external_change, None);
+                }
                 Race::None => {}
             }
             self.race = Race::None;
-            match self.commit {
-                Commit::Committed => {}
-                Commit::Rejected => return Commit::Rejected,
-                Commit::Uncertain => {
-                    if self.apply_on_uncertain
-                        && self.target.binding == expected.binding
-                        && self.target.bytes == expected.bytes
-                    {
-                        self.target.bytes = new_bytes.to_vec();
-                    }
-                    return Commit::Uncertain;
-                }
-            }
-            if self.target.binding != expected.binding || self.target.bytes != expected.bytes {
+            if self.target != *expected && self.commit == Commit::Committed {
                 return Commit::Rejected;
             }
-            self.target.bytes = new_bytes.to_vec();
-            Commit::Committed
+            if self.target == *expected
+                && (self.commit == Commit::Committed
+                    || (self.commit == Commit::Uncertain && self.apply_on_uncertain))
+            {
+                self.target = Target {
+                    binding: expected.binding.clone(),
+                    bytes,
+                    undo,
+                };
+            }
+            self.commit
         }
     }
 
@@ -628,7 +727,7 @@ mod tests {
 
     #[test]
     fn a_changed_target_before_cas_is_rejected_and_keeps_the_backup() {
-        for race in [Race::Binding, Race::Document] {
+        for race in [Race::Binding, Race::Document, Race::Undo] {
             let original = br#"{"inferenceModels":["old"],"keep":1}"#;
             let mut store = MemoryStore::new(original);
             store.race = race;
@@ -682,6 +781,83 @@ mod tests {
     }
 
     #[test]
+    fn rejected_same_value_does_not_hide_the_live_predecessor() {
+        let original = br#"{"inferenceModels":["claude-a"],"keep":1}"#;
+        let b_state = br#"{"inferenceModels":["claude-b"],"keep":1}"#;
+        let c_state = br#"{"inferenceModels":["claude-c"],"keep":1}"#;
+        let mut store = MemoryStore::new(original);
+        let ab = apply_ok(&mut store, &["claude-b"]);
+        let bc = apply_ok(&mut store, &["claude-c"]);
+
+        store.commit = Commit::Rejected;
+        let rejected = apply(&lease(), &mut store, &catalog(&["claude-b"])).unwrap();
+        assert!(matches!(rejected, ApplyOutcome::Rejected));
+        assert!(store.target.bytes == c_state);
+        let cb = store.backups[2].clone();
+
+        store.commit = Commit::Committed;
+        assert_eq!(
+            restore(&lease(), &mut store, &bc).unwrap(),
+            RestoreOutcome::Restored
+        );
+        assert!(store.target.bytes == b_state);
+
+        store.commit = Commit::Uncertain;
+        let bd = uncertain(apply(&lease(), &mut store, &catalog(&["claude-d"])).unwrap());
+        assert!(store.target.bytes == b_state);
+        let cas_before = store.cas_calls;
+        let recovered = match recover(&lease(), &mut store, &bd).unwrap() {
+            RecoveryOutcome::NotApplied(Some(receipt)) => receipt,
+            _ => panic!("expected the committed A to B receipt"),
+        };
+        assert!(
+            recovered == ab,
+            "rejected C to B masked the real predecessor"
+        );
+        assert_eq!(
+            restore(&lease(), &mut store, &cb).unwrap_err().code(),
+            ErrorCode::StaleBackup
+        );
+        assert_eq!(store.cas_calls, cas_before);
+
+        store.commit = Commit::Committed;
+        assert_eq!(
+            restore(&lease(), &mut store, &recovered).unwrap(),
+            RestoreOutcome::Restored
+        );
+        assert!(store.target.bytes == original);
+        assert_eq!(store.backups.len(), 4);
+        assert!(store.backups[0] == ab && store.backups[1] == bc && store.backups[2] == cb);
+    }
+
+    #[test]
+    fn an_uncertain_apply_cannot_claim_a_later_identical_commit() {
+        let mut store = MemoryStore::new(br#"{"inferenceModels":["claude-a"]}"#);
+        store.commit = Commit::Uncertain;
+        let pending = uncertain(apply(&lease(), &mut store, &catalog(&["claude-b"])).unwrap());
+        store.commit = Commit::Committed;
+        let later = apply_ok(&mut store, &["claude-b"]);
+
+        let error = recover_error(recover(&lease(), &mut store, &pending));
+        assert_eq!(error.code(), ErrorCode::CommitUncertain);
+        let stale = store.backups[0].clone();
+        assert_eq!(
+            restore(&lease(), &mut store, &stale).unwrap_err().code(),
+            ErrorCode::StaleBackup
+        );
+        assert_eq!(
+            restore(&lease(), &mut store, &later).unwrap(),
+            RestoreOutcome::Restored
+        );
+        let error = recover_error(recover(&lease(), &mut store, &pending));
+        assert_eq!(
+            error.code(),
+            ErrorCode::CommitUncertain,
+            "returning to A does not restore the old commit token"
+        );
+    }
+
+    #[test]
     fn a_second_apply_stage_failure_keeps_the_prior_undo() {
         let original = br#"{"inferenceModels":["old"],"keep":1}"#;
         let mut store = MemoryStore::new(original);
@@ -706,14 +882,18 @@ mod tests {
         let b_state = store.target.bytes.clone();
         assert_eq!(store.backups.len(), 2);
         assert!(store.backups[0] == first);
+        let retry = uncertain(apply(&lease(), &mut store, &catalog(&["claude-c"])).unwrap());
+        assert!(store.backups[1].id != store.backups[2].id);
         let cas_before = store.cas_calls;
-        match recover(&lease(), &mut store, &recovery).unwrap() {
-            RecoveryOutcome::NotApplied(Some(receipt)) => assert!(receipt == first),
-            _ => panic!("expected the prior undo"),
+        for pending in [&recovery, &retry] {
+            match recover(&lease(), &mut store, pending).unwrap() {
+                RecoveryOutcome::NotApplied(Some(receipt)) => assert!(receipt == first),
+                _ => panic!("expected the prior undo"),
+            }
         }
         assert_eq!(store.cas_calls, cas_before);
         assert!(store.target.bytes == b_state);
-        assert_eq!(store.backups.len(), 2);
+        assert_eq!(store.backups.len(), 3);
 
         store.commit = Commit::Committed;
         let outcome = restore(&lease(), &mut store, &first).unwrap();
@@ -850,21 +1030,45 @@ mod tests {
     }
 
     #[test]
-    fn restore_uncertainty_keeps_undo_and_can_be_retried() {
-        let original = br#"{"inferenceModels":["old"],"keep":1}"#;
-        let mut store = MemoryStore::new(original);
-        let receipt = apply_ok(&mut store, &["claude-new"]);
-        store.commit = Commit::Uncertain;
-        let error = restore(&lease(), &mut store, &receipt).unwrap_err();
-        assert_eq!(error.code(), ErrorCode::CommitUncertain);
-        assert!(!store.backups.is_empty());
-        assert!(store.target.bytes != original);
-
-        store.commit = Commit::Committed;
-        let outcome = restore(&lease(), &mut store, &receipt).unwrap();
-        assert_eq!(outcome, RestoreOutcome::Restored);
-        assert!(store.target.bytes == original);
-        assert!(!store.backups.is_empty());
+    fn uncertain_restore_reports_recoverable_outcomes() {
+        for landed in [false, true] {
+            let original = br#"{"inferenceModels":["claude-a"]}"#;
+            let b_state = br#"{"inferenceModels":["claude-b"]}"#;
+            let c_state = br#"{"inferenceModels":["claude-c"]}"#;
+            let mut store = MemoryStore::new(original);
+            let ab = apply_ok(&mut store, &["claude-b"]);
+            let bc = apply_ok(&mut store, &["claude-c"]);
+            store.commit = Commit::Uncertain;
+            store.apply_on_uncertain = landed;
+            let RestoreOutcome::Uncertain(pending) = restore(&lease(), &mut store, &bc).unwrap()
+            else {
+                panic!("restore must return a recovery handle");
+            };
+            let cas_before = store.cas_calls;
+            let recovered = recover_restore(&lease(), &mut store, &pending).unwrap();
+            assert_eq!(store.cas_calls, cas_before);
+            store.commit = Commit::Committed;
+            if landed {
+                assert_eq!(recovered, RestoreRecoveryOutcome::Restored);
+                assert!(store.target.bytes == b_state);
+            } else {
+                assert_eq!(recovered, RestoreRecoveryOutcome::NotRestored);
+                assert!(store.target.bytes == c_state);
+                assert_eq!(
+                    restore(&lease(), &mut store, &bc).unwrap(),
+                    RestoreOutcome::Restored
+                );
+                let error = recover_restore(&lease(), &mut store, &pending).unwrap_err();
+                assert_eq!(error.code(), ErrorCode::CommitUncertain);
+            }
+            assert_eq!(
+                restore(&lease(), &mut store, &ab).unwrap(),
+                RestoreOutcome::Restored
+            );
+            assert!(store.target.bytes == original);
+            assert_eq!(store.backups.len(), 2);
+            assert!(store.backups[0] == ab && store.backups[1] == bc);
+        }
     }
 
     #[test]
