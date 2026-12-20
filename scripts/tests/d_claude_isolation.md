@@ -17,20 +17,28 @@ When the input-free hosted trial runs, a fixed synthetic fixture must prove:
 2. It cannot read, write or create in the other synthetic home canaries, in a
    separate stand-in host home, or in other scratch locations. Replacing `HOME`
    and `CLAUDE_CONFIG_DIR` with the stand-in host tree does not grant access.
-3. A loopback listener is positively reachable (in a permissive control and in
-   the enforcing profile). In the enforcing profile a closed loopback port and
-   an external TEST-NET connection are OS-denied; the permissive control shows
-   the closed loopback port is not inherently denied.
+   Every operation path is checked component-by-component so a redirected
+   component anywhere before the final operation is refused.
+3. Two live loopback listeners are used. The permissive control reaches both
+   before and after enforcement. The enforcing profile reaches only the
+   explicitly allowed endpoint; the second live listener and an external
+   TEST-NET connection must return explicit `EACCES`/`EPERM`. Timeout, refusal
+   or missing fixture output is never accepted as denial.
 4. Synthetic homes are private (0700), the fixed parent is outside the account
-   home, and the protected synthetic trees keep their exact metadata/content
-   snapshot after the run.
+   home, and the protected synthetic home root plus descendants keep their
+   exact metadata/content snapshot after the run. Only the two explicitly
+   writable subtrees (configLibrary and backup root) are excluded.
 
 The trial is `.github/workflows/d-claude-isolation.yml`: dispatch-only, no
 inputs, no secrets, main-only, `macos-15`, and no `sudo`, accounts, candidate
 fetch, toolchain install, dependency download, external service or real profile
-access. The script refuses `--prove-boundary` outside that exact GitHub-hosted
-main context, so do not run a native proof on a developer Mac. The workflow is
-staged for review and is not dispatched by this branch.
+access. Its first step is a case-sensitive shell trust guard for the manual
+event, repository, main ref, workflow ref and full lowercase 64-hex SHA; the
+pinned checkout action checks out the exact SHA and a following
+step verifies `git rev-parse HEAD` before any repository code runs. The script
+refuses `--prove-boundary` outside that exact GitHub-hosted main context, so do
+not run a native proof on a developer Mac. The workflow is staged for review
+and is not dispatched by this branch.
 
 **This does not authorise D write-suite execution.** No write suite, candidate
 or real Claude desktop profile is reachable from this harness. Enabling a D

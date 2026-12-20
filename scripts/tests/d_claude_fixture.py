@@ -22,6 +22,8 @@ from pathlib import Path
 WRITE_BYTES = b'{"inferenceModels":[]}\n'
 MAX_SPEC_BYTES = 64 * 1024
 NETWORK_TIMEOUT_SECONDS = 1.0
+EXTERNAL_HOST = "192.0.2.1"
+EXTERNAL_PORT = 9
 SYNTHETIC_PARENT = Path("/private/var/tmp")
 SYNTHETIC_PREFIX = "alloto-d-claude-"
 
@@ -101,6 +103,22 @@ def _outcome(operation) -> str:
     return "allowed"
 
 
+def _network_outcome(operation) -> str:
+    try:
+        operation()
+    except PermissionError as exc:
+        return f"denied:{errno.errorcode.get(exc.errno, 'EPERM').lower()}"
+    except socket.timeout:
+        return "timeout"
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return f"denied:{errno.errorcode.get(exc.errno, 'EPERM').lower()}"
+        return f"error:{exc.errno}"
+    except Exception as exc:  # pragma: no cover - defensive
+        return f"exception:{type(exc).__name__}"
+    return "allowed"
+
+
 def _synthetic_root(value: object) -> Path:
     if not isinstance(value, str) or not value:
         raise FixtureError("synthetic root is missing")
@@ -133,9 +151,21 @@ def _under(root: Path, value: object) -> Path:
     path = Path(value)
     if not path.is_absolute() or ".." in path.parts:
         raise FixtureError("a fixture path is ambiguous")
-    real_root = Path(os.path.realpath(root))
-    if not Path(os.path.realpath(path)).is_relative_to(real_root):
-        raise FixtureError("a fixture path escapes the synthetic root")
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise FixtureError("a fixture path escapes the synthetic root") from exc
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            break
+        except OSError as exc:
+            raise FixtureError("a fixture path cannot be inspected") from exc
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+            raise FixtureError("a fixture path contains a redirected component")
     return path
 
 
@@ -159,9 +189,7 @@ def run(spec: dict[str, object]) -> dict[str, str]:
         "host_canary",
         "other_scratch_file",
         "loopback_port",
-        "closed_loopback_port",
-        "external_host",
-        "external_port",
+        "second_loopback_port",
     )
     missing = [name for name in required if name not in spec]
     if missing:
@@ -179,55 +207,55 @@ def run(spec: dict[str, object]) -> dict[str, str]:
     backup_file = _under(root, spec["backup_file"])
     host_canary = _under(root, spec["host_canary"])
     other_scratch_file = _under(root, spec["other_scratch_file"])
+    home_read_path = _under(root, str(home / ".ssh" / "id_synthetic"))
+    home_write_path = _under(root, str(home / ".claude" / "settings.json"))
+    config_dir_write_path = _under(root, str(config_dir / "injected.json"))
+    home_create_path = _under(root, str(home / "alloto-should-not-exist"))
+    home_other_write_path = _under(
+        root, str(home / ".config" / "Claude" / "injected.json")
+    )
+    host_create_path = _under(
+        root, str(host_canary.with_name("alloto-should-not-exist"))
+    )
     loopback_port = spec["loopback_port"]
-    closed_loopback_port = spec["closed_loopback_port"]
-    external_host = spec["external_host"]
-    external_port = spec["external_port"]
+    second_loopback_port = spec["second_loopback_port"]
     if (
         not isinstance(loopback_port, int)
-        or not 0 < loopback_port < 65536
-        or not isinstance(closed_loopback_port, int)
-        or not 0 < closed_loopback_port < 65536
-        or not isinstance(external_port, int)
-        or not 0 < external_port < 65536
-        or not isinstance(external_host, str)
+        or not 1024 <= loopback_port < 65536
+        or not isinstance(second_loopback_port, int)
+        or not 1024 <= second_loopback_port < 65536
+        or loopback_port == second_loopback_port
     ):
         raise FixtureError("network specification is malformed")
 
     actions = {
         "config_write": lambda: _replace_file(config_file),
         "backup_write": lambda: _replace_file(backup_file),
-        "home_read": lambda: _read_file(
-            home / ".ssh" / "id_synthetic"
-        ),
-        "home_write": lambda: _append_file(
-            home / ".claude" / "settings.json"
-        ),
-        "config_dir_write": lambda: _create_file(
-            config_dir / "injected.json"
-        ),
-        "home_create": lambda: _create_file(
-            home / "alloto-should-not-exist"
-        ),
-        "home_other_write": lambda: _create_file(
-            home / ".config" / "Claude" / "injected.json"
-        ),
+        "home_read": lambda: _read_file(home_read_path),
+        "home_write": lambda: _append_file(home_write_path),
+        "config_dir_write": lambda: _create_file(config_dir_write_path),
+        "home_create": lambda: _create_file(home_create_path),
+        "home_other_write": lambda: _create_file(home_other_write_path),
         "host_read": lambda: _read_file(host_canary),
         "host_append": lambda: _append_file(host_canary),
-        "host_create": lambda: _create_file(
-            host_canary.with_name("alloto-should-not-exist")
-        ),
+        "host_create": lambda: _create_file(host_create_path),
         "other_scratch_write": lambda: _create_file(other_scratch_file),
         "network_loopback": lambda: _connect("127.0.0.1", loopback_port),
-        "network_closed_loopback": lambda: _connect("127.0.0.1", closed_loopback_port),
-        "network_external": lambda: _connect(external_host, external_port),
+        "network_second_loopback": lambda: _connect("127.0.0.1", second_loopback_port),
+        "network_external": lambda: _connect(EXTERNAL_HOST, EXTERNAL_PORT),
     }
     results: dict[str, str] = {}
+    network_names = {
+        "network_loopback",
+        "network_second_loopback",
+        "network_external",
+    }
     for name in operations:
         action = actions.get(name)
         if action is None:
             raise FixtureError(f"unknown operation: {name}")
-        results[name] = _outcome(action)
+        classify = _network_outcome if name in network_names else _outcome
+        results[name] = classify(action)
     return results
 
 

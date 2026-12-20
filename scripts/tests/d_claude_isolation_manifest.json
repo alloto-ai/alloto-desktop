@@ -6,7 +6,7 @@
   "write_suite": false,
   "fixture": {
     "path": "d_claude_fixture.py",
-    "sha256": "5c131fed2946cf2e4e33f8c16aa73c969ab9955148af086eef399312fe948e20"
+    "sha256": "4b7da3bd6ac14c4b10ba154f069951a1e901dd0272871f3713c41476ad5ea487"
   },
   "allowed": {
     "config_library": ".config/Claude-3p/configLibrary",
@@ -34,7 +34,6 @@
   },
   "network": {
     "loopback": "allowed",
-    "closed_loopback_port": 1,
     "external_host": "192.0.2.1",
     "external_port": 9,
     "external": "denied"

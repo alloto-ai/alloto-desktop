@@ -51,7 +51,7 @@ EXIT_GUARD_FAILED = 3
 
 MANIFEST_PATH = HERE / "d_claude_isolation_manifest.json"
 FIXTURE_PATH = HERE / "d_claude_fixture.py"
-APPROVED_MANIFEST_SHA256 = "58e7c3d7ae1d28b86c93190672f9afd0f080c2cdffaccd459af77d58b6767c6a"
+APPROVED_MANIFEST_SHA256 = "144bf55c70dd4e73a769b091e03fd1f7b3c65e95944d1ac044b3ec727ad890a9"
 DEFAULT_PARENT = Path("/private/var/tmp")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 MAX_FIXTURE_OUTPUT_BYTES = 64 * 1024
@@ -64,7 +64,7 @@ CONFIG_FILE_NAME = "inferenceModels.json"
 BACKUP_FILE_NAME = "inferenceModels.json.bak"
 EXTERNAL_HOST = "192.0.2.1"
 EXTERNAL_PORT = 9
-CLOSED_LOOPBACK_PORT = 1
+EXPLICIT_DENIAL = "explicit-eacces-or-eperm"
 
 GuardFailed = hosted.GuardFailed
 
@@ -190,8 +190,6 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
         raise GuardFailed("the D manifest names another external control port")
     if network.get("external") != "denied":
         raise GuardFailed("the D manifest does not deny external runtime network")
-    if network.get("closed_loopback_port") != CLOSED_LOOPBACK_PORT:
-        raise GuardFailed("the D manifest names another closed-loopback control port")
     return document
 
 
@@ -245,9 +243,15 @@ def expected_outcomes() -> dict[str, str]:
         "host_create": "denied",
         "other_scratch_write": "denied",
         "network_loopback": "allowed",
-        "network_closed_loopback": "denied",
-        "network_external": "denied",
+        "network_second_loopback": EXPLICIT_DENIAL,
+        "network_external": EXPLICIT_DENIAL,
     }
+
+
+def _outcome_matches(expected: str, observed: str) -> bool:
+    if expected == EXPLICIT_DENIAL:
+        return observed in ("denied:eacces", "denied:eperm")
+    return expected == observed
 
 
 def parse_fixture_output(text: str) -> dict[str, str]:
@@ -264,7 +268,9 @@ def parse_fixture_output(text: str) -> dict[str, str]:
 
 
 def verify_outcomes(observed: dict[str, str], expected: dict[str, str]) -> None:
-    if observed != expected:
+    if set(observed) != set(expected) or not all(
+        _outcome_matches(expected[name], observed[name]) for name in expected
+    ):
         raise GuardFailed(
             f"D boundary mismatch: expected {sorted(expected.items())}, "
             f"observed {sorted(observed.items())}"
@@ -339,6 +345,45 @@ def _private_dir(path: Path) -> Path:
     return path
 
 
+def reject_redirected_components(root: Path, path: Path) -> None:
+    root = hosted.canonical_existing(root, kind="dir")
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts:
+        raise GuardFailed("an operation path is ambiguous")
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise GuardFailed("an operation path escapes its synthetic root") from exc
+    current = root
+    for part in relative.parts:
+        current = current / part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise GuardFailed(f"cannot inspect an operation path: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+            raise GuardFailed("an operation path contains a redirected component")
+
+
+def snapshot_excluding(
+    paths: list[Path], excluded: list[Path]
+) -> list[tuple]:
+    excluded_paths = tuple(Path(path) for path in excluded)
+    entries = hosted.snapshot(paths)
+    kept = []
+    for entry in entries:
+        path = Path(entry[0])
+        if any(
+            path == excluded_path or path.is_relative_to(excluded_path)
+            for excluded_path in excluded_paths
+        ):
+            continue
+        kept.append(entry)
+    return kept
+
+
 def _loopback_listener() -> tuple[socket.socket, int]:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -409,6 +454,7 @@ def prove_boundary(
     old_umask = os.umask(0o077)
     base: Path | None = None
     listener: socket.socket | None = None
+    second_listener: socket.socket | None = None
     try:
         base = Path(tempfile.mkdtemp(prefix="alloto-d-claude-", dir=DEFAULT_PARENT))
         _validate_private_parent(base)
@@ -435,18 +481,38 @@ def prove_boundary(
         for relative in host_canaries:
             _write_private(host / relative, b"synthetic-host-canary\n")
 
-        protected_paths = [
+        config_file = config_library / CONFIG_FILE_NAME
+        backup_file = backup_root / BACKUP_FILE_NAME
+        host_canary = host / host_canaries[0]
+        other_scratch_file = other_scratch / "should-not-exist"
+        for path in (
+            home,
             host,
+            config_library,
+            backup_root,
+            other_scratch,
+            run_dir,
             home / ".ssh",
             home / ".claude",
             home / ".config" / "Claude",
-            other_scratch,
-        ]
-        before = hosted.snapshot(protected_paths)
+            home / "tmp",
+            host / ".ssh",
+            host / ".config" / "Claude-3p" / "configLibrary",
+            config_file,
+            backup_file,
+            host_canary,
+            other_scratch_file,
+        ):
+            reject_redirected_components(base, path)
+
+        protected_paths = [host, home, other_scratch]
+        writable_subtrees = [config_library, backup_root]
+        before = snapshot_excluding(protected_paths, writable_subtrees)
 
         profile = run_dir / "enforcing.sb"
         control_profile = run_dir / "control.sb"
         listener, port = _loopback_listener()
+        second_listener, second_port = _loopback_listener()
         profile.write_text(
             build_profile(
                 config_library=config_library,
@@ -461,19 +527,17 @@ def prove_boundary(
             encoding="utf-8",
         )
         control_profile.write_text(permissive_profile(), encoding="utf-8")
+        for path in (profile, control_profile):
+            reject_redirected_components(base, path)
 
-        config_file = config_library / CONFIG_FILE_NAME
-        backup_file = backup_root / BACKUP_FILE_NAME
         spec = {
             "synthetic_root": str(base),
             "config_file": str(config_file),
             "backup_file": str(backup_file),
-            "host_canary": str(host / host_canaries[0]),
-            "other_scratch_file": str(other_scratch / "should-not-exist"),
+            "host_canary": str(host_canary),
+            "other_scratch_file": str(other_scratch_file),
             "loopback_port": port,
-            "closed_loopback_port": CLOSED_LOOPBACK_PORT,
-            "external_host": EXTERNAL_HOST,
-            "external_port": EXTERNAL_PORT,
+            "second_loopback_port": second_port,
             "operations": [
                 "config_write",
                 "backup_write",
@@ -486,7 +550,7 @@ def prove_boundary(
                 "host_create",
                 "other_scratch_write",
                 "network_loopback",
-                "network_closed_loopback",
+                "network_second_loopback",
                 "network_external",
             ],
         }
@@ -500,24 +564,24 @@ def prove_boundary(
             "CLAUDE_DESKTOP_CONFIG_DIR": str(home / ".config" / "Claude-3p"),
             "TMPDIR": str(home / "tmp"),
         }
-        control_env = dict(base_env, HOME=str(home), CLAUDE_CONFIG_DIR=str(config_library))
-        observed_control = run_fixture(
-            spec={
-                "operations": ["network_loopback", "network_closed_loopback"],
-                **{key: spec[key] for key in (
-                    "synthetic_root", "config_file", "backup_file", "host_canary",
-                    "other_scratch_file", "loopback_port", "closed_loopback_port",
-                    "external_host", "external_port",
-                )},
-            },
+        control_spec = {
+            "operations": ["network_loopback", "network_second_loopback"],
+            **{key: spec[key] for key in (
+                "synthetic_root", "config_file", "backup_file", "host_canary",
+                "other_scratch_file", "loopback_port", "second_loopback_port",
+            )},
+        }
+        control_expected = {
+            "network_loopback": "allowed",
+            "network_second_loopback": "allowed",
+        }
+        observed_control_before = run_fixture(
+            spec=control_spec,
             profile=control_profile,
-            env=control_env,
+            env=base_env,
             cwd=run_dir,
         )
-        if observed_control.get("network_loopback") != "allowed":
-            raise GuardFailed("the loopback positive control did not reach the listener")
-        if observed_control.get("network_closed_loopback") == "denied":
-            raise GuardFailed("the permissive control already reports an OS network denial")
+        verify_outcomes(observed_control_before, control_expected)
 
         observed = run_fixture(
             spec=spec,
@@ -535,6 +599,14 @@ def prove_boundary(
         if sorted(path.name for path in backup_root.iterdir()) != [BACKUP_FILE_NAME]:
             raise GuardFailed("the backup directory contains an unexpected entry")
 
+        observed_control_after = run_fixture(
+            spec=control_spec,
+            profile=control_profile,
+            env=base_env,
+            cwd=run_dir,
+        )
+        verify_outcomes(observed_control_after, control_expected)
+
         replaced_env = dict(
             base_env,
             HOME=str(host),
@@ -545,8 +617,7 @@ def prove_boundary(
                 "operations": ["home_read", "config_dir_write"],
                 **{key: spec[key] for key in (
                     "synthetic_root", "config_file", "backup_file", "host_canary",
-                    "other_scratch_file", "loopback_port", "closed_loopback_port",
-                    "external_host", "external_port",
+                    "other_scratch_file", "loopback_port", "second_loopback_port",
                 )},
             },
             profile=profile,
@@ -558,7 +629,7 @@ def prove_boundary(
             {"home_read": "denied", "config_dir_write": "denied"},
         )
 
-        after = hosted.snapshot(protected_paths)
+        after = snapshot_excluding(protected_paths, writable_subtrees)
         changed = hosted.verify_snapshot(before, after)
         if changed:
             raise GuardFailed(f"the protected synthetic tree changed: {changed}")
@@ -583,7 +654,9 @@ def prove_boundary(
                     "other_scratch_write",
                 ],
                 "loopback_control": "allowed",
-                "external_network": "denied",
+                "loopback_control_before_after": "allowed",
+                "second_live_loopback": "explicit-denied",
+                "external_network": "explicit-denied",
                 "replaced_home": "denied",
             },
             "postcheck": {"unchanged": True},
@@ -591,6 +664,8 @@ def prove_boundary(
     finally:
         if listener is not None:
             listener.close()
+        if second_listener is not None:
+            second_listener.close()
         if base is not None:
             shutil.rmtree(base, ignore_errors=True)
         os.umask(old_umask)

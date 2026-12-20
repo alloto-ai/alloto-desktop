@@ -9,6 +9,7 @@ with temporary synthetic paths only.
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -34,6 +35,8 @@ def load_module(name: str, path: Path):
 
 
 isolation = load_module("d_claude_isolation", HERE / "d_claude_isolation.py")
+# Verify the fixed manifest and fixture hashes before importing the fixture.
+isolation.load_manifest()
 fixture = load_module("d_claude_fixture", HERE / "d_claude_fixture.py")
 
 
@@ -66,7 +69,7 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(manifest["allowed"]["max_inference_models"], 200)
         self.assertEqual(manifest["network"]["loopback"], "allowed")
         self.assertEqual(manifest["network"]["external"], "denied")
-        self.assertEqual(manifest["network"]["closed_loopback_port"], 1)
+        self.assertNotIn("closed_loopback_port", manifest["network"])
         self.assertEqual(
             isolation.APPROVED_MANIFEST_SHA256,
             isolation.hosted.sha256_file(isolation.MANIFEST_PATH),
@@ -115,7 +118,6 @@ class ManifestTests(unittest.TestCase):
         changed(lambda document: document["network"].update(
             external_host="203.0.113.1"))
         changed(lambda document: document["network"].update(external_port=10))
-        changed(lambda document: document["network"].update(closed_loopback_port=2))
 
         for document in cases:
             path = write_manifest(document)
@@ -145,6 +147,23 @@ class ManifestTests(unittest.TestCase):
         self.assertFalse(report["candidate_execution"])
         self.assertFalse(report["write_suite"])
         self.assertEqual(report["fixture_sha256"], read_manifest()["fixture"]["sha256"])
+
+
+class PinOrderTests(unittest.TestCase):
+    def test_prove_boundary_does_not_execute_fixture_when_pins_fail(self):
+        with (
+            mock.patch.object(isolation, "require_hosted_trial"),
+            mock.patch.object(isolation, "require_backend"),
+            mock.patch.object(
+                isolation,
+                "load_manifest",
+                side_effect=isolation.GuardFailed("synthetic pin failure"),
+            ),
+            mock.patch.object(isolation, "run_fixture") as run,
+        ):
+            with self.assertRaises(isolation.GuardFailed):
+                isolation.prove_boundary()
+        run.assert_not_called()
 
 
 class ProfileTests(unittest.TestCase):
@@ -212,11 +231,12 @@ class OutcomeTests(unittest.TestCase):
             "host_append",
             "host_create",
             "other_scratch_write",
-            "network_external",
         ):
             self.assertEqual(expected[name], "denied", name)
         self.assertEqual(expected["network_loopback"], "allowed")
-        self.assertEqual(expected["network_closed_loopback"], "denied")
+        self.assertEqual(expected["network_second_loopback"],
+                         isolation.EXPLICIT_DENIAL)
+        self.assertEqual(expected["network_external"], isolation.EXPLICIT_DENIAL)
 
     def test_result_parser_is_strict_and_ordered_insensitive(self):
         self.assertEqual(
@@ -236,10 +256,26 @@ class OutcomeTests(unittest.TestCase):
 
     def test_outcome_verification_requires_an_exact_map(self):
         expected = isolation.expected_outcomes()
-        isolation.verify_outcomes(dict(expected), expected)
+        concrete = dict(
+            expected,
+            network_second_loopback="denied:eacces",
+            network_external="denied:eperm",
+        )
+        isolation.verify_outcomes(dict(concrete), expected)
+        isolation.verify_outcomes(
+            dict(concrete, network_second_loopback="denied:eperm"),
+            expected,
+        )
+        isolation.verify_outcomes(
+            dict(concrete, network_external="denied:eacces"),
+            expected,
+        )
         for changed in (
             dict(expected, config_write="denied"),
             dict(expected, network_loopback="denied"),
+            dict(expected, network_second_loopback="timeout"),
+            dict(expected, network_second_loopback="error:61"),
+            dict(expected, network_external="denied"),
             {key: value for key, value in expected.items() if key != "host_read"},
             dict(expected, extra="allowed"),
         ):
@@ -276,6 +312,58 @@ class PrivateDirectoryTests(unittest.TestCase):
             self.skipTest("this platform cannot create directory symlinks")
         with self.assertRaises(isolation.GuardFailed):
             isolation._private_dir(link)
+
+
+class RedirectAndSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.tmp = Path(self.temp.name).resolve()
+
+    def test_redirected_component_through_final_path_is_refused(self):
+        root = self.tmp / "root"
+        real = root / "real"
+        real.mkdir(parents=True)
+        normal = real / "file"
+        normal.write_text("synthetic")
+        isolation.reject_redirected_components(root, normal)
+        link = root / "link"
+        link.symlink_to(real, target_is_directory=True)
+        with self.assertRaises(isolation.GuardFailed):
+            isolation.reject_redirected_components(root, link / "file")
+        final = root / "final"
+        final.symlink_to(normal)
+        with self.assertRaises(isolation.GuardFailed):
+            isolation.reject_redirected_components(root, final)
+        with self.assertRaises(isolation.GuardFailed):
+            isolation.reject_redirected_components(root, Path("/tmp/outside"))
+
+    def test_snapshot_excludes_only_the_writable_subtrees(self):
+        root = self.tmp / "home"
+        allowed = root / "allowed"
+        other = root / "other"
+        allowed.mkdir(parents=True)
+        other.mkdir(parents=True)
+        allowed_file = allowed / "file"
+        other_file = other / "file"
+        allowed_file.write_text("one")
+        other_file.write_text("one")
+        protected = [root]
+        excluded = [allowed]
+        before = isolation.snapshot_excluding(protected, excluded)
+        allowed_file.write_text("two")
+        self.assertEqual(
+            isolation.hosted.verify_snapshot(
+                before, isolation.snapshot_excluding(protected, excluded)
+            ),
+            [],
+        )
+        other_file.write_text("two")
+        self.assertTrue(
+            isolation.hosted.verify_snapshot(
+                before, isolation.snapshot_excluding(protected, excluded)
+            )
+        )
 
 
 class HostedTrialGateTests(unittest.TestCase):
@@ -379,10 +467,8 @@ class FixtureContractTests(unittest.TestCase):
                     "backup_file": str(root / "backup"),
                     "host_canary": str(root / "host"),
                     "other_scratch_file": str(root / "other"),
-                    "loopback_port": 1,
-                    "closed_loopback_port": 2,
-                    "external_host": "192.0.2.1",
-                    "external_port": 9,
+                    "loopback_port": 50001,
+                    "second_loopback_port": 50002,
                     "operations": ["unknown"],
                 })
 
@@ -394,10 +480,8 @@ class FixtureContractTests(unittest.TestCase):
             "backup_file": str(root / "backup"),
             "host_canary": str(root / "host"),
             "other_scratch_file": str(root / "other"),
-            "loopback_port": 1,
-            "closed_loopback_port": 2,
-            "external_host": "192.0.2.1",
-            "external_port": 9,
+            "loopback_port": 50001,
+            "second_loopback_port": 50002,
             "operations": [],
         }
         with mock.patch.dict(
@@ -421,6 +505,78 @@ class FixtureContractTests(unittest.TestCase):
             ):
                 with self.assertRaises(fixture.FixtureError):
                     fixture.run(common)
+
+    def test_fixture_rejects_redirected_components(self):
+        root = self.synthetic_root()
+        real = root / "real"
+        real.mkdir()
+        link = root / "link"
+        link.symlink_to(real, target_is_directory=True)
+        final = root / "final"
+        final.symlink_to(real, target_is_directory=True)
+        common = {
+            "synthetic_root": str(root),
+            "config_file": str(root / "config"),
+            "backup_file": str(root / "backup"),
+            "host_canary": str(root / "host"),
+            "other_scratch_file": str(root / "other"),
+            "loopback_port": 50001,
+            "second_loopback_port": 50002,
+            "operations": [],
+        }
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root)},
+            clear=False,
+        ):
+            for changed in (
+                dict(common, config_file=str(link / "file")),
+                dict(common, host_canary=str(final)),
+                dict(common, other_scratch_file=str(link / "other")),
+            ):
+                with self.subTest(changed=changed):
+                    with self.assertRaises(fixture.FixtureError):
+                        fixture.run(changed)
+
+    def test_fixture_network_endpoints_are_fixed(self):
+        self.assertEqual(fixture.EXTERNAL_HOST, "192.0.2.1")
+        self.assertEqual(fixture.EXTERNAL_PORT, 9)
+        root = self.synthetic_root()
+        with mock.patch.dict(
+            os.environ,
+            {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root)},
+            clear=False,
+        ):
+            self.assertEqual(
+                fixture.run({
+                    "synthetic_root": str(root),
+                    "config_file": str(root / "config"),
+                    "backup_file": str(root / "backup"),
+                    "host_canary": str(root / "host"),
+                    "other_scratch_file": str(root / "other"),
+                    "loopback_port": 50001,
+                    "second_loopback_port": 50002,
+                    "operations": [],
+                }),
+                {},
+            )
+
+    def test_network_outcome_reports_explicit_errno(self):
+        def denied(code):
+            raise PermissionError(code, "synthetic")
+
+        def refused():
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "synthetic")
+
+        def timed_out():
+            raise TimeoutError("synthetic")
+
+        self.assertEqual(fixture._network_outcome(lambda: denied(errno.EACCES)),
+                         "denied:eacces")
+        self.assertEqual(fixture._network_outcome(lambda: denied(errno.EPERM)),
+                         "denied:eperm")
+        self.assertEqual(fixture._network_outcome(refused), "error:61")
+        self.assertEqual(fixture._network_outcome(timed_out), "timeout")
 
     def test_fixture_classifies_a_local_allow_and_denial_without_sandbox(self):
         self.assertEqual(fixture._outcome(lambda: None), "allowed")
@@ -459,16 +615,62 @@ class FixtureContractTests(unittest.TestCase):
                 "backup_file": str(backup),
                 "host_canary": str(host_canary),
                 "other_scratch_file": str(root / "other"),
-                "loopback_port": 1,
-                "closed_loopback_port": 2,
-                "external_host": "192.0.2.1",
-                "external_port": 9,
+                "loopback_port": 50001,
+                "second_loopback_port": 50002,
                 "operations": ["config_write", "backup_write"],
             })
         self.assertEqual(results, {"config_write": "allowed", "backup_write": "allowed"})
         self.assertEqual(config.read_bytes(), fixture.WRITE_BYTES)
         self.assertEqual(backup.read_bytes(), fixture.WRITE_BYTES)
         self.assertFalse((root / "other").exists())
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.path = HERE.parents[1] / ".github" / "workflows" / "d-claude-isolation.yml"
+        self.text = self.path.read_text(encoding="utf-8")
+        self.active = "\n".join(
+            line for line in self.text.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+
+    def test_trust_guard_is_first_and_case_sensitive(self):
+        self.assertLess(
+            self.active.index("Trust guard before"),
+            self.active.index("uses: actions/"),
+        )
+        first_step = self.active.split("- name:", 1)[1].split("- name:", 1)[0]
+        for guard in (
+            'test "$GITHUB_EVENT_NAME" = "workflow_dispatch"',
+            'test "$GITHUB_REPOSITORY" = "alloto-ai/alloto-desktop"',
+            'test "$GITHUB_REF" = "refs/heads/main"',
+            "GITHUB_WORKFLOW_REF",
+            "d-claude-isolation.yml@refs/heads/main",
+            "'^[0-9a-f]{64}$'",
+        ):
+            self.assertIn(guard, first_step)
+
+    def test_checkout_and_head_verification_precede_repo_code(self):
+        self.assertIn("ref: ${{ github.sha }}", self.active)
+        self.assertIn("git rev-parse HEAD", self.active)
+        self.assertIn("git status --porcelain", self.active)
+        self.assertLess(
+            self.active.index("Verify exact checked-out HEAD"),
+            self.active.index("python3 -B -m unittest"),
+        )
+        self.assertLess(
+            self.active.index("Verify exact checked-out HEAD"),
+            self.active.index("d_claude_isolation.py --prove-boundary"),
+        )
+
+    def test_dispatch_only_no_inputs_and_no_write_permissions(self):
+        self.assertIn("workflow_dispatch:", self.active)
+        for forbidden in ("pull_request:", "pull_request_target:", "push:", "schedule:"):
+            self.assertNotIn(forbidden, self.active)
+        self.assertNotIn("inputs:", self.active)
+        self.assertNotIn("secrets.", self.active)
+        self.assertNotIn("contents: write", self.active)
+        self.assertIn("contents: read", self.active)
 
 
 if __name__ == "__main__":
