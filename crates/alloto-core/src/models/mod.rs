@@ -34,8 +34,9 @@
 //! transaction writer never clears an existing list. Eligibility uses the
 //! model id only: exactly a canonical `claude-` id. The gateway's optional
 //! `behaves_as` annotation is retained for an eligible row and, when it is
-//! itself canonical, turns that row into an object whose label is the exact
-//! gateway display name. A non-prefix alias is parsed but never published.
+//! itself canonical, turns that row into an object whose label comes only from
+//! the exact gateway `display_name` (never the generic `name`). A non-prefix
+//! alias is parsed but never published.
 
 mod http;
 mod inference;

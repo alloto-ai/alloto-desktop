@@ -29,7 +29,7 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
 use zeroize::{Zeroize, Zeroizing};
 
-use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
+use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model, RowMetadata};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -78,31 +78,36 @@ fn fetch_with_input_limit(key: &ApiKey, endpoint: &Endpoint, limit: u64) -> Resu
     if parsed.is_empty() {
         return Err(Issue::code(ErrorCode::NoModels));
     }
-    let (models, behaviors) = split_parsed(parsed);
-    Ok(Catalog::new_with_behaviors(
+    let (models, metadata) = split_parsed(parsed);
+    Ok(Catalog::new_with_metadata(
         models,
-        behaviors,
+        metadata,
         endpoint.clone(),
         key,
     ))
 }
 
-/// One parsed row plus the optional gateway annotation. The annotation is kept
-/// out of [`Model`] so the public two-field transport type stays unchanged for
-/// the pure profile editor.
+/// One parsed row plus the optional gateway metadata. The metadata is kept out
+/// of [`Model`] so the public two-field transport type stays unchanged for the
+/// pure profile editor.
 struct ParsedModel {
     model: Model,
     behaves_as: Option<String>,
+    /// The exact `display_name` field, retained separately from [`Model::name`].
+    display_name: Option<String>,
 }
 
-fn split_parsed(parsed: Vec<ParsedModel>) -> (Vec<Model>, Vec<Option<String>>) {
+fn split_parsed(parsed: Vec<ParsedModel>) -> (Vec<Model>, Vec<RowMetadata>) {
     let mut models = Vec::with_capacity(parsed.len());
-    let mut behaviors = Vec::with_capacity(parsed.len());
+    let mut metadata = Vec::with_capacity(parsed.len());
     for row in parsed {
         models.push(row.model);
-        behaviors.push(row.behaves_as);
+        metadata.push(RowMetadata {
+            behaves_as: row.behaves_as,
+            display_name: row.display_name,
+        });
     }
-    (models, behaviors)
+    (models, metadata)
 }
 
 fn request_body(
@@ -263,10 +268,11 @@ fn read_failed() -> Issue {
     )
 }
 
-/// A model id, display name, or `behaves_as` annotation is free-form server
-/// data. It must never carry the exact submitted key into the UI, a report, or
-/// a generated client configuration. The comparison is against the live key
-/// only; the error deliberately contains no response text.
+/// A model id, generic name, exact display name, or `behaves_as` annotation is
+/// free-form server data. It must never carry the exact submitted key into the
+/// UI, a report, or a generated client configuration, even when the chosen UI
+/// name differs from the retained string. The comparison is against the live
+/// key only; the error deliberately contains no response text.
 fn reject_key_echo(mut parsed: Vec<ParsedModel>, key: &ApiKey) -> Result<Vec<ParsedModel>, Issue> {
     let secret = key.expose();
     let echoed = parsed.iter().any(|row| {
@@ -277,6 +283,10 @@ fn reject_key_echo(mut parsed: Vec<ParsedModel>, key: &ApiKey) -> Result<Vec<Par
                 .as_deref()
                 .is_some_and(|name| name.contains(secret))
             || row
+                .display_name
+                .as_deref()
+                .is_some_and(|display_name| display_name.contains(secret))
+            || row
                 .behaves_as
                 .as_deref()
                 .is_some_and(|behaves_as| behaves_as.contains(secret))
@@ -286,6 +296,9 @@ fn reject_key_echo(mut parsed: Vec<ParsedModel>, key: &ApiKey) -> Result<Vec<Par
             row.model.id.zeroize();
             if let Some(name) = row.model.name.as_mut() {
                 name.zeroize();
+            }
+            if let Some(display_name) = row.display_name.as_mut() {
+                display_name.zeroize();
             }
             if let Some(behaves_as) = row.behaves_as.as_mut() {
                 behaves_as.zeroize();
@@ -321,16 +334,23 @@ fn parse_models(body: &str) -> Result<Vec<ParsedModel>, Issue> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut parsed = Vec::new();
     for item in list {
-        let (id, name, behaves_as) = if let Some(id) = item.as_str() {
-            (id.to_owned(), None, None)
+        let (id, name, display_name, behaves_as) = if let Some(id) = item.as_str() {
+            (id.to_owned(), None, None, None)
         } else {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
+            // Keep the preexisting generic display selection for the rest of
+            // the desktop UI: `name` first, then `display_name`. The exact
+            // `display_name` is retained separately for `labelOverride`.
             let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("display_name").and_then(Value::as_str))
+                .map(str::to_owned);
+            let display_name = item
                 .get("display_name")
                 .and_then(Value::as_str)
-                .or_else(|| item.get("name").and_then(Value::as_str))
                 .map(str::to_owned);
             // Retain the raw string only. The inference mapping validates the
             // target; keeping it here lets credential echo rejection cover it.
@@ -338,7 +358,7 @@ fn parse_models(body: &str) -> Result<Vec<ParsedModel>, Issue> {
                 .get("behaves_as")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            (id.to_owned(), name, behaves_as)
+            (id.to_owned(), name, display_name, behaves_as)
         };
         let id = id.trim();
         if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
@@ -354,6 +374,7 @@ fn parse_models(body: &str) -> Result<Vec<ParsedModel>, Issue> {
                 name: name.filter(|name| !name.trim().is_empty()),
             },
             behaves_as,
+            display_name,
         });
     }
     Ok(parsed)
@@ -372,13 +393,22 @@ mod tests {
     }
 
     #[test]
-    fn display_name_wins_over_name_and_behaves_as_is_retained() {
+    fn generic_name_is_selected_for_ui_while_display_name_is_retained_separately() {
         let parsed = parse_models(
             r#"{"data":[{"id":"a","name":"A","display_name":"Shown","behaves_as":"claude-b"}]}"#,
         )
         .unwrap();
-        assert_eq!(parsed[0].model.name.as_deref(), Some("Shown"));
+        // The preexisting generic UI selection is name-first.
+        assert_eq!(parsed[0].model.name.as_deref(), Some("A"));
+        assert_eq!(parsed[0].display_name.as_deref(), Some("Shown"));
         assert_eq!(parsed[0].behaves_as.as_deref(), Some("claude-b"));
+    }
+
+    #[test]
+    fn display_name_still_fills_the_generic_name_when_name_is_absent() {
+        let parsed = parse_models(r#"{"data":[{"id":"a","display_name":"Shown"}]}"#).unwrap();
+        assert_eq!(parsed[0].model.name.as_deref(), Some("Shown"));
+        assert_eq!(parsed[0].display_name.as_deref(), Some("Shown"));
     }
 
     #[test]
@@ -677,6 +707,58 @@ mod loopback_tests {
             "The model list response contained credential material."
         );
         assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn retains_display_name_for_the_label_and_rejects_a_nonselected_echo() {
+        // The generic UI name is selected (name-first) and is clean, but the
+        // separately retained `display_name` echoes the key. Every retained
+        // string must be checked, not only the chosen UI name.
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"claude-a","name":"Visible UI","display_name":"sk-test hidden"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn both_name_and_display_name_use_the_exact_display_name_for_the_label() {
+        // Parser-to-plan regression: the generic `name` is what the rest of
+        // the UI shows, but `labelOverride` must be the exact `display_name`.
+        let fixture = br#"{"data":[
+            {"id":"claude-a","name":"Generic UI","display_name":"Exact Label","behaves_as":"claude-b"}
+        ]}"#;
+        let (port, count, handle) = serve(response_with_body(fixture));
+        let catalog = fetch(port).unwrap();
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            catalog.models()[0].name.as_deref(),
+            Some("Generic UI"),
+            "the preexisting generic UI selection is unchanged"
+        );
+        assert_eq!(catalog.display_name("claude-a"), Some("Exact Label"));
+
+        let InferenceModelsUpdate::Replace(models) = plan_inference_models(&catalog, None) else {
+            panic!("expected a replacement list");
+        };
+        assert_eq!(
+            models.to_json(),
+            json!([{
+                "name": "claude-a",
+                "behavesAs": "claude-b",
+                "labelOverride": "Exact Label"
+            }])
+        );
+        assert!(!models.to_json().to_string().contains("Generic UI"));
+        assert!(!models.to_json().to_string().contains("supports1m"));
     }
 
     #[test]

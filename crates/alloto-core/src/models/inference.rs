@@ -11,8 +11,9 @@
 //! [`Catalog`] but is never published here. An eligible row that carries an
 //! explicit, canonical `behaves_as` becomes an object so Claude Desktop can
 //! keep the visible id while speaking the official model. The object's label
-//! is the exact gateway display name, and is omitted when the gateway sent
-//! none. Every other eligible row stays a plain string.
+//! comes only from the exact gateway `display_name` (never the generic model
+//! name), and is omitted when the gateway sent none. Every other eligible row
+//! stays a plain string.
 
 use std::collections::HashSet;
 
@@ -128,7 +129,8 @@ fn is_canonical_claude_id(id: &str) -> bool {
 ///
 /// Only the catalog id decides eligibility. A `behaves_as` annotation is used
 /// only when it is itself canonical; otherwise the row stays a plain string.
-/// The annotation is never inferred from a display name or an unrelated alias.
+/// The annotation and the label are never inferred from a generic model name
+/// or an unrelated alias: the label comes only from the exact `display_name`.
 fn eligible_inference_models(catalog: &Catalog) -> Vec<InferenceModel> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
@@ -139,19 +141,18 @@ fn eligible_inference_models(catalog: &Catalog) -> Vec<InferenceModel> {
         if !is_canonical_claude_id(&model.id) || !seen.insert(model.id.as_str()) {
             continue;
         }
-        let behaves_as = catalog
-            .behaviors()
-            .get(index)
-            .and_then(|behavior| behavior.as_deref())
+        let metadata = catalog.metadata().get(index);
+        let behaves_as = metadata
+            .and_then(|metadata| metadata.behaves_as.as_deref())
             .filter(|target| is_canonical_claude_id(target))
             .map(str::to_owned);
-        // The label is the exact parsed gateway display name. It is only
-        // meaningful on an annotated row, and is never synthesized.
+        // The label is the exact gateway `display_name`, never the generic
+        // UI name. It is only meaningful on an annotated row and is omitted
+        // when the gateway sent no display name.
         let label_override = behaves_as.as_ref().and_then(|_| {
-            model
-                .name
-                .as_ref()
-                .filter(|name| !name.trim().is_empty())
+            metadata
+                .and_then(|metadata| metadata.display_name.as_ref())
+                .filter(|display_name| !display_name.trim().is_empty())
                 .cloned()
         });
         entries.push(InferenceModel {
@@ -252,19 +253,24 @@ mod tests {
         Catalog::new(models, Endpoint::production(), &key)
     }
 
-    /// Each row is `(id, exact display name, optional behaves_as)`.
-    fn catalog_with_behaviors(rows: &[(&str, Option<&str>, Option<&str>)]) -> Catalog {
+    /// Each row is `(id, generic name, exact display_name, optional behaves_as)`.
+    type MetadataRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+    fn catalog_with_metadata(rows: &[MetadataRow<'_>]) -> Catalog {
         let key = ApiKey::parse("sk-test").unwrap();
         let mut models = Vec::new();
-        let mut behaviors = Vec::new();
-        for (id, name, behaves_as) in rows {
+        let mut metadata = Vec::new();
+        for (id, name, display_name, behaves_as) in rows {
             models.push(Model {
                 id: (*id).to_owned(),
                 name: name.map(str::to_owned),
             });
-            behaviors.push(behaves_as.map(str::to_owned));
+            metadata.push(crate::models::types::RowMetadata {
+                behaves_as: behaves_as.map(str::to_owned),
+                display_name: display_name.map(str::to_owned),
+            });
         }
-        Catalog::new_with_behaviors(models, behaviors, Endpoint::production(), &key)
+        Catalog::new_with_metadata(models, metadata, Endpoint::production(), &key)
     }
 
     fn models(ids: &[&str]) -> InferenceModels {
@@ -368,9 +374,14 @@ mod tests {
 
     #[test]
     fn annotated_eligible_rows_become_objects_with_the_exact_display_label() {
-        let catalog = catalog_with_behaviors(&[
-            ("claude-a", Some("Alpha"), Some("claude-official")),
-            ("claude-b", Some("Beta"), None),
+        let catalog = catalog_with_metadata(&[
+            (
+                "claude-a",
+                Some("Generic A"),
+                Some("Alpha"),
+                Some("claude-official"),
+            ),
+            ("claude-b", Some("Generic B"), Some("Beta"), None),
         ]);
         let models = InferenceModels::from_catalog(&catalog).unwrap();
 
@@ -385,19 +396,50 @@ mod tests {
     }
 
     #[test]
+    fn both_generic_name_and_display_name_use_only_the_display_name() {
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Exact Label"),
+            Some("claude-b"),
+        )]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+
+        assert_eq!(
+            models.to_json(),
+            json!([{
+                "name": "claude-a",
+                "behavesAs": "claude-b",
+                "labelOverride": "Exact Label"
+            }])
+        );
+        assert!(
+            !models.to_json().to_string().contains("Generic A"),
+            "the generic UI name must never become the label override"
+        );
+    }
+
+    #[test]
     fn non_claude_ids_with_behaves_as_are_never_published() {
-        let catalog = catalog_with_behaviors(&[
+        let catalog = catalog_with_metadata(&[
             (
                 "ca1-messages-legacy",
+                Some("Served Legacy"),
                 Some("Served Legacy"),
                 Some("claude-opus-5-5"),
             ),
             (
                 "gpt-6.1-sol",
                 Some("GPT 6.1 Sol"),
+                Some("GPT 6.1 Sol"),
                 Some("claude-sonnet-5-5"),
             ),
-            ("claude-opus-5-5", Some("Claude Opus 5.5"), None),
+            (
+                "claude-opus-5-5",
+                Some("Claude Opus 5.5"),
+                Some("Claude Opus 5.5"),
+                None,
+            ),
         ]);
 
         assert_eq!(eligible_inference_model_ids(&catalog), ["claude-opus-5-5"]);
@@ -409,11 +451,26 @@ mod tests {
 
     #[test]
     fn a_noncanonical_behaves_as_is_ignored_and_the_row_stays_plain() {
-        let catalog = catalog_with_behaviors(&[
-            ("claude-a", Some("Alpha"), Some("ca1-messages-legacy")),
-            ("claude-b", Some("Beta"), Some("Claude-Upper")),
-            ("claude-c", Some("Gamma"), Some("claude-")),
-            ("claude-d", Some("Delta"), Some("")),
+        let catalog = catalog_with_metadata(&[
+            (
+                "claude-a",
+                Some("Generic A"),
+                Some("Alpha"),
+                Some("ca1-messages-legacy"),
+            ),
+            (
+                "claude-b",
+                Some("Generic B"),
+                Some("Beta"),
+                Some("Claude-Upper"),
+            ),
+            (
+                "claude-c",
+                Some("Generic C"),
+                Some("Gamma"),
+                Some("claude-"),
+            ),
+            ("claude-d", Some("Generic D"), Some("Delta"), Some("")),
         ]);
 
         assert_eq!(
@@ -423,8 +480,10 @@ mod tests {
     }
 
     #[test]
-    fn missing_display_name_omits_the_label_without_fabricating_one() {
-        let catalog = catalog_with_behaviors(&[("claude-a", None, Some("claude-b"))]);
+    fn name_without_display_name_annotates_without_a_label() {
+        // A generic `name` must not stand in for the exact `display_name`.
+        let catalog =
+            catalog_with_metadata(&[("claude-a", Some("Generic A"), None, Some("claude-b"))]);
         let models = InferenceModels::from_catalog(&catalog).unwrap();
 
         assert_eq!(
@@ -474,7 +533,12 @@ mod tests {
 
     #[test]
     fn annotated_plan_requires_matching_behaves_as_and_label() {
-        let catalog = catalog_with_behaviors(&[("claude-a", Some("Alpha"), Some("claude-b"))]);
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Alpha"),
+            Some("claude-b"),
+        )]);
         let models = InferenceModels::from_catalog(&catalog).unwrap();
 
         for existing in [
@@ -508,7 +572,8 @@ mod tests {
 
     #[test]
     fn an_expected_entry_without_a_label_preserves_an_existing_label() {
-        let catalog = catalog_with_behaviors(&[("claude-a", None, Some("claude-b"))]);
+        let catalog =
+            catalog_with_metadata(&[("claude-a", Some("Generic A"), None, Some("claude-b"))]);
         let models = InferenceModels::from_catalog(&catalog).unwrap();
         let existing =
             json!([{"name": "claude-a", "behavesAs": "claude-b", "labelOverride": "Old"}]);
@@ -597,7 +662,12 @@ mod tests {
 
     #[test]
     fn replacing_an_annotated_row_writes_owned_fields() {
-        let catalog = catalog_with_behaviors(&[("claude-a", Some("Alpha"), Some("claude-b"))]);
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Alpha"),
+            Some("claude-b"),
+        )]);
         let update = plan_inference_models(&catalog, Some(&json!(["claude-a"])));
 
         let InferenceModelsUpdate::Replace(models) = update else {
