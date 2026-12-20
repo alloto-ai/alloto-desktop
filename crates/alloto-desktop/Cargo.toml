@@ -36,9 +36,3 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 # tests get the same endpoint through the dev-dependency above. Production never
 # enables this feature.
 test-endpoint = ["alloto-core/test-endpoint"]
-# Test-only installed-package build. It implies `test-endpoint` and substitutes
-# an in-memory credential/preference store plus a scripted PlatformInput driver,
-# so a packaged ordinary window can exercise one literal loopback model request
-# without a native keychain, clipboard, real configuration, argument, or
-# environment override. Never enabled by the default or release build.
-installed-smoke = ["test-endpoint"]

@@ -3,22 +3,23 @@
 # This workflow proves only the regular installed package: zero arguments, no
 # endpoint override, and no synthetic input. It installs the DMG read-only into
 # a throwaway Applications root, launches the installed regular app under a
-# sandbox that denies all IPv4 and IPv6 network, proves the exact PID's main
-# window is the frontmost application, and captures that window twice with a
-# frontmost proof around each capture. It never uploads a screenshot, log,
-# installer, or artifact and never publishes a release.
+# sandbox configured to deny network-inbound/outbound. Live loopback controls
+# check outbound IPv4 and IPv6 connect denials for the launch profile. The
+# exact installed PID's frontmost main window is proven around two captures.
+# It never uploads a screenshot, log, installer, or artifact and never
+# publishes a release.
 #
-# The test-only interaction/rendered-model/OCR trial is deliberately disabled:
-# macOS sandbox-exec accepts only `localhost` or `*` for network allowances, so
-# an exact IPv4-only loopback allowance cannot be proven on this platform. No
-# synthetic input, rendered-model, OCR, native keyboard/mouse, or accessibility
-# success is claimed.
+# The test-only interaction/rendered-model/OCR trial remains pending: the
+# strict IPv4-only loopback boundary has not been demonstrated. No synthetic
+# input, rendered-model, OCR, native keyboard/mouse, or accessibility success
+# is claimed.
 #
 # Every job starts with a case-sensitive pre-checkout guard that requires the
 # exact workflow name, workflow ref on main, repository, manual dispatch, and a
-# full 40-character lowercase reviewed SHA. Only then does it check out that
-# SHA and verify HEAD before invoking any repository code. The always-summary
-# never claims from a failed, skipped, or unrun guard/verification/smoke.
+# full lowercase 64-hex reviewed SHA-256, equal to the dispatch commit. Only
+# then does it check out that exact SHA and verify HEAD before invoking any
+# repository code. The always-summary never claims from a failed, skipped, or
+# unrun guard/verification/smoke.
 #
 # workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
 # no environment, no write token, no self-hosted or paid runner.
@@ -29,7 +30,7 @@ on:
   workflow_dispatch:
     inputs:
       reviewed_sha:
-        description: Full 40-character lowercase commit SHA independently reviewed for this trial.
+        description: Independently reviewed lowercase 64-hex commit SHA-256 (must equal the main dispatch SHA).
         required: true
         type: string
 
@@ -58,6 +59,7 @@ jobs:
         id: guard
         shell: bash
         env:
+          LC_ALL: C
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
         run: |
           set -euo pipefail
@@ -74,18 +76,20 @@ jobs:
             fail "this trial must be dispatched from main: ${GITHUB_REF:-unset}"
           case "${REVIEWED_SHA:-}" in
             '' | *[!0-9a-f]*)
-              fail "reviewed_sha must be a full 40-character lowercase hex SHA"
+              fail "reviewed_sha must be a full lowercase 64-hex SHA-256"
               ;;
           esac
-          [ "${#REVIEWED_SHA}" -eq 40 ] ||
-            fail "reviewed_sha must be exactly 40 characters, got ${#REVIEWED_SHA}"
+          [ "${#REVIEWED_SHA}" -eq 64 ] ||
+            fail "reviewed_sha must be exactly 64 characters, got ${#REVIEWED_SHA}"
+          [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
           echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
 
       - name: Checkout the reviewed commit
         id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.reviewed_sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Verify checked-out HEAD is the reviewed commit
@@ -95,7 +99,7 @@ jobs:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
         run: |
           set -euo pipefail
-          test "$(git rev-parse --verify HEAD^{commit})" = "$REVIEWED_SHA" ||
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
             { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
           test -z "$(git status --porcelain)" ||
             { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
@@ -125,21 +129,19 @@ jobs:
           shared-key: alloto-desktop-installed-ordinary
           save-if: false
 
-      - name: Setup Python for the guarded packaging and fixture scripts
+      - name: Setup Python for packaging and loopback controls
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
-      - name: Run offline installed-smoke, fixture, and helper checks
+      - name: Run offline smoke checks and type-check window helpers
         shell: bash
         run: |
           set -euo pipefail
           bash scripts/release/tests/test_smoke_installed_macos.sh
-          python3 -B scripts/release/tests/test_loopback_fixture.py
           python3 -B scripts/release/tests/test_installed_ordinary_smoke.py
           xcrun swiftc -typecheck scripts/release/macos-window-id.swift
           xcrun swiftc -typecheck scripts/release/macos-window-foreground.swift
-          cargo check --locked -p alloto-desktop --features installed-smoke --bin alloto-desktop
 
       - name: Install pinned cargo-packager
         shell: bash
@@ -181,13 +183,13 @@ jobs:
             echo "### Installed ordinary-window capability record"
             echo ""
             if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
-              echo "- Not attempted: the pre-checkout exact main-workflow/repository/manual-dispatch/reviewed-SHA guard or the reviewed-HEAD verification did not pass. No installed launch, capture, or success is claimed."
-            elif [ "$SMOKE_OUTCOME" != "success" ]; then
-              echo "- Attempted, not proven: the guard and HEAD verification passed, but the installed ordinary-window smoke did not pass. No installed launch, capture, or success is claimed."
+              echo "- Not attempted: the exact main-dispatch SHA guard or the reviewed-HEAD verification did not pass. No installed launch, capture, or success is claimed."
+            elif [ "$SMOKE_OUTCOME" = "success" ]; then
+              echo "- Observed: DMG install into a throwaway Applications root, zero-argument regular launch, and the same installed digest and exact-PID frontmost window around two window-only captures. The launch profile configured network-inbound/outbound denial; live controls observed permission-denied IPv4 and IPv6 outbound loopback connects. No upload."
             else
-              echo "- Attempted and observed: DMG install into a throwaway Applications root, zero-argument launch of the installed regular app, exact-PID frontmost main window proven around two window-only captures, all IPv4/IPv6 network denied by the launch sandbox, and no upload."
+              echo "- Not proven: the guard and HEAD verification passed, but the installed ordinary-window smoke did not pass or did not run. No installed launch, capture, or success is claimed."
             fi
-            echo "- The test-only interaction/rendered-model/OCR trial is disabled: \`sandbox-exec\` accepts only \`localhost\` or \`*\` for network allowances, so an exact IPv4-only loopback allowance cannot be proven. No synthetic-input, rendered-model, OCR, native keyboard/mouse, or accessibility success is claimed."
+            echo "- The test-only interaction/rendered-model/OCR trial remains pending: the strict IPv4-only loopback boundary has not been demonstrated and is not relaxed. No synthetic-input, rendered-model, OCR, native keyboard/mouse, or accessibility success is claimed."
             echo "- Not attempted: any endpoint override, updater activation, two-version upgrade, rollback, signing, notarization, photo/log/installer upload, or publication."
             echo "- Windows installation/launch remains unproven and is not claimed."
             echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."

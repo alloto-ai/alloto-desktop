@@ -168,6 +168,12 @@ if (unset GITHUB_ACTIONS; bash "$script" --nonsense) >"$work/bad-arg.txt" 2>&1; 
   fail "the script accepted an unknown argument"
 fi
 grep -q 'unknown argument' "$work/bad-arg.txt" || fail "missing unknown-argument diagnostic"
+if (unset GITHUB_ACTIONS; bash "$script" --mode test-endpoint --screenshot "$work/disabled.png") \
+  >"$work/disabled-mode.txt" 2>&1; then
+  fail "the script accepted a test-only mode"
+fi
+grep -q -- '--mode must be probe or ordinary' "$work/disabled-mode.txt" ||
+  fail "the test-only mode did not stop at argument parsing"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
 # installer, or network is real; the fixture app only writes the D0 marker.
@@ -392,6 +398,17 @@ grep -q 'not the frontmost' "$work/foreground-not-frontmost-foreground.log" ||
 grep -q "did not prove the installed PID's window" "$work/foreground-wrong-owner-foreground.log" ||
   fail "missing wrong-owner foreground diagnostic"
 
+# The capture binding must reject a changed install even for the same live PID/window.
+bound_digest=$(digest_file "$inside")
+bound_window="4242 $$ 760 420 foreground=true"
+FOREGROUND_LOOKUP="$work/fake-foreground" check_ordinary_capture_binding \
+  "$foreground_repo" "$$" "$inside" "$bound_digest" "$bound_window" || fail "valid capture binding failed"
+printf 'changed' >"$inside"
+if FOREGROUND_LOOKUP="$work/fake-foreground" check_ordinary_capture_binding \
+  "$foreground_repo" "$$" "$inside" "$bound_digest" "$bound_window"; then
+  fail "capture binding accepted a changed installed digest"
+fi
+
 # 10. Static workflow contract: manual, read-only, macOS-only, no publication.
 grep -qE '^on:$' "$workflow" || fail "workflow has no trigger block"
 grep -qE '^  workflow_dispatch:$' "$workflow" || fail "workflow is not workflow_dispatch"
@@ -462,8 +479,6 @@ if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
 fi
 grep -q 'prove_foreground_window' "$script" || fail "script does not prove the foreground main window"
 grep -q 'prove_sandbox_denies_all_loopback' "$script" || fail "script does not prove the regular-deny sandbox control"
-grep -q -- '--mode test-endpoint is disabled' "$script" ||
-  fail "script does not fail closed for the disabled interaction trial"
 if grep -q 'target/debug/alloto-desktop\|target/release/alloto-desktop' "$script"; then
   fail "script refers to a build-tree app binary"
 fi

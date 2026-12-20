@@ -293,75 +293,12 @@ impl CoreApi for OrdinaryCore {
     }
 }
 
-/// The single literal loopback port used by the test-only installed smoke.
-///
-/// The value is compiled in, not read from an argument, environment variable,
-/// or file. The smoke fixture must bind exactly this nonzero address; if it is
-/// unavailable the harness fails closed instead of reaching any other host.
-#[cfg(feature = "installed-smoke")]
-pub const INSTALLED_SMOKE_LOOPBACK_PORT: u16 = 47831;
-
-/// A deterministic install inventory for the test-only packaged window. It
-/// never reads this host, so the same two clients are shown on every runner.
-#[cfg(feature = "installed-smoke")]
-fn installed_smoke_detection() -> Detection {
-    let installed = ["claude-code", "codex"];
-    Detection {
-        rows: alloto_core::CLIENTS
-            .iter()
-            .map(|client| install::ClientInstall {
-                client_id: client.id.to_owned(),
-                scope: SCOPE_NATIVE.to_owned(),
-                installed: installed.contains(&client.id),
-            })
-            .collect(),
-        issues: Vec::new(),
-    }
-}
-
-/// The ordinary window's session in an explicit test-only packaged build.
-///
-/// It differs from [`ordinary_session`] only in where model validation may go
-/// and in the in-memory stores it uses:
-///
-/// * the model route is the compiled literal `127.0.0.1:<port>`; construction
-///   failure falls back to `Disabled`, never to Production,
-/// * credentials are an in-memory fake, so no native keychain is touched,
-/// * preferences are an in-memory fake, so no user directory is read,
-/// * install evidence is a fixed fixture, so the host is not probed.
-///
-/// A normal build cannot reach this function or the loopback endpoint.
-#[cfg(feature = "installed-smoke")]
-pub fn installed_smoke_session() -> UiSession {
-    let detection = installed_smoke_detection();
-    let core =
-        match OrdinaryCore::with_test_endpoint(detection.clone(), INSTALLED_SMOKE_LOOPBACK_PORT) {
-            Ok(core) => core,
-            Err(_) => OrdinaryCore::with_detection(detection),
-        };
-    UiSession::new(Box::new(core), detect_system_language())
-        .with_key_entry(Arc::new(
-            super::credentials::SyntheticCredentials::persistent(None),
-        ))
-        .with_preferences(Arc::new(super::preferences::SyntheticPreferences::default()))
-}
-
 /// Build the session the ordinary window starts on.
 pub fn ordinary_session() -> UiSession {
-    #[cfg(feature = "installed-smoke")]
-    {
-        // Test-only packaged build: one literal loopback endpoint, in-memory
-        // stores, no native clipboard, no real configuration, and no argument
-        // or environment override.
-        installed_smoke_session()
-    }
-    #[cfg(not(feature = "installed-smoke"))]
-    {
-        attach_platform_preferences(
-            UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
-                .with_key_entry(super::credentials::platform_credentials()),
-        )
-    }
+    attach_platform_preferences(
+        UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
+            .with_key_entry(super::credentials::platform_credentials()),
+    )
 }
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests. It
@@ -570,31 +507,6 @@ mod tests {
 
         assert_native_status_rows(&report, &[]);
         assert!(report.clients.iter().all(|status| !status.installed));
-    }
-
-    #[cfg(feature = "installed-smoke")]
-    #[test]
-    fn installed_smoke_session_is_synthetic_and_fails_closed() {
-        let session = installed_smoke_session();
-        assert_eq!(session.state.screen, crate::ui::model::Screen::Key);
-        assert!(session.state.key_state == KeyState::Missing);
-        assert!(
-            !session.state.simulated,
-            "the test-only build must not present the fake preview"
-        );
-        assert_eq!(
-            session.key_entry_availability(),
-            Some(crate::ui::credentials::CredentialAvailability::Persistent),
-            "the smoke session uses the in-memory credential fake"
-        );
-        assert_eq!(session.capabilities(), Capabilities::UNWIRED);
-        assert!(session.state.catalog.is_none());
-
-        // A zero or otherwise invalid fixture must be rejected instead of
-        // silently falling through to the production HTTPS route.
-        let detection = installed_smoke_detection();
-        assert!(OrdinaryCore::with_test_endpoint(detection, 0).is_err());
-        assert_ne!(INSTALLED_SMOKE_LOOPBACK_PORT, 0);
     }
 
     #[test]

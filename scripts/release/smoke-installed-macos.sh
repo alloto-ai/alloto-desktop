@@ -47,7 +47,6 @@ PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
 MOUNTED=0
 APP_PID=""
-FIXTURE_PID=""
 MOUNT_POINT=""
 
 usage() {
@@ -59,21 +58,19 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
-under an isolated HOME and an OS network sandbox, proves the exact PID's main
-window is frontmost before and after both window-only captures, and records the
-digest chain. Refuses to run outside a fresh GitHub-hosted arm64 macOS runner.
+with an isolated HOME, and records the digest chain. Refuses to run outside a
+fresh GitHub-hosted arm64 macOS runner.
 
 Modes:
   probe     Existing D0 behaviour: launch with the probe marker flags and
             require the PNG validator to accept the marker row.
   ordinary  Launch the regular installed app with zero arguments; prove the
-            foreground main window and capture it twice. The sandbox denies all
-            IPv4 and IPv6 network.
+            foreground main window and capture it twice. The sandbox is
+            configured to deny inbound and outbound network; live controls
+            verify outbound IPv4 and IPv6 loopback connect denials.
 
-The test-only interaction/rendered-model trial is deliberately disabled:
-sandbox-exec accepts only `localhost` or `*` for network allowances, so an exact
-IPv4-only loopback allow cannot be proven on this platform. Invoking that mode
-fails closed before any install or launch.
+The test-only interaction/rendered-model/OCR trial remains pending. The strict
+IPv4-only loopback boundary has not been demonstrated and is not relaxed.
 USAGE
 }
 
@@ -236,20 +233,14 @@ cleanup() {
     kill "$APP_PID" 2>/dev/null || true
     wait "$APP_PID" 2>/dev/null || true
   fi
-  if [ -n "$FIXTURE_PID" ] && kill -0 "$FIXTURE_PID" 2>/dev/null; then
-    kill "$FIXTURE_PID" 2>/dev/null || true
-    wait "$FIXTURE_PID" 2>/dev/null || true
-  fi
   if [ "$MOUNTED" -eq 1 ] && [ -n "$MOUNT_POINT" ]; then
     "$HDIUTIL" detach "$MOUNT_POINT" >/dev/null 2>&1 ||
       "$HDIUTIL" detach -force "$MOUNT_POINT" >/dev/null 2>&1 || true
   fi
 }
 
-# Write a sandbox profile that keeps the ordinary app offline: every inbound
-# and outbound IP connection is denied. File and window operations keep the
-# default policy so the app can read its own bundle and paint. No loopback
-# allowance is expressed: the platform cannot express an exact IPv4-only one.
+# Configure network denial without exceptions; file and window operations keep
+# the default policy so the app can read its bundle and paint.
 write_network_sandbox() {
   local profile=$1
   {
@@ -267,74 +258,56 @@ require_sandbox() {
     { echo "FAIL: sandbox-exec cannot run a trivial profile" >&2; return 1; }
 }
 
-# Deny-all proof for the regular launch. The same probe connects to IPv4 and
-# IPv6 loopback outside the sandbox, then is denied inside it. The profile is
-# not claimed active unless both outside positives and both inside permission
-# denials are observed.
+# Run the same connect probe against the same live listeners outside, inside,
+# and again outside the launch profile. Only the socket connect's errno counts.
 prove_sandbox_denies_all_loopback() {
-  local root=$1 profile=$2 control=${3:-47831}
-  local v4_pid v6_pid i
-  "$PYTHON" -B -c 'import socket,sys,time
-s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(2)
-print("control-listening",flush=True)
-time.sleep(60)' "$control" >"$root/control-v4.log" 2>&1 &
-  v4_pid=$!
-  "$PYTHON" -B -c 'import socket,sys,time
-s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(("::1",int(sys.argv[1]))); s.listen(2)
-print("control-listening",flush=True)
-time.sleep(60)' "$control" >"$root/control-v6.log" 2>&1 &
-  v6_pid=$!
-  for i in $(seq 1 10); do
-    grep -qx 'control-listening' "$root/control-v4.log" 2>/dev/null &&
-      grep -qx 'control-listening' "$root/control-v6.log" 2>/dev/null && break
-    sleep 1
-  done
-  if ! grep -qx 'control-listening' "$root/control-v4.log" 2>/dev/null ||
-    ! grep -qx 'control-listening' "$root/control-v6.log" 2>/dev/null; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: the IPv4/IPv6 regular-deny control listeners did not start on port $control" >&2
-    return 1
-  fi
-  if ! "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("v4-connected")' "$control" >"$root/control-v4-outside.log" 2>&1 ||
-    ! grep -qx 'v4-connected' "$root/control-v4-outside.log"; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: the IPv4 control was not reachable outside the sandbox" >&2
-    return 1
-  fi
-  if ! "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET6); s.settimeout(2); s.connect(("::1",int(sys.argv[1]))); print("v6-connected")' "$control" >"$root/control-v6-outside.log" 2>&1 ||
-    ! grep -qx 'v6-connected' "$root/control-v6-outside.log"; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: the IPv6 control was not reachable outside the sandbox" >&2
-    return 1
-  fi
-  if "$SANDBOX_EXEC" -f "$profile" "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("v4-connected")' "$control" >"$root/control-v4-inside.log" 2>&1; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: the regular-deny sandbox allowed IPv4 loopback port $control" >&2
-    return 1
-  fi
-  if "$SANDBOX_EXEC" -f "$profile" "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET6); s.settimeout(2); s.connect(("::1",int(sys.argv[1]))); print("v6-connected")' "$control" >"$root/control-v6-inside.log" 2>&1; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: the regular-deny sandbox allowed IPv6 loopback port $control" >&2
-    return 1
-  fi
-  if ! grep -qiE 'operation not permitted|permissionerror|denied' "$root/control-v4-inside.log" ||
-    ! grep -qiE 'operation not permitted|permissionerror|denied' "$root/control-v6-inside.log"; then
-    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
-    echo "FAIL: a regular-deny control failed for an unrelated reason" >&2
-    return 1
-  fi
-  kill "$v4_pid" "$v6_pid" 2>/dev/null || true
-  wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+  local root=$1 profile=$2
+  "$PYTHON" -I -B - "$SANDBOX_EXEC" "$profile" 2>"$root/network-control.err.log" <<'PY'
+import re
+import socket
+import subprocess
+import sys
+
+probe = """
+import errno
+import socket
+import sys
+
+for label, family, host, port in (
+    ('IPv4', socket.AF_INET, '127.0.0.1', sys.argv[1]),
+    ('IPv6', socket.AF_INET6, '::1', sys.argv[2]),
+):
+    with socket.socket(family, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        target = (host, int(port))
+        try:
+            conn.connect(target)
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES):
+                raise
+            print(f'{label}={errno.errorcode[exc.errno]}')
+        else:
+            print(f'{label}=connected')
+"""
+
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as v4, \
+     socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as v6:
+    v4.bind(('127.0.0.1', 0))
+    v6.bind(('::1', 0))
+    v4.listen(2)
+    v6.listen(2)
+    command = [sys.executable, '-I', '-B', '-c', probe,
+               str(v4.getsockname()[1]), str(v6.getsockname()[1])]
+    reachable = b'IPv4=connected\nIPv6=connected\n'
+    if subprocess.check_output(command, timeout=10) != reachable:
+        sys.exit('unsandboxed controls were not reachable before the denial check')
+    observed = subprocess.check_output([sys.argv[1], '-f', sys.argv[2], *command], timeout=10)
+    if not re.fullmatch(rb'IPv4=(EPERM|EACCES)\nIPv6=(EPERM|EACCES)\n', observed):
+        sys.exit('did not observe both permission-denied connect results')
+    if subprocess.check_output(command, timeout=10) != reachable:
+        sys.exit('unsandboxed controls were not reachable after the denial check')
+    print(' '.join(observed.decode('ascii').splitlines()))
+PY
 }
 
 lookup_foreground() {
@@ -382,6 +355,16 @@ wait_for_foreground_window() {
   return 1
 }
 
+check_ordinary_capture_binding() {
+  local repo_root=$1 pid=$2 installed_path=$3 installed_digest=$4 expected_window=$5
+  local actual_digest actual_window
+  kill -0 "$pid" 2>/dev/null || return 1
+  actual_digest=$(digest_file "$installed_path") || return 1
+  [ "$actual_digest" = "$installed_digest" ] || return 1
+  actual_window=$(prove_foreground_window "$repo_root" "$pid") || return 1
+  [ "$actual_window" = "$expected_window" ]
+}
+
 # The window-only capture must be a real, nonempty PNG. Reading its dimensions
 # also catches a truncated or mislabelled image before any summary is written.
 require_png_dimensions() {
@@ -400,8 +383,8 @@ require_png_dimensions() {
 }
 
 # The only hosted non-probe launch. It always uses the installed regular copy,
-# zero arguments, an isolated HOME, and a deny-all IP sandbox. Two window-only
-# captures are each surrounded by frontmost/main-window proofs.
+# zero arguments, an isolated HOME, and the network deny profile. Two
+# window-only captures are each surrounded by installed-digest/foreground proofs.
 run_ordinary_window() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
@@ -410,15 +393,18 @@ run_ordinary_window() {
   local out_log="$root/app.out.log" err_log="$root/app.err.log"
   local profile="$root/deny-network.sb"
   local after_screenshot="$root/after-window.png"
-  local fg_before fg_after_capture1 fg_before_capture2 fg_after_capture2
+  local fg_before network_observed
   local screenshot_bytes after_bytes screenshot_digest after_digest dimensions1 dimensions2
 
   require_sandbox || fail "the OS egress proof is unavailable"
   write_network_sandbox "$profile"
-  prove_sandbox_denies_all_loopback "$root" "$profile" 47831 ||
-    fail "the regular-deny sandbox control failed; no installed launch is claimed"
+  network_observed=$(prove_sandbox_denies_all_loopback "$root" "$profile") ||
+    fail "the regular-deny sandbox control failed; see $root/network-control.err.log (not printed); no installed launch is claimed"
+  echo "Observed outbound loopback connect denials: $network_observed (same controls reachable without sandbox before and after)"
+  [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
+    fail "the installed executable digest changed before launch"
 
-  echo "Launching the installed regular copy with zero arguments under isolated HOME roots and a deny-all IP sandbox"
+  echo "Launching the installed regular copy with zero arguments under isolated HOME roots and the network deny profile"
   (
     exec env \
       HOME="$home_root" \
@@ -436,24 +422,20 @@ run_ordinary_window() {
     fail "could not prove the installed app's main window is frontmost; diagnostics remain in $out_log and $err_log (not printed)"
   echo "Proven foreground main window: $fg_before"
 
+  check_ordinary_capture_binding "$repo_root" "$APP_PID" "$installed_path" "$installed_digest" "$fg_before" ||
+    fail "could not re-prove the installed digest and foreground window before capture 1"
   "$SCREENCAPTURE" -x "-l${fg_before%% *}" "$screenshot_path" ||
     fail "screencapture failed for the proven foreground window"
-  fg_after_capture1=$(prove_foreground_window "$repo_root" "$APP_PID") ||
-    fail "the foreground window could not be re-proven after capture 1"
-  [ "$fg_after_capture1" = "$fg_before" ] ||
-    fail "the foreground window changed identity around capture 1"
+  check_ordinary_capture_binding "$repo_root" "$APP_PID" "$installed_path" "$installed_digest" "$fg_before" ||
+    fail "could not re-prove the installed digest and foreground window after capture 1"
 
   sleep 1
-  fg_before_capture2=$(prove_foreground_window "$repo_root" "$APP_PID") ||
-    fail "the foreground window could not be re-proven before capture 2"
-  [ "$fg_before_capture2" = "$fg_before" ] ||
-    fail "the foreground window changed identity before capture 2"
+  check_ordinary_capture_binding "$repo_root" "$APP_PID" "$installed_path" "$installed_digest" "$fg_before" ||
+    fail "could not re-prove the installed digest and foreground window before capture 2"
   "$SCREENCAPTURE" -x "-l${fg_before%% *}" "$after_screenshot" ||
     fail "second screencapture failed for the proven foreground window"
-  fg_after_capture2=$(prove_foreground_window "$repo_root" "$APP_PID") ||
-    fail "the foreground window could not be re-proven after capture 2"
-  [ "$fg_after_capture2" = "$fg_before" ] ||
-    fail "the foreground window changed identity around capture 2"
+  check_ordinary_capture_binding "$repo_root" "$APP_PID" "$installed_path" "$installed_digest" "$fg_before" ||
+    fail "could not re-prove the installed digest and foreground window after capture 2"
 
   kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the captures completed"
   dimensions1=$(require_png_dimensions "$screenshot_path") ||
@@ -478,7 +460,8 @@ run_ordinary_window() {
       echo "### Installed ordinary-window smoke: regular"
       echo ""
       echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
-      echo "The OS sandbox denied all inbound and outbound IP connections; a reachable IPv4+IPv6 loopback control was denied under the same profile."
+      echo "Configured launch profile: deny network-inbound and network-outbound without exceptions."
+      echo "Observed with that profile: outbound loopback TCP connect denials (\`$network_observed\`); the same IPv4 and IPv6 listeners were reachable without the profile both before and after. Inbound and non-loopback traffic were not measured."
       echo ""
       echo "- package DMG: \`$(basename "$dmg")\`"
       echo "- DMG bytes: $dmg_bytes"
@@ -486,8 +469,8 @@ run_ordinary_window() {
       echo "- packaged app executable sha256: \`$packaged_digest\`"
       echo "- DMG-mounted executable sha256: \`$mounted_digest\`"
       echo "- installed app executable: \`$installed_path\`"
-      echo "- installed executable sha256: \`$installed_digest\`"
-      echo "- foreground main window: \`$fg_before\`; re-proven identical after capture 1, before capture 2, and after capture 2"
+      echo "- installed executable sha256: \`$installed_digest\`; matched before launch and before and after each capture"
+      echo "- foreground main window: \`$fg_before\`; same PID and window re-proven before and after each capture"
       echo "- capture 1: \`$(basename "$screenshot_path")\`, $dimensions1, $screenshot_bytes bytes, sha256 \`$screenshot_digest\` (retained on the disposable runner; not uploaded)"
       echo "- capture 2: \`$(basename "$after_screenshot")\`, $dimensions2, $after_bytes bytes, sha256 \`$after_digest\` (retained on the disposable runner; not uploaded)"
       echo "- capture scope: the proven foreground PID-owned window only; no full-desktop capture"
@@ -496,7 +479,7 @@ run_ordinary_window() {
       echo ""
       echo "#### Explicitly not claimed"
       echo ""
-      echo "- the test-only interaction/rendered-model/OCR trial is disabled: \`sandbox-exec\` accepts only \`localhost\` or \`*\` for network allowances, so an exact IPv4-only loopback allow cannot be proven on this platform"
+      echo "- the test-only interaction/rendered-model/OCR trial remains pending; the strict IPv4-only loopback boundary has not been demonstrated and is not relaxed"
       echo "- no synthetic GPUI input, rendered-model observation, OCR, native keyboard/mouse, or accessibility proof is claimed"
       echo "- no updater staging, promotion, activation, two-version upgrade, or rollback"
       echo "- no signing, notarization, Gatekeeper/quarantine trial, image upload, log upload, installer upload, or publication"
@@ -585,10 +568,6 @@ main() {
   done
   case "$mode" in
     probe | ordinary) ;;
-    test-endpoint)
-      echo "FAIL: --mode test-endpoint is disabled: sandbox-exec accepts only localhost or * for network allowances, so an exact IPv4-only loopback allow cannot be proven; no installed interaction is launched or claimed" >&2
-      return 2
-      ;;
     *) echo "FAIL: --mode must be probe or ordinary: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
