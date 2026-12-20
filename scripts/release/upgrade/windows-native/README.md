@@ -23,12 +23,10 @@
 ```text
 scripts/release/upgrade/windows-native/
   layout_contract.py      纯 Python 契约与裁决：Windows 路径语义、期望安装根/数据根、
-                          钉死打包工具摘要、重叠拒绝、synthetic 见证与观测裁决（可在任意宿主跑）
+                          试验专用的打包输入钉死表、草稿闸门、synthetic 见证与观测裁决
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
   tests/                  两者的离线回归和 workflow 静态契约
-scripts/release/nsis_plugin_pins.py
-                          打包前必须复核的 NSIS 插件 SHA-256 钉死表（当前故意未解析）
 .github/workflows/desktop-windows-native-install-layout.yml
                           只能手动触发、仅 windows-2022、只读权限、无上传/发布
 ```
@@ -68,15 +66,15 @@ NSIS 插件由 cargo-packager 在打包时下载，其中：
 - `NSIS-ApplicationID.zip`（提供 `ApplicationID.dll`）在 cargo-packager 0.11.8 里
   **完全没有摘要**。
 
-因此不存在从已钉死 crate 到两个插件 SHA-256 的可信链。`scripts/release/nsis_plugin_pins.py`
-把两个 SHA-256 都留为 `None`；窗口打包入口在打包前会失败关闭（`check-packaging-config.py`），
-不会构建、安装或运行未验证插件链的安装包。要解除草稿状态，必须另行复核并钉死两个插件的
-SHA-256，并在 cargo-packager 使用缓存前提供可验证的插件预置步骤；在那之前不要手动触发
-`desktop-windows-native-install-layout`，也不要把它当成可运行/已通过的试验。
+因此本试验在 `layout_contract.py` 将两个插件 SHA-256 留为 `None`。新 workflow 在打包前
+失败关闭，直接调用 `run_native_trial.py` 也在准备观测目录、写见证或运行安装器之前拒绝。
+即使仅补齐这两个摘要，闸门也不会放行：还需要另行复核并实现打包前的验证/预置步骤，证明
+实际安装包来自已验证的插件，而不是仅在事后看到缓存匹配。现有共享打包入口及 workflow 不受影响。
 
 ## 试验步骤（同一次全新 runner 内）
 
-1. 前置检查，全部必须为真，否则在写入前拒绝：
+1. 前置检查，全部必须为真：草稿闸门通过，crate 归档和 NSIS 模板摘要、原生缓存中的两个插件
+   摘要以及 cargo-packager 版本探测全部匹配后，才准备观测目录。安装前还要求：
    `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
    不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
    （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point
@@ -113,7 +111,7 @@ SHA-256，并在 cargo-packager 使用缓存前提供可验证的插件预置步
 - synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
 - 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
   打包工具产出的真实载荷；
-- 使用的 cargo-packager 版本、crate 归档摘要、NSIS 模板摘要都精确匹配本目录的钉死值。
+- 使用的 cargo-packager 版本、crate 归档摘要、NSIS 模板及插件摘要都精确匹配本目录的钉死值。
 
 **没有做、不能从绿结果推断：**
 
@@ -131,27 +129,12 @@ SHA-256，并在 cargo-packager 使用缓存前提供可验证的插件预置步
 
 ```sh
 python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
-python3 -B scripts/release/upgrade/windows-native/layout_contract.py --help
+python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 当前应拒绝（退出码 1）
 ```
 
-托管：手动触发 `desktop-windows-native-install-layout`。它只使用免费标准
-`windows-2022`，`contents: read`，无 secrets/environment/artifact 上传/发布；先跑离线
-测试和现有打包配置检查，再安装钉死 `cargo-packager`、运行现有
-`scripts/release/package-windows.ps1`，然后执行原生试验并独立裁决。所有证据只写 job
-summary 和 runner 临时目录。**注意：由于上面的 NSIS 插件链未钉死，打包入口目前会在
-打包前失败关闭；该 workflow 是草稿，不应运行。**
-
-在一次性 Windows VM/测试账户里手动复现：
-
-```powershell
-cargo install cargo-packager --version '=0.11.8' --locked
-pwsh -NoProfile -File scripts/release/package-windows.ps1
-$obs = Join-Path $env:TEMP 'alloto-windows-native\observation.json'
-python -B scripts/release/upgrade/windows-native/run_native_trial.py `
-  --target windows-x64 --observation $obs
-python -B scripts/release/upgrade/windows-native/layout_contract.py `
-  --observation $obs
-```
+**草稿期间不要手动触发 `desktop-windows-native-install-layout`，也不要用共享打包入口尝试
+手动复现。** 该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
+`windows-2022`、`contents: read`，无 secrets/environment/artifact 上传或发布。
 
 不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
 `/NS` 只抑制静默模式额外创建的桌面/开始菜单快捷方式；钉死模板的 GUI 分支仍会写

@@ -56,6 +56,13 @@ PINNED_TOOL_VERSION = "cargo-packager 0.11.8"
 PINNED_CRATE_SHA256 = "9aa0f5056c4191007702931dce47054c98fe78cbbebbaff8c7c39d5ebeed123d"
 # sha256 of src/package/nsis/installer.nsi inside that exact crate archive.
 PINNED_NSIS_TEMPLATE_SHA256 = "3ff5fde09ae24dfc031ab91f939b290f394e2c6d3549f2c43c37414716a47b7a"
+# Relative to the native LocalAppData/.cargo-packager cache. None is unreviewed.
+NSIS_PLUGIN_PINS: dict[str, str | None] = {
+    "NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll": None,
+    "NSIS/Plugins/x86-unicode/ApplicationID.dll": None,
+}
+# Matching cache files after packaging do not prove those bytes went into the installer.
+NSIS_PLUGIN_PROVISIONING_REVIEWED = False
 
 DATA_ROOT_PARTS = ("AllotoData", "desktop")
 WITNESS_FILENAME = "synthetic-witness.json"
@@ -95,7 +102,7 @@ PENDING = (
     "No real user profile, credential, production endpoint, or signed/published package is "
     "read or written; the witness is synthetic test data.",
     "The NSIS plugin chain (NSIS-ApplicationID.zip and nsis_tauri_utils.dll) has no reviewed "
-    "SHA-256 pin in this repository; the guarded packaging path refuses first, so this trial "
+    "SHA-256 pin in this repository; the trial's own preflight refuses, so this trial "
     "is a draft and must not be run until that chain is pinned and provisioned.",
 )
 
@@ -106,6 +113,47 @@ class ContractError(ValueError):
 
 def is_sha256(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def require_trial_ready() -> None:
+    unresolved = [path for path, pin in NSIS_PLUGIN_PINS.items() if not is_sha256(pin)]
+    if unresolved:
+        raise ContractError("no reviewed SHA-256 pin for NSIS plugin(s): " + ", ".join(unresolved))
+    if not NSIS_PLUGIN_PROVISIONING_REVIEWED:
+        raise ContractError("NSIS plugin provisioning and installer provenance are not reviewed")
+
+
+def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
+    errors = []
+    if packager.get("crate_archive_sha256") != PINNED_CRATE_SHA256:
+        errors.append(
+            "the cargo-packager 0.11.8 crate archive digest does not match the pinned "
+            f"{PINNED_CRATE_SHA256}"
+        )
+    if packager.get("template_sha256") != PINNED_NSIS_TEMPLATE_SHA256:
+        errors.append(
+            "the NSIS installer template digest does not match the pinned "
+            f"{PINNED_NSIS_TEMPLATE_SHA256}"
+        )
+    plugins = packager.get("nsis_plugin_sha256")
+    for path, pin in NSIS_PLUGIN_PINS.items():
+        if not is_sha256(pin):
+            errors.append(f"no reviewed SHA-256 pin for NSIS plugin {path}")
+        elif not isinstance(plugins, dict) or plugins.get(path) != pin:
+            errors.append(f"NSIS plugin {path} is missing or its digest does not match the pinned {pin}")
+    return errors
+
+
+def packager_probe_errors(probe: dict[str, Any]) -> list[str]:
+    errors = []
+    if probe.get("tool_version") != PINNED_TOOL_VERSION:
+        errors.append(
+            f"cargo-packager tool version is {probe.get('tool_version')!r}, "
+            f"expected exactly {PINNED_TOOL_VERSION!r}"
+        )
+    if probe.get("tool_probe_exit_code") != 0:
+        errors.append("the cargo-packager version probe did not exit 0")
+    return errors
 
 
 def _validate_component(part: str, label: str) -> None:
@@ -415,25 +463,9 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
             )
 
     packager = _mapping(obs.get("packager"), "observation.packager", errors)
-    crate_pin_matched = packager.get("crate_archive_sha256") == PINNED_CRATE_SHA256
-    template_pin_matched = packager.get("template_sha256") == PINNED_NSIS_TEMPLATE_SHA256
-    if packager.get("tool_version") != PINNED_TOOL_VERSION:
-        errors.append(
-            f"cargo-packager tool version is {packager.get('tool_version')!r}, "
-            f"expected exactly {PINNED_TOOL_VERSION!r}"
-        )
-    if packager.get("tool_probe_exit_code") != 0:
-        errors.append("the cargo-packager version probe did not exit 0")
-    if not crate_pin_matched:
-        errors.append(
-            "the cargo-packager 0.11.8 crate archive digest does not match the pinned "
-            f"{PINNED_CRATE_SHA256}"
-        )
-    if not template_pin_matched:
-        errors.append(
-            "the NSIS installer template digest does not match the pinned "
-            f"{PINNED_NSIS_TEMPLATE_SHA256}"
-        )
+    digest_errors = packager_digest_errors(packager)
+    errors.extend(digest_errors)
+    errors.extend(packager_probe_errors(packager))
 
     installer = _mapping(obs.get("installer"), "observation.installer", errors)
     try:
@@ -724,9 +756,9 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         facts.insert(0, f"native FOLDERID_LocalAppData: {known}")
     if executables_matched:
         facts.append(f"installed executable matched staged packaged binary: {staged_binary_sha256}")
-    if crate_pin_matched and template_pin_matched:
+    if not digest_errors:
         facts.append(
-            "pinned cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
+            "cargo-packager 0.11.8 crate, NSIS template and plugin digests matched the committed pins"
         )
     return errors, facts, notes
 
@@ -765,13 +797,25 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "never installs, launches, signs, uploads, or publishes."
         )
     )
-    parser.add_argument("--observation", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--observation", type=Path)
+    mode.add_argument("--check-trial-readiness", action="store_true", help="check the draft gate without running the trial")
     parser.add_argument("--github-summary", type=Path)
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.github_summary is not None and args.observation is None:
+        parser.error("--github-summary requires --observation")
+    return args
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    if args.check_trial_readiness:
+        try:
+            require_trial_ready()
+        except ContractError as exc:
+            print(f"REFUSED  Windows native trial is a draft: {exc}", file=sys.stderr)
+            return 1
+        return 0
     try:
         config = load_config()
     except ContractError as exc:

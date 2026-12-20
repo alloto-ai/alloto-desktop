@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -90,11 +92,18 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Draft status:", self.text)
         self.assertIn("NSIS-ApplicationID.zip", self.text)
         self.assertIn("/NS does not", self.text)
-        self.assertIn("Refuse an unpinned NSIS plugin chain", self.text)
-        source = (
-            NATIVE_DIR.parents[1] / "nsis_plugin_pins.py"
-        ).read_text(encoding="utf-8")
-        self.assertIn("NSIS_PLUGIN_PINS", source)
+        gate = "python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness"
+        self.assertLess(self.text.index(gate), self.text.index("- name: Install pinned cargo-packager"))
+        self.assertLess(self.text.index(gate), self.text.index("- name: Build the guarded Windows package"))
+        self.assertIn(gate + "\n          if ($LASTEXITCODE -ne 0) {\n            throw", self.text)
+        result = subprocess.run(
+            [sys.executable, "-B", str(CONTRACT), "--check-trial-readiness"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Windows native trial is a draft", result.stderr)
+        self.assertIn("ApplicationID.dll", result.stderr)
+        self.assertIn("nsis_tauri_utils.dll", result.stderr)
 
     def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")

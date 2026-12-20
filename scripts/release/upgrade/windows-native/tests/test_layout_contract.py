@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 NATIVE_DIR = TESTS_DIR.parent
@@ -30,6 +32,10 @@ INSTALLER_SHA = "1" * 64
 STAGED_SHA = "2" * 64
 WITNESS_SHA = "3" * 64
 WITNESS_BYTES = 173
+PLUGIN_DIGESTS = {
+    f"NSIS/Plugins/x86-unicode/{name}": hashlib.sha256(name.encode()).hexdigest()
+    for name in ("nsis_tauri_utils.dll", "ApplicationID.dll")
+}
 
 
 def observation_view(root: str) -> dict[str, object]:
@@ -116,6 +122,7 @@ def make_observation() -> dict[str, object]:
             "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
             "template_path": r"C:\Users\trial\.cargo\registry\src\index\cargo-packager-0.11.8\src\package\nsis\installer.nsi",
             "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+            "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
         },
         "installer": {
             "path": r"C:\repo\target\packager\windows-abc\out\alloto-desktop_0.1.0_x64-setup.exe",
@@ -223,6 +230,9 @@ class WindowsPathTests(unittest.TestCase):
 
 
 class VerdictTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
+
     def errors(self, mutate) -> tuple[list[str], list[str], list[str]]:
         observation = make_observation()
         mutate(observation)
@@ -384,6 +394,12 @@ class VerdictTests(unittest.TestCase):
 
         self.assert_rejected(mutate, "NSIS installer template digest")
 
+    def test_old_observation_without_plugin_digests_cannot_pass(self) -> None:
+        def mutate(observation):
+            del observation["packager"]["nsis_plugin_sha256"]
+
+        self.assert_rejected(mutate, "NSIS plugin NSIS/Plugins/x86-unicode/ApplicationID.dll")
+
     def test_mismatched_pin_is_not_reported_as_matched(self) -> None:
         def mutate(observation):
             observation["packager"]["template_sha256"] = "0" * 64  # type: ignore[index]
@@ -446,6 +462,7 @@ class VerdictTests(unittest.TestCase):
 
 class CliTests(unittest.TestCase):
     def test_cli_writes_summary_and_returns_zero_for_good_observation(self) -> None:
+        self.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
         with tempfile.TemporaryDirectory() as directory:
             observation = Path(directory) / "observation.json"
             observation.write_text(json.dumps(make_observation()), encoding="utf-8")

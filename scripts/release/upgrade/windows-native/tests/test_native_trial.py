@@ -21,6 +21,7 @@ if str(NATIVE_DIR) not in sys.path:
 
 import layout_contract as contract  # noqa: E402
 import run_native_trial as trial  # noqa: E402
+from test_layout_contract import PLUGIN_DIGESTS  # noqa: E402
 
 CONFIG = contract.load_config()
 REPO_ROOT = TESTS_DIR.parents[4]
@@ -30,6 +31,11 @@ DATA_ROOT = KNOWN + r"\AllotoData\desktop"
 CUSTOM_ROOT = r"D:\a\_temp\alloto-native-custom-install\Alloto"
 STAGED_SHA = "2" * 64
 INSTALLER_SHA = "1" * 64
+
+
+def enable_fixture_pins(test: unittest.TestCase) -> None:
+    test.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
+    test.enterContext(patch.object(contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True))
 
 
 def _key(raw: str) -> tuple[str, ...]:
@@ -107,6 +113,9 @@ class FakeBackend:
 
     def resolve_known_folder(self) -> str:
         return self.known
+
+    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
+        return dict(PLUGIN_DIGESTS)
 
     def env_local_appdata(self) -> str | None:
         return self.env
@@ -243,6 +252,25 @@ class FakeBackend:
         return self.clock
 
 
+class DraftTrialTests(unittest.TestCase):
+    def test_committed_pins_refuse_direct_trial_before_output_or_probe(self) -> None:
+        backend = FakeBackend()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"RUNNER_TEMP": directory}
+        ), patch.object(backend, "packager_probe", side_effect=AssertionError("tool ran")):
+            output = Path(directory) / "fresh" / "observation.json"
+            with self.assertRaisesRegex(trial.TrialRefused, r"NSIS plugin.*ApplicationID.dll"):
+                trial.run_trial(REPO_ROOT, "windows-x64", output, backend)
+            self.assertFalse(output.parent.exists())
+        self.assertIsNone(backend.witness_bytes)
+        self.assertEqual(backend.run_calls, [])
+
+    def test_resolved_pins_alone_do_not_enable_trial(self) -> None:
+        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS):
+            with self.assertRaisesRegex(contract.ContractError, "provisioning.*not reviewed"):
+                contract.require_trial_ready()
+
+
 class NativeTrialTests(unittest.TestCase):
     def setUp(self) -> None:
         environ = patch.dict(
@@ -250,6 +278,8 @@ class NativeTrialTests(unittest.TestCase):
         )
         environ.start()
         self.addCleanup(environ.stop)
+
+        enable_fixture_pins(self)
 
     def run_fake(self, backend: FakeBackend | None = None) -> tuple[dict, list[str], FakeBackend, Path]:
         backend = backend or FakeBackend()
@@ -279,6 +309,32 @@ class NativeTrialTests(unittest.TestCase):
         self.assertTrue(backend.sleeps[0] >= 1.0)
         verdict_errors, _facts, _notes = contract.evaluate(observation, CONFIG)
         self.assertEqual(verdict_errors, [])
+
+    def test_declared_input_mismatch_refuses_before_output_or_install(self) -> None:
+        backend = FakeBackend()
+        for method, field, value, diagnostic in (
+            ("packaging_inputs", "crate_archive_sha256", "f" * 64, "crate archive digest"),
+            ("packaging_inputs", "template_sha256", None, "NSIS installer template digest"),
+            ("packager_probe", "tool_version", "cargo-packager 0.11.9", "tool version"),
+            ("packager_probe", "tool_probe_exit_code", 1, "did not exit 0"),
+            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), "f" * 64, "NSIS plugin.*does not match"),
+            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), None, "NSIS plugin.*missing"),
+        ):
+            observed = {
+                "packaging_inputs": backend.packaging_inputs(REPO_ROOT, "windows-x64"),
+                "packager_probe": backend.packager_probe(),
+                "nsis_plugin_digests": backend.nsis_plugin_digests(KNOWN),
+            }[method]
+            observed[field] = value
+            with self.subTest(method=method, field=field), tempfile.TemporaryDirectory() as directory, patch.object(
+                backend, method, return_value=observed
+            ):
+                output = Path(directory) / "fresh" / "observation.json"
+                with self.assertRaisesRegex(trial.TrialRefused, diagnostic):
+                    trial.run_trial(REPO_ROOT, "windows-x64", output, backend)
+                self.assertFalse(output.parent.exists())
+                self.assertIsNone(backend.witness_bytes)
+                self.assertEqual(backend.run_calls, [])
 
     def test_preconditions_refuse_before_creating_or_installing(self) -> None:
         backend = FakeBackend(data_parent_exists=True)
@@ -443,6 +499,7 @@ class ObservationPathTests(unittest.TestCase):
     """The observation write must be confined, fresh and exclusive on refusal too."""
 
     def setUp(self) -> None:
+        enable_fixture_pins(self)
         self.temp_root = Path(tempfile.gettempdir())
         environ = patch.dict(os.environ, {"RUNNER_TEMP": str(self.temp_root)})
         environ.start()
@@ -498,6 +555,21 @@ class ObservationPathTests(unittest.TestCase):
 
 
 class PackagingInputTests(unittest.TestCase):
+    def test_reads_plugin_bytes_from_native_cache_and_refuses_missing_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            local_app_data = Path(directory).resolve()
+            cache = local_app_data / ".cargo-packager"
+            for relative in PLUGIN_DIGESTS:
+                plugin = cache / relative
+                plugin.parent.mkdir(parents=True, exist_ok=True)
+                plugin.write_bytes(plugin.name.encode())
+            backend = trial.WindowsBackend(cargo_home=local_app_data / "unused")
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data / "wrong")}):
+                self.assertEqual(backend.nsis_plugin_digests(str(local_app_data)), PLUGIN_DIGESTS)
+            (cache / "NSIS/Plugins/x86-unicode/ApplicationID.dll").unlink()
+            with self.assertRaisesRegex(trial.TrialRefused, "ApplicationID.dll"):
+                backend.nsis_plugin_digests(str(local_app_data))
+
     def test_locate_inputs_from_a_fresh_attempt_and_cargo_registry(self) -> None:
         directory = tempfile.mkdtemp(prefix="alloto-native-inputs-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)

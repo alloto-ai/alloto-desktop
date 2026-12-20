@@ -392,30 +392,6 @@ class RunnerTests(unittest.TestCase):
                 CHECKER_MODULE.require_absent_cache(cache)
             self.assertEqual(sentinel.read_text(), "preexisting")
 
-    def test_windows_packaging_refuses_until_nsis_plugins_are_pinned(self) -> None:
-        pins = CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_RELATIVE_PATHS
-        with patch.dict(CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_PINS, {p: None for p in pins}):
-            with self.assertRaisesRegex(ValueError, "NSIS plugin"):
-                CHECKER_MODULE.require_reviewed_nsis_plugins()
-
-    def test_reviewed_nsis_plugin_pins_pass_the_pre_packaging_gate(self) -> None:
-        pins = {
-            path: "a" * 64
-            for path in CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_RELATIVE_PATHS
-        }
-        with patch.dict(CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_PINS, pins):
-            CHECKER_MODULE.require_reviewed_nsis_plugins()
-
-    def test_nsis_plugin_digest_mismatch_is_rejected(self) -> None:
-        paths = CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_RELATIVE_PATHS
-        pins = {path: "a" * 64 for path in paths}
-        with patch.dict(CHECKER_MODULE.nsis_plugin_pins.NSIS_PLUGIN_PINS, pins):
-            errors = CHECKER_MODULE.nsis_plugin_pins.digest_errors(
-                {path: "b" * 64 for path in paths}
-            )
-        self.assertEqual(len(errors), len(paths))
-        self.assertTrue(all("does not match" in error for error in errors))
-
 class ToolingTextTests(unittest.TestCase):
     def test_no_keygen_or_signing_helper_ships_in_this_slice(self):
         for path in (REPO_ROOT / "scripts" / "release").rglob("*"):

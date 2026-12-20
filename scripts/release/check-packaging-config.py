@@ -10,9 +10,6 @@ make the prototype unsafe or surprising:
 * output/binary paths outside the fresh packaging attempt,
 * a macOS minimum other than 12.0, or a non-`app`+`dmg` format set,
 * a non-per-user NSIS installer, or a non-`nsis` Windows format set,
-* a Windows package while any NSIS plugin SHA-256 digest is unpinned (the
-  pinned cargo-packager 0.11.8 downloads NSIS-ApplicationID.zip without a
-  digest, so packaging fails closed until a trusted plugin chain exists),
 * signing/notarization/hook/icon/resource settings in the prototype,
 * obviously secret-looking keys or values.
 
@@ -53,12 +50,6 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).absolute().parents[2]
-RELEASE_DIR = Path(__file__).absolute().parent
-if str(RELEASE_DIR) not in sys.path:
-    sys.path.insert(0, str(RELEASE_DIR))
-
-import nsis_plugin_pins  # noqa: E402  (sibling release pin table)
-
 WORKSPACE_MANIFEST = REPO_ROOT / "Cargo.toml"
 CONFIGS = {
     "macos": REPO_ROOT / "packaging" / "macos" / "Packager.toml",
@@ -592,24 +583,6 @@ def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path
     return config, out, exe
 
 
-def require_reviewed_nsis_plugins() -> None:
-    """Fail closed before packaging while any NSIS plugin digest is unpinned.
-
-    cargo-packager 0.11.8 downloads ``NSIS-ApplicationID.zip`` with no digest,
-    so the tool cache cannot be trusted until a reviewed SHA-256 pin and a
-    provisioning step exist. Refusing here keeps the trial a draft; it never
-    builds or installs an installer whose plugin chain is unverified.
-    """
-    unresolved = nsis_plugin_pins.unresolved_pins()
-    if unresolved:
-        raise ValueError(
-            "refusing to package: no reviewed NSIS plugin SHA-256 pin for "
-            + ", ".join(unresolved)
-            + "; cargo-packager 0.11.8 downloads NSIS-ApplicationID.zip without a "
-            "digest, so a trusted plugin chain is not available"
-        )
-
-
 def package(label: str) -> None:
     mac = label == "macos"
     if sys.platform != ("darwin" if mac else "win32"):
@@ -626,7 +599,6 @@ def package(label: str) -> None:
         target = "aarch64-apple-darwin" if machine == "arm64" else "x86_64-apple-darwin"
         arch = "aarch64" if machine == "arm64" else "x64"
     else:
-        require_reviewed_nsis_plugins()
         pwsh = executable("pwsh")
         windows_info = subprocess.check_output(
             [pwsh, "-NoProfile", "-NonInteractive", "-Command",

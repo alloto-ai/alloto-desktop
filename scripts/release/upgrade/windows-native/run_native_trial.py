@@ -10,6 +10,8 @@ synthetic witness digest, then emits the PASS/FAIL verdict.
 Safety rules enforced before any write:
 
 * only a native Windows process runs it (``sys.platform == "win32"``);
+* the trial must have a reviewed, provisioned NSIS plugin chain and its
+  declared inputs must match before either output or install is attempted;
 * the observation output is confined to a fresh, empty directory below the
   runner-owned temp root and is created exclusively; a caller-supplied path can
   never overwrite an existing file or follow a symlink/reparse point, including
@@ -347,6 +349,16 @@ class WindowsBackend:
             "template_sha256": sha256_file(templates[0]),
         }
 
+    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
+        cache = Path(local_app_data) / ".cargo-packager"
+        digests = {}
+        for relative in contract.NSIS_PLUGIN_PINS:
+            plugin = cache / relative
+            if self.redirected_component(str(plugin)) is not None or not plugin.is_file():
+                raise TrialRefused(f"NSIS plugin must be a regular, non-redirected file: {plugin}")
+            digests[relative] = sha256_file(plugin)
+        return digests
+
     def resolve_known_folder(
         self, folder_id: str = FOLDERID_LOCAL_APPDATA
     ) -> str:
@@ -614,18 +626,26 @@ def run_trial(
     """Perform the four silent installs and return (observation, runtime errors)."""
     if target not in TARGETS:
         raise TrialRefused(f"target must be one of {TARGETS}, got {target!r}")
-    observation_path = prepare_observation_path(Path(observation_path))
-    config = read_config(repo_root)
+    try:
+        contract.require_trial_ready()
+        config = read_config(repo_root)
+        known_raw = backend.resolve_known_folder()
+        known = contract.parse_windows_path(known_raw, "native FOLDERID_LocalAppData")
+        inputs = backend.packaging_inputs(repo_root, target)
+        plugin_digests = backend.nsis_plugin_digests(str(known))
+    except (contract.ContractError, OSError) as exc:
+        raise TrialRefused(str(exc)) from exc
+    digest_errors = contract.packager_digest_errors({**inputs, "nsis_plugin_sha256": plugin_digests})
+    if digest_errors:
+        raise TrialRefused("; ".join(digest_errors))
     probe = backend.packager_probe()
-    inputs = backend.packaging_inputs(repo_root, target)
-    known_raw = backend.resolve_known_folder()
+    probe_errors = contract.packager_probe_errors(probe)
+    if probe_errors:
+        raise TrialRefused("; ".join(probe_errors))
+
+    observation_path = prepare_observation_path(Path(observation_path))
     env_raw = backend.env_local_appdata()
     custom_raw = backend.custom_target()
-
-    try:
-        known = contract.parse_windows_path(known_raw, "native FOLDERID_LocalAppData")
-    except contract.ContractError as exc:
-        raise TrialRefused(str(exc)) from exc
     default_root, data_root = contract.derive_roots(known, config["productName"])
     data_parent = data_root.parent
     witness = contract.join_windows(data_root, WITNESS_FILENAME)
@@ -682,6 +702,7 @@ def run_trial(
             "crate_archive_sha256": inputs.get("crate_archive_sha256"),
             "template_path": inputs.get("template_path"),
             "template_sha256": inputs.get("template_sha256"),
+            "nsis_plugin_sha256": plugin_digests,
         },
         "installer": inputs.get("installer"),
         "known_folder": {"folder_id": FOLDERID_LOCAL_APPDATA, "path": known_raw},
