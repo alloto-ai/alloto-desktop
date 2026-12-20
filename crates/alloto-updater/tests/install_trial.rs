@@ -13,9 +13,9 @@ mod support;
 use std::fs;
 
 use alloto_updater::{
-    Arch, CatalogStateStore, CheckOutcome, Error, InstallTrial, LastAcceptedCatalog, MACOS_MINIMUM,
-    Os, Sha256Digest, StageOutcome, Target, TrialError, UpdateKey, UpdateTrust, VerifiedUpdate,
-    WINDOWS_MINIMUM, select_update, verify_catalog,
+    Arch, CatalogStateStore, CheckOutcome, Error, HandoffOutcome, InstallTrial,
+    LastAcceptedCatalog, MACOS_MINIMUM, Os, Sha256Digest, StageOutcome, Target, TrialError,
+    UpdateKey, UpdateTrust, VerifiedUpdate, WINDOWS_MINIMUM, select_update, verify_catalog,
 };
 use support::{
     TempRoot, artifact_signed_with, envelope, payload, release, signing_key, update_key, version,
@@ -585,18 +585,51 @@ fn only_verified_bytes_can_reach_the_staging_seam() {
     assert!(matches!(error, Error::ArtifactDigestMismatch), "{error:?}");
 
     let wrong_key = UpdateKey::from_bytes([0x11; 32]).expect("well-formed other key");
-    let error = VerifiedUpdate::new(plan, update.bytes().to_vec(), &wrong_key)
+    let error = VerifiedUpdate::new(plan.clone(), update.bytes().to_vec(), &wrong_key)
         .expect_err("another key must not verify");
     assert!(
         matches!(error, Error::ArtifactSignatureInvalid),
         "{error:?}"
     );
 
+    let none = VerifiedUpdate::from_outcome(CheckOutcome::UpToDate, &update_key())
+        .expect("no newer release is not an error");
     assert!(
-        VerifiedUpdate::from_outcome(CheckOutcome::NoUpdate, &update_key())
-            .expect("no update is not an error")
-            .is_none()
+        matches!(none, HandoffOutcome::UpToDate),
+        "a current install must not produce a handoff: {none:?}"
     );
+
+    let none = VerifiedUpdate::from_outcome(CheckOutcome::NoCompatibleRelease, &update_key())
+        .expect("no compatible release is not an error");
+    assert!(
+        matches!(none, HandoffOutcome::NoCompatibleRelease),
+        "an incompatible newer release must stay distinct: {none:?}"
+    );
+
+    let unavailable = VerifiedUpdate::from_outcome(
+        CheckOutcome::ArtifactUnavailable {
+            plan: Box::new(plan.clone()),
+        },
+        &update_key(),
+    )
+    .expect("a missing artifact is not an error");
+    match unavailable {
+        HandoffOutcome::ArtifactUnavailable { plan: missing } => {
+            assert_eq!(missing.version(), plan.version());
+            assert_eq!(missing.artifact(), plan.artifact());
+        }
+        other => panic!("a missing artifact must keep its plan, got {other:?}"),
+    }
+
+    let verified = VerifiedUpdate::from_outcome(
+        CheckOutcome::ArtifactReady {
+            plan: Box::new(plan.clone()),
+            bytes: update.bytes().to_vec(),
+        },
+        &update_key(),
+    )
+    .expect("verified bytes become a handoff");
+    assert!(matches!(verified, HandoffOutcome::Verified(_)));
 }
 
 #[test]
