@@ -1408,7 +1408,7 @@ mod tests {
     fn app_owned_user_bytes_restore_exactly_and_preserve_unrelated_fields() {
         let original = br#"{
   "inferenceGatewayApiKey": "opaque-wrapped",
-  "inferenceModels": [ "user-model" ],
+  "inferenceModels": [ "user-model-\uD83D\uDE00" ],
   "keep": 1
 }"#;
         let mut store = MemoryStore::new(original);
@@ -1428,10 +1428,12 @@ mod tests {
 
         let outcome = apply(&lease(), &mut store, &plain_catalog(&["claude-a"])).unwrap();
         assert_restored(&outcome);
-        assert!(
-            store.target.bytes
-                == b"{\n  \"inferenceGatewayApiKey\": \"opaque-wrapped\",\n  \"inferenceModels\": [ \"user-model\" ],\n  \"keep\": 2\n}"
-        );
+        let expected = br#"{
+  "inferenceGatewayApiKey": "opaque-wrapped",
+  "inferenceModels": [ "user-model-\uD83D\uDE00" ],
+  "keep": 2
+}"#;
+        assert!(store.target.bytes == expected);
         assert_eq!(store.stage_calls, 1);
         assert_eq!(store.cas_calls, 2);
         assert_eq!(store.backups.len(), 1);
@@ -1626,61 +1628,64 @@ mod tests {
     }
 
     #[test]
-    fn a_non_array_root_snapshot_is_not_provenance() {
-        let written = written(&["claude-a"]);
-        let receipt = Receipt {
-            id: TransactionId(201),
-            predecessor: None,
-            binding: binding(),
-            previous: FieldSnapshot::present(br#"{"user":true}"#.to_vec()),
-            written: written.clone(),
-        };
-        let profile = format!(
-            "{{\"inferenceModels\":{}}}",
-            String::from_utf8(written).unwrap()
-        );
-        let mut store = MemoryStore::new(profile.as_bytes());
-        store.backups = vec![receipt];
-        store.target.undo = UndoState::committed(TransactionId(201), Some(TransactionId(201)));
+    fn an_invalid_root_snapshot_is_not_provenance() {
+        for previous in [br#"{"user":true}"#.as_slice(), br#"["\uD800"]"#] {
+            let written = written(&["claude-a"]);
+            let receipt = Receipt {
+                id: TransactionId(201),
+                predecessor: None,
+                binding: binding(),
+                previous: FieldSnapshot::present(previous.to_vec()),
+                written: written.clone(),
+            };
+            let profile = format!(
+                "{{\"inferenceModels\":{}}}",
+                String::from_utf8(written).unwrap()
+            );
+            let mut store = MemoryStore::new(profile.as_bytes());
+            store.backups = vec![receipt];
+            store.target.undo = UndoState::committed(TransactionId(201), Some(TransactionId(201)));
 
-        let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
-        assert_no_change(&outcome);
-        assert_eq!(store.stage_calls, 0);
-        assert_eq!(store.cas_calls, 0);
-        assert!(store.target.bytes == profile.as_bytes());
+            let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
+            assert_eq!(store.cas_calls, 0, "restored invalid root snapshot");
+            assert_no_change(&outcome);
+            assert_eq!(store.stage_calls, 0);
+            assert!(store.target.bytes == profile.as_bytes());
+        }
     }
 
     #[test]
-    fn a_non_array_intermediate_written_value_is_not_provenance() {
-        let first_written = br#"{"not":"array"}"#.to_vec();
-        let live_written = written(&["claude-a"]);
-        let first = Receipt {
-            id: TransactionId(202),
-            predecessor: None,
-            binding: binding(),
-            previous: FieldSnapshot::absent(),
-            written: first_written.clone(),
-        };
-        let live = Receipt {
-            id: TransactionId(203),
-            predecessor: Some(TransactionId(202)),
-            binding: binding(),
-            previous: FieldSnapshot::present(first_written),
-            written: live_written.clone(),
-        };
-        let profile = format!(
-            "{{\"inferenceModels\":{}}}",
-            String::from_utf8(live_written).unwrap()
-        );
-        let mut store = MemoryStore::new(profile.as_bytes());
-        store.backups = vec![first, live];
-        store.target.undo = UndoState::committed(TransactionId(203), Some(TransactionId(203)));
+    fn an_invalid_intermediate_written_value_is_not_provenance() {
+        for first_written in [br#"{"not":"array"}"#.as_slice(), br#"[{"name":"\uDC00"}]"#] {
+            let live_written = written(&["claude-a"]);
+            let first = Receipt {
+                id: TransactionId(202),
+                predecessor: None,
+                binding: binding(),
+                previous: FieldSnapshot::absent(),
+                written: first_written.to_vec(),
+            };
+            let live = Receipt {
+                id: TransactionId(203),
+                predecessor: Some(TransactionId(202)),
+                binding: binding(),
+                previous: FieldSnapshot::present(first_written.to_vec()),
+                written: live_written.clone(),
+            };
+            let profile = format!(
+                "{{\"inferenceModels\":{}}}",
+                String::from_utf8(live_written).unwrap()
+            );
+            let mut store = MemoryStore::new(profile.as_bytes());
+            store.backups = vec![first, live];
+            store.target.undo = UndoState::committed(TransactionId(203), Some(TransactionId(203)));
 
-        let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
-        assert_no_change(&outcome);
-        assert_eq!(store.stage_calls, 0);
-        assert_eq!(store.cas_calls, 0);
-        assert!(store.target.bytes == profile.as_bytes());
+            let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
+            assert_eq!(store.cas_calls, 0, "invalid intermediate array");
+            assert_no_change(&outcome);
+            assert_eq!(store.stage_calls, 0);
+            assert!(store.target.bytes == profile.as_bytes());
+        }
     }
 
     #[test]

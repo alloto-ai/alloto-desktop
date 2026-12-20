@@ -332,7 +332,7 @@ pub(crate) fn validate_value(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Validate exactly one complete JSON array without decoding its strings.
+/// Validate exactly one complete JSON array that the editor can reread.
 ///
 /// A receipt recorded by this slice only ever writes the owned member's array
 /// value. Rejecting null, objects, scalars, and trailing bytes keeps a corrupt
@@ -348,7 +348,10 @@ pub(crate) fn validate_array(bytes: &[u8]) -> Result<(), Error> {
     if parser.position() != bytes.len() {
         return Err(Error::new(ErrorCode::InvalidJson));
     }
-    Ok(())
+    // Require the editor's decoding rules without reserializing the receipt.
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .map(|_| ())
+        .map_err(|_| Error::new(ErrorCode::InvalidJson))
 }
 
 struct Parser<'a> {
