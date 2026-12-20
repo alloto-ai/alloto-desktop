@@ -12,10 +12,10 @@
 //! * Exactly one `GET /v1/models` is made per call. Redirects are disabled,
 //!   ambient proxies are ignored, retries are not attempted, and only a 2xx
 //!   response with a JSON model array is accepted.
-//! * HTTP/1.1 framing is parsed by `ureq` 3 / `ureq-proto`. The status line
-//!   and response headers are capped at 64 KiB, chunk-size lines and chunked
-//!   framing are bounded by the library, and the decoded body is capped at
-//!   1 MiB. No framing parser lives in this module.
+//! * Hyper parses HTTP/1.1 with tracing compiled out. Total HTTP input is
+//!   capped at 2 MiB per connection, including response framing and trailers.
+//!   The response head and trailers each have a 64 KiB limit, and response
+//!   data is capped at 1 MiB.
 //! * Errors are fixed, redacted messages; they never contain the key, the
 //!   endpoint, transport text, or response bytes. A model id or display name
 //!   that contains the exact submitted key is rejected as credential

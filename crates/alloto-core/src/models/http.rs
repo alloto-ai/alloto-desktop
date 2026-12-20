@@ -5,29 +5,41 @@
 //! ambient proxies are ignored, and production always uses the immutable
 //! HTTPS literal.
 //!
-//! HTTP/1.1 framing is parsed and bounded by `ureq` 3 / `ureq-proto`, not by
-//! this module: the response-header budget is 64 KiB, chunk-size lines and
-//! chunked framing are bounded by the library, and the decoded body is read
-//! with an explicit 1 MiB limit. A body cap alone does not bound headers or
-//! chunk framing.
+//! Hyper parses HTTP/1.1 with tracing compiled out. The input limit sits
+//! between the socket (or TLS stream) and the parser, so it counts response
+//! bytes before HTTP decoding or buffering and includes all framing.
 
 use std::collections::HashSet;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, HOST, HeaderValue};
+use hyper::{Request, Uri};
+use hyper_util::rt::TokioIo;
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Bound the status line and all response headers. This is also the library's
-/// documented default; setting it explicitly keeps the budget part of this
-/// module's contract.
+/// Separate limits on the response head and chunked trailers.
 const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
-/// A model list is a few kilobytes. Anything larger is rejected without
-/// keeping the bytes, so a misbehaving endpoint cannot exhaust memory.
+/// Total HTTP input per connection (after TLS decryption, before HTTP parsing).
+const MAX_HTTP_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum response data, excluding HTTP framing.
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Fetch the model list for `key` from the fixed production endpoint.
@@ -44,52 +56,150 @@ pub fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Iss
 }
 
 fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
-    // Every request gets a fresh agent. The explicit `Proxy::None` disables
-    // ureq's environment proxy lookup; redirects and automatic status errors
-    // are also off so this function classifies every response itself.
-    let config = ureq::Agent::config_builder()
-        .https_only(endpoint.is_https())
-        .proxy(None)
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .timeout_global(Some(REQUEST_TIMEOUT))
-        .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
-        .build();
-    let agent = ureq::Agent::new_with_config(config);
+    fetch_with_input_limit(key, endpoint, MAX_HTTP_INPUT_BYTES)
+}
 
-    // The header value necessarily contains the key. Keep our copy in a
-    // zeroizing buffer so it is cleared when this function returns.
-    let authorization = Zeroizing::new(format!("Bearer {}", key.expose()));
-    let mut response = match agent
-        .get(&endpoint.models_url())
-        .header("Authorization", authorization.as_str())
-        .header("Accept", "application/json")
-        .call()
-    {
-        Ok(response) => response,
-        Err(ureq::Error::StatusCode(status)) => return Err(status_issue(status)),
-        // Never include the transport text: it can carry the endpoint, proxy
-        // details, or other host configuration.
-        Err(_) => return Err(unreachable()),
+fn fetch_with_input_limit(key: &ApiKey, endpoint: &Endpoint, limit: u64) -> Result<Catalog, Issue> {
+    // Keep this blocking API callable even from within an existing Tokio runtime.
+    let body = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || request_body(key, endpoint, limit))
+                .map_err(|_| unreachable())?
+                .join()
+                .map_err(|_| unreachable())?
+        })?
+    } else {
+        request_body(key, endpoint, limit)?
     };
-
-    // Status errors are disabled above and redirects are not followed, so a
-    // 3xx response arrives here as an ordinary response. Insist on 2xx.
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(status_issue(status));
-    }
-
-    let mut body = read_body(response.body_mut())?;
-    let parsed = parse_models(&body);
-    // The raw response may itself contain the submitted key.
-    body.zeroize();
-    let models = parsed?;
-    let models = reject_key_echo(models, key)?;
+    let parsed = parse_models(std::str::from_utf8(&body).map_err(|_| read_failed())?);
+    drop(body); // The raw response may itself contain the submitted key.
+    let models = reject_key_echo(parsed?, key)?;
     if models.is_empty() {
         return Err(Issue::code(ErrorCode::NoModels));
     }
     Ok(Catalog::new(models, endpoint.clone(), key))
+}
+
+fn request_body(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| unreachable())?;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(REQUEST_TIMEOUT, connect_and_request(key, endpoint, limit))
+            .await
+            .map_err(|_| unreachable())?
+    });
+    // DNS may still be in the OS resolver after the deadline. Don't wait for it.
+    runtime.shutdown_background();
+    result
+}
+
+async fn connect_and_request(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let uri: Uri = endpoint.models_url().parse().map_err(|_| unreachable())?;
+    let authority = uri.authority().ok_or_else(unreachable)?;
+    // Direct dialing: no proxy discovery, pool, redirect or HTTP retry layer.
+    let socket = TcpStream::connect((authority.host(), authority.port_u16().unwrap_or(443)))
+        .await
+        .map_err(|_| unreachable())?;
+    let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+    let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
+    authorization.set_sensitive(true);
+    let request = Request::get(uri.path())
+        .header(HOST, authority.as_str())
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
+        .header(CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|_| unreachable())?;
+
+    if !endpoint.is_https() {
+        #[cfg(any(test, feature = "test-endpoint"))]
+        return send_request(socket, request, limit).await;
+        #[cfg(not(any(test, feature = "test-endpoint")))]
+        return Err(unreachable());
+    }
+
+    #[allow(
+        deprecated,
+        reason = "Keep the existing Rustls ring provider without a process-wide default"
+    )]
+    let provider = ring::default_provider();
+    let tls = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| unreachable())?
+        .with_root_certificates(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth();
+    let server = ServerName::try_from(authority.host().to_owned()).map_err(|_| unreachable())?;
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(server, socket)
+        .await
+        .map_err(|_| unreachable())?;
+    send_request(stream, request, limit).await
+}
+
+/// Tokio enforces the byte limit; turn exhaustion into a read error instead
+/// of EOF so even a close-delimited response cannot be silently truncated.
+struct BoundedInput<R>(Take<R>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for BoundedInput<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.0.limit() == 0 && buf.remaining() != 0 {
+            return Poll::Ready(Err(io::Error::other("HTTP input limit reached")));
+        }
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: T,
+    request: Request<Empty<Bytes>>,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let (read, write) = tokio::io::split(stream);
+    let io = TokioIo::new(tokio::io::join(BoundedInput(read.take(limit)), write));
+    let (mut sender, connection) = http1::Builder::new()
+        .max_header_size(MAX_RESPONSE_HEADER_BYTES)
+        .handshake(io)
+        .await
+        .map_err(|_| unreachable())?;
+    tokio::spawn(connection);
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| unreachable())?;
+    if !response.status().is_success() {
+        return Err(status_issue(response.status().as_u16()));
+    }
+
+    let mut body = response.into_body();
+    // Read through the final frame (including trailers) before accepting any JSON.
+    let mut bytes = Zeroizing::new(Vec::new());
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|_| read_failed())?.into_data() {
+            if data.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(payload_too_large());
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
 }
 
 fn status_issue(status: u16) -> Issue {
@@ -116,26 +226,6 @@ fn unreachable() -> Issue {
         ErrorCode::Network,
         "The model list endpoint could not be reached.",
     )
-}
-
-fn read_body(body: &mut ureq::Body) -> Result<String, Issue> {
-    // Response bytes and transport text may mention the endpoint, a proxy, or
-    // an upstream header value. Reports get a fixed message instead. The
-    // limit is one byte over the accepted maximum so an exactly full response
-    // is still accepted.
-    let bytes = match body
-        .with_config()
-        .limit(MAX_RESPONSE_BYTES as u64 + 1)
-        .read_to_vec()
-    {
-        Ok(bytes) => bytes,
-        Err(ureq::Error::BodyExceedsLimit(_)) => return Err(payload_too_large()),
-        Err(_) => return Err(read_failed()),
-    };
-    if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(payload_too_large());
-    }
-    String::from_utf8(bytes).map_err(|_| read_failed())
 }
 
 fn payload_too_large() -> Issue {
@@ -277,10 +367,10 @@ mod loopback_tests {
     }
 
     fn chunked_response(body: &[u8]) -> Vec<u8> {
-        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Model-Count\r\nConnection: close\r\n\r\n".to_vec();
         response.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
         response.extend_from_slice(body);
-        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response.extend_from_slice(b"\r\n0\r\nX-Model-Count: 1\r\n\r\n");
         response
     }
 
@@ -442,10 +532,46 @@ mod loopback_tests {
 
     #[test]
     fn decodes_a_chunked_response_with_library_framing() {
-        let (port, _, handle) = serve(chunked_response(br#"{"data":[{"id":"m1"}]}"#));
-        let catalog = fetch(port).unwrap();
+        let response = chunked_response(br#"{"data":[{"id":"m1"}]}"#);
+        let limit = response.len() as u64;
+        let (port, _, handle) = serve(response);
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = fetch_with_input_limit(&key, &endpoint, limit).unwrap();
         handle.join().unwrap();
         assert_eq!(catalog.models()[0].id, "m1");
+    }
+
+    #[test]
+    fn total_input_budget_includes_the_end_of_trailers() {
+        let response = chunked_response(br#"{"data":[{"id":"m1"}]}"#);
+        let limit = response.len() as u64 - 1;
+        let (port, count, handle) = serve(response);
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let result = fetch_with_input_limit(&key, &endpoint, limit);
+        handle.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(error.message, "The model list response could not be read.");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exhausted_input_budget_is_not_a_connection_close() {
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[\"m1\"]";
+        let (port, _, handle) = serve(response.to_vec());
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let result = fetch_with_input_limit(&key, &endpoint, response.len() as u64);
+        handle.join().unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            Issue::new(
+                ErrorCode::Network,
+                "The model list response could not be read."
+            )
+        );
     }
 
     #[test]
