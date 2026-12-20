@@ -1,0 +1,67 @@
+# Round 4 A first slice: pinned hosted Rust toolchain preflight only.
+#
+# Input-free, manual-only.  The exact repository/ref/SHA guard runs in shell
+# before the pinned trusted checkout action; expressions are only passed
+# through env/an action input, never interpolated into shell source.  No
+# candidate, #17, sudo, new accounts, publish/deploy, dependency closure or
+# cleanup suite is used.  The script verifies the official archive from fixed
+# pins, installs it from those reviewed bytes with the official installer, and
+# compiles/runs a dependency-free example under native OS network denial.
+
+name: d1-toolchain-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d1-toolchain-preflight
+  cancel-in-progress: false
+
+jobs:
+  toolchain-preflight:
+    name: toolchain-preflight
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Validate exact dispatch
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$REPOSITORY" == "alloto-ai/alloto-desktop" ]]
+          [[ "$REF" == "refs/heads/main" ]]
+          [[ "$WORKFLOW_REF" == "alloto-ai/alloto-desktop/.github/workflows/d1-toolchain-preflight.yml@refs/heads/main" ]]
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+
+      - name: Check out the exact dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Bind checkout to dispatch SHA
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+
+      - name: Verify pinned toolchain and offline example
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec /usr/bin/python3 -B scripts/tests/d1_toolchain_preflight.py

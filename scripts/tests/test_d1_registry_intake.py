@@ -1,0 +1,1261 @@
+"""Synthetic tests for the Round 4 A2 immutable registry intake.
+
+These tests never fetch, download a real archive, build, run Cargo/Git, use
+sandbox-exec, create accounts, or execute candidate code.  They check the
+reviewed #42 pin, URL derivation, origin and redirect policy, proxy/auth/cookie
+absence, byte/hash bounds, launch refusal, report limits and the workflow
+contract with temporary synthetic paths only.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import http.client
+import io
+import json
+import os
+import re
+import ssl
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import urllib.request
+from email.message import Message
+from pathlib import Path
+from urllib.response import addinfourl
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+INVENTORY_MODULE_SHA256 = (
+    "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_pinned_file(path: Path, expected_sha256: str) -> bytes:
+    data = path.read_bytes()
+    actual = sha256_bytes(data)
+    assert actual == expected_sha256, f"pinned bytes changed: {path.name}"
+    return data
+
+
+def load_module(name: str, path: Path):
+    data = path.read_bytes()
+    code = compile(data, str(path), "exec")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__package__ = ""
+    sys.modules[name] = module
+    exec(code, module.__dict__)
+    return module
+
+
+# The ordinary tests must not import or execute #42 until its exact pinned
+# bytes have been checked.  The intake module repeats the same check before
+# loading it from those bytes.
+verify_pinned_file(HERE / "d1_dependency_inputs.py", INVENTORY_MODULE_SHA256)
+intake = load_module("d1_registry_intake", HERE / "d1_registry_intake.py")
+
+
+def synthetic_entry(index: int = 0) -> dict:
+    return {
+        "name": f"crate-{index:03d}",
+        "version": "1.0.0",
+        "kind": "registry",
+        "source": intake.inventory.REGISTRY_ORIGIN,
+        "checksum": f"{index:064x}",
+        "commit": None,
+        "dependencies": [],
+    }
+
+
+def synthetic_ledger(count: int = 638) -> dict:
+    return {
+        "schema": 1,
+        "lock_sha256": intake.REVIEWED_LOCK_SHA256,
+        "ledger_sha256": intake.REVIEWED_LEDGER_SHA256,
+        "origins": {
+            "registry": [intake.inventory.REGISTRY_ORIGIN],
+            "git": [
+                {
+                    "url": intake.inventory.GIT_ORIGIN_URL,
+                    "rev": intake.inventory.GIT_ORIGIN_REV,
+                }
+            ],
+            "workspace": [
+                {"name": name, "version": version}
+                for name, version in sorted(intake.inventory.WORKSPACE_PACKAGES)
+            ],
+        },
+        "counts": {"packages": 659, "registry": 638, "git": 18, "workspace": 3},
+        "packages": [synthetic_entry(index) for index in range(count)],
+    }
+
+
+GUARD_ENVIRON = {
+    "GITHUB_ACTIONS": "true",
+    "GITHUB_EVENT_NAME": "workflow_dispatch",
+    "GITHUB_REPOSITORY": "alloto-ai/alloto-desktop",
+    "GITHUB_REF": "refs/heads/main",
+    "GITHUB_WORKFLOW_REF": (
+        "alloto-ai/alloto-desktop/.github/workflows/"
+        "d1-registry-intake.yml@refs/heads/main"
+    ),
+    "GITHUB_WORKFLOW": "d1-registry-intake",
+    "GITHUB_SHA": "a" * 64,
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "RUNNER_OS": "macOS",
+    "RUNNER_ARCH": "ARM64",
+}
+
+
+class ReusePinTests(unittest.TestCase):
+    def test_reviewed_42_module_pin_matches(self):
+        verify_pinned_file(
+            HERE / "d1_dependency_inputs.py", intake.INVENTORY_MODULE_SHA256
+        )
+        self.assertEqual(intake.INVENTORY_MODULE_SHA256, INVENTORY_MODULE_SHA256)
+        self.assertEqual(
+            intake.inventory.REVIEWED_LOCK_SHA256, intake.REVIEWED_LOCK_SHA256
+        )
+        self.assertEqual(
+            intake.inventory.REVIEWED_LEDGER_SHA256, intake.REVIEWED_LEDGER_SHA256
+        )
+        self.assertEqual(
+            intake.inventory.REVIEWED_COUNTS, intake.REVIEWED_COUNTS
+        )
+
+    def test_baseline_is_the_pinned_ledger(self):
+        ledger = intake.verify_reviewed_baseline()
+        self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        self.assertEqual(
+            ledger["counts"],
+            {"packages": 659, "registry": 638, "git": 18, "workspace": 3},
+        )
+        registry = [
+            entry for entry in ledger["packages"] if entry["kind"] == "registry"
+        ]
+        self.assertEqual(len(registry), 638)
+        self.assertTrue(
+            all(
+                entry["source"] == intake.inventory.REGISTRY_ORIGIN
+                and re.fullmatch(r"[0-9a-f]{64}", entry["checksum"])
+                for entry in registry
+            )
+        )
+
+    def test_ordinary_tests_verify_42_bytes_before_exec(self):
+        text = (HERE / "test_d1_registry_intake.py").read_text(encoding="utf-8")
+        self.assertLess(
+            text.index("verify_pinned_file(HERE / \"d1_dependency_inputs.py\""),
+            text.index('intake = load_module("d1_registry_intake"'),
+        )
+        script = (HERE / "d1_registry_intake.py").read_text(encoding="utf-8")
+        self.assertLess(
+            script.index("def load_verified_module("),
+            script.index("inventory = load_verified_module("),
+        )
+        self.assertLess(
+            script.index("inventory = load_verified_module("),
+            script.index("def verify_baseline_pins("),
+        )
+
+
+class UrlTests(unittest.TestCase):
+    def test_registry_urls_are_exact_lower_case_fixed_origin(self):
+        artifacts = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        self.assertEqual(len(artifacts), 638)
+        self.assertEqual(
+            artifacts,
+            sorted(artifacts, key=lambda artifact: (artifact["name"], artifact["version"])),
+        )
+        self.assertEqual(len({(a["name"], a["version"]) for a in artifacts}), 638)
+        self.assertEqual(len({a["checksum"] for a in artifacts}), 638)
+        pattern = re.compile(
+            r"^https://static\.crates\.io/crates/"
+            r"[a-z0-9_-]+/[a-z0-9_-]+-[0-9a-z.+-]+\.crate$"
+        )
+        for artifact in artifacts:
+            self.assertRegex(artifact["url"], pattern)
+            self.assertEqual(artifact["url"], artifact["url"].lower())
+            self.assertEqual(
+                intake.require_approved_artifact_url(artifact["url"]),
+                artifact["url"],
+            )
+
+    def test_url_derivation_rejects_unscoped_or_unsafe_identities(self):
+        good = synthetic_entry()
+        for name in (
+            "Cfg-if",
+            "-cfg",
+            "cfg/if",
+            "cfg%2fif",
+            "cfg if",
+            ".",
+            "a" * 65,
+            "",
+        ):
+            with self.subTest(name=name):
+                entry = dict(good)
+                entry["name"] = name
+                with self.assertRaises(intake.PreflightError):
+                    intake.artifact_url(entry)
+        for version in (
+            "1.0",
+            "1.0.0/",
+            "1.0.0?x",
+            "1.0.0#x",
+            "1.0.0%2e",
+            "1.0.0..",
+            "1.0.0-",
+            "1.0.0+",
+            "1.0.0-RC1",
+            "1.0.0-alpha..1",
+            "",
+        ):
+            with self.subTest(version=version):
+                entry = dict(good)
+                entry["version"] = version
+                with self.assertRaises(intake.PreflightError):
+                    intake.artifact_url(entry)
+        for field, value in (
+            ("kind", "git"),
+            ("source", "registry+https://example.invalid/index"),
+        ):
+            with self.subTest(field=field):
+                entry = dict(good)
+                entry[field] = value
+                with self.assertRaises(intake.PreflightError):
+                    intake.artifact_url(entry)
+
+    def test_approved_url_rejects_non_https_origin_userinfo_port_query_fragment(self):
+        good = intake.artifact_url(synthetic_entry())
+        for url in (
+            good.replace("https://", "http://", 1),
+            good.replace("static.crates.io", "static.crates.io.evil", 1),
+            good.replace("static.crates.io", "static.crates.io:443", 1),
+            good.replace("static.crates.io", "user@static.crates.io", 1),
+            good + "?download=1",
+            good + "#fragment",
+            good.replace("crate-000", "Crate-000", 1),
+            good.replace(".crate", "%2ecrate", 1),
+            good.replace("/crates/", "/crates/../", 1),
+            good.replace("/", "\\", 1),
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(intake.PreflightError):
+                    intake.require_approved_artifact_url(url)
+
+    def test_planned_artifact_rejects_wrong_url_and_checksum(self):
+        artifact = intake.plan_registry_artifacts(
+            intake.verify_reviewed_baseline()
+        )[0]
+        mutated = dict(artifact)
+        mutated["url"] = "https://static.crates.io/crates/other/other-1.0.0.crate"
+        with self.assertRaises(intake.PreflightError):
+            intake.validate_artifact(mutated)
+        for checksum in ("A" * 64, "a" * 63, "", None):
+            with self.subTest(checksum=checksum):
+                mutated = dict(artifact)
+                mutated["checksum"] = checksum
+                with self.assertRaises(intake.PreflightError):
+                    intake.validate_artifact(mutated)
+
+    def test_plan_is_order_independent_and_rejects_duplicates_or_count(self):
+        ledger = synthetic_ledger()
+        artifacts = intake.plan_registry_artifacts(ledger)
+        digest = intake.artifacts_digest(artifacts)
+        reversed_ledger = dict(ledger)
+        reversed_ledger["packages"] = list(reversed(ledger["packages"]))
+        self.assertEqual(intake.plan_registry_artifacts(reversed_ledger), artifacts)
+        self.assertEqual(intake.artifacts_digest(artifacts), digest)
+
+        duplicate = synthetic_ledger()
+        duplicate["packages"] = [synthetic_entry(0)] * 638
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_registry_artifacts(duplicate)
+        short = synthetic_ledger(637)
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_registry_artifacts(short)
+
+
+class BaselineTests(unittest.TestCase):
+    def test_baseline_rejects_changed_lock_ledger_count_origin_or_class(self):
+        ledger = intake.verify_reviewed_baseline()
+        mutations = []
+        changed = copy.deepcopy(ledger)
+        changed["lock_sha256"] = "0" * 64
+        mutations.append(("lock", changed))
+        changed = copy.deepcopy(ledger)
+        changed["ledger_sha256"] = "0" * 64
+        mutations.append(("ledger", changed))
+        changed = copy.deepcopy(ledger)
+        changed["counts"]["registry"] = 637
+        mutations.append(("counts", changed))
+        changed = copy.deepcopy(ledger)
+        changed["origins"]["registry"] = ["registry+https://example.invalid/index"]
+        mutations.append(("origin", changed))
+        changed = copy.deepcopy(ledger)
+        changed["packages"][0]["kind"] = "candidate"
+        mutations.append(("class", changed))
+        changed = copy.deepcopy(ledger)
+        changed["packages"].pop()
+        mutations.append(("length", changed))
+        changed = copy.deepcopy(ledger)
+        changed["packages"][0]["checksum"] = "0" * 64
+        mutations.append(("body", changed))
+        for label, document in mutations:
+            with self.subTest(label=label):
+                with self.assertRaises(intake.PreflightError):
+                    intake.validate_baseline_ledger(document)
+
+    def test_baseline_pins_are_exact(self):
+        pins = intake.verify_baseline_pins()
+        self.assertEqual(pins["inventory_module_sha256"], INVENTORY_MODULE_SHA256)
+        self.assertEqual(pins["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(pins["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        self.assertEqual(pins["counts"], intake.REVIEWED_COUNTS)
+
+
+class LaunchTests(unittest.TestCase):
+    def validate(self, **overrides):
+        environ = dict(GUARD_ENVIRON)
+        environ.update(overrides.pop("environ", {}))
+        return intake.validate_launch(
+            environ,
+            system=overrides.pop("system", "Darwin"),
+            machine=overrides.pop("machine", "arm64"),
+            euid=overrides.pop("euid", 501),
+        )
+
+    def test_exact_official_main_only_hosted_launch_is_accepted(self):
+        provenance = self.validate()
+        self.assertEqual(provenance["github_sha"], "a" * 64)
+        self.assertEqual(provenance["workflow_ref"], intake.WORKFLOW_REF)
+        self.assertEqual(provenance["workflow"], "d1-registry-intake")
+        self.assertIsNone(provenance["candidate_sha"])
+        self.assertFalse(provenance["candidate_code_executed"])
+
+    def test_wrong_platform_arch_user_ref_repo_event_workflow_or_sha_is_refused(self):
+        for overrides in (
+            {"system": "Linux"},
+            {"machine": "x86_64"},
+            {"euid": 0},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(intake.PreflightError):
+                    self.validate(**overrides)
+        for key, value in (
+            ("GITHUB_EVENT_NAME", "push"),
+            ("GITHUB_REF", "refs/heads/feature"),
+            ("GITHUB_REPOSITORY", "other/repo"),
+            ("GITHUB_ACTIONS", "false"),
+            ("GITHUB_WORKFLOW_REF", "other/repo/workflow.yml@refs/heads/main"),
+            ("GITHUB_WORKFLOW", "other-workflow"),
+            ("GITHUB_SHA", "a" * 40),
+            ("GITHUB_SHA", "short"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "Linux"),
+            ("RUNNER_ARCH", "X64"),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(intake.PreflightError):
+                    self.validate(environ={key: value})
+
+
+class TlsTests(unittest.TestCase):
+    overrides = {
+        "SSL_CERT_FILE": "/nonexistent/ca.pem",
+        "SSL_CERT_DIR": "/nonexistent/certs",
+        "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
+    }
+
+    def test_fixed_tls_context_ignores_override_env_before_creation(self):
+        seen: dict[str, str | None] = {}
+        real_create = ssl.create_default_context
+
+        def create(*args, **kwargs):
+            seen.update(
+                {
+                    name: os.environ.get(name)
+                    for name in intake.TLS_ENVIRONMENT_OVERRIDES
+                }
+            )
+            return real_create(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.overrides, clear=False):
+            with mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=create
+            ):
+                context = intake.fixed_tls_context()
+            self.assertEqual(
+                {name: os.environ.get(name) for name in self.overrides},
+                self.overrides,
+            )
+        self.assertEqual(
+            seen,
+            {name: None for name in intake.TLS_ENVIRONMENT_OVERRIDES},
+        )
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(getattr(context, "keylog_filename", None))
+
+    def test_fixed_tls_context_fails_closed_without_weakening(self):
+        for error in (ssl.SSLError("boom"), OSError("boom"), ValueError("boom")):
+            with (
+                self.subTest(error=type(error).__name__),
+                mock.patch.object(
+                    intake.ssl, "create_default_context", side_effect=error
+                ),
+                self.assertRaisesRegex(intake.PreflightError, "refusing"),
+            ):
+                intake.fixed_tls_context()
+
+        real_create = ssl.create_default_context
+
+        def no_verify():
+            context = real_create()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            return context
+
+        with (
+            mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=no_verify
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "certificate verification"),
+        ):
+            intake.fixed_tls_context()
+
+        def no_hostname():
+            context = real_create()
+            context.check_hostname = False
+            return context
+
+        with (
+            mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=no_hostname
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "hostname verification"),
+        ):
+            intake.fixed_tls_context()
+
+    def test_downloader_uses_the_fixed_https_handler(self):
+        with mock.patch.dict(os.environ, self.overrides, clear=False):
+            opener = intake.build_downloader()
+        fixed = [
+            handler
+            for handler in opener.handlers
+            if isinstance(handler, intake.FixedHTTPSHandler)
+        ]
+        self.assertEqual(len(fixed), 1)
+        self.assertIsInstance(fixed[0], urllib.request.HTTPSHandler)
+        self.assertFalse(
+            any(
+                type(handler) is urllib.request.HTTPSHandler
+                for handler in opener.handlers
+            )
+        )
+        context = fixed[0]._context
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(getattr(context, "keylog_filename", None))
+
+
+class DownloadTests(unittest.TestCase):
+    payload = b"synthetic registry archive\n"
+
+    def response(
+        self,
+        url: str,
+        *,
+        location: str | None = None,
+        status: int = 200,
+        content_length=None,
+        payload: bytes | None = None,
+    ):
+        headers = Message()
+        if location is not None:
+            headers["Location"] = location
+        if content_length is not None:
+            if isinstance(content_length, (list, tuple)):
+                for value in content_length:
+                    headers.add_header("Content-Length", str(value))
+            else:
+                headers["Content-Length"] = str(content_length)
+        result = addinfourl(
+            io.BytesIO(self.payload if payload is None else payload),
+            headers,
+            url,
+            status if location is None else 302,
+        )
+        result.msg = "Found" if location is not None else "OK"
+        return result
+
+    def broken_response(self, url: str, error: Exception):
+        class BrokenFile:
+            def __init__(self):
+                self.closed = False
+
+            def read(self, *args):
+                raise error
+
+            def close(self):
+                self.closed = True
+
+        result = addinfourl(BrokenFile(), Message(), url, 200)
+        result.msg = "OK"
+        return result
+
+    def artifact(self, *, checksum: str | None = None):
+        entry = synthetic_entry(0)
+        return {
+            "name": entry["name"],
+            "version": entry["version"],
+            "checksum": sha256_bytes(self.payload) if checksum is None else checksum,
+            "url": intake.artifact_url(entry),
+        }
+
+    def test_unapproved_origin_is_rejected_before_transport(self):
+        artifact = self.artifact()
+        for url in (
+            "http://static.crates.io/crates/crate-000/crate-000-1.0.0.crate",
+            "https://unapproved.invalid/crates/crate-000/crate-000-1.0.0.crate",
+            artifact["url"].replace("crate-000", "Crate-000", 1),
+        ):
+            with (
+                self.subTest(url=url),
+                mock.patch.object(
+                    urllib.request.AbstractHTTPHandler,
+                    "do_open",
+                    side_effect=AssertionError("unapproved request"),
+                ),
+                self.assertRaises(intake.PreflightError),
+            ):
+                mutated = dict(artifact)
+                mutated["url"] = url
+                intake.download_registry_artifact(
+                    artifact=mutated,
+                    opener=intake.build_downloader(),
+                    max_bytes=1024,
+                )
+
+    def test_redirect_is_not_followed(self):
+        artifact = self.artifact()
+        opened: list[str] = []
+
+        def transport(_, request, **kwargs):
+            opened.append(request.full_url)
+            return self.response(
+                request.full_url, location="https://unapproved.invalid/archive"
+            )
+
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler, "do_open", side_effect=transport
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "download"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact,
+                opener=intake.build_downloader(),
+                max_bytes=1024,
+            )
+        self.assertEqual(opened, [artifact["url"]])
+
+    def test_checksum_bytes_empty_status_and_response_url_bounds(self):
+        for checksum, limit, error in (
+            (sha256_bytes(self.payload), len(self.payload), None),
+            ("0" * 64, len(self.payload), "checksum"),
+            (sha256_bytes(self.payload), len(self.payload) - 1, "exceeded"),
+        ):
+            with self.subTest(error=error):
+                artifact = self.artifact(checksum=checksum)
+                with mock.patch.object(
+                    urllib.request.AbstractHTTPHandler,
+                    "do_open",
+                    side_effect=lambda _, request, **kwargs: self.response(
+                        request.full_url
+                    ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(intake.PreflightError, error):
+                            intake.download_registry_artifact(
+                                artifact=artifact,
+                                opener=intake.build_downloader(),
+                                max_bytes=limit,
+                            )
+                    else:
+                        info = intake.download_registry_artifact(
+                            artifact=artifact,
+                            opener=intake.build_downloader(),
+                            max_bytes=limit,
+                        )
+                        self.assertEqual(info["sha256"], checksum)
+                        self.assertEqual(info["bytes"], len(self.payload))
+                        self.assertEqual(info["url"], artifact["url"])
+        artifact = self.artifact()
+        empty = dict(artifact)
+        empty["checksum"] = sha256_bytes(b"")
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, payload=b""
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "empty"),
+        ):
+            intake.download_registry_artifact(
+                artifact=empty, opener=intake.build_downloader(), max_bytes=1024
+            )
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    "https://static.crates.io/crates/other/other-1.0.0.crate"
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "response URL"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact, opener=intake.build_downloader(), max_bytes=1024
+            )
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, status=206
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "status"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact, opener=intake.build_downloader(), max_bytes=1024
+            )
+
+    def test_content_length_shortfall_and_framing_errors_fail_bounded(self):
+        artifact = self.artifact()
+        matching = len(self.payload)
+        for content_length, error in (
+            (matching, None),
+            (matching + 5, "truncated"),
+            ("not-a-number", "invalid Content-Length"),
+            ([str(matching), str(matching)], "multiple Content-Length"),
+        ):
+            with self.subTest(content_length=content_length):
+                with mock.patch.object(
+                    urllib.request.AbstractHTTPHandler,
+                    "do_open",
+                    side_effect=lambda _, request, **kwargs: self.response(
+                        request.full_url, content_length=content_length
+                    ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(
+                            intake.PreflightError,
+                            f"{error}.*crate-000 1\\.0\\.0",
+                        ):
+                            intake.download_registry_artifact(
+                                artifact=artifact,
+                                opener=intake.build_downloader(),
+                                max_bytes=1024,
+                            )
+                    else:
+                        info = intake.download_registry_artifact(
+                            artifact=artifact,
+                            opener=intake.build_downloader(),
+                            max_bytes=1024,
+                        )
+                        self.assertEqual(info["bytes"], matching)
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, content_length=2048
+                ),
+            ),
+            self.assertRaisesRegex(
+                intake.PreflightError,
+                "exceeded its byte bound.*crate-000 1\\.0\\.0",
+            ),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact,
+                opener=intake.build_downloader(),
+                max_bytes=1024,
+            )
+        for error, expected in (
+            (
+                http.client.IncompleteRead(b"partial", matching),
+                "HTTP framing error.*crate-000 1\\.0\\.0.*IncompleteRead",
+            ),
+            (
+                http.client.BadStatusLine("bad"),
+                "HTTP framing error.*crate-000 1\\.0\\.0.*BadStatusLine",
+            ),
+            (
+                ConnectionResetError(54, "reset"),
+                "could not download registry archive.*crate-000 1\\.0\\.0.*ConnectionResetError",
+            ),
+        ):
+            with (
+                self.subTest(error=type(error).__name__),
+                mock.patch.object(
+                    urllib.request.AbstractHTTPHandler,
+                    "do_open",
+                    side_effect=lambda _, request, error=error, **kwargs: self.broken_response(
+                        request.full_url, error
+                    ),
+                ),
+                self.assertRaisesRegex(intake.PreflightError, expected),
+            ):
+                intake.download_registry_artifact(
+                    artifact=artifact,
+                    opener=intake.build_downloader(),
+                    max_bytes=1024,
+                )
+
+    def test_opener_has_no_ambient_proxy_or_credential_handler(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "HTTP_PROXY": "http://proxy.invalid:8080",
+                "HTTPS_PROXY": "http://proxy.invalid:8080",
+                "ALL_PROXY": "http://proxy.invalid:8080",
+                "SSL_CERT_FILE": "/nonexistent/ca.pem",
+                "SSL_CERT_DIR": "/nonexistent/certs",
+                "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
+            },
+        ):
+            opener = intake.build_downloader()
+        proxies = [
+            handler
+            for handler in opener.handlers
+            if isinstance(handler, urllib.request.ProxyHandler)
+        ]
+        self.assertTrue(all(handler.proxies == {} for handler in proxies))
+        for handler_type in (
+            urllib.request.HTTPBasicAuthHandler,
+            urllib.request.HTTPDigestAuthHandler,
+            urllib.request.ProxyBasicAuthHandler,
+            urllib.request.ProxyDigestAuthHandler,
+            urllib.request.HTTPCookieProcessor,
+        ):
+            self.assertFalse(
+                any(isinstance(handler, handler_type) for handler in opener.handlers)
+            )
+
+    def test_request_carries_only_the_fixed_user_agent(self):
+        artifact = self.artifact()
+        seen: dict[str, str] = {}
+        seen_urls: list[str] = []
+
+        def transport(_, request, **kwargs):
+            seen_urls.append(request.full_url)
+            seen.update(
+                {key.lower(): value for key, value in request.header_items()}
+            )
+            return self.response(request.full_url)
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "HTTP_PROXY": "http://proxy.invalid:8080",
+                    "HTTPS_PROXY": "http://proxy.invalid:8080",
+                    "ALL_PROXY": "http://proxy.invalid:8080",
+                    "SSL_CERT_FILE": "/nonexistent/ca.pem",
+                    "SSL_CERT_DIR": "/nonexistent/certs",
+                    "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
+                },
+            ),
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler, "do_open", side_effect=transport
+            ),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact,
+                opener=intake.build_downloader(),
+                max_bytes=1024,
+            )
+        # urllib adds the mandatory Host header; no credential, cookie, proxy
+        # or content header is present, and the request never uses the env proxy.
+        self.assertEqual(seen_urls, [artifact["url"]])
+        self.assertEqual(
+            seen,
+            {"host": "static.crates.io", "user-agent": intake.USER_AGENT},
+        )
+
+
+class RunIntakeTests(unittest.TestCase):
+    def test_run_intake_hashes_in_memory_without_network_or_cleanup(self):
+        downloaded: list[str] = []
+
+        def fake_download(*, artifact, opener, max_bytes):
+            downloaded.append(artifact["name"])
+            return {
+                "name": artifact["name"],
+                "version": artifact["version"],
+                "url": artifact["url"],
+                "sha256": artifact["checksum"],
+                "bytes": 10,
+            }
+
+        report = intake.new_report()
+        with (
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+            mock.patch.object(urllib.request, "build_opener") as opener,
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch("shutil.rmtree") as rmtree,
+        ):
+            intake.run_intake(report)
+        opener.assert_not_called()
+        mkdtemp.assert_not_called()
+        rmtree.assert_not_called()
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["stage"], "complete")
+        self.assertEqual(report["failure"], {})
+        self.assertEqual(report["registry"]["count"], 638)
+        self.assertEqual(report["registry"]["bytes"], 6380)
+        self.assertFalse(report["registry"]["retained"])
+        self.assertEqual(len(downloaded), 638)
+        self.assertTrue(report["checks"]["checksums_verified"])
+        self.assertTrue(report["checks"]["archives_hashed_in_memory"])
+        self.assertFalse(report["checks"].get("archives_discarded", False))
+
+    def test_run_intake_fails_closed_on_total_bound_with_current_identity(self):
+        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+
+        def fake_download(*, artifact, opener, max_bytes):
+            return {
+                "name": artifact["name"],
+                "version": artifact["version"],
+                "url": artifact["url"],
+                "sha256": artifact["checksum"],
+                "bytes": 11,
+            }
+
+        report = intake.new_report()
+        with (
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+            mock.patch.object(intake, "MAX_TOTAL_BYTES", 10),
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch("shutil.rmtree") as rmtree,
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "total byte bound"):
+                intake.run_intake(report)
+        mkdtemp.assert_not_called()
+        rmtree.assert_not_called()
+        self.assertEqual(report["registry"]["verified"], 1)
+        self.assertEqual(
+            report["registry"]["current"]["name"], planned[1]["name"]
+        )
+        self.assertEqual(
+            report["registry"]["current"]["version"], planned[1]["version"]
+        )
+
+    def test_main_reports_framing_failure_with_identity_and_verified_count(self):
+        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        calls = {"count": 0}
+
+        def fake_download(*, artifact, opener, max_bytes):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return {
+                    "name": artifact["name"],
+                    "version": artifact["version"],
+                    "url": artifact["url"],
+                    "sha256": artifact["checksum"],
+                    "bytes": 10,
+                }
+            raise http.client.IncompleteRead(b"partial", 100)
+
+        out = io.StringIO()
+        with (
+            mock.patch("sys.stdout", out),
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+            mock.patch.object(urllib.request, "build_opener") as opener,
+        ):
+            code = intake.main(
+                [],
+                system="Darwin",
+                machine="arm64",
+                euid=501,
+                environ=dict(GUARD_ENVIRON),
+            )
+        opener.assert_not_called()
+        self.assertEqual(code, intake.EXIT_FAILED)
+        text = out.getvalue()
+        self.assertNotIn("Traceback", text)
+        document = json.loads(text)
+        self.assertEqual(document["status"], "failed")
+        self.assertEqual(document["stage"], "download")
+        self.assertIsNotNone(document["finished_at"])
+        self.assertEqual(document["failure"]["error"], "IncompleteRead")
+        self.assertEqual(
+            document["failure"]["artifact"],
+            {"name": planned[1]["name"], "version": planned[1]["version"]},
+        )
+        self.assertEqual(document["failure"]["verified"], 1)
+        self.assertEqual(document["failure"]["count"], 638)
+        self.assertIn(planned[1]["name"], document["reason"])
+        self.assertIn(planned[1]["version"], document["reason"])
+        self.assertIn("verified 1 of 638", document["reason"])
+
+
+class RefusalTests(unittest.TestCase):
+    def test_closed_launch_refuses_without_file_or_network_work(self):
+        out = io.StringIO()
+        with (
+            mock.patch("sys.stdout", out),
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch.object(urllib.request, "build_opener") as download,
+            mock.patch.object(
+                intake.inventory, "derive_reviewed_ledger"
+            ) as derive,
+        ):
+            code = intake.main(
+                [], system="Linux", machine="x86_64", euid=0, environ={}
+            )
+        self.assertEqual(code, intake.EXIT_FAILED)
+        mkdtemp.assert_not_called()
+        download.assert_not_called()
+        derive.assert_not_called()
+        document = json.loads(out.getvalue())
+        self.assertEqual(document["status"], "failed")
+        self.assertEqual(document["stage"], "launch")
+        self.assertIn("macOS-only", document["reason"])
+
+    def test_arguments_are_refused_without_file_or_network_work(self):
+        out = io.StringIO()
+        with (
+            mock.patch("sys.stdout", out),
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch.object(urllib.request, "build_opener") as download,
+            mock.patch.object(
+                intake.inventory, "derive_reviewed_ledger"
+            ) as derive,
+        ):
+            code = intake.main(
+                ["--url", "https://static.crates.io/x"],
+                system="Darwin",
+                machine="arm64",
+                euid=501,
+                environ=dict(GUARD_ENVIRON),
+            )
+        self.assertEqual(code, intake.EXIT_FAILED)
+        mkdtemp.assert_not_called()
+        download.assert_not_called()
+        derive.assert_not_called()
+        document = json.loads(out.getvalue())
+        self.assertEqual(document["status"], "failed")
+        self.assertIn("takes no arguments", document["reason"])
+
+    def test_report_has_reviewed_limits_and_bounded_output(self):
+        report = intake.new_report()
+        self.assertEqual(report["workflow"], "d1-registry-intake.yml")
+        self.assertEqual(report["check"], "registry-intake")
+        self.assertEqual(report["status"], "running")
+        self.assertEqual(report["failure"], {})
+        for fragment in (
+            "638",
+            "18 Git",
+            "3 workspace",
+            "cold offline",
+            "lifecycle",
+            "cancellation",
+            "no candidate",
+            "redirects",
+            "proxy",
+            "SHA-256",
+            "hashed in memory",
+            "no cleanup step",
+            "Content-Length",
+            "socket-operation timeout",
+            "45-minute",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "SSLKEYLOGFILE",
+            "no weaker fallback",
+        ):
+            self.assertTrue(
+                any(fragment in item for item in report["limits"]), fragment
+            )
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            intake.finish(report)
+        document = json.loads(out.getvalue())
+        self.assertEqual(document["check"], "registry-intake")
+        self.assertNotIn("Path", out.getvalue())
+        self.assertLessEqual(
+            len(out.getvalue().encode("utf-8")), intake.MAX_REPORT_BYTES
+        )
+
+    def test_report_overflow_falls_back_to_a_bounded_failure(self):
+        report = intake.new_report()
+        report["baseline"] = {"padding": "x" * 1024}
+        out = io.StringIO()
+        with (
+            mock.patch("sys.stdout", out),
+            mock.patch.object(intake, "MAX_REPORT_BYTES", 256),
+        ):
+            intake.finish(report)
+        document = json.loads(out.getvalue())
+        self.assertEqual(document["status"], "failed")
+        self.assertIn("report exceeded", document["reason"])
+        self.assertLessEqual(
+            len(out.getvalue().encode("utf-8")), intake.MAX_REPORT_BYTES
+        )
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        self.path = REPO_ROOT / ".github" / "workflows" / "d1-registry-intake.yml"
+        self.text = self.path.read_text(encoding="utf-8")
+        self.active = "\n".join(
+            line
+            for line in self.text.splitlines()
+            if not line.lstrip().startswith("#")
+        )
+
+    def test_workflow_is_input_free_manual_main_only(self):
+        self.assertIn("workflow_dispatch:", self.active)
+        self.assertNotIn("inputs:", self.active)
+        for forbidden in (
+            "pull_request:",
+            "pull_request_target:",
+            "push:",
+            "schedule:",
+        ):
+            self.assertNotIn(forbidden, self.active)
+        self.assertIn("github.repository == 'alloto-ai/alloto-desktop'", self.active)
+        self.assertIn("github.ref == 'refs/heads/main'", self.active)
+        self.assertIn("github.event_name == 'workflow_dispatch'", self.active)
+
+    def test_exact_shell_guard_precedes_pinned_action(self):
+        guard = self.active.index("name: Validate exact dispatch")
+        action = self.active.index("uses: actions/")
+        self.assertLess(guard, action)
+        run_start = self.active.index("run: |", guard)
+        run_end = self.active.index("\n      - name:", run_start)
+        run_block = self.active[run_start:run_end]
+        self.assertNotIn("${{", run_block)
+        self.assertIn('[[ "$EVENT_NAME" == "workflow_dispatch" ]]', run_block)
+        self.assertIn('[[ "$REPOSITORY" == "alloto-ai/alloto-desktop" ]]', run_block)
+        self.assertIn('[[ "$REF" == "refs/heads/main" ]]', run_block)
+        self.assertIn('[[ "$WORKFLOW_NAME" == "d1-registry-intake" ]]', run_block)
+        self.assertIn(
+            '[[ "$WORKFLOW_REF" == "alloto-ai/alloto-desktop/.github/workflows/'
+            'd1-registry-intake.yml@refs/heads/main" ]]',
+            run_block,
+        )
+        self.assertIn('[[ "$SHA" =~ ^[0-9a-f]{64}$ ]]', run_block)
+        self.assertIn("WORKFLOW_REF: ${{ github.workflow_ref }}", self.active)
+        self.assertIn("RUNNER_ENVIRONMENT: ${{ runner.environment }}", self.active)
+        self.assertIn("RUNNER_OS: ${{ runner.os }}", self.active)
+        self.assertIn("RUNNER_ARCH: ${{ runner.arch }}", self.active)
+        self.assertIn('[[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]', run_block)
+        self.assertIn('[[ "$RUNNER_OS" == "macOS" ]]', run_block)
+        self.assertIn('[[ "$RUNNER_ARCH" == "ARM64" ]]', run_block)
+        self.assertIn("ref: ${{ github.sha }}", self.active)
+        self.assertIn("name: Bind ", self.active)
+        self.assertIn('[[ "$(git rev-parse HEAD)" == "$SHA" ]]', self.active)
+
+    def test_workflow_uses_pinned_read_only_runner_without_privilege(self):
+        self.assertIn("runs-on: macos-15", self.active)
+        self.assertNotIn("-latest", self.active)
+        self.assertIn(
+            "actions/checkout@"
+            "3d3c42e5aac5ba805825da76410c181273ba90b1",
+            self.active,
+        )
+        self.assertIn("permissions:", self.active)
+        self.assertIn("contents: read", self.active)
+        self.assertIn("timeout-minutes: 45", self.active)
+        for forbidden in (
+            "contents: write",
+            "secrets.",
+            "sudo",
+            "sysadminctl",
+            "actions/cache",
+            "if: always()",
+            "continue-on-error",
+            "candidate",
+            "refs/pull/",
+            "publish",
+            "deploy",
+            "git push",
+            "gh release",
+            "inputs:",
+        ):
+            self.assertNotIn(forbidden, self.active)
+
+    def test_workflow_uses_isolated_python_for_tests_and_intake(self):
+        self.assertEqual(
+            self.active.count("/usr/bin/python3 -I -B -S"), 3
+        )
+        self.assertNotIn("python3 -B ", self.active)
+        self.assertNotIn("python3 -B -m", self.active)
+        self.assertNotIn("python3 -B scripts", self.active)
+
+    def test_workflow_runs_synthetic_tests_and_intake_with_stdout_unchanged(self):
+        tests_step = self.active.split(
+            "name: Verify reviewed pins and synthetic tests", 1
+        )[1]
+        tests_commands = tests_step.split("run: |", 1)[1].split(
+            "\n      - name:", 1
+        )[0]
+        self.assertIn(
+            "/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests",
+            tests_commands,
+        )
+        self.assertIn("test_d1_registry_intake.py", tests_commands)
+        self.assertIn("test_d1_dependency_inputs.py", tests_commands)
+        step = self.active.split(
+            "name: Verify the 638 immutable registry archives", 1
+        )[1]
+        commands = step.split("run: |", 1)[1]
+        self.assertIn(
+            "exec /usr/bin/python3 -I -B -S scripts/tests/d1_registry_intake.py",
+            commands,
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            stub = root / "scripts/tests/d1_registry_intake.py"
+            stub.parent.mkdir(parents=True)
+            stub.write_text('print("synthetic report")\nraise SystemExit(19)\n')
+            result = subprocess.run(
+                ["/bin/bash", "-c", commands],
+                cwd=root,
+                env={},
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 19, result.stderr)
+            self.assertEqual(result.stdout, "synthetic report\n")
+
+
+class ScriptBoundaryTests(unittest.TestCase):
+    def setUp(self):
+        self.text = (HERE / "d1_registry_intake.py").read_text(encoding="utf-8")
+
+    def test_script_has_no_shell_candidate_or_url_input(self):
+        for forbidden in (
+            "subprocess",
+            "os.system",
+            "Popen",
+            "shell=True",
+            "add_argument",
+            "eval(",
+            "input(",
+            "Cargo.toml",
+            "--candidate",
+            "--report",
+            "--url",
+            "ThreadPool",
+            "actions/cache",
+            "tempfile",
+            "shutil",
+            "rmtree",
+            "mkdtemp",
+            "destination",
+            "unlink",
+            "chmod",
+            "TEMP_PARENT",
+            "open(\"xb\"",
+            "archives_discarded",
+        ):
+            self.assertNotIn(forbidden, self.text)
+        for required in (
+            "derive_reviewed_ledger",
+            "artifact_url",
+            "require_approved_artifact_url",
+            "ProxyHandler({})",
+            "NoRedirect",
+            "FixedHTTPSHandler",
+            "fixed_tls_context",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "SSLKEYLOGFILE",
+            "TLSv1_2",
+            "CERT_REQUIRED",
+            "keylog_filename",
+            "MAX_ARCHIVE_BYTES",
+            "MAX_TOTAL_BYTES",
+            "REQUEST_TIMEOUT",
+            "Content-Length",
+            "length mismatch",
+            "HTTP framing error",
+            "in memory",
+            "socket-operation timeout",
+            "checksum mismatch",
+            "REVIEWED_COUNTS",
+            "INVENTORY_MODULE_SHA256",
+            "require(not argv",
+            "report[\"failure\"]",
+        ):
+            self.assertIn(required, self.text)
+
+    def test_script_loads_42_only_after_pin_check(self):
+        self.assertNotIn("import d1_dependency_inputs", self.text)
+        self.assertIn("def load_verified_module(", self.text)
+        self.assertIn("INVENTORY_MODULE_SHA256", self.text)
+        self.assertLess(
+            self.text.index("def load_verified_module("),
+            self.text.index("inventory = load_verified_module("),
+        )
+        self.assertLess(
+            self.text.index("actual = sha256_bytes(data)"),
+            self.text.index("exec(code, module.__dict__)"),
+        )
+        self.assertNotIn("spec_from_file_location", self.text)
+
+    def test_script_has_no_candidate_or_closure_overclaim(self):
+        for forbidden in (
+            "implements the full closure",
+            "full closure is proved",
+            "cold offline build is proved",
+            "candidate_code_executed\": True",
+        ):
+            self.assertNotIn(forbidden, self.text)
+        for required in (
+            "18 Git",
+            "three workspace",
+            "cold offline build",
+            "lifecycle",
+            "cancellation",
+            "candidate_code_executed\": False",
+        ):
+            self.assertIn(required, self.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

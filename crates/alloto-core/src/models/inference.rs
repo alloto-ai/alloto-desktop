@@ -1,9 +1,19 @@
-//! Claude Desktop `inferenceModels` base mapping.
+//! Claude Desktop `inferenceModels` mapping.
 //!
 //! This is deliberately pure: it never reads or writes a file, never talks to
-//! the network, and never invents a display name, `behavesAs` value, or
-//! `supports1m` flag. The transaction layer owns backing up, atomically
+//! the network, and never invents a row, a display name, a `behavesAs` target,
+//! or a `supports1m` flag. The transaction layer owns backing up, atomically
 //! replacing only `inferenceModels`, and prompting for a restart.
+//!
+//! Eligibility is decided only by the catalog model id: exactly a canonical
+//! `claude-` id. A non-prefix alias with a valid `behaves_as` annotation, such
+//! as the gateway's `ca1-messages-legacy`, is parsed and retained on the
+//! [`Catalog`] but is never published here. An eligible row that carries an
+//! explicit, canonical `behaves_as` becomes an object so Claude Desktop can
+//! keep the visible id while speaking the official model. The object's label
+//! comes only from the exact gateway `display_name` (never the generic model
+//! name), and is omitted when the gateway sent none. Every other eligible row
+//! stays a plain string.
 
 use std::collections::HashSet;
 
@@ -14,32 +24,60 @@ use super::types::Catalog;
 /// Claude Desktop's schema limit for `inferenceModels`.
 pub const INFERENCE_MODELS_LIMIT: usize = 200;
 
-/// The ordered Claude model ids to publish.
+/// One published `inferenceModels` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InferenceModels(Vec<String>);
+struct InferenceModel {
+    /// The visible, canonical `claude-` catalog id.
+    name: String,
+    /// The optional official model the visible id behaves as.
+    behaves_as: Option<String>,
+    /// The exact gateway display name to show, only when `behaves_as` is set.
+    label_override: Option<String>,
+}
+
+impl InferenceModel {
+    /// A plain entry is a bare string. An annotated entry is an object that
+    /// carries only this mapping's owned fields; `supports1m` is never added.
+    fn to_json(&self) -> Value {
+        let Some(behaves_as) = &self.behaves_as else {
+            return Value::String(self.name.clone());
+        };
+        let mut object = serde_json::Map::new();
+        object.insert("name".to_owned(), Value::String(self.name.clone()));
+        object.insert("behavesAs".to_owned(), Value::String(behaves_as.clone()));
+        if let Some(label) = &self.label_override {
+            object.insert("labelOverride".to_owned(), Value::String(label.clone()));
+        }
+        Value::Object(object)
+    }
+}
+
+/// The ordered Claude model entries to publish.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InferenceModels(Vec<InferenceModel>);
 
 impl InferenceModels {
-    /// Build the base list from the catalog's ids in catalog order. `None`
-    /// means no eligible Claude row; it is never an instruction to clear the
+    /// Build the list from the catalog's rows in catalog order. `None` means
+    /// no eligible Claude row; it is never an instruction to clear the
     /// existing list.
     pub fn from_catalog(catalog: &Catalog) -> Option<Self> {
-        let ids = eligible_inference_model_ids(catalog);
-        if ids.is_empty() {
+        let entries = eligible_inference_models(catalog);
+        if entries.is_empty() {
             None
         } else {
-            Some(Self(ids))
+            Some(Self(entries))
         }
     }
 
-    /// The exact ordered ids for `inferenceModels`.
-    pub fn ids(&self) -> &[String] {
-        &self.0
+    /// The exact ordered visible ids.
+    pub fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|entry| entry.name.as_str())
     }
 
-    /// Serialize to plain strings. The base mapping writes no object fields,
-    /// so no `supports1m`, `behavesAs`, or `labelOverride` can appear.
+    /// Serialize in order. Eligible rows without an explicit annotation are
+    /// plain strings; an annotated row is an object. No `supports1m` is written.
     pub fn to_json(&self) -> Value {
-        Value::Array(self.0.iter().cloned().map(Value::String).collect())
+        Value::Array(self.0.iter().map(InferenceModel::to_json).collect())
     }
 }
 
@@ -48,7 +86,7 @@ impl InferenceModels {
 pub enum InferenceModelsUpdate {
     /// No eligible Claude rows. Leave the existing value untouched.
     NoEligibleModels,
-    /// The existing entries already represent the same ordered ids. Leave
+    /// The existing entries already represent the same ordered entries. Leave
     /// them untouched, including any object metadata.
     Unchanged,
     /// Replace the whole value with this list.
@@ -87,39 +125,92 @@ fn is_canonical_claude_id(id: &str) -> bool {
         })
 }
 
-/// Extract canonical `claude-` ids in catalog order, deduplicated and capped.
-pub fn eligible_inference_model_ids(catalog: &Catalog) -> Vec<String> {
+/// Extract eligible Claude entries in catalog order, deduplicated and capped.
+///
+/// Only the catalog id decides eligibility. A `behaves_as` annotation is used
+/// only when it is itself canonical; otherwise the row stays a plain string.
+/// The annotation and the label are never inferred from a generic model name
+/// or an unrelated alias: the label comes only from the exact `display_name`.
+fn eligible_inference_models(catalog: &Catalog) -> Vec<InferenceModel> {
     let mut seen = HashSet::new();
-    let mut ids = Vec::new();
-    for model in catalog.models() {
-        if ids.len() == INFERENCE_MODELS_LIMIT {
+    let mut entries = Vec::new();
+    for (index, model) in catalog.models().iter().enumerate() {
+        if entries.len() == INFERENCE_MODELS_LIMIT {
             break;
         }
         if !is_canonical_claude_id(&model.id) || !seen.insert(model.id.as_str()) {
             continue;
         }
-        ids.push(model.id.clone());
+        let metadata = catalog.metadata().get(index);
+        let behaves_as = metadata
+            .and_then(|metadata| metadata.behaves_as.as_deref())
+            .filter(|target| is_canonical_claude_id(target))
+            .map(str::to_owned);
+        // The label is the exact gateway `display_name`, never the generic
+        // UI name. It is only meaningful on an annotated row and is omitted
+        // when the gateway sent no display name.
+        let label_override = behaves_as.as_ref().and_then(|_| {
+            metadata
+                .and_then(|metadata| metadata.display_name.as_ref())
+                .filter(|display_name| !display_name.trim().is_empty())
+                .cloned()
+        });
+        entries.push(InferenceModel {
+            name: model.id.clone(),
+            behaves_as,
+            label_override,
+        });
     }
-    ids
+    entries
 }
 
-/// A base entry is a string id or an object whose `name` is a string. Other
-/// object fields are ignored so existing metadata is preserved, but a
-/// missing or non-string `name` is invalid.
-fn entry_id(entry: &Value) -> Option<&str> {
-    match entry {
-        Value::String(id) => Some(id),
-        Value::Object(map) => map.get("name").and_then(Value::as_str),
-        _ => None,
-    }
+/// Extract canonical `claude-` ids in catalog order, deduplicated and capped.
+pub fn eligible_inference_model_ids(catalog: &Catalog) -> Vec<String> {
+    eligible_inference_models(catalog)
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect()
 }
 
-/// Whether existing `inferenceModels` entries represent the same ordered ids.
+/// Whether one existing entry represents the expected entry.
 ///
-/// A string entry and an object whose `name` is a string are equivalent;
-/// other object fields are ignored. A missing or non-string name, a different
-/// count, a duplicate, or a different order is not equivalent, so the caller
-/// rewrites rather than silently keeping an invalid list.
+/// The visible `name` always has to match. Extra object fields are preserved,
+/// so a truly equivalent object is left untouched. When the expected entry
+/// carries owned fields, those are part of the comparison:
+///
+/// * an annotated expected entry needs an object with the same `behavesAs`;
+/// * when the expected entry has a label, the existing `labelOverride` must
+///   match as well.
+///
+/// A plain expected entry keeps matching a string or an object whose `name`
+/// matches, including objects that already carry metadata this mapping does
+/// not own for that row.
+fn entry_matches(entry: &Value, expected: &InferenceModel) -> bool {
+    if let Value::String(id) = entry {
+        return expected.behaves_as.is_none() && id == &expected.name;
+    }
+    let Value::Object(map) = entry else {
+        return false;
+    };
+    if map.get("name").and_then(Value::as_str) != Some(expected.name.as_str()) {
+        return false;
+    }
+    let Some(behaves_as) = &expected.behaves_as else {
+        return true;
+    };
+    if map.get("behavesAs").and_then(Value::as_str) != Some(behaves_as.as_str()) {
+        return false;
+    }
+    match &expected.label_override {
+        Some(label) => map.get("labelOverride").and_then(Value::as_str) == Some(label.as_str()),
+        None => true,
+    }
+}
+
+/// Whether existing `inferenceModels` entries represent the same ordered
+/// entries. A missing or non-string `name`, a different count, a different
+/// order, or a mismatched owned `behavesAs`/`labelOverride` is not equivalent,
+/// so the caller rewrites rather than silently keeping an invalid list.
 pub fn inference_models_match(existing: Option<&Value>, models: &InferenceModels) -> bool {
     let Some(Value::Array(entries)) = existing else {
         return false;
@@ -128,7 +219,7 @@ pub fn inference_models_match(existing: Option<&Value>, models: &InferenceModels
         && entries
             .iter()
             .zip(models.0.iter())
-            .all(|(entry, id)| entry_id(entry) == Some(id.as_str()))
+            .all(|(entry, expected)| entry_matches(entry, expected))
 }
 
 /// Pure plan for the transaction layer.
@@ -160,6 +251,26 @@ mod tests {
             })
             .collect();
         Catalog::new(models, Endpoint::production(), &key)
+    }
+
+    /// Each row is `(id, generic name, exact display_name, optional behaves_as)`.
+    type MetadataRow<'a> = (&'a str, Option<&'a str>, Option<&'a str>, Option<&'a str>);
+
+    fn catalog_with_metadata(rows: &[MetadataRow<'_>]) -> Catalog {
+        let key = ApiKey::parse("sk-test").unwrap();
+        let mut models = Vec::new();
+        let mut metadata = Vec::new();
+        for (id, name, display_name, behaves_as) in rows {
+            models.push(Model {
+                id: (*id).to_owned(),
+                name: name.map(str::to_owned),
+            });
+            metadata.push(crate::models::types::RowMetadata {
+                behaves_as: behaves_as.map(str::to_owned),
+                display_name: display_name.map(str::to_owned),
+            });
+        }
+        Catalog::new_with_metadata(models, metadata, Endpoint::production(), &key)
     }
 
     fn models(ids: &[&str]) -> InferenceModels {
@@ -262,6 +373,127 @@ mod tests {
     }
 
     #[test]
+    fn annotated_eligible_rows_become_objects_with_the_exact_display_label() {
+        let catalog = catalog_with_metadata(&[
+            (
+                "claude-a",
+                Some("Generic A"),
+                Some("Alpha"),
+                Some("claude-official"),
+            ),
+            ("claude-b", Some("Generic B"), Some("Beta"), None),
+        ]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+
+        assert_eq!(
+            models.to_json(),
+            json!([
+                {"name": "claude-a", "behavesAs": "claude-official", "labelOverride": "Alpha"},
+                "claude-b",
+            ])
+        );
+        assert!(!models.to_json().to_string().contains("supports1m"));
+    }
+
+    #[test]
+    fn both_generic_name_and_display_name_use_only_the_display_name() {
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Exact Label"),
+            Some("claude-b"),
+        )]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+
+        assert_eq!(
+            models.to_json(),
+            json!([{
+                "name": "claude-a",
+                "behavesAs": "claude-b",
+                "labelOverride": "Exact Label"
+            }])
+        );
+        assert!(
+            !models.to_json().to_string().contains("Generic A"),
+            "the generic UI name must never become the label override"
+        );
+    }
+
+    #[test]
+    fn non_claude_ids_with_behaves_as_are_never_published() {
+        let catalog = catalog_with_metadata(&[
+            (
+                "ca1-messages-legacy",
+                Some("Served Legacy"),
+                Some("Served Legacy"),
+                Some("claude-opus-5-5"),
+            ),
+            (
+                "gpt-6.1-sol",
+                Some("GPT 6.1 Sol"),
+                Some("GPT 6.1 Sol"),
+                Some("claude-sonnet-5-5"),
+            ),
+            (
+                "claude-opus-5-5",
+                Some("Claude Opus 5.5"),
+                Some("Claude Opus 5.5"),
+                None,
+            ),
+        ]);
+
+        assert_eq!(eligible_inference_model_ids(&catalog), ["claude-opus-5-5"]);
+        assert_eq!(
+            InferenceModels::from_catalog(&catalog).unwrap().to_json(),
+            json!(["claude-opus-5-5"])
+        );
+    }
+
+    #[test]
+    fn a_noncanonical_behaves_as_is_ignored_and_the_row_stays_plain() {
+        let catalog = catalog_with_metadata(&[
+            (
+                "claude-a",
+                Some("Generic A"),
+                Some("Alpha"),
+                Some("ca1-messages-legacy"),
+            ),
+            (
+                "claude-b",
+                Some("Generic B"),
+                Some("Beta"),
+                Some("Claude-Upper"),
+            ),
+            (
+                "claude-c",
+                Some("Generic C"),
+                Some("Gamma"),
+                Some("claude-"),
+            ),
+            ("claude-d", Some("Generic D"), Some("Delta"), Some("")),
+        ]);
+
+        assert_eq!(
+            InferenceModels::from_catalog(&catalog).unwrap().to_json(),
+            json!(["claude-a", "claude-b", "claude-c", "claude-d"])
+        );
+    }
+
+    #[test]
+    fn name_without_display_name_annotates_without_a_label() {
+        // A generic `name` must not stand in for the exact `display_name`.
+        let catalog =
+            catalog_with_metadata(&[("claude-a", Some("Generic A"), None, Some("claude-b"))]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+
+        assert_eq!(
+            models.to_json(),
+            json!([{"name": "claude-a", "behavesAs": "claude-b"}])
+        );
+        assert!(!models.to_json().to_string().contains("labelOverride"));
+    }
+
+    #[test]
     fn matcher_treats_string_and_name_entries_with_the_same_order_as_equivalent() {
         let models = models(&["claude-a", "claude-b"]);
         for existing in [
@@ -271,6 +503,7 @@ mod tests {
             json!([{"name": "claude-a"}, {"name": "claude-b"}]),
             json!([{"name": "claude-a", "extra": "x"}, "claude-b"]),
             json!(["claude-a", {"name": "claude-b", "extra": {"nested": 1}}]),
+            json!(["claude-a", {"name": "claude-b", "behavesAs": "claude-old"}]),
         ] {
             assert!(
                 inference_models_match(Some(&existing), &models),
@@ -296,6 +529,56 @@ mod tests {
             );
         }
         assert!(!inference_models_match(None, &models));
+    }
+
+    #[test]
+    fn annotated_plan_requires_matching_behaves_as_and_label() {
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Alpha"),
+            Some("claude-b"),
+        )]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+
+        for existing in [
+            json!([{"name": "claude-a", "behavesAs": "claude-b", "labelOverride": "Alpha"}]),
+            json!([{
+                "name": "claude-a",
+                "behavesAs": "claude-b",
+                "labelOverride": "Alpha",
+                "extra": {"keep": true}
+            }]),
+        ] {
+            assert!(
+                inference_models_match(Some(&existing), &models),
+                "expected equivalent: {existing}"
+            );
+        }
+
+        for existing in [
+            json!(["claude-a"]),
+            json!([{"name": "claude-a"}]),
+            json!([{"name": "claude-a", "behavesAs": "claude-c", "labelOverride": "Alpha"}]),
+            json!([{"name": "claude-a", "behavesAs": "claude-b", "labelOverride": "Other"}]),
+            json!([{"name": "claude-a", "behavesAs": "claude-b"}]),
+        ] {
+            assert!(
+                !inference_models_match(Some(&existing), &models),
+                "expected mismatch: {existing}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_expected_entry_without_a_label_preserves_an_existing_label() {
+        let catalog =
+            catalog_with_metadata(&[("claude-a", Some("Generic A"), None, Some("claude-b"))]);
+        let models = InferenceModels::from_catalog(&catalog).unwrap();
+        let existing =
+            json!([{"name": "claude-a", "behavesAs": "claude-b", "labelOverride": "Old"}]);
+
+        assert!(inference_models_match(Some(&existing), &models));
     }
 
     #[test]
@@ -349,7 +632,7 @@ mod tests {
     }
 
     #[test]
-    fn plan_is_a_no_op_only_for_identical_ordered_ids() {
+    fn plan_is_a_no_op_only_for_identical_ordered_entries() {
         let catalog = catalog(&["claude-a", "claude-b"]);
         let same = json!([{"name": "claude-a"}, "claude-b"]);
 
@@ -375,5 +658,25 @@ mod tests {
                 "expected replacement for {changed}, got {update:?}"
             );
         }
+    }
+
+    #[test]
+    fn replacing_an_annotated_row_writes_owned_fields() {
+        let catalog = catalog_with_metadata(&[(
+            "claude-a",
+            Some("Generic A"),
+            Some("Alpha"),
+            Some("claude-b"),
+        )]);
+        let update = plan_inference_models(&catalog, Some(&json!(["claude-a"])));
+
+        let InferenceModelsUpdate::Replace(models) = update else {
+            panic!("expected a replacement");
+        };
+        assert_eq!(
+            models.to_json(),
+            json!([{"name": "claude-a", "behavesAs": "claude-b", "labelOverride": "Alpha"}])
+        );
+        assert!(!models.to_json().to_string().contains("supports1m"));
     }
 }

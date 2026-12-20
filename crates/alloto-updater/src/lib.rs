@@ -23,6 +23,10 @@
 //!   enforced on the bytes actually read, and a separate 128 MiB trial
 //!   in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on;
+//! * distinct check results for a current install, a newer-but-incompatible
+//!   release, and a selected artifact missing from both trusted hosts, with
+//!   offline/transport failures kept as errors instead of folded into any of
+//!   those results;
 //! * a Unix durable, locked, atomically replaced record of the highest accepted
 //!   catalog generation and authenticated manifest identity, with exact-retry
 //!   idempotency and fail-closed corrupt-state handling; the record is
@@ -90,7 +94,7 @@ pub use catalog::{
 };
 pub use digest::Sha256Digest;
 pub use error::Error;
-pub use handoff::VerifiedUpdate;
+pub use handoff::{HandoffOutcome, VerifiedUpdate};
 pub use install_trial::{
     ExplicitHandoff, InstallTrial, MAX_TRIAL_STATE_BYTES, PendingInstall, RollbackOutcome,
     StageOutcome, StagedInstall, StartupConfirmation, TRIAL_STATE_SCHEMA, TrialError, TrialState,
@@ -107,11 +111,11 @@ pub use state::{
     CatalogState, CatalogStateStore, MAX_STATE_BYTES, RecordedState, STATE_SCHEMA, StateError,
 };
 pub use transport::{
-    AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
-    HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
-    TransportConfig, TransportFailure, TransportSetupError, check_and_download_update,
-    check_and_download_update_persisted, check_update_persisted, download_catalog_bytes,
-    fetch_verified_artifact, fetch_verified_catalog,
+    AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, CheckStatus, DownloadError,
+    HttpRequest, HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport,
+    TRIAL_MAX_IN_MEMORY_BYTES, TransportConfig, TransportFailure, TransportSetupError,
+    check_and_download_update, check_and_download_update_persisted, check_update_persisted,
+    download_catalog_bytes, fetch_verified_artifact, fetch_verified_catalog,
 };
 pub use trust::{
     PRODUCTION_UPDATE_PUBLIC_KEY, UnavailableReason, UpdateAvailability, trusted_update_key,
