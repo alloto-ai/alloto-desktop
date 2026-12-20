@@ -192,31 +192,37 @@ The script materializes the reviewed `Cargo.toml`, `Cargo.lock`,
 `.cargo/config.toml` and local Git repository in a private `0700` scratch tree
 from pinned bytes, freezes files to `0444` and directories to `0555`, and takes
 a snapshot that records content, mode, owner, device and inode before any
-network step. A fixed-origin trusted downloader fetches only
-`https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate` and requires the
-reviewed SHA-256; the pinned `#40` toolchain download is the only other network
-step. Cargo is never invoked with network enabled, and no OS per-host egress
-rule is claimed.
+network step. The trial-local downloader allows only the two exact `#40`
+`https://static.rust-lang.org/` URLs and
+`https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate`. It rejects all
+redirects before following them and verifies the pinned SHA-256 of each
+response. This is an application-level rule, not OS per-host egress control.
 
 The script reconstructs a fresh sanitized vendor source from the verified crate
 archive and the verified local Git input, writes Cargo's
 `.cargo-checksum.json` entries, authenticates the vendor tree, and freezes it
 read-only. A sanitized read-only `CARGO_HOME/config.toml` maps `crates-io` and
-the exact local Git source to that vendor directory; the reviewed source config
-is hash-checked and any home or ancestor Cargo config is rejected. No registry
-index or registry cache is build-visible; the directory source replaces
-`crates-io` entirely. The frozen source, vendor source, build config and
-toolchain are re-verified immediately before the build, and the separate build
-target must be empty.
+the exact local Git source to that vendor directory. Both build profiles deny
+data reads of ambient `.cargo/config` and `.cargo/config.toml`, with an exact
+exception for that build's frozen, hash-checked fixture `.cargo/config.toml`.
+This supplements the preflight config audit. The `CARGO_HOME` contains no
+registry index or cache; the directory source replaces `crates-io` entirely.
+The frozen source, vendor source, build config and toolchain are re-verified
+immediately before the build, and the separate build target must be empty.
 
 The locked offline build and the fixture binary run under an OS profile that
 denies networking and writes to the source, vendor and build-config roots; only
 the disposable target/home/tmp/logs are writable. A real loopback listener
-proves the denial with unsandboxed positive controls before and after. A second
-build in the same frozen context, with the Git vendor package present but
-`cfg-if` absent, must fail and explicitly name the missing pinned `cfg-if`
-dependency rather than generic offline or root-package output. The report goes
-directly to the job log; no report file is written.
+tests the ordinary build profile's denial with unsandboxed positive controls
+before and after. The two
+dependency-resolving Cargo invocations use `--locked --offline` under OS
+network denial; the earlier version-only `cargo -V` probe is unsandboxed. The
+negative build retains the Git vendor package but omits `cfg-if`. It must fail
+with Cargo's exact offline diagnostic naming `cfg-if` from the negative
+directory source replacing `crates-io` and the reviewed fixture that requires
+it. The frozen manifest and lock pin `cfg-if` at 1.0.0; Cargo's diagnostic
+does not print the version. The report goes directly to the job log; no report
+file is written.
 
 This trial proves only the two-package fixture boundary. The full 659-package
 Alloto closure, the `#31` gate, the `#36` candidate runner, process-tree

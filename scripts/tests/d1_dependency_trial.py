@@ -15,20 +15,21 @@ The trial proves, for that fixture only:
 * the reviewed ``Cargo.toml``, ``Cargo.lock``, ``.cargo/config.toml`` and local
   Git repository are materialized in a private scratch tree and frozen before
   any network step;
-* a fixed-origin trusted downloader fetches only the pinned crate archive and
-  checks its reviewed SHA-256; Cargo is never invoked with network enabled;
+* a fixed-origin downloader fetches only the pinned toolchain and crate inputs,
+  rejects redirects before following them, and checks their reviewed SHA-256;
 * a fresh sanitized vendor source is reconstructed from the verified crate
   archive and the verified local Git input, authenticated, and read-only to the
   build;
 * a sanitized read-only build config maps crates-io and the exact local Git
-  source to that vendor directory, while source/home/ancestor Cargo configs are
-  rejected;
+  source to that vendor directory, and the build profiles deny data reads of
+  ambient .cargo configs, except for the exact reviewed fixture config;
 * the frozen source, vendor source, build config and toolchain are re-verified
   immediately before the build;
-* the locked build and the fixture binary run under native OS network denial;
+* the locked builds and the fixture binary run under native OS network denial;
+  the toolchain's version-only ``cargo -V`` probe is unsandboxed;
 * a second build in the same frozen context, with the Git package present but
-  ``cfg-if`` absent, fails and explicitly names the missing pinned ``cfg-if``
-  dependency; and
+  ``cfg-if`` absent, fails with Cargo's exact offline diagnostic for missing
+  ``cfg-if`` in the directory source replacing crates.io; and
 * the #42 pinned Alloto dependency inventory is recorded as the baseline
   handoff, without building or running Alloto.
 
@@ -58,6 +59,7 @@ import sys
 import tarfile
 import tempfile
 import types
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -201,6 +203,9 @@ REGISTRY_SOURCE_SHA256 = (
 CRATE_URL = (
     f"https://static.crates.io/crates/{REGISTRY_NAME}/"
     f"{REGISTRY_NAME}-{REGISTRY_VERSION}.crate"
+)
+APPROVED_DOWNLOAD_URLS = (
+    toolchain.RUST_CHANNEL_URL, toolchain.RUST_ARCHIVE_URL, CRATE_URL,
 )
 MAX_CRATE_BYTES = 4 * 1024 * 1024
 VENDOR_COMMENT = (
@@ -976,6 +981,42 @@ def verify_empty_directory(path: Path, label: str) -> None:
     require(not any(path.iterdir()), f"{label} is not empty")
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # Let urllib fail the response, before it opens a new URL.
+
+
+def download_pinned_file(
+    *, url: str, expected_sha256: str, destination: Path, max_bytes: int, label: str
+) -> dict:
+    require(url in APPROVED_DOWNLOAD_URLS, f"{label} URL is not approved")
+    require(
+        not os.path.lexists(destination), f"pinned {label} destination already exists"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "alloto-dependency-trial/1"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    digest = hashlib.sha256()
+    total = 0
+    try:
+        with opener.open(request, timeout=300) as response:
+            require(response.status == 200, f"unexpected status downloading pinned {label}")
+            with destination.open("xb") as handle:
+                for chunk in iter(lambda: response.read(64 * 1024), b""):
+                    total += len(chunk)
+                    require(total <= max_bytes, f"pinned {label} exceeded its bound")
+                    digest.update(chunk)
+                    handle.write(chunk)
+    except OSError as exc:
+        raise PreflightError(f"could not download pinned {label}") from exc
+    actual = digest.hexdigest()
+    require(actual == expected_sha256, f"downloaded {label} does not match its reviewed hash")
+    os.chmod(destination, 0o444)
+    return {"label": label, "url": url, "sha256": actual, "bytes": total}
+
+
 def download_pinned_crate(temp: Path) -> dict:
     require(
         CRATE_URL
@@ -986,12 +1027,11 @@ def download_pinned_crate(temp: Path) -> dict:
         "the crate downloader URL is not the fixed reviewed origin",
     )
     destination = temp / "downloads" / f"{REGISTRY_NAME}-{REGISTRY_VERSION}.crate"
-    info = toolchain.download_pinned_file(
+    info = download_pinned_file(
         url=CRATE_URL,
         expected_sha256=REGISTRY_CHECKSUM,
         destination=destination,
         max_bytes=MAX_CRATE_BYTES,
-        mode=0o444,
         label="crates.io fixture archive",
     )
     require(
@@ -1270,14 +1310,14 @@ def assert_no_ambient_cargo_config(*, fixture: Path, home: Path) -> dict:
             candidate = parent / ".cargo" / name
             checked.append(str(candidate))
             require(
-                not candidate.exists(),
+                not os.path.lexists(candidate),
                 f"ancestor Cargo config present: {candidate}",
             )
     for name in ("config.toml", "config"):
         candidate = home / ".cargo" / name
         checked.append(str(candidate))
         require(
-            not candidate.exists(),
+            not os.path.lexists(candidate),
             f"home Cargo config present: {candidate}",
         )
     source_config = fixture / ".cargo" / "config.toml"
@@ -1324,18 +1364,18 @@ def assert_no_ancestor_cargo_config(
     }
 
 
-def negative_failure_identifies_cfg_if(returncode: int, output: str) -> bool:
-    lowered = output.lower()
-    missing = (
-        "no matching package",
-        "failed to find directory",
-        "missing",
-        "not found",
-    )
-    return (
-        returncode != 0
-        and REGISTRY_NAME.lower() in lowered
-        and any(marker in lowered for marker in missing)
+def negative_failure_identifies_cfg_if(
+    returncode: int, stderr: str, *, fixture: Path, vendor: Path
+) -> bool:
+    # Cargo omits the version; the frozen manifest and lock pin it exactly.
+    return returncode == 101 and stderr == (
+        f"error: no matching package named `{REGISTRY_NAME}` found\n"
+        f"location searched: directory source `{vendor}` "
+        "(which is replacing registry `crates-io`)\n"
+        f"required by package `alloto-preflight-fixture v0.1.0 ({fixture})`\n"
+        "note: offline mode (via `--offline`) can sometimes cause surprising "
+        "resolution failures\n"
+        "help: if this error is too confusing you may wish to retry without `--offline`\n"
     )
 
 
@@ -1355,12 +1395,11 @@ def verify_toolchain_tree(metadata: dict, toolchain_path: Path) -> dict:
 def install_toolchain(temp: Path) -> dict:
     downloads = temp / "downloads"
     channel = downloads / f"channel-rust-{toolchain.RUST_VERSION}.toml"
-    channel_info = toolchain.download_pinned_file(
+    channel_info = download_pinned_file(
         url=toolchain.RUST_CHANNEL_URL,
         expected_sha256=toolchain.RUST_CHANNEL_SHA256,
         destination=channel,
         max_bytes=MAX_CHANNEL_BYTES,
-        mode=0o444,
         label="Rust channel manifest",
     )
     channel_text = toolchain.read_bounded(channel, max_bytes=MAX_CHANNEL_BYTES)
@@ -1368,12 +1407,11 @@ def install_toolchain(temp: Path) -> dict:
     archive = downloads / (
         f"rust-{toolchain.RUST_VERSION}-{toolchain.HOST_TRIPLE}.tar.xz"
     )
-    archive_info = toolchain.download_pinned_file(
+    archive_info = download_pinned_file(
         url=toolchain.RUST_ARCHIVE_URL,
         expected_sha256=toolchain.RUST_ARCHIVE_SHA256,
         destination=archive,
         max_bytes=MAX_ARCHIVE_BYTES,
-        mode=0o444,
         label="Rust distribution archive",
     )
     metadata = toolchain.archive_metadata(archive)
@@ -1465,6 +1503,7 @@ def install_toolchain(temp: Path) -> dict:
             "rustc_commit": rustc_values.get("commit-hash"),
             "rustc_host": rustc_values.get("host"),
             "cargo": cargo_text,
+            "cargo_probe_network_policy": "unsandboxed cargo -V; version only",
         },
     }
 
@@ -1472,6 +1511,7 @@ def install_toolchain(temp: Path) -> dict:
 def sandbox_profile(
     *,
     scratch: Path,
+    fixture: Path,
     protected: tuple[Path, ...],
     writable: tuple[Path, ...],
 ) -> str:
@@ -1491,6 +1531,11 @@ def sandbox_profile(
             '(literal "/dev/random"))',
             '(deny file-read* (subpath "/Users"))',
             f'(allow file-read* (subpath "{quote_profile_path(scratch)}"))',
+            # Match both config names on case-insensitive runner filesystems.
+            '(deny file-read-data (regex #"/[.][Cc][Aa][Rr][Gg][Oo]/'
+            '[Cc][Oo][Nn][Ff][Ii][Gg]([.][Tt][Oo][Mm][Ll])?$"))',
+            '(allow file-read-data (literal '
+            f'"{quote_profile_path(fixture / ".cargo" / "config.toml")}"))',
         ]
     )
     return "\n".join(lines) + "\n"
@@ -1652,6 +1697,7 @@ def negative_control(
         "negative",
         sandbox_profile(
             scratch=temp,
+            fixture=negative_fixture,
             protected=(
                 negative_fixture,
                 negative_vendor,
@@ -1703,17 +1749,20 @@ def negative_control(
         not binary.exists(),
         "the missing-cfg-if negative control produced a binary",
     )
-    failed_as_expected = negative_failure_identifies_cfg_if(
-        result.returncode, combined
+    failed_as_expected = not result.stdout and negative_failure_identifies_cfg_if(
+        result.returncode, result.stderr, fixture=negative_fixture, vendor=negative_vendor
     )
     require(
         failed_as_expected,
-        "the negative control did not explicitly identify missing cfg-if",
+        "the negative control did not report missing cfg-if from the offline "
+        "registry replacement",
     )
     return {
         "context": "same frozen fixture, lock, source config and Git input",
         "negative_vendor_packages": [git_name],
         "missing_dependency": REGISTRY_NAME,
+        "missing_dependency_version": REGISTRY_VERSION,
+        "cargo_offline": True,
         "exit": result.returncode,
         "failed_as_expected": failed_as_expected,
         "output_bytes": len(combined),
@@ -1765,11 +1814,11 @@ def new_report() -> dict:
             "the full 659-package Alloto closure is not attempted",
             "no candidate, #17, #31 or #36 execution, accounts, sudo, "
             "process-tree cleanup, cancellation, publish or deploy",
-            "no client config, credential, real user path, external service or "
-            "application execution",
-            "Cargo never uses network in this trial; the fixed-origin downloader "
-            "fetches only pinned toolchain/crate inputs and no OS per-host egress "
-            "rule is claimed",
+            "no client config, credentials, real user paths or application execution",
+            "OS-offline Cargo evidence covers only dependency-resolving Cargo builds; "
+            "cargo -V is an unsandboxed version probe",
+            "the fixed-origin downloader rejects redirects and fetches only pinned "
+            "toolchain/crate inputs; no OS per-host egress rule is claimed",
             "the trusted-download/vendor/offline boundary is proved for this "
             "fixture only; the full closure needs separate reviewed work",
         ],
@@ -1889,7 +1938,7 @@ def run_trial(report: dict, provenance: dict) -> None:
             "directories": "0555",
             "enforcement": (
                 "private 0700 scratch; snapshot includes content, mode, owner, "
-                "inode and device; the only Cargo profile denies network and "
+                "inode and device; both Cargo build profiles deny network and "
                 "writes to the source, vendor and build-config roots, leaving "
                 "only the disposable target/home/tmp/logs writable"
             ),
@@ -1935,10 +1984,9 @@ def run_trial(report: dict, provenance: dict) -> None:
             "sha256": download_info["sha256"],
             "bytes": download_info["bytes"],
             "fixed_origin": True,
-            "cargo_network": False,
         }
         report["network_scope"] = {
-            "cargo": "no network; every Cargo invocation used --offline",
+            "http_redirects": "rejected before follow on toolchain and crate downloads",
             "fixed_downloads": [
                 {
                     "purpose": "toolchain",
@@ -2016,6 +2064,7 @@ def run_trial(report: dict, provenance: dict) -> None:
             "build",
             sandbox_profile(
                 scratch=temp,
+                fixture=fixture,
                 protected=(fixture, vendor, build_home),
                 writable=(target, home, tmp, logs),
             ),
@@ -2080,7 +2129,6 @@ def run_trial(report: dict, provenance: dict) -> None:
             "the fixture marker is wrong",
         )
         report["checks"]["build_offline"] = True
-        report["checks"]["cargo_offline_only"] = True
         report["checks"]["source_unchanged_after_build"] = True
         report["checks"]["vendor_unchanged_after_build"] = True
         report["checks"]["build_config_unchanged_after_build"] = True
@@ -2101,15 +2149,21 @@ def run_trial(report: dict, provenance: dict) -> None:
         report["checks"]["negative_missing_cfg_if"] = True
         report["checks"]["negative_failed"] = True
         report["checks"]["negative_source_unchanged"] = True
+        report["checks"]["dependency_resolving_cargo_offline"] = True
+        report["network_scope"]["dependency_resolving_cargo"] = {
+            "invocations": ["build", "negative_control"],
+            "command": "cargo build --locked --offline",
+            "os_network_denied": True,
+        }
 
         report["stage"] = "complete"
         report["status"] = "passed"
         report["reason"] = (
             "reviewed fixture frozen; the fixed-origin trusted downloader "
             "downloaded only the pinned crate archive; the sanitized read-only "
-            "vendor source and build config were authenticated; every Cargo "
-            "invocation was --offline under OS network denial and the negative "
-            "control explicitly reported missing cfg-if"
+            "vendor source and build config were authenticated; both dependency-"
+            "resolving Cargo builds ran --offline under OS network denial; the "
+            "negative control reported missing cfg-if from the registry replacement"
         )
     finally:
         force_rmtree(temp)

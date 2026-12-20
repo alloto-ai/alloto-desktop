@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -21,7 +22,10 @@ import tarfile
 import tempfile
 import types
 import unittest
+import urllib.request
+from email.message import Message
 from pathlib import Path
+from urllib.response import addinfourl
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -315,6 +319,88 @@ class FixtureTests(unittest.TestCase):
             (root / "src" / "main.rs").write_text("x\n", encoding="utf-8")
 
 
+class DownloadTests(unittest.TestCase):
+    payload = b"synthetic pinned download\n"
+
+    def response(self, url, *, location=None):
+        headers = Message()
+        if location is not None:
+            headers["Location"] = location
+        result = addinfourl(
+            io.BytesIO(self.payload), headers, url, 302 if location else 200
+        )
+        result.msg = "Found" if location else "OK"
+        return result
+
+    def test_all_preparation_downloads_stop_before_following_redirects(self):
+        channel = trial.toolchain.RUST_CHANNEL_URL
+        archive = trial.toolchain.RUST_ARCHIVE_URL
+        crate = trial.CRATE_URL
+        for redirect_at, prepare, expected_requests in (
+            (channel, trial.install_toolchain, [channel]),
+            (archive, trial.install_toolchain, [channel, archive]),
+            (crate, trial.download_pinned_crate, [crate]),
+        ):
+            for location in ("https://unapproved.invalid/artifact", "/other"):
+                with self.subTest(download=redirect_at, location=location):
+                    opened = []
+
+                    def transport(_, request, **kwargs):
+                        url = request.full_url
+                        opened.append(url)
+                        return self.response(
+                            url, location=location if url == redirect_at else None
+                        )
+
+                    with (
+                        private_base() as raw,
+                        mock.patch.object(urllib.request.AbstractHTTPHandler,
+                                          "do_open", side_effect=transport),
+                        mock.patch.object(trial.toolchain, "RUST_CHANNEL_SHA256",
+                                          sha256_bytes(self.payload)),
+                        mock.patch.object(trial.toolchain, "verify_channel_metadata",
+                                          return_value={}),
+                        self.assertRaisesRegex(trial.PreflightError, "download"),
+                    ):
+                        prepare(Path(raw))
+                    self.assertEqual(opened, expected_requests)
+
+    def test_unapproved_initial_toolchain_url_is_rejected_before_transport(self):
+        for url in ("https://unapproved.invalid/artifact",
+                    "http://static.rust-lang.org/dist/channel-rust-1.100.1.toml"):
+            with (
+                self.subTest(url=url),
+                private_base() as raw,
+                mock.patch.object(trial.toolchain, "RUST_CHANNEL_URL", url),
+                mock.patch.object(urllib.request.AbstractHTTPHandler, "do_open",
+                                  side_effect=AssertionError("unapproved request")),
+                self.assertRaisesRegex(trial.PreflightError, "approved"),
+            ):
+                trial.install_toolchain(Path(raw))
+
+    def test_direct_crate_download_checks_hash_and_byte_bound(self):
+        for expected, limit, error in (
+            (sha256_bytes(self.payload), len(self.payload), None),
+            ("0" * 64, len(self.payload), "reviewed hash"),
+            (sha256_bytes(self.payload), len(self.payload) - 1, "exceeded"),
+        ):
+            with (
+                self.subTest(error=error),
+                private_base() as raw,
+                mock.patch.object(urllib.request.AbstractHTTPHandler, "do_open",
+                                  return_value=self.response(trial.CRATE_URL)),
+                mock.patch.object(trial, "REGISTRY_CHECKSUM", expected),
+                mock.patch.object(trial, "MAX_CRATE_BYTES", limit),
+            ):
+                if error:
+                    with self.assertRaisesRegex(trial.PreflightError, error):
+                        trial.download_pinned_crate(Path(raw))
+                else:
+                    info = trial.download_pinned_crate(Path(raw))
+                    self.assertEqual(info["path"].read_bytes(), self.payload)
+                    self.assertEqual(info["sha256"], expected)
+
+
 class VendorTests(unittest.TestCase):
     top = "cfg-if-1.0.0"
     source = b"pub const SYNTHETIC: u8 = 1;\n"
@@ -500,28 +586,50 @@ class VendorTests(unittest.TestCase):
                     build_home=build_home,
                     vendor=vendor,
                 )
+            (root / ".cargo" / "config.toml").unlink()
+            (home / ".cargo" / "config").symlink_to(root / "nonexistent")
+            with self.assertRaisesRegex(trial.PreflightError, "home Cargo config"):
+                trial.assert_no_ancestor_cargo_config(
+                    fixture=fixture, home=home, build_home=build_home, vendor=vendor,
+                )
 
-    def test_negative_failure_must_name_cfg_if_not_root_or_generic_offline(self):
-        self.assertTrue(
-            trial.negative_failure_identifies_cfg_if(
-                101, "error: no matching package named `cfg-if` found"
-            )
+    def test_negative_failure_matches_cargo_1_100_1_offline_diagnostic(self):
+        # Cargo's resolver reports the package name, not its version. The
+        # fixture's frozen manifest and lock bind cfg-if to exactly 1.0.0.
+        diagnostic = (
+            "error: no matching package named `cfg-if` found\n"
+            "location searched: directory source `/synthetic/negative-vendor` "
+            "(which is replacing registry `crates-io`)\n"
+            "required by package `alloto-preflight-fixture v0.1.0 "
+            "(/synthetic/negative-fixture)`\n"
+            "note: offline mode (via `--offline`) can sometimes cause surprising "
+            "resolution failures\n"
+            "help: if this error is too confusing you may wish to retry without `--offline`\n"
         )
-        self.assertFalse(
-            trial.negative_failure_identifies_cfg_if(
-                101, "error: no matching package named `alloto-fixture` found"
-            )
+        cases = (
+            (101, diagnostic, True),
+            (0, diagnostic, False),
+            (1, diagnostic, False),
+            (101, diagnostic.splitlines()[0] + "\n", False),
+            (101, diagnostic.replace("`cfg-if`", "`cfg-if-other`"), False),
+            (101, diagnostic.replace("negative-vendor", "ordinary-vendor"), False),
+            (101, diagnostic.replace("crates-io", "another-registry"), False),
+            (101, diagnostic.replace("negative-fixture", "other-fixture"), False),
+            (101, "\n".join(diagnostic.splitlines()[:3]) + "\n", False),
+            (101, "error: failed to find directory; cfg-if is in Cargo.lock\n", False),
+            (101, "error: unrelated lockfile failure\n" + diagnostic, False),
+            (101, diagnostic + "error: unrelated compiler failure\n", False),
         )
-        self.assertFalse(
-            trial.negative_failure_identifies_cfg_if(
-                101, "error: offline mode (--offline)"
-            )
-        )
-        self.assertFalse(
-            trial.negative_failure_identifies_cfg_if(
-                0, "no matching package named `cfg-if` found"
-            )
-        )
+        for code, stderr, accepted in cases:
+            with self.subTest(code=code, stderr=stderr):
+                self.assertEqual(
+                    trial.negative_failure_identifies_cfg_if(
+                        code, stderr,
+                        fixture=Path("/synthetic/negative-fixture"),
+                        vendor=Path("/synthetic/negative-vendor"),
+                    ),
+                    accepted,
+                )
 
 
 class LaunchTests(unittest.TestCase):
@@ -604,6 +712,7 @@ class ProfileTests(unittest.TestCase):
         target.mkdir()
         text = trial.sandbox_profile(
             scratch=scratch,
+            fixture=source,
             protected=(source, vendor, build_home),
             writable=(target,),
         )
@@ -640,6 +749,33 @@ class ProfileTests(unittest.TestCase):
         self.assertNotIn("d1_", source)
         self.assertNotIn("/Users", source)
 
+    def test_both_profiles_deny_ambient_cargo_config_data_reads(self):
+        scratch = Path("/synthetic/trial")
+        for prefix in ("", "negative-"):
+            with self.subTest(profile=prefix or "ordinary"):
+                fixture = scratch / f"{prefix}fixture"
+                build_home = scratch / f"{prefix}build-home"
+                text = trial.sandbox_profile(
+                    scratch=scratch,
+                    fixture=fixture,
+                    protected=(fixture, scratch / f"{prefix}vendor", build_home),
+                    writable=(scratch / "home", scratch / f"{prefix}target"),
+                )
+                rules = re.findall(r'^\(deny file-read-data \(regex #"([^"]+)"\)\)$',
+                                   text, re.MULTILINE)
+                self.assertEqual(len(rules), 1)
+                for path in ("/synthetic/.cargo/config", "/.cargo/config.toml",
+                             f"{scratch}/home/.cargo/config.toml",
+                             f"{fixture}/.cargo/config",
+                             "/synthetic/.Cargo/Config.TOML"):
+                    self.assertRegex(path, rules[0])
+                self.assertNotRegex(str(build_home / "config.toml"), rules[0])
+                self.assertEqual(
+                    text.splitlines()[-2:],
+                    [f'(deny file-read-data (regex #"{rules[0]}"))',
+                     f'(allow file-read-data (literal "{fixture}/.cargo/config.toml"))'],
+                )
+
 
 class RefusalTests(unittest.TestCase):
     def test_closed_launch_refuses_without_file_work_or_network(self):
@@ -648,7 +784,7 @@ class RefusalTests(unittest.TestCase):
             mock.patch("sys.stdout", out),
             mock.patch.object(trial.tempfile, "mkdtemp") as mkdtemp,
             mock.patch.object(
-                trial.toolchain, "download_pinned_file"
+                urllib.request, "build_opener"
             ) as download,
         ):
             code = trial.main(
@@ -671,7 +807,9 @@ class RefusalTests(unittest.TestCase):
         self.assertTrue(any("process-tree" in item for item in report["limits"]))
         self.assertTrue(any("#31" in item for item in report["limits"]))
         self.assertTrue(any("per-host egress" in item for item in report["limits"]))
-        self.assertTrue(any("Cargo never uses network" in item for item in report["limits"]))
+        self.assertTrue(any("dependency-resolving Cargo" in item for item in report["limits"]))
+        self.assertTrue(any("cargo -V" in item and "unsandboxed" in item
+                            for item in report["limits"]))
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
             trial.finish(report)
@@ -680,15 +818,10 @@ class RefusalTests(unittest.TestCase):
         self.assertNotIn("Path", document)
 
     def test_closed_port_is_an_error_not_a_permission_denial(self):
-        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        try:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-            out = io.StringIO()
-            with mock.patch("sys.stdout", out):
-                code = trial.connect_main(port)
-        finally:
-            probe.close()
+        out = io.StringIO()
+        with mock.patch.object(socket, "socket") as sock, mock.patch("sys.stdout", out):
+            sock.return_value.connect.side_effect = ConnectionRefusedError(61, "refused")
+            code = trial.connect_main(12345)
         self.assertEqual(code, 4)
         self.assertTrue(out.getvalue().strip().startswith("error:"))
 
@@ -799,7 +932,7 @@ class ScriptBoundaryTests(unittest.TestCase):
             "vendor_git_package", "verify_vendor", "CRATE_URL",
             "build_config_text", "assert_no_ancestor_cargo_config",
             "assert_no_ambient_cargo_config",
-            "negative_failure_identifies_cfg_if", "cargo_offline_only",
+            "negative_failure_identifies_cfg_if", "dependency_resolving_cargo_offline",
             "vendor_unchanged_after_build",
             "build_config_unchanged_after_build",
         ):
@@ -807,6 +940,8 @@ class ScriptBoundaryTests(unittest.TestCase):
         # No Cargo fetch/network path remains.
         self.assertNotIn('"fetch", "--locked"', text)
         self.assertNotIn('"CARGO_NET_OFFLINE": "false"', text)
+        self.assertNotIn("every Cargo invocation", text)
+        self.assertNotIn("Cargo never uses network", text)
         body = text.split("def run_trial", 1)[1]
         for first, second in (
             ('freeze_tree(fixture)', 'report["stage"] = "download"'),
@@ -814,6 +949,8 @@ class ScriptBoundaryTests(unittest.TestCase):
             ('report["stage"] = "vendor"', 'report["stage"] = "prebuild"'),
             ('report["stage"] = "prebuild"', 'report["stage"] = "build"'),
             ('report["stage"] = "build"', 'report["stage"] = "negative"'),
+            ('report["negative_control"] = negative_control(',
+             'report["checks"]["dependency_resolving_cargo_offline"] = True'),
         ):
             self.assertLess(body.index(first), body.index(second))
         self.assertLess(
