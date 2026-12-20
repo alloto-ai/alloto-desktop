@@ -1,10 +1,8 @@
-//! D2 GPUI UI trial.
+//! Five-screen GPUI desktop UI.
 //!
-//! This module is intentionally not wired into `main.rs` yet. It owns the five
-//! required screens and a fake core so it can be developed while D1 and D3 are
-//! still changing shared files. The production integration adds `pub mod ui;`
-//! to `lib.rs` and swaps `mock::FakeCore` for the D1 `alloto_core::setup`
-//! implementation.
+//! The ordinary `alloto-desktop` launch opens this view through `main.rs`; the
+//! probe path keeps the D0 scaffold window for CI. The screens still read the
+//! fake core in `mock.rs` until the D1 adapter replaces it.
 //!
 //! Nothing in this module persists an API key, opens the OS keychain, performs
 //! network I/O, writes a user configuration, or starts a client application.
@@ -14,6 +12,7 @@
 #![allow(dead_code)]
 
 pub mod app;
+pub mod assets;
 pub mod contract;
 pub mod copy;
 pub mod mock;

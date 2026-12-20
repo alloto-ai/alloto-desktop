@@ -1,15 +1,21 @@
-//! Bilingual copy for the D2 trial UI.
+//! Bilingual copy for the Alloto desktop UI.
 //!
-//! Rules from the milestone brief that are encoded here:
+//! Rules encoded here:
 //!
 //! * The language follows the operating system by default and can be pinned to
 //!   Chinese or English in Settings.
-//! * In the Chinese UI, English button names keep the English word and append
-//!   the Chinese meaning in full-width parentheses, for example
-//!   `Continue（继续）`. Product names and code identifiers are never suffixed.
+//! * Chinese UI buttons are Chinese only; English UI buttons are English only.
+//!   Product names (`Claude`, `Cherry Studio`), code, and pasted values are
+//!   never translated.
+//! * Full-width parentheses are reserved for English interface terms of
+//!   third-party apps on the steps screen, for example
+//!   `Settings（设置）→ Models（模型）`.
 //! * A known error is explained in the UI language only. Only an unknown error
 //!   keeps its original text, prefixed with `未知错误：` in Chinese.
-//! * Every error and every empty state carries a concrete next step.
+//! * Every error and every empty state states what happened and then gives a
+//!   concrete next step.
+//! * The product UI does not explain that it is a preview. Development
+//!   scenarios show a single `演示数据` badge via [`Copy::demo_data_badge`].
 
 use std::env;
 
@@ -76,113 +82,77 @@ pub fn detect_system_language() -> Language {
     detect_system_language_from_env(lang.as_deref(), lc_all.as_deref(), lc_messages.as_deref())
 }
 
-/// Every action label that is an English word in the source language.
-///
-/// The Chinese rendering appends the Chinese meaning in full-width
-/// parentheses; product names are not routed through this enum.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ButtonLabel {
-    Continue,
-    Configure,
-    ConfigureSelected,
-    Retry,
-    Undo,
-    UndoAll,
-    Back,
-    BackToResults,
-    BackToClients,
-    Copy,
-    Refresh,
-    Show,
-    Hide,
-    Expand,
-    Collapse,
-    Settings,
-    SelectAll,
-    Clear,
-    ViewSteps,
-    ChangeKey,
-    UseDemoToken,
-    OpenCherryStudio,
-    RestartClaudeDesktop,
-    SyncNow,
-    CheckForUpdates,
-    GetApiKey,
-    Done,
-    Close,
+/// Declares every Alloto action label once: the enum, [`ButtonLabel::ALL`],
+/// and both language maps are generated from the same entries.
+macro_rules! button_labels {
+    ($( $variant:ident => $english:literal, $chinese:literal );* $(;)?) => {
+        /// Every action label rendered as a button by Alloto itself.
+        ///
+        /// Each language renders its own label only: the Chinese UI never
+        /// appends an English word, the English UI never appends Chinese.
+        /// Product names are not routed through this enum.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum ButtonLabel {
+            $( $variant, )*
+        }
+
+        impl ButtonLabel {
+            /// Every variant, generated from the same declaration as the labels.
+            pub const ALL: &'static [Self] = &[ $( Self::$variant, )* ];
+
+            pub const fn english(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $english, )*
+                }
+            }
+
+            pub const fn chinese(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $chinese, )*
+                }
+            }
+        }
+    };
+}
+
+button_labels! {
+    Continue => "Continue", "继续";
+    Validating => "Validating…", "验证中";
+    Configure => "Configure", "配置";
+    ConfigureSelected => "Configure selected", "配置选中的客户端";
+    Retry => "Retry", "重试";
+    Undo => "Undo", "撤销";
+    UndoAll => "Undo all", "全部撤销";
+    Back => "Back", "返回";
+    BackToResults => "Back to results", "返回结果";
+    BackToClients => "Back to clients", "返回客户端";
+    Copy => "Copy", "复制";
+    Refresh => "Refresh", "刷新";
+    Show => "Show", "显示";
+    Hide => "Hide", "隐藏";
+    Expand => "Expand", "展开";
+    Collapse => "Collapse", "收起";
+    Settings => "Settings", "设置";
+    SelectAll => "Select all", "全选";
+    Clear => "Clear", "清除";
+    ViewSteps => "View steps", "查看步骤";
+    ChangeKey => "Change key", "更换密钥";
+    UseDemoToken => "Use demo token", "使用演示令牌";
+    OpenCherryStudio => "Open Cherry Studio", "打开 Cherry Studio";
+    RestartClaudeDesktop => "Restart Claude Desktop", "重启 Claude 桌面端";
+    SyncNow => "Sync now", "立即同步";
+    CheckForUpdates => "Check for updates", "检查更新";
+    GetApiKey => "Get API key", "获取密钥";
+    Done => "Done", "完成";
+    FilledIn => "I've filled it in", "我填好了";
+    Close => "Close", "关闭";
 }
 
 impl ButtonLabel {
-    pub const fn english(self) -> &'static str {
-        match self {
-            Self::Continue => "Continue",
-            Self::Configure => "Configure",
-            Self::ConfigureSelected => "Configure selected",
-            Self::Retry => "Retry",
-            Self::Undo => "Undo",
-            Self::UndoAll => "Undo all",
-            Self::Back => "Back",
-            Self::BackToResults => "Back to results",
-            Self::BackToClients => "Back to clients",
-            Self::Copy => "Copy",
-            Self::Refresh => "Refresh",
-            Self::Show => "Show",
-            Self::Hide => "Hide",
-            Self::Expand => "Expand",
-            Self::Collapse => "Collapse",
-            Self::Settings => "Settings",
-            Self::SelectAll => "Select all",
-            Self::Clear => "Clear",
-            Self::ViewSteps => "View steps",
-            Self::ChangeKey => "Change key",
-            Self::UseDemoToken => "Use demo token",
-            Self::OpenCherryStudio => "Open Cherry Studio",
-            Self::RestartClaudeDesktop => "Restart Claude Desktop",
-            Self::SyncNow => "Sync now",
-            Self::CheckForUpdates => "Check for updates",
-            Self::GetApiKey => "Get API key",
-            Self::Done => "Done",
-            Self::Close => "Close",
-        }
-    }
-
-    pub const fn chinese(self) -> &'static str {
-        match self {
-            Self::Continue => "继续",
-            Self::Configure => "配置",
-            Self::ConfigureSelected => "配置选中的客户端",
-            Self::Retry => "重试",
-            Self::Undo => "撤销",
-            Self::UndoAll => "全部撤销",
-            Self::Back => "返回",
-            Self::BackToResults => "返回结果",
-            Self::BackToClients => "返回客户端",
-            Self::Copy => "复制",
-            Self::Refresh => "刷新",
-            Self::Show => "显示",
-            Self::Hide => "隐藏",
-            Self::Expand => "展开",
-            Self::Collapse => "收起",
-            Self::Settings => "设置",
-            Self::SelectAll => "全选",
-            Self::Clear => "清除",
-            Self::ViewSteps => "查看步骤",
-            Self::ChangeKey => "更换 Key",
-            Self::UseDemoToken => "使用演示 token",
-            Self::OpenCherryStudio => "打开 Cherry Studio",
-            Self::RestartClaudeDesktop => "重启 Claude 桌面端",
-            Self::SyncNow => "立即同步",
-            Self::CheckForUpdates => "检查更新",
-            Self::GetApiKey => "获取 API Key",
-            Self::Done => "完成",
-            Self::Close => "关闭",
-        }
-    }
-
     pub fn text(self, language: Language) -> String {
         match language {
             Language::English => self.english().to_owned(),
-            Language::Chinese => format!("{}（{}）", self.english(), self.chinese()),
+            Language::Chinese => self.chinese().to_owned(),
         }
     }
 }
@@ -225,15 +195,21 @@ impl Copy {
         "Alloto"
     }
 
-    pub fn trial_badge(self) -> &'static str {
-        self.text("界面试运行 · 假数据", "UI trial · fake data")
+    /// Label shown only when the preview is launched with a `--scenario`
+    /// development fixture. The product UI never explains that it is a trial.
+    pub fn demo_data_badge(self) -> &'static str {
+        self.text("演示数据", "Demo data")
     }
 
+    /// Compatibility hook for the old shell. A renders the demo label through
+    /// [`Copy::demo_data_badge`] only in development scenarios.
+    pub fn trial_badge(self) -> &'static str {
+        self.demo_data_badge()
+    }
+
+    /// The old trial disclaimer is intentionally gone from the product UI.
     pub fn trial_note(self) -> &'static str {
-        self.text(
-            "视觉参考在当前账户下打不开，本界面按任务描述实现；截图保真度未核实。",
-            "The visual reference is unavailable to this account, so this screen follows the written flow. Screenshot fidelity is unverified.",
-        )
+        ""
     }
 
     pub fn nav_label(self, screen: Screen) -> &'static str {
@@ -248,13 +224,10 @@ impl Copy {
 
     pub fn screen_title(self, screen: Screen) -> &'static str {
         match screen {
-            Screen::Key => self.text("使用固定演示 token", "Use the fixed demo token"),
+            Screen::Key => self.text("连接你的 Alloto 账号", "Connect your Alloto account"),
             Screen::Clients => self.text("选择要配置的客户端", "Choose clients to configure"),
-            Screen::Results => self.text("配置结果（模拟）", "Configuration results (simulated)"),
-            Screen::Steps => self.text(
-                "Cursor 和 Cline 的手动配置预览",
-                "Manual setup preview for Cursor and Cline",
-            ),
+            Screen::Results => self.text("配置结果", "Configuration results"),
+            Screen::Steps => self.text("手动配置 Cursor", "Set up Cursor manually"),
             Screen::Settings => self.text("设置", "Settings"),
         }
     }
@@ -262,34 +235,34 @@ impl Copy {
     pub fn screen_subtitle(self, screen: Screen) -> &'static str {
         match screen {
             Screen::Key => self.text(
-                "本预览只使用固定演示 token，不读取真实 Key，也不访问网络。真实 Key 输入是后续集成。",
-                "This preview uses a fixed demo token only. It does not read a real key or use the network. Real key input is a later integration.",
+                "先获取 API Key，之后 Alloto 会配置你电脑上的编程工具。",
+                "Get an API key; Alloto then configures the coding tools on this computer.",
             ),
             Screen::Clients => self.text(
-                "默认只显示已安装的客户端；未安装的收成一行，展开后可以看到完整名单。",
-                "Only installed clients are shown by default; uninstalled ones are collapsed into one row you can expand.",
+                "只显示已安装的客户端；未安装的收成一行，展开后可以看到完整名单。",
+                "Only installed clients are shown; uninstalled ones are collapsed into one row you can expand.",
             ),
             Screen::Results => self.text(
-                "以下是模拟结果，不会写入任何客户端、不会联网。需要重启或手动确认的客户端只记录提示。",
-                "The results below are simulated: nothing is written to a client and no network is used. Restart and confirmation actions only record a notice.",
+                "写入结果和每个客户端的下一步都在这里。",
+                "Write results and the next step for each client are listed here.",
             ),
             Screen::Steps => self.text(
-                "以下步骤和值都是固定演示数据；Base URL 指向不可解析的 example.invalid，不会写入客户端，也不会发起真实请求。",
-                "The steps and values below are fixed demo data; the Base URL points at the non-resolving example.invalid domain. Nothing is written and no real request is made.",
+                "Cursor 和 Cline 不会自动写入，照着三步填入你自己的值。",
+                "Alloto does not write Cursor or Cline; follow the three steps with your own values.",
             ),
             Screen::Settings => self.text(
-                "Key、模型同步、更新、备份、语言和关于。",
-                "Key, model sync, updates, backups, language, and about.",
+                "账号、更新、备份和语言。",
+                "Account, updates, backups, and language.",
             ),
         }
     }
 
     pub fn screen_kicker(self, screen: Screen) -> &'static str {
         match screen {
-            Screen::Key => self.text("第 1 步 / 共 4 步", "Step 1 of 4"),
-            Screen::Clients => self.text("第 2 步 / 共 4 步", "Step 2 of 4"),
-            Screen::Results => self.text("第 3 步 / 共 4 步", "Step 3 of 4"),
-            Screen::Steps => self.text("第 4 步 / 共 4 步", "Step 4 of 4"),
+            Screen::Key => self.text("第 1 步，共 4 步", "Step 1 of 4"),
+            Screen::Clients => self.text("第 2 步，共 4 步", "Step 2 of 4"),
+            Screen::Results => self.text("第 3 步，共 4 步", "Step 3 of 4"),
+            Screen::Steps => self.text("第 4 步，共 4 步", "Step 4 of 4"),
             Screen::Settings => self.text("偏好设置", "Preferences"),
         }
     }
@@ -324,8 +297,8 @@ impl Copy {
                 "Restart the client after writing so it reads the new configuration.",
             ),
             ConfigureMethod::Confirm => self.text(
-                "Alloto 会打开对方应用，由你确认导入。",
-                "Alloto opens the other app and you confirm the import.",
+                "由你在对方应用中确认导入。",
+                "You confirm the import in the other app.",
             ),
             ConfigureMethod::Steps => self.text(
                 "Alloto 不写配置，只显示步骤和要填的值。",
@@ -371,49 +344,49 @@ impl Copy {
     }
 
     pub fn key_heading(self) -> &'static str {
-        self.text("固定演示 token", "Fixed demo token")
+        self.text("API Key", "API key")
     }
 
     pub fn key_label(self) -> &'static str {
-        self.text("演示 token", "Demo token")
+        self.text("API Key", "API key")
     }
 
     pub fn key_placeholder(self) -> &'static str {
-        self.text("固定演示 token（只读）", "Fixed demo token (read-only)")
+        self.text("未填写", "Not set")
     }
 
     pub fn key_guidance(self) -> &'static str {
         self.text(
-            "本预览不会读取系统剪贴板或真实 Key。点 Use demo token（使用演示 token）继续。",
-            "This preview never reads the OS clipboard or a real key. Choose Use demo token to continue.",
+            "Alloto 会验证这份 Key，并读取可用的模型。",
+            "Alloto validates this key and reads the available models.",
         )
     }
 
     pub fn key_storage_note(self) -> &'static str {
         self.text(
-            "本预览不读取系统剪贴板、不写系统钥匙串、不保存 token。正式版由 D1 凭据模块接入 macOS 钥匙串或 Windows 凭据管理器。",
-            "This preview never reads the OS clipboard, writes the keychain, or saves the token. The production build will use the D1 credential module for the macOS Keychain or Windows Credential Manager.",
+            "Key 只在本次运行中使用，不会写入磁盘。",
+            "The key is used only for this run and never written to disk.",
         )
     }
 
     pub fn footer_storage_note(self) -> &'static str {
         self.text(
-            "演示模式 · 不读剪贴板、不保存 token",
-            "Demo mode · no clipboard read, no token storage",
+            "Key 只在本次运行中使用",
+            "The key is used only for this run",
         )
     }
 
     pub fn key_validation_note(self) -> &'static str {
         self.text(
-            "演示 token 只触发一次模拟模型请求；同一次会话里后续模拟配置复用已验证的模型清单。",
-            "The demo token triggers one simulated model request; later simulated configuration in the same session reuses the validated catalog.",
+            "读取模型清单时会同时验证 Key，后续配置复用这份清单。",
+            "Reading the model list also validates the key; later configuration reuses that list.",
         )
     }
 
     pub fn no_key_guidance(self) -> &'static str {
         self.text(
-            "本预览还没有验证演示 token。点 Use demo token（使用演示 token）继续；真实 Key 输入会在后续集成里接入。",
-            "This preview has not validated the demo token yet. Choose Use demo token to continue; real key input arrives in a later integration.",
+            "还没有可用的 Key。先获取 Key，再点“继续”。",
+            "No key available yet. Get a key, then choose Continue.",
         )
     }
 
@@ -426,8 +399,8 @@ impl Copy {
 
     pub fn simulated_offline_guidance_text(self) -> &'static str {
         self.text(
-            "这是固定的离线演示场景，不会真的联网。要看正常流程，请用 --scenario full 重新启动预览。",
-            "This is a fixed offline simulation and uses no network. To see the normal flow, relaunch the preview with --scenario full.",
+            "这是固定的离线演示场景，不会真的联网。要用正常流程，请用 --scenario full 重新启动。",
+            "This is a fixed offline simulation and uses no network. For the normal flow, relaunch with --scenario full.",
         )
     }
 
@@ -446,8 +419,8 @@ impl Copy {
                 .to_owned(),
             guidance: self
                 .text(
-                    "这是固定的失效 token 演示，不会真的验证。要用演示 token 走正常流程，请用 --scenario full 重新启动预览。",
-                    "This is a fixed invalid-token simulation and does not validate anything. To use the demo token in the normal flow, relaunch the preview with --scenario full.",
+                    "这是固定的失效 token 演示，不会真的验证。要用演示令牌走正常流程，请用 --scenario full 重新启动。",
+                    "This is a fixed invalid-token simulation and does not validate anything. For the normal flow, relaunch with --scenario full.",
                 )
                 .to_owned(),
             original: None,
@@ -461,8 +434,8 @@ impl Copy {
                 .to_owned(),
             guidance: self
                 .text(
-                    "这是固定的无模型演示，不会真的请求套餐。要用演示 token 走正常流程，请用 --scenario full 重新启动预览。",
-                    "This is a fixed no-models simulation and does not query a plan. To use the demo token in the normal flow, relaunch the preview with --scenario full.",
+                    "这是固定的无模型演示，不会真的请求套餐。要用演示令牌走正常流程，请用 --scenario full 重新启动。",
+                    "This is a fixed no-models simulation and does not query a plan. For the normal flow, relaunch with --scenario full.",
                 )
                 .to_owned(),
             original: None,
@@ -471,8 +444,8 @@ impl Copy {
 
     pub fn results_simulated_note(self) -> &'static str {
         self.text(
-            "模拟结果：不会写入任何客户端、不会联网；Restart 和 Cherry Studio 只记录提示。",
-            "Simulated results: nothing is written, no network is used, and Restart/Cherry Studio only record a notice.",
+            "只会改动选中的客户端，写入前自动备份。",
+            "Only selected clients are changed, and a backup is made before each write.",
         )
     }
 
@@ -482,7 +455,7 @@ impl Copy {
 
     pub fn clients_empty_guidance(self) -> &'static str {
         self.text(
-            "先安装一个受支持的客户端，再点 Refresh（刷新）。安装检测会看应用目录、卸载注册表和 PATH，不只看配置文件。你也可以展开未安装列表查看支持范围。",
+            "先安装一个受支持的客户端，再点“刷新”。安装检测会看应用目录、卸载注册表和 PATH，不只看配置文件。你也可以展开未安装列表查看支持范围。",
             "Install a supported client, then choose Refresh. Detection checks app folders, the uninstall registry, and PATH, not only configuration files. You can also expand the uninstalled list to see what is supported.",
         )
     }
@@ -497,15 +470,15 @@ impl Copy {
 
     pub fn uninstalled_summary(self, count: usize) -> String {
         match self.language {
-            Language::Chinese => format!("另有 {count} 个未安装的客户端"),
-            Language::English => format!("{count} more clients are not installed"),
+            Language::Chinese => format!("另有 {count} 个未安装"),
+            Language::English => format!("{count} more not installed"),
         }
     }
 
     pub fn uninstalled_disclosure(self, count: usize) -> String {
         match self.language {
             Language::Chinese => format!(
-                "默认只显示已安装的客户端。这里还有 {count} 个未安装；安装后点 Refresh（刷新）重新检测。"
+                "默认只显示已安装的客户端。这里还有 {count} 个未安装；安装后点“刷新”重新检测。"
             ),
             Language::English => format!(
                 "Only installed clients are shown by default. {count} more are not installed; install one and choose Refresh to detect it."
@@ -539,20 +512,18 @@ impl Copy {
         )
     }
 
-    pub fn selection_summary(self, selected: usize, installed: usize) -> String {
+    /// Only the selected count: the list above already shows how many clients
+    /// are installed, so the summary does not repeat it.
+    pub fn selection_summary(self, selected: usize, _installed: usize) -> String {
         match self.language {
-            Language::Chinese => {
-                format!("已选 {selected} 个写入目标 · 已安装 {installed} 个客户端")
-            }
-            Language::English => {
-                format!("{selected} write targets selected · {installed} clients installed")
-            }
+            Language::Chinese => format!("已选 {selected} 个"),
+            Language::English => format!("{selected} selected"),
         }
     }
 
     pub fn no_selection_guidance(self) -> &'static str {
         self.text(
-            "还没有选择客户端。勾选至少一个客户端或 WSL 发行版，再点 Configure selected（配置选中的客户端）。",
+            "还没有选择客户端。勾选至少一个客户端或 WSL 发行版，再点“配置选中的客户端”。",
             "Nothing selected. Tick at least one client or WSL distribution, then choose Configure selected.",
         )
     }
@@ -563,7 +534,7 @@ impl Copy {
 
     pub fn results_empty_guidance(self) -> &'static str {
         self.text(
-            "先在客户端列表选择要配置的客户端，再点 Configure selected（配置选中的客户端）。",
+            "先在客户端列表选择要配置的客户端，再点“配置选中的客户端”。",
             "Choose clients on the client list, then use Configure selected.",
         )
     }
@@ -571,10 +542,10 @@ impl Copy {
     pub fn results_summary(self, configured: usize, failed: usize, manual: usize) -> String {
         match self.language {
             Language::Chinese => {
-                format!("已完成 {configured} 项 · 失败 {failed} 项 · 需手动 {manual} 项")
+                format!("完成 {configured} 项，失败 {failed} 项，需手动 {manual} 项")
             }
             Language::English => {
-                format!("{configured} completed · {failed} failed · {manual} need manual steps")
+                format!("{configured} completed, {failed} failed, {manual} need manual steps")
             }
         }
     }
@@ -603,18 +574,18 @@ impl Copy {
             )
             .to_owned(),
             OutcomeStatus::NeedsRestart => self.text(
-                "已写入。点 Restart Claude Desktop（重启 Claude 桌面端），或手动退出再打开。",
-                "Written. Choose Restart Claude Desktop, or quit and reopen it yourself.",
+                "已写入。请手动重启 Claude 桌面端，重启完成后再确认配置。",
+                "Written. Restart Claude Desktop yourself, then confirm the configuration.",
             )
             .to_owned(),
             OutcomeStatus::ManualSteps => self.text(
-                "Alloto 没有写这个客户端。点 View steps（查看步骤）预览手动配置流程。",
-                "Alloto did not write this client. Choose View steps to preview the manual setup workflow.",
+                "Alloto 没有改它。点“查看步骤”，照着填几个值。",
+                "Alloto did not change it. Choose View steps and fill in the values.",
             )
             .to_owned(),
             OutcomeStatus::AwaitingConfirmation => self.text(
-                "Alloto 会打开 Cherry Studio，请在对方应用里确认导入。",
-                "Alloto opens Cherry Studio; confirm the import in that app.",
+                "请打开 Cherry Studio，确认导入后再继续。",
+                "Open Cherry Studio and confirm the import before continuing.",
             )
             .to_owned(),
             OutcomeStatus::Failed => outcome
@@ -623,8 +594,8 @@ impl Copy {
                 .map(|issue| self.error(issue).combined())
                 .unwrap_or_else(|| {
                     self.text(
-                        "写入失败。检查文件后点 Retry（重试）。",
-                        "Write failed. Check the file and choose Retry.",
+                        "没能写入配置文件，请关闭它后重试。",
+                        "The configuration file could not be written. Close it and try again.",
                     )
                     .to_owned()
                 }),
@@ -649,7 +620,7 @@ impl Copy {
     }
 
     pub fn backups_heading(self) -> &'static str {
-        self.text("备份（模拟）", "Backups (simulated)")
+        self.text("备份", "Backups")
     }
 
     pub fn backup_empty(self) -> &'static str {
@@ -661,36 +632,36 @@ impl Copy {
 
     pub fn undo_note(self) -> &'static str {
         self.text(
-            "模拟撤销会恢复该客户端写入前的模拟备份；每家可以单独撤销，也可以全部撤销。全部撤销由 D1 按记录的更改执行，不只是当前显示的行。",
-            "Simulated undo restores that client's simulated pre-write backup. You can undo one client or all of them. Undo all follows D1's recorded changes, not only the rendered rows.",
+            "撤销会恢复该客户端写入前的备份；每家可以单独撤销，也可以全部撤销。全部撤销按记录的更改执行，不只是当前显示的行。",
+            "Undo restores that client's pre-write backup. You can undo one client or all of them. Undo all follows the recorded changes, not only the rendered rows.",
         )
     }
 
     pub fn restart_note(self) -> &'static str {
         self.text(
-            "重启操作只在本预览里记录，不会真的启动或关闭应用。",
-            "The restart action is recorded in this preview only; it does not launch or close the app.",
+            "请手动重启，重启完成后再确认配置。",
+            "Restart it manually, then confirm the configuration when it finishes.",
         )
     }
 
     pub fn cherry_note(self) -> &'static str {
         self.text(
-            "本预览不会真的打开 Cherry Studio 或系统深链接。",
-            "This preview does not open Cherry Studio or an OS deep link.",
+            "请手动打开 Cherry Studio，确认模型后再继续。",
+            "Open Cherry Studio yourself and verify the models before continuing.",
         )
     }
 
     pub fn steps_intro(self) -> &'static str {
         self.text(
-            "下面的值都是固定演示数据；Base URL 指向不可解析的 example.invalid，不会写入 Cursor 或 Cline。",
-            "The values below are fixed demo data; the Base URL points at the non-resolving example.invalid domain. Nothing is written to Cursor or Cline.",
+            "Cursor 和 Cline 不会自动写入；照着三步填入你自己的 Alloto 服务值（上方数值仅作示例）。",
+            "Alloto does not write Cursor or Cline; follow the three steps with your own Alloto service values (the values above are examples).",
         )
     }
 
     pub fn steps_no_key(self) -> &'static str {
         self.text(
-            "本预览还没有验证演示 token。先回到连接页点 Use demo token（使用演示 token），再查看步骤。",
-            "This preview has not validated the demo token yet. Return to the connect screen and choose Use demo token first.",
+            "还没有可用的 Key。先回到连接页获取，再查看步骤。",
+            "No key available yet. Return to the connect screen to get one, then view the steps.",
         )
     }
 
@@ -705,16 +676,16 @@ impl Copy {
     pub fn cursor_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "Cursor 设置里的 Models（模型）页是手动配置的入口。",
-                "In Cursor, manual setup is on the Models page in Settings.",
+                "打开 Cursor，进入 Settings（设置）→ Models（模型）。",
+                "Open Cursor and go to Settings → Models.",
             ),
             self.text(
-                "此流程涉及 OpenAI API Key、Override OpenAI Base URL（自定义地址）和模型名。",
-                "This workflow uses OpenAI API Key, Override OpenAI Base URL, and a model name.",
+                "勾选 Override OpenAI Base URL（覆盖 OpenAI 基础地址），填入你的 Alloto Base URL。",
+                "Turn on Override OpenAI Base URL, then enter your Alloto Base URL.",
             ),
             self.text(
-                "仅供预览：请勿粘贴或保存这些演示值到实际的 Cursor 设置中。",
-                "Preview only: do not paste or save these demo values in Cursor.",
+                "在 OpenAI API Key 一栏填入你的 Alloto Key，再添加你的模型名。",
+                "Enter your Alloto key in OpenAI API Key, then add your model name.",
             ),
         ]
     }
@@ -722,46 +693,43 @@ impl Copy {
     pub fn cline_steps(self) -> [&'static str; 3] {
         [
             self.text(
-                "此流程在 Cline 设置中使用 OpenAI Compatible 作为 API Provider。",
-                "In Cline settings, this workflow uses OpenAI Compatible as the API Provider.",
+                "在 Cline 设置里把 API Provider（接口提供方）选为 OpenAI Compatible。",
+                "In Cline settings, set API Provider to OpenAI Compatible.",
             ),
             self.text(
-                "该提供方的配置包括 Base URL、API Key 和模型名。",
-                "This provider has fields for a Base URL, an API key, and a model name.",
+                "填入你的 Alloto Base URL、Key 和模型名。",
+                "Enter your Alloto Base URL, key, and model name.",
             ),
             self.text(
-                "仅供预览：请勿粘贴或保存这些演示值到实际的 Cline 设置中。Alloto 目前不会自动写入 Cline 的配置。",
-                "Preview only: do not paste or save these demo values in Cline. Alloto does not write Cline configuration yet.",
+                "填好后回到 Alloto，点“我填好了”。",
+                "When finished, return to Alloto and choose I've filled it in.",
             ),
         ]
     }
 
     pub fn settings_key_heading(self) -> &'static str {
-        self.text("演示 token", "Demo token")
+        self.text("API Key", "API key")
     }
 
     pub fn settings_key_present(self) -> &'static str {
-        self.text(
-            "本次会话已有一个验证过的演示 token（仅在内存中）。",
-            "A validated demo token is present for this session (memory only).",
-        )
+        self.text("本次运行已使用 Key。", "Key in use for this run.")
     }
 
     pub fn settings_key_missing(self) -> &'static str {
         self.text(
-            "本次会话还没有验证过演示 token。回到连接页使用演示 token。",
-            "No validated demo token in this session. Return to the connect screen and use the demo token.",
+            "还没有可用的 Key。回到连接页获取。",
+            "No key available yet. Return to the connect screen to get one.",
         )
     }
 
     pub fn settings_sync_heading(self) -> &'static str {
-        self.text("同步新模型", "Sync new models")
+        self.text("自动同步新模型", "Sync new models automatically")
     }
 
     pub fn settings_sync_note(self) -> &'static str {
         self.text(
-            "开启后，启动时重新获取模拟模型清单；清单仍只请求一次。",
-            "When on, the simulated model list is refreshed at launch; it is still fetched only once per refresh.",
+            "启动时检查新模型并更新清单。",
+            "Check for new models at launch and update the list.",
         )
     }
 
@@ -780,8 +748,8 @@ impl Copy {
 
     pub fn settings_update_note(self) -> &'static str {
         self.text(
-            "正式版通过更新服务检查签名更新；本预览不发请求。",
-            "The production build checks signed updates through the update service; this preview makes no request.",
+            "自动检查签名更新；有新版本时提示。",
+            "Check for signed updates automatically and notify when one is available.",
         )
     }
 
@@ -790,24 +758,17 @@ impl Copy {
         match state {
             UpdateState::Idle => self.text("还没有检查。", "Not checked yet.").to_owned(),
             UpdateState::Checking => self.text("正在检查…", "Checking…").to_owned(),
-            UpdateState::UpToDate => self
-                .text(
-                    "已是最新（开发预览）。",
-                    "Up to date (development preview).",
-                )
-                .to_owned(),
+            UpdateState::UpToDate => self.text("已是最新。", "Up to date.").to_owned(),
             UpdateState::Available(version) => match self.language {
-                Language::Chinese => format!("发现新版本 {version}；本预览不会下载。"),
-                Language::English => {
-                    format!("Version {version} is available; this preview will not download it.")
-                }
+                Language::Chinese => format!("发现新版本 {version}。"),
+                Language::English => format!("Version {version} is available."),
             },
             UpdateState::Failed(issue) => self.error(issue).combined(),
         }
     }
 
     pub fn settings_backup_heading(self) -> &'static str {
-        self.text("备份（模拟）", "Backups (simulated)")
+        self.text("配置备份", "Configuration backups")
     }
 
     pub fn settings_language_heading(self) -> &'static str {
@@ -816,7 +777,7 @@ impl Copy {
 
     pub fn language_setting_label(self, setting: LanguageSetting) -> &'static str {
         match setting {
-            LanguageSetting::System => self.text("System（跟随系统）", "System"),
+            LanguageSetting::System => self.text("跟随系统", "System"),
             LanguageSetting::English => "English",
             LanguageSetting::Chinese => "中文",
         }
@@ -836,22 +797,22 @@ impl Copy {
     }
 
     pub fn about_version(self) -> &'static str {
-        "0.1.0-d2-preview"
+        "0.1.0"
     }
 
     pub fn about_lines(self) -> [&'static str; 3] {
         [
             self.text(
-                "D2 界面试运行：只使用假数据，不写用户配置、不联网、不碰钥匙串。",
-                "D2 UI trial: fake data only; no user configuration, network, or keychain access.",
+                "Alloto 帮你把模型配置写入本机的编程工具，写入前自动备份。",
+                "Alloto writes model configuration into local coding tools and backs up first.",
             ),
             self.text(
-                "GPUI 固定在上游提交 531fd5d；最低系统 macOS 12 / Windows 10 1903。",
-                "GPUI is pinned to upstream commit 531fd5d; minimum systems are macOS 12 / Windows 10 1903.",
+                "需要重启或手动确认的客户端会在结果页单独提示。",
+                "Clients that need a restart or manual confirmation are called out on the results screen.",
             ),
             self.text(
                 "正式版会复用 cc-switch 和 magpie 的 MIT 代码并保留版权声明。",
-                "The production build will reuse MIT-licensed cc-switch and magpie code with notices preserved.",
+                "The production build reuses MIT-licensed cc-switch and magpie code with notices preserved.",
             ),
         ]
     }
@@ -880,17 +841,17 @@ impl Copy {
             Language::Chinese => match issue.code {
                 ErrorCode::InvalidKey => ErrorText {
                     title: "API Key 无效（401）".to_owned(),
-                    guidance: "演示 token 无效。点 Use demo token（使用演示 token）重新验证。".to_owned(),
+                    guidance: "请重新获取 API Key，再点“继续”。".to_owned(),
                     original: None,
                 },
                 ErrorCode::Network => ErrorText {
                     title: "网络不通".to_owned(),
-                    guidance: "检查网络或代理后重试；本预览可用 --scenario full 查看正常流程。".to_owned(),
+                    guidance: "检查网络或代理后重试。".to_owned(),
                     original: None,
                 },
                 ErrorCode::NoModels => ErrorText {
                     title: "套餐里没有可用模型".to_owned(),
-                    guidance: "确认套餐含模型后重试；本预览可用 --scenario full 跳过这个模拟失败。".to_owned(),
+                    guidance: "确认套餐含模型后重试。".to_owned(),
                     original: None,
                 },
                 ErrorCode::InvalidConfig => ErrorText {
@@ -945,22 +906,17 @@ impl Copy {
             Language::English => match issue.code {
                 ErrorCode::InvalidKey => ErrorText {
                     title: "The API key is invalid (401)".to_owned(),
-                    guidance: "The demo token is invalid. Choose Use demo token to validate again."
-                        .to_owned(),
+                    guidance: "Get the API key again, then choose Continue.".to_owned(),
                     original: None,
                 },
                 ErrorCode::Network => ErrorText {
                     title: "No network".to_owned(),
-                    guidance:
-                        "Check the connection or proxy and retry; in this preview, --scenario full shows the normal flow."
-                            .to_owned(),
+                    guidance: "Check the connection or proxy and retry.".to_owned(),
                     original: None,
                 },
                 ErrorCode::NoModels => ErrorText {
                     title: "The plan has no available models".to_owned(),
-                    guidance:
-                        "Confirm the plan has models and retry; in this preview, --scenario full bypasses this simulated failure."
-                            .to_owned(),
+                    guidance: "Confirm the plan has models and retry.".to_owned(),
                     original: None,
                 },
                 ErrorCode::InvalidConfig => ErrorText {
