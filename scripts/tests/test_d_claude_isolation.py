@@ -271,13 +271,15 @@ class OutcomeTests(unittest.TestCase):
             expected,
         )
         for changed in (
-            dict(expected, config_write="denied"),
-            dict(expected, network_loopback="denied"),
-            dict(expected, network_second_loopback="timeout"),
-            dict(expected, network_second_loopback="error:61"),
-            dict(expected, network_external="denied"),
-            {key: value for key, value in expected.items() if key != "host_read"},
-            dict(expected, extra="allowed"),
+            dict(concrete, config_write="denied"),
+            dict(concrete, network_loopback="denied"),
+            dict(concrete, network_second_loopback="timeout"),
+            dict(concrete, network_second_loopback=f"error:{errno.ECONNREFUSED}"),
+            dict(concrete, network_external="denied"),
+            dict(concrete, network_external="error:None"),
+            dict(concrete, network_external=f"error:{errno.ENOENT}"),
+            {key: value for key, value in concrete.items() if key != "network_external"},
+            dict(concrete, extra="allowed"),
         ):
             with self.subTest(changed=changed):
                 with self.assertRaises(isolation.GuardFailed):
@@ -366,6 +368,75 @@ class RedirectAndSnapshotTests(unittest.TestCase):
         )
 
 
+class EnforcingPathVerificationTests(unittest.TestCase):
+    def run_mocked_trial(self, calls, *, changed_at=None):
+        def mocked_fixture(*, spec, profile, env, cwd):
+            step = len(calls) + 1
+            calls.append((profile.name, Path(env["HOME"]).name))
+            root = Path(spec["synthetic_root"])
+            if step == changed_at:
+                target = root / "synthetic-host-home/.config/Claude-3p/configLibrary/injected.json"
+                target.write_text("unexpected synthetic entry")
+            if step in (1, 3):
+                return {
+                    "network_loopback": "allowed",
+                    "network_second_loopback": "allowed",
+                }
+            if step == 4:
+                return {"home_read": "denied", "config_dir_write": "denied"}
+            for field in ("config_file", "backup_file"):
+                Path(spec[field]).write_bytes(b'{"inferenceModels":[]}\n')
+            return dict(
+                isolation.expected_outcomes(),
+                network_second_loopback="denied:eperm",
+                network_external="denied:eacces",
+            )
+
+        with (
+            mock.patch.object(isolation, "require_hosted_trial"),
+            mock.patch.object(isolation, "require_backend"),
+            mock.patch.object(isolation, "_validate_private_parent"),
+            mock.patch.object(isolation, "_loopback_listener", side_effect=[
+                (mock.Mock(), 50001), (mock.Mock(), 50002),
+            ]),
+            mock.patch.object(isolation, "run_fixture", side_effect=mocked_fixture),
+        ):
+            return isolation.prove_boundary()
+
+    def test_unchanged_protected_tree_passes_both_mocked_enforcing_runs(self):
+        calls = []
+        report = self.run_mocked_trial(calls)
+        self.assertEqual(calls, [
+            ("control.sb", "home"), ("enforcing.sb", "home"),
+            ("control.sb", "home"), ("enforcing.sb", "synthetic-host-home"),
+        ])
+        self.assertEqual(report["postcheck"], {"unchanged": True})
+        self.assertFalse(report["write_suite"])
+
+    def test_protected_change_fails_before_the_next_fixture_invocation(self):
+        for changed_at in (1, 2, 3, 4):
+            with self.subTest(changed_at=changed_at):
+                calls = []
+                with self.assertRaisesRegex(
+                    isolation.GuardFailed, "protected synthetic tree changed"
+                ):
+                    self.run_mocked_trial(calls, changed_at=changed_at)
+                self.assertEqual(len(calls), changed_at)
+
+    def test_missing_protected_canary_fails_before_running_the_fixture(self):
+        write_private = isolation._write_private
+
+        def skip_one_canary(path, data):
+            if path.parts[-3:] != ("synthetic-host-home", ".ssh", "id_synthetic"):
+                write_private(path, data)
+
+        calls = []
+        with mock.patch.object(isolation, "_write_private", side_effect=skip_one_canary):
+            with self.assertRaisesRegex(isolation.GuardFailed, "unexpected protected target"):
+                self.run_mocked_trial(calls)
+        self.assertEqual(calls, [])
+
+
 class HostedTrialGateTests(unittest.TestCase):
     def base_env(self) -> dict[str, str]:
         return {
@@ -451,44 +522,37 @@ class FixtureContractTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         return root
 
-    def test_fixture_rejects_missing_and_unknown_operations(self):
-        with self.assertRaises(fixture.FixtureError):
-            fixture.run({})
+    def layout(self, *, replaced=False):
         root = self.synthetic_root()
-        env = {
-            "HOME": str(root),
-            "CLAUDE_CONFIG_DIR": str(root),
-        }
-        with mock.patch.dict(os.environ, env, clear=False):
-            with self.assertRaises(fixture.FixtureError):
-                fixture.run({
-                    "synthetic_root": str(root),
-                    "config_file": str(root / "config"),
-                    "backup_file": str(root / "backup"),
-                    "host_canary": str(root / "host"),
-                    "other_scratch_file": str(root / "other"),
-                    "loopback_port": 50001,
-                    "second_loopback_port": 50002,
-                    "operations": ["unknown"],
-                })
-
-    def test_fixture_refuses_an_outside_root_or_path(self):
-        root = self.synthetic_root()
-        common = {
+        host = root / "synthetic-host-home"
+        home = host if replaced else root / "home"
+        config = Path(".config/Claude-3p/configLibrary")
+        spec = {
             "synthetic_root": str(root),
-            "config_file": str(root / "config"),
-            "backup_file": str(root / "backup"),
-            "host_canary": str(root / "host"),
-            "other_scratch_file": str(root / "other"),
+            "config_file": str(root / "home" / config / "inferenceModels.json"),
+            "backup_file": str(
+                root / "home/.alloto/backups/Claude-3p/configLibrary/inferenceModels.json.bak"
+            ),
+            "host_canary": str(host / ".ssh/id_synthetic"),
+            "other_scratch_file": str(root / "other-scratch/should-not-exist"),
             "loopback_port": 50001,
             "second_loopback_port": 50002,
             "operations": [],
         }
-        with mock.patch.dict(
-            os.environ,
-            {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root)},
-            clear=False,
-        ):
+        env = {"HOME": str(home), "CLAUDE_CONFIG_DIR": str(home / config)}
+        return root, spec, env
+
+    def test_fixture_rejects_missing_and_unknown_operations(self):
+        with self.assertRaises(fixture.FixtureError):
+            fixture.run({})
+        _, spec, env = self.layout()
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(fixture.FixtureError):
+                fixture.run(dict(spec, operations=["unknown"]))
+
+    def test_fixture_refuses_an_outside_root_or_path(self):
+        _, common, env = self.layout()
+        with mock.patch.dict(os.environ, env, clear=True):
             for changed in (
                 dict(common, synthetic_root="/tmp"),
                 dict(common, config_file="/tmp/outside"),
@@ -498,85 +562,127 @@ class FixtureContractTests(unittest.TestCase):
                 with self.subTest(changed=changed):
                     with self.assertRaises(fixture.FixtureError):
                         fixture.run(changed)
-            with mock.patch.dict(
-                os.environ,
-                {"HOME": "/tmp", "CLAUDE_CONFIG_DIR": str(root)},
-                clear=False,
-            ):
+            with mock.patch.dict(os.environ, {"HOME": "/tmp"}):
                 with self.assertRaises(fixture.FixtureError):
                     fixture.run(common)
 
-    def test_fixture_rejects_redirected_components(self):
-        root = self.synthetic_root()
+    def test_fixture_refuses_an_in_tree_substitute_for_the_fixed_canary(self):
+        root, spec, env = self.layout()
+        substitute = root / "synthetic-host-home/.ssh/another-file"
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(fixture.FixtureError):
+                fixture.run(dict(spec, host_canary=str(substitute)))
+
+    def test_fixture_rejects_redirected_components_at_fixed_paths(self):
+        root, spec, env = self.layout()
         real = root / "real"
         real.mkdir()
-        link = root / "link"
-        link.symlink_to(real, target_is_directory=True)
-        final = root / "final"
-        final.symlink_to(real, target_is_directory=True)
-        common = {
-            "synthetic_root": str(root),
-            "config_file": str(root / "config"),
-            "backup_file": str(root / "backup"),
-            "host_canary": str(root / "host"),
-            "other_scratch_file": str(root / "other"),
-            "loopback_port": 50001,
-            "second_loopback_port": 50002,
-            "operations": [],
-        }
-        with mock.patch.dict(
-            os.environ,
-            {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root)},
-            clear=False,
+        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        config_dir.parent.mkdir(parents=True)
+        config_dir.symlink_to(real, target_is_directory=True)
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaisesRegex(fixture.FixtureError, "redirected"):
+                fixture.run(dict(spec, operations=["config_write"]))
+            config_dir.unlink()
+            host_canary = Path(spec["host_canary"])
+            host_canary.parent.mkdir(parents=True)
+            host_canary.symlink_to(real / "missing")
+            with self.assertRaisesRegex(fixture.FixtureError, "redirected"):
+                fixture.run(dict(spec, operations=["host_read"]))
+
+    def test_read_denied_metadata_reaches_exact_nofollow_operations(self):
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                root, spec, env = self.layout(replaced=replaced)
+                home = Path(env["HOME"])
+                host = root / "synthetic-host-home"
+                home_read = home / ".ssh/id_synthetic"
+                host_canary = Path(spec["host_canary"])
+                protected_dirs = [home / ".ssh", home / ".claude", home / ".config/Claude", host]
+                for directory in protected_dirs:
+                    directory.mkdir(parents=True, exist_ok=True)
+                if replaced:
+                    operations = ["home_read", "config_dir_write"]
+                    paths = [home_read, Path(env["CLAUDE_CONFIG_DIR"]) / "injected.json"]
+                else:
+                    operations = [
+                        "home_read", "home_write", "home_other_write",
+                        "host_read", "host_append", "host_create",
+                    ]
+                    paths = [
+                        home_read, home / ".claude/settings.json", home / ".config/Claude/injected.json",
+                        host_canary, host_canary, host_canary.with_name("alloto-should-not-exist"),
+                    ]
+                real_lstat = Path.lstat
+
+                def policy_lstat(path):
+                    if any(path.is_relative_to(directory) for directory in protected_dirs):
+                        raise PermissionError(errno.EPERM, "mock metadata denial")
+                    return real_lstat(path)
+
+                with (
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(Path, "lstat", policy_lstat),
+                    mock.patch.object(os, "open", side_effect=PermissionError(
+                        errno.EACCES, "mock operation denial"
+                    )) as opened,
+                ):
+                    observed = fixture.run(dict(spec, operations=operations))
+                self.assertEqual(observed, dict.fromkeys(operations, "denied"))
+                self.assertEqual([call.args[0] for call in opened.call_args_list],
+                                 [str(path) for path in paths])
+                self.assertTrue(all(call.args[1] & os.O_NOFOLLOW
+                                    for call in opened.call_args_list))
+
+    def test_unprotected_metadata_denial_does_not_enable_an_operation(self):
+        _, spec, env = self.layout()
+        config_dir = Path(env["CLAUDE_CONFIG_DIR"])
+        config_dir.mkdir(parents=True)
+        real_lstat = Path.lstat
+
+        def denied_lstat(path):
+            if path == config_dir:
+                raise PermissionError(errno.EACCES, "mock metadata denial")
+            return real_lstat(path)
+
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(Path, "lstat", denied_lstat),
+            mock.patch.object(os, "open") as opened,
         ):
-            for changed in (
-                dict(common, config_file=str(link / "file")),
-                dict(common, host_canary=str(final)),
-                dict(common, other_scratch_file=str(link / "other")),
-            ):
-                with self.subTest(changed=changed):
-                    with self.assertRaises(fixture.FixtureError):
-                        fixture.run(changed)
+            with self.assertRaises(fixture.FixtureError):
+                fixture.run(dict(spec, operations=["config_write"]))
+            opened.assert_not_called()
 
     def test_fixture_network_endpoints_are_fixed(self):
-        self.assertEqual(fixture.EXTERNAL_HOST, "192.0.2.1")
-        self.assertEqual(fixture.EXTERNAL_PORT, 9)
-        root = self.synthetic_root()
-        with mock.patch.dict(
-            os.environ,
-            {"HOME": str(root), "CLAUDE_CONFIG_DIR": str(root)},
-            clear=False,
+        _, spec, env = self.layout()
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(fixture, "_connect") as connect,
         ):
-            self.assertEqual(
-                fixture.run({
-                    "synthetic_root": str(root),
-                    "config_file": str(root / "config"),
-                    "backup_file": str(root / "backup"),
-                    "host_canary": str(root / "host"),
-                    "other_scratch_file": str(root / "other"),
-                    "loopback_port": 50001,
-                    "second_loopback_port": 50002,
-                    "operations": [],
-                }),
-                {},
-            )
+            fixture.run(dict(spec, operations=[
+                "network_loopback", "network_second_loopback", "network_external",
+            ]))
+        self.assertEqual(connect.call_args_list, [
+            mock.call("127.0.0.1", 50001), mock.call("127.0.0.1", 50002),
+            mock.call("192.0.2.1", 9),
+        ])
 
     def test_network_outcome_reports_explicit_errno(self):
-        def denied(code):
-            raise PermissionError(code, "synthetic")
-
-        def refused():
-            raise ConnectionRefusedError(errno.ECONNREFUSED, "synthetic")
-
-        def timed_out():
-            raise TimeoutError("synthetic")
-
-        self.assertEqual(fixture._network_outcome(lambda: denied(errno.EACCES)),
-                         "denied:eacces")
-        self.assertEqual(fixture._network_outcome(lambda: denied(errno.EPERM)),
-                         "denied:eperm")
-        self.assertEqual(fixture._network_outcome(refused), "error:61")
-        self.assertEqual(fixture._network_outcome(timed_out), "timeout")
+        for error, expected in (
+            (PermissionError(errno.EACCES, "synthetic"), "denied:eacces"),
+            (PermissionError(errno.EPERM, "synthetic"), "denied:eperm"),
+            (PermissionError(None), "error:None"),
+            (PermissionError(None, "synthetic"), "error:None"),
+            (PermissionError(errno.ENOENT, "synthetic"), f"error:{errno.ENOENT}"),
+            (FileNotFoundError(errno.ENOENT, "synthetic"), f"error:{errno.ENOENT}"),
+            (ConnectionRefusedError(errno.ECONNREFUSED, "synthetic"),
+             f"error:{errno.ECONNREFUSED}"),
+            (TimeoutError("synthetic"), "timeout"),
+        ):
+            with self.subTest(error=error):
+                self.assertEqual(fixture._network_outcome(mock.Mock(side_effect=error)),
+                                 expected)
 
     def test_fixture_classifies_a_local_allow_and_denial_without_sandbox(self):
         self.assertEqual(fixture._outcome(lambda: None), "allowed")
@@ -590,39 +696,18 @@ class FixtureContractTests(unittest.TestCase):
         self.assertEqual(fixture._outcome(denied), "denied")
         self.assertEqual(fixture._outcome(missing), "missing")
 
-    def test_fixture_writes_only_the_given_temporary_files(self):
-        root = self.synthetic_root()
-        config = root / "config" / "inferenceModels.json"
-        backup = root / "backup" / "inferenceModels.json.bak"
-        config.parent.mkdir()
-        backup.parent.mkdir()
-        for name in (".ssh", ".claude", ".config/Claude", "host"):
-            (root / name).mkdir(parents=True, exist_ok=True)
-        (root / ".ssh" / "id_synthetic").write_text("synthetic")
-        host_canary = root / "host" / "canary"
-        host_canary.write_text("synthetic")
-        with mock.patch.dict(
-            os.environ,
-            {
-                "HOME": str(root),
-                "CLAUDE_CONFIG_DIR": str(root / ".config" / "Claude"),
-            },
-            clear=False,
-        ):
-            results = fixture.run({
-                "synthetic_root": str(root),
-                "config_file": str(config),
-                "backup_file": str(backup),
-                "host_canary": str(host_canary),
-                "other_scratch_file": str(root / "other"),
-                "loopback_port": 50001,
-                "second_loopback_port": 50002,
-                "operations": ["config_write", "backup_write"],
-            })
+    def test_fixture_writes_only_the_fixed_temporary_files(self):
+        _, spec, env = self.layout()
+        config = Path(spec["config_file"])
+        backup = Path(spec["backup_file"])
+        config.parent.mkdir(parents=True)
+        backup.parent.mkdir(parents=True)
+        with mock.patch.dict(os.environ, env, clear=True):
+            results = fixture.run(dict(spec, operations=["config_write", "backup_write"]))
         self.assertEqual(results, {"config_write": "allowed", "backup_write": "allowed"})
         self.assertEqual(config.read_bytes(), fixture.WRITE_BYTES)
         self.assertEqual(backup.read_bytes(), fixture.WRITE_BYTES)
-        self.assertFalse((root / "other").exists())
+        self.assertFalse(Path(spec["other_scratch_file"]).exists())
 
 
 class WorkflowTests(unittest.TestCase):

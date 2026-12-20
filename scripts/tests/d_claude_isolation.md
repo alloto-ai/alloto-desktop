@@ -17,8 +17,11 @@ When the input-free hosted trial runs, a fixed synthetic fixture must prove:
 2. It cannot read, write or create in the other synthetic home canaries, in a
    separate stand-in host home, or in other scratch locations. Replacing `HOME`
    and `CLAUDE_CONFIG_DIR` with the stand-in host tree does not grant access.
-   Every operation path is checked component-by-component so a redirected
-   component anywhere before the final operation is refused.
+   The trusted harness checks the fixed protected paths, including their final
+   components and identities, immediately before and after each enforcing run.
+   The fixture still checks accessible components and uses no-follow opens;
+   denied metadata checks in the protected subtrees do not stand in for denied
+   operations.
 3. Two live loopback listeners are used. The permissive control reaches both
    before and after enforcement. The enforcing profile reaches only the
    explicitly allowed endpoint; the second live listener and an external

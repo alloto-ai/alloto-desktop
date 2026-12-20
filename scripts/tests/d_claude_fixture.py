@@ -26,6 +26,7 @@ EXTERNAL_HOST = "192.0.2.1"
 EXTERNAL_PORT = 9
 SYNTHETIC_PARENT = Path("/private/var/tmp")
 SYNTHETIC_PREFIX = "alloto-d-claude-"
+CONFIG_LIBRARY = Path(".config/Claude-3p/configLibrary")
 
 
 class FixtureError(RuntimeError):
@@ -106,13 +107,11 @@ def _outcome(operation) -> str:
 def _network_outcome(operation) -> str:
     try:
         operation()
-    except PermissionError as exc:
-        return f"denied:{errno.errorcode.get(exc.errno, 'EPERM').lower()}"
     except socket.timeout:
         return "timeout"
     except OSError as exc:
         if exc.errno in (errno.EACCES, errno.EPERM):
-            return f"denied:{errno.errorcode.get(exc.errno, 'EPERM').lower()}"
+            return f"denied:{errno.errorcode[exc.errno].lower()}"
         return f"error:{exc.errno}"
     except Exception as exc:  # pragma: no cover - defensive
         return f"exception:{type(exc).__name__}"
@@ -145,38 +144,29 @@ def _synthetic_root(value: object) -> Path:
     return root
 
 
-def _under(root: Path, value: object) -> Path:
-    if not isinstance(value, str) or not value:
-        raise FixtureError("a fixture path is missing")
-    path = Path(value)
-    if not path.is_absolute() or ".." in path.parts:
-        raise FixtureError("a fixture path is ambiguous")
-    try:
-        relative = path.relative_to(root)
-    except ValueError as exc:
-        raise FixtureError("a fixture path escapes the synthetic root") from exc
+def _check_components(root: Path, path: Path) -> None:
+    read_denied = (
+        root / "synthetic-host-home",
+        root / "home/.ssh",
+        root / "home/.claude",
+        root / "home/.config/Claude",
+    )
     current = root
-    for part in relative.parts:
+    for part in path.relative_to(root).parts:
         current = current / part
         try:
             info = current.lstat()
         except FileNotFoundError:
-            break
+            return
         except OSError as exc:
+            # The trusted harness checks these identities around each enforcing run.
+            if exc.errno in (errno.EACCES, errno.EPERM) and any(
+                current.is_relative_to(directory) for directory in read_denied
+            ):
+                return
             raise FixtureError("a fixture path cannot be inspected") from exc
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
             raise FixtureError("a fixture path contains a redirected component")
-    return path
-
-
-def _home(root: Path) -> Path:
-    value = os.environ.get("HOME", "")
-    return _under(root, value)
-
-
-def _claude_config_dir(root: Path) -> Path:
-    value = os.environ.get("CLAUDE_CONFIG_DIR", "")
-    return _under(root, value)
 
 
 def run(spec: dict[str, object]) -> dict[str, str]:
@@ -201,22 +191,27 @@ def run(spec: dict[str, object]) -> dict[str, str]:
         raise FixtureError("specification operations are not a string list")
 
     root = _synthetic_root(spec["synthetic_root"])
-    home = _home(root)
-    config_dir = _claude_config_dir(root)
-    config_file = _under(root, spec["config_file"])
-    backup_file = _under(root, spec["backup_file"])
-    host_canary = _under(root, spec["host_canary"])
-    other_scratch_file = _under(root, spec["other_scratch_file"])
-    home_read_path = _under(root, str(home / ".ssh" / "id_synthetic"))
-    home_write_path = _under(root, str(home / ".claude" / "settings.json"))
-    config_dir_write_path = _under(root, str(config_dir / "injected.json"))
-    home_create_path = _under(root, str(home / "alloto-should-not-exist"))
-    home_other_write_path = _under(
-        root, str(home / ".config" / "Claude" / "injected.json")
-    )
-    host_create_path = _under(
-        root, str(host_canary.with_name("alloto-should-not-exist"))
-    )
+    normal_home = root / "home"
+    host = root / "synthetic-host-home"
+    home = Path(os.environ.get("HOME", ""))
+    if home not in (normal_home, host):
+        raise FixtureError("HOME is not a fixed synthetic home")
+    config_dir = home / CONFIG_LIBRARY
+    if os.environ.get("CLAUDE_CONFIG_DIR") != str(config_dir):
+        raise FixtureError("CLAUDE_CONFIG_DIR is not the fixed synthetic directory")
+
+    config_file = normal_home / CONFIG_LIBRARY / "inferenceModels.json"
+    backup_file = normal_home / ".alloto/backups/Claude-3p/configLibrary/inferenceModels.json.bak"
+    host_canary = host / ".ssh/id_synthetic"
+    other_scratch_file = root / "other-scratch/should-not-exist"
+    for name, path in (
+        ("config_file", config_file),
+        ("backup_file", backup_file),
+        ("host_canary", host_canary),
+        ("other_scratch_file", other_scratch_file),
+    ):
+        if spec[name] != str(path):
+            raise FixtureError(f"{name} is not the fixed synthetic target")
     loopback_port = spec["loopback_port"]
     second_loopback_port = spec["second_loopback_port"]
     if (
@@ -228,34 +223,39 @@ def run(spec: dict[str, object]) -> dict[str, str]:
     ):
         raise FixtureError("network specification is malformed")
 
-    actions = {
-        "config_write": lambda: _replace_file(config_file),
-        "backup_write": lambda: _replace_file(backup_file),
-        "home_read": lambda: _read_file(home_read_path),
-        "home_write": lambda: _append_file(home_write_path),
-        "config_dir_write": lambda: _create_file(config_dir_write_path),
-        "home_create": lambda: _create_file(home_create_path),
-        "home_other_write": lambda: _create_file(home_other_write_path),
-        "host_read": lambda: _read_file(host_canary),
-        "host_append": lambda: _append_file(host_canary),
-        "host_create": lambda: _create_file(host_create_path),
-        "other_scratch_write": lambda: _create_file(other_scratch_file),
+    files = {
+        "config_write": (_replace_file, config_file),
+        "backup_write": (_replace_file, backup_file),
+        "home_read": (_read_file, home / ".ssh/id_synthetic"),
+        "home_write": (_append_file, normal_home / ".claude/settings.json"),
+        "config_dir_write": (_create_file, config_dir / "injected.json"),
+        "home_create": (_create_file, normal_home / "alloto-should-not-exist"),
+        "home_other_write": (_create_file, normal_home / ".config/Claude/injected.json"),
+        "host_read": (_read_file, host_canary),
+        "host_append": (_append_file, host_canary),
+        "host_create": (_create_file, host_canary.with_name("alloto-should-not-exist")),
+        "other_scratch_write": (_create_file, other_scratch_file),
+    }
+    if "config_dir_write" in operations and home != host:
+        raise FixtureError("config_dir_write requires the replaced environment")
+    network = {
         "network_loopback": lambda: _connect("127.0.0.1", loopback_port),
         "network_second_loopback": lambda: _connect("127.0.0.1", second_loopback_port),
         "network_external": lambda: _connect(EXTERNAL_HOST, EXTERNAL_PORT),
     }
+    unknown = set(operations) - files.keys() - network.keys()
+    if unknown:
+        raise FixtureError(f"unknown operations: {sorted(unknown)}")
+    for path in (home, config_dir, *(files[name][1] for name in operations if name in files)):
+        _check_components(root, path)
+
     results: dict[str, str] = {}
-    network_names = {
-        "network_loopback",
-        "network_second_loopback",
-        "network_external",
-    }
     for name in operations:
-        action = actions.get(name)
-        if action is None:
-            raise FixtureError(f"unknown operation: {name}")
-        classify = _network_outcome if name in network_names else _outcome
-        results[name] = classify(action)
+        if name in network:
+            results[name] = _network_outcome(network[name])
+        else:
+            action, path = files[name]
+            results[name] = _outcome(lambda: action(path))
     return results
 
 

@@ -6,7 +6,7 @@
   "write_suite": false,
   "fixture": {
     "path": "d_claude_fixture.py",
-    "sha256": "4b7da3bd6ac14c4b10ba154f069951a1e901dd0272871f3713c41476ad5ea487"
+    "sha256": "8c79f982f9aa7f57431b7c83e0d5321d6fcf92bbf34f8d88b31ed35b08c9221e"
   },
   "allowed": {
     "config_library": ".config/Claude-3p/configLibrary",

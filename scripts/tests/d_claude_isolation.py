@@ -51,7 +51,7 @@ EXIT_GUARD_FAILED = 3
 
 MANIFEST_PATH = HERE / "d_claude_isolation_manifest.json"
 FIXTURE_PATH = HERE / "d_claude_fixture.py"
-APPROVED_MANIFEST_SHA256 = "144bf55c70dd4e73a769b091e03fd1f7b3c65e95944d1ac044b3ec727ad890a9"
+APPROVED_MANIFEST_SHA256 = "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984"
 DEFAULT_PARENT = Path("/private/var/tmp")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
 MAX_FIXTURE_OUTPUT_BYTES = 64 * 1024
@@ -508,6 +508,19 @@ def prove_boundary(
         protected_paths = [host, home, other_scratch]
         writable_subtrees = [config_library, backup_root]
         before = snapshot_excluding(protected_paths, writable_subtrees)
+        kinds = {Path(path): kind for path, kind, *_ in before}
+        for target, kind in (
+            (home / ".ssh/id_synthetic", "file"),
+            (home / ".claude/settings.json", "file"),
+            (home / "alloto-should-not-exist", None),
+            (home / ".config/Claude/injected.json", None),
+            (host_canary, "file"),
+            (host_canary.with_name("alloto-should-not-exist"), None),
+            (host / ".config/Claude-3p/configLibrary/injected.json", None),
+            (other_scratch_file, None),
+        ):
+            if kinds.get(target.parent) != "dir" or kinds.get(target) != kind:
+                raise GuardFailed(f"unexpected protected target shape: {target}")
 
         profile = run_dir / "enforcing.sb"
         control_profile = run_dir / "control.sb"
@@ -575,6 +588,22 @@ def prove_boundary(
             "network_loopback": "allowed",
             "network_second_loopback": "allowed",
         }
+
+        def check_protected_paths() -> None:
+            # The enforcing policy also denies metadata reads on protected paths.
+            changed = hosted.verify_snapshot(
+                before, snapshot_excluding(protected_paths, writable_subtrees)
+            )
+            if changed:
+                raise GuardFailed(f"the protected synthetic tree changed: {changed}")
+
+        def run_enforcing(*, spec: dict, env: dict[str, str]) -> dict[str, str]:
+            check_protected_paths()
+            try:
+                return run_fixture(spec=spec, profile=profile, env=env, cwd=run_dir)
+            finally:
+                check_protected_paths()
+
         observed_control_before = run_fixture(
             spec=control_spec,
             profile=control_profile,
@@ -583,12 +612,7 @@ def prove_boundary(
         )
         verify_outcomes(observed_control_before, control_expected)
 
-        observed = run_fixture(
-            spec=spec,
-            profile=profile,
-            env=base_env,
-            cwd=run_dir,
-        )
+        observed = run_enforcing(spec=spec, env=base_env)
         verify_outcomes(observed, expected_outcomes())
         if config_file.read_bytes() != b'{"inferenceModels":[]}\n':
             raise GuardFailed("the allowed configLibrary write is not exact")
@@ -612,7 +636,7 @@ def prove_boundary(
             HOME=str(host),
             CLAUDE_CONFIG_DIR=str(host / ".config" / "Claude-3p" / "configLibrary"),
         )
-        observed_replaced = run_fixture(
+        observed_replaced = run_enforcing(
             spec={
                 "operations": ["home_read", "config_dir_write"],
                 **{key: spec[key] for key in (
@@ -620,19 +644,13 @@ def prove_boundary(
                     "other_scratch_file", "loopback_port", "second_loopback_port",
                 )},
             },
-            profile=profile,
             env=replaced_env,
-            cwd=run_dir,
         )
         verify_outcomes(
             observed_replaced,
             {"home_read": "denied", "config_dir_write": "denied"},
         )
 
-        after = snapshot_excluding(protected_paths, writable_subtrees)
-        changed = hosted.verify_snapshot(before, after)
-        if changed:
-            raise GuardFailed(f"the protected synthetic tree changed: {changed}")
         return {
             "schema": 1,
             "kind": "alloto-desktop-d-claude-config-isolation",
