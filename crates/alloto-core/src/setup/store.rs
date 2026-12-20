@@ -197,6 +197,24 @@ impl Record {
     pub fn is_applied(&self) -> bool {
         self.status == "applied"
     }
+
+    pub fn displaced_path(&self, file: &FileRecord) -> PathBuf {
+        self.displacement_sibling(file, "forward")
+    }
+
+    fn rollback_displaced_path(&self, file: &FileRecord) -> PathBuf {
+        self.displacement_sibling(file, "rollback")
+    }
+
+    fn displacement_sibling(&self, file: &FileRecord, phase: &str) -> PathBuf {
+        let path = file.path();
+        let name = path.file_name().expect("validated target path");
+        path.with_file_name(format!(
+            ".alloto-displaced-{}-{phase}-{}",
+            self.mutation_id,
+            name.to_string_lossy()
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -453,14 +471,7 @@ impl Store {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
         let path = self.record_path(&record.target_key);
-        let expected = fsops::file_hash(&path)?;
-        fsops::write_atomic(&fsops::StagedWrite {
-            path,
-            bytes,
-            private: true,
-            expected,
-        })?;
-        Ok(())
+        fsops::replace_locked_state(&path, &bytes, fsops::file_hash(&path)?)
     }
 
     fn undo_archive_path(&self, undo: &Record) -> PathBuf {
@@ -530,9 +541,7 @@ impl Store {
         Ok(path)
     }
 
-    /// Opaque backups must stay on the source's own filesystem so the move is
-    /// a same-directory rename (important for WSL UNC paths). They are hidden
-    /// siblings of the credential file and are removed by undo/recovery.
+    /// Store the bytes needed to roll back a non-opaque config write.
     pub fn write_rollback(
         &self,
         target_key: &str,
@@ -550,6 +559,7 @@ impl Store {
         Ok(path)
     }
 
+    /// Keep the move on the source filesystem and leave a name for open handles.
     pub fn opaque_rollback_path(&self, source: &Path, mutation_id: &str, index: usize) -> PathBuf {
         let name = source
             .file_name()
@@ -617,18 +627,16 @@ impl Store {
     }
 
     fn discard_journal_tail(&self, bytes: &[u8], complete: usize) -> Result<(), Issue> {
-        let expected = fsops::hash_bytes(bytes);
-        fsops::write_atomic(&fsops::StagedWrite {
-            path: self.journal_path(),
-            bytes: bytes[..complete].to_vec(),
-            private: true,
-            expected: Some(expected),
-        })?;
-        Ok(())
+        fsops::replace_locked_state(
+            &self.journal_path(),
+            &bytes[..complete],
+            Some(fsops::hash_bytes(bytes)),
+        )
     }
 
     /// Finalize demonstrable interrupted writes. Anything ambiguous is
     /// returned for its own target; unrelated targets are still processed.
+    /// The caller holds the global setup lock for this state root.
     pub fn recover_target(&self, context: &TargetContext) -> Result<(), Issue> {
         let key = context.key();
         let report = self.recover_internal(Some(&key), |_| Ok(context.clone()))?;
@@ -640,6 +648,7 @@ impl Store {
 
     /// Recover every target that is demonstrable, but do not let an ambiguous
     /// unrelated target block an enumeration-style operation.
+    /// The caller holds the global setup lock for this state root.
     pub fn recover_all(
         &self,
         resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
@@ -768,7 +777,6 @@ impl Store {
                 restore_official_auth(record)?;
                 self.archive_record(record)?;
             }
-            discard_credential_rollbacks(record);
             return Ok(true);
         }
         rollback_record(record)?;
@@ -843,7 +851,10 @@ fn file_matches_after(record: &Record, file: &FileRecord) -> Result<bool, Issue>
             .map(|matched| matched.unwrap_or(false));
     }
     if file.expects_absent() {
-        return Ok(fsops::file_hash(&file.path())?.is_none());
+        // Absence alone does not prove that the undo moved the expected bytes.
+        return Ok(fsops::file_hash(&file.path())?.is_none()
+            && file.rollback_hash_value().is_some()
+            && fsops::file_hash(&record.displaced_path(file))? == file.rollback_hash_value());
     }
     Ok(fsops::file_hash(&file.path())? == file.after())
 }
@@ -885,7 +896,11 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
         if let Some(after_identity) = file.after_identity()
             && current_matches_after
         {
-            fsops::remove_owned_identity(&file.path(), after_identity)?;
+            fsops::move_opaque(
+                &file.path(),
+                &record.rollback_displaced_path(file),
+                after_identity,
+            )?;
         }
         if let Some(rollback_identity) = file.rollback_identity_value() {
             if fsops::identity_matches(&file.path(), rollback_identity)? {
@@ -921,32 +936,34 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
         return Ok(());
     }
 
-    let mut current = fsops::file_hash(&file.path())?;
-    if current.is_none()
-        && !file.expects_absent()
-        && let Some(expected) = file.rollback_hash_value()
-        && fsops::restore_displaced(&file.path(), expected)?
-    {
-        // A crash between displacing and placing left the target missing but
-        // preserved the previous bytes beside it. Put exactly those back.
-        current = Some(expected);
-    }
-    if current == file.rollback_hash_value()
-        || (file.rollback_expects_absent() && current.is_none())
-    {
-        return Ok(());
-    }
-    let is_after = if file.expects_absent() {
-        current.is_none()
-    } else {
-        current == file.after()
-    };
-    if !is_after {
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "A file has an unknown state while rolling back.",
-        )
-        .at_path(file.path.clone()));
+    let path = file.path();
+    let current = fsops::file_hash(&path)?;
+    let rollback_displaced = record.rollback_displaced_path(file);
+    match current {
+        None => {
+            let forward = record.displaced_path(file);
+            let reverse_hash = fsops::file_hash(&rollback_displaced)?;
+            let forward_hash = if reverse_hash.is_none() {
+                fsops::file_hash(&forward)?
+            } else {
+                None
+            };
+            match missing_rollback(file, forward_hash, reverse_hash)? {
+                MissingRollback::AlreadyAbsent => return Ok(()),
+                MissingRollback::PutBack => {
+                    fsops::archive_noclobber(&forward, &path)?;
+                    return if fsops::file_hash(&path)? == file.rollback_hash_value() {
+                        Ok(())
+                    } else {
+                        Err(unknown_rollback(file))
+                    };
+                }
+                MissingRollback::FromBackup => {}
+            }
+        }
+        Some(_) if current == file.rollback_hash_value() => return Ok(()),
+        Some(_) if current == file.after() => {}
+        Some(_) => return Err(unknown_rollback(file)),
     }
     if file.rollback_existed {
         let Some(backup) = file.rollback_backup_path() else {
@@ -956,28 +973,61 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
         if Some(fsops::hash_bytes(&bytes)) != file.rollback_hash_value() {
             return Err(recovery());
         }
-        fsops::write_atomic(&fsops::StagedWrite {
-            path: file.path(),
-            bytes,
-            private: file.private,
-            expected: current,
-        })?;
-    } else if current.is_some() {
-        fsops::remove_owned(&file.path(), current.expect("checked"))?;
+        fsops::write_atomic(
+            &fsops::StagedWrite {
+                path,
+                bytes,
+                // Without a live file there is no mode to inherit safely.
+                private: file.private || current.is_none(),
+                expected: current,
+            },
+            &rollback_displaced,
+        )?;
+    } else if let Some(current) = current {
+        fsops::preserve_owned(&path, &rollback_displaced, current)?;
     }
     Ok(())
 }
 
-/// Once a transaction is committed or fully rolled back, its hidden credential
-/// rollback copies are no longer needed. Leaving them would keep older
-/// Alloto-created `auth.json` contents beside the live one.
-pub(crate) fn discard_credential_rollbacks(record: &Record) {
-    for file in &record.files {
-        let credential = file.after_identity().is_some() || file.rollback_identity.is_some();
-        if let (true, Some(path)) = (credential, file.rollback_backup_path()) {
-            let _ = fs::remove_file(path);
+#[derive(Debug, PartialEq, Eq)]
+enum MissingRollback {
+    AlreadyAbsent,
+    PutBack,
+    FromBackup,
+}
+
+fn missing_rollback(
+    file: &FileRecord,
+    forward: Option<ContentHash>,
+    reverse: Option<ContentHash>,
+) -> Result<MissingRollback, Issue> {
+    if reverse.is_some() {
+        // Rollback had already displaced the output (which may be a merged
+        // undo). Keep that inode and recreate the target from verified backup.
+        if reverse != file.after() {
+            return Err(unknown_rollback(file));
         }
+        return Ok(if file.rollback_existed {
+            MissingRollback::FromBackup
+        } else {
+            MissingRollback::AlreadyAbsent
+        });
     }
+    if forward.is_some() && forward == file.rollback_hash_value() {
+        return Ok(MissingRollback::PutBack);
+    }
+    if file.rollback_expects_absent() && forward.is_none() {
+        return Ok(MissingRollback::AlreadyAbsent);
+    }
+    Err(unknown_rollback(file))
+}
+
+fn unknown_rollback(file: &FileRecord) -> Issue {
+    Issue::new(
+        ErrorCode::RecoveryRequired,
+        "A file has an unknown state while rolling back; any displaced copies were retained beside the file.",
+    )
+    .at_path(file.path.clone())
 }
 
 pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
@@ -1046,14 +1096,14 @@ fn digest(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::setup::execute::{test_context, test_tempdir};
+    use crate::setup::execute::{isolated_mutation_test_tempdir, test_context};
     use crate::setup::paths::Platform;
 
     #[test]
-    #[ignore = "requires proven hosted config isolation"]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn undo_recovers_on_both_sides_of_archiving_the_active_record() {
         for archived in [false, true] {
-            let temp = test_tempdir();
+            let temp = isolated_mutation_test_tempdir();
             let context = test_context(
                 "claude-code",
                 temp.path(),
@@ -1062,6 +1112,8 @@ mod tests {
             );
             let store = Store::for_context(&context);
             let path = temp.path().join(".claude/settings.json");
+            let _lock = super::super::lock::SetupLock::acquire(&context.state_root, [path.clone()])
+                .unwrap();
             let applied_hash = fsops::hash_bytes(b"alloto config").hex();
             let active = Record {
                 schema_version: 1,
@@ -1109,10 +1161,17 @@ mod tests {
                     .to_string(),
             );
             store.journal_begin(&undo).unwrap();
+            fs::create_dir(path.parent().unwrap()).unwrap();
+            fs::write(&path, b"alloto config").unwrap();
+            fsops::preserve_owned(
+                &path,
+                &undo.displaced_path(&undo.files[0]),
+                fsops::hash_bytes(b"alloto config"),
+            )
+            .unwrap();
             if archived {
                 store.archive_record(&undo).unwrap();
                 // A client edit after completion must not turn finalization into rollback.
-                fs::create_dir(path.parent().unwrap()).unwrap();
                 fs::write(&path, b"later user edit").unwrap();
             }
             store.recover_target(&context).unwrap();
@@ -1213,6 +1272,16 @@ mod journal_tests {
     }
 
     #[test]
+    fn a_complete_looking_commit_without_its_newline_does_not_close_the_begin() {
+        let good = begin("m1", "claude-code@native");
+        let commit = commit("m1", "claude-code@native");
+        let text = format!("{good}{}", commit.trim_end_matches('\n'));
+        let (unfinished, complete) = parse_journal(text.as_bytes()).unwrap();
+        assert_eq!(complete, good.len());
+        assert!(unfinished.contains_key("m1"));
+    }
+
+    #[test]
     fn managed_value_hashes_are_stable_and_domain_separated() {
         assert_eq!(managed_value_hash("model-a"), managed_value_hash("model-a"));
         assert_ne!(managed_value_hash("model-a"), managed_value_hash("model-b"));
@@ -1225,7 +1294,7 @@ mod journal_tests {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
-    use crate::setup::execute::{test_context, test_tempdir};
+    use crate::setup::execute::{isolated_mutation_test_tempdir, test_context, test_tempdir};
     use crate::setup::paths::Platform;
 
     fn hash_of(bytes: &[u8]) -> String {
@@ -1334,5 +1403,81 @@ mod validation_tests {
             store.validate_record(&context, &record).unwrap_err().code,
             ErrorCode::RecoveryRequired
         );
+    }
+
+    #[test]
+    fn missing_undo_target_requires_evidence_of_which_move_happened() {
+        let home = Path::new("/synthetic-home");
+        let state = home.join("state");
+        let context = test_context("claude-code", home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let file = &undo_record(
+            &context,
+            &store,
+            &home.join(".claude/settings.json"),
+            true,
+            Some(hash_of(b"merged undo output")),
+        )
+        .files[0];
+        let before = Some(fsops::hash_bytes(b"current"));
+        let after = Some(fsops::hash_bytes(b"merged undo output"));
+
+        assert_eq!(
+            missing_rollback(file, before, None).unwrap(),
+            MissingRollback::PutBack
+        );
+        assert_eq!(
+            missing_rollback(file, before, after).unwrap(),
+            MissingRollback::FromBackup
+        );
+        assert_eq!(
+            missing_rollback(file, None, after).unwrap(),
+            MissingRollback::FromBackup
+        );
+        for (forward, reverse) in [(None, None), (after, None), (before, before)] {
+            assert!(missing_rollback(file, forward, reverse).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
+    fn rollback_recreates_a_missing_target_only_from_its_verified_backup() {
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path();
+        let state = home.join("state");
+        let context = test_context("claude-code", home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = home.join(".claude/settings.json");
+        let _lock = super::super::lock::SetupLock::acquire(&state, [path.clone()]).unwrap();
+        let undo = undo_record(&context, &store, &path, true, Some(hash_of(b"merged")));
+        let file = &undo.files[0];
+        let backup = file.rollback_backup_path().unwrap();
+        let forward = undo.displaced_path(file);
+        let reverse = undo.rollback_displaced_path(file);
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&backup, b"wrong bytes").unwrap();
+        fs::write(&reverse, b"merged").unwrap();
+        fs::write(&forward, b"later editor save").unwrap();
+
+        assert_eq!(
+            rollback_record(&undo).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert!(!path.exists());
+        fs::write(&backup, b"current").unwrap();
+        // A matching backup alone does not authorize recreating the target.
+        fs::write(&reverse, b"unexpected bytes").unwrap();
+        assert_eq!(
+            rollback_record(&undo).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert!(!path.exists());
+        fs::write(&reverse, b"merged").unwrap();
+        rollback_record(&undo).unwrap();
+        rollback_record(&undo).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"current");
+        assert_eq!(fs::read(&reverse).unwrap(), b"merged");
+        assert_eq!(fs::read(&forward).unwrap(), b"later editor save");
     }
 }

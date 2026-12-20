@@ -314,8 +314,7 @@ fn execute_plan_locked(
         lock_paths.extend(record.files.iter().map(FileRecord::path));
         lock_paths.extend(record.opaque.iter().map(OpaqueRecord::path));
     }
-    lock.add_paths(lock_paths.clone())?;
-    fsops::cleanup_stale_temps(&lock_paths);
+    lock.add_paths(lock_paths)?;
 
     let mutation_id = new_mutation_id();
     let mut files = Vec::new();
@@ -504,12 +503,7 @@ fn execute_plan_locked(
         files,
         opaque,
     };
-    if let Err(issue) = store.journal_begin(&record) {
-        for staged_file in staged.into_iter().flatten() {
-            fsops::discard_staged(&staged_file);
-        }
-        return Err(issue);
-    }
+    store.journal_begin(&record)?;
 
     let existing_opaque: HashSet<PathBuf> = existing
         .map(|record| record.opaque.iter().map(OpaqueRecord::path).collect())
@@ -521,15 +515,9 @@ fn execute_plan_locked(
             applied.status = "applied".to_owned();
             store.save_record(&applied)?;
             store.journal_commit(&mutation_id, &context.key())?;
-            super::store::discard_credential_rollbacks(&applied);
             Ok(applied)
         }
         Err(issue) => {
-            for staged_file in staged.iter().flatten() {
-                if staged_file.temp.exists() {
-                    fsops::discard_staged(staged_file);
-                }
-            }
             let rollback = super::store::rollback_record(&record);
             match rollback {
                 Ok(()) => {
@@ -584,12 +572,15 @@ fn commit_transaction(
                 .at_path(write.path.display().to_string()));
             }
         } else {
-            fsops::write_atomic(&StagedWrite {
-                path: write.path.clone(),
-                bytes: write.bytes.clone(),
-                private: write.private,
-                expected: write.expected,
-            })?;
+            fsops::write_atomic(
+                &StagedWrite {
+                    path: write.path.clone(),
+                    bytes: write.bytes.clone(),
+                    private: write.private,
+                    expected: write.expected,
+                },
+                &record.displaced_path(file),
+            )?;
         }
     }
     Ok(())
@@ -748,8 +739,7 @@ fn record_paths(record: &Record) -> Vec<PathBuf> {
 #[cfg(test)]
 fn undo_one_with_context(record: &Record, context: &TargetContext) -> Row {
     let store = Store::for_context(context);
-    let paths = record_paths(record);
-    let mut lock = match super::lock::SetupLock::acquire(&context.state_root, paths.clone()) {
+    let _lock = match super::lock::SetupLock::acquire(&context.state_root, record_paths(record)) {
         Ok(lock) => lock,
         Err(issue) => {
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
@@ -758,8 +748,6 @@ fn undo_one_with_context(record: &Record, context: &TargetContext) -> Row {
     if let Err(issue) = store.recover_target(context) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
-    fsops::cleanup_stale_temps(&paths);
-    let _ = &mut lock;
     undo_record_locked(record, context, &store)
 }
 
@@ -955,7 +943,6 @@ fn undo_record_inner(
     match result {
         Ok(()) => {
             store.finish_undo(&undo_record)?;
-            super::store::discard_credential_rollbacks(&undo_record);
             Ok(Row::new(&client, &scope, RowState::NotConfigured))
         }
         Err(issue) => {
@@ -979,19 +966,22 @@ fn commit_undo_transaction(undo_record: &Record, restores: Vec<Restore>) -> Resu
                 fsops::move_opaque(&file.path(), &rollback, identity)?;
             }
             Restore::Bytes(bytes) => {
-                fsops::write_atomic(&StagedWrite {
-                    path: file.path(),
-                    bytes,
-                    private: file.private,
-                    expected: file.rollback_hash_value(),
-                })?;
+                fsops::write_atomic(
+                    &StagedWrite {
+                        path: file.path(),
+                        bytes,
+                        private: file.private,
+                        expected: file.rollback_hash_value(),
+                    },
+                    &undo_record.displaced_path(file),
+                )?;
                 apply_mode(&file.path(), file.mode);
             }
             Restore::Absent => {
                 let Some(expected) = file.rollback_hash_value() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::remove_owned(&file.path(), expected)?;
+                fsops::preserve_owned(&file.path(), &undo_record.displaced_path(file), expected)?;
             }
         }
     }
@@ -1030,6 +1020,16 @@ fn apply_mode(path: &Path, mode: Option<u32>) {
 #[cfg(test)]
 pub(crate) fn test_tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_mutation_test_tempdir() -> tempfile::TempDir {
+    assert_eq!(
+        std::env::var("ALLOTO_ISOLATED_MUTATION_TESTS").as_deref(),
+        Ok("1"),
+        "requires an independently proven isolated runner; this opt-in does not provide isolation"
+    );
+    test_tempdir()
 }
 
 #[cfg(test)]
@@ -1211,9 +1211,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn reconfiguring_codex_keeps_the_original_official_auth() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -1235,13 +1235,15 @@ mod tests {
             std::fs::read(home.join(".codex/auth.json")).unwrap(),
             b"official-auth"
         );
-        let stale: Vec<String> = std::fs::read_dir(home.join(".codex"))
-            .unwrap()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".alloto-rollback-"))
-            .collect();
-        assert!(stale.is_empty(), "stale credential copies: {stale:?}");
+        let displaced = record
+            .files
+            .iter()
+            .find_map(|file| {
+                file.rollback_identity_value()
+                    .zip(file.rollback_backup_path())
+            })
+            .expect("displaced Alloto credential");
+        assert!(fsops::identity_matches(&displaced.1, displaced.0).unwrap());
     }
 
     #[test]
@@ -1514,12 +1516,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn recovery_restores_bytes_displaced_before_a_crash() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let state = temp.path().join("state");
         let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
         let file = temp.path().join(".claude/settings.json");
+        let _lock = super::super::lock::SetupLock::acquire(&state, [file.clone()]).unwrap();
         std::fs::create_dir(file.parent().unwrap()).unwrap();
         std::fs::write(&file, b"before").unwrap();
         let store = Store::new(&state);
@@ -1534,7 +1537,7 @@ mod tests {
         // Simulate a crash after displacing the file, before placing the new
         // bytes: the target name is gone and the previous bytes are preserved
         // beside it under a displacement name.
-        let displaced = file.with_file_name(".alloto-displaced-0-0-settings.json");
+        let displaced = record.displaced_path(&record.files[0]);
         std::fs::rename(&file, &displaced).unwrap();
         Store::new(&state).recover_target(&context).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"before");
@@ -1548,11 +1551,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn recovery_drops_only_an_incomplete_trailing_append() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let state = temp.path().join("state");
         let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let _lock = super::super::lock::SetupLock::acquire(&state, []).unwrap();
         let store = Store::new(&state);
         store.ensure_dirs().unwrap();
         let good =
@@ -1566,6 +1570,10 @@ mod tests {
         store
             .journal_commit("m3", "claude-code@native")
             .expect("appends on a record boundary");
+        store.recover_target(&context).unwrap();
+        let journal = std::fs::read_to_string(store.journal_path()).unwrap();
+        assert!(journal.starts_with(good));
+        assert_eq!(journal.lines().count(), 2);
     }
 
     #[cfg(unix)]

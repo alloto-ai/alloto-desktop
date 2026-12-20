@@ -178,8 +178,7 @@ pub(super) fn create(path: &Path) -> Result<File, Issue> {
             }
     };
     if !valid {
-        drop(file);
-        let _ = std::fs::remove_file(path); // Still empty.
+        // Closing the handle no longer proves the pathname still names this file.
         return Err(denied());
     }
     Ok(file)
