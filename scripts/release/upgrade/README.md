@@ -1,0 +1,145 @@
+# I 切片第一版：Windows 安装范围与替换/回退演练
+
+本目录是「安装与回退」（I）在等 U（更新器）和 J（应用接入）之前能独立完成的部分：
+
+1. 从**钉死的打包工具源码**确认 Windows NSIS 安装器的实际默认安装范围、路径和清理范围；
+2. 给出私有数据目录必须落在安装目录之外的约束，并提供可重复的静态检查；
+3. 在**脱离真实安装的合成暂存目录**里演练文件级替换与回退（含中断注入），作为后续
+   平台安装辅助程序和 J 接入的可执行验收基线。
+
+**本切片不**安装、启动、替换或回退真实应用，不读写真实用户配置或凭据，不签名、
+不发布、不接更新器、不改动现有打包/烟测脚本与 workflow。下面「已验证 / 未验证」
+分开写，避免把合成演练当成真实安装结果。
+
+## 一、Windows NSIS 安装范围（从钉死源码确认）
+
+事实来源不是打包文档的文字描述，而是 `cargo-packager 0.11.8` 的 NSIS 模板源码：
+
+| 项目 | 值 | 证据 |
+| --- | --- | --- |
+| crates.io 归档 | `cargo-packager-0.11.8.crate` | sha256 `9aa0f5056c4191007702931dce47054c98fe78cbbebbaff8c7c39d5ebeed123d`，与 crates.io 索引里 0.11.8 的 `cksum` 一致（未 yanked） |
+| 模板文件 | `src/package/nsis/installer.nsi` | sha256 `3ff5fde09ae24dfc031ab91f939b290f394e2c6d3549f2c43c37414716a47b7a` |
+| 安装范围 | per-user，无提权 | 模板第 70 行 `RequestExecutionLevel user`（`installMode = "currentUser"`） |
+| 默认安装目录 | `%LOCALAPPDATA%\Alloto` | 模板第 404–405 行：`!else if "${INSTALLMODE}" == "currentUser"` → `StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"`；`PRODUCTNAME` 来自配置的 `productName = "Alloto"` |
+| 自定义安装目录 | 可以 | 第 298–299 行始终插入 `MUI_PAGE_DIRECTORY` |
+| 升级时复用旧位置 | 是 | 第 408 行调用 `RestorePreviousInstallLocation`；第 652–655 行从 `HKCU\Software\Alloto\Alloto` 的默认值读回上次 `$INSTDIR` |
+| 覆盖升级 | 先卸载旧版再装（默认选项）或直接覆盖 | 第 133–295 行 `PageReinstall`；默认选中「先卸载」；卸载以 `UninstallString /P _?=<上次安装目录>` 原地运行；同一版本、升级、降级分别提示 |
+| 旧程序在运行 | 会检测并处理 | 第 441–470 行 `CheckIfAppIsRunning`：交互模式询问是否结束进程，静默模式直接结束，无法结束时中止 |
+| 卸载会删除什么 | 只删它知道的文件 | 第 578–633 行：`alloto-desktop.exe`、配置的资源/外部二进制、`uninstall.exe`，以及开始菜单/桌面快捷方式和 HKCU 卸载项 |
+| 安装目录本身 | 非递归删除 | 第 616 行 `RMDir "$INSTDIR"`（只在目录已空时成功），**不是** `RMDir /r` |
+| 递归删除用户数据 | 仅当配置了 `appdataPaths` 且用户在卸载器里勾选 | 第 637–645 行 `{{#if appdata_paths}}` 包住 `RmDir /r`，复选框默认不勾选；本仓库 `packaging/windows/Packager.toml` **没有**配置 `appdataPaths` |
+
+`[windows] allowDowngrades` 未配置，取上游默认 `true`（`src/config/mod.rs`），因此手动
+装回旧版不会被安装器版本检查挡住；`[windows]` 表本身也被现有
+`scripts/release/check-packaging-config.py` 禁止，本切片不改这个默认。
+
+### 对数据目录的含义
+
+按上面的源码，**本切片这一版安装器不会递归删掉安装目录里的任意子目录**。这不能
+变成「数据可以放在安装目录里」的理由：
+
+- 安装目录归安装器所有，用户可以选到任何位置（包括可移动盘、网络盘），不是一个稳定
+  的私有数据根；
+- 用户手动删除「Alloto 文件夹」或第三方清理工具按安装目录名清理时，数据会一起没；
+- 后续只要有人配置 `appdataPaths` 或换用递归删除（上游默认模板就可能变化），数据就
+  进入卸载器的删除范围；
+- 卸载后残留的数据子目录会让安装目录无法整体删除，下一次装到别处时数据与程序位置
+  不一致。
+
+**建议**：Windows 私有数据放在 `%LOCALAPPDATA%\Alloto` **之外**。本切片记录的建议值
+是 `%LOCALAPPDATA%\AllotoData\desktop`（保留 Local 语义，不动 Roaming，避免漫游/网络
+重定向影响状态与备份）；只要不是 `%LOCALAPPDATA%\Alloto` 本身或其子目录即可。
+
+**与 #17 的冲突（P 必须先处理）**：#17 的 `crates/alloto-core/src/setup/paths.rs`
+`state_root` 把 Windows 状态放在 `%LOCALAPPDATA%\Alloto\desktop`，正好是默认安装目录的
+子目录。P/I/#17 需统一改成安装目录之外的路径，再在本目录的检查里用真实路径跑一遍。
+macOS 的 `~/Library/Application Support/Alloto/desktop` 与 `.app` 分离，不受这条影响。
+
+## 二、`check-install-layout.py`
+
+离线、只读、不联网、不安装、不读真实用户目录。
+
+```sh
+python3 scripts/release/upgrade/check-install-layout.py
+python3 scripts/release/upgrade/check-install-layout.py \
+  --windows-data-root '%LOCALAPPDATA%\AllotoData\desktop'
+python3 scripts/release/upgrade/check-install-layout.py \
+  --upstream-root /path/to/extracted/cargo-packager-0.11.8
+```
+
+- 默认：解析 `packaging/windows/Packager.toml`，要求 `currentUser`、`formats = ["nsis"]`、
+  没有 `template` / `preinstallSection` / `appdataPaths`、没有 `[windows]` 表；推导出
+  实际默认安装目录 `%LOCALAPPDATA%\Alloto`；检查传入的数据根（默认是上面的建议值）不在
+  安装目录之内。数据路径只接受以 `%LOCALAPPDATA%` 或 `%APPDATA%` 开头，比较时忽略大小
+  写和斜杠方向，拒绝 `..` 和空组件，因此不需要 Windows 主机也能判定。
+- `--upstream-root`：对本地解出的钉死 crate 目录核对 crate 版本、`installer.nsi` 的精确
+  sha256，以及上表依赖的关键模板行和「递归删除只能在 `appdata_paths` 块内」。
+
+退出码 0 表示全部通过，1 逐条打印失败。**默认通过只证明「建议值」满足约束，不证明
+P/#17 已经采用它**；等实际路径合入后，用 `--windows-data-root` 传真实值作为验收。
+
+复核上游源码（只下载一次，不安装）：
+
+```sh
+curl -sSfL -o cargo-packager-0.11.8.crate \
+  https://static.crates.io/crates/cargo-packager/cargo-packager-0.11.8.crate
+shasum -a 256 cargo-packager-0.11.8.crate   # 9aa0f505…eed123d
+tar xzf cargo-packager-0.11.8.crate
+python3 scripts/release/upgrade/check-install-layout.py \
+  --upstream-root cargo-packager-0.11.8
+```
+
+## 三、`rehearse-replace.py`
+
+在系统临时目录下的**全新私有暂存目录**（0700、必须为空、必须在临时根内）里演练：
+
+1. 假想「安装」v1，写入私有数据文件（显式 0600 并断言实际模式），记录摘要；
+2. 把 v2 载荷先暂存到安装目录旁的同卷位置（Windows 换可执行文件 / macOS 换整个
+   `.app` 目录），再 `rename` 旧单元为备份、`rename` 新单元就位并 fsync 目录；
+3. 可注入一种中断：`before-swap`、`mid-swap`、`after-swap`、`after-verify`；
+4. 中断后回退：恢复备份，断言 v1 字节完全一致、数据文件字节和 0600 模式不变、没有
+   残留 `.alloto-old` / `.alloto-new`、暂存目录里没有符号链接；
+5. 成功路径断言 v2 生效、备份已删除、数据仍不变。
+
+```sh
+python3 scripts/release/upgrade/rehearse-replace.py --layout windows-exe
+python3 scripts/release/upgrade/rehearse-replace.py --layout macos-app --fail-at after-swap
+python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap --json-out /tmp/i-evidence.json
+```
+
+导出的是**合成演练证据**（`"synthetic": true`），不是真实安装结果。该工具是后续平台
+安装辅助程序的参照实现：真实实现仍要由 U 交付的已验证更新包驱动，并在替换后从实际
+安装路径启动新版本、确认能读到原状态，才算完成；启动确认与迁移失败路径不在本演练里。
+
+## 四、已验证 / 未验证
+
+本机（macOS 宿主）实际做到并可由下列命令复核：
+
+- 从 crates.io 钉死归档解出的模板源码核对上述路径、清理范围和递归删除位置；
+- 加载/解析现有打包配置，验证安装范围与建议数据根的隔离约束；
+- 两个平台形状 × 五种失败点的替换/回退矩阵；数据模式在 umask 022 和 077 下都保持
+  0600；审计钩子记录的所有写入（绝对路径）都在暂存根内；
+- 全部新测试：`python3 -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
+
+**没有做、也不能从本机推断**：
+
+- 没有在 Windows 主机或 VM 上运行 NSIS 安装器，因此「实际弹出目录页 / 读取上次安装
+  位置 / 静默升级结束进程 / 卸载只删已知文件」这些行为只有模板源码证据，没有运行证据；
+- 没有安装或启动真实应用，没有验证 macOS DMG 覆盖、Windows 现有 NSIS 覆盖、自定义
+  安装目录、`appdataPaths` 勾选、签名或更新清单；
+- 没有接更新器、没有替换入口、没有真实回退；U 的 `VerifiedUpdate`、J 的启动确认和
+  互斥、V 的四平台矩阵仍是后续工作。
+
+## 五、接入缺口
+
+- **P / #17**：把 Windows `state_root` 移出 `%LOCALAPPDATA%\Alloto`（建议
+  `%LOCALAPPDATA%\AllotoData\desktop`），合入后用
+  `check-install-layout.py --windows-data-root '<真实值>'` 验收；macOS 保持
+  Application Support 与 `.app` 分离。
+- **U**：只交付已验证更新包与提交身份；本目录的替换/回退基线要与它的接口对齐，
+  替换前的「配置/撤销/迁移进行中推迟」和单实例互斥还没实现。
+- **J**：在 U 就绪后按仓库约定接入替换入口；替换后必须从实际安装路径启动并确认读到
+  原状态，失败时恢复旧版与兼容数据。不得先用本演练工具接进产品入口。
+- **V**：Windows 的真实安装/覆盖/中断恢复只能在隔离 Windows runner/VM 上验收；现有
+  `desktop-installed-smoke.yml` 明确不跑 Windows 安装器，这是已记录的能力限制，本切片
+  没有绕过它。
