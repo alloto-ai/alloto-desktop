@@ -1,0 +1,1208 @@
+//! Private per-target records, immutable baselines, and the durable journal.
+//!
+//! Records contain path names and SHA-256 hashes only. They never contain an
+//! API key, credential bytes, or a rendered client configuration. For each
+//! managed configuration field Alloto records only a one-way hash of the value
+//! it applied, which lets undo prove the field is still ours and revert it
+//! without ever storing the user's key. Baseline copies are kept read-only
+//! under the private state directory.
+
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use super::fsops::{self, ContentHash, FileIdentity};
+use super::paths::TargetContext;
+use super::types::{ErrorCode, Issue};
+
+static MUTATION_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The document format that owns a file's managed fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedFormat {
+    /// No field-level data; only whole-file restoration is safe.
+    #[default]
+    None,
+    Jsonc,
+    Toml,
+}
+
+/// One configuration field Alloto wrote. `path` is an adapter-defined locator
+/// (`env.ANTHROPIC_BASE_URL`, `model`) and `value_hash` is a one-way hash of
+/// the applied string. A record never contains the value itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManagedField {
+    pub path: String,
+    pub value_hash: String,
+}
+
+impl ManagedField {
+    fn is_valid(&self) -> bool {
+        !self.path.is_empty()
+            && self.path.len() <= 128
+            && !self.path.starts_with('.')
+            && !self.path.ends_with('.')
+            && !self.path.contains("..")
+            && self
+                .path
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.'))
+            && ContentHash::parse(&self.value_hash).is_some()
+    }
+}
+
+/// Hash a managed value. The domain prefix keeps this digest from ever being
+/// confused with a file hash.
+pub fn managed_value_hash(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"alloto-managed-value-v1\0");
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileRecord {
+    pub path: String,
+    pub private: bool,
+    pub existed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before_hash: Option<String>,
+    /// The post-write hash this record expects. For an undo record this is the
+    /// restored baseline hash; `None` means the file must be absent unless
+    /// `after_identity` is present.
+    pub after_hash: Option<String>,
+    /// Sensitive files (the API-key `auth.json`) are verified by filesystem
+    /// identity only. Their contents are never read or hashed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_identity: Option<serde_json::Value>,
+    /// State immediately before this mutation, used to roll a partial or
+    /// failed transaction back without reading a later file state.
+    #[serde(default)]
+    pub rollback_existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_backup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_identity: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    #[serde(default)]
+    pub managed_format: ManagedFormat,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub managed: Vec<ManagedField>,
+}
+
+impl FileRecord {
+    pub fn after(&self) -> Option<ContentHash> {
+        self.after_hash.as_deref().and_then(ContentHash::parse)
+    }
+
+    pub fn before(&self) -> Option<ContentHash> {
+        self.before_hash.as_deref().and_then(ContentHash::parse)
+    }
+
+    pub fn after_identity(&self) -> Option<FileIdentity> {
+        self.after_identity
+            .as_ref()
+            .and_then(FileIdentity::from_json)
+    }
+
+    pub fn expects_absent(&self) -> bool {
+        !self.existed && self.after_hash.is_none() && self.after_identity.is_none()
+    }
+
+    pub fn rollback_backup_path(&self) -> Option<PathBuf> {
+        self.rollback_backup.as_ref().map(PathBuf::from)
+    }
+
+    pub fn rollback_hash_value(&self) -> Option<ContentHash> {
+        self.rollback_hash.as_deref().and_then(ContentHash::parse)
+    }
+
+    pub fn rollback_identity_value(&self) -> Option<FileIdentity> {
+        self.rollback_identity
+            .as_ref()
+            .and_then(FileIdentity::from_json)
+    }
+
+    pub fn rollback_expects_absent(&self) -> bool {
+        !self.rollback_existed && self.rollback_hash.is_none() && self.rollback_identity.is_none()
+    }
+
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(&self.path)
+    }
+
+    pub fn backup_path(&self) -> Option<PathBuf> {
+        self.backup.as_ref().map(PathBuf::from)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpaqueRecord {
+    pub path: String,
+    pub backup: String,
+    pub identity: serde_json::Value,
+    #[serde(default)]
+    pub restored: bool,
+}
+
+impl OpaqueRecord {
+    pub fn identity(&self) -> Option<FileIdentity> {
+        FileIdentity::from_json(&self.identity)
+    }
+
+    pub fn path(&self) -> PathBuf {
+        PathBuf::from(&self.path)
+    }
+
+    pub fn backup_path(&self) -> PathBuf {
+        PathBuf::from(&self.backup)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Record {
+    pub schema_version: u32,
+    pub target_key: String,
+    pub client_id: String,
+    pub scope: String,
+    pub mutation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of: Option<String>,
+    pub operation: String,
+    pub status: String,
+    pub created_at: u128,
+    pub files: Vec<FileRecord>,
+    #[serde(default)]
+    pub opaque: Vec<OpaqueRecord>,
+}
+
+impl Record {
+    pub fn is_applied(&self) -> bool {
+        self.status == "applied"
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JournalLine {
+    mutation_id: String,
+    target_key: String,
+    phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    record: Option<Record>,
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(state_root: &Path) -> Self {
+        Self {
+            root: state_root.to_path_buf(),
+        }
+    }
+
+    pub fn for_context(context: &TargetContext) -> Self {
+        Self::new(&context.state_root)
+    }
+
+    pub fn validate_record(&self, context: &TargetContext, record: &Record) -> Result<(), Issue> {
+        if record.schema_version != 1
+            || record.target_key != context.key()
+            || context.state_root != self.root
+            || record.client_id != context.client.as_str()
+            || record.scope != context.scope.as_string()
+            || !valid_id(&record.mutation_id)
+            || !matches!(record.operation.as_str(), "configure" | "undo")
+            || (record.operation == "undo" && !record.undo_of.as_deref().is_some_and(valid_id))
+            || record.files.is_empty()
+        {
+            return Err(recovery());
+        }
+        let allowed = super::adapters::potential_paths(context);
+        let auth = super::adapters::credential_path(context);
+        let roots = context.allowed_roots();
+        let mut paths = std::collections::HashSet::new();
+        for (index, file) in record.files.iter().enumerate() {
+            let path = file.path();
+            if !allowed.contains(&path) || !paths.insert(path.clone()) {
+                return Err(recovery());
+            }
+            super::paths::ensure_safe_path(&roots, &path)?;
+            if auth.as_ref() == Some(&path) {
+                let valid_identity = if record.operation == "undo" {
+                    file.after_identity.is_none() && file.rollback_identity_value().is_some()
+                } else {
+                    file.after_identity().is_some() && file.rollback_identity.is_none()
+                };
+                let configured_rollback = record.operation == "configure"
+                    && file.after_identity().is_some()
+                    && file.rollback_identity_value().is_some();
+                if !(valid_identity || configured_rollback)
+                    || file.existed
+                    || file.backup.is_some()
+                    || file.before_hash.is_some()
+                    || file.after_hash.is_some()
+                    || file.rollback_hash.is_some()
+                    || file.managed_format != ManagedFormat::None
+                    || !file.managed.is_empty()
+                {
+                    return Err(recovery());
+                }
+                let backup = file.rollback_backup_path();
+                if file.rollback_identity_value().is_some() {
+                    let expected = self.opaque_rollback_path(&path, &record.mutation_id, index);
+                    if backup.as_ref() != Some(&expected) {
+                        return Err(recovery());
+                    }
+                    super::paths::ensure_safe_path(&roots, &expected)?;
+                } else if backup.is_some() {
+                    return Err(recovery());
+                }
+            } else {
+                if is_credential(file)
+                    || file.after_identity.is_some()
+                    || file.existed != (file.before().is_some() && file.backup.is_some())
+                    || file.existed != file.backup.is_some()
+                    || file.existed != file.before_hash.is_some()
+                    || file.rollback_existed
+                        != (file.rollback_hash_value().is_some() && file.rollback_backup.is_some())
+                    || file.rollback_existed != file.rollback_backup.is_some()
+                    || file.rollback_existed != file.rollback_hash.is_some()
+                    || if record.operation == "configure" {
+                        file.after().is_none()
+                    } else {
+                        file.after_hash != file.before_hash
+                    }
+                {
+                    return Err(recovery());
+                }
+                let mut managed_paths = std::collections::HashSet::new();
+                let managed_valid = if record.operation == "configure" {
+                    if file.managed_format == ManagedFormat::None {
+                        file.managed.is_empty()
+                    } else {
+                        !file.managed.is_empty()
+                            && file.managed.len() <= 8
+                            && file
+                                .managed
+                                .iter()
+                                .all(|field| field.is_valid() && managed_paths.insert(&field.path))
+                    }
+                } else {
+                    file.managed_format == ManagedFormat::None && file.managed.is_empty()
+                };
+                if !managed_valid {
+                    return Err(recovery());
+                }
+                if let Some(backup) = file.backup_path() {
+                    let dir = self.backups_dir().join(digest(&record.target_key));
+                    let Some(components) = backup
+                        .strip_prefix(dir)
+                        .ok()
+                        .map(|p| p.components().collect::<Vec<_>>())
+                    else {
+                        return Err(recovery());
+                    };
+                    if !matches!(components.as_slice(), [std::path::Component::Normal(id), std::path::Component::Normal(kind), std::path::Component::Normal(name)] if id.to_str().is_some_and(valid_id) && *kind == "files" && name.to_str().and_then(|name| name.strip_suffix(".baseline")).is_some_and(|n| n.parse::<usize>().is_ok()))
+                    {
+                        return Err(recovery());
+                    }
+                    super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &backup)?;
+                }
+                if let Some(backup) = file.rollback_backup_path() {
+                    if backup
+                        != self
+                            .backup_dir(&record.target_key, &record.mutation_id)
+                            .join("rollback")
+                            .join(format!("{index}.rollback"))
+                    {
+                        return Err(recovery());
+                    }
+                    super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &backup)?;
+                }
+            }
+        }
+        if record.opaque.len() > 1 {
+            return Err(recovery());
+        }
+        for item in &record.opaque {
+            let path = item.path();
+            let backup = item.backup_path();
+            let valid_name = backup
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_prefix(".alloto-opaque-"))
+                .and_then(|n| n.strip_suffix("-0-auth.json"))
+                .is_some_and(valid_id);
+            if auth.as_ref() != Some(&path)
+                || !paths.contains(&path)
+                || item.identity().is_none()
+                || backup.parent() != path.parent()
+                || !valid_name
+            {
+                return Err(recovery());
+            }
+            super::paths::ensure_safe_path(&roots, &backup)?;
+        }
+        Ok(())
+    }
+
+    fn targets_dir(&self) -> PathBuf {
+        self.root.join("targets")
+    }
+
+    fn backups_dir(&self) -> PathBuf {
+        self.root.join("backups")
+    }
+
+    fn history_dir(&self) -> PathBuf {
+        self.root.join("history")
+    }
+
+    pub(crate) fn journal_path(&self) -> PathBuf {
+        self.root.join("journal.jsonl")
+    }
+
+    pub fn ensure_dirs(&self) -> Result<(), Issue> {
+        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
+        for directory in [
+            self.root.clone(),
+            self.targets_dir(),
+            self.backups_dir(),
+            self.history_dir(),
+            self.root.join("locks"),
+        ] {
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
+            fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+            fsops::protect_directory(&directory);
+        }
+        Ok(())
+    }
+
+    pub fn record_path(&self, target_key: &str) -> PathBuf {
+        self.targets_dir()
+            .join(format!("{}.json", digest(target_key)))
+    }
+
+    pub fn load_record(&self, target_key: &str) -> Result<Option<Record>, Issue> {
+        let path = self.record_path(target_key);
+        let Some(bytes) = fsops::read_optional(&path)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|error| {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                format!("The target record cannot be read: {error}"),
+            )
+            .at_path(path.display().to_string())
+        })
+    }
+
+    pub fn list_records(&self) -> Result<Vec<Record>, Issue> {
+        let directory = self.targets_dir();
+        if !directory.exists() {
+            return Ok(Vec::new());
+        }
+        let mut records = Vec::new();
+        for entry in fs::read_dir(&directory).map_err(|error| Issue::io(&directory, &error))? {
+            let entry = entry.map_err(|error| Issue::io(&directory, &error))?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = fsops::read_private(&path)?;
+            let record: Record = serde_json::from_slice(&bytes).map_err(|error| {
+                Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    format!("A target record cannot be read: {error}"),
+                )
+                .at_path(path.display().to_string())
+            })?;
+            records.push(record);
+        }
+        records.sort_by(|left, right| left.target_key.cmp(&right.target_key));
+        Ok(records)
+    }
+
+    pub fn save_record(&self, record: &Record) -> Result<(), Issue> {
+        self.ensure_dirs()?;
+        let bytes = serde_json::to_vec_pretty(record)
+            .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+        let path = self.record_path(&record.target_key);
+        let expected = fsops::file_hash(&path)?;
+        fsops::write_atomic(&fsops::StagedWrite {
+            path,
+            bytes,
+            private: true,
+            expected,
+        })?;
+        Ok(())
+    }
+
+    fn undo_archive_path(&self, undo: &Record) -> PathBuf {
+        self.history_dir().join(format!(
+            "{}-{}.json",
+            digest(&undo.target_key),
+            undo.mutation_id
+        ))
+    }
+
+    fn matches_undo_source(undo: &Record, active: &Record) -> bool {
+        active.is_applied()
+            && active.operation == "configure"
+            && active.target_key == undo.target_key
+            && undo.undo_of.as_deref() == Some(active.mutation_id.as_str())
+    }
+
+    fn undo_archived(&self, undo: &Record) -> Result<bool, Issue> {
+        let Some(bytes) = fsops::read_optional(&self.undo_archive_path(undo))? else {
+            return Ok(false);
+        };
+        let active: Record = serde_json::from_slice(&bytes).map_err(|_| recovery())?;
+        if !Self::matches_undo_source(undo, &active)
+            || self.load_record(&undo.target_key)?.is_some()
+        {
+            return Err(recovery());
+        }
+        Ok(true)
+    }
+
+    fn archive_record(&self, undo: &Record) -> Result<(), Issue> {
+        let active = self.load_record(&undo.target_key)?.ok_or_else(recovery)?;
+        if !Self::matches_undo_source(undo, &active) {
+            return Err(recovery());
+        }
+        fsops::archive_noclobber(
+            &self.record_path(&undo.target_key),
+            &self.undo_archive_path(undo),
+        )
+    }
+
+    pub fn finish_undo(&self, undo: &Record) -> Result<(), Issue> {
+        self.archive_record(undo)?;
+        self.journal_commit(&undo.mutation_id, &undo.target_key)
+    }
+
+    pub fn backup_dir(&self, target_key: &str, mutation_id: &str) -> PathBuf {
+        self.backups_dir()
+            .join(digest(target_key))
+            .join(mutation_id)
+    }
+
+    pub fn write_baseline(
+        &self,
+        target_key: &str,
+        mutation_id: &str,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<PathBuf, Issue> {
+        let directory = self.backup_dir(target_key, mutation_id).join("files");
+        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
+        fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+        fsops::protect_directory(&directory);
+        let path = directory.join(format!("{index}.baseline"));
+        fsops::write_private_bytes(&path, bytes)?;
+        fsops::protect_private_file(&path);
+        Ok(path)
+    }
+
+    /// Opaque backups must stay on the source's own filesystem so the move is
+    /// a same-directory rename (important for WSL UNC paths). They are hidden
+    /// siblings of the credential file and are removed by undo/recovery.
+    pub fn write_rollback(
+        &self,
+        target_key: &str,
+        mutation_id: &str,
+        index: usize,
+        bytes: &[u8],
+    ) -> Result<PathBuf, Issue> {
+        let directory = self.backup_dir(target_key, mutation_id).join("rollback");
+        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
+        fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+        fsops::protect_directory(&directory);
+        let path = directory.join(format!("{index}.rollback"));
+        fsops::write_private_bytes(&path, bytes)?;
+        fsops::protect_private_file(&path);
+        Ok(path)
+    }
+
+    pub fn opaque_rollback_path(&self, source: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "auth.json".to_owned());
+        source.with_file_name(format!(".alloto-rollback-{mutation_id}-{index}-{name}"))
+    }
+
+    pub fn opaque_backup_path(&self, source: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "auth.json".to_owned());
+        source.with_file_name(format!(".alloto-opaque-{mutation_id}-{index}-{name}"))
+    }
+
+    pub fn journal_begin(&self, record: &Record) -> Result<(), Issue> {
+        self.ensure_dirs()?;
+        self.append_journal(&JournalLine {
+            mutation_id: record.mutation_id.clone(),
+            target_key: record.target_key.clone(),
+            phase: "begin".to_owned(),
+            record: Some(record.clone()),
+        })
+    }
+
+    pub fn journal_commit(&self, mutation_id: &str, target_key: &str) -> Result<(), Issue> {
+        self.append_journal(&JournalLine {
+            mutation_id: mutation_id.to_owned(),
+            target_key: target_key.to_owned(),
+            phase: "commit".to_owned(),
+            record: None,
+        })
+    }
+
+    pub fn journal_abort(&self, mutation_id: &str, target_key: &str) -> Result<(), Issue> {
+        self.append_journal(&JournalLine {
+            mutation_id: mutation_id.to_owned(),
+            target_key: target_key.to_owned(),
+            phase: "abort".to_owned(),
+            record: None,
+        })
+    }
+
+    fn append_journal(&self, line: &JournalLine) -> Result<(), Issue> {
+        let mut bytes = serde_json::to_vec(line)
+            .map_err(|error| Issue::new(ErrorCode::InvalidConfig, error.to_string()))?;
+        bytes.push(b'\n');
+        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &self.journal_path())?;
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options
+            .open(self.journal_path())
+            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+        file.write_all(&bytes)
+            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+        file.sync_all()
+            .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+        Ok(())
+    }
+
+    fn discard_journal_tail(&self, bytes: &[u8], complete: usize) -> Result<(), Issue> {
+        let expected = fsops::hash_bytes(bytes);
+        fsops::write_atomic(&fsops::StagedWrite {
+            path: self.journal_path(),
+            bytes: bytes[..complete].to_vec(),
+            private: true,
+            expected: Some(expected),
+        })?;
+        Ok(())
+    }
+
+    /// Finalize demonstrable interrupted writes. Anything ambiguous is
+    /// returned for its own target; unrelated targets are still processed.
+    pub fn recover_target(&self, context: &TargetContext) -> Result<(), Issue> {
+        let key = context.key();
+        let report = self.recover_internal(Some(&key), |_| Ok(context.clone()))?;
+        match report.target_issues.get(&key) {
+            Some(issue) => Err(issue.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Recover every target that is demonstrable, but do not let an ambiguous
+    /// unrelated target block an enumeration-style operation.
+    pub fn recover_all(
+        &self,
+        resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
+    ) -> Result<std::collections::BTreeMap<String, Issue>, Issue> {
+        Ok(self.recover_internal(None, resolve)?.target_issues)
+    }
+
+    fn recover_internal(
+        &self,
+        target: Option<&str>,
+        resolve: impl Fn(&Record) -> Result<TargetContext, Issue>,
+    ) -> Result<RecoverReport, Issue> {
+        let path = self.journal_path();
+        let Some(bytes) = fsops::read_optional(&path)? else {
+            return Ok(RecoverReport::default());
+        };
+        let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal contains an unreadable line.",
+            )
+            .at_path(path.display().to_string())
+        })?;
+        if complete < bytes.len() {
+            // The writer terminates every record with a newline before it
+            // touches a client file, so the bytes after the last newline are a
+            // torn append that cannot describe committed work. Drop exactly
+            // those bytes so later appends start on a record boundary. A
+            // complete but ambiguous entry is never rewritten: it is reported
+            // per target below.
+            self.discard_journal_tail(&bytes, complete)?;
+        }
+        let mut report = RecoverReport::default();
+        for (mutation_id, event) in unfinished {
+            if target.is_some_and(|target| event.target_key != target) {
+                continue;
+            }
+            let Some(record) = event.record else {
+                report.global = Some(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "An interrupted mutation has no recorded intent.",
+                ));
+                continue;
+            };
+            let outcome = (|| {
+                if record.mutation_id != mutation_id || record.target_key != event.target_key {
+                    return Err(recovery());
+                }
+                // An archived active record proves undo completed, even if a client
+                // subsequently changed a file before we could append the commit line.
+                if record.operation == "undo"
+                    && valid_id(&record.mutation_id)
+                    && self.undo_archived(&record)?
+                {
+                    return Ok(true);
+                }
+                let context = resolve(&record)?;
+                self.validate_record(&context, &record)?;
+                if record.operation == "configure"
+                    && self.load_record(&record.target_key)?.is_some_and(|active| {
+                        active.is_applied() && active.mutation_id == record.mutation_id
+                    })
+                {
+                    return Ok(true);
+                }
+                self.try_finalize(&record)
+            })();
+            match outcome {
+                Ok(true) => {
+                    self.journal_commit(&mutation_id, &event.target_key)?;
+                }
+                Ok(false) => {
+                    self.journal_abort(&mutation_id, &event.target_key)?;
+                }
+                Err(issue) => {
+                    report
+                        .target_issues
+                        .entry(event.target_key)
+                        .or_insert(issue);
+                }
+            }
+        }
+        if let Some(issue) = report.global {
+            return Err(issue);
+        }
+        Ok(report)
+    }
+
+    fn try_finalize(&self, record: &Record) -> Result<bool, Issue> {
+        if record.operation == "undo"
+            && !self
+                .load_record(&record.target_key)?
+                .is_some_and(|active| Self::matches_undo_source(record, &active))
+        {
+            return Err(recovery());
+        }
+        let all_after = record
+            .files
+            .iter()
+            .all(|file| matches!(file_matches_after(record, file), Ok(true)));
+        if all_after
+            && (record.operation == "undo"
+                || record.opaque.iter().all(|opaque| {
+                    opaque.identity().is_some_and(|expected| {
+                        matches!(
+                            fsops::identity_matches(&opaque.backup_path(), expected),
+                            Ok(true)
+                        )
+                    })
+                }))
+        {
+            for file in &record.files {
+                if file.existed && !file.backup_path().is_some_and(|backup| backup.exists()) {
+                    return Err(Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        "An immutable baseline is missing for a completed write.",
+                    )
+                    .at_path(file.path.clone()));
+                }
+            }
+            if record.operation == "configure" {
+                let mut applied = record.clone();
+                applied.status = "applied".to_owned();
+                self.save_record(&applied)?;
+            } else {
+                restore_official_auth(record)?;
+                self.archive_record(record)?;
+            }
+            discard_credential_rollbacks(record);
+            return Ok(true);
+        }
+        rollback_record(record)?;
+        Ok(false)
+    }
+}
+
+/// Parse complete journal lines. Returns the unfinished mutations and the
+/// length of the complete prefix; bytes after the final newline are an
+/// incomplete append and are deliberately not interpreted.
+fn parse_journal(
+    bytes: &[u8],
+) -> Result<(std::collections::BTreeMap<String, JournalLine>, usize), ()> {
+    let mut unfinished = std::collections::BTreeMap::new();
+    let mut complete = 0usize;
+    let mut start = 0usize;
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte != b'\n' {
+            continue;
+        }
+        let line = std::str::from_utf8(&bytes[start..index]).map_err(|_| ())?;
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let event: JournalLine = serde_json::from_str(line).map_err(|_| ())?;
+        match event.phase.as_str() {
+            "begin" => {
+                unfinished.insert(event.mutation_id.clone(), event);
+            }
+            "commit" | "abort" => {
+                unfinished.remove(&event.mutation_id);
+            }
+            _ => return Err(()),
+        }
+        complete = index + 1;
+        start = index + 1;
+    }
+    Ok((unfinished, complete))
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn recovery() -> Issue {
+    Issue::code(ErrorCode::RecoveryRequired)
+}
+
+fn is_credential(file: &FileRecord) -> bool {
+    file.after_identity().is_some() || file.rollback_identity.is_some()
+}
+
+fn file_matches_after(record: &Record, file: &FileRecord) -> Result<bool, Issue> {
+    if let Some(identity) = file.after_identity() {
+        return fsops::identity_matches(&file.path(), identity);
+    }
+    if is_credential(file) && file.expects_absent() {
+        let rollback = file.rollback_identity_value().ok_or_else(recovery)?;
+        let backup = file.rollback_backup_path().ok_or_else(recovery)?;
+        if !fsops::identity_matches(&backup, rollback)? {
+            return Ok(false);
+        }
+        if !file.path().exists() {
+            return Ok(true);
+        }
+        let official = record
+            .opaque
+            .iter()
+            .find(|opaque| opaque.path() == file.path)
+            .and_then(OpaqueRecord::identity);
+        return official
+            .map(|official| fsops::identity_matches(&file.path(), official))
+            .transpose()
+            .map(|matched| matched.unwrap_or(false));
+    }
+    if file.expects_absent() {
+        return Ok(fsops::file_hash(&file.path())?.is_none());
+    }
+    Ok(fsops::file_hash(&file.path())? == file.after())
+}
+
+pub(crate) fn rollback_record(record: &Record) -> Result<(), Issue> {
+    let mut first_error = None;
+    // A config conflict or I/O error must not strand an independently proven auth move.
+    for file in record
+        .files
+        .iter()
+        .filter(|f| is_credential(f))
+        .chain(record.files.iter().filter(|f| !is_credential(f)))
+    {
+        if let Err(issue) = rollback_file(record, file) {
+            first_error.get_or_insert(issue);
+        }
+    }
+    if record.operation == "configure"
+        && !record
+            .files
+            .iter()
+            .any(|file| file.rollback_identity_value().is_some())
+        && let Err(issue) = restore_official_auth(record)
+    {
+        first_error.get_or_insert(issue);
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
+fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
+    if is_credential(file) {
+        let current_matches_after = if let Some(after_identity) = file.after_identity() {
+            fsops::identity_matches(&file.path(), after_identity)?
+        } else if file.expects_absent() {
+            !file.path().exists()
+        } else {
+            false
+        };
+        if let Some(after_identity) = file.after_identity()
+            && current_matches_after
+        {
+            fsops::remove_owned_identity(&file.path(), after_identity)?;
+        }
+        if let Some(rollback_identity) = file.rollback_identity_value() {
+            if fsops::identity_matches(&file.path(), rollback_identity)? {
+                return Ok(());
+            }
+            if file.path().exists() {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The credential file has an unknown state while rolling back.",
+                )
+                .at_path(file.path.clone()));
+            }
+            let Some(backup) = file.rollback_backup_path() else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            };
+            fsops::restore_opaque(&file.path(), &backup, rollback_identity)?;
+        } else if !current_matches_after && file.path().exists() {
+            let official = record
+                .opaque
+                .iter()
+                .find(|opaque| opaque.path() == file.path)
+                .and_then(OpaqueRecord::identity);
+            if !official.is_some_and(|official| {
+                fsops::identity_matches(&file.path(), official).unwrap_or(false)
+            }) {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The credential file has an unknown state while rolling back.",
+                )
+                .at_path(file.path.clone()));
+            }
+        }
+        return Ok(());
+    }
+
+    let current = fsops::file_hash(&file.path())?;
+    if current == file.rollback_hash_value()
+        || (file.rollback_expects_absent() && current.is_none())
+    {
+        return Ok(());
+    }
+    let is_after = if file.expects_absent() {
+        current.is_none()
+    } else {
+        current == file.after()
+    };
+    if !is_after {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "A file has an unknown state while rolling back.",
+        )
+        .at_path(file.path.clone()));
+    }
+    if file.rollback_existed {
+        let Some(backup) = file.rollback_backup_path() else {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        };
+        let bytes = fsops::read_private(&backup)?;
+        if Some(fsops::hash_bytes(&bytes)) != file.rollback_hash_value() {
+            return Err(recovery());
+        }
+        fsops::write_atomic(&fsops::StagedWrite {
+            path: file.path(),
+            bytes,
+            private: file.private,
+            expected: current,
+        })?;
+    } else if current.is_some() {
+        fsops::remove_owned(&file.path(), current.expect("checked"))?;
+    }
+    Ok(())
+}
+
+/// Once a transaction is committed or fully rolled back, its hidden credential
+/// rollback copies are no longer needed. Leaving them would keep older
+/// Alloto-created `auth.json` contents beside the live one.
+pub(crate) fn discard_credential_rollbacks(record: &Record) {
+    for file in &record.files {
+        let credential = file.after_identity().is_some() || file.rollback_identity.is_some();
+        if let (true, Some(path)) = (credential, file.rollback_backup_path()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
+    for opaque in &record.opaque {
+        let identity = opaque.identity().ok_or_else(recovery)?;
+        let backup_exists = opaque
+            .backup_path()
+            .try_exists()
+            .map_err(|error| Issue::io(&opaque.backup_path(), &error))?;
+        let target_exists = opaque
+            .path()
+            .try_exists()
+            .map_err(|error| Issue::io(&opaque.path(), &error))?;
+        match (backup_exists, target_exists) {
+            (true, false) => {
+                fsops::restore_opaque(&opaque.path(), &opaque.backup_path(), identity)?;
+            }
+            (false, true) if fsops::identity_matches(&opaque.path(), identity)? => {}
+            _ => {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The official credential move is not in a known state.",
+                )
+                .at_path(opaque.path().display().to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct RecoverReport {
+    global: Option<Issue>,
+    target_issues: std::collections::BTreeMap<String, Issue>,
+}
+
+pub fn new_mutation_id() -> String {
+    let counter = MUTATION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}-{}-{counter:x}", std::process::id())
+}
+
+pub fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+}
+
+fn digest(value: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::execute::{test_context, test_tempdir};
+    use crate::setup::paths::Platform;
+
+    #[test]
+    #[ignore = "requires proven hosted config isolation"]
+    fn undo_recovers_on_both_sides_of_archiving_the_active_record() {
+        for archived in [false, true] {
+            let temp = test_tempdir();
+            let context = test_context(
+                "claude-code",
+                temp.path(),
+                &temp.path().join("state"),
+                Platform::MacOs,
+            );
+            let store = Store::for_context(&context);
+            let path = temp.path().join(".claude/settings.json");
+            let applied_hash = fsops::hash_bytes(b"alloto config").hex();
+            let active = Record {
+                schema_version: 1,
+                target_key: context.key(),
+                client_id: "claude-code".into(),
+                scope: "native".into(),
+                mutation_id: "original".into(),
+                undo_of: None,
+                status: "applied".into(),
+                operation: "configure".into(),
+                created_at: 0,
+                opaque: vec![],
+                files: vec![FileRecord {
+                    path: path.display().to_string(),
+                    private: true,
+                    existed: false,
+                    backup: None,
+                    before_hash: None,
+                    after_hash: Some(applied_hash.clone()),
+                    after_identity: None,
+                    rollback_existed: false,
+                    rollback_backup: None,
+                    rollback_hash: None,
+                    rollback_identity: None,
+                    mode: None,
+                    managed_format: ManagedFormat::None,
+                    managed: Vec::new(),
+                }],
+            };
+            store.save_record(&active).unwrap();
+            let mut undo = active.clone();
+            undo.mutation_id = "undo".into();
+            undo.undo_of = Some(active.mutation_id);
+            undo.status = "pending".into();
+            undo.operation = "undo".into();
+            let file = &mut undo.files[0];
+            file.after_hash = None;
+            file.rollback_existed = true;
+            file.rollback_hash = Some(applied_hash);
+            file.rollback_backup = Some(
+                store
+                    .write_rollback(&undo.target_key, &undo.mutation_id, 0, b"alloto config")
+                    .unwrap()
+                    .display()
+                    .to_string(),
+            );
+            store.journal_begin(&undo).unwrap();
+            if archived {
+                store.archive_record(&undo).unwrap();
+                // A client edit after completion must not turn finalization into rollback.
+                fs::create_dir(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"later user edit").unwrap();
+            }
+            store.recover_target(&context).unwrap();
+            assert!(store.load_record(&context.key()).unwrap().is_none());
+            assert!(store.undo_archived(&undo).unwrap());
+            if archived {
+                assert_eq!(fs::read(&path).unwrap(), b"later user edit");
+            }
+            assert!(
+                fs::read_to_string(store.journal_path())
+                    .unwrap()
+                    .lines()
+                    .last()
+                    .unwrap()
+                    .contains("\"phase\":\"commit\"")
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    fn record(mutation: &str, target: &str) -> Record {
+        Record {
+            schema_version: 1,
+            target_key: target.to_owned(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: mutation.to_owned(),
+            undo_of: None,
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            created_at: 0,
+            files: Vec::new(),
+            opaque: Vec::new(),
+        }
+    }
+
+    fn begin(mutation: &str, target: &str) -> String {
+        let line = JournalLine {
+            mutation_id: mutation.to_owned(),
+            target_key: target.to_owned(),
+            phase: "begin".to_owned(),
+            record: Some(record(mutation, target)),
+        };
+        format!("{}\n", serde_json::to_string(&line).unwrap())
+    }
+
+    fn commit(mutation: &str, target: &str) -> String {
+        let line = JournalLine {
+            mutation_id: mutation.to_owned(),
+            target_key: target.to_owned(),
+            phase: "commit".to_owned(),
+            record: None,
+        };
+        format!("{}\n", serde_json::to_string(&line).unwrap())
+    }
+
+    #[test]
+    fn complete_records_survive_a_truncated_trailing_append() {
+        let mut text = begin("m1", "claude-code@native");
+        text.push_str(&commit("m1", "claude-code@native"));
+        let good = text.clone();
+        text.push_str(&begin("m2", "codex@native")[..20]);
+        let (unfinished, complete) = parse_journal(text.as_bytes()).unwrap();
+        assert_eq!(complete, good.len());
+        assert!(unfinished.is_empty(), "committed record must stay closed");
+    }
+
+    #[test]
+    fn an_unfinished_begin_is_reported_without_the_torn_tail() {
+        let text = format!(
+            "{}{}",
+            begin("m1", "claude-code@native"),
+            &begin("m2", "codex@native")[..10]
+        );
+        let (unfinished, complete) = parse_journal(text.as_bytes()).unwrap();
+        assert_eq!(complete, begin("m1", "claude-code@native").len());
+        assert!(unfinished.contains_key("m1"));
+        assert!(!unfinished.contains_key("m2"));
+    }
+
+    #[test]
+    fn a_torn_tail_with_invalid_utf8_is_ignored_but_a_bad_line_is_not() {
+        let mut text = begin("m1", "claude-code@native");
+        text.push_str(&commit("m1", "claude-code@native"));
+        let good = text.clone();
+        let mut bytes = text.into_bytes();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'{']);
+        let (unfinished, complete) = parse_journal(&bytes).unwrap();
+        assert_eq!(complete, good.len());
+        assert!(unfinished.is_empty());
+
+        let bad = format!("not-json\n{good}");
+        assert!(parse_journal(bad.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn managed_value_hashes_are_stable_and_domain_separated() {
+        assert_eq!(managed_value_hash("model-a"), managed_value_hash("model-a"));
+        assert_ne!(managed_value_hash("model-a"), managed_value_hash("model-b"));
+        // Not the same digest as a plain SHA-256 of the value.
+        let plain = fsops::hash_bytes(b"model-a").hex();
+        assert_ne!(managed_value_hash("model-a"), plain);
+    }
+}

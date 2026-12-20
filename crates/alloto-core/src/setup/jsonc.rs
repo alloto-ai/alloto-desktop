@@ -1,0 +1,850 @@
+//! A small lossless JSONC/JSON5-subset editor.
+//!
+//! Alloto only needs to change a handful of members while leaving everything
+//! else — comments, key order, indentation, BOM and CRLF — intact. This parser
+//! therefore keeps byte spans for every value and object member, and edits the
+//! original source instead of re-serializing the whole document.
+//!
+//! Supported syntax: objects, arrays, strings (single or double quoted),
+//! numbers, `true`/`false`/`null`, `//` and `/* */` comments, trailing commas,
+//! and unquoted JSON5-style identifier keys. That is enough for OpenCode,
+//! Kilo, OpenClaw, Claude Code, Claude Desktop and Roo settings. JSON files
+//! are a strict subset.
+
+use serde_json::Value;
+
+#[derive(Debug, Clone)]
+pub struct ParseError {
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub kind: Kind,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone)]
+pub enum Kind {
+    Null,
+    #[allow(dead_code)]
+    Bool(bool),
+    Number,
+    String(String),
+    Array(Vec<Node>),
+    Object(Vec<Member>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Member {
+    pub key: String,
+    pub start: usize,
+    pub end: usize,
+    pub value: Node,
+    /// Position of the comma that follows this member, if one exists.
+    pub comma: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Doc {
+    source: String,
+    root: Node,
+    newline: &'static str,
+}
+
+impl Doc {
+    pub fn parse(source: &str) -> Result<Self, ParseError> {
+        let mut parser = Parser::new(source);
+        if source.starts_with('\u{feff}') {
+            parser.pos = 3;
+        }
+        parser.skip_trivia()?;
+        let root = parser.value()?;
+        parser.skip_trivia()?;
+        if parser.pos != source.len() {
+            return Err(parser.error("unexpected trailing characters"));
+        }
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        Ok(Self {
+            source: source.to_owned(),
+            root,
+            newline,
+        })
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn newline(&self) -> &'static str {
+        self.newline
+    }
+
+    fn with_newline(&self, text: String) -> String {
+        if self.newline == "\n" {
+            text
+        } else {
+            text.replace('\n', self.newline)
+        }
+    }
+
+    pub fn get(&self, path: &[&str]) -> Option<&Node> {
+        let mut node = &self.root;
+        for key in path {
+            let Kind::Object(members) = &node.kind else {
+                return None;
+            };
+            node = &members.iter().find(|member| member.key == *key)?.value;
+        }
+        Some(node)
+    }
+
+    #[allow(dead_code)] // Used by adapters added in later batches.
+    pub fn array_items(&self, path: &[&str]) -> Option<&[Node]> {
+        match &self.get(path)?.kind {
+            Kind::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    #[allow(dead_code)] // Used by adapters added in later batches.
+    pub fn push(&mut self, path: &[&str], value: &Value) -> Result<(), ParseError> {
+        let node = self.get(path).ok_or_else(|| ParseError {
+            line: 1,
+            message: "array is missing".to_owned(),
+        })?;
+        let Kind::Array(items) = &node.kind else {
+            return Err(ParseError {
+                line: 1,
+                message: "path is not an array".to_owned(),
+            });
+        };
+        let array_start = node.start;
+        let array_end = node.end;
+        let multiline = items
+            .first()
+            .is_some_and(|first| self.source[array_start + 1..first.start].contains('\n'));
+        let base_indent = self.line_indent(array_start);
+        let indent = if multiline {
+            self.line_indent(items.first().expect("non-empty").start)
+        } else {
+            format!("{base_indent}  ")
+        };
+        let rendered = render_value(value, indent.clone(), true);
+        let close_indent = self.line_indent(array_end.saturating_sub(1));
+        let last = items
+            .last()
+            .map(|item| (item.end, self.array_comma_after(item)));
+        self.append_entry(array_end - 1, last, &indent, &close_indent, &rendered)
+    }
+
+    #[allow(dead_code)] // Used by adapters added in later batches.
+    pub fn set_index(
+        &mut self,
+        path: &[&str],
+        index: usize,
+        value: &Value,
+    ) -> Result<(), ParseError> {
+        let node = self.get(path).ok_or_else(|| ParseError {
+            line: 1,
+            message: "array is missing".to_owned(),
+        })?;
+        let Kind::Array(items) = &node.kind else {
+            return Err(ParseError {
+                line: 1,
+                message: "path is not an array".to_owned(),
+            });
+        };
+        let item = items.get(index).ok_or_else(|| ParseError {
+            line: 1,
+            message: "array index is missing".to_owned(),
+        })?;
+        let indent = self.line_indent(item.start);
+        let rendered = self.with_newline(render_value(value, indent, true));
+        self.source.replace_range(item.start..item.end, &rendered);
+        self.reparse()
+    }
+
+    #[allow(dead_code)] // Used by adapters added in later batches.
+    pub fn remove_index(&mut self, path: &[&str], index: usize) -> Result<bool, ParseError> {
+        let node = self.get(path).ok_or_else(|| ParseError {
+            line: 1,
+            message: "array is missing".to_owned(),
+        })?;
+        let Kind::Array(items) = &node.kind else {
+            return Err(ParseError {
+                line: 1,
+                message: "path is not an array".to_owned(),
+            });
+        };
+        let Some(item) = items.get(index) else {
+            return Ok(false);
+        };
+        let comma = self.array_comma_after(item).or_else(|| {
+            index
+                .checked_sub(1)
+                .and_then(|previous| self.array_comma_after(&items[previous]))
+        });
+        self.remove_entry(item.start, item.end, comma);
+        self.reparse()?;
+        Ok(true)
+    }
+
+    #[allow(dead_code)] // Used by adapters added in later batches.
+    fn array_comma_after(&self, item: &Node) -> Option<usize> {
+        let mut parser = Parser::new(&self.source);
+        parser.pos = item.end;
+        parser.skip_trivia().expect("already parsed trivia");
+        (parser.peek() == Some(b',')).then_some(parser.pos)
+    }
+
+    fn append_entry(
+        &mut self,
+        close: usize,
+        last: Option<(usize, Option<usize>)>,
+        indent: &str,
+        close_indent: &str,
+        entry: &str,
+    ) -> Result<(), ParseError> {
+        let line_start = self.source[..close].rfind('\n').map(|i| i + 1);
+        let suffix = if last.is_some_and(|(_, comma)| comma.is_some()) {
+            ","
+        } else {
+            ""
+        };
+        let (position, text) = match line_start {
+            Some(start) if self.source[start..close].trim().is_empty() => {
+                (start, format!("{indent}{entry}{suffix}\n"))
+            }
+            _ => (close, format!("\n{indent}{entry}{suffix}\n{close_indent}")),
+        };
+        self.source.insert_str(position, &self.with_newline(text));
+        if let Some((end, None)) = last {
+            self.source.insert(end, ',');
+        }
+        self.reparse()
+    }
+
+    fn remove_entry(&mut self, start: usize, end: usize, comma: Option<usize>) {
+        if let Some(comma) = comma.filter(|&comma| comma >= end) {
+            self.source.remove(comma);
+        }
+        self.source.replace_range(start..end, "");
+        if let Some(comma) = comma.filter(|&comma| comma < start) {
+            self.source.remove(comma);
+        }
+    }
+
+    pub fn get_str(&self, path: &[&str]) -> Option<&str> {
+        match &self.get(path)?.kind {
+            Kind::String(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn set(&mut self, path: &[&str], value: &Value) -> Result<(), ParseError> {
+        if path.is_empty() {
+            let rendered = self.with_newline(render_value(value, self.indent_at(0), true));
+            self.source
+                .replace_range(self.root.start..self.root.end, &rendered);
+            return self.reparse();
+        }
+
+        let (object_start, object_end, member_index) = self.locate_object(path)?;
+        let object = self.object_at(object_start, object_end)?;
+
+        if let Some(index) = member_index {
+            let member = &object[index];
+            let indent = self.member_indent(member.start);
+            let rendered = self.with_newline(render_value(value, indent, false));
+            self.source
+                .replace_range(member.value.start..member.value.end, &rendered);
+            return self.reparse();
+        }
+
+        let multiline = object
+            .first()
+            .is_some_and(|first| self.source[object_start + 1..first.start].contains('\n'));
+        let base_indent = self.line_indent(object_start);
+        let indent = if multiline {
+            self.member_indent(object.first().expect("non-empty object").start)
+        } else {
+            format!("{base_indent}  ")
+        };
+        let key = path
+            .last()
+            .copied()
+            .expect("non-empty path has a last component");
+        let rendered = render_value(value, indent.clone(), true);
+        let close_indent = self.line_indent(object_end.saturating_sub(1));
+
+        self.append_entry(
+            object_end - 1,
+            object.last().map(|last| (last.end, last.comma)),
+            &indent,
+            &close_indent,
+            &format!("{}: {rendered}", key_json(key)),
+        )
+    }
+
+    /// Remove an object member. Returns `true` when something was removed.
+    pub fn remove(&mut self, path: &[&str]) -> Result<bool, ParseError> {
+        if path.is_empty() {
+            return Ok(false);
+        }
+        let (object_start, object_end, member_index) = self.locate_object(path)?;
+        let Some(index) = member_index else {
+            return Ok(false);
+        };
+        let object = self.object_at(object_start, object_end)?;
+        let member = &object[index];
+        let comma = member
+            .comma
+            .or_else(|| index.checked_sub(1).and_then(|i| object[i].comma));
+        self.remove_entry(member.start, member.end, comma);
+        self.reparse()?;
+        Ok(true)
+    }
+
+    fn reparse(&mut self) -> Result<(), ParseError> {
+        *self = Self::parse(&self.source)?;
+        Ok(())
+    }
+
+    fn locate_object(&self, path: &[&str]) -> Result<(usize, usize, Option<usize>), ParseError> {
+        let parent_path = &path[..path.len() - 1];
+        let key = path[path.len() - 1];
+        let parent = self.get(parent_path).ok_or_else(|| ParseError {
+            line: 1,
+            message: "parent object is missing".to_owned(),
+        })?;
+        let Kind::Object(object) = &parent.kind else {
+            return Err(ParseError {
+                line: 1,
+                message: "parent path is not an object".to_owned(),
+            });
+        };
+        let index = object.iter().position(|member| member.key == key);
+        Ok((parent.start, parent.end, index))
+    }
+
+    fn object_at(&self, start: usize, end: usize) -> Result<Vec<Member>, ParseError> {
+        // The root node's member list is available directly; nested objects
+        // are located by their exact span.
+        match &self.root.kind {
+            Kind::Object(members) if self.root.start == start && self.root.end == end => {
+                Ok(members.clone())
+            }
+            _ => {
+                // Nested object: search the tree for the exact span.
+                find_object(&self.root, start, end).ok_or_else(|| ParseError {
+                    line: 1,
+                    message: "object not found".to_owned(),
+                })
+            }
+        }
+    }
+
+    fn member_indent(&self, position: usize) -> String {
+        self.line_indent(position)
+    }
+
+    fn line_indent(&self, position: usize) -> String {
+        let line_start = self.source[..position.min(self.source.len())]
+            .rfind('\n')
+            .map(|pos| pos + 1)
+            .unwrap_or(0);
+        self.source[line_start..]
+            .chars()
+            .take_while(|ch| *ch == ' ' || *ch == '\t')
+            .collect()
+    }
+
+    fn indent_at(&self, _position: usize) -> String {
+        String::new()
+    }
+}
+
+fn find_object(node: &Node, start: usize, end: usize) -> Option<Vec<Member>> {
+    match &node.kind {
+        Kind::Object(members) => {
+            if node.start == start && node.end == end {
+                return Some(members.clone());
+            }
+            for member in members {
+                if let Some(found) = find_object(&member.value, start, end) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Kind::Array(items) => items.iter().find_map(|item| find_object(item, start, end)),
+        _ => None,
+    }
+}
+
+fn key_json(key: &str) -> String {
+    serde_json::to_string(key).expect("string serialization cannot fail")
+}
+
+/// Render a value with the indentation of the member that will hold it.
+fn render_value(value: &Value, indent: String, insert_newline: bool) -> String {
+    match value {
+        Value::Object(object) => {
+            if object.is_empty() {
+                return "{}".to_owned();
+            }
+            let child_indent = format!("{indent}  ");
+            let mut out = String::from("{");
+            let mut first = true;
+            for (key, value) in object {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push('\n');
+                out.push_str(&child_indent);
+                out.push_str(&key_json(key));
+                out.push_str(": ");
+                out.push_str(&render_value(value, child_indent.clone(), true));
+            }
+            out.push('\n');
+            out.push_str(&indent);
+            out.push('}');
+            out
+        }
+        Value::Array(items) => {
+            if items.is_empty() {
+                return "[]".to_owned();
+            }
+            let child_indent = format!("{indent}  ");
+            let mut out = String::from("[");
+            for (index, value) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('\n');
+                out.push_str(&child_indent);
+                out.push_str(&render_value(value, child_indent.clone(), true));
+            }
+            out.push('\n');
+            out.push_str(&indent);
+            out.push(']');
+            out
+        }
+        _ => {
+            let _ = insert_newline;
+            serde_json::to_string(value).expect("JSON value serialization cannot fail")
+        }
+    }
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> ParseError {
+        let line = self.source[..self.pos.min(self.source.len())]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        ParseError {
+            line,
+            message: message.into(),
+        }
+    }
+
+    fn skip_trivia(&mut self) -> Result<(), ParseError> {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                self.pos += 1;
+            }
+            match (self.peek(), self.peek_at(1)) {
+                (Some(b'/'), Some(b'/')) => {
+                    self.pos += 2;
+                    while let Some(byte) = self.peek() {
+                        self.pos += 1;
+                        if byte == b'\n' {
+                            break;
+                        }
+                    }
+                }
+                (Some(b'/'), Some(b'*')) => {
+                    self.pos += 2;
+                    let mut closed = false;
+                    while self.pos + 1 < self.bytes.len() {
+                        if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            closed = true;
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    if !closed {
+                        return Err(self.error("unterminated block comment"));
+                    }
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn value(&mut self) -> Result<Node, ParseError> {
+        self.skip_trivia()?;
+        let start = self.pos;
+        match self.peek() {
+            Some(b'{') => self.object(),
+            Some(b'[') => self.array(),
+            Some(b'"' | b'\'') => {
+                let value = self.string()?;
+                Ok(Node {
+                    kind: Kind::String(value),
+                    start,
+                    end: self.pos,
+                })
+            }
+            Some(b't') => {
+                self.literal("true")?;
+                Ok(Node {
+                    kind: Kind::Bool(true),
+                    start,
+                    end: self.pos,
+                })
+            }
+            Some(b'f') => {
+                self.literal("false")?;
+                Ok(Node {
+                    kind: Kind::Bool(false),
+                    start,
+                    end: self.pos,
+                })
+            }
+            Some(b'n') => {
+                self.literal("null")?;
+                Ok(Node {
+                    kind: Kind::Null,
+                    start,
+                    end: self.pos,
+                })
+            }
+            Some(b'-' | b'0'..=b'9') => {
+                self.number()?;
+                Ok(Node {
+                    kind: Kind::Number,
+                    start,
+                    end: self.pos,
+                })
+            }
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn object(&mut self) -> Result<Node, ParseError> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut members = Vec::new();
+        loop {
+            self.skip_trivia()?;
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(Node {
+                    kind: Kind::Object(members),
+                    start,
+                    end: self.pos,
+                });
+            }
+            let member_start = self.pos;
+            let key = match self.peek() {
+                Some(b'"' | b'\'') => self.string()?,
+                Some(byte) if is_ident_start(byte) => self.ident(),
+                _ => return Err(self.error("expected an object key")),
+            };
+            if members.iter().any(|member: &Member| member.key == key) {
+                return Err(self.error("duplicate object key"));
+            }
+            self.skip_trivia()?;
+            if self.peek() != Some(b':') {
+                return Err(self.error("expected ':' after object key"));
+            }
+            self.pos += 1;
+            let value = self.value()?;
+            let value_end = value.end;
+            self.skip_trivia()?;
+            let comma = if self.peek() == Some(b',') {
+                let comma = Some(self.pos);
+                self.pos += 1;
+                comma
+            } else {
+                None
+            };
+            members.push(Member {
+                key,
+                start: member_start,
+                end: value_end,
+                value,
+                comma,
+            });
+            self.skip_trivia()?;
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(Node {
+                    kind: Kind::Object(members),
+                    start,
+                    end: self.pos,
+                });
+            }
+            if comma.is_none() {
+                return Err(self.error("expected ',' or '}'"));
+            }
+        }
+    }
+
+    fn array(&mut self) -> Result<Node, ParseError> {
+        let start = self.pos;
+        self.pos += 1;
+        let mut items = Vec::new();
+        loop {
+            self.skip_trivia()?;
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(Node {
+                    kind: Kind::Array(items),
+                    start,
+                    end: self.pos,
+                });
+            }
+            items.push(self.value()?);
+            self.skip_trivia()?;
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(Node {
+                        kind: Kind::Array(items),
+                        start,
+                        end: self.pos,
+                    });
+                }
+                _ => return Err(self.error("expected ',' or ']'")),
+            }
+        }
+    }
+
+    fn string(&mut self) -> Result<String, ParseError> {
+        let quote = self.peek().expect("string starts with a quote");
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match byte {
+                b'\\' => {
+                    let Some(escaped) = self.peek() else {
+                        return Err(self.error("unterminated string escape"));
+                    };
+                    self.pos += 1;
+                    match escaped {
+                        b'"' => out.push('"'),
+                        b'\'' => out.push('\''),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut code = 0u32;
+                            for _ in 0..4 {
+                                let digit = self
+                                    .peek()
+                                    .and_then(|byte| (byte as char).to_digit(16))
+                                    .ok_or_else(|| self.error("invalid unicode escape"))?;
+                                self.pos += 1;
+                                code = code * 16 + digit;
+                            }
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| self.error("invalid unicode scalar"))?;
+                            out.push(ch);
+                        }
+                        _ => return Err(self.error("invalid string escape")),
+                    }
+                }
+                byte if byte == quote => return Ok(out),
+                b'\n' | b'\r' => return Err(self.error("newline inside a string")),
+                0..=0x1f => return Err(self.error("unescaped control character")),
+                _byte => {
+                    // The source is valid UTF-8; push the full character.
+                    let ch = self.source[self.pos - 1..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.error("invalid UTF-8"))?;
+                    if ch.len_utf8() > 1 {
+                        self.pos += ch.len_utf8() - 1;
+                    }
+                    out.push(ch);
+                }
+            }
+        }
+        Err(self.error("unterminated string"))
+    }
+
+    fn literal(&mut self, expected: &str) -> Result<(), ParseError> {
+        if self.source[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(())
+        } else {
+            Err(self.error(format!("expected '{expected}'")))
+        }
+    }
+
+    fn number(&mut self) -> Result<(), ParseError> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if serde_json::from_str::<serde_json::Number>(&self.source[start..self.pos]).is_err() {
+            return Err(self.error("invalid number"));
+        }
+        Ok(())
+    }
+
+    fn ident(&mut self) -> String {
+        let start = self.pos;
+        while matches!(self.peek(), Some(byte) if is_ident_continue(byte)) {
+            self.pos += 1;
+        }
+        self.source[start..self.pos].to_owned()
+    }
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    is_ident_start(byte) || byte.is_ascii_digit() || byte == b'-'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn edits_members_and_preserves_comments_and_key_order() {
+        let source = "{\n  // keep me\n  \"a\": 1,\n  \"b\": { \"c\": 2 },\n}\n";
+        let mut doc = Doc::parse(source).expect("parse");
+        doc.set(&["b", "c"], &json!(3)).unwrap();
+        doc.set(&["d"], &json!("new")).unwrap();
+        let output = doc.source();
+        assert!(output.contains("// keep me"));
+        assert!(output.contains("\"a\": 1"));
+        assert!(output.contains("\"c\": 3"));
+        assert!(output.contains("\"d\": \"new\""));
+        assert!(output.starts_with('{'));
+    }
+
+    #[test]
+    fn removes_a_member_and_its_separator() {
+        let source = "{\n  \"keep\": true,\n  \"alloto\": { \"x\": 1 }\n}\n";
+        let mut doc = Doc::parse(source).expect("parse");
+        assert!(doc.remove(&["alloto"]).unwrap());
+        let output = doc.source();
+        assert!(!output.contains("alloto"));
+        assert!(output.contains("\"keep\": true"));
+        assert!(
+            Doc::parse(output)
+                .expect("still valid")
+                .get(&["keep"])
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn parses_json5_keys_and_trailing_commas() {
+        let source = "{ models: { mode: 'merge', providers: {}, }, }";
+        let doc = Doc::parse(source).expect("parse");
+        assert!(doc.get(&["models", "providers"]).is_some());
+    }
+
+    #[test]
+    fn edits_array_entries_without_losing_comments() {
+        let mut doc = Doc::parse(
+            "{\n  \"entries\": [\n    { \"id\": \"a\" }, // keep\n  ],\n  \"x\": 1\n}\n",
+        )
+        .expect("parse");
+        doc.push(&["entries"], &serde_json::json!({ "id": "b" }))
+            .unwrap();
+        doc.set_index(&["entries"], 0, &serde_json::json!({ "id": "a2" }))
+            .unwrap();
+        let output = doc.source();
+        assert!(output.contains("// keep"));
+        assert!(output.contains("\"a2\""));
+        assert!(output.contains("\"b\""));
+        assert!(output.contains("\"x\": 1"));
+        assert!(doc.remove_index(&["entries"], 1).unwrap());
+    }
+
+    #[test]
+    fn reports_a_line_for_bad_json() {
+        let error = Doc::parse("{\n  \"a\": 1,\n  \"b\" 2\n}").unwrap_err();
+        assert_eq!(error.line, 3);
+    }
+
+    #[test]
+    fn separates_array_items_without_editing_comment_commas() {
+        let mut doc =
+            Doc::parse("[\r\n    1 /* keep, intact */,\r\n    2 // keep tail\r\n]\r\n").unwrap();
+        doc.remove_index(&[], 0).unwrap();
+        doc.push(&[], &json!(3)).unwrap();
+        assert!(doc.source().contains("/* keep, intact */"));
+        assert!(doc.source().contains("2, // keep tail\r\n"));
+        assert_eq!(doc.array_items(&[]).unwrap().len(), 2);
+    }
+}

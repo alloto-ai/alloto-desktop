@@ -1,0 +1,340 @@
+//! Platform paths and target resolution.
+//!
+//! Native home directories come from the OS (Known Folder API on Windows, so
+//! OneDrive-redirected profiles still work). A client may point Alloto at an
+//! explicit directory through the same environment variable the client itself
+//! honours (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`); such an override must be an
+//! absolute path and becomes part of the target's allowed roots.
+//!
+//! WSL scopes are accepted as arguments but not resolved yet: setup returns a
+//! structured `unsupported_replace` error and never falls back to native.
+
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
+
+use super::types::{ClientId, ErrorCode, Issue, Scope, Target};
+
+/// The client-owned directory environment variable, if the client documents
+/// one. Only variables whose absolute value replaces the default client
+/// directory are listed here.
+const CLIENT_DIR_VARS: [(&str, &str); 2] = [
+    ("claude-code", "CLAUDE_CONFIG_DIR"),
+    ("codex", "CODEX_HOME"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    pub fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(windows)]
+        {
+            Self::Windows
+        }
+        #[cfg(all(not(target_os = "macos"), not(windows)))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+/// One resolved client + scope + filesystem roots.
+#[derive(Debug, Clone)]
+pub struct TargetContext {
+    pub client: ClientId,
+    pub scope: Scope,
+    pub home: PathBuf,
+    pub state_root: PathBuf,
+    pub platform: Platform,
+    /// Explicit client directories taken from the client's own environment
+    /// variable, keyed by client id.
+    pub(crate) dirs: BTreeMap<&'static str, PathBuf>,
+}
+
+impl TargetContext {
+    pub fn resolve(target: &Target) -> Result<Self, Issue> {
+        let platform = Platform::current();
+        let native_home = native_home()?;
+        let state_root = state_root(&native_home, platform);
+        Self::resolve_with(target, &native_home, state_root, platform)
+    }
+
+    pub(crate) fn resolve_with(
+        target: &Target,
+        native_home: &Path,
+        state_root: PathBuf,
+        platform: Platform,
+    ) -> Result<Self, Issue> {
+        let home = scope_home(&target.scope, native_home)?;
+        let dirs = env_client_dirs()?;
+        Ok(Self {
+            client: target.client.clone(),
+            scope: target.scope.clone(),
+            home,
+            state_root,
+            platform,
+            dirs,
+        })
+    }
+
+    pub fn key(&self) -> String {
+        format!("{}@{}", self.client.as_str(), self.scope.as_string())
+    }
+
+    /// The directory a client reads, after an explicit override.
+    pub(crate) fn client_dir(&self, default: impl FnOnce() -> PathBuf) -> PathBuf {
+        self.dirs
+            .get(self.client.as_str())
+            .cloned()
+            .unwrap_or_else(default)
+    }
+
+    pub(crate) fn app_support(&self) -> PathBuf {
+        match self.platform {
+            Platform::MacOs => self.home.join("Library/Application Support"),
+            Platform::Windows => windows_roaming_app_data(&self.home),
+            Platform::Linux => self.home.join(".config"),
+        }
+    }
+
+    pub(crate) fn local_app_data(&self) -> PathBuf {
+        match self.platform {
+            Platform::MacOs => self.home.join("Library/Application Support"),
+            Platform::Windows => windows_local_app_data(&self.home),
+            Platform::Linux => self.home.join(".local/share"),
+        }
+    }
+
+    /// The roots a target may read and write. Explicit client-directory
+    /// overrides are roots because the client itself uses them.
+    pub(crate) fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.home.clone(), self.state_root.clone()];
+        roots.extend(self.dirs.values().cloned());
+        if self.scope == Scope::Native && self.platform == Platform::Windows {
+            roots.extend([self.app_support(), self.local_app_data()]);
+        }
+        roots
+    }
+}
+
+#[cfg(windows)]
+fn native_home() -> Result<PathBuf, Issue> {
+    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Profile)
+        .ok_or_else(|| Issue::code(ErrorCode::PermissionDenied).at_path("Known Folder: Profile"))
+}
+
+/// Public read-only access used by status and undo enumeration.
+pub fn native_home_public() -> Result<PathBuf, Issue> {
+    native_home()
+}
+
+#[cfg(not(windows))]
+fn native_home() -> Result<PathBuf, Issue> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| Issue::code(ErrorCode::PermissionDenied).at_path("HOME"))?;
+    Ok(home)
+}
+
+#[cfg(windows)]
+fn windows_known_folder(guid: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    let result = unsafe { SHGetKnownFolderPath(guid, 0, std::ptr::null_mut(), &mut raw) };
+    if result < 0 || raw.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw, len);
+        let value = OsString::from_wide(slice);
+        CoTaskMemFree(raw.cast());
+        Some(PathBuf::from(value))
+    }
+}
+
+#[cfg(windows)]
+fn windows_local_app_data(home: &Path) -> PathBuf {
+    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+        .unwrap_or_else(|| home.join("AppData").join("Local"))
+}
+
+#[cfg(not(windows))]
+fn windows_local_app_data(home: &Path) -> PathBuf {
+    home.join("AppData").join("Local")
+}
+
+#[cfg(windows)]
+fn windows_roaming_app_data(home: &Path) -> PathBuf {
+    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData)
+        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+}
+
+#[cfg(not(windows))]
+fn windows_roaming_app_data(home: &Path) -> PathBuf {
+    home.join("AppData").join("Roaming")
+}
+
+pub fn state_root(home: &Path, platform: Platform) -> PathBuf {
+    match platform {
+        Platform::MacOs => home
+            .join("Library")
+            .join("Application Support")
+            .join("Alloto")
+            .join("desktop"),
+        Platform::Windows => {
+            #[cfg(windows)]
+            {
+                if let Some(local) =
+                    windows_known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData)
+                {
+                    return local.join("Alloto").join("desktop");
+                }
+            }
+            home.join("AppData")
+                .join("Local")
+                .join("Alloto")
+                .join("desktop")
+        }
+        Platform::Linux => home.join(".local").join("state").join("alloto-desktop"),
+    }
+}
+
+pub(crate) fn scope_home(scope: &Scope, native_home: &Path) -> Result<PathBuf, Issue> {
+    match scope {
+        Scope::Native => Ok(native_home.to_path_buf()),
+        Scope::Wsl { .. } => Err(Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "WSL setup is not supported yet; the native target was not changed.",
+        )),
+    }
+}
+
+/// Read the client-directory overrides once per target. A relative value is
+/// rejected by name; the value itself is never echoed.
+fn env_client_dirs() -> Result<BTreeMap<&'static str, PathBuf>, Issue> {
+    let mut dirs = BTreeMap::new();
+    for (client, variable) in CLIENT_DIR_VARS {
+        let Some(raw) = std::env::var_os(variable) else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(raw);
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(Issue::new(
+                ErrorCode::UnsafePath,
+                format!("{variable} must be an absolute path without '..'."),
+            ));
+        }
+        dirs.insert(client, path);
+    }
+    Ok(dirs)
+}
+
+/// Confirm a path stays under an allowed root and does not traverse a symlink.
+pub(crate) fn ensure_safe_path(roots: &[PathBuf], path: &Path) -> Result<(), Issue> {
+    if !path.is_absolute()
+        || !roots
+            .iter()
+            .any(|root| root.is_absolute() && path.starts_with(root))
+    {
+        return Err(Issue::code(ErrorCode::UnsafePath));
+    }
+    // Include the allowed root and its ancestors: a relocated home or state
+    // directory must not silently make an older record point somewhere else.
+    let mut cursor = PathBuf::new();
+    let mut missing = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                cursor.push(component);
+                continue;
+            }
+            Component::Normal(_) => {}
+            _ => return Err(Issue::code(ErrorCode::UnsafePath)),
+        }
+        let Component::Normal(name) = component else {
+            unreachable!()
+        };
+        cursor.push(name);
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(metadata) => {
+                if is_link(&metadata) || (cursor != path && !metadata.is_dir()) {
+                    return Err(Issue::new(
+                        ErrorCode::UnsafePath,
+                        "A symlink is not allowed in a target path.",
+                    )
+                    .at_path(cursor.display().to_string()));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(error) => return Err(Issue::io(&cursor, &error)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_parent_traversal() {
+        let root = PathBuf::from("/tmp/home");
+        let error = ensure_safe_path(&[root], Path::new("/tmp/home/../etc")).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[test]
+    fn wsl_scope_is_structured_unsupported_and_never_native() {
+        let error = scope_home(
+            &Scope::Wsl {
+                distro: "Ubuntu-22.04".to_owned(),
+            },
+            Path::new("/tmp/home"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
+        assert_eq!(
+            scope_home(&Scope::Native, Path::new("/tmp/home")).unwrap(),
+            Path::new("/tmp/home")
+        );
+    }
+}
