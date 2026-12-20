@@ -42,6 +42,7 @@ SCREENCAPTURE=${SCREENCAPTURE:-/usr/sbin/screencapture}
 SIPS=${SIPS:-/usr/bin/sips}
 XCRUN=${XCRUN:-xcrun}
 WINDOW_LOOKUP=${WINDOW_LOOKUP:-}
+FOREGROUND_LOOKUP=${FOREGROUND_LOOKUP:-}
 PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
 MOUNTED=0
@@ -55,26 +56,24 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
          --mode probe --validator PATH --screenshot PATH [--github-summary PATH]
        bash scripts/release/smoke-installed-macos.sh \
          --mode ordinary --screenshot PATH [--github-summary PATH]
-       bash scripts/release/smoke-installed-macos.sh \
-         --mode test-endpoint --fixture-port PORT --screenshot PATH \
-         [--github-summary PATH]
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
-under an isolated HOME and an OS network sandbox, proves exactly one on-screen
-window is owned by the launched PID before and after capture, and records the
+under an isolated HOME and an OS network sandbox, proves the exact PID's main
+window is frontmost before and after both window-only captures, and records the
 digest chain. Refuses to run outside a fresh GitHub-hosted arm64 macOS runner.
 
 Modes:
-  probe          Existing D0 behaviour: launch with the probe marker flags and
-                 require the PNG validator to accept the marker row.
-  ordinary       Launch the regular installed app with zero arguments; prove and
-                 capture the ordinary window. The sandbox denies all IP network.
-  test-endpoint  Launch the explicit test-only installed-smoke build with zero
-                 arguments, allow only the literal 127.0.0.1:PORT fixture, and
-                 require one matching GET, the rendered fixture model, and its
-                 disappearance after a key change. Interaction is synthetic
-                 GPUI PlatformInput, not native keyboard/mouse proof.
+  probe     Existing D0 behaviour: launch with the probe marker flags and
+            require the PNG validator to accept the marker row.
+  ordinary  Launch the regular installed app with zero arguments; prove the
+            foreground main window and capture it twice. The sandbox denies all
+            IPv4 and IPv6 network.
+
+The test-only interaction/rendered-model trial is deliberately disabled:
+sandbox-exec accepts only `localhost` or `*` for network allowances, so an exact
+IPv4-only loopback allow cannot be proven on this platform. Invoking that mode
+fails closed before any install or launch.
 USAGE
 }
 
@@ -247,21 +246,17 @@ cleanup() {
   fi
 }
 
-# Write a sandbox profile that keeps the ordinary app offline. With an allow
-# port, only the exact literal loopback endpoint may be dialed; every other
-# outbound and inbound IP connection is denied. File and window operations keep
-# the default policy so the app can read its own bundle and paint.
+# Write a sandbox profile that keeps the ordinary app offline: every inbound
+# and outbound IP connection is denied. File and window operations keep the
+# default policy so the app can read its own bundle and paint. No loopback
+# allowance is expressed: the platform cannot express an exact IPv4-only one.
 write_network_sandbox() {
-  local profile=$1 allow_port=${2:-}
+  local profile=$1
   {
     echo '(version 1)'
     echo '(allow default)'
     echo '(deny network-outbound)'
     echo '(deny network-inbound)'
-    if [ -n "$allow_port" ]; then
-      # sandbox-exec accepts only `*` or `localhost` as a network host.
-      printf '(allow network-outbound (remote ip "localhost:%s"))\n' "$allow_port"
-    fi
   } >"$profile"
 }
 
@@ -272,54 +267,112 @@ require_sandbox() {
     { echo "FAIL: sandbox-exec cannot run a trivial profile" >&2; return 1; }
 }
 
-# Reachable control: the same probe connects to a non-fixture loopback port
-# outside the sandbox, then is denied inside. This proves the profile is active
-# when the app is launched, instead of merely assuming it.
-prove_sandbox_denies_other_loopback() {
-  local root=$1 profile=$2 allowed=$3 control pid i
-  control=$((allowed + 1))
-  [ "$control" -le 65535 ] ||
-    { echo "FAIL: no control port above the fixture port $allowed" >&2; return 1; }
+# Deny-all proof for the regular launch. The same probe connects to IPv4 and
+# IPv6 loopback outside the sandbox, then is denied inside it. The profile is
+# not claimed active unless both outside positives and both inside permission
+# denials are observed.
+prove_sandbox_denies_all_loopback() {
+  local root=$1 profile=$2 control=${3:-47831}
+  local v4_pid v6_pid i
   "$PYTHON" -B -c 'import socket,sys,time
-s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
-s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(1)
+s=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("127.0.0.1",int(sys.argv[1]))); s.listen(2)
 print("control-listening",flush=True)
-time.sleep(60)' "$control" >"$root/control-listener.log" 2>&1 &
-  pid=$!
+time.sleep(60)' "$control" >"$root/control-v4.log" 2>&1 &
+  v4_pid=$!
+  "$PYTHON" -B -c 'import socket,sys,time
+s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("::1",int(sys.argv[1]))); s.listen(2)
+print("control-listening",flush=True)
+time.sleep(60)' "$control" >"$root/control-v6.log" 2>&1 &
+  v6_pid=$!
   for i in $(seq 1 10); do
-    grep -qx 'control-listening' "$root/control-listener.log" 2>/dev/null && break
+    grep -qx 'control-listening' "$root/control-v4.log" 2>/dev/null &&
+      grep -qx 'control-listening' "$root/control-v6.log" 2>/dev/null && break
     sleep 1
   done
-  if ! grep -qx 'control-listening' "$root/control-listener.log" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
-    echo "FAIL: the control listener did not start on 127.0.0.1:$control" >&2
+  if ! grep -qx 'control-listening' "$root/control-v4.log" 2>/dev/null ||
+    ! grep -qx 'control-listening' "$root/control-v6.log" 2>/dev/null; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: the IPv4/IPv6 regular-deny control listeners did not start on port $control" >&2
     return 1
   fi
-  if ! "$PYTHON" -B -c 'import socket,sys; s=socket.socket(); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("connected")' "$control" >"$root/control-outside.log" 2>&1 ||
-    ! grep -qx 'connected' "$root/control-outside.log"; then
-    kill "$pid" 2>/dev/null || true
-    echo "FAIL: the control port $control was not reachable outside the sandbox" >&2
+  if ! "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("v4-connected")' "$control" >"$root/control-v4-outside.log" 2>&1 ||
+    ! grep -qx 'v4-connected' "$root/control-v4-outside.log"; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: the IPv4 control was not reachable outside the sandbox" >&2
     return 1
   fi
-  if "$SANDBOX_EXEC" -f "$profile" "$PYTHON" -B -c 'import socket,sys; s=socket.socket(); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("connected")' "$control" >"$root/control-inside.log" 2>&1; then
-    kill "$pid" 2>/dev/null || true
-    echo "FAIL: the sandbox allowed the non-fixture loopback port $control" >&2
+  if ! "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET6); s.settimeout(2); s.connect(("::1",int(sys.argv[1]))); print("v6-connected")' "$control" >"$root/control-v6-outside.log" 2>&1 ||
+    ! grep -qx 'v6-connected' "$root/control-v6-outside.log"; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: the IPv6 control was not reachable outside the sandbox" >&2
     return 1
   fi
-  if ! grep -qiE 'operation not permitted|permissionerror|denied' "$root/control-inside.log"; then
-    kill "$pid" 2>/dev/null || true
-    cat "$root/control-inside.log" >&2 || true
-    echo "FAIL: the sandbox control failed for an unrelated reason" >&2
+  if "$SANDBOX_EXEC" -f "$profile" "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET); s.settimeout(2); s.connect(("127.0.0.1",int(sys.argv[1]))); print("v4-connected")' "$control" >"$root/control-v4-inside.log" 2>&1; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: the regular-deny sandbox allowed IPv4 loopback port $control" >&2
     return 1
   fi
-  kill "$pid" 2>/dev/null || true
-  wait "$pid" 2>/dev/null || true
+  if "$SANDBOX_EXEC" -f "$profile" "$PYTHON" -B -c 'import socket,sys; s=socket.socket(socket.AF_INET6); s.settimeout(2); s.connect(("::1",int(sys.argv[1]))); print("v6-connected")' "$control" >"$root/control-v6-inside.log" 2>&1; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: the regular-deny sandbox allowed IPv6 loopback port $control" >&2
+    return 1
+  fi
+  if ! grep -qiE 'operation not permitted|permissionerror|denied' "$root/control-v4-inside.log" ||
+    ! grep -qiE 'operation not permitted|permissionerror|denied' "$root/control-v6-inside.log"; then
+    kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+    wait "$v4_pid" "$v6_pid" 2>/dev/null || true
+    echo "FAIL: a regular-deny control failed for an unrelated reason" >&2
+    return 1
+  fi
+  kill "$v4_pid" "$v6_pid" 2>/dev/null || true
+  wait "$v4_pid" "$v6_pid" 2>/dev/null || true
 }
 
-wait_for_window() {
+lookup_foreground() {
+  local repo_root=$1 pid=$2
+  if [ -n "$FOREGROUND_LOOKUP" ]; then
+    "$FOREGROUND_LOOKUP" "$pid"
+  else
+    "$XCRUN" swift "$repo_root/scripts/release/macos-window-foreground.swift" "$pid"
+  fi
+}
+
+# Prove the exact PID owns one on-screen layer-0 main window and is the
+# frontmost application. The helper does not use accessibility or screen
+# recording, and the shell re-checks every field it prints.
+prove_foreground_window() {
+  local repo_root=$1 pid=$2 line window_id owner width height foreground extra
+  line=$(lookup_foreground "$repo_root" "$pid") || return 1
+  [ "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" -eq 1 ] ||
+    { echo "FAIL: foreground window lookup must print exactly one line" >&2; return 1; }
+  read -r window_id owner width height foreground extra <<EOF
+$line
+EOF
+  [ -z "$extra" ] ||
+    { echo "FAIL: foreground lookup must print '<id> <owner> <width> <height> foreground=true': '$line'" >&2; return 1; }
+  case "$window_id$owner$width$height" in
+    '' | *[!0-9]*) echo "FAIL: foreground lookup returned non-numeric fields: '$line'" >&2; return 1 ;;
+  esac
+  [ "$window_id" -gt 0 ] && [ "$owner" -eq "$pid" ] && [ "$width" -gt 0 ] && [ "$height" -gt 0 ] ||
+    { echo "FAIL: foreground lookup did not prove the installed PID's window: '$line'" >&2; return 1; }
+  [ "$foreground" = "foreground=true" ] ||
+    { echo "FAIL: the installed PID is not the frontmost application: '$line'" >&2; return 1; }
+  printf '%s %s %s %s foreground=true\n' "$window_id" "$owner" "$width" "$height"
+}
+
+wait_for_foreground_window() {
   local repo_root=$1 pid=$2 seconds=$3 i line
   for ((i = 0; i < seconds; i++)); do
-    if line=$(prove_window "$repo_root" "$pid" 2>/dev/null); then
+    if line=$(prove_foreground_window "$repo_root" "$pid" 2>/dev/null); then
       printf '%s\n' "$line"
       return 0
     fi
@@ -327,27 +380,6 @@ wait_for_window() {
     sleep 1
   done
   return 1
-}
-
-wait_for_evidence_complete() {
-  local file=$1 seconds=$2 i
-  for ((i = 0; i < seconds; i++)); do
-    if [ -f "$file" ]; then
-      grep -qx 'complete=true' "$file" && return 0
-      grep -qx 'complete=false' "$file" && return 1
-    fi
-    sleep 1
-  done
-  return 1
-}
-
-require_evidence() {
-  local file=$1 expected=$2
-  if ! grep -qxF -- "$expected" "$file"; then
-    echo "FAIL: evidence file is missing '$expected': $file" >&2
-    cat "$file" >&2 2>/dev/null || true
-    return 1
-  fi
 }
 
 # The window-only capture must be a real, nonempty PNG. Reading its dimensions
@@ -367,55 +399,26 @@ require_png_dimensions() {
   printf '%sx%s\n' "$width" "$height"
 }
 
-# The evidence and fixture log carry booleans only. Refuse credential-shaped
-# text rather than trusting that no field ever gained a secret.
-assert_secret_free() {
-  local file=$1
-  if grep -qiE 'bearer|authorization:|sk-[a-z0-9]' "$file"; then
-    echo "FAIL: evidence/log contains credential-shaped text: $file" >&2
-    return 1
-  fi
-  [ "$(file_size "$file")" -le 4096 ] ||
-    { echo "FAIL: evidence/log is unexpectedly large: $file" >&2; return 1; }
-}
-
-# Shared ordinary-window launch for the two non-probe variants. It always uses
-# the installed copy, zero arguments, an isolated HOME, and the sandbox profile.
-run_installed_window() {
+# The only hosted non-probe launch. It always uses the installed regular copy,
+# zero arguments, an isolated HOME, and a deny-all IP sandbox. Two window-only
+# captures are each surrounded by frontmost/main-window proofs.
+run_ordinary_window() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
-  local mode=${10} screenshot_path=${11} summary=${12} fixture_port=${13}
+  local screenshot_path=${10} summary=${11}
   local home_root="$root/home" state_root="$root/app-state" tmp_root="$root/tmp"
   local out_log="$root/app.out.log" err_log="$root/app.err.log"
-  local profile="$root/network.sb"
-  local evidence="$home_root/alloto-installed-smoke-evidence.txt"
-  local fixture_log="$root/loopback-fixture.log"
-  local fixture_pid="" window_line window_id i
+  local profile="$root/deny-network.sb"
+  local after_screenshot="$root/after-window.png"
+  local fg_before fg_after_capture1 fg_before_capture2 fg_after_capture2
+  local screenshot_bytes after_bytes screenshot_digest after_digest dimensions1 dimensions2
 
   require_sandbox || fail "the OS egress proof is unavailable"
-  if [ "$mode" = "test-endpoint" ]; then
-    write_network_sandbox "$profile" "$fixture_port"
-    prove_sandbox_denies_other_loopback "$root" "$profile" "$fixture_port" ||
-      fail "the network sandbox control failed"
-    "$PYTHON" -B "$repo_root/scripts/release/tests/loopback_fixture.py" \
-      --port "$fixture_port" --log "$fixture_log" \
-      >"$root/fixture.out.log" 2>"$root/fixture.err.log" &
-    fixture_pid=$!
-    FIXTURE_PID=$fixture_pid
-    for i in $(seq 1 15); do
-      grep -qx 'listening=true' "$fixture_log" 2>/dev/null && break
-      kill -0 "$fixture_pid" 2>/dev/null || break
-      sleep 1
-    done
-    if ! grep -qx 'listening=true' "$fixture_log" 2>/dev/null; then
-      cat "$root/fixture.err.log" >&2 2>/dev/null || true
-      fail "the loopback fixture did not listen on 127.0.0.1:$fixture_port"
-    fi
-  else
-    write_network_sandbox "$profile"
-  fi
+  write_network_sandbox "$profile"
+  prove_sandbox_denies_all_loopback "$root" "$profile" 47831 ||
+    fail "the regular-deny sandbox control failed; no installed launch is claimed"
 
-  echo "Launching the installed copy with no arguments under isolated HOME roots and the OS network sandbox"
+  echo "Launching the installed regular copy with zero arguments under isolated HOME roots and a deny-all IP sandbox"
   (
     exec env \
       HOME="$home_root" \
@@ -429,114 +432,53 @@ run_installed_window() {
   ) >"$out_log" 2>"$err_log" &
   APP_PID=$!
 
-  window_line=$(wait_for_window "$repo_root" "$APP_PID" 45) || {
-    cat "$out_log" "$err_log" 2>/dev/null || true
-    fail "could not prove the installed app owns exactly one on-screen window"
-  }
-  window_id=${window_line%% *}
-  echo "Proven window: $window_line (owner pid $APP_PID)"
+  fg_before=$(wait_for_foreground_window "$repo_root" "$APP_PID" 45) ||
+    fail "could not prove the installed app's main window is frontmost; diagnostics remain in $out_log and $err_log (not printed)"
+  echo "Proven foreground main window: $fg_before"
 
-  if [ "$mode" = "test-endpoint" ]; then
-    if ! wait_for_evidence_complete "$evidence" 75; then
-      cat "$evidence" >&2 2>/dev/null || true
-      cat "$out_log" "$err_log" 2>/dev/null || true
-      fail "the installed interaction did not write complete evidence"
-    fi
-    local captured_window_line
-    captured_window_line=$(prove_window "$repo_root" "$APP_PID") ||
-      fail "the owned window could not be re-proven after the interaction"
-    [ "$captured_window_line" = "$window_line" ] ||
-      fail "the owned window changed identity during the interaction"
-    for expected in \
-      "schema=1" \
-      "mode=installed-interaction" \
-      "typed_key=true" \
-      "test_clicked=true" \
-      "valid_seen=true" \
-      "catalog_models=2" \
-      "model_rendered_before=true" \
-      "changed_key=true" \
-      "catalog_cleared=true" \
-      "model_rendered_after=false" \
-      "complete=true" \
-      "failed=none"; do
-      require_evidence "$evidence" "$expected" || fail "installed interaction evidence is incomplete"
-    done
-    assert_secret_free "$evidence" || fail "installed interaction evidence is not secret-free"
-    for expected in \
-      "listening=true" \
-      "requests=1" \
-      "method=GET" \
-      "path=/v1/models" \
-      "host_matches=true" \
-      "authorization_matches=true"; do
-      require_evidence "$fixture_log" "$expected" || fail "the loopback fixture log is incomplete"
-    done
-    assert_secret_free "$fixture_log" || fail "the loopback fixture log is not secret-free"
-    echo "Observed interaction evidence:"
-    cat "$evidence"
-    echo "Observed loopback fixture log:"
-    cat "$fixture_log"
-  else
-    sleep 2
-    kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the window capture"
-  fi
+  "$SCREENCAPTURE" -x "-l${fg_before%% *}" "$screenshot_path" ||
+    fail "screencapture failed for the proven foreground window"
+  fg_after_capture1=$(prove_foreground_window "$repo_root" "$APP_PID") ||
+    fail "the foreground window could not be re-proven after capture 1"
+  [ "$fg_after_capture1" = "$fg_before" ] ||
+    fail "the foreground window changed identity around capture 1"
 
-  kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the window capture"
-  "$SCREENCAPTURE" -x "-l$window_id" "$screenshot_path" ||
-    fail "screencapture failed for the proven window $window_id"
-  kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited after the window capture"
-  local captured_window_line
-  captured_window_line=$(prove_window "$repo_root" "$APP_PID") ||
-    fail "could not re-prove the window owner after capture"
-  [ "$captured_window_line" = "$window_line" ] ||
-    fail "the proven window changed identity or owner during capture; refusing the image"
-  [ -s "$screenshot_path" ] || fail "screenshot is empty: $screenshot_path"
-  local png_dimensions
-  png_dimensions=$(require_png_dimensions "$screenshot_path") ||
-    fail "screenshot is not a readable nonempty PNG: $screenshot_path"
+  sleep 1
+  fg_before_capture2=$(prove_foreground_window "$repo_root" "$APP_PID") ||
+    fail "the foreground window could not be re-proven before capture 2"
+  [ "$fg_before_capture2" = "$fg_before" ] ||
+    fail "the foreground window changed identity before capture 2"
+  "$SCREENCAPTURE" -x "-l${fg_before%% *}" "$after_screenshot" ||
+    fail "second screencapture failed for the proven foreground window"
+  fg_after_capture2=$(prove_foreground_window "$repo_root" "$APP_PID") ||
+    fail "the foreground window could not be re-proven after capture 2"
+  [ "$fg_after_capture2" = "$fg_before" ] ||
+    fail "the foreground window changed identity around capture 2"
 
-  # A second request, a late DNS attempt, or a delayed retry must not appear.
-  if [ "$mode" = "test-endpoint" ]; then
-    sleep 1
-    require_evidence "$fixture_log" "requests=1" ||
-      fail "the loopback fixture observed more than one request"
-    [ "$(grep -c '^requests=' "$fixture_log")" -eq 1 ] ||
-      fail "the loopback fixture log is ambiguous"
-  fi
-
-  local screenshot_bytes screenshot_digest
+  kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the captures completed"
+  dimensions1=$(require_png_dimensions "$screenshot_path") ||
+    fail "capture 1 is not a readable nonempty PNG"
+  dimensions2=$(require_png_dimensions "$after_screenshot") ||
+    fail "capture 2 is not a readable nonempty PNG"
   screenshot_bytes=$(file_size "$screenshot_path")
+  after_bytes=$(file_size "$after_screenshot")
   screenshot_digest=$(digest_file "$screenshot_path")
-  echo "Screenshot: $screenshot_path"
-  echo "  bytes  $screenshot_bytes"
-  echo "  sha256 $screenshot_digest"
+  after_digest=$(digest_file "$after_screenshot")
+  echo "Capture 1: $screenshot_path ($dimensions1, $screenshot_bytes bytes) sha256 $screenshot_digest"
+  echo "Capture 2: $after_screenshot ($dimensions2, $after_bytes bytes) sha256 $after_digest"
 
   if kill -0 "$APP_PID" 2>/dev/null; then
     kill "$APP_PID" 2>/dev/null || true
   fi
   wait "$APP_PID" 2>/dev/null || true
   APP_PID=""
-  if [ -n "$fixture_pid" ]; then
-    kill "$fixture_pid" 2>/dev/null || true
-    wait "$fixture_pid" 2>/dev/null || true
-    FIXTURE_PID=""
-  fi
 
   if [ -n "$summary" ]; then
     {
-      echo "### Installed window smoke: $mode"
+      echo "### Installed ordinary-window smoke: regular"
       echo ""
-      if [ "$mode" = "ordinary" ]; then
-        echo "Variant: regular installed package, zero arguments, no endpoint override."
-        echo "The OS sandbox denied all inbound and outbound IP connections for the launch."
-      else
-        echo "Variant: explicit test-only \`installed-smoke\` package, zero arguments."
-        echo "Endpoint: literal \`127.0.0.1:$fixture_port\` only; a reachable control on 127.0.0.1:$((fixture_port + 1)) was denied by the same sandbox profile."
-        echo "Interaction: synthetic GPUI PlatformInput hit-testing/clicks and typed keys inside the test-only build; this is **not** native keyboard/mouse proof."
-        echo "Loopback evidence: exactly one GET /v1/models with a matching synthetic bearer and host; booleans only, no key material."
-        echo "Model evidence: the fixture model row was rendered before a key change and was absent after it."
-      fi
+      echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+      echo "The OS sandbox denied all inbound and outbound IP connections; a reachable IPv4+IPv6 loopback control was denied under the same profile."
       echo ""
       echo "- package DMG: \`$(basename "$dmg")\`"
       echo "- DMG bytes: $dmg_bytes"
@@ -545,18 +487,17 @@ run_installed_window() {
       echo "- DMG-mounted executable sha256: \`$mounted_digest\`"
       echo "- installed app executable: \`$installed_path\`"
       echo "- installed executable sha256: \`$installed_digest\`"
-      echo "- owned window: \`$window_line\` (window id, owner PID, width, height)"
-      echo "- capture scope: that owned window only via \`screencapture -l\`; no full-desktop capture"
-      echo "- window proof: the same PID-owned window was proven before, during, and after capture"
-      echo "- screenshot: \`$(basename "$screenshot_path")\`, $screenshot_bytes bytes, sha256 \`$screenshot_digest\` (retained on the disposable runner; not uploaded)"
-      echo "- captured PNG dimensions: $png_dimensions; the image came from the proven PID-owned window id only"
+      echo "- foreground main window: \`$fg_before\`; re-proven identical after capture 1, before capture 2, and after capture 2"
+      echo "- capture 1: \`$(basename "$screenshot_path")\`, $dimensions1, $screenshot_bytes bytes, sha256 \`$screenshot_digest\` (retained on the disposable runner; not uploaded)"
+      echo "- capture 2: \`$(basename "$after_screenshot")\`, $dimensions2, $after_bytes bytes, sha256 \`$after_digest\` (retained on the disposable runner; not uploaded)"
+      echo "- capture scope: the proven foreground PID-owned window only; no full-desktop capture"
       echo "- installed-app minimum OS check: PASS (exactly macOS 12.0.0)"
       echo "- launch path: installed copy only; the build-tree app was never launched"
       echo ""
       echo "#### Explicitly not claimed"
       echo ""
-      echo "- synthetic PlatformInput interaction is not native keyboard/mouse or accessibility proof"
-      echo "- the window proof is unique on-screen layer-0 ownership after the app activates itself; a separate native key-window/frontmost assertion is not claimed"
+      echo "- the test-only interaction/rendered-model/OCR trial is disabled: \`sandbox-exec\` accepts only \`localhost\` or \`*\` for network allowances, so an exact IPv4-only loopback allow cannot be proven on this platform"
+      echo "- no synthetic GPUI input, rendered-model observation, OCR, native keyboard/mouse, or accessibility proof is claimed"
       echo "- no updater staging, promotion, activation, two-version upgrade, or rollback"
       echo "- no signing, notarization, Gatekeeper/quarantine trial, image upload, log upload, installer upload, or publication"
       echo "- no real client configuration, native keychain, or native clipboard is read"
@@ -565,8 +506,8 @@ run_installed_window() {
     } >>"$summary"
   fi
 
-  echo "ok    launched only the installed copy with zero arguments, proved the owned window, and captured that window"
-  echo "      mode=$mode; no upload, publication, updater activation, or real user data was used"
+  echo "ok    launched only the installed regular copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
+  echo "      no upload, publication, updater activation, synthetic input, or real user data was used"
 }
 
 write_summary() {
@@ -608,7 +549,7 @@ write_summary() {
 
 main() {
   set -euo pipefail
-  local validator="" screenshot="" summary="" mode="probe" fixture_port=""
+  local validator="" screenshot="" summary="" mode="probe"
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --validator)
@@ -624,11 +565,6 @@ main() {
       --mode)
         [ "$#" -ge 2 ] || { usage >&2; return 2; }
         mode=$2
-        shift 2
-        ;;
-      --fixture-port)
-        [ "$#" -ge 2 ] || { usage >&2; return 2; }
-        fixture_port=$2
         shift 2
         ;;
       --github-summary)
@@ -648,24 +584,18 @@ main() {
     esac
   done
   case "$mode" in
-    probe | ordinary | test-endpoint) ;;
-    *) echo "FAIL: --mode must be probe, ordinary, or test-endpoint: $mode" >&2; return 2 ;;
+    probe | ordinary) ;;
+    test-endpoint)
+      echo "FAIL: --mode test-endpoint is disabled: sandbox-exec accepts only localhost or * for network allowances, so an exact IPv4-only loopback allow cannot be proven; no installed interaction is launched or claimed" >&2
+      return 2
+      ;;
+    *) echo "FAIL: --mode must be probe or ordinary: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
     [ -n "$validator" ] || { echo "FAIL: --validator is required for --mode probe" >&2; return 2; }
   else
     [ -z "$validator" ] ||
       { echo "FAIL: --validator is only valid with --mode probe" >&2; return 2; }
-  fi
-  if [ "$mode" = "test-endpoint" ]; then
-    case "$fixture_port" in
-      '' | *[!0-9]*) echo "FAIL: --fixture-port must be a nonzero integer" >&2; return 2 ;;
-    esac
-    [ "$fixture_port" -gt 0 ] && [ "$fixture_port" -le 65534 ] ||
-      { echo "FAIL: --fixture-port must be 1..65534" >&2; return 2; }
-  elif [ -n "$fixture_port" ]; then
-    echo "FAIL: --fixture-port is only valid with --mode test-endpoint" >&2
-    return 2
   fi
   [ -n "$screenshot" ] || { echo "FAIL: --screenshot is required" >&2; return 2; }
   case "$screenshot" in
@@ -729,7 +659,7 @@ main() {
   echo "Mounting the DMG read-only at $mount_point"
   "$HDIUTIL" attach -readonly -nobrowse -noautoopen -mountpoint "$mount_point" "$dmg" \
     >"$root/hdiutil-attach.log" 2>&1 ||
-    { cat "$root/hdiutil-attach.log" >&2 || true; fail "hdiutil attach failed"; }
+    { fail "hdiutil attach failed; see $root/hdiutil-attach.log (not printed)"; }
   MOUNTED=1
 
   local mounted_exe mounted_digest installed_app installed_exe installed_digest
@@ -763,10 +693,10 @@ main() {
   bash "$repo_root/scripts/check-macos-minimum.sh" "$installed_path" ||
     fail "installed executable did not pass the D0 macOS 12.0.0 minimum check"
 
-  if [ "$mode" != "probe" ]; then
-    run_installed_window "$repo_root" "$root" "$installed_path" "$installed_digest" \
+  if [ "$mode" = "ordinary" ]; then
+    run_ordinary_window "$repo_root" "$root" "$installed_path" "$installed_digest" \
       "$packaged_digest" "$mounted_digest" "$dmg" "$dmg_bytes" "$dmg_digest" \
-      "$mode" "$screenshot_path" "$summary" "$fixture_port"
+      "$screenshot_path" "$summary"
     echo "Run root retained for inspection: $root"
     return 0
   fi
@@ -802,9 +732,7 @@ main() {
     sleep 1
   done
   if [ "$observed" -ne 1 ]; then
-    echo "Installed app did not write the probe marker within 45 seconds" >&2
-    cat "$marker" 2>/dev/null || true
-    cat "$out_log" "$err_log" 2>/dev/null || true
+    echo "Installed app did not write the probe marker within 45 seconds; diagnostics remain in $out_log and $err_log (not printed)" >&2
     fail "probe marker was not observed from the installed executable"
   fi
   grep -qx 'frame_callback=observed' "$marker" || fail "probe marker does not record the frame callback"

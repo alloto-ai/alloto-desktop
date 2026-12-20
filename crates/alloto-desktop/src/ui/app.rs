@@ -131,11 +131,7 @@ pub struct AllotoApp {
     #[cfg(test)]
     key_clipboard_metadata: Option<(usize, &'static [&'static str])>,
     #[cfg(feature = "installed-smoke")]
-    installed_smoke: Option<InstalledSmokeDriver>,
-    #[cfg(feature = "installed-smoke")]
-    installed_smoke_rendered_models: Rc<RefCell<HashSet<String>>>,
-    #[cfg(feature = "installed-smoke")]
-    installed_smoke_scheduled: Cell<bool>,
+    installed_smoke: Option<Rc<RefCell<InstalledSmokeRuntime>>>,
 }
 
 impl AllotoApp {
@@ -163,12 +159,8 @@ impl AllotoApp {
             installed_smoke: if cfg!(test) {
                 None
             } else {
-                Some(InstalledSmokeDriver::new())
+                Some(Rc::new(RefCell::new(InstalledSmokeRuntime::new())))
             },
-            #[cfg(feature = "installed-smoke")]
-            installed_smoke_rendered_models: Rc::new(RefCell::new(HashSet::new())),
-            #[cfg(feature = "installed-smoke")]
-            installed_smoke_scheduled: Cell::new(false),
         }
     }
 
@@ -2914,6 +2906,7 @@ enum InstalledSmokeStep {
     WaitField,
     ClickField,
     TypeKey,
+    AwaitDraft,
     WaitTestButton,
     ClickTest,
     WaitResult,
@@ -2924,13 +2917,20 @@ enum InstalledSmokeStep {
     Done,
 }
 
-/// Test-only driver for the packaged ordinary window.
-///
-/// It drives the same GPUI `PlatformInput` path a real mouse/keyboard would use
-/// (hit testing plus the focused Key field), never a direct action handler, and
-/// writes only boolean evidence. It is compiled only into the explicit
-/// `installed-smoke` build and is deliberately labelled as synthetic installed
-/// interaction, not native keyboard/mouse proof.
+/// The last-painted facts the window-level input callback may read. It is
+/// published during render and never mutated by an input dispatch.
+#[cfg(feature = "installed-smoke")]
+#[derive(Clone, Default)]
+struct InstalledSmokeSnapshot {
+    field_bounds: Option<Bounds<Pixels>>,
+    test_button_bounds: Option<Bounds<Pixels>>,
+    has_draft: bool,
+    key_valid: bool,
+    key_invalid: bool,
+    catalog_models: usize,
+    catalog_cleared: bool,
+}
+
 #[cfg(feature = "installed-smoke")]
 struct InstalledSmokeDriver {
     started: std::time::Instant,
@@ -2962,32 +2962,36 @@ impl InstalledSmokeDriver {
         }
     }
 
-    fn fail(&mut self, app: &AllotoApp, reason: &'static str) {
-        self.failed = Some(reason);
-        self.step = InstalledSmokeStep::Done;
-        self.write_evidence(app, false);
-    }
-
-    /// Write a secret-free evidence file beside the caller's isolated HOME.
-    fn write_evidence(&self, app: &AllotoApp, complete: bool) {
+    /// Write a secret-free evidence file beside the caller's isolated HOME. Every
+    /// field is an allowlisted boolean or a fixed count; no raw runtime output
+    /// and no failure reason string is written.
+    fn write_evidence(&self, snapshot: &InstalledSmokeSnapshot, complete: bool) {
         let path = std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join(INSTALLED_SMOKE_EVIDENCE_FILE);
+        let failure_timeout = self.failed == Some("timeout");
+        let failure_key_not_typed = self.failed == Some("key_not_typed");
+        let failure_key_validation_failed = self.failed == Some("key_validation_failed");
         let body = format!(
-            "schema=1\nmode=installed-interaction\ntyped_key={}\ntest_clicked={}\n\
+            "schema=1\nmode_installed_interaction=true\ntyped_key={}\ntest_clicked={}\n\
              valid_seen={}\ncatalog_models={}\nmodel_rendered_before={}\nchanged_key={}\n\
-             catalog_cleared={}\nmodel_rendered_after={}\ncomplete={}\nfailed={}\n",
+             catalog_cleared={}\nmodel_rendered_after={}\ncomplete={}\nfailed={}\n\
+             failure_timeout={}\nfailure_key_not_typed={}\n\
+             failure_key_validation_failed={}\n",
             self.typed,
             self.test_clicked,
             self.valid_seen,
             self.catalog_models,
             self.model_rendered_before,
             self.changed_key,
-            app.session.state.catalog.is_none(),
+            snapshot.catalog_cleared,
             self.model_rendered_after,
             complete,
-            self.failed.unwrap_or("none"),
+            self.failed.is_some(),
+            failure_timeout,
+            failure_key_not_typed,
+            failure_key_validation_failed,
         );
         let tmp = path.with_extension("tmp");
         if std::fs::write(&tmp, body)
@@ -2999,32 +3003,43 @@ impl InstalledSmokeDriver {
     }
 }
 
+/// Shared between the view (which publishes layout/state snapshots during
+/// render) and the window-level callback (which dispatches input). Input is
+/// never dispatched from an `AllotoApp` entity update.
+#[cfg(feature = "installed-smoke")]
+struct InstalledSmokeRuntime {
+    driver: InstalledSmokeDriver,
+    snapshot: InstalledSmokeSnapshot,
+    rendered_models: HashSet<String>,
+    scheduled: bool,
+}
+
+#[cfg(feature = "installed-smoke")]
+impl InstalledSmokeRuntime {
+    fn new() -> Self {
+        Self {
+            driver: InstalledSmokeDriver::new(),
+            snapshot: InstalledSmokeSnapshot::default(),
+            rendered_models: HashSet::new(),
+            scheduled: false,
+        }
+    }
+}
+
 #[cfg(feature = "installed-smoke")]
 impl AllotoApp {
-    fn installed_smoke_control_bounds(&self, key: &str) -> Option<Bounds<Pixels>> {
-        self.focus_tracking
-            .bounds_for(key)
-            .map(|(bounds, _)| bounds)
-    }
-
-    /// Click inside the Key field's text area, not its trailing Save/Test
-    /// buttons, by offsetting from the row's left edge.
-    fn installed_smoke_field_point(bounds: Bounds<Pixels>) -> Point<Pixels> {
-        point(bounds.left() + px(24.), bounds.center().y)
-    }
-
-    fn installed_smoke_model_was_rendered(&self, id: &str) -> bool {
-        self.installed_smoke_rendered_models.borrow().contains(id)
-    }
-
     /// Records that one model row was prepainted during this frame. It is an
     /// absolutely positioned canvas, so it never changes the row's layout.
     fn installed_smoke_model_probe(&self, id: &str) -> AnyElement {
-        let rendered = Rc::clone(&self.installed_smoke_rendered_models);
+        let runtime = self.installed_smoke.clone();
         let id = id.to_owned();
         canvas(
             move |_bounds, _window, _cx| {
-                rendered.borrow_mut().insert(id.clone());
+                if let Some(runtime) = &runtime
+                    && let Ok(mut state) = runtime.try_borrow_mut()
+                {
+                    state.rendered_models.insert(id.clone());
+                }
             },
             |_, _, _, _| {},
         )
@@ -3034,188 +3049,212 @@ impl AllotoApp {
         .size_full()
         .into_any_element()
     }
+}
 
-    fn installed_smoke_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.installed_smoke_scheduled.get() {
+/// Click inside the Key field's text area, not its trailing Save/Test buttons.
+#[cfg(feature = "installed-smoke")]
+fn installed_smoke_field_point(bounds: Bounds<Pixels>) -> Point<Pixels> {
+    point(bounds.left() + px(24.), bounds.center().y)
+}
+
+#[cfg(feature = "installed-smoke")]
+fn installed_smoke_click(window: &mut Window, cx: &mut App, position: Point<Pixels>) {
+    let modifiers = Modifiers::default();
+    let _ = window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    let _ = window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    let _ = window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+}
+
+#[cfg(feature = "installed-smoke")]
+fn installed_smoke_key(window: &mut Window, cx: &mut App, key: &str, character: Option<char>) {
+    let keystroke = Keystroke {
+        modifiers: Modifiers::default(),
+        key: key.to_owned(),
+        key_char: character.map(|value| value.to_string()),
+    };
+    let _ = window.dispatch_event(
+        PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        }),
+        cx,
+    );
+    let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+}
+
+/// The only driver entry point. It is a `Window::on_next_frame` callback with
+/// `&mut App`, so every click/key enters GPUI's normal hit-testing and focus
+/// routing outside any `Context<AllotoApp>` update. The state it reads was
+/// published by the last render; it never calls an action handler directly.
+#[cfg(feature = "installed-smoke")]
+fn installed_smoke_window_tick(
+    runtime: &Rc<RefCell<InstalledSmokeRuntime>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (step, snapshot, rendered) = {
+        let mut state = runtime.borrow_mut();
+        state.scheduled = false;
+        if state.driver.step == InstalledSmokeStep::Done {
             return;
         }
-        self.installed_smoke_scheduled.set(true);
-        cx.on_next_frame(window, |this, window, cx| {
-            this.installed_smoke_scheduled.set(false);
-            this.installed_smoke_tick(window, cx);
+        if state.driver.started.elapsed() > INSTALLED_SMOKE_BUDGET {
+            state.driver.failed = Some("timeout");
+            state.driver.step = InstalledSmokeStep::Done;
+            let snapshot = state.snapshot.clone();
+            state.driver.write_evidence(&snapshot, false);
+            return;
+        }
+        (
+            state.driver.step,
+            state.snapshot.clone(),
+            state.rendered_models.contains(INSTALLED_SMOKE_MODEL_ID),
+        )
+    };
+
+    let mut next_step = step;
+    let mut typed = false;
+    let mut tested = false;
+    let mut valid = false;
+    let mut model_rendered = false;
+    let mut changed = false;
+    let mut failed = None;
+
+    match step {
+        InstalledSmokeStep::WaitField => {
+            if snapshot.field_bounds.is_some() {
+                next_step = InstalledSmokeStep::ClickField;
+            }
+        }
+        InstalledSmokeStep::ClickField => {
+            if let Some(bounds) = snapshot.field_bounds {
+                installed_smoke_click(window, cx, installed_smoke_field_point(bounds));
+                next_step = InstalledSmokeStep::TypeKey;
+            } else {
+                next_step = InstalledSmokeStep::WaitField;
+            }
+        }
+        InstalledSmokeStep::TypeKey => {
+            for character in INSTALLED_SMOKE_KEY.chars() {
+                installed_smoke_key(window, cx, &character.to_string(), Some(character));
+            }
+            next_step = InstalledSmokeStep::AwaitDraft;
+        }
+        InstalledSmokeStep::AwaitDraft => {
+            if snapshot.has_draft {
+                typed = true;
+                next_step = InstalledSmokeStep::WaitTestButton;
+            }
+        }
+        InstalledSmokeStep::WaitTestButton => {
+            if snapshot.has_draft && snapshot.test_button_bounds.is_some() {
+                next_step = InstalledSmokeStep::ClickTest;
+            }
+        }
+        InstalledSmokeStep::ClickTest => {
+            if let Some(bounds) = snapshot.test_button_bounds {
+                installed_smoke_click(window, cx, bounds.center());
+                tested = true;
+                next_step = InstalledSmokeStep::WaitResult;
+            } else {
+                next_step = InstalledSmokeStep::WaitTestButton;
+            }
+        }
+        InstalledSmokeStep::WaitResult => {
+            if snapshot.key_valid {
+                valid = true;
+                next_step = InstalledSmokeStep::WaitModelRendered;
+            } else if snapshot.key_invalid {
+                failed = Some("key_validation_failed");
+            }
+        }
+        InstalledSmokeStep::WaitModelRendered => {
+            if rendered && snapshot.catalog_models > 0 {
+                model_rendered = true;
+                next_step = InstalledSmokeStep::FocusFieldForChange;
+            }
+        }
+        InstalledSmokeStep::FocusFieldForChange => {
+            if let Some(bounds) = snapshot.field_bounds {
+                installed_smoke_click(window, cx, installed_smoke_field_point(bounds));
+                next_step = InstalledSmokeStep::EraseKey;
+            }
+        }
+        InstalledSmokeStep::EraseKey => {
+            installed_smoke_key(window, cx, "backspace", None);
+            changed = true;
+            next_step = InstalledSmokeStep::WaitModelRemoved;
+        }
+        InstalledSmokeStep::WaitModelRemoved => {
+            if !rendered && snapshot.catalog_cleared {
+                next_step = InstalledSmokeStep::Done;
+            }
+        }
+        InstalledSmokeStep::Done => {}
+    }
+
+    let mut state = runtime.borrow_mut();
+    if typed {
+        state.driver.typed = true;
+    }
+    if tested {
+        state.driver.test_clicked = true;
+    }
+    if valid {
+        state.driver.valid_seen = true;
+    }
+    if model_rendered {
+        state.driver.model_rendered_before = true;
+        state.driver.catalog_models = snapshot.catalog_models;
+    }
+    if changed {
+        state.driver.changed_key = true;
+    }
+    if let Some(reason) = failed {
+        state.driver.failed = Some(reason);
+        state.driver.step = InstalledSmokeStep::Done;
+        state.driver.write_evidence(&snapshot, false);
+        return;
+    }
+    if next_step == InstalledSmokeStep::Done {
+        state.driver.model_rendered_after = false;
+        state.driver.step = InstalledSmokeStep::Done;
+        state.driver.write_evidence(&snapshot, true);
+        return;
+    }
+    state.driver.step = next_step;
+    if !state.scheduled {
+        state.scheduled = true;
+        let runtime = Rc::clone(runtime);
+        drop(state);
+        window.on_next_frame(move |window, cx| {
+            installed_smoke_window_tick(&runtime, window, cx);
         });
-    }
-
-    fn installed_smoke_click(window: &mut Window, cx: &mut Context<Self>, position: Point<Pixels>) {
-        let modifiers = Modifiers::default();
-        let _ = window.dispatch_event(
-            PlatformInput::MouseMove(MouseMoveEvent {
-                position,
-                pressed_button: None,
-                modifiers,
-            }),
-            &mut *cx,
-        );
-        let _ = window.dispatch_event(
-            PlatformInput::MouseDown(MouseDownEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers,
-                click_count: 1,
-                first_mouse: false,
-            }),
-            &mut *cx,
-        );
-        let _ = window.dispatch_event(
-            PlatformInput::MouseUp(MouseUpEvent {
-                button: MouseButton::Left,
-                position,
-                modifiers,
-                click_count: 1,
-            }),
-            &mut *cx,
-        );
-        cx.notify();
-    }
-
-    fn installed_smoke_key(
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        key: &str,
-        character: Option<char>,
-    ) {
-        let keystroke = Keystroke {
-            modifiers: Modifiers::default(),
-            key: key.to_owned(),
-            key_char: character.map(|value| value.to_string()),
-        };
-        let _ = window.dispatch_event(
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: keystroke.clone(),
-                is_held: false,
-                prefer_character_input: false,
-            }),
-            &mut *cx,
-        );
-        let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), &mut *cx);
-    }
-
-    fn installed_smoke_tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(mut driver) = self.installed_smoke.take() else {
-            return;
-        };
-        if driver.step == InstalledSmokeStep::Done {
-            return;
-        }
-        if driver.started.elapsed() > INSTALLED_SMOKE_BUDGET {
-            driver.fail(self, "timeout");
-            return;
-        }
-
-        match driver.step {
-            InstalledSmokeStep::WaitField => {
-                if self
-                    .installed_smoke_control_bounds("key-input-field")
-                    .is_some()
-                {
-                    driver.step = InstalledSmokeStep::ClickField;
-                }
-            }
-            InstalledSmokeStep::ClickField => {
-                if let Some(bounds) = self.installed_smoke_control_bounds("key-input-field") {
-                    Self::installed_smoke_click(
-                        window,
-                        cx,
-                        Self::installed_smoke_field_point(bounds),
-                    );
-                    driver.step = InstalledSmokeStep::TypeKey;
-                } else {
-                    driver.step = InstalledSmokeStep::WaitField;
-                }
-            }
-            InstalledSmokeStep::TypeKey => {
-                for character in INSTALLED_SMOKE_KEY.chars() {
-                    Self::installed_smoke_key(window, cx, &character.to_string(), Some(character));
-                }
-                driver.typed = self.session.key_entry_has_draft();
-                if !driver.typed {
-                    driver.fail(self, "key_not_typed");
-                    return;
-                }
-                driver.step = InstalledSmokeStep::WaitTestButton;
-            }
-            InstalledSmokeStep::WaitTestButton => {
-                if self.session.key_entry_has_draft()
-                    && self
-                        .installed_smoke_control_bounds("btn-test-key")
-                        .is_some()
-                {
-                    driver.step = InstalledSmokeStep::ClickTest;
-                }
-            }
-            InstalledSmokeStep::ClickTest => {
-                if let Some(bounds) = self.installed_smoke_control_bounds("btn-test-key") {
-                    Self::installed_smoke_click(window, cx, bounds.center());
-                    driver.test_clicked = true;
-                    driver.step = InstalledSmokeStep::WaitResult;
-                } else {
-                    driver.step = InstalledSmokeStep::WaitTestButton;
-                }
-            }
-            InstalledSmokeStep::WaitResult => match &self.session.state.key_state {
-                KeyState::Valid => {
-                    driver.valid_seen = true;
-                    driver.step = InstalledSmokeStep::WaitModelRendered;
-                }
-                KeyState::Invalid(_) => {
-                    driver.fail(self, "key_validation_failed");
-                    return;
-                }
-                _ => {}
-            },
-            InstalledSmokeStep::WaitModelRendered => {
-                if self.installed_smoke_model_was_rendered(INSTALLED_SMOKE_MODEL_ID) {
-                    driver.model_rendered_before = true;
-                    driver.catalog_models = self
-                        .session
-                        .state
-                        .catalog
-                        .as_ref()
-                        .map(|catalog| catalog.models.len())
-                        .unwrap_or(0);
-                    driver.step = InstalledSmokeStep::FocusFieldForChange;
-                }
-            }
-            InstalledSmokeStep::FocusFieldForChange => {
-                if let Some(bounds) = self.installed_smoke_control_bounds("key-input-field") {
-                    Self::installed_smoke_click(
-                        window,
-                        cx,
-                        Self::installed_smoke_field_point(bounds),
-                    );
-                    driver.step = InstalledSmokeStep::EraseKey;
-                }
-            }
-            InstalledSmokeStep::EraseKey => {
-                Self::installed_smoke_key(window, cx, "backspace", None);
-                driver.changed_key = true;
-                driver.step = InstalledSmokeStep::WaitModelRemoved;
-            }
-            InstalledSmokeStep::WaitModelRemoved => {
-                if !self.installed_smoke_model_was_rendered(INSTALLED_SMOKE_MODEL_ID)
-                    && self.session.state.catalog.is_none()
-                {
-                    driver.model_rendered_after = false;
-                    driver.step = InstalledSmokeStep::Done;
-                    driver.write_evidence(self, true);
-                    return;
-                }
-            }
-            InstalledSmokeStep::Done => {}
-        }
-
-        self.installed_smoke = Some(driver);
-        self.installed_smoke_schedule(window, cx);
     }
 }
 
@@ -3243,9 +3282,39 @@ impl Render for AllotoApp {
         self.focus_tracking.begin_frame();
         #[cfg(feature = "installed-smoke")]
         {
-            self.installed_smoke_rendered_models.borrow_mut().clear();
-            if self.installed_smoke.is_some() {
-                self.installed_smoke_schedule(window, cx);
+            if let Some(runtime) = &self.installed_smoke {
+                let snapshot = InstalledSmokeSnapshot {
+                    field_bounds: self
+                        .focus_tracking
+                        .bounds_for("key-input-field")
+                        .map(|(bounds, _)| bounds),
+                    test_button_bounds: self
+                        .focus_tracking
+                        .bounds_for("btn-test-key")
+                        .map(|(bounds, _)| bounds),
+                    has_draft: self.session.key_entry_has_draft(),
+                    key_valid: matches!(self.session.state.key_state, KeyState::Valid),
+                    key_invalid: matches!(self.session.state.key_state, KeyState::Invalid(_)),
+                    catalog_models: self
+                        .session
+                        .state
+                        .catalog
+                        .as_ref()
+                        .map(|catalog| catalog.models.len())
+                        .unwrap_or(0),
+                    catalog_cleared: self.session.state.catalog.is_none(),
+                };
+                let mut state = runtime.borrow_mut();
+                state.snapshot = snapshot;
+                state.rendered_models.clear();
+                if state.driver.step != InstalledSmokeStep::Done && !state.scheduled {
+                    state.scheduled = true;
+                    let runtime = Rc::clone(runtime);
+                    drop(state);
+                    window.on_next_frame(move |window, cx| {
+                        installed_smoke_window_tick(&runtime, window, cx);
+                    });
+                }
             }
         }
         #[cfg(test)]

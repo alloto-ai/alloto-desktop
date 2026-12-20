@@ -1,31 +1,37 @@
-# Manual, non-release installed-window smoke for the macOS 15 ARM64 runner.
+# Manual, non-release installed ordinary-window smoke for macos-15 ARM64.
 #
-# This workflow is deliberately separate from desktop-installed-smoke.yml,
-# which keeps the settled D0 probe coverage. It proves two distinguishable
-# installed variants without changing the required merge gate:
+# This workflow proves only the regular installed package: zero arguments, no
+# endpoint override, and no synthetic input. It installs the DMG read-only into
+# a throwaway Applications root, launches the installed regular app under a
+# sandbox that denies all IPv4 and IPv6 network, proves the exact PID's main
+# window is the frontmost application, and captures that window twice with a
+# frontmost proof around each capture. It never uploads a screenshot, log,
+# installer, or artifact and never publishes a release.
 #
-#   1. regular: the ordinary release package, launched with zero arguments and
-#      no endpoint override, inside an OS sandbox that denies all IP network.
-#   2. test-endpoint: an explicit test-only `installed-smoke` package, launched
-#      with zero arguments, allowed to reach only the literal
-#      127.0.0.1:<fixture-port> fixture, driven through synthetic GPUI
-#      PlatformInput hit-testing, and required to show one matching GET, the
-#      rendered fixture model, and its removal after a key change.
+# The test-only interaction/rendered-model/OCR trial is deliberately disabled:
+# macOS sandbox-exec accepts only `localhost` or `*` for network allowances, so
+# an exact IPv4-only loopback allowance cannot be proven on this platform. No
+# synthetic input, rendered-model, OCR, native keyboard/mouse, or accessibility
+# success is claimed.
 #
-# It is workflow_dispatch only, contents: read, standard hosted macos-15, no
-# secrets, no environment, no write token, no self-hosted or paid runner. It
-# never uploads a screenshot, log, installer, or artifact of any kind, never
-# publishes a release, and never touches a real client configuration, native
-# keychain, native clipboard, or production endpoint.
+# Every job starts with a case-sensitive pre-checkout guard that requires the
+# exact workflow name, workflow ref on main, repository, manual dispatch, and a
+# full 40-character lowercase reviewed SHA. Only then does it check out that
+# SHA and verify HEAD before invoking any repository code. The always-summary
+# never claims from a failed, skipped, or unrun guard/verification/smoke.
 #
-# The test-endpoint variant is explicitly labelled as synthetic installed
-# interaction: it proves the installed ordinary window and the UI's own GPUI
-# input routing, not native keyboard/mouse or accessibility injection.
+# workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
+# no environment, no write token, no self-hosted or paid runner.
 
 name: desktop-installed-ordinary-smoke
 
 on:
   workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full 40-character lowercase commit SHA independently reviewed for this trial.
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -35,8 +41,6 @@ env:
   CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_PROFILE_RELEASE_DEBUG: 0
   CARGO_PROFILE_DEV_DEBUG: 0
-  # Must match INSTALLED_SMOKE_LOOPBACK_PORT in crates/alloto-desktop/src/ui/ordinary.rs.
-  ALLOTO_INSTALLED_SMOKE_PORT: "47831"
 
 concurrency:
   group: desktop-installed-ordinary-smoke-${{ github.run_id }}
@@ -48,10 +52,54 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 180
     steps:
-      - name: Checkout
+      # First step in the job: no checkout, no repository code, no action. The
+      # comparisons are exact and case-sensitive.
+      - name: Guard exact workflow, repository, main dispatch, and reviewed SHA
+        id: guard
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-installed-ordinary-smoke" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-installed-ordinary-smoke.yml@refs/heads/main" ] ||
+            fail "workflow ref is not the exact protected main workflow: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this trial requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
+            fail "this trial must be dispatched from main: ${GITHUB_REF:-unset}"
+          case "${REVIEWED_SHA:-}" in
+            '' | *[!0-9a-f]*)
+              fail "reviewed_sha must be a full 40-character lowercase hex SHA"
+              ;;
+          esac
+          [ "${#REVIEWED_SHA}" -eq 40 ] ||
+            fail "reviewed_sha must be exactly 40 characters, got ${#REVIEWED_SHA}"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
+
+      - name: Checkout the reviewed commit
+        id: checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.reviewed_sha }}
           persist-credentials: false
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        id: verify
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD^{commit})" = "$REVIEWED_SHA" ||
+            { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
+          test -z "$(git status --porcelain)" ||
+            { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
+          echo "verified HEAD=$REVIEWED_SHA"
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
@@ -82,11 +130,16 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run offline installed-smoke and fixture tests
+      - name: Run offline installed-smoke, fixture, and helper checks
         shell: bash
         run: |
+          set -euo pipefail
           bash scripts/release/tests/test_smoke_installed_macos.sh
           python3 -B scripts/release/tests/test_loopback_fixture.py
+          python3 -B scripts/release/tests/test_installed_ordinary_smoke.py
+          xcrun swiftc -typecheck scripts/release/macos-window-id.swift
+          xcrun swiftc -typecheck scripts/release/macos-window-foreground.swift
+          cargo check --locked -p alloto-desktop --features installed-smoke --bin alloto-desktop
 
       - name: Install pinned cargo-packager
         shell: bash
@@ -105,6 +158,7 @@ jobs:
             --github-summary "$GITHUB_STEP_SUMMARY"
 
       - name: Launch the installed regular app with zero arguments
+        id: smoke
         shell: bash
         env:
           SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-ordinary-window.png
@@ -118,94 +172,23 @@ jobs:
       - name: Record capability limits and non-claims
         if: always()
         shell: bash
-        run: |
-          {
-            echo "### Regular installed ordinary-window capability record"
-            echo ""
-            echo "- Attempted: DMG install into a throwaway Applications root, zero-argument launch of the installed regular app, exactly-one owned on-screen window proven before and after capture, window-only capture, all IP network denied by the launch sandbox."
-            echo "- Not attempted: any endpoint override, updater activation, two-version upgrade, rollback, signing, notarization, installer/photo/log upload, or publication."
-            echo "- Windows installation/launch remains unproven and is not claimed."
-            echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
-          } >>"$GITHUB_STEP_SUMMARY"
-
-  test-endpoint:
-    name: test-only installed interaction (macos-15)
-    runs-on: macos-15
-    timeout-minutes: 180
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Pin the macOS deployment target
-        shell: bash
-        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
-
-      - name: Cache Rust dependencies, not build outputs
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          cache-targets: false
-          shared-key: alloto-desktop-installed-interaction
-          save-if: false
-
-      - name: Setup Python for the guarded packaging and fixture scripts
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Run offline installed-smoke and fixture tests
-        shell: bash
-        run: |
-          bash scripts/release/tests/test_smoke_installed_macos.sh
-          python3 -B scripts/release/tests/test_loopback_fixture.py
-
-      - name: Install pinned cargo-packager
-        shell: bash
-        run: cargo install cargo-packager --version =0.11.8 --locked
-
-      # Explicit test-only switch, not a generic feature override. This build
-      # also produces no updater archive or release artifact.
-      - name: Build the explicit test-only macOS package
-        shell: bash
-        run: bash scripts/release/package-macos.sh --test-only-smoke
-
-      - name: Launch the installed test-only app with zero arguments
-        shell: bash
         env:
-          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-installed-interaction.png
-        run: |
-          set -euo pipefail
-          bash scripts/release/smoke-installed-macos.sh \
-            --mode test-endpoint \
-            --fixture-port "$ALLOTO_INSTALLED_SMOKE_PORT" \
-            --screenshot "$SMOKE_SCREENSHOT" \
-            --github-summary "$GITHUB_STEP_SUMMARY"
-
-      - name: Record capability limits and non-claims
-        if: always()
-        shell: bash
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
         run: |
           {
-            echo "### Test-only installed interaction capability record"
+            echo "### Installed ordinary-window capability record"
             echo ""
-            echo "- Attempted: DMG install into a throwaway Applications root, zero-argument launch of the explicit test-only build, one literal 127.0.0.1:$ALLOTO_INSTALLED_SMOKE_PORT fixture socket, exactly-one owned on-screen window, synthetic GPUI PlatformInput clicks/typing, one matching GET, rendered fixture model, and model removal after a key change."
-            echo "- The launch sandbox denied every IP connection except that exact loopback socket; a reachable control on the next loopback port was denied by the same profile."
-            echo "- Interaction is synthetic installed interaction through GPUI's own hit testing and focus routing. It is **not** native keyboard/mouse or accessibility proof."
-            echo "- Not attempted: native input injection, TCC/accessibility prompts, real client configuration, native keychain, native clipboard, production endpoint access, updater activation, upgrade, rollback, signing, notarization, or any upload/publication."
+            if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the pre-checkout exact main-workflow/repository/manual-dispatch/reviewed-SHA guard or the reviewed-HEAD verification did not pass. No installed launch, capture, or success is claimed."
+            elif [ "$SMOKE_OUTCOME" != "success" ]; then
+              echo "- Attempted, not proven: the guard and HEAD verification passed, but the installed ordinary-window smoke did not pass. No installed launch, capture, or success is claimed."
+            else
+              echo "- Attempted and observed: DMG install into a throwaway Applications root, zero-argument launch of the installed regular app, exact-PID frontmost main window proven around two window-only captures, all IPv4/IPv6 network denied by the launch sandbox, and no upload."
+            fi
+            echo "- The test-only interaction/rendered-model/OCR trial is disabled: \`sandbox-exec\` accepts only \`localhost\` or \`*\` for network allowances, so an exact IPv4-only loopback allowance cannot be proven. No synthetic-input, rendered-model, OCR, native keyboard/mouse, or accessibility success is claimed."
+            echo "- Not attempted: any endpoint override, updater activation, two-version upgrade, rollback, signing, notarization, photo/log/installer upload, or publication."
             echo "- Windows installation/launch remains unproven and is not claimed."
             echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
           } >>"$GITHUB_STEP_SUMMARY"

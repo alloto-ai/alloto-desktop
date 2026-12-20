@@ -349,7 +349,50 @@ grep -q 'could not prove the installed app owns exactly one on-screen window' "$
 [ ! -e "$work/capture-lookup-fails.log" ] || fail "captured after a failed window lookup"
 [ ! -e "$work/shot-lookup-fails.png" ] || fail "produced an image after a failed window lookup"
 
-# 9. Static workflow contract: manual, read-only, macOS-only, no publication.
+# 9. Foreground/main-window parsing. No app, window, or capture is real.
+cat >"$work/fake-foreground" <<'FAKE_FOREGROUND'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 %s 760 420 foreground=true\n' "$1"
+FAKE_FOREGROUND
+cat >"$work/wrong-owner-foreground" <<'FAKE_WRONG_FOREGROUND'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 999 760 420 foreground=true\n'
+FAKE_WRONG_FOREGROUND
+cat >"$work/not-frontmost-foreground" <<'FAKE_NOT_FRONTMOST'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 %s 760 420 foreground=false\n' "$1"
+FAKE_NOT_FRONTMOST
+cat >"$work/short-foreground" <<'FAKE_SHORT'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 %s 760 420\n' "$1"
+FAKE_SHORT
+chmod +x "$work/fake-foreground" "$work/wrong-owner-foreground" \
+  "$work/not-frontmost-foreground" "$work/short-foreground"
+
+foreground_repo="$work/foreground-repo"
+mkdir -p "$foreground_repo"
+[ "$(FOREGROUND_LOOKUP="$work/fake-foreground" prove_foreground_window "$foreground_repo" 4242)" = \
+  "4242 4242 760 420 foreground=true" ] || fail "foreground proof did not accept a valid line"
+for bad in wrong-owner-foreground not-frontmost-foreground short-foreground; do
+  if FOREGROUND_LOOKUP="$work/$bad" prove_foreground_window "$foreground_repo" 4242 \
+    >"$work/foreground-$bad.log" 2>&1; then
+    fail "foreground proof accepted $bad"
+  fi
+done
+grep -q 'not the frontmost' "$work/foreground-not-frontmost-foreground.log" ||
+  fail "missing not-frontmost diagnostic"
+grep -q "did not prove the installed PID's window" "$work/foreground-wrong-owner-foreground.log" ||
+  fail "missing wrong-owner foreground diagnostic"
+
+# 10. Static workflow contract: manual, read-only, macOS-only, no publication.
 grep -qE '^on:$' "$workflow" || fail "workflow has no trigger block"
 grep -qE '^  workflow_dispatch:$' "$workflow" || fail "workflow is not workflow_dispatch"
 if grep -qE '^  (pull_request|pull_request_target|push|schedule):' "$workflow"; then
@@ -381,7 +424,7 @@ if grep -q 'desktop-installed-smoke' "$ci_workflow"; then
   fail "the required ci workflow references the manual installed smoke"
 fi
 
-# 10. Static script contract: installed copy only, isolated roots, owned-window
+# 11. Static script contract: installed copy only, isolated roots, owned-window
 # capture, no activation.
 grep -q 'attach -readonly -nobrowse' "$script" || fail "script does not mount the DMG read-only"
 grep -q 'CFFIXED_USER_HOME' "$script" || fail "script does not isolate CoreFoundation preferences"
@@ -404,6 +447,23 @@ grep -q 'layer == 0' "$window_helper" || fail "window helper does not require a 
 if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
   xcrun swiftc -typecheck "$window_helper" || fail "window helper does not type-check"
 fi
+foreground_helper="$repo_root/scripts/release/macos-window-foreground.swift"
+[ -f "$foreground_helper" ] || fail "missing the foreground/main-window helper"
+grep -q 'frontmostApplication' "$foreground_helper" || fail "foreground helper does not prove the frontmost application"
+grep -q 'isActive' "$foreground_helper" || fail "foreground helper does not prove the active application"
+grep -q 'optionOnScreenOnly' "$foreground_helper" || fail "foreground helper does not require on-screen windows"
+grep -q 'layer == 0' "$foreground_helper" || fail "foreground helper does not require a normal window layer"
+grep -q 'foreground=true' "$foreground_helper" || fail "foreground helper does not print the proof token"
+if grep -q 'AXUIElement\|CGEvent' "$foreground_helper"; then
+  fail "foreground helper uses accessibility or global event injection"
+fi
+if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
+  xcrun swiftc -typecheck "$foreground_helper" || fail "foreground helper does not type-check"
+fi
+grep -q 'prove_foreground_window' "$script" || fail "script does not prove the foreground main window"
+grep -q 'prove_sandbox_denies_all_loopback' "$script" || fail "script does not prove the regular-deny sandbox control"
+grep -q -- '--mode test-endpoint is disabled' "$script" ||
+  fail "script does not fail closed for the disabled interaction trial"
 if grep -q 'target/debug/alloto-desktop\|target/release/alloto-desktop' "$script"; then
   fail "script refers to a build-tree app binary"
 fi

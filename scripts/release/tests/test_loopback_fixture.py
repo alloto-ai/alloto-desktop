@@ -3,7 +3,8 @@
 
 Nothing here launches the app, mounts a DMG, opens a window, or touches a real
 credential. The fixture binds 127.0.0.1 on an ephemeral test-chosen port, and
-the checks prove it records booleans only and never echoes the synthetic key.
+the checks prove it records allowlisted booleans/counts only, counts malformed
+and non-GET attempts, and never echoes the synthetic key or raw headers.
 """
 
 from __future__ import annotations
@@ -47,6 +48,17 @@ def read_log(path: Path) -> dict[str, str]:
     )
 
 
+def wait_for_log(path: Path, **expected: str) -> dict[str, str]:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if path.exists():
+            record = read_log(path)
+            if all(record.get(key) == value for key, value in expected.items()):
+                return record
+        time.sleep(0.02)
+    raise AssertionError(f"log did not reach {expected}: {read_log(path) if path.exists() else None}")
+
+
 class LoopbackFixtureTests(unittest.TestCase):
     def start(self, port: int, log: Path) -> subprocess.Popen[bytes]:
         process = subprocess.Popen(
@@ -55,16 +67,8 @@ class LoopbackFixtureTests(unittest.TestCase):
             stderr=subprocess.PIPE,
         )
         self.addCleanup(self.stop, process)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            if log.exists() and read_log(log).get("listening") == "true":
-                return process
-            if process.poll() is not None:
-                raise AssertionError(
-                    f"fixture exited early: {process.stderr.read().decode(errors='replace')}"
-                )
-            time.sleep(0.05)
-        raise AssertionError("fixture did not record listening=true")
+        wait_for_log(log, listening="true", attempts="0", requests="0")
+        return process
 
     @staticmethod
     def stop(process: subprocess.Popen[bytes]) -> None:
@@ -84,19 +88,20 @@ class LoopbackFixtureTests(unittest.TestCase):
         port: int,
         path: str = "/v1/models",
         authorization: str | None = None,
+        method: str = "GET",
     ) -> tuple[int, bytes]:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
             headers = {"Connection": "close"}
             if authorization is not None:
                 headers["Authorization"] = authorization
-            connection.request("GET", path, headers=headers)
+            connection.request(method, path, headers=headers)
             response = connection.getresponse()
             return response.status, response.read()
         finally:
             connection.close()
 
-    def test_one_matching_get_is_recorded_with_booleans_only(self) -> None:
+    def test_one_matching_get_is_recorded_with_booleans_and_counts_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "fixture.log"
             port = free_port()
@@ -105,15 +110,17 @@ class LoopbackFixtureTests(unittest.TestCase):
             status, body = self.request(port, authorization=expected)
             self.assertEqual(status, 200)
             self.assertEqual(body, FIXTURE_MODULE.MODELS)
-            record = read_log(log)
-            self.assertEqual(record["requests"], "1")
-            self.assertEqual(record["method"], "GET")
-            self.assertEqual(record["path"], "/v1/models")
-            self.assertEqual(record["host"], f"127.0.0.1:{port}")
+            record = wait_for_log(log, attempts="1", requests="1")
+            self.assertEqual(record["malformed"], "false")
+            self.assertEqual(record["method_get"], "true")
+            self.assertEqual(record["path_models"], "true")
             self.assertEqual(record["host_matches"], "true")
             self.assertEqual(record["authorization_matches"], "true")
-            self.assertNotIn(FIXTURE_MODULE.EXPECTED_KEY, log.read_text(encoding="utf-8"))
-            self.assertNotIn("Bearer ", log.read_text(encoding="utf-8"))
+            text = log.read_text(encoding="utf-8")
+            self.assertNotIn(FIXTURE_MODULE.EXPECTED_KEY, text)
+            self.assertNotIn("Bearer ", text)
+            self.assertNotIn("127.0.0.1", text)
+            self.assertNotIn("/v1/models", text)
 
     def test_a_second_request_is_counted_but_never_rewrites_the_first_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,9 +130,23 @@ class LoopbackFixtureTests(unittest.TestCase):
             expected = f"Bearer {FIXTURE_MODULE.EXPECTED_KEY}"
             self.assertEqual(self.request(port, authorization=expected)[0], 200)
             self.assertEqual(self.request(port, authorization=expected)[0], 200)
+            record = wait_for_log(log, attempts="2", requests="2")
+            self.assertEqual(record["path_models"], "true")
+            self.assertEqual(record["authorization_matches"], "true")
+
+    def test_final_counts_remain_after_the_fixture_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "fixture.log"
+            port = free_port()
+            process = self.start(port, log)
+            expected = f"Bearer {FIXTURE_MODULE.EXPECTED_KEY}"
+            self.assertEqual(self.request(port, authorization=expected)[0], 200)
+            wait_for_log(log, attempts="1", requests="1")
+            self.stop(process)
             record = read_log(log)
-            self.assertEqual(record["requests"], "2")
-            self.assertEqual(record["path"], "/v1/models")
+            self.assertEqual(record["attempts"], "1")
+            self.assertEqual(record["requests"], "1")
+            self.assertEqual(record["malformed"], "false")
             self.assertEqual(record["authorization_matches"], "true")
 
     def test_a_wrong_bearer_fails_the_boolean_without_recording_it(self) -> None:
@@ -135,12 +156,12 @@ class LoopbackFixtureTests(unittest.TestCase):
             self.start(port, log)
             status, _ = self.request(port, authorization="Bearer not-the-fixture-key")
             self.assertEqual(status, 200, "the fixture proves the mismatch, it does not gate the app")
-            record = read_log(log)
-            self.assertEqual(record["requests"], "1")
+            record = wait_for_log(log, attempts="1", requests="1")
             self.assertEqual(record["authorization_matches"], "false")
-            self.assertNotIn("not-the-fixture-key", log.read_text(encoding="utf-8"))
+            text = log.read_text(encoding="utf-8")
+            self.assertNotIn("not-the-fixture-key", text)
 
-    def test_a_wrong_path_is_404_and_recorded(self) -> None:
+    def test_a_wrong_path_is_404_and_records_a_false_boolean(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / "fixture.log"
             port = free_port()
@@ -149,9 +170,38 @@ class LoopbackFixtureTests(unittest.TestCase):
             status, body = self.request(port, path="/v1/other", authorization=expected)
             self.assertEqual(status, 404)
             self.assertEqual(body, b"")
-            record = read_log(log)
-            self.assertEqual(record["path"], "/v1/other")
-            self.assertEqual(record["requests"], "1")
+            record = wait_for_log(log, attempts="1", requests="1")
+            self.assertEqual(record["path_models"], "false")
+            self.assertNotIn("/v1/other", log.read_text(encoding="utf-8"))
+
+    def test_a_non_get_is_counted_and_fails_the_method_boolean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "fixture.log"
+            port = free_port()
+            self.start(port, log)
+            expected = f"Bearer {FIXTURE_MODULE.EXPECTED_KEY}"
+            status, _ = self.request(port, authorization=expected, method="POST")
+            self.assertEqual(status, 405)
+            record = wait_for_log(log, attempts="1", requests="1")
+            self.assertEqual(record["method_get"], "false")
+
+    def test_a_malformed_request_is_counted_as_an_attempt_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "fixture.log"
+            port = free_port()
+            self.start(port, log)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(b"THIS IS NOT A VALID REQUEST\r\n\r\n")
+                try:
+                    sock.recv(1024)
+                except OSError:
+                    pass
+            record = wait_for_log(log, attempts="1")
+            self.assertEqual(record["requests"], "0")
+            self.assertEqual(record["malformed"], "true")
+            self.assertEqual(record["method_get"], "false")
+            self.assertEqual(record["path_models"], "false")
+            self.assertEqual(record["authorization_matches"], "false")
 
 
 if __name__ == "__main__":
