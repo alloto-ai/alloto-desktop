@@ -829,6 +829,31 @@ impl Copy {
         )
     }
 
+    /// Shown when a settings switch has no durable store. An in-memory value
+    /// must never be painted as a saved preference.
+    pub fn settings_preferences_unavailable(self) -> &'static str {
+        self.text(
+            "这个版本还不能保存设置偏好，开关已停用，不会写入任何存储。",
+            "This build cannot save settings preferences yet; the switches are disabled and nothing is stored.",
+        )
+    }
+
+    /// Shown when reading or writing the saved switches failed.
+    pub fn settings_preferences_failed(self) -> &'static str {
+        self.text(
+            "偏好没有保存，开关保持原状。",
+            "The preference was not saved; the switches are unchanged.",
+        )
+    }
+
+    /// Shown after a manual sync fails. The last successful time is retained.
+    pub fn settings_sync_failed(self) -> &'static str {
+        self.text(
+            "同步失败，上次成功时间保持不变。",
+            "Sync failed; the last successful time is unchanged.",
+        )
+    }
+
     pub fn result_status(self, status: super::contract::OutcomeStatus) -> &'static str {
         use super::contract::OutcomeStatus;
         match status {
