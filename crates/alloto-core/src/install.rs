@@ -3,8 +3,7 @@
 //! Supported evidence, by platform:
 //!
 //! * Windows: uninstall registry `DisplayName` values, `PATH` command shims,
-//!   VS Code family extension directories, and every registered WSL2
-//!   distribution.
+//!   VS Code family extension directories, and WSL2 registration status.
 //! * macOS: application bundles directly inside `/Applications` and
 //!   `~/Applications`, `PATH` command shims, and VS Code family extension
 //!   directories.
@@ -12,19 +11,14 @@
 //!   Native desktop bundles are not detected on Linux.
 //!
 //! Every location is fixed by this module; nothing is accepted from the
-//! request. Directory entries are inspected one level deep with `lstat`
-//! semantics: symlinked directories and Windows reparse points are never
-//! traversed, and `PATH` directories are accepted only after they resolve
-//! inside a proven local root whose path components below that root are real
-//! directories. On Windows a drive is trusted only when the system reports a
-//! local drive type, so mapped and remote drives are never probed.
+//! request. Locality is checked before looking up paths. Directory traversal
+//! starts at the volume root and opens one ordinary directory at a time,
+//! without following links or Windows reparse points.
 //!
 //! A command is evidence only when it is a regular executable file, or a
-//! launcher link whose resolved target is a regular executable file inside a
-//! proven local root. Stale links and non-executable files are not evidence.
-//! WSL2 command evidence is limited to regular files because a Linux link
-//! target cannot be verified through the mount; that conservative fallback is
-//! documented in [`linux_evidence`].
+//! Unix launcher link whose target can be checked without following directory
+//! links or leaving a trusted root. Native WSL2 filesystem scans are deferred:
+//! accessing a WSL share can start a stopped distribution.
 //!
 //! No client is started, no client configuration or credential is read, and
 //! nothing is written or sent to a server. The JSON report contains client ids
@@ -37,12 +31,15 @@
 //! one unreadable distribution omits only its own rows and keeps the healthy
 //! scopes.
 
-use std::fs;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::CLIENTS;
+
+mod local_fs;
+use local_fs::Directory;
 
 /// Version of the JSON report envelope. Matches the D1 `status` contract.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -190,27 +187,15 @@ pub struct LocalHost {
     pub path_dirs: Vec<PathBuf>,
     /// Directories whose real child directories are extension evidence.
     pub extension_roots: Vec<PathBuf>,
-    /// A `PATH` directory is used only when it resolves inside one of these
-    /// proven local roots. A launcher link target must resolve inside one of
-    /// them too (or on a proven local Windows drive).
+    /// On Unix, evidence directories must lie under one of these roots before
+    /// any lookup. A launcher link must stay within its own trusted root.
     pub trusted_roots: Vec<PathBuf>,
 }
 
-/// A proven local root in both the form it was written and its resolved form.
-struct TrustedAnchor {
-    raw: PathBuf,
-    canonical: PathBuf,
-}
-
 impl LocalHost {
-    /// Build the host from the process environment. Only the home directory is
-    /// canonicalized here; install locations are inspected when the host is
-    /// queried.
+    /// Build the host from the process environment without probing any paths.
     pub fn from_environment(platform: Platform) -> Self {
-        let raw_home = home_directory();
-        let home = raw_home
-            .as_ref()
-            .map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.clone()));
+        let home = home_directory();
         let path_dirs = std::env::var_os("PATH")
             .map(|path| std::env::split_paths(&path).collect())
             .unwrap_or_default();
@@ -237,13 +222,8 @@ impl LocalHost {
         }
 
         let mut trusted_roots = Vec::new();
-        if let Some(raw_home) = &raw_home {
-            trusted_roots.push(raw_home.clone());
-        }
-        if let Some(home) = &home
-            && raw_home.as_ref() != Some(home)
-        {
-            trusted_roots.push(home.clone());
+        if let Some(home) = home {
+            trusted_roots.push(home);
         }
         #[cfg(not(windows))]
         for prefix in [
@@ -279,24 +259,21 @@ impl LocalHost {
             let Some(root) = self.checked_directory(root)? else {
                 continue;
             };
-            bundles.extend(real_dir_names(&root)?);
+            bundles.extend(root.real_dir_names()?);
         }
         Ok(bundles)
     }
 
     fn command_names(&self) -> Result<Vec<String>, EvidenceError> {
         let mut executables = Vec::new();
-        for directory in &self.path_dirs {
-            // The directory itself must resolve inside a proven local root and
-            // every component below that root must be a real directory, so a
-            // child is never probed through a link or a reparse point.
-            let Some(directory) = self.checked_directory(directory)? else {
+        for path in &self.path_dirs {
+            let Some(directory) = self.checked_directory(path)? else {
                 continue;
             };
             executables.extend(commands_in_dir(
                 &directory,
                 self.executable_kind(),
-                &|target| self.target_is_trusted(target),
+                self.trusted_root(path),
             )?);
         }
         Ok(executables)
@@ -308,114 +285,25 @@ impl LocalHost {
             let Some(root) = self.checked_directory(root)? else {
                 continue;
             };
-            extensions.extend(real_dir_names(&root)?);
+            extensions.extend(root.real_dir_names()?);
         }
         Ok(extensions)
     }
 
-    fn checked_directory(&self, directory: &Path) -> Result<Option<PathBuf>, EvidenceError> {
-        let canonical = match fs::canonicalize(directory) {
-            Ok(canonical) => canonical,
-            // A `PATH` entry that does not exist, or that cannot be resolved,
-            // is not evidence of anything.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        };
-        if !canonical.is_dir() {
+    fn checked_directory(&self, directory: &Path) -> Result<Option<Directory>, EvidenceError> {
+        #[cfg(unix)]
+        if self.trusted_root(directory).is_none() {
             return Ok(None);
         }
-        let Some(anchor) = self.anchor_for(directory, &canonical) else {
-            // No proven local root covers this directory: do not probe it.
-            return Ok(None);
-        };
-
-        if let Ok(relative) = directory.strip_prefix(&anchor.raw) {
-            // Walk the directory as written and reject the first component
-            // whose resolved form differs from the anchor-relative path. That
-            // is a link or reparse point below the proven root, even when it
-            // resolves back inside the root.
-            let mut raw_prefix = anchor.raw.clone();
-            let mut expected_prefix = anchor.canonical.clone();
-            for component in relative.components() {
-                raw_prefix.push(component.as_os_str());
-                expected_prefix.push(component.as_os_str());
-
-                let canonical_prefix = match fs::canonicalize(&raw_prefix) {
-                    Ok(canonical_prefix) => canonical_prefix,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(EvidenceError::from_io(&error)),
-                };
-                if canonical_prefix != expected_prefix {
-                    return Ok(None);
-                }
-                let metadata = match fs::symlink_metadata(&raw_prefix) {
-                    Ok(metadata) => metadata,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(EvidenceError::from_io(&error)),
-                };
-                if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
-                    return Ok(None);
-                }
-            }
-            if canonical == expected_prefix {
-                return Ok(Some(canonical));
-            }
-            Ok(None)
-        } else if directory == canonical {
-            // Fully resolved already: there is no link component to follow.
-            Ok(Some(canonical))
-        } else {
-            // Cannot place the link components relative to the proven root:
-            // strict fallback, do not probe.
-            Ok(None)
-        }
+        Directory::open(directory)
     }
 
-    fn anchor_for(&self, directory: &Path, canonical: &Path) -> Option<TrustedAnchor> {
-        #[cfg(not(windows))]
-        let _ = directory;
-        let mut best: Option<TrustedAnchor> = None;
-        for root in &self.trusted_roots {
-            let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            if canonical.starts_with(&canonical_root)
-                && best.as_ref().is_none_or(|best| {
-                    canonical_root.as_os_str().len() > best.canonical.as_os_str().len()
-                })
-            {
-                best = Some(TrustedAnchor {
-                    raw: root.clone(),
-                    canonical: canonical_root,
-                });
-            }
-        }
-        #[cfg(windows)]
-        if best.is_none()
-            && is_local_windows_path(canonical)
-            && let Some(raw) = raw_volume_root(directory)
-        {
-            let canonical_root = fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
-            if canonical.starts_with(&canonical_root) {
-                best = Some(TrustedAnchor {
-                    raw,
-                    canonical: canonical_root,
-                });
-            }
-        }
-        best
-    }
-
-    fn target_is_trusted(&self, canonical: &Path) -> bool {
-        if self.trusted_roots.iter().any(|root| {
-            let root = fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-            canonical.starts_with(root)
-        }) {
-            return true;
-        }
-        is_local_windows_path(canonical)
+    fn trusted_root(&self, path: &Path) -> Option<&Path> {
+        self.trusted_roots
+            .iter()
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .map(PathBuf::as_path)
     }
 }
 
@@ -481,43 +369,10 @@ impl InstallHost for NativeHost {
             if self.platform != Platform::Windows {
                 return Ok(Vec::new());
             }
-            let mut distributions = Vec::new();
-            for registration in windows::wsl_registrations()? {
-                match registration {
-                    WslRegistration::Wsl2(name) => {
-                        if !valid_distribution_name(&name) {
-                            // The name is not safe to use as a path component
-                            // or scope label; keep the distribution
-                            // undetermined instead of dropping it silently.
-                            distributions.push(WslDistribution {
-                                name: None,
-                                evidence: Err(EvidenceError::Unavailable),
-                            });
-                            continue;
-                        }
-                        let evidence = match wsl_filesystem_root(&name) {
-                            Ok(root) => linux_evidence(&root).map(
-                                |(path_executables, extension_directories)| WslEvidence {
-                                    path_executables,
-                                    extension_directories,
-                                },
-                            ),
-                            Err(error) => Err(error),
-                        };
-                        distributions.push(WslDistribution {
-                            name: Some(name),
-                            evidence,
-                        });
-                    }
-                    WslRegistration::Undetermined { name, error } => {
-                        distributions.push(WslDistribution {
-                            name: name.filter(|name| valid_distribution_name(name)),
-                            evidence: Err(error),
-                        });
-                    }
-                }
-            }
-            Ok(distributions)
+            Ok(windows::wsl_registrations()?
+                .into_iter()
+                .map(undetermined_wsl_evidence)
+                .collect())
         }
         #[cfg(not(windows))]
         {
@@ -1027,38 +882,6 @@ fn extension_matches(directory: &str, extension_id: &str) -> bool {
         && directory.len() > extension_id.len() + 1
 }
 
-fn real_dir_names(root: &Path) -> Result<Vec<String>, EvidenceError> {
-    match fs::symlink_metadata(root) {
-        Ok(metadata) => {
-            // The root itself must be a real directory. A symlinked root could
-            // point at another volume, so it is not followed.
-            if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
-                return Ok(Vec::new());
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(EvidenceError::from_io(&error)),
-    }
-
-    let entries = fs::read_dir(root).map_err(|error| EvidenceError::from_io(&error))?;
-    let mut names = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|error| EvidenceError::from_io(&error))?;
-        let metadata = match fs::symlink_metadata(entry.path()) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        };
-        if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str() {
-            names.push(name.to_owned());
-        }
-    }
-    Ok(names)
-}
-
 /// How a command file must look to count as executable evidence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExecutableKind {
@@ -1067,102 +890,27 @@ enum ExecutableKind {
     UnixMode,
     /// Native Windows: a file with an executable suffix.
     WindowsSuffix,
-    /// Inside a WSL2 filesystem: a regular file only. A Linux link target
-    /// cannot be verified through the mount, so links are a conservative
-    /// non-evidence fallback.
+    /// In the local Linux-filesystem walker, never follow launcher links.
     LinuxName,
 }
 
 fn commands_in_dir(
-    directory: &Path,
+    directory: &Directory,
     kind: ExecutableKind,
-    target_is_trusted: &dyn Fn(&Path) -> bool,
+    trusted_root: Option<&Path>,
 ) -> Result<Vec<String>, EvidenceError> {
     let mut names = Vec::new();
     for command in COMMAND_NAMES {
         for candidate in command_candidates(command) {
-            let path = directory.join(&candidate);
-            match command_evidence(&path, &candidate, kind, target_is_trusted) {
-                Ok(true) => names.push(candidate),
-                Ok(false) => {}
-                Err(error) => return Err(error),
+            if kind == ExecutableKind::WindowsSuffix && !has_executable_suffix(&candidate) {
+                continue;
+            }
+            if directory.command(OsStr::new(&candidate), kind, trusted_root)? {
+                names.push(candidate);
             }
         }
     }
     Ok(names)
-}
-
-fn command_evidence(
-    path: &Path,
-    candidate: &str,
-    kind: ExecutableKind,
-    target_is_trusted: &dyn Fn(&Path) -> bool,
-) -> Result<bool, EvidenceError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(EvidenceError::from_io(&error)),
-    };
-    if metadata.file_type().is_symlink() {
-        if kind == ExecutableKind::LinuxName {
-            // The Linux target cannot be verified through the WSL mount.
-            return Ok(false);
-        }
-        // Resolve an ordinary launcher link once and verify the target: a
-        // stale link, a non-executable target or a target outside a proven
-        // local root is not evidence.
-        let target = match fs::canonicalize(path) {
-            Ok(target) => target,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        };
-        let target_metadata = match fs::metadata(&target) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        };
-        if !target_metadata.is_file() || !is_executable(&target_metadata, candidate, kind) {
-            return Ok(false);
-        }
-        return Ok(target_is_trusted(&target));
-    }
-    if !metadata.is_file() || is_reparse_point(&metadata) {
-        return Ok(false);
-    }
-    Ok(is_executable(&metadata, candidate, kind))
-}
-
-fn is_executable(metadata: &fs::Metadata, candidate: &str, kind: ExecutableKind) -> bool {
-    match kind {
-        ExecutableKind::WindowsSuffix => has_executable_suffix(candidate),
-        ExecutableKind::UnixMode => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = metadata;
-                false
-            }
-        }
-        ExecutableKind::LinuxName => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                metadata.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                // Linux mode bits are not exposed through the WSL mount.
-                let _ = metadata;
-                true
-            }
-        }
-    }
 }
 
 fn has_executable_suffix(candidate: &str) -> bool {
@@ -1183,60 +931,31 @@ fn command_candidates(command: &str) -> Vec<String> {
     candidates
 }
 
-/// True when `directory` is a real directory and every component between it and
-/// `anchor` is also a real directory, never a link or reparse point.
-fn real_directory_below(anchor: &Path, directory: &Path) -> Result<bool, EvidenceError> {
-    let mut current = directory;
-    loop {
-        let metadata = match fs::symlink_metadata(current) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        };
-        if !metadata.file_type().is_dir() || is_reparse_point(&metadata) {
-            return Ok(false);
-        }
-        if current == anchor {
-            return Ok(true);
-        }
-        match current.parent() {
-            Some(parent) if parent != current => current = parent,
-            _ => return Ok(false),
-        }
-    }
-}
-
-/// Install evidence inside one mounted Linux filesystem, shaped like a WSL2
-/// distribution. Only fixed directories and one level of `/home` entries are
-/// inspected; every probed directory must be a real directory below `root`.
+/// Install evidence in a local directory shaped like a WSL2 filesystem.
+/// Only fixed directories and one level of `/home` entries are inspected;
+/// UNC roots are not accepted and this never starts a distribution.
 ///
-/// Command evidence is limited to regular files named exactly after the fixed
-/// command. Ordinary Linux launcher links cannot be resolved and verified
-/// through the WSL mount without executing them, so they are deliberately not
-/// evidence (the strict fallback for missing safe support).
-///
-/// This is public so the WSL2 host facts and the isolated tests share exactly
-/// one walker.
+/// Command evidence is limited to regular files; launcher links are skipped.
 pub fn linux_evidence(root: &Path) -> Result<(Vec<String>, Vec<String>), EvidenceError> {
+    let root = Directory::open(root)?.ok_or(EvidenceError::Unavailable)?;
     let mut executables = Vec::new();
     let mut extensions = Vec::new();
-    let target_is_trusted = |target: &Path| target.starts_with(root);
 
-    let home_root = root.join("home");
     let mut homes = Vec::new();
-    for name in real_dir_names(&home_root)? {
-        homes.push(home_root.join(name));
+    if let Some(home_root) = root.below("home")? {
+        for name in home_root.real_dir_names()? {
+            homes.extend(home_root.below(&name)?);
+        }
     }
-    homes.push(root.join("root"));
+    homes.extend(root.below("root")?);
 
     for home in &homes {
         for bin in [".local/bin", ".npm-global/bin", ".bun/bin"] {
-            let directory = home.join(bin);
-            if real_directory_below(root, &directory)? {
+            if let Some(directory) = home.below(bin)? {
                 executables.extend(commands_in_dir(
                     &directory,
                     ExecutableKind::LinuxName,
-                    &target_is_trusted,
+                    None,
                 )?);
             }
         }
@@ -1245,19 +964,17 @@ pub fn linux_evidence(root: &Path) -> Result<(Vec<String>, Vec<String>), Evidenc
             ".vscode-server/extensions",
             ".cursor/extensions",
         ] {
-            let directory = home.join(extensions_dir);
-            if real_directory_below(root, &directory)? {
-                extensions.extend(real_dir_names(&directory)?);
+            if let Some(directory) = home.below(extensions_dir)? {
+                extensions.extend(directory.real_dir_names()?);
             }
         }
     }
     for bin in ["usr/local/bin", "usr/bin"] {
-        let directory = root.join(bin);
-        if real_directory_below(root, &directory)? {
+        if let Some(directory) = root.below(bin)? {
             executables.extend(commands_in_dir(
                 &directory,
                 ExecutableKind::LinuxName,
-                &target_is_trusted,
+                None,
             )?);
         }
     }
@@ -1294,98 +1011,6 @@ pub fn valid_distribution_name(name: &str) -> bool {
         })
 }
 
-/// The WSL2 filesystem for a distribution. A registered distribution whose
-/// filesystem cannot be located is undetermined, not absent, and an access or
-/// mount error keeps its own cause.
-#[cfg(windows)]
-fn wsl_filesystem_root(distribution: &str) -> Result<PathBuf, EvidenceError> {
-    for base in [r"\\wsl.localhost", r"\\wsl$"] {
-        let candidate = PathBuf::from(format!("{base}\\{distribution}"));
-        match fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_dir() => return Ok(candidate),
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(EvidenceError::from_io(&error)),
-        }
-    }
-    // Registered as WSL2 but not mountable: unknown, not "not installed".
-    Err(EvidenceError::Unavailable)
-}
-
-#[cfg(windows)]
-fn is_reparse_point(metadata: &fs::Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt;
-
-    /// `FILE_ATTRIBUTE_REPARSE_POINT`.
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-#[cfg(not(windows))]
-fn is_reparse_point(_metadata: &fs::Metadata) -> bool {
-    false
-}
-
-/// Trusted-root check for `PATH` directories and launcher targets after
-/// canonicalization on Windows: a proven local drive path is fine, a UNC,
-/// device or mapped/remote drive path is not.
-#[cfg(windows)]
-fn is_local_windows_path(path: &Path) -> bool {
-    use std::path::{Component, Prefix};
-
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
-    };
-    match prefix.kind() {
-        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => drive_is_local(letter),
-        _ => false,
-    }
-}
-
-/// Conservative drive check. `GetDriveTypeW` is declared directly so this
-/// stays a small, self-contained Win32 call with no new crate feature. A local
-/// fixed, removable or RAM disk is trusted; mapped/remote (`DRIVE_REMOTE`),
-/// unknown and rootless drives are not. If the type cannot be determined the
-/// directory is simply not probed.
-#[cfg(windows)]
-fn drive_is_local(letter: u8) -> bool {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDriveTypeW(root_path_name: *const u16) -> u32;
-    }
-
-    const DRIVE_REMOVABLE: u32 = 2;
-    const DRIVE_FIXED: u32 = 3;
-    const DRIVE_RAMDISK: u32 = 6;
-
-    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
-    let kind = unsafe { GetDriveTypeW(root.as_ptr()) };
-    matches!(kind, DRIVE_REMOVABLE | DRIVE_FIXED | DRIVE_RAMDISK)
-}
-
-/// The volume root for a proven local Windows path, used as the anchor for the
-/// no-follow component check.
-#[cfg(windows)]
-fn raw_volume_root(path: &Path) -> Option<PathBuf> {
-    use std::path::{Component, Prefix};
-
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::Disk(letter) => Some(PathBuf::from(format!("{}:\\", char::from(letter)))),
-            Prefix::VerbatimDisk(letter) => {
-                Some(PathBuf::from(format!(r"\\?\{}:\", char::from(letter))))
-            }
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[cfg(not(windows))]
-fn is_local_windows_path(_path: &Path) -> bool {
-    false
-}
-
 /// One registered WSL distribution after the `Version` filter.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1398,6 +1023,20 @@ enum WslRegistration {
         name: Option<String>,
         error: EvidenceError,
     },
+}
+
+#[cfg(any(windows, test))]
+fn undetermined_wsl_evidence(registration: WslRegistration) -> WslDistribution {
+    // ponytail: a running-state snapshot wouldn't keep a distro running until
+    // a share open. Defer until there is a filesystem API that can't start it.
+    let (name, error) = match registration {
+        WslRegistration::Wsl2(name) => (Some(name), EvidenceError::Unavailable),
+        WslRegistration::Undetermined { name, error } => (name, error),
+    };
+    WslDistribution {
+        name: name.filter(|name| valid_distribution_name(name)),
+        evidence: Err(error),
+    }
 }
 
 /// Classify one `Lxss` registry entry. Only version 2 is WSL2; version 1 and
@@ -2221,17 +1860,22 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
-    fn windows_locality_rejects_unc_and_accepts_a_local_drive() {
-        assert!(!is_local_windows_path(Path::new(r"\\server\share\bin")));
-        assert!(!is_local_windows_path(Path::new(
-            r"\\?\UNC\server\share\bin"
-        )));
-        assert!(is_local_windows_path(Path::new(r"C:\Windows")));
+    fn native_wsl_registration_without_safe_filesystem_access_is_undetermined() {
         assert_eq!(
-            raw_volume_root(Path::new(r"C:\Windows")),
-            Some(PathBuf::from(r"C:\"))
+            undetermined_wsl_evidence(WslRegistration::Wsl2("Ubuntu".to_owned())),
+            WslDistribution {
+                name: Some("Ubuntu".to_owned()),
+                evidence: Err(EvidenceError::Unavailable),
+            },
+        );
+        assert_eq!(
+            undetermined_wsl_evidence(WslRegistration::Undetermined {
+                name: Some("Debian".to_owned()),
+                error: EvidenceError::PermissionDenied,
+            })
+            .evidence,
+            Err(EvidenceError::PermissionDenied),
         );
     }
 

@@ -11,6 +11,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(unix)]
+use alloto_core::install::{EvidenceError, InstallHost};
 use alloto_core::install::{
     LocalHost, Platform, Report, SCOPE_NATIVE, linux_evidence, status_with,
 };
@@ -30,6 +32,10 @@ impl TempTree {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("home")).expect("create fixture home");
         fs::create_dir_all(root.join("Applications")).expect("create fixture Applications");
+        // Some system temp paths are themselves aliases (for example /var on
+        // macOS). Only the test harness resolves its privately created root.
+        #[cfg(unix)]
+        let root = fs::canonicalize(root).expect("resolve fixture path");
         Self { root }
     }
 
@@ -160,6 +166,22 @@ fn path_directory_outside_trusted_roots_is_ignored() {
 
 #[cfg(unix)]
 #[test]
+fn trusted_root_must_itself_be_an_ordinary_directory() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("root-alias");
+    tree.command("home/tools/bin", "codex");
+    let alias = tree.root.join("home/tools-alias");
+    symlink(tree.root.join("home/tools"), &alias).expect("create fixture alias");
+    let mut host = host(&tree, Platform::MacOs);
+    host.path_dirs = vec![alias.join("bin")];
+    host.trusted_roots = vec![alias];
+
+    assert!(host.path_executables().expect("local evidence").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
 fn symlinked_command_directory_inside_the_trusted_root_is_not_followed() {
     use std::os::unix::fs::symlink;
 
@@ -200,10 +222,26 @@ fn ordinary_local_launcher_link_is_evidence() {
     tree.command("home/tools", "claude");
     let link = tree.root.join("home/.local/bin/claude");
     fs::create_dir_all(link.parent().expect("parent")).expect("create parent");
-    symlink(tree.root.join("home/tools/claude"), &link).expect("create command symlink");
+    symlink("../../tools/claude", &link).expect("create command symlink");
 
     let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
     assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(true));
+}
+
+#[cfg(unix)]
+#[test]
+fn launcher_target_with_a_directory_alias_is_ignored() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("launcher-dir-alias");
+    tree.command("home/tools", "claude");
+    let bin = tree.dir("home/.local/bin");
+    symlink("tools", tree.root.join("home/tools-alias")).expect("create fixture alias");
+    symlink("../../tools-alias/claude", bin.join("claude")).expect("create launcher link");
+
+    let report = status_with(Platform::MacOs, &host(&tree, Platform::MacOs));
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(false));
+    assert_eq!(report.exit_code(), 0);
 }
 
 #[cfg(unix)]
@@ -363,6 +401,30 @@ fn local_windows_drive_directory_outside_trusted_roots_is_probed() {
     assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(true));
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_directory_reparse_point_is_not_traversed() {
+    use std::os::windows::fs::symlink_dir;
+
+    let tree = TempTree::new("windows-reparse");
+    tree.command("home/target/bin", "codex");
+    tree.command("home/ordinary/bin", "claude");
+    let alias = tree.root.join("home/alias");
+    if let Err(error) = symlink_dir(tree.root.join("home/target"), &alias) {
+        if error.raw_os_error() == Some(1314) {
+            eprintln!("skipping reparse fixture: Windows symlink privilege is unavailable");
+            return;
+        }
+        panic!("create directory link: {error}");
+    }
+    let mut host = host(&tree, Platform::Windows);
+    host.path_dirs = vec![alias.join("bin"), tree.root.join("home/ordinary/bin")];
+
+    let report = status_with(Platform::Windows, &host);
+    assert_eq!(installed(&report, "codex", SCOPE_NATIVE), Some(false));
+    assert_eq!(installed(&report, "claude-code", SCOPE_NATIVE), Some(true));
+}
+
 #[cfg(unix)]
 #[test]
 fn wsl_launcher_links_are_not_evidence() {
@@ -381,6 +443,27 @@ fn wsl_launcher_links_are_not_evidence() {
     let (commands, _) = linux_evidence(&tree.root.join("distro")).expect("evidence");
     // A Linux link target cannot be verified through the WSL mount.
     assert!(!commands.iter().any(|name| name == "claude"));
+}
+
+#[cfg(unix)]
+#[test]
+fn linux_evidence_requires_a_real_root_and_ignores_directory_aliases_below_it() {
+    use std::os::unix::fs::symlink;
+
+    let tree = TempTree::new("linux-dir-aliases");
+    tree.linux_command("distro/usr/bin", "codex");
+    tree.linux_command("distro/fixture/.local/bin", "claude");
+    tree.dir("distro/fixture/.vscode/extensions/rooveterinaryinc.roo-cline-3.0.0");
+    symlink("fixture", tree.root.join("distro/home")).expect("create fixture home alias");
+    symlink("distro", tree.root.join("distro-alias")).expect("create fixture root alias");
+
+    assert_eq!(
+        linux_evidence(&tree.root.join("distro-alias")),
+        Err(EvidenceError::Unavailable),
+    );
+    let (commands, extensions) = linux_evidence(&tree.root.join("distro")).expect("evidence");
+    assert_eq!(commands, ["codex"]);
+    assert!(extensions.is_empty());
 }
 
 #[cfg(unix)]
