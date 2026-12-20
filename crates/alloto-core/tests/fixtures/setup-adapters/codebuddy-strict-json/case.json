@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "codebuddy",
+  "label": "CodeBuddy comment makes models.json invalid strict JSON",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "failure",
+  "expected_absent": [],
+  "failure": {
+    "kind": "strict_json_required",
+    "line": 2,
+    "summary": "CodeBuddy parses models.json as strict JSON. A comment invalidates the whole file, so report the file and line, keep the original bytes, and do not write."
+  },
+  "notes": "Synthetic failure sample. The invalid comment sits on line 2. CodeBuddy and WorkBuddy are documented as strict JSON consumers, unlike the JSONC clients; the sample exists so the adapter error path is testable without a real file.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/codebuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/codebuddy-models.json"]
+}
