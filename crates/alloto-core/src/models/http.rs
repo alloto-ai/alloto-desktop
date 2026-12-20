@@ -74,11 +74,35 @@ fn fetch_with_input_limit(key: &ApiKey, endpoint: &Endpoint, limit: u64) -> Resu
     };
     let parsed = parse_models(std::str::from_utf8(&body).map_err(|_| read_failed())?);
     drop(body); // The raw response may itself contain the submitted key.
-    let models = reject_key_echo(parsed?, key)?;
-    if models.is_empty() {
+    let parsed = reject_key_echo(parsed?, key)?;
+    if parsed.is_empty() {
         return Err(Issue::code(ErrorCode::NoModels));
     }
-    Ok(Catalog::new(models, endpoint.clone(), key))
+    let (models, behaviors) = split_parsed(parsed);
+    Ok(Catalog::new_with_behaviors(
+        models,
+        behaviors,
+        endpoint.clone(),
+        key,
+    ))
+}
+
+/// One parsed row plus the optional gateway annotation. The annotation is kept
+/// out of [`Model`] so the public two-field transport type stays unchanged for
+/// the pure profile editor.
+struct ParsedModel {
+    model: Model,
+    behaves_as: Option<String>,
+}
+
+fn split_parsed(parsed: Vec<ParsedModel>) -> (Vec<Model>, Vec<Option<String>>) {
+    let mut models = Vec::with_capacity(parsed.len());
+    let mut behaviors = Vec::with_capacity(parsed.len());
+    for row in parsed {
+        models.push(row.model);
+        behaviors.push(row.behaves_as);
+    }
+    (models, behaviors)
 }
 
 fn request_body(
@@ -239,24 +263,32 @@ fn read_failed() -> Issue {
     )
 }
 
-/// A model id or display name is free-form server data. It must never carry
-/// the exact submitted key into the UI, a report, or a generated client
-/// configuration. The comparison is against the live key only; the error
-/// deliberately contains no response text.
-fn reject_key_echo(mut models: Vec<Model>, key: &ApiKey) -> Result<Vec<Model>, Issue> {
+/// A model id, display name, or `behaves_as` annotation is free-form server
+/// data. It must never carry the exact submitted key into the UI, a report, or
+/// a generated client configuration. The comparison is against the live key
+/// only; the error deliberately contains no response text.
+fn reject_key_echo(mut parsed: Vec<ParsedModel>, key: &ApiKey) -> Result<Vec<ParsedModel>, Issue> {
     let secret = key.expose();
-    let echoed = models.iter().any(|model| {
-        model.id.contains(secret)
-            || model
+    let echoed = parsed.iter().any(|row| {
+        row.model.id.contains(secret)
+            || row
+                .model
                 .name
                 .as_deref()
                 .is_some_and(|name| name.contains(secret))
+            || row
+                .behaves_as
+                .as_deref()
+                .is_some_and(|behaves_as| behaves_as.contains(secret))
     });
     if echoed {
-        for model in &mut models {
-            model.id.zeroize();
-            if let Some(name) = model.name.as_mut() {
+        for row in &mut parsed {
+            row.model.id.zeroize();
+            if let Some(name) = row.model.name.as_mut() {
                 name.zeroize();
+            }
+            if let Some(behaves_as) = row.behaves_as.as_mut() {
+                behaves_as.zeroize();
             }
         }
         return Err(Issue::new(
@@ -264,10 +296,10 @@ fn reject_key_echo(mut models: Vec<Model>, key: &ApiKey) -> Result<Vec<Model>, I
             "The model list response contained credential material.",
         ));
     }
-    Ok(models)
+    Ok(parsed)
 }
 
-fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
+fn parse_models(body: &str) -> Result<Vec<ParsedModel>, Issue> {
     let value: Value = serde_json::from_str(body).map_err(|_| {
         Issue::new(
             ErrorCode::Network,
@@ -287,20 +319,26 @@ fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
         })?;
 
     let mut seen: HashSet<String> = HashSet::new();
-    let mut models = Vec::new();
+    let mut parsed = Vec::new();
     for item in list {
-        let (id, name) = if let Some(id) = item.as_str() {
-            (id.to_owned(), None)
+        let (id, name, behaves_as) = if let Some(id) = item.as_str() {
+            (id.to_owned(), None, None)
         } else {
             let Some(id) = item.get("id").and_then(Value::as_str) else {
                 continue;
             };
             let name = item
-                .get("name")
+                .get("display_name")
                 .and_then(Value::as_str)
-                .or_else(|| item.get("display_name").and_then(Value::as_str))
+                .or_else(|| item.get("name").and_then(Value::as_str))
                 .map(str::to_owned);
-            (id.to_owned(), name)
+            // Retain the raw string only. The inference mapping validates the
+            // target; keeping it here lets credential echo rejection cover it.
+            let behaves_as = item
+                .get("behaves_as")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            (id.to_owned(), name, behaves_as)
         };
         let id = id.trim();
         if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
@@ -310,12 +348,15 @@ fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
         if !seen.insert(id.clone()) {
             continue;
         }
-        models.push(Model {
-            id,
-            name: name.filter(|name| !name.trim().is_empty()),
+        parsed.push(ParsedModel {
+            model: Model {
+                id,
+                name: name.filter(|name| !name.trim().is_empty()),
+            },
+            behaves_as,
         });
     }
-    Ok(models)
+    Ok(parsed)
 }
 
 #[cfg(test)]
@@ -327,7 +368,17 @@ mod tests {
         let openai = parse_models(r#"{"data":[{"id":"a","name":"A"},{"id":"b"}]}"#).unwrap();
         assert_eq!(openai.len(), 2);
         let plain = parse_models(r#"["a","b"]"#).unwrap();
-        assert_eq!(plain[0].id, "a");
+        assert_eq!(plain[0].model.id, "a");
+    }
+
+    #[test]
+    fn display_name_wins_over_name_and_behaves_as_is_retained() {
+        let parsed = parse_models(
+            r#"{"data":[{"id":"a","name":"A","display_name":"Shown","behaves_as":"claude-b"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed[0].model.name.as_deref(), Some("Shown"));
+        assert_eq!(parsed[0].behaves_as.as_deref(), Some("claude-b"));
     }
 
     #[test]
@@ -337,9 +388,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(models.len(), 2);
-        assert_eq!(models[0].id, "a");
-        assert_eq!(models[1].id, "ok");
-        assert_eq!(models[1].name, None);
+        assert_eq!(models[0].model.id, "a");
+        assert_eq!(models[1].model.id, "ok");
+        assert_eq!(models[1].model.name, None);
     }
 }
 
@@ -352,6 +403,10 @@ mod loopback_tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::JoinHandle;
     use std::time::{Duration as StdDuration, Instant};
+
+    use serde_json::json;
+
+    use crate::models::{InferenceModelsUpdate, plan_inference_models};
 
     /// How long to wait for an additional request after the first response.
     const QUIET_WINDOW: StdDuration = StdDuration::from_millis(100);
@@ -401,6 +456,10 @@ mod loopback_tests {
                         assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
                         let lower = text.to_ascii_lowercase();
                         assert!(lower.contains("authorization: bearer sk-test"), "{text}");
+                        assert!(
+                            !lower.contains("anthropic-version"),
+                            "the plain model list must not send anthropic-version: {text}"
+                        );
                         // A client that stops at the payload cap closes early.
                         stream.write_all(&response).ok();
                         stream.flush().ok();
@@ -603,5 +662,87 @@ mod loopback_tests {
             "The model list response contained credential material."
         );
         assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn rejects_a_behaves_as_that_echoes_the_key() {
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"claude-a","behaves_as":"sk-test-model"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn an_old_gateway_without_metadata_publishes_plain_strings() {
+        // Pre-#356 gateways send only `id`/`name`, with no `display_name` or
+        // `behaves_as`. Eligible rows must stay bare strings, never objects.
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"claude-a","name":"Display A"},{"id":"claude-b"}]}"#,
+        ));
+        let catalog = fetch(port).unwrap();
+        handle.join().unwrap();
+
+        let InferenceModelsUpdate::Replace(models) = plan_inference_models(&catalog, None) else {
+            panic!("expected a replacement list");
+        };
+        assert_eq!(models.to_json(), json!(["claude-a", "claude-b"]));
+    }
+
+    #[test]
+    fn gateway_fixture_publishes_only_eligible_claude_rows() {
+        // Mirrors the #356 discovery shape: `display_name` on every row, and
+        // `behaves_as` only on rows that are not already the official model.
+        // The non-prefix alias is a real gateway fixture; it must be parsed but
+        // never published. A canonical Claude id with an explicit annotation
+        // becomes an object carrying the exact display name.
+        let fixture = br#"{"data":[
+            {"id":"alias","object":"model","display_name":"alias"},
+            {"id":"ca1-messages-legacy","display_name":"Served Legacy","owned_by":"alloto-gateway","behaves_as":"claude-opus-5-5"},
+            {"id":"claude-opus-5-5","display_name":"Claude Opus 5.5","owned_by":"alloto-gateway"},
+            {"id":"deepseek-v4.1-flash","display_name":"DeepSeek V4.1 Flash"},
+            {"id":"gpt-6.1-sol","display_name":"GPT 6.1 Sol","behaves_as":"claude-sonnet-5-5"},
+            {"id":"claude-legacy-alias","display_name":"Legacy Alias","behaves_as":"claude-sonnet-4-6"}
+        ]}"#;
+        let (port, count, handle) = serve(response_with_body(fixture));
+        let catalog = fetch(port).unwrap();
+        handle.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+
+        // The non-prefix alias and its annotation are retained on the catalog
+        // so credential and display handling still applies to them.
+        let legacy = catalog
+            .models()
+            .iter()
+            .find(|model| model.id == "ca1-messages-legacy")
+            .expect("the parsed catalog keeps the non-prefix row");
+        assert_eq!(legacy.name.as_deref(), Some("Served Legacy"));
+        assert_eq!(
+            catalog.behaves_as("ca1-messages-legacy"),
+            Some("claude-opus-5-5")
+        );
+
+        let InferenceModelsUpdate::Replace(models) = plan_inference_models(&catalog, None) else {
+            panic!("expected a replacement list");
+        };
+        assert_eq!(
+            models.to_json(),
+            json!([
+                "claude-opus-5-5",
+                {
+                    "name": "claude-legacy-alias",
+                    "behavesAs": "claude-sonnet-4-6",
+                    "labelOverride": "Legacy Alias"
+                }
+            ]),
+            "the excluded non-prefix alias must not be inferred as a Claude row"
+        );
+        assert!(!models.to_json().to_string().contains("supports1m"));
     }
 }

@@ -29,9 +29,13 @@
 //! `fetch_models_at`. The address is the literal, nonzero `127.0.0.1:<port>`;
 //! no other test endpoint can be constructed.
 //!
-//! `plan_inference_models` is the pure Claude Desktop `inferenceModels` base
-//! mapping. It performs no I/O and reports no eligible Claude ids separately
-//! so a transaction writer never clears an existing list.
+//! `plan_inference_models` is the pure Claude Desktop `inferenceModels` mapping.
+//! It performs no I/O and reports no eligible Claude ids separately so a
+//! transaction writer never clears an existing list. Eligibility uses the
+//! model id only: exactly a canonical `claude-` id. The gateway's optional
+//! `behaves_as` annotation is retained for an eligible row and, when it is
+//! itself canonical, turns that row into an object whose label is the exact
+//! gateway display name. A non-prefix alias is parsed but never published.
 
 mod http;
 mod inference;

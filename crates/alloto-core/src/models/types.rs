@@ -120,6 +120,11 @@ impl fmt::Debug for ApiKey {
 }
 
 /// One model from `GET /v1/models`.
+///
+/// The two public fields are deliberately unchanged: the pure Desktop profile
+/// editor builds `Model { id, name }` literals and must keep compiling against
+/// the same transport type. The gateway's optional `behaves_as` annotation is
+/// retained on the [`Catalog`] instead, parallel to the models it describes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Model {
     pub id: String,
@@ -132,21 +137,57 @@ pub struct Model {
 #[derive(Clone)]
 pub struct Catalog {
     models: Vec<Model>,
+    /// The optional gateway `behaves_as` annotation for each model, in the same
+    /// order as `models`. `None` means the gateway sent no annotation, or the
+    /// annotation was not a string; it is never inferred from the model name.
+    behaviors: Vec<Option<String>>,
     endpoint: Endpoint,
     binding: [u8; 32],
 }
 
 impl Catalog {
+    /// Build a catalog with no transport annotations. The pure profile editor
+    /// and its tests keep constructing catalogs this way.
     pub(crate) fn new(models: Vec<Model>, endpoint: Endpoint, key: &ApiKey) -> Self {
+        let behaviors = vec![None; models.len()];
         Self {
             models,
+            behaviors,
             endpoint,
             binding: key.binding(),
         }
     }
 
+    /// Build a catalog that also carries the gateway's optional transport
+    /// annotations. `behaviors` is aligned one-to-one with `models`.
+    pub(crate) fn new_with_behaviors(
+        models: Vec<Model>,
+        behaviors: Vec<Option<String>>,
+        endpoint: Endpoint,
+        key: &ApiKey,
+    ) -> Self {
+        debug_assert_eq!(models.len(), behaviors.len());
+        let mut catalog = Self::new(models, endpoint, key);
+        catalog.behaviors = behaviors;
+        catalog
+    }
+
     pub fn models(&self) -> &[Model] {
         &self.models
+    }
+
+    /// The optional gateway annotation aligned with each model in [`Self::models`].
+    pub(crate) fn behaviors(&self) -> &[Option<String>] {
+        &self.behaviors
+    }
+
+    /// The gateway `behaves_as` annotation for one model id, when present.
+    #[cfg(test)]
+    pub(crate) fn behaves_as(&self, id: &str) -> Option<&str> {
+        self.models
+            .iter()
+            .position(|model| model.id == id)
+            .and_then(|index| self.behaviors[index].as_deref())
     }
 
     pub fn is_empty(&self) -> bool {
