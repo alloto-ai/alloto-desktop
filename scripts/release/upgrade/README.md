@@ -27,7 +27,7 @@
 | 旧程序在运行 | 会检测并处理 | 第 441–470 行 `CheckIfAppIsRunning`：交互模式询问是否结束进程，静默模式直接结束，无法结束时中止 |
 | 卸载会删除什么 | 只删它知道的文件 | 第 578–633 行：`alloto-desktop.exe`、配置的资源/外部二进制、`uninstall.exe`，以及开始菜单/桌面快捷方式和 HKCU 卸载项 |
 | 安装目录本身 | 非递归删除 | 第 616 行 `RMDir "$INSTDIR"`（只在目录已空时成功），**不是** `RMDir /r` |
-| 递归删除用户数据 | 仅当配置了 `appdataPaths` 且用户在卸载器里勾选 | 第 637–645 行 `{{#if appdata_paths}}` 包住 `RmDir /r`，复选框默认不勾选；本仓库 `packaging/windows/Packager.toml` **没有**配置 `appdataPaths` |
+| 递归删除用户数据 | 仅当配置了 `appdataPaths` 且用户在卸载器里勾选 | 第 637–645 行 `{{#if appdata_paths}}` 包住 `RmDir /r`，复选框默认不勾选；本仓库 `packaging/windows/Packager.toml` **没有**配置 `appdataPaths`（钉死的打包工具也接受 `appdata_paths` / `appdata-paths` 拼写，检查器复用现有打包校验器的精确键白名单，一并拒绝） |
 
 `[windows] allowDowngrades` 未配置，取上游默认 `true`（`src/config/mod.rs`），因此手动
 装回旧版不会被安装器版本检查挡住；`[windows]` 表本身也被现有
@@ -67,16 +67,23 @@ python3 scripts/release/upgrade/check-install-layout.py \
   --upstream-root /path/to/extracted/cargo-packager-0.11.8
 ```
 
-- 默认：解析 `packaging/windows/Packager.toml`，要求 `currentUser`、`formats = ["nsis"]`、
-  没有 `template` / `preinstallSection` / `appdataPaths`、没有 `[windows]` 表；推导出
-  实际默认安装目录 `%LOCALAPPDATA%\Alloto`；检查传入的数据根（默认是上面的建议值）不在
-  安装目录之内。数据路径只接受以 `%LOCALAPPDATA%` 或 `%APPDATA%` 开头，比较时忽略大小
-  写和斜杠方向，拒绝 `..` 和空组件，因此不需要 Windows 主机也能判定。
+- 默认：解析 `packaging/windows/Packager.toml`，键集合和值复用
+  `scripts/release/check-packaging-config.py` 的精确白名单（因此
+  `appdataPaths` 以及钉死打包工具接受的 `appdata_paths` / `appdata-paths`
+  别名都会被拒绝）；要求 `currentUser`、`formats = ["nsis"]`、没有 `template` /
+  `preinstallSection` / app-data 删除设置、没有 `[windows]` 表；推导出**默认**安装目录
+  `%LOCALAPPDATA%\Alloto`；检查传入的数据根（默认是上面的建议值）在词法上不落在该
+  默认安装目录之内。数据路径只接受以 `%LOCALAPPDATA%` 或 `%APPDATA%` 开头，比较时忽略
+  大小写和斜杠方向，拒绝 `..`、空组件、尾随点/空格、设备名、备用数据流、通配符、
+  组件中间的 `%` 等 Windows 会改写或解析成别名的写法，因此不需要 Windows 主机也能判定。
 - `--upstream-root`：对本地解出的钉死 crate 目录核对 crate 版本、`installer.nsi` 的精确
   sha256，以及上表依赖的关键模板行和「递归删除只能在 `appdata_paths` 块内」。
 
-退出码 0 表示全部通过，1 逐条打印失败。**默认通过只证明「建议值」满足约束，不证明
-P/#17 已经采用它**；等实际路径合入后，用 `--windows-data-root` 传真实值作为验收。
+退出码 0 表示全部通过，1 逐条打印失败。**这是词法检查**：只证明「默认安装目录」和
+「建议数据根」满足隔离约束；安装器允许用户选自定义目录、也会从 HKCU 恢复上次安装位置，
+这些都不在检查范围内。**默认通过也不证明** P/#17 已经采用建议值；等实际路径合入后，用
+`--windows-data-root` 传真实值作为验收。它不运行安装器，不证明 Windows 原生路径解析或
+真实用户最终看到的位置。
 
 复核上游源码（只下载一次，不安装）：
 
@@ -91,33 +98,43 @@ python3 scripts/release/upgrade/check-install-layout.py \
 
 ## 三、`rehearse-replace.py`
 
-在系统临时目录下的**全新私有暂存目录**（0700、必须为空、必须在临时根内）里演练：
+在系统临时根下的**全新私有暂存目录**（每次 `mkdtemp`，0700、必须为空、必须在可信的
+临时根内）里演练；没有 `--stage-root` 或 `--json-out` 之类可指向任意路径的选项，证据
+JSON 只写到 stdout：
 
 1. 假想「安装」v1，写入私有数据文件（显式 0600 并断言实际模式），记录摘要；
 2. 把 v2 载荷先暂存到安装目录旁的同卷位置（Windows 换可执行文件 / macOS 换整个
    `.app` 目录），再 `rename` 旧单元为备份、`rename` 新单元就位并 fsync 目录；
-3. 可注入一种中断：`before-swap`、`mid-swap`、`after-swap`、`after-verify`；
-4. 中断后回退：恢复备份，断言 v1 字节完全一致、数据文件字节和 0600 模式不变、没有
-   残留 `.alloto-old` / `.alloto-new`、暂存目录里没有符号链接；
+3. 可注入一种中断：`before-swap`、`mid-swap`、`after-swap`、`after-verify`。演练在中断
+   点**观察并断言**当时的 `unit` / 备份 / 待替换单元状态（不是只捕获异常），再区分
+   「只清理待替换单元」（`before-swap`，`cleanup-pending`）和「恢复备份」
+   （`restored-backup`）；
+4. 中断后回退：断言 v1 字节完全一致、数据文件字节和 0600 模式不变、没有残留
+   `.alloto-old` / `.alloto-new`、暂存目录里没有符号链接；
 5. 成功路径断言 v2 生效、备份已删除、数据仍不变。
 
 ```sh
 python3 scripts/release/upgrade/rehearse-replace.py --layout windows-exe
 python3 scripts/release/upgrade/rehearse-replace.py --layout macos-app --fail-at after-swap
-python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap --json-out /tmp/i-evidence.json
+python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap > /tmp/i-evidence.json
 ```
 
-导出的是**合成演练证据**（`"synthetic": true`），不是真实安装结果。该工具是后续平台
-安装辅助程序的参照实现：真实实现仍要由 U 交付的已验证更新包驱动，并在替换后从实际
-安装路径启动新版本、确认能读到原状态，才算完成；启动确认与迁移失败路径不在本演练里。
+导出的是**合成演练证据**（`"synthetic": true`、`"host_semantics": "posix-synthetic"`），
+不是真实安装结果。这是 **POSIX 合成 fixture**：Windows 形状的路径名在 POSIX 文件系统上
+模拟，`0600` / `0700` 是 POSIX 权限位，不代表 NTFS ACL 或 Windows 原生文件语义。该工具
+是后续平台安装辅助程序的参照实现：真实实现仍要由 U 交付的已验证更新包驱动，并在替换后
+从实际安装路径启动新版本、确认能读到原状态，才算完成；启动确认与迁移失败路径不在本
+演练里。
 
 ## 四、已验证 / 未验证
 
 本机（macOS 宿主）实际做到并可由下列命令复核：
 
 - 从 crates.io 钉死归档解出的模板源码核对上述路径、清理范围和递归删除位置；
-- 加载/解析现有打包配置，验证安装范围与建议数据根的隔离约束；
-- 两个平台形状 × 五种失败点的替换/回退矩阵；数据模式在 umask 022 和 077 下都保持
+- 用现有打包校验器的精确键白名单加载/解析当前打包配置，验证默认安装范围与建议数据根的
+  词法隔离约束；
+- 两个平台形状 × 五种失败点的替换/回退矩阵（POSIX 合成）；中断点观察并断言
+  `unit` / 备份 / 待替换单元状态，并区分清理与恢复；数据模式在 umask 022 和 077 下都保持
   0600；审计钩子记录的所有写入（绝对路径）都在暂存根内；
 - 全部新测试：`python3 -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
 
@@ -125,6 +142,8 @@ python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap --json-ou
 
 - 没有在 Windows 主机或 VM 上运行 NSIS 安装器，因此「实际弹出目录页 / 读取上次安装
   位置 / 静默升级结束进程 / 卸载只删已知文件」这些行为只有模板源码证据，没有运行证据；
+  检查器只覆盖**默认**安装目录的词法值，用户选的自定义目录和从 HKCU 恢复的上次位置都
+  不在检查范围内；
 - 没有安装或启动真实应用，没有验证 macOS DMG 覆盖、Windows 现有 NSIS 覆盖、自定义
   安装目录、`appdataPaths` 勾选、签名或更新清单；
 - 没有接更新器、没有替换入口、没有真实回退；U 的 `VerifiedUpdate`、J 的启动确认和

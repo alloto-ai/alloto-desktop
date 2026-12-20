@@ -16,6 +16,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 CHECKER = REPO_ROOT / "scripts" / "release" / "upgrade" / "check-install-layout.py"
+SHARED_CHECKER = REPO_ROOT / "scripts" / "release" / "check-packaging-config.py"
 WINDOWS_CONFIG = REPO_ROOT / "packaging" / "windows" / "Packager.toml"
 
 
@@ -56,24 +57,43 @@ def upstream_fixture(root: Path, *, version: str = "0.11.8", drop: str | None = 
     return root
 
 
+def run_checker(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, str(CHECKER), *args],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 class CommittedLayoutTests(unittest.TestCase):
     def test_committed_windows_config_keeps_the_documented_scope(self):
         self.assertEqual(MODULE.check_windows_config(committed_config()), [])
         root = MODULE.install_root(committed_config())
         self.assertEqual(str(root), r"%LOCALAPPDATA%\Alloto")
 
+    def test_checker_reuses_the_shared_packaging_validator(self):
+        self.assertEqual(MODULE.SHARED.__file__, str(SHARED_CHECKER))
+        self.assertFalse(hasattr(MODULE, "NSIS_KEYS"))
+        self.assertIn("appdataPaths", MODULE.SHARED.NSIS_KEYS)
+
     def test_checker_passes_on_committed_config(self):
-        completed = subprocess.run(
-            [sys.executable, str(CHECKER)],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        completed = run_checker()
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn("PASS  windows install scope: currentUser", completed.stdout)
+        self.assertIn(
+            "PASS  windows default install root (lexical", completed.stdout
+        )
         self.assertIn(r"%LOCALAPPDATA%\Alloto", completed.stdout)
+        self.assertIn("native Windows installer behavior is not proven", completed.stdout)
+        self.assertIn("native installer behavior remains unproven", completed.stdout)
         self.assertIn("nothing was installed", completed.stdout)
+
+    def test_help_succeeds_with_percent_signs_in_the_default(self):
+        completed = run_checker("--help")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("%LOCALAPPDATA%", completed.stdout)
+        self.assertIn(MODULE.RECOMMENDED_WINDOWS_DATA_ROOT, completed.stdout)
 
     def test_recommendation_is_outside_the_install_root(self):
         root = MODULE.install_root(committed_config())
@@ -106,9 +126,19 @@ class ConfigMutationTests(unittest.TestCase):
         )
         self.assertTrue(any("appdataPaths" in error for error in errors))
 
+    def test_pinned_aliases_for_appdata_paths_are_rejected(self):
+        # cargo-packager also accepts these spellings; the shared exact allowlist
+        # must reject them without this checker maintaining its own list.
+        for alias in ("appdata_paths", "appdata-paths"):
+            with self.subTest(alias=alias):
+                errors = self.errors(
+                    lambda cfg, key=alias: cfg["nsis"].__setitem__(key, ["$LOCALAPPDATA/$PRODUCTNAME"])
+                )
+                self.assertTrue(any(alias in error for error in errors), errors)
+
     def test_windows_table_is_rejected(self):
         errors = self.errors(lambda cfg: cfg.__setitem__("windows", {"allowDowngrades": True}))
-        self.assertTrue(any("[windows]" in error for error in errors))
+        self.assertTrue(any("windows" in error and "must not set" in error for error in errors))
 
     def test_wrong_formats_are_rejected(self):
         errors = self.errors(lambda cfg: cfg.__setitem__("formats", ["nsis", "wix"]))
@@ -116,7 +146,7 @@ class ConfigMutationTests(unittest.TestCase):
 
     def test_missing_nsis_table_is_rejected(self):
         errors = self.errors(lambda cfg: cfg.pop("nsis"))
-        self.assertTrue(any("[nsis]" in error for error in errors))
+        self.assertTrue(any("nsis" in error for error in errors))
 
 
 class DataRootTests(unittest.TestCase):
@@ -137,7 +167,9 @@ class DataRootTests(unittest.TestCase):
 
     def test_descendant_of_install_root_is_rejected(self):
         errors = self.check(r"%LOCALAPPDATA%\Alloto\desktop")
-        self.assertTrue(any("inside the per-user install root" in error for error in errors))
+        self.assertTrue(
+            any("inside the default lexical install root" in error for error in errors)
+        )
 
     def test_case_insensitive_comparison(self):
         self.assertTrue(self.check(r"%localappdata%\ALLOTO\desktop"))
@@ -157,21 +189,37 @@ class DataRootTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check(r"%LOCALAPPDATA%\\Alloto")
 
+    def test_ambiguous_components_are_rejected(self):
+        # Win32 strips trailing dots/spaces, resolves reserved device stems, and
+        # uses ':' for alternate data streams; these paths are not literal names.
+        for raw in (
+            r"%LOCALAPPDATA%\Alloto.\desktop",
+            r"%LOCALAPPDATA%\Alloto\desktop.",
+            r"%LOCALAPPDATA%\Alloto \desktop",
+            r"%LOCALAPPDATA%\Alloto\ desktop",
+            r"%LOCALAPPDATA%\Alloto\desk:top",
+            r"%LOCALAPPDATA%\Alloto\CON",
+            r"%LOCALAPPDATA%\Alloto\con.txt",
+            r"%LOCALAPPDATA%\Alloto\%APPDATA%\desktop",
+            r"%LOCALAPPDATA%\Alloto\*.log",
+            " %LOCALAPPDATA%\\AllotoData",
+        ):
+            with self.subTest(raw=raw):
+                with self.assertRaises(ValueError):
+                    self.check(raw)
+
     def test_cli_fails_on_install_root_overlap(self):
-        completed = subprocess.run(
-            [
-                sys.executable,
-                str(CHECKER),
-                "--windows-data-root",
-                r"%LOCALAPPDATA%\Alloto\desktop",
-            ],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
+        completed = run_checker(
+            "--windows-data-root", r"%LOCALAPPDATA%\Alloto\desktop"
         )
         self.assertNotEqual(completed.returncode, 0)
-        self.assertIn("inside the per-user install root", completed.stderr)
+        self.assertIn("inside the default lexical install root", completed.stderr)
+
+    def test_cli_fails_cleanly_on_an_ambiguous_data_root(self):
+        completed = run_checker("--windows-data-root", r"%LOCALAPPDATA%\Alloto.\desktop")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("trailing dot or space", completed.stderr)
+        self.assertNotIn("Traceback", completed.stderr)
 
 
 class UpstreamContractTests(unittest.TestCase):

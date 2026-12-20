@@ -9,15 +9,28 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 REHEARSAL = REPO_ROOT / "scripts" / "release" / "upgrade" / "rehearse-replace.py"
+
+# Stated independently of the module so a wrong module-side expectation does
+# not define the test's idea of a correct interruption.
+EXPECTED_INTERRUPTION = {
+    "before-swap": {"unit": "v1", "backup": "absent", "pending": "present"},
+    "mid-swap": {"unit": "absent", "backup": "v1", "pending": "present"},
+    "after-swap": {"unit": "v2", "backup": "v1", "pending": "absent"},
+    "after-verify": {"unit": "v2", "backup": "v1", "pending": "absent"},
+}
+EXPECTED_AFTER_ROLLBACK = {"unit": "v1", "backup": "absent", "pending": "absent"}
 
 RECORDING = {"on": False, "paths": []}
 
@@ -95,104 +108,131 @@ def installed_version(stage: Path, layout: str) -> str:
     raise AssertionError("unexpected synthetic bundle version")
 
 
+def evidence_from_stdout(text: str) -> dict:
+    return json.JSONDecoder().raw_decode(text.lstrip())[0]
+
+
 class RehearsalMatrixTests(unittest.TestCase):
+    def run_rehearsal(self, layout: str, fail_at: str):
+        evidence, root = MODULE.rehearse(layout, fail_at)
+        self.addCleanup(shutil.rmtree, root, True)
+        return evidence, root
+
     def test_every_layout_and_interruption_keeps_data_and_restores_v1(self):
         for layout in MODULE.LAYOUTS:
             for fail_at in MODULE.FAIL_POINTS:
                 with self.subTest(layout=layout, fail_at=fail_at):
-                    with tempfile.TemporaryDirectory() as tmp:
-                        stage = private_stage(Path(tmp))
-                        evidence, root, created = MODULE.rehearse(layout, stage, fail_at)
-                        self.assertFalse(created)
-                        self.assertEqual(root, stage.resolve())
-                        self.assertEqual(evidence["result"], "pass")
-                        self.assertEqual(evidence["layout"], layout)
-                        self.assertEqual(evidence["injected_failure"], fail_at)
-                        expected = "v2" if fail_at == "none" else "v1"
-                        self.assertEqual(evidence["final_installed"], expected)
-                        self.assertEqual(installed_version(stage, layout), expected)
-                        self.assertEqual(evidence["rollback_performed"], fail_at != "none")
-                        for entry in evidence["data_files"]:
-                            self.assertEqual(entry["mode"], "0600")
-                            path = stage / "data" / entry["path"]
-                            self.assertTrue(path.is_file())
-                            self.assertEqual(
-                                stat.S_IMODE(path.stat().st_mode), 0o600, path
-                            )
-                            self.assertEqual(
-                                MODULE.sha256_file(path), entry["sha256"], path
-                            )
-                        leftovers = [
-                            path
-                            for path in stage.rglob("*")
-                            if path.name.endswith(MODULE.BACKUP_SUFFIX)
-                            or path.name.endswith(MODULE.NEW_SUFFIX)
-                        ]
-                        self.assertEqual(leftovers, [])
+                    evidence, stage = self.run_rehearsal(layout, fail_at)
+                    self.assertEqual(evidence["result"], "pass")
+                    self.assertEqual(evidence["host_semantics"], "posix-synthetic")
+                    self.assertEqual(evidence["layout"], layout)
+                    self.assertEqual(evidence["stage_root"], str(stage))
+                    self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+                    expected = "v2" if fail_at == "none" else "v1"
+                    self.assertEqual(evidence["final_installed"], expected)
+                    self.assertEqual(installed_version(stage, layout), expected)
+                    self.assertEqual(evidence["rollback_performed"], fail_at != "none")
+                    if fail_at == "none":
+                        self.assertIsNone(evidence["failure_witness"])
+                        self.assertEqual(evidence["rollback_action"], "none")
+                    else:
+                        witness = evidence["failure_witness"]
+                        self.assertEqual(witness["checkpoint"], fail_at)
                         self.assertEqual(
-                            [path for path in stage.rglob("*") if path.is_symlink()], []
+                            witness["observed_before_rollback"], EXPECTED_INTERRUPTION[fail_at]
                         )
+                        self.assertEqual(
+                            witness["observed_after_rollback"], EXPECTED_AFTER_ROLLBACK
+                        )
+                        action = (
+                            "cleanup-pending"
+                            if fail_at == "before-swap"
+                            else "restored-backup"
+                        )
+                        self.assertEqual(witness["rollback_action"], action)
+                        self.assertEqual(evidence["rollback_action"], action)
+                    for entry in evidence["data_files"]:
+                        self.assertEqual(entry["mode"], "0600")
+                        path = stage / "data" / entry["path"]
+                        self.assertTrue(path.is_file())
+                        self.assertEqual(
+                            stat.S_IMODE(path.stat().st_mode), 0o600, path
+                        )
+                        self.assertEqual(MODULE.sha256_file(path), entry["sha256"], path)
+                    leftovers = [
+                        path
+                        for path in stage.rglob("*")
+                        if path.name.endswith(MODULE.BACKUP_SUFFIX)
+                        or path.name.endswith(MODULE.NEW_SUFFIX)
+                    ]
+                    self.assertEqual(leftovers, [])
+                    self.assertEqual(
+                        [path for path in stage.rglob("*") if path.is_symlink()], []
+                    )
 
     def test_after_verify_interruption_restores_previous_bytes(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stage = private_stage(Path(tmp))
-            evidence, _, _ = MODULE.rehearse("windows-exe", stage, "after-verify")
-            self.assertEqual(evidence["final_installed"], "v1")
-            self.assertIn(
-                "install unit state matches the expected outcome", evidence["checks"]
-            )
-            uninstaller = stage / "install" / "Alloto" / "uninstall.exe"
-            self.assertEqual(uninstaller.read_bytes(), b"uninstaller v1 marker\n")
+        evidence, stage = self.run_rehearsal("windows-exe", "after-verify")
+        self.assertEqual(evidence["final_installed"], "v1")
+        self.assertIn(
+            "install unit state matches the expected outcome", evidence["checks"]
+        )
+        uninstaller = stage / "install" / "Alloto" / "uninstall.exe"
+        self.assertEqual(uninstaller.read_bytes(), b"uninstaller v1 marker\n")
 
 
 class StageSafetyTests(unittest.TestCase):
-    def setUp(self):
-        # Warm the temp-dir cache before any audit recording starts.
-        tempfile.gettempdir()
+    def test_fresh_stage_is_private_and_inside_the_trusted_temp_root(self):
+        stage = MODULE.prepare_stage()
+        self.addCleanup(shutil.rmtree, stage, True)
+        self.assertEqual(stage.name.startswith(MODULE.PREFIX), True)
+        self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+        self.assertEqual(MODULE.validate_stage(stage), stage)
 
     def test_non_empty_stage_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = private_stage(Path(tmp))
             (stage / "occupied").write_text("x", encoding="utf-8")
             with self.assertRaises(MODULE.RehearsalError):
-                MODULE.rehearse("windows-exe", stage, "none")
+                MODULE.validate_stage(stage)
 
     def test_shared_permissions_are_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = private_stage(Path(tmp))
             os.chmod(stage, 0o755)
             with self.assertRaises(MODULE.RehearsalError):
-                MODULE.rehearse("windows-exe", stage, "none")
+                MODULE.validate_stage(stage)
 
     def test_symlinked_stage_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             real = Path(tmp) / "real"
             real.mkdir()
+            os.chmod(real, 0o700)
             link = Path(tmp) / "link"
             link.symlink_to(real, target_is_directory=True)
             with self.assertRaises(MODULE.RehearsalError):
-                MODULE.rehearse("windows-exe", link, "none")
+                MODULE.validate_stage(link)
 
     def test_stage_outside_the_temp_root_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = private_stage(Path(tmp))
             elsewhere = stage / "elsewhere"
             elsewhere.mkdir()
-            real_gettempdir = tempfile.gettempdir
-            try:
-                tempfile.gettempdir = lambda: str(elsewhere)
+            with mock.patch.object(MODULE.tempfile, "gettempdir", return_value=str(elsewhere)):
                 with self.assertRaises(MODULE.RehearsalError):
-                    MODULE.rehearse("windows-exe", stage, "none")
-            finally:
-                tempfile.gettempdir = real_gettempdir
+                    MODULE.validate_stage(stage)
 
-    def test_unknown_layout_and_failure_point_are_refused(self):
+    def test_user_home_stage_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = private_stage(Path(tmp))
-            with self.assertRaises(MODULE.RehearsalError):
-                MODULE.rehearse("linux-deb", stage, "none")
-            with self.assertRaises(MODULE.RehearsalError):
-                MODULE.rehearse("windows-exe", stage, "panic")
+            with mock.patch.object(MODULE.Path, "home", staticmethod(lambda: stage)):
+                with self.assertRaises(MODULE.RehearsalError):
+                    MODULE.validate_stage(stage)
+
+    def test_unknown_layout_and_failure_point_are_refused(self):
+        with self.assertRaises(MODULE.RehearsalError):
+            MODULE.rehearse("linux-deb", "none")
+        with self.assertRaises(MODULE.RehearsalError):
+            MODULE.rehearse("windows-exe", "panic")
 
 
 class WriteIsolationTests(unittest.TestCase):
@@ -209,22 +249,24 @@ class WriteIsolationTests(unittest.TestCase):
     def test_writes_stay_inside_the_stage(self):
         for layout in MODULE.LAYOUTS:
             with self.subTest(layout=layout):
-                with tempfile.TemporaryDirectory() as tmp:
-                    stage = private_stage(Path(tmp))
-                    RECORDING["paths"].clear()
-                    RECORDING["on"] = True
-                    try:
-                        MODULE.rehearse(layout, stage, "after-swap")
-                    finally:
-                        RECORDING["on"] = False
-                    root = stage.resolve()
+                stage = None
+                RECORDING["paths"].clear()
+                RECORDING["on"] = True
+                try:
+                    _, stage = MODULE.rehearse(layout, "after-swap")
+                finally:
+                    RECORDING["on"] = False
+                try:
                     self.assertTrue(RECORDING["paths"], "no writes were recorded")
                     for path in RECORDING["paths"]:
                         resolved = path.resolve(strict=False)
                         self.assertTrue(
-                            resolved == root or root in resolved.parents,
-                            f"{resolved} is outside the rehearsal stage {root}",
+                            resolved == stage or stage in resolved.parents,
+                            f"{resolved} is outside the rehearsal stage {stage}",
                         )
+                finally:
+                    if stage is not None:
+                        shutil.rmtree(stage, ignore_errors=True)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -249,36 +291,33 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("nothing was installed", completed.stdout)
         self.assertEqual(completed.stderr, "")
 
-    def test_json_out_and_interruption_are_recorded(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            stage = private_stage(Path(tmp))
-            out = Path(tmp) / "evidence.json"
-            completed = self.run_cli(
-                "--fail-at", "mid-swap", "--stage-root", str(stage), "--json-out", str(out)
-            )
-            self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-            evidence = json.loads(out.read_text(encoding="utf-8"))
-            self.assertEqual(evidence["final_installed"], "v1")
-            self.assertTrue(evidence["rollback_performed"])
-            self.assertEqual(evidence["injected_failure"], "mid-swap")
+    def test_interruption_witness_is_reported_on_stdout(self):
+        completed = self.run_cli("--fail-at", "mid-swap")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        evidence = evidence_from_stdout(completed.stdout)
+        self.assertEqual(evidence["final_installed"], "v1")
+        self.assertTrue(evidence["rollback_performed"])
+        self.assertEqual(evidence["injected_failure"], "mid-swap")
+        witness = evidence["failure_witness"]
+        self.assertEqual(witness["checkpoint"], "mid-swap")
+        self.assertEqual(
+            witness["observed_before_rollback"], EXPECTED_INTERRUPTION["mid-swap"]
+        )
+        self.assertEqual(witness["rollback_action"], "restored-backup")
+        self.assertEqual(witness["observed_after_rollback"], EXPECTED_AFTER_ROLLBACK)
 
     @unittest.skipIf(sys.platform == "win32", "umask lanes are POSIX-only")
     def test_data_modes_do_not_depend_on_the_process_umask(self):
         for umask in (0o077, 0o022):
             with self.subTest(umask=f"{umask:03o}"):
-                with tempfile.TemporaryDirectory() as tmp:
-                    stage = private_stage(Path(tmp))
-                    out = Path(tmp) / "evidence.json"
-                    completed = self.run_cli(
-                        "--stage-root", str(stage), "--json-out", str(out), umask=umask
-                    )
-                    self.assertEqual(
-                        completed.returncode, 0, completed.stdout + completed.stderr
-                    )
-                    evidence = json.loads(out.read_text(encoding="utf-8"))
-                    self.assertEqual(
-                        {entry["mode"] for entry in evidence["data_files"]}, {"0600"}
-                    )
+                completed = self.run_cli(umask=umask)
+                self.assertEqual(
+                    completed.returncode, 0, completed.stdout + completed.stderr
+                )
+                evidence = evidence_from_stdout(completed.stdout)
+                self.assertEqual(
+                    {entry["mode"] for entry in evidence["data_files"]}, {"0600"}
+                )
 
     def test_bad_failure_point_fails_closed(self):
         completed = self.run_cli("--fail-at", "panic")
@@ -290,6 +329,34 @@ class CommandLineTests(unittest.TestCase):
         completed = self.run_cli("--layout", "windows-exe")
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn(str(Path(tempfile.gettempdir())), completed.stdout)
+
+    def test_arbitrary_output_and_stage_paths_are_not_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "evidence.json"
+            completed = self.run_cli("--json-out", str(out))
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("unrecognized arguments", completed.stderr)
+            self.assertFalse(out.exists())
+            completed = self.run_cli("--stage-root", str(Path(tmp) / "stage"))
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("unrecognized arguments", completed.stderr)
+
+    def test_help_succeeds_and_lists_only_fresh_stage_controls(self):
+        completed = self.run_cli("--help")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("--keep", completed.stdout)
+        self.assertNotIn("--json-out", completed.stdout)
+        self.assertNotIn("--stage-root", completed.stdout)
+
+    def test_keep_leaves_a_private_fresh_stage(self):
+        completed = self.run_cli("--keep")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        match = re.search(r"kept the synthetic stage root (.+)", completed.stdout)
+        self.assertIsNotNone(match)
+        stage = Path(match.group(1).strip())
+        self.addCleanup(shutil.rmtree, stage, True)
+        self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
+        self.assertEqual(stage.name.startswith(MODULE.PREFIX), True)
 
 
 if __name__ == "__main__":

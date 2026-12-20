@@ -3,16 +3,17 @@
 
 This does NOT install the application, replace a real binary, launch a process,
 read the user profile, or touch the network. It exercises the file-level part of
-the first-upgrade contract inside a fresh, private directory under the system
-temporary directory, using generated payloads only:
+the first-upgrade contract inside a fresh, private directory created under the
+system temporary directory, using generated payloads only:
 
 1. "install" synthetic version v1 plus private data files with explicit 0600
    modes, and record their digests;
 2. replace the install unit with version v2 using a same-directory stage, rename
    to a backup, rename the new unit into place, and fsync the parent;
 3. optionally inject one interruption (`before-swap`, `mid-swap`, `after-swap`,
-   `after-verify`) and prove rollback restores the v1 bytes exactly while the
-   data files keep their bytes and modes;
+   `after-verify`). The rehearsal records the observed unit/backup/pending state
+   at that checkpoint, then either cleans up the staged pending unit or restores
+   the backup, and proves the v1 bytes and private data are back exactly;
 4. on success, prove v2 is active, the backup is gone, and the data is still
    byte-identical.
 
@@ -22,13 +23,18 @@ Both platform shapes are covered:
 * `macos-app`: `install/Alloto.app` is replaced as a bundle directory.
 
 Every path this tool writes, renames, or deletes must resolve inside the private
-stage root; the root itself must be empty (or absent), owned by the current user,
-and inside the system temporary directory. The rehearsal is bounded: a fixed
-step list, no retries, no sleeps, no subprocesses, no downloads.
+stage root; the root itself is always a fresh `mkdtemp` directory, owned by the
+current user, mode 0700, and inside a trusted system temporary directory. There
+is no option to point the rehearsal at an arbitrary output or staging path. The
+rehearsal is bounded: a fixed step list, no retries, no sleeps, no subprocesses,
+no downloads. Evidence JSON goes to stdout only.
 
-The JSON evidence is a rehearsal result, not a statement that any real package
-was installed, started, or rolled back. Real Windows/macOS upgrade acceptance
-still needs a hosted or VM run of the actual installers.
+This is a POSIX synthetic fixture: Windows-shaped names are simulated on a POSIX
+filesystem, and "0600/0700" are POSIX permission bits. It says nothing about
+NTFS ACLs, Windows file semantics, or native installers. The JSON evidence is a
+rehearsal result, not a statement that any real package was installed, started,
+or rolled back. Real Windows/macOS upgrade acceptance still needs a hosted or VM
+run of the actual installers.
 """
 
 from __future__ import annotations
@@ -50,6 +56,15 @@ PREFIX = "alloto-replace-rehearsal-"
 BACKUP_SUFFIX = ".alloto-old"
 NEW_SUFFIX = ".alloto-new"
 
+# What the filesystem must look like at each injected interruption, before any
+# rollback work runs. "v1"/"v2" mean the digest matches that synthetic payload.
+EXPECTED_INTERRUPTION_STATE = {
+    "before-swap": {"unit": "v1", "backup": "absent", "pending": "present"},
+    "mid-swap": {"unit": "absent", "backup": "v1", "pending": "present"},
+    "after-swap": {"unit": "v2", "backup": "v1", "pending": "absent"},
+    "after-verify": {"unit": "v2", "backup": "v1", "pending": "absent"},
+}
+
 V1_BYTES = b"alloto synthetic payload version=v1\n" + bytes(range(256)) * 64
 V2_BYTES = b"alloto synthetic payload version=v2\n" + bytes(range(255, -1, -1)) * 64
 DATA_FILES = {
@@ -64,10 +79,6 @@ class RehearsalError(Exception):
 
 class InjectedFailure(Exception):
     """The requested synthetic interruption happened."""
-
-
-def sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
 
 
 def sha256_file(path: Path) -> str:
@@ -133,33 +144,71 @@ def remove_path(stage: Path, path: Path) -> None:
         path.unlink()
 
 
-def prepare_stage(stage: Path | None) -> tuple[Path, bool]:
-    """Return (stage_root, created_here). Require a private, empty, temp stage."""
-    created = stage is None
-    if stage is None:
-        stage = Path(tempfile.mkdtemp(prefix=PREFIX))
+def trusted_temp_root() -> Path:
+    """Resolve the system temp directory and require a trusted ancestry.
+
+    A world-writable directory is acceptable only when it has the sticky bit,
+    as `/tmp` normally does. This keeps a fresh 0700 stage root from being
+    created in a directory another user can replace.
+    """
+    try:
+        root = Path(tempfile.gettempdir()).resolve(strict=True)
+    except OSError as exc:
+        raise RehearsalError(f"cannot resolve the system temporary directory: {exc}") from exc
+    if not root.is_dir():
+        raise RehearsalError(f"system temporary directory is not a directory: {root}")
+    if os.name == "posix":
+        for directory in (root, *root.parents):
+            info = directory.stat()
+            if info.st_uid not in (0, os.geteuid()) or (
+                stat.S_IMODE(info.st_mode) & 0o022 and not info.st_mode & stat.S_ISVTX
+            ):
+                raise RehearsalError(
+                    f"temporary directory ancestor is not trusted "
+                    f"(must not allow replacement by other users): {directory}"
+                )
+    return root
+
+
+def validate_stage(stage: Path, temp_root: Path | None = None) -> Path:
+    """Require a private, empty directory under the trusted temp root."""
     if stage.is_symlink():
         raise RehearsalError(f"stage root must not be a symlink: {stage}")
-    if stage.exists():
-        if not stage.is_dir():
-            raise RehearsalError(f"stage root must be a directory: {stage}")
-        if any(stage.iterdir()):
-            raise RehearsalError(f"stage root must be empty: {stage}")
-    else:
-        stage.mkdir(parents=True, mode=0o700)
-        os.chmod(stage, 0o700)
+    if not stage.exists():
+        raise RehearsalError(f"stage root does not exist: {stage}")
+    if not stage.is_dir():
+        raise RehearsalError(f"stage root must be a directory: {stage}")
+    try:
+        occupied = any(stage.iterdir())
+    except OSError as exc:
+        raise RehearsalError(f"cannot inspect the stage root {stage}: {exc}") from exc
+    if occupied:
+        raise RehearsalError(f"stage root must be empty: {stage}")
     mode = stat.S_IMODE(stage.stat().st_mode)
     if mode & 0o077:
         raise RehearsalError(f"stage root must be private (0700), found {mode:o}: {stage}")
+    if mode & 0o700 != 0o700:
+        raise RehearsalError(f"stage root must be usable by its owner, found {mode:o}: {stage}")
     root = stage.resolve(strict=True)
-    temporary = Path(tempfile.gettempdir()).resolve(strict=True)
+    temporary = trusted_temp_root() if temp_root is None else temp_root
     if root == temporary or temporary not in root.parents:
         raise RehearsalError(
             f"stage root must live inside the system temporary directory ({temporary}): {stage}"
         )
     if root == Path.home().resolve(strict=False):
         raise RehearsalError("stage root must not be the real user home directory")
-    return root, created
+    return root
+
+
+def prepare_stage() -> Path:
+    """Create one fresh private stage under the trusted temp root."""
+    temp_root = trusted_temp_root()
+    stage = Path(tempfile.mkdtemp(prefix=PREFIX, dir=temp_root))
+    try:
+        return validate_stage(stage, temp_root)
+    except RehearsalError:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 class Layout:
@@ -238,6 +287,29 @@ def data_snapshot(layout: Layout) -> list[dict[str, str]]:
     return snapshot
 
 
+def unit_state(layout: Layout, staged: Path, v1_digest: str, v2_digest: str) -> dict[str, str]:
+    """Describe the unit, backup, and pending paths without trusting a flag."""
+    parent = layout.unit.parent
+    backup = parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
+    pending = parent / f"{staged.name}{NEW_SUFFIX}"
+
+    def kind(path: Path) -> str:
+        if not path.exists() and not path.is_symlink():
+            return "absent"
+        digest = unit_digest(path)
+        if digest == v1_digest:
+            return "v1"
+        if digest == v2_digest:
+            return "v2"
+        return "other"
+
+    return {
+        "unit": kind(layout.unit),
+        "backup": kind(backup),
+        "pending": "present" if pending.exists() or pending.is_symlink() else "absent",
+    }
+
+
 def replace_unit(layout: Layout, staged: Path, fail_at: str) -> None:
     parent = layout.unit.parent
     backup = parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
@@ -253,47 +325,49 @@ def replace_unit(layout: Layout, staged: Path, fail_at: str) -> None:
     os.chmod(pending, 0o755)
     fsync_dir(parent)
     if fail_at == "before-swap":
-        raise InjectedFailure("before-swap")
+        raise InjectedFailure(fail_at)
     os.rename(layout.unit, backup)
     fsync_dir(parent)
     if fail_at == "mid-swap":
-        raise InjectedFailure("mid-swap")
+        raise InjectedFailure(fail_at)
     os.rename(pending, layout.unit)
     fsync_dir(parent)
     if fail_at == "after-swap":
-        raise InjectedFailure("after-swap")
+        raise InjectedFailure(fail_at)
     observed = unit_digest(layout.unit)
     expected = unit_digest(staged)
     if observed != expected:
         raise RehearsalError("replaced unit does not match the staged payload digest")
     if fail_at == "after-verify":
-        raise InjectedFailure("after-verify")
+        raise InjectedFailure(fail_at)
     remove_path(layout.stage, backup)
     fsync_dir(parent)
 
 
-def rollback(layout: Layout, staged: Path) -> None:
-    """Restore the v1 unit from the backup, whatever step was interrupted."""
+def rollback(layout: Layout, staged: Path) -> str:
+    """Undo whatever step was interrupted and report what was actually done."""
     parent = layout.unit.parent
     backup = parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
     pending = parent / f"{staged.name}{NEW_SUFFIX}"
+    action = "cleanup-pending"
     if backup.exists() or backup.is_symlink():
         if layout.unit.exists() or layout.unit.is_symlink():
             remove_path(layout.stage, layout.unit)
         os.rename(backup, layout.unit)
         fsync_dir(parent)
-    for leftover in (pending,):
-        if leftover.exists() or leftover.is_symlink():
-            remove_path(layout.stage, leftover)
+        action = "restored-backup"
+    if pending.exists() or pending.is_symlink():
+        remove_path(layout.stage, pending)
+    return action
 
 
-def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[str, Any], Path, bool]:
-    """Run one bounded rehearsal; the caller decides whether to keep the stage."""
+def rehearse(layout_name: str, fail_at: str) -> tuple[dict[str, Any], Path]:
+    """Run one bounded rehearsal in a fresh private stage; the caller cleans it up."""
     if layout_name not in LAYOUTS:
         raise RehearsalError(f"unknown layout {layout_name!r}; choose from {LAYOUTS}")
     if fail_at not in FAIL_POINTS:
         raise RehearsalError(f"unknown failure point {fail_at!r}; choose from {FAIL_POINTS}")
-    stage_root, created = prepare_stage(stage)
+    stage_root = prepare_stage()
     layout = Layout(layout_name, stage_root)
     layout.install()
     data_before = data_snapshot(layout)
@@ -301,14 +375,17 @@ def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[s
     checks: list[str] = []
     injected = fail_at != "none"
     rolled_back = False
+    rollback_action = "none"
+    witness: dict[str, Any] | None = None
     try:
         staged = layout.stage_payload(V2_BYTES)
-        if unit_digest(staged) == v1_digest:
+        staged_digest = unit_digest(staged)
+        if staged_digest == v1_digest:
             raise RehearsalError("synthetic v2 payload must differ from v1")
         if fail_at == "none":
             replace_unit(layout, staged, "none")
             active = unit_digest(layout.unit)
-            if active != unit_digest(staged):
+            if active != staged_digest:
                 raise RehearsalError("upgrade did not activate the staged payload")
             backup = layout.unit.parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
             if backup.exists():
@@ -316,9 +393,36 @@ def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[s
         else:
             try:
                 replace_unit(layout, staged, fail_at)
-            except InjectedFailure:
+            except InjectedFailure as exc:
+                checkpoint = str(exc)
+                if checkpoint != fail_at:
+                    raise RehearsalError(
+                        f"replacement reported checkpoint {checkpoint!r}, expected {fail_at!r}"
+                    )
+                observed = unit_state(layout, staged, v1_digest, staged_digest)
+                expected = EXPECTED_INTERRUPTION_STATE[fail_at]
+                if observed != expected:
+                    raise RehearsalError(
+                        f"interruption {fail_at} left {observed}, expected {expected}"
+                    )
+                rollback_action = rollback(layout, staged)
+                after = unit_state(layout, staged, v1_digest, staged_digest)
+                expected_after = {"unit": "v1", "backup": "absent", "pending": "absent"}
+                if after != expected_after:
+                    raise RehearsalError(
+                        f"rollback left {after}, expected {expected_after}"
+                    )
+                witness = {
+                    "checkpoint": checkpoint,
+                    "observed_before_rollback": observed,
+                    "rollback_action": rollback_action,
+                    "observed_after_rollback": after,
+                }
                 rolled_back = True
-            rollback(layout, staged)
+            else:
+                raise RehearsalError(
+                    f"replacement did not reach the requested interruption {fail_at}"
+                )
             if unit_digest(layout.unit) != v1_digest:
                 raise RehearsalError("rollback did not restore the exact v1 bytes")
         checks.append("install unit state matches the expected outcome")
@@ -343,6 +447,7 @@ def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[s
     evidence = {
         "kind": "synthetic-replacement-rehearsal",
         "synthetic": True,
+        "host_semantics": "posix-synthetic",
         "layout": layout_name,
         "stage_root": str(stage_root),
         "install_root": layout.install_root.relative_to(stage_root).as_posix(),
@@ -350,6 +455,8 @@ def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[s
         "injected_failure": fail_at,
         "interrupted": injected,
         "rollback_performed": rolled_back,
+        "rollback_action": rollback_action,
+        "failure_witness": witness,
         "final_installed": "v2" if fail_at == "none" else "v1",
         "data_unchanged": True,
         "data_files": data_before,
@@ -357,7 +464,7 @@ def rehearse(layout_name: str, stage: Path | None, fail_at: str) -> tuple[dict[s
         "result": "pass",
         "note": "No real application, installer, credential, or user data was used.",
     }
-    return evidence, stage_root, created
+    return evidence, stage_root
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -365,38 +472,24 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--layout", choices=LAYOUTS, default="windows-exe")
     parser.add_argument("--fail-at", choices=FAIL_POINTS, default="none")
     parser.add_argument(
-        "--stage-root",
-        type=Path,
-        help="existing empty private directory inside the system temp dir (default: fresh mkdtemp)",
-    )
-    parser.add_argument(
         "--keep",
         action="store_true",
-        help="keep a stage root that this run created (a caller-provided root is never removed)",
+        help="keep the fresh private stage root instead of removing it after success",
     )
-    parser.add_argument("--json-out", type=Path, help="also write the evidence JSON to this path")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    stage: Path | None = args.stage_root
     try:
-        evidence, stage_root, created = rehearse(args.layout, stage, args.fail_at)
+        evidence, stage_root = rehearse(args.layout, args.fail_at)
     except RehearsalError as exc:
         print(f"FAIL  {exc}", file=sys.stderr)
         return 1
-    payload = json.dumps(evidence, indent=2, sort_keys=True) + "\n"
-    if args.json_out is not None:
-        try:
-            args.json_out.write_text(payload, encoding="utf-8")
-        except OSError as exc:
-            print(f"FAIL  cannot write --json-out {args.json_out}: {exc}", file=sys.stderr)
-            return 1
     print(json.dumps(evidence, indent=2, sort_keys=True))
-    if created and not args.keep:
+    if not args.keep:
         try:
-            remove_path(Path(tempfile.gettempdir()).resolve(strict=True), stage_root)
+            remove_path(trusted_temp_root(), stage_root)
             print(f"note  removed the synthetic stage root {stage_root}")
         except OSError as exc:
             print(f"note  kept the synthetic stage root {stage_root} (cleanup failed: {exc})")
