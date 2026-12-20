@@ -271,6 +271,8 @@ env \
 grep -q 'ok    launched only the installed copy' "$work/smoke-run.log" ||
   fail "fixture installed smoke did not report success"
 grep -q 'frame_callback=observed' "$work/summary.md" || fail "summary did not record the probe marker"
+grep -q 'process alive at marker and screenshot' "$work/summary.md" ||
+  fail "summary did not record the live probe process"
 grep -q 'Windows installation/launch remains unproven' "$work/summary.md" ||
   fail "summary did not record the Windows capability limit"
 grep -q 'no updater staging' "$work/summary.md" || fail "summary did not record the updater non-claim"

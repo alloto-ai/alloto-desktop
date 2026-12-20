@@ -194,7 +194,7 @@ write_summary() {
     echo "- DMG-mounted executable sha256: \`$mounted_digest\` (matched the packaged executable)"
     echo "- installed app executable: \`$installed_path\`"
     echo "- installed executable sha256: \`$installed_digest\` (matched the DMG-mounted executable)"
-    echo "- probe marker sha256: \`$marker_digest\` (frame_callback=observed)"
+    echo "- probe marker sha256: \`$marker_digest\` (frame_callback=observed; process alive at marker and screenshot)"
     echo "- screenshot: \`$(basename "$screenshot")\`, $screenshot_bytes bytes, sha256 \`$screenshot_digest\`"
     echo "- screenshot validator: PASS (probe background and all three marker blocks)"
     echo "- installed-app minimum OS check: PASS (exactly macOS 12.0.0)"
@@ -376,10 +376,12 @@ main() {
   grep -qx 'frame_callback=observed' "$marker" || fail "probe marker does not record the frame callback"
   grep -qx 'os=macos' "$marker" || fail "probe marker does not record the macOS platform"
   grep -qx 'arch=aarch64' "$marker" || fail "probe marker does not record the arm64 architecture"
-  echo "Observed probe marker:"
+  kill -0 "$APP_PID" 2>/dev/null || fail "installed app exited after writing the probe marker"
+  echo "Observed probe marker (installed process still running):"
   cat "$marker"
 
   sleep 3
+  kill -0 "$APP_PID" 2>/dev/null || fail "installed app exited before the screenshot"
   "$SCREENCAPTURE" -x "$screenshot_path" || fail "screencapture failed"
   [ -s "$screenshot_path" ] || fail "screenshot is empty: $screenshot_path"
   "$validator_path" "$screenshot_path" || fail "screenshot did not pass the D0 PNG validator"
