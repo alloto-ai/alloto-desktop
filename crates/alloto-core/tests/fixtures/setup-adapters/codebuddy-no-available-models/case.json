@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "codebuddy",
+  "label": "CodeBuddy absent availableModels stays absent",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [],
+  "notes": "Synthetic CodeBuddy edge sample. When availableModels is absent the adapter must not invent the key; only the models array is extended. Real availability filtering is still unobserved.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/codebuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/codebuddy-models.json"]
+}

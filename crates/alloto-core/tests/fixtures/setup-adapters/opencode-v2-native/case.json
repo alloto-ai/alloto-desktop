@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "opencode",
+  "label": "OpenCode 2.x native providers map",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [],
+  "notes": "Synthetic before/expected pair for the OpenCode 2.x native `providers` map. The legacy `provider` map is left untouched, and the comment plus trailing comma survive. Expected values are illustrative, not byte-exact client output.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/opencode.jsonc"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/opencode.jsonc"]
+}

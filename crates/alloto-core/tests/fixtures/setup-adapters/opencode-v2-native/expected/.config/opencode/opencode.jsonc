@@ -1,0 +1,35 @@
+{
+  // Synthetic OpenCode 2.x native-provider sample only. Not a real client file.
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "alloto-dark",
+  "provider": {
+    "legacy-keep": {
+      "name": "Legacy keep"
+    }
+  },
+  "providers": {
+    "keep": {
+      "name": "Keep",
+      "package": "@example/keep",
+      "settings": {
+        "baseURL": "https://keep.example.invalid/v1",
+      },
+      "models": {
+        "keep-model": { "name": "Keep model" }
+      }
+    },
+    "alloto": {
+      "name": "Alloto",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.example.invalid/v1",
+        "apiKey": "SYNTHETIC-NOT-A-KEY"
+      },
+      "models": {
+        "alloto-sample-model": { "name": "Alloto sample model" },
+        "alloto-sample-model-2": { "name": "alloto-sample-model-2" }
+      }
+    }
+  },
+  "model": "alloto/alloto-sample-model"
+}

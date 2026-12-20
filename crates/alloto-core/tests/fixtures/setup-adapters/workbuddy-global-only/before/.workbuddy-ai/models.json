@@ -1,0 +1,11 @@
+{
+  "models": [
+    {
+      "id": "user-model-global",
+      "name": "User Model Global",
+      "vendor": "User",
+      "url": "https://user.example.invalid/v1/chat/completions",
+      "apiKey": "SYNTHETIC-NOT-A-KEY"
+    }
+  ]
+}
