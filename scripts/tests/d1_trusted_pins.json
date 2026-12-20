@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "repository": "alloto-ai/alloto-desktop",
+  "candidate_ref": "refs/pull/17/head",
+  "pins": {
+    "45d1ad449cb70e2d22b337dd70e136a7d6499c9153a0cb3e2f6baa74ef50577c": {
+      "label": "reviewed #17 guards before the main merge",
+      "short": "45d1ad4",
+      "approved": true
+    },
+    "29b0da0eaec2f9177f76c065824d04221b5f6441a88384ae5c9eb42087afed13": {
+      "label": "approved #17 merge preserving the reviewed guards",
+      "short": "29b0da0",
+      "approved": true,
+      "preserves": "45d1ad449cb70e2d22b337dd70e136a7d6499c9153a0cb3e2f6baa74ef50577c"
+    }
+  }
+}
