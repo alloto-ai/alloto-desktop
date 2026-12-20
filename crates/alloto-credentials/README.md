@@ -38,7 +38,9 @@ validation.
   too.
 - macOS `status` is an attributes-only query against the same explicit
   keychain; it does not request or decrypt the secret.
-- A per-instance mutex serializes backend calls.
+- One process-wide mutex serializes backend calls across every store instance,
+  because the macOS interaction policy is process-global. It is held until the
+  query has restored the previous policy.
 - On Windows and on targets without a native Alloto store, construction fails
   closed with `CredentialError::Unavailable`. The crate still compiles so
   workspace-wide checks can cover it. There is no file, environment-variable,
@@ -164,10 +166,13 @@ The desktop adapter must:
    only after the user explicitly chose Load, Authorize, Save, or Replace. A
    typed `InteractionRequired`/`AccessDenied` from the background read means
    the UI should offer that explicit action, not start a prompt on its own.
-4. Not create competing long-lived stores. The per-instance mutex serializes
-   calls, but it does not make a nested call from a prompt callback, `Drop`
-   implementation, or another thread holding the gate safe. Do not re-enter a
-   store call while one is in flight.
+4. Keep one long-lived store, but note that the mutex is process-wide: a second
+   store in the same process waits on the same gate instead of running
+   concurrently. The gate is held until the macOS interaction policy is
+   restored, so a background `read_noninteractive` cannot make an interactive
+   read or save on another store fail closed. The gate does not make a nested
+   call from a prompt callback, `Drop` implementation, or another thread holding
+   the gate safe. Do not re-enter a store call while one is in flight.
 5. Treat `InteractionRequired` as "ask the user to unlock and retry later".
    A background read cannot distinguish a locked keychain from an item that
    this build is not yet authorized to decrypt, so after an app update also
@@ -245,17 +250,43 @@ result=passed
 If the pinned build can read the item, the test fails: that would mean the
 item is not app-bound. The test does not claim a seamless upgrade.
 
-The script gets executable paths from `cargo build --message-format=json`
-instead of guessing a target directory, so it works when hosted CI sets
-`CARGO_TARGET_DIR`. The pinned fixture is built with its own
-`CARGO_TARGET_DIR` under its directory.
+The forward check covers the other direction. It builds a writer pinned from
+`62b4cb2` and the current crate:
+
+```sh
+ALLOTO_NATIVE_CREDENTIAL_TEST=1 \
+ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1 \
+bash crates/alloto-credentials/tests/cross-build/forward-noninteractive.sh
+```
+
+The pinned old build creates the item. The current build's startup/background
+path (`read_noninteractive`) must then fail closed without a prompt, and the old
+item must still be present and readable by the old build:
+
+```text
+old_build_create=STORED MATCH
+new_build_noninteractive_read=DENIED
+old_item_preserved=true
+old_build_read_after_denial=MATCH
+forward_noninteractive_reauthorization_required=true
+result=passed
+```
+
+Presence is checked with an attributes-only `security find-generic-password`
+query without `-w`, so the old secret is never requested or printed. This is
+evidence for a separately built pinned writer, not for an actual prior installed
+release; the exact installed-build upgrade remains a manual/disposable-guest
+step. The helper scripts get executable paths from
+`cargo build --message-format=json` instead of guessing a target directory, so
+they work when hosted CI sets `CARGO_TARGET_DIR`. Each pinned fixture is built
+with its own `CARGO_TARGET_DIR` under its directory.
 
 The Windows test checks that `CredentialStore::native()` returns
 `CredentialError::Unavailable` and does not touch Credential Manager.
 
 Do not run these tests on a developer machine. For a disposable Tart guest
-without a Rust toolchain or network, build the test binary and the two helper
+without a Rust toolchain or network, build the test binary and the three helper
 binaries on the matching host architecture and pass the helpers via
-`ALLOTO_CREDENTIAL_PROBE_BIN` and `ALLOTO_CREDENTIAL_PINNED_READER_BIN`; the
-script then skips its builds. No key is printed: the helpers read only
-synthetic input and compare it.
+`ALLOTO_CREDENTIAL_PROBE_BIN`, `ALLOTO_CREDENTIAL_PINNED_READER_BIN`, and
+`ALLOTO_CREDENTIAL_PINNED_WRITER_BIN`; the scripts then skip their builds. No
+key is printed: the helpers read only synthetic input and compare it.

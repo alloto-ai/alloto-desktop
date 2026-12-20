@@ -61,9 +61,11 @@
 //! 1. Keep one `Arc<CredentialStore>` and call it from a background task
 //!    (`cx.background_executor()` or equivalent), then deliver the typed result
 //!    back to the foreground through a channel.
-//! 2. Serialize read/store/remove/status work. The store already has an
-//!    internal gate so calls through one instance do not overlap; do not create
-//!    competing long-lived stores.
+//! 2. Serialize read/store/remove/status work. One process-wide gate serializes
+//!    every native call across all stores and is held until the macOS
+//!    interaction policy has been restored, because that policy is
+//!    process-global. Keep one `Arc<CredentialStore>`; a second store in the
+//!    same process waits on the same gate instead of running concurrently.
 //! 3. Never call a store method from a nested callback, prompt handler, or
 //!    `Drop` implementation that might run while another store call is in
 //!    flight. That is the reentrancy rule; the gate does not make nested calls
@@ -118,13 +120,30 @@ pub const ACCOUNT: &str = "api-key";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const WINDOWS_TARGET: &str = "ai.alloto.desktop/api-key";
 
+/// Serializes every native credential operation in this process.
+///
+/// macOS Keychain interaction policy (`SecKeychain::disable_user_interaction`)
+/// is process-wide, not per-store: a background read that disables prompts
+/// would otherwise make an interactive read or save on another store fail
+/// closed. The gate is therefore a single process-wide mutex shared by every
+/// [`CredentialStore`], and it is held until the backend has restored the
+/// previous policy.
+static NATIVE_GATE: Mutex<()> = Mutex::new(());
+
+fn lock_native() -> MutexGuard<'static, ()> {
+    // A panic in a backend must not permanently brick every credential store.
+    NATIVE_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// The single Alloto API key store.
 ///
-/// All methods block. See the crate documentation for the GPUI/D1 background
+/// All methods block. Every store in the process acquires the same
+/// process-wide gate. See the crate documentation for the GPUI/D1 background
 /// and reentrancy rules.
 pub struct CredentialStore {
     backend: Box<dyn Backend>,
-    gate: Mutex<()>,
 }
 
 impl CredentialStore {
@@ -137,7 +156,6 @@ impl CredentialStore {
     pub fn native() -> Result<Self, CredentialError> {
         Ok(Self {
             backend: Box::new(platform::NativeBackend::new()?),
-            gate: Mutex::new(()),
         })
     }
 
@@ -150,7 +168,7 @@ impl CredentialStore {
     /// after an explicit user action. For automatic load at startup use
     /// [`read_noninteractive`](Self::read_noninteractive).
     pub fn read(&self) -> Result<ReadOutcome, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.read()
     }
 
@@ -159,8 +177,10 @@ impl CredentialStore {
     /// This is the method for an automatic load at startup or any other
     /// background path. On macOS it temporarily disables Keychain user
     /// interaction for this one query and restores the previous policy before
-    /// returning. If the item is locked, or this app build is not authorized to
-    /// decrypt it, the call returns [`CredentialError::InteractionRequired`] or
+    /// returning. The process-wide gate is held until that restoration, so no
+    /// other store can read or write while prompts are disabled. If the item is
+    /// locked, or this app build is not authorized to decrypt it, the call
+    /// returns [`CredentialError::InteractionRequired`] or
     /// [`CredentialError::AccessDenied`]; the stored item is left unchanged and
     /// the user can then choose to authorize access or re-enter the key.
     ///
@@ -168,7 +188,7 @@ impl CredentialStore {
     /// disabled. Missing and found remain outcomes, not errors. There is no
     /// fallback store and nothing is written.
     pub fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.read_noninteractive()
     }
 
@@ -190,7 +210,7 @@ impl CredentialStore {
     /// This does not validate the key against a server and does not write any
     /// user or client configuration.
     pub fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.store(key)
     }
 
@@ -198,7 +218,7 @@ impl CredentialStore {
     ///
     /// Missing is an outcome, not an error.
     pub fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.remove()
     }
 
@@ -209,29 +229,25 @@ impl CredentialStore {
     /// the fixed blob is read into the OS buffer and immediately freed without
     /// parsing or exposing it.
     pub fn status(&self) -> Result<CredentialStatus, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.status()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        // A panic in a backend must not permanently brick the credential store.
-        self.gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[cfg(test)]
     fn with_backend(backend: impl Backend + 'static) -> Self {
         Self {
             backend: Box::new(backend),
-            gate: Mutex::new(()),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
 
     use zeroize::Zeroize;
 
@@ -529,5 +545,172 @@ mod tests {
         let debug = format!("{outcome:?}");
         assert!(!debug.contains("alloto-unit-test-key"));
         assert!(debug.contains("<redacted>"));
+    }
+
+    fn native_gate_is_free() -> bool {
+        match NATIVE_GATE.try_lock() {
+            Ok(guard) => {
+                drop(guard);
+                true
+            }
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                drop(poisoned.into_inner());
+                true
+            }
+            Err(std::sync::TryLockError::WouldBlock) => false,
+        }
+    }
+
+    /// Synthetic model of the process-wide macOS interaction policy.
+    ///
+    /// The real backend installs the no-prompt policy inside
+    /// `read_noninteractive` and restores it before returning. The store must
+    /// hold the process-wide gate for that entire window.
+    struct BackgroundRead {
+        entered: Mutex<Option<Sender<()>>>,
+        release: Mutex<Option<Receiver<()>>>,
+        policy: Arc<AtomicBool>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Backend for BackgroundRead {
+        fn read(&self) -> Result<ReadOutcome, CredentialError> {
+            unreachable!("the background test backend only serves noninteractive reads")
+        }
+
+        fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+            self.log.lock().expect("log").push("background-enter");
+            assert!(
+                self.policy.load(Ordering::SeqCst),
+                "the background read must start with interaction allowed"
+            );
+            self.policy.store(false, Ordering::SeqCst);
+            if let Some(entered) = self.entered.lock().expect("entered").take() {
+                entered.send(()).expect("signal background entry");
+            }
+            self.release
+                .lock()
+                .expect("release")
+                .take()
+                .expect("release sender")
+                .recv()
+                .expect("wait for release");
+            self.policy.store(true, Ordering::SeqCst);
+            self.log.lock().expect("log").push("background-exit");
+            Ok(ReadOutcome::Missing)
+        }
+
+        fn store(&self, _key: &ApiKey) -> Result<(), CredentialError> {
+            unreachable!("the background test backend never stores")
+        }
+
+        fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+            unreachable!("the background test backend never removes")
+        }
+    }
+
+    struct InteractiveRead {
+        policy: Arc<AtomicBool>,
+        observed: Arc<Mutex<Option<bool>>>,
+        log: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Backend for InteractiveRead {
+        fn read(&self) -> Result<ReadOutcome, CredentialError> {
+            self.log.lock().expect("log").push("interactive-enter");
+            *self.observed.lock().expect("observed") = Some(self.policy.load(Ordering::SeqCst));
+            Ok(ReadOutcome::Missing)
+        }
+
+        fn store(&self, _key: &ApiKey) -> Result<(), CredentialError> {
+            unreachable!("the interactive test backend never stores")
+        }
+
+        fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+            unreachable!("the interactive test backend never removes")
+        }
+    }
+
+    #[test]
+    fn process_gate_serializes_stores_and_restores_policy_before_release() {
+        let policy = Arc::new(AtomicBool::new(true));
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let observed = Arc::new(Mutex::new(None));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let background = CredentialStore::with_backend(BackgroundRead {
+            entered: Mutex::new(Some(entered_tx)),
+            release: Mutex::new(Some(release_rx)),
+            policy: Arc::clone(&policy),
+            log: Arc::clone(&log),
+        });
+        let interactive = CredentialStore::with_backend(InteractiveRead {
+            policy: Arc::clone(&policy),
+            observed: Arc::clone(&observed),
+            log: Arc::clone(&log),
+        });
+
+        let background_thread = thread::spawn(move || background.read_noninteractive());
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the background read must enter its backend");
+        assert!(
+            !native_gate_is_free(),
+            "the process-wide gate must be held for the whole native query"
+        );
+        assert!(
+            !policy.load(Ordering::SeqCst),
+            "the background query must have installed the no-prompt policy"
+        );
+
+        let (started_tx, started_rx) = mpsc::channel();
+        let interactive_thread = thread::spawn(move || {
+            started_tx
+                .send(())
+                .expect("signal before the interactive call");
+            interactive.read()
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the interactive call must start");
+        // The background backend still holds the gate here, so a correct
+        // process-wide gate cannot let the interactive backend run. Bounded
+        // only to give the spawned thread time to reach the gate; this is a
+        // negative check, so a slow runner cannot make it fail spuriously.
+        thread::sleep(Duration::from_millis(500));
+        assert!(
+            !log.lock().expect("log").contains(&"interactive-enter"),
+            "an interactive read on another store overlapped the background query"
+        );
+        assert!(
+            observed.lock().expect("observed").is_none(),
+            "the interactive backend must not run while interaction is disabled"
+        );
+
+        release_tx.send(()).expect("release the background query");
+        background_thread
+            .join()
+            .expect("background thread")
+            .expect("background read");
+        interactive_thread
+            .join()
+            .expect("interactive thread")
+            .expect("interactive read");
+
+        assert!(
+            policy.load(Ordering::SeqCst),
+            "the background query must restore interaction before releasing the gate"
+        );
+        assert_eq!(
+            *observed.lock().expect("observed"),
+            Some(true),
+            "the interactive read must observe the restored policy"
+        );
+        assert_eq!(
+            log.lock().expect("log").as_slice(),
+            ["background-enter", "background-exit", "interactive-enter"],
+            "the background query must finish and restore policy before the interactive read starts"
+        );
     }
 }
