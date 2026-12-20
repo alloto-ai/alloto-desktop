@@ -139,6 +139,11 @@ impl NativeBackend {
     }
 
     fn ensure_pinned_is_default(&self) -> Result<(), CredentialError> {
+        // This reads the process-visible default. The legacy Security
+        // framework caches that preference for up to 30 seconds, so a change
+        // made by another process may be observed late. The cached view still
+        // names the pinned keychain, so a save stays on the pinned keychain
+        // rather than following the new default.
         let current =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(map_error)?;
         if !ptr::eq(

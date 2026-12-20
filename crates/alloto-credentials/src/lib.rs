@@ -29,10 +29,14 @@
 //! deletes the previous item.
 //!
 //! Before a macOS save, the current user default must match the pinned
-//! keychain and its file must still exist. First save creates a non-secret
-//! placeholder; only the exact item verified to belong to the pinned
-//! keychain receives the key. If ownership cannot be confirmed, the backend
-//! returns an error without looking for or deleting a rollback target.
+//! keychain and its file must still exist. The legacy Security framework
+//! caches the user-domain default for a short interval (currently 30
+//! seconds), so a change made by another process may not be visible until
+//! then; while the cached view still names the pinned keychain the save stays
+//! on that keychain and never switches to the new default. First save creates
+//! a non-secret placeholder; only the exact item verified to belong to the
+//! pinned keychain receives the key. If ownership cannot be confirmed, the
+//! backend returns an error without looking for or deleting a rollback target.
 //! There is no plaintext fallback.
 //!
 //! Windows Credential Manager generic credentials are scoped to the logged-in

@@ -26,8 +26,14 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
+use core_foundation::base::TCFType;
+use security_framework::os::macos::keychain::{
+    KeychainUserInteractionLock, SecKeychain, SecPreferencesDomain,
+};
+use security_framework_sys::base::SecKeychainRef;
 
 use alloto_credentials::{
     ACCOUNT, ApiKey, CredentialError, CredentialStatus, CredentialStore, ReadOutcome,
@@ -80,6 +86,61 @@ fn parse_default_keychain(stdout: &str) -> String {
         .and_then(|value| value.strip_suffix('"'))
         .unwrap_or(trimmed)
         .to_owned()
+}
+
+// `SecKeychainGetPath` is not re-exported by security-framework. The test uses
+// it only to observe the process-visible default keychain; it never reads item
+// data through this call.
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecKeychainGetPath(
+        keychain: SecKeychainRef,
+        io_path_length: *mut u32,
+        path_name: *mut std::ffi::c_char,
+    ) -> i32;
+}
+
+fn current_default_path() -> Option<PathBuf> {
+    let keychain = SecKeychain::default_for_domain(SecPreferencesDomain::User).ok()?;
+    let mut buffer = vec![0u8; 4096];
+    let mut length = u32::try_from(buffer.len()).ok()?;
+    // SAFETY: `buffer` is a writable allocation of `length` bytes and the
+    // keychain reference is a live object from the safe wrapper.
+    let status = unsafe {
+        SecKeychainGetPath(
+            keychain.as_concrete_TypeRef(),
+            &mut length,
+            buffer.as_mut_ptr().cast(),
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let end = buffer.iter().position(|byte| *byte == 0)?;
+    std::str::from_utf8(&buffer[..end]).ok().map(PathBuf::from)
+}
+
+// Security.framework caches the legacy keychain preference for up to 30
+// seconds (`kDLDbListCFPrefRevertInterval` in Apple's Security source). A
+// default changed by another process (`/usr/bin/security` here) is therefore
+// not visible to this process immediately. Wait for the public default query
+// to report the change instead of relaxing the assertion or touching the
+// preference cache from the test.
+fn wait_for_process_default(path: &Path) {
+    let expected = fs::canonicalize(path).expect("canonicalize the expected keychain");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let observed = current_default_path().and_then(|current| fs::canonicalize(current).ok());
+        if observed.as_deref() == Some(expected.as_path()) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the process did not observe {} as the default keychain within 60s",
+            path.display()
+        );
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 struct DisposableKeychain {
@@ -153,6 +214,7 @@ impl DisposableKeychain {
 
     fn set_default(&self, path: &Path) {
         run_security(&["default-keychain", "-s", &path.to_string_lossy()]);
+        wait_for_process_default(path);
     }
 }
 
@@ -233,6 +295,8 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Missing);
 
     // A changed default is refused before either keychain is written.
+    // `set_default` waits for this process's legacy preference cache to see the
+    // external change (up to 30 seconds); the refusal itself is unchanged.
     let other_path = fixture.create_other_keychain();
     fixture.set_default(&other_path);
     assert_eq!(store.store(&first), Err(CredentialError::Unavailable));

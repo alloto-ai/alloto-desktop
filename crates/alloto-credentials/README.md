@@ -59,9 +59,14 @@ reauthorization. This is intentional:
 - a failed replace never triggers deletion of the previous item.
 
 Before a save, the current user default must match the pinned keychain and
-its file must still exist. On first save the legacy create call receives only a
-non-secret placeholder. The key is written only to the exact returned item,
-after its owning keychain and path are verified against the pin. A duplicate
+its file must still exist. The legacy Security framework caches the
+user-domain default for a short interval (currently 30 seconds), so a change
+made by another process may not be visible until then; while the cached view
+still names the pinned keychain the save stays on that keychain and never
+switches to the new default. On first save the legacy create call receives
+only a non-secret placeholder. The key is written only to the exact returned
+item, after its owning keychain and path are verified against the pin. A
+duplicate
 after a missing lookup is ambiguous and does not trigger a replace. An
 unconfirmed save can leave a placeholder that is not a valid API key; the
 backend never deletes an item to roll back a save, searches another keychain,
