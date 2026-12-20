@@ -112,12 +112,14 @@ archive's components and `rustc`/`cargo` bytes. It extracts only the reviewed
 components and installs them with the archive's official `install.sh` into a
 private synthetic temp prefix; no rustup remote or self-update path is used.
 
-Before any installed binary is executed, every file in the reviewed `rustc`,
-`cargo` and `rust-std` component manifests is hashed and compared with the
-verified archive, including compiler libraries and rust-std. The installed
-component list, `bin`, top-level `lib` files and host `bin`/`lib` directories
-must match exactly; missing, changed or unexpected relevant files fail closed.
-Release, commit and host checks run only after that tree proof.
+Before any installed file is opened, the verifier walks the physical Darwin
+temp ancestry and the installed prefix with no-follow directory handles. It
+rejects links and special files throughout the prefix, including in installer
+bookkeeping. It then checks the component list and hashes every file in the
+reviewed `rustc`, `cargo` and `rust-std` manifests against the verified archive.
+The `bin`, top-level `lib` files and host `bin`/`lib` inventories must match;
+missing, changed or unexpected relevant files fail closed. Release, commit
+and host probes run only after that tree proof.
 
 An empty `CARGO_HOME` and target are created and a fixed dependency-free example
 is compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
@@ -128,9 +130,8 @@ same still-live listener accepts a second unsandboxed control afterwards. A
 timeout or connection refusal is not accepted as denial. The report records the
 runner, 64-character `GITHUB_SHA`, channel/archive hashes, component tree
 hashes, network checks, build/run exit codes and the example marker.
-Prerequisites fail closed. The script writes no report path: it prints JSON only,
-and the workflow redirects it into a fresh exclusive `mktemp` file in a checked
-private `RUNNER_TEMP`.
+Prerequisites fail closed. The script prints bounded JSON directly to the job
+log; neither the script nor the workflow writes a report file.
 
 This slice does not prove the full Alloto dependency closure, process-tree
 cleanup, cancellation, accounts or a candidate. Run only the benign synthetic

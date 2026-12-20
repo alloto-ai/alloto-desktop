@@ -64,30 +64,4 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          report_dir="${RUNNER_TEMP:?}"
-          [[ "$report_dir" = /* ]]
-          [[ -d "$report_dir" ]]
-          [[ ! -L "$report_dir" ]]
-          [[ -O "$report_dir" ]]
-          mode="$(/usr/bin/stat -f '%Lp' "$report_dir")"
-          (( (8#$mode & 8#077) == 0 ))
-          report="$(/usr/bin/mktemp "$report_dir/d1-toolchain-report.XXXXXX")"
-          set +e
-          /usr/bin/python3 -B scripts/tests/d1_toolchain_preflight.py >"$report"
-          rc=$?
-          set -e
-          cat "$report"
-          if [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
-          {
-            echo "### D1 toolchain preflight (first slice)"
-            echo ""
-            echo "- check: toolchain-preflight"
-            echo "- workflow: d1-toolchain-preflight.yml"
-            echo "- archive, components, version, arch, network and example checks: passed"
-            echo ""
-            echo '```json'
-            cat "$report"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          exec /usr/bin/python3 -B scripts/tests/d1_toolchain_preflight.py

@@ -6,7 +6,7 @@ official Rust distribution archive can be downloaded, verified, installed from
 those reviewed bytes with the official installer, and used to compile and run a
 dependency-free example under native OS network denial.  Every installed
 component file is checked against the verified archive before the first
-execution, and the report is stdout-only for a checked private workflow output.
+execution, and the report goes directly to the workflow log on stdout.
 
 Pins are carried from the reviewed #36 draft (a289f9a); no candidate commit,
 rustup remote, sudo, account creation, dependency closure, publish or deploy is
@@ -24,6 +24,7 @@ import platform as platform_module
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -31,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -94,6 +96,7 @@ EXAMPLE_FILES = {
 }
 
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+# Use Darwin's physical system path; never resolve links in the installed path.
 TEMP_PARENT = Path("/private/var/tmp")
 TRUSTED_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 
@@ -107,10 +110,14 @@ def timestamp() -> str:
 
 
 def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
+        return sha256_stream(handle)
+
+
+def sha256_stream(handle) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -423,75 +430,131 @@ def tree_sha256(files: dict[str, str]) -> str:
     return digest.hexdigest()
 
 
+@contextmanager
+def directory_fd(path: Path, *, parent_fd: int | None = None, system_temp: bool = False):
+    require(
+        path.anchor == ("/" if parent_fd is None else "") and ".." not in path.parts,
+        f"unsafe directory path: {path}",
+    )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags) if parent_fd is None else os.dup(parent_fd)
+    try:
+        if system_temp:
+            root = os.fstat(fd)
+            require(root.st_uid == 0 and not root.st_mode & 0o022, "untrusted system root")
+        parts = path.parts[1:] if parent_fd is None else path.parts
+        for index, part in enumerate(parts):
+            try:
+                child = os.open(part, flags, dir_fd=fd)
+            except OSError as exc:
+                raise PreflightError(f"missing, linked or invalid directory: {path}") from exc
+            os.close(fd)
+            fd = child
+            if system_temp:
+                info = os.fstat(fd)
+                # Darwin's system temp permits creation, but not moves by other users.
+                sticky_leaf = index == len(parts) - 1 and info.st_mode & stat.S_ISVTX
+                require(
+                    info.st_uid == 0 and (sticky_leaf or not info.st_mode & 0o022),
+                    f"untrusted system temp ancestry: {path}",
+                )
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def installed_inventory(fd: int, base: Path = Path()) -> set[str]:
+    files: set[str] = set()
+    for name in sorted(os.listdir(fd)):
+        path = base / name
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            with directory_fd(Path(name), parent_fd=fd) as child:
+                files.update(installed_inventory(child, path))
+        else:
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                f"installed path is linked or not a regular file: {path}",
+            )
+            files.add(path.as_posix())
+    return files
+
+
+@contextmanager
+def installed_file(prefix_fd: int, relative: str):
+    path = Path(relative)
+    with directory_fd(path.parent, parent_fd=prefix_fd) as fd:
+        file_fd = os.open(
+            path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
+        )
+        try:
+            info = os.fstat(file_fd)
+            require(
+                stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                f"installed path is linked or not a regular file: {relative}",
+            )
+            with os.fdopen(file_fd, "rb", closefd=False) as handle:
+                yield handle
+        finally:
+            os.close(file_fd)
+
+
 def verify_installed_tree(
     toolchain: Path,
     *,
     expected_files: dict[str, str],
     required_components: tuple[str, ...],
 ) -> dict:
+    components_relative = "lib/rustlib/components"
     installed: dict[str, str] = {}
-    for relative, expected in expected_files.items():
-        path = toolchain / relative
+    with directory_fd(toolchain) as prefix_fd:
+        # Finish the no-follow inventory before opening any installed file.
+        files = installed_inventory(prefix_fd)
+        for relative in expected_files:
+            require(relative in files, f"installed component file is missing: {relative}")
+        require(components_relative in files, "installed component list is missing")
+
+        for relative_dir in (
+            "bin", f"lib/rustlib/{HOST_TRIPLE}/bin", f"lib/rustlib/{HOST_TRIPLE}/lib",
+        ):
+            require(relative_dir not in files, f"{relative_dir} is not a directory")
+            require(
+                {p for p in files if p.startswith(relative_dir + "/")}
+                == {p for p in expected_files if p.startswith(relative_dir + "/")},
+                f"unexpected installed files in {relative_dir}",
+            )
+        # The installer also writes bookkeeping under lib/rustlib, not payload files.
         require(
-            not path.is_symlink() and path.is_file(),
-            f"installed component file is missing or linked: {relative}",
+            {p for p in files if PurePosixPath(p).parent == PurePosixPath("lib")}
+            == {p for p in expected_files if PurePosixPath(p).parent == PurePosixPath("lib")},
+            "unexpected installed files in lib",
         )
-        actual = sha256_file(path)
-        require(actual == expected, f"installed component file changed: {relative}")
-        installed[relative] = actual
+
+        with installed_file(prefix_fd, components_relative) as handle:
+            component_bytes = handle.read(4097)
+        require(len(component_bytes) <= 4096, "components exceeded its bound")
+        component_lines = [
+            line.strip() for line in component_bytes.decode("utf-8", "replace").splitlines()
+            if line.strip()
+        ]
+        require(
+            len(component_lines) == len(set(component_lines)),
+            "installed component list contains duplicates",
+        )
+        require(
+            set(component_lines) == set(required_components),
+            "installed component list differs from the reviewed set",
+        )
+        for relative, expected in expected_files.items():
+            with installed_file(prefix_fd, relative) as handle:
+                actual = sha256_stream(handle)
+            require(actual == expected, f"installed component file changed: {relative}")
+            installed[relative] = actual
     tree = tree_sha256(installed)
     require(
         tree == tree_sha256(expected_files),
         "installed component tree hash changed",
     )
-
-    components_path = toolchain / "lib" / "rustlib" / "components"
-    require(components_path.is_file(), "installed component list is missing")
-    component_lines = [
-        line.strip()
-        for line in read_bounded(components_path, max_bytes=4096).splitlines()
-        if line.strip()
-    ]
-    require(
-        len(component_lines) == len(set(component_lines)),
-        "installed component list contains duplicates",
-    )
-    require(
-        set(component_lines) == set(required_components),
-        "installed component list differs from the reviewed set",
-    )
-
-    relevant_dirs = {
-        "bin": "children",
-        "lib": "files",
-        f"lib/rustlib/{HOST_TRIPLE}/bin": "children",
-        f"lib/rustlib/{HOST_TRIPLE}/lib": "children",
-    }
-    for relative_dir, mode in relevant_dirs.items():
-        base = toolchain / relative_dir
-        if mode == "files":
-            expected = {
-                relative for relative in expected_files
-                if PurePosixPath(relative).parent == PurePosixPath(relative_dir)
-            }
-        else:
-            expected = {
-                relative for relative in expected_files
-                if relative.startswith(relative_dir + "/")
-            }
-        actual: set[str] = set()
-        if base.exists():
-            require(
-                not base.is_symlink() and base.is_dir(),
-                f"{relative_dir} is not a directory",
-            )
-            candidates = base.iterdir() if mode == "files" else base.rglob("*")
-            for path in candidates:
-                if path.is_symlink():
-                    raise PreflightError(f"installed {relative_dir} contains a link")
-                if path.is_file():
-                    actual.add(str(path.relative_to(toolchain)))
-        require(actual == expected, f"unexpected installed files in {relative_dir}")
 
     return {
         "file_count": len(installed),
@@ -870,9 +933,8 @@ def main(
         report["checks"]["launch"] = True
         report["stage"] = "temp"
         require(SANDBOX_EXEC.is_file(), "the macOS sandbox launcher is missing")
-        require(TEMP_PARENT.is_dir(), "the synthetic temp parent is missing")
-        temp = Path(tempfile.mkdtemp(prefix="alloto-toolchain-preflight-", dir=TEMP_PARENT))
-        os.chmod(temp, 0o700)
+        with directory_fd(TEMP_PARENT, system_temp=True):
+            temp = Path(tempfile.mkdtemp(prefix="alloto-toolchain-preflight-", dir=TEMP_PARENT))
         extract_root = prepare_temp_layout(temp)
         report["stage"] = "download"
         channel = temp / "downloads" / "channel-rust-1.100.1.toml"

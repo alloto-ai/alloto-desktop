@@ -2,8 +2,8 @@
 
 These tests do not download or install the Rust archive, do not run
 `sandbox-exec`, do not create accounts, and do not execute candidate code.
-They inspect the reviewed pins, synthetic archives, the example fixture and the
-workflow contract only.
+They check the reviewed pins, synthetic archives and installed trees, the
+example fixture, and the workflow contract with a stub.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -314,8 +315,11 @@ class ArchiveTests(unittest.TestCase):
 
     def test_installed_component_tree_is_verified_before_execution(self):
         with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
+            root = Path(raw).resolve()
             toolchain = self.installed_tree(root)
+            rustlib = toolchain / "lib" / "rustlib"
+            (rustlib / "manifest-rustc").write_text("file:bin/rustc\n")
+            (rustlib / "rust-installer-version").write_text("3\n")
             installed = preflight.verify_installed_tree(
                 toolchain,
                 expected_files=self.expected_files(),
@@ -367,6 +371,58 @@ class ArchiveTests(unittest.TestCase):
                     expected_files=self.expected_files(),
                     required_components=preflight.REQUIRED_COMPONENTS,
                 )
+
+    def test_installed_paths_are_checked_before_any_file_open(self):
+        host_dir = f"lib/rustlib/{preflight.HOST_TRIPLE}"
+        for relative, kind in (
+            ("..", "link"), (".", "link"), ("bin", "link"), ("bin/rustc", "link"),
+            ("lib/rustlib", "link"), (host_dir, "link"), ("share/doc", "link"),
+            ("lib/rustlib/components", "link"), ("lib/rustlib/manifest-rustc", "link"),
+            (f"{host_dir}/bin", "link"), (f"{host_dir}/bin", "file"),
+            ("bin/unexpected", "fifo"), ("bin/rustc", "hardlink"),
+        ):
+            with self.subTest(relative=relative, kind=kind), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw).resolve()
+                toolchain = self.installed_tree(root / "install")
+                doc = toolchain / "share/doc/readme"
+                doc.parent.mkdir(parents=True)
+                doc.write_bytes(b"synthetic-doc")
+                expected = {
+                    **self.expected_files(),
+                    "share/doc/readme": hashlib.sha256(b"synthetic-doc").hexdigest(),
+                }
+                path = toolchain.parent if relative == ".." else toolchain / relative
+                if kind == "fifo":
+                    os.mkfifo(path)
+                elif kind == "hardlink":
+                    os.link(path, root / "fixture-link")
+                elif kind == "file":
+                    path.write_bytes(b"unexpected")
+                else:
+                    moved = root / "moved"
+                    if path.exists():
+                        path.rename(moved)
+                    path.symlink_to(moved)
+
+                real_open = os.open
+
+                def directories_only(path, flags, *args, **kwargs):
+                    self.assertTrue(flags & os.O_DIRECTORY, "opened an installed file")
+                    return real_open(path, flags, *args, **kwargs)
+
+                content_open = AssertionError("opened an installed file")
+                with (
+                    mock.patch.object(preflight, "open", side_effect=content_open, create=True),
+                    mock.patch.object(Path, "open", side_effect=content_open),
+                    mock.patch.object(os, "open", side_effect=directories_only),
+                    self.assertRaises(preflight.PreflightError),
+                ):
+                    preflight.verify_installed_tree(
+                        toolchain,
+                        expected_files=expected,
+                        required_components=preflight.REQUIRED_COMPONENTS,
+                    )
+
 
 class ExampleTests(unittest.TestCase):
     def test_verify_example_accepts_fixture_and_rejects_dependencies(self):
@@ -572,23 +628,25 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, self.active)
 
-    def test_output_is_a_fresh_exclusive_private_runner_temp_file(self):
-        self.assertIn("report_dir=\"${RUNNER_TEMP:?}\"", self.active)
-        self.assertIn('[[ "$report_dir" = /* ]]', self.active)
-        self.assertIn('[[ -d "$report_dir" ]]', self.active)
-        self.assertIn('[[ ! -L "$report_dir" ]]', self.active)
-        self.assertIn('[[ -O "$report_dir" ]]', self.active)
-        self.assertIn("mode=\"$(/usr/bin/stat -f '%Lp' \"$report_dir\")\"", self.active)
-        self.assertIn("(( (8#$mode & 8#077) == 0 ))", self.active)
-        self.assertIn('report="$(/usr/bin/mktemp "$report_dir/d1-toolchain-report.XXXXXX")"', self.active)
-        self.assertIn('>"$report"', self.active)
-        self.assertNotIn("--report", self.active)
-        self.assertNotIn("--_result", self.active)
-
-    def test_workflow_runs_the_slice_script(self):
-        self.assertIn("scripts/tests/d1_toolchain_preflight.py", self.active)
-        self.assertIn('cat "$report"', self.active)
-        self.assertIn("$GITHUB_STEP_SUMMARY", self.active)
+    def test_workflow_runs_the_slice_with_stdout_and_exit_status_unchanged(self):
+        step = self.active.split("name: Verify pinned toolchain and offline example", 1)[1]
+        commands = step.split("run: |", 1)[1]
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            runner_temp = root / "runner-temp"
+            runner_temp.mkdir()
+            runner_temp.chmod(0o755)
+            stub = root / "scripts/tests/d1_toolchain_preflight.py"
+            stub.parent.mkdir(parents=True)
+            stub.write_text('print("synthetic report")\nraise SystemExit(19)\n')
+            result = subprocess.run(
+                ["/bin/bash", "-c", commands], cwd=root,
+                env={"RUNNER_TEMP": str(runner_temp)}, capture_output=True, text=True,
+                timeout=5,
+            )
+            self.assertEqual(result.returncode, 19, result.stderr)
+            self.assertEqual(result.stdout, "synthetic report\n")
+            self.assertEqual(list(runner_temp.iterdir()), [])
 
 class ScriptBoundaryTests(unittest.TestCase):
     def test_script_has_no_privilege_account_or_candidate_path(self):
