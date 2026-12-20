@@ -13,7 +13,7 @@ use super::contract::{
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEditError, KeyEntry, KeyEntryStatus,
+    KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
 };
 use super::preferences::{PreferenceApi, SettingsPreferences};
 
@@ -110,6 +110,7 @@ pub struct ManualConfig {
     base_url: String,
     key: String,
     model: String,
+    key_copyable: bool,
 }
 
 impl std::fmt::Debug for ManualConfig {
@@ -126,9 +127,18 @@ impl ManualConfig {
     pub fn value(&self, field: ManualField) -> &str {
         match field {
             ManualField::BaseUrl => &self.base_url,
-            ManualField::Key => &self.key,
+            ManualField::Key if self.key_copyable => &self.key,
+            // Defense in depth: even a caller that bypasses
+            // `copy_manual_value` cannot read the credential-lifecycle key.
+            ManualField::Key => "",
             ManualField::Model => &self.model,
         }
+    }
+
+    /// A key that came through the credential lifecycle is never copyable from
+    /// the manual-steps screen. Preview/test cores keep their existing behavior.
+    pub fn key_copyable(&self) -> bool {
+        self.key_copyable
     }
 }
 
@@ -159,6 +169,8 @@ pub enum ManualCopyUnavailable {
     Offline,
     /// This build has no real service address wired, so no value is real.
     NotWired,
+    /// The key is held by the credential lifecycle and is never copyable here.
+    KeyNotCopyable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +201,7 @@ pub struct UiSession {
     key: Option<ApiKey>,
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
+    validator: Option<std::sync::Arc<dyn super::contract::KeyValidator>>,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     /// True only after a durable read succeeded. A failed read keeps the store
     /// attached but leaves every switch non-interactive, so a blank default can
@@ -200,6 +213,7 @@ pub struct UiSession {
 impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
+        let validator = core.key_validator();
         let language_setting = LanguageSetting::System;
         let language = language_setting.resolve(system_language);
         let mut state = UiState {
@@ -226,6 +240,7 @@ impl UiSession {
             key: None,
             manual: None,
             key_entry: None,
+            validator,
             preferences: None,
             preferences_loaded: false,
             core,
@@ -320,6 +335,9 @@ impl UiSession {
     /// change the key. Cancelling or navigating away does not restore them;
     /// only a new successful validation does.
     pub fn change_key(&mut self) {
+        if let Some(entry) = &mut self.key_entry {
+            entry.invalidate_validation();
+        }
         self.key = None;
         self.state.catalog = None;
         self.manual = None;
@@ -428,6 +446,9 @@ impl UiSession {
             base_url: endpoint.base_url.clone(),
             key: key.expose().to_owned(),
             model: model.to_owned(),
+            // A key entered through the credential lifecycle never leaves it
+            // for the clipboard. Only the non-secret address and model copy.
+            key_copyable: self.key_entry.is_none(),
         })
     }
 
@@ -439,16 +460,22 @@ impl UiSession {
         mut write: impl FnMut(&str),
     ) -> Result<String, ManualCopyUnavailable> {
         let config = self.manual_config()?;
+        if field == ManualField::Key && !config.key_copyable() {
+            return Err(ManualCopyUnavailable::KeyNotCopyable);
+        }
         let value = config.value(field).to_owned();
         write(&value);
         Ok(value)
     }
 
     /// The raw key is only exposed to the copy button on the manual-steps
-    /// screen for the fixed preview token. A Key saved through the explicit
+    /// screen for the fixed preview token. A Key attached through the explicit
     /// credential lifecycle is never returned here, so the Steps screen cannot
     /// reveal or copy a real value.
     pub fn key_for_copy(&self) -> Option<&str> {
+        if self.key_entry.is_some() {
+            return None;
+        }
         self.key.as_ref().map(ApiKey::expose)
     }
 
@@ -495,36 +522,71 @@ impl UiSession {
     }
 
     pub fn append_key_text(&mut self, text: &str) {
-        if let Some(entry) = &mut self.key_entry {
-            let _ = entry.append_text(text);
+        let changed = self
+            .key_entry
+            .as_mut()
+            .is_some_and(|entry| entry.append_text(text).is_ok());
+        if changed {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
         }
     }
 
     pub fn backspace_key(&mut self) {
-        if let Some(entry) = &mut self.key_entry {
-            entry.backspace();
+        let changed = self
+            .key_entry
+            .as_mut()
+            .is_some_and(|entry| entry.backspace());
+        if changed {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
         }
     }
 
     pub fn paste_key_text(&mut self, text: &str) -> Result<(), KeyEditError> {
-        match &mut self.key_entry {
+        let result = match &mut self.key_entry {
             Some(entry) => entry.paste_text(text),
             None => Err(KeyEditError::Invalid(alloto_credentials::KeyIssue::Empty)),
+        };
+        if result.is_ok() {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
         }
+        result
     }
 
     pub fn clear_key_draft(&mut self) {
-        if let Some(entry) = &mut self.key_entry {
-            entry.clear_draft();
+        let changed = self
+            .key_entry
+            .as_mut()
+            .is_some_and(|entry| entry.clear_draft());
+        if changed {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
         }
     }
 
     pub fn begin_key_load(&mut self) -> Option<CredentialJob> {
-        self.key_entry.as_mut().and_then(KeyEntry::begin_load)
+        let job = self.key_entry.as_mut().and_then(KeyEntry::begin_load);
+        if job.is_some() {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+        }
+        job
     }
 
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
-        self.key_entry.as_mut().and_then(KeyEntry::begin_save)
+        let job = self.key_entry.as_mut().and_then(KeyEntry::begin_save);
+        let started = job.is_some()
+            || matches!(
+                self.key_entry.as_ref().map(KeyEntry::status),
+                Some(KeyEntryStatus::SessionOnly | KeyEntryStatus::Invalid(_))
+            );
+        if started {
+            self.withdraw_validation_evidence();
+            self.state.key_state = KeyState::Missing;
+        }
+        job
     }
 
     /// Apply a background result. Returns false when a newer request or edit
@@ -533,6 +595,61 @@ impl UiSession {
         self.key_entry
             .as_mut()
             .is_some_and(|entry| entry.apply(outcome))
+    }
+
+    /// Withdraw the current model-list result and everything copyable from it.
+    /// The key itself stays in the credential lifecycle.
+    fn withdraw_validation_evidence(&mut self) {
+        self.key = None;
+        self.state.catalog = None;
+        self.manual = None;
+    }
+
+    /// Start one background model-list check for the active key. The caller
+    /// runs [`KeyValidationJob::execute`] off the UI thread; starting a second
+    /// check before the first lands returns `None`.
+    pub fn begin_key_validation(&mut self) -> Option<KeyValidationJob> {
+        let validator = self.validator.clone()?;
+        let job = self.key_entry.as_mut()?.begin_validation(validator)?;
+        self.withdraw_validation_evidence();
+        self.state.key_state = KeyState::Validating;
+        self.state.notice = None;
+        Some(job)
+    }
+
+    /// Apply one model-list result. The request id and key revision in the
+    /// outcome must still match; a late result for a replaced key is discarded.
+    pub fn apply_key_validation(&mut self, outcome: KeyValidationOutcome) -> bool {
+        let Some(result) = self
+            .key_entry
+            .as_mut()
+            .and_then(|entry| entry.apply_validation(outcome))
+        else {
+            return false;
+        };
+        match result {
+            Ok(validation) => {
+                let Some(value) = self.key_entry.as_ref().and_then(KeyEntry::active_exposed) else {
+                    return false;
+                };
+                let key = ApiKey::new(value.to_owned());
+                self.manual = Some(ManualEvidence {
+                    endpoint: validation.endpoint,
+                    key: key.clone(),
+                    model: validation.catalog.first_model_id().map(str::to_owned),
+                });
+                self.state.catalog = Some(validation.catalog);
+                self.state.key_state = KeyState::Valid;
+                self.key = Some(key);
+                self.init_selection_from_status();
+                self.state.notice = None;
+            }
+            Err(issue) => {
+                // A failed check leaves no address, model, or copyable value.
+                self.state.key_state = KeyState::Invalid(issue);
+            }
+        }
+        true
     }
 
     /// Validate the key with exactly one `fetch_models` call and reuse the
@@ -1080,12 +1197,25 @@ impl UiSession {
                     }
                 }
                 if matches!(self.state.key_state, KeyState::Validating) {
-                    lines.push(copy.text("正在验证…", "Validating…").to_owned());
+                    lines.push(if self.key_entry_enabled() {
+                        copy.key_validation_running().to_owned()
+                    } else {
+                        copy.text("正在验证…", "Validating…").to_owned()
+                    });
                 }
                 if let KeyState::Invalid(issue) = &self.state.key_state {
                     let error = self.error_text(issue);
                     lines.push(error.title);
                     lines.push(error.guidance);
+                }
+                if self.key_entry_enabled()
+                    && self.state.key_state == KeyState::Valid
+                    && let Some(catalog) = &self.state.catalog
+                {
+                    lines.push(copy.key_validation_success(catalog.models.len()));
+                    for model in &catalog.models {
+                        lines.push(format!("{}: {}", copy.model_label(), model.id));
+                    }
                 }
             }
             Screen::Clients => {

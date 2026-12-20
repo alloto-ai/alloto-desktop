@@ -15,8 +15,14 @@
 mod ui;
 
 use std::cell::RefCell;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration as StdDuration;
+use std::time::Instant;
 
 use alloto_core::install::Detection;
 use alloto_credentials::CredentialError;
@@ -2053,4 +2059,217 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
     {
         assert!(has_debug_bounds(cx, &window, "results-notice"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary Key validation over the literal loopback endpoint, with the GPUI
+// test clipboard. The ordinary core only gets a loopback address through the
+// test-only constructor; a test build without it fails closed.
+// ---------------------------------------------------------------------------
+
+const HARNESS_LOOPBACK_KEY: &str = "sk-harness-loopback";
+
+fn harness_response(status: &str, body: &str) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body.as_bytes());
+    response
+}
+
+fn harness_loopback(replies: Vec<Vec<u8>>) -> (u16, Arc<AtomicUsize>, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("loopback address").port();
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept model request");
+            seen.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(2)))
+                .ok();
+            let mut buf = [0u8; 8192];
+            let size = stream.read(&mut buf).unwrap_or(0);
+            requests.push(String::from_utf8_lossy(&buf[..size]).into_owned());
+            stream.write_all(&reply).ok();
+            stream.flush().ok();
+        }
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + StdDuration::from_millis(200);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => panic!("a second model request was sent"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(StdDuration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+        requests
+    });
+    (port, count, handle)
+}
+
+fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    for _ in 0..4 {
+        draw(window, cx);
+        cx.background_executor.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replacement(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("200 OK", r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+        harness_response("401 Unauthorized", ""),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
+        Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        },
+        port,
+    )
+    .expect("literal loopback endpoint");
+    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api);
+    session
+        .paste_key_text(HARNESS_LOOPBACK_KEY)
+        .expect("single-line test key");
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_save_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert!(app.session().has_key());
+            assert!(app.session().key_for_copy().is_none());
+            assert!(
+                app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line == "模型: alpha")
+            );
+        })
+        .expect("window read");
+
+    // The real button handler writes through the platform seam, which the GPUI
+    // test app backs with an in-memory clipboard.
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().set_screen(Screen::Steps);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+    let activate = |cx: &mut TestAppContext, id: &str| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+    activate(cx, "btn-copy-base-url");
+    let expected_base = format!("http://127.0.0.1:{port}/v1");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(expected_base.as_str())
+    );
+
+    // The key row is not copyable, and a rejected replacement revokes the
+    // address and model again.
+    let sentinel = "clipboard sentinel before replacement";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session()
+                    .copy_manual_value(ManualField::Key, |_| panic!("key must not copy")),
+                Err(ManualCopyUnavailable::KeyNotCopyable)
+            );
+        })
+        .expect("window read");
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("sk-replacement")
+                .expect("replacement draft");
+            app.start_key_save_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(matches!(
+                app.session().state.key_state,
+                KeyState::Invalid(_)
+            ));
+            assert!(app.session().manual_config().is_err());
+            for field in ManualField::ALL {
+                assert!(
+                    app.session()
+                        .copy_manual_value(field, |_| panic!("withdrawn values must not write"))
+                        .is_err()
+                );
+            }
+        })
+        .expect("window read");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "a failed replacement must not write a value to the clipboard"
+    );
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 2, "one GET per submit");
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer "),
+            "{request}"
+        );
+    }
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {}", HARNESS_LOOPBACK_KEY)),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[1]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-replacement"),
+        "{}",
+        requests[1]
+    );
 }

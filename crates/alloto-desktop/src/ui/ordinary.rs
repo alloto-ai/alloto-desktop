@@ -6,30 +6,120 @@
 //! installed list, backup, sync time, update state, or write result. The preview
 //! example and the tests keep using the explicit fake in [`super::mock`].
 //!
-//! Nothing in this core reads client configuration, opens a credential store,
-//! reaches the network, or writes to disk. The ordinary session separately
-//! attaches the explicit Key lifecycle in [`super::credentials`]; that module
-//! touches the platform store only after a user reads or saves the key.
+//! Nothing in this core's status path reads client configuration, opens a
+//! credential store, reaches the network, or writes to disk. The ordinary
+//! session separately attaches the explicit Key lifecycle in
+//! [`super::credentials`]; after a user saves or loads a key, the session runs
+//! exactly one read-only model-list request through
+//! [`KeyValidator`] to validate that key. That module touches the platform
+//! store only after a user reads or saves the key.
+
+use std::sync::Arc;
 
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
+use alloto_core::models as model_api;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, KeyValidation,
-    NetworkState, Report, Scope, Selection, Target, configure_method,
+    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, ErrorCode, InstallDetection, Issue,
+    KeyValidation, KeyValidator, Model, NetworkState, Report, Scope, Selection, Target,
+    ValidatedEndpoint, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
+
+/// The single read-only model request used by the ordinary launch.
+///
+/// Production always calls `alloto_core::models::fetch_models`, the only
+/// runtime HTTP client for the model list. In test builds this type refuses to
+/// fall back to the production endpoint: a test must pass the literal loopback
+/// address from `OrdinaryCore::with_test_endpoint`, so no ordinary UI test can
+/// reach `api.alloto.ai`.
+struct ModelValidator {
+    #[cfg(any(test, feature = "test-endpoint"))]
+    endpoint: Option<model_api::Endpoint>,
+}
+
+impl ModelValidator {
+    fn production() -> Self {
+        Self {
+            #[cfg(any(test, feature = "test-endpoint"))]
+            endpoint: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-endpoint"))]
+    fn loopback(endpoint: model_api::Endpoint) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+        }
+    }
+
+    fn fetch(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
+        #[cfg(any(test, feature = "test-endpoint"))]
+        let catalog = match &self.endpoint {
+            Some(endpoint) => model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue),
+            // A test build without the explicit literal loopback address must
+            // fail closed instead of quietly reaching the production service.
+            None => Err(not_wired()),
+        };
+        #[cfg(not(any(test, feature = "test-endpoint")))]
+        let catalog = model_api::fetch_models(&key).map_err(map_models_issue);
+
+        let catalog = catalog?;
+        Ok(KeyValidation {
+            catalog: Catalog {
+                models: catalog
+                    .models()
+                    .iter()
+                    .map(|model| Model {
+                        id: model.id.clone(),
+                        display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+                    })
+                    .collect(),
+            },
+            // The successful request is the only source of the service address
+            // and online proof. Neither comes from a status report or a cache.
+            endpoint: Some(ValidatedEndpoint {
+                base_url: catalog.endpoint().v1(),
+                network: NetworkState::Online,
+            }),
+        })
+    }
+}
+
+impl KeyValidator for ModelValidator {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.fetch(key)
+    }
+}
+
+/// Map the transport's stable codes onto the UI contract. No message, endpoint,
+/// response byte, or key is copied into the UI error.
+fn map_models_issue(issue: model_api::Issue) -> Issue {
+    let code = match issue.code {
+        model_api::ErrorCode::InvalidKey => ErrorCode::InvalidKey,
+        model_api::ErrorCode::Network => ErrorCode::Network,
+        model_api::ErrorCode::NoModels => ErrorCode::NoModels,
+        model_api::ErrorCode::InvalidConfig => ErrorCode::InvalidConfig,
+    };
+    Issue::new(code)
+}
 
 /// A core whose credential and setup work is not wired yet.
 pub struct OrdinaryCore {
     /// A supplied read-only detection result, used by tests so they never probe
     /// this host. `None` means the real inventory is read on each status call.
     detection: Option<Detection>,
+    validator: Arc<dyn KeyValidator>,
 }
 
 impl OrdinaryCore {
     pub fn new() -> Self {
-        Self { detection: None }
+        Self {
+            detection: None,
+            validator: Arc::new(ModelValidator::production()),
+        }
     }
 
     /// Build a core from a supplied detection result. Tests use this to exercise
@@ -37,7 +127,20 @@ impl OrdinaryCore {
     pub fn with_detection(detection: Detection) -> Self {
         Self {
             detection: Some(detection),
+            validator: Arc::new(ModelValidator::production()),
         }
+    }
+
+    /// The test-only literal loopback endpoint. This constructor is compiled
+    /// only for tests and the explicit `test-endpoint` feature; production has
+    /// no endpoint override at all.
+    #[cfg(any(test, feature = "test-endpoint"))]
+    pub fn with_test_endpoint(detection: Detection, port: u16) -> Result<Self, Issue> {
+        let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::loopback(endpoint)),
+        })
     }
 }
 
@@ -151,8 +254,8 @@ impl CoreApi for OrdinaryCore {
             .unwrap_or_else(status_report)
     }
 
-    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
-        Err(not_wired())
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.validator.validate(key)
     }
 
     fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
@@ -172,6 +275,10 @@ impl CoreApi for OrdinaryCore {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities::UNWIRED
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::clone(&self.validator))
     }
 }
 

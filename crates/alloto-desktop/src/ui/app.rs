@@ -362,10 +362,39 @@ impl AllotoApp {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.session.apply_key_outcome(outcome);
+                // A successful read or save only becomes useful when the one
+                // model-list check runs. It starts on the background executor,
+                // never inline with the frame that shows the save result.
+                this.maybe_start_key_validation(cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn start_key_validation(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.session.begin_key_validation() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { job.execute() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_key_validation(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn maybe_start_key_validation(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.session.key_entry_status(),
+            Some(KeyEntryStatus::Saved | KeyEntryStatus::Loaded | KeyEntryStatus::SessionOnly)
+        ) {
+            self.start_key_validation(cx);
+        }
     }
 
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
@@ -378,6 +407,10 @@ impl AllotoApp {
     fn start_key_save(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_key_save() {
             self.run_key_job(job, cx);
+        } else {
+            // Windows session-only keys become active without a store job, so
+            // this explicit submit starts its one model-list check here.
+            self.maybe_start_key_validation(cx);
         }
         cx.notify();
     }
@@ -1127,6 +1160,91 @@ impl AllotoApp {
                     .min_h(px(36.))
                     .child(helper),
             );
+
+        if key_entry {
+            match &state.key_state {
+                KeyState::Validating => {
+                    content = content.child(
+                        div()
+                            .id("key-validation-running")
+                            .debug_selector(|| "key-validation-running".to_owned())
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(color(theme.muted))
+                            .child(spinner_icon(16.0, theme.muted))
+                            .child(copy.key_validation_running()),
+                    );
+                }
+                KeyState::Invalid(issue) => {
+                    let error = self.session.error_text(issue);
+                    content = content.child(error_panel(theme, copy, &error)).child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(12.))
+                            .text_color(color(theme.muted))
+                            .child(copy.key_not_copyable_note()),
+                    );
+                }
+                KeyState::Valid => {
+                    if let Some(catalog) = &state.catalog {
+                        content = content.child(
+                            div()
+                                .id("key-validation-success")
+                                .debug_selector(|| "key-validation-success".to_owned())
+                                .px(px(4.))
+                                .text_size(px(13.))
+                                .text_color(color(theme.success))
+                                .child(copy.key_validation_success(catalog.models.len())),
+                        );
+                        let mut rows = Vec::with_capacity(catalog.models.len());
+                        for model in &catalog.models {
+                            let mut row = div()
+                                .id(format!("key-model-{}", model.id))
+                                .debug_selector({
+                                    let id = model.id.clone();
+                                    move || format!("key-model-{id}")
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .px(px(18.))
+                                .py(px(9.))
+                                .text_size(px(13.))
+                                .child(
+                                    div()
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .font(mono())
+                                        .text_color(color(theme.text))
+                                        .child(model.id.clone()),
+                                );
+                            if model.display_name != model.id {
+                                row = row.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(px(12.))
+                                        .text_color(color(theme.muted))
+                                        .child(model.display_name.clone()),
+                                );
+                            }
+                            rows.push(row.into_any_element());
+                        }
+                        if !rows.is_empty() {
+                            content = content.child(
+                                list_card(theme)
+                                    .debug_selector(|| "key-model-list".to_owned())
+                                    .children(rows),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
 
         if key_entry && key_accepts_edits {
             let mut actions = div()
@@ -2128,6 +2246,10 @@ impl AllotoApp {
         }
 
         let manual_available = manual.is_ok();
+        let key_copyable = manual
+            .as_ref()
+            .map(|config| config.key_copyable())
+            .unwrap_or(false);
         let base_url = manual
             .as_ref()
             .map(|config| config.value(ManualField::BaseUrl).to_owned())
@@ -2175,7 +2297,7 @@ impl AllotoApp {
                 copy.key_label(),
                 key_display,
                 ManualField::Key,
-                manual_available,
+                manual_available && key_copyable,
                 "btn-copy-key".to_owned(),
                 self.focus_for("btn-copy-key", cx),
                 self.focus_probe("btn-copy-key"),

@@ -1,7 +1,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration as StdDuration;
+use std::time::Instant;
 
 #[path = "../src/ui/mod.rs"]
 mod ui;
@@ -2635,4 +2642,381 @@ fn undo_success_is_claimed_only_for_an_explicitly_undone_target() {
         session.state.notice.as_deref(),
         Some(nothing_changed.as_str())
     );
+}
+
+// ---------------------------------------------------------------------------
+// Ordinary Key validation against the literal loopback model endpoint.
+// These tests never use the production endpoint: OrdinaryCore::with_test_endpoint
+// is only compiled with the test-only feature, and a test build without it
+// fails closed instead of reaching api.alloto.ai.
+// ---------------------------------------------------------------------------
+
+const ORDINARY_TEST_KEY: &str = "sk-loopback-key";
+
+enum LoopbackReply {
+    Respond(Vec<u8>),
+    Close,
+}
+
+fn response_bytes(status: &str, body: &str) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body.as_bytes());
+    response
+}
+
+fn json_reply(body: &str) -> LoopbackReply {
+    LoopbackReply::Respond(response_bytes("200 OK", body))
+}
+
+/// Serve each reply to one request, then fail the test if any further request
+/// arrives during a quiet window.
+fn loopback_sequence(
+    replies: Vec<LoopbackReply>,
+) -> (u16, Arc<AtomicUsize>, JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("loopback address").port();
+    assert_ne!(port, 0);
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    let handle = std::thread::spawn(move || {
+        let mut requests = Vec::new();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().expect("accept model request");
+            seen.fetch_add(1, Ordering::SeqCst);
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(2)))
+                .ok();
+            let mut buf = [0u8; 8192];
+            let size = stream.read(&mut buf).unwrap_or(0);
+            requests.push(String::from_utf8_lossy(&buf[..size]).into_owned());
+            match reply {
+                LoopbackReply::Respond(bytes) => {
+                    stream.write_all(&bytes).ok();
+                    stream.flush().ok();
+                }
+                LoopbackReply::Close => {}
+            }
+        }
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let deadline = Instant::now() + StdDuration::from_millis(200);
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => panic!("a second model request was sent"),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(StdDuration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+        requests
+    });
+    (port, count, handle)
+}
+
+fn loopback_held(
+    body: &str,
+) -> (
+    u16,
+    mpsc::Receiver<String>,
+    mpsc::Sender<()>,
+    JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().expect("loopback address").port();
+    assert_ne!(port, 0);
+    let body = body.to_owned();
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept held request");
+        let mut buf = [0u8; 8192];
+        let size = stream.read(&mut buf).unwrap_or(0);
+        seen_tx
+            .send(String::from_utf8_lossy(&buf[..size]).into_owned())
+            .expect("report request");
+        release_rx
+            .recv_timeout(StdDuration::from_secs(10))
+            .expect("release held response");
+        stream.write_all(&response_bytes("200 OK", &body)).ok();
+        stream.flush().ok();
+        stream.shutdown(std::net::Shutdown::Write).ok();
+        stream
+            .set_read_timeout(Some(StdDuration::from_millis(200)))
+            .ok();
+        let mut extra = [0u8; 1024];
+        assert_eq!(
+            stream.read(&mut extra).unwrap_or(0),
+            0,
+            "a held submit must not create a second request"
+        );
+    });
+    (port, seen_rx, release_tx, handle)
+}
+
+fn ordinary_loopback_session(port: u16, api: Arc<SyntheticCredentials>) -> UiSession {
+    let core =
+        ui::ordinary::OrdinaryCore::with_test_endpoint(native_inventory(&["claude-code"]), port)
+            .expect("literal loopback endpoint");
+    UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api)
+}
+
+/// Save a key through the explicit lifecycle and stop before validation. Save
+/// success is its own status; no model request has happened yet.
+fn save_locally(session: &mut UiSession, api: &SyntheticCredentials, candidate: &str) {
+    session
+        .paste_key_text(candidate)
+        .expect("single-line test key");
+    let job = session.begin_key_save().expect("persistent save starts");
+    let CredentialJob::Save { generation, .. } = job else {
+        panic!("expected a save job");
+    };
+    let key = StoredApiKey::parse(candidate).expect("candidate key");
+    assert!(session.apply_key_outcome(CredentialOutcome::Save {
+        generation,
+        result: api.store(&key),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
+}
+
+fn assert_request_is_one_synthetic_get(requests: &[String], count: usize) {
+    assert_eq!(count, 1, "exactly one GET per explicit submit");
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.starts_with("GET /v1/models HTTP/1.1"),
+        "unexpected request: {request}"
+    );
+    let lower = request.to_ascii_lowercase();
+    assert!(
+        lower.contains(&format!(
+            "authorization: bearer {}",
+            ORDINARY_TEST_KEY.to_ascii_lowercase()
+        )),
+        "the synthetic key must be the only authorization: {request}"
+    );
+}
+
+#[test]
+fn ordinary_loopback_validation_makes_one_get_shows_models_and_keeps_key_uncopyable() {
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"},{"id":"beta"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_loopback_session(port, api.clone());
+
+    save_locally(&mut session, &api, ORDINARY_TEST_KEY);
+    assert_eq!(
+        session.state.key_state,
+        KeyState::Missing,
+        "a save result alone is not a validation result"
+    );
+
+    let job = session.begin_key_validation().expect("one check starts");
+    assert_eq!(session.state.key_state, KeyState::Validating);
+    assert!(
+        session.begin_key_validation().is_none(),
+        "a duplicate submit must not start a second GET"
+    );
+    let outcome = job.execute();
+    assert!(session.apply_key_validation(outcome));
+
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::Saved),
+        "save status stays separate from validation status"
+    );
+    let catalog = session.state.catalog.as_ref().expect("validated catalog");
+    assert_eq!(
+        catalog
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert!(session.has_key());
+    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
+
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line == "验证成功，返回 2 个模型。")
+    );
+    assert!(snapshot.iter().any(|line| line == "模型: alpha"));
+    assert!(snapshot.iter().any(|line| line == "模型: beta"));
+    assert!(
+        !snapshot.iter().any(|line| line.contains(ORDINARY_TEST_KEY)),
+        "the key must never reach the rendered snapshot"
+    );
+
+    let config = session.manual_config().expect("same-request evidence");
+    assert_eq!(
+        config.value(ManualField::BaseUrl).to_owned(),
+        format!("http://127.0.0.1:{port}/v1")
+    );
+    assert_eq!(config.value(ManualField::Model), "alpha");
+    assert!(!config.key_copyable());
+    assert!(session.key_for_copy().is_none());
+
+    let mut clipboard = ClipboardStandIn::default();
+    assert_eq!(
+        session.copy_manual_value(ManualField::BaseUrl, |value| clipboard.write(value)),
+        Ok(format!("http://127.0.0.1:{port}/v1"))
+    );
+    assert_eq!(
+        session.copy_manual_value(ManualField::Model, |value| clipboard.write(value)),
+        Ok("alpha".to_owned())
+    );
+    assert_eq!(
+        session.copy_manual_value(ManualField::Key, |value| clipboard.write(value)),
+        Err(ManualCopyUnavailable::KeyNotCopyable)
+    );
+    assert_eq!(
+        clipboard.entries,
+        vec![format!("http://127.0.0.1:{port}/v1"), "alpha".to_owned()],
+        "only non-secret values may be copied"
+    );
+}
+
+#[test]
+fn ordinary_validation_runs_off_the_ui_thread_while_the_response_is_held() {
+    let (port, request_rx, release, handle) = loopback_held(r#"{"data":[{"id":"alpha"}]}"#);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_loopback_session(port, api.clone());
+    save_locally(&mut session, &api, ORDINARY_TEST_KEY);
+
+    let job = session.begin_key_validation().expect("one check starts");
+    let worker = std::thread::spawn(move || job.execute());
+
+    let request = request_rx
+        .recv_timeout(StdDuration::from_secs(5))
+        .expect("request is in flight");
+    assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+
+    // The UI thread keeps answering while the response is held.
+    assert_eq!(session.state.key_state, KeyState::Validating);
+    let snapshot = session.text_snapshot();
+    assert!(snapshot.iter().any(|line| line.contains("正在后台验证")));
+    session.set_screen(Screen::Key);
+    assert_eq!(session.state.screen, Screen::Key);
+
+    release.send(()).expect("release response");
+    let outcome = worker.join().expect("validation worker");
+    handle.join().expect("held server");
+    assert!(session.apply_key_validation(outcome));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+}
+
+#[test]
+fn late_validation_for_a_replaced_key_is_discarded() {
+    let (port, request_rx, release, handle) = loopback_held(r#"{"data":[{"id":"alpha"}]}"#);
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_loopback_session(port, api.clone());
+    save_locally(&mut session, &api, ORDINARY_TEST_KEY);
+
+    let job = session.begin_key_validation().expect("one check starts");
+    let worker = std::thread::spawn(move || job.execute());
+    request_rx
+        .recv_timeout(StdDuration::from_secs(5))
+        .expect("request is in flight");
+
+    // Typing a replacement changes the key revision before the old response
+    // lands. The old result must not describe the new draft.
+    session
+        .paste_key_text("replacement-key")
+        .expect("replacement draft");
+    assert_eq!(session.state.key_state, KeyState::Missing);
+    assert!(session.state.catalog.is_none());
+
+    release.send(()).expect("release response");
+    let stale = worker.join().expect("validation worker");
+    handle.join().expect("held server");
+    assert!(
+        !session.apply_key_validation(stale),
+        "a late result for the replaced key must be ignored"
+    );
+    assert!(session.state.catalog.is_none());
+    assert!(session.manual_config().is_err());
+    assert!(session.key_for_copy().is_none());
+}
+
+#[test]
+fn ordinary_validation_failures_keep_no_model_address_or_copy_ability() {
+    for (failure, expected_code, title_fragment) in [
+        (
+            LoopbackReply::Respond(response_bytes("401 Unauthorized", "")),
+            ErrorCode::InvalidKey,
+            "API Key 无效",
+        ),
+        (LoopbackReply::Close, ErrorCode::Network, "网络不通"),
+        (
+            json_reply(r#"{"data":[]}"#),
+            ErrorCode::NoModels,
+            "套餐里没有可用模型",
+        ),
+    ] {
+        let (port, count, handle) =
+            loopback_sequence(vec![json_reply(r#"{"data":[{"id":"alpha"}]}"#), failure]);
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let mut session = ordinary_loopback_session(port, api.clone());
+
+        // First submit succeeds, so there is real evidence to revoke.
+        save_locally(&mut session, &api, ORDINARY_TEST_KEY);
+        let first = session.begin_key_validation().expect("first check");
+        assert!(session.apply_key_validation(first.execute()));
+        assert!(session.manual_config().is_ok());
+
+        // A repeated submit withdraws that evidence before the request.
+        save_locally(&mut session, &api, ORDINARY_TEST_KEY);
+        assert!(session.manual_config().is_err());
+        let second = session.begin_key_validation().expect("second check");
+        assert!(session.apply_key_validation(second.execute()));
+
+        let requests = handle.join().expect("loopback server");
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert_eq!(requests.len(), 2);
+        for request in &requests {
+            assert!(request.starts_with("GET /v1/models HTTP/1.1"));
+        }
+
+        let KeyState::Invalid(issue) = &session.state.key_state else {
+            panic!(
+                "expected an invalid validation state, got {:?}",
+                session.state.key_state
+            );
+        };
+        assert_eq!(issue.code, expected_code);
+        assert!(session.state.catalog.is_none());
+        assert!(!session.has_key());
+        assert!(
+            matches!(session.manual_config(), Err(ManualCopyUnavailable::NoKey)),
+            "a failed check must not keep an address or model"
+        );
+        assert!(session.key_for_copy().is_none());
+        let mut clipboard = ClipboardStandIn::default();
+        for field in ManualField::ALL {
+            assert_eq!(
+                session.copy_manual_value(field, |value| clipboard.write(value)),
+                Err(ManualCopyUnavailable::NoKey)
+            );
+        }
+        assert!(clipboard.entries.is_empty());
+        let snapshot = session.text_snapshot();
+        assert!(
+            snapshot.iter().any(|line| line.contains(title_fragment)),
+            "missing failure guidance in {snapshot:?}"
+        );
+        assert!(!snapshot.iter().any(|line| line.contains(ORDINARY_TEST_KEY)));
+    }
 }
