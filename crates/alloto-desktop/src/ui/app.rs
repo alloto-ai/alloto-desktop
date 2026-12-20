@@ -387,6 +387,24 @@ impl AllotoApp {
         cx.notify();
     }
 
+    /// Run the ordinary Settings sync through the same background model
+    /// transport as an explicit Key Test. A core that answers inline (the
+    /// preview) returns no job and has already applied its own result.
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.session.sync_models_now() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { job.execute() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_sync_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_key_load() {
             self.run_key_job(job, cx);
@@ -2597,7 +2615,7 @@ impl AllotoApp {
                 theme.muted,
                 theme,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.sync_models_now();
+                    this.start_sync(cx);
                     cx.notify();
                 }),
             ));
