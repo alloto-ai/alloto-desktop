@@ -9,7 +9,7 @@
 //! Nothing here reads client configuration, opens a credential store, reaches
 //! the network, or writes to disk.
 
-use alloto_core::install::{self, Platform};
+use alloto_core::install::{self, ClientInstall, Platform};
 
 use super::contract::{
     ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, NetworkState,
@@ -47,8 +47,19 @@ pub fn install_detection() -> InstallDetection {
 /// `installed` flag from the read-only inventory. `false` means "no supported
 /// evidence", not a confirmed absence.
 pub fn status_report() -> Report {
-    let clients = install::status()
-        .results
+    status_report_from(install::status().results, install_detection())
+}
+
+/// Map the rows `alloto-desktop status` would print onto the window report.
+///
+/// Split from [`status_report`] so tests can drive a partial install (some
+/// clients present, others not) without depending on what this host happens to
+/// have installed. The window must agree with the CLI row for row.
+fn status_report_from(
+    rows: impl IntoIterator<Item = ClientInstall>,
+    detection: InstallDetection,
+) -> Report {
+    let clients = rows
         .into_iter()
         .filter_map(|row| {
             let client = super::contract::ClientId::from_stable_id(&row.client_id)?;
@@ -68,7 +79,7 @@ pub fn status_report() -> Report {
         outcomes: Vec::new(),
         backups: Vec::new(),
         issue: None,
-        install_detection: install_detection(),
+        install_detection: detection,
     }
 }
 
@@ -139,6 +150,44 @@ mod tests {
             install_detection(),
             "the report says whether this platform has any supported evidence"
         );
+    }
+
+    #[test]
+    fn ordinary_status_maps_a_partial_install_row_for_row() {
+        // The provider's row type and the registered client list supply the
+        // fixture; only the installed flags are chosen here. A real machine can
+        // have some clients present and others absent, and the window must
+        // agree with `alloto-desktop status` row for row.
+        let installed = ["cursor", "codebuddy"];
+        let rows: Vec<ClientInstall> = alloto_core::CLIENTS
+            .iter()
+            .map(|client| ClientInstall {
+                client_id: client.id.to_owned(),
+                scope: install::SCOPE_NATIVE.to_owned(),
+                installed: installed.contains(&client.id),
+            })
+            .collect();
+
+        let report = status_report_from(rows, InstallDetection::Supported);
+
+        assert_eq!(report.clients.len(), alloto_core::CLIENTS.len());
+        for (status, client) in report.clients.iter().zip(alloto_core::CLIENTS) {
+            assert_eq!(status.client.as_str(), client.id);
+            assert_eq!(
+                status.installed,
+                installed.contains(&client.id),
+                "{} must keep the status row's installed flag",
+                client.id
+            );
+            assert_eq!(status.scopes, vec![Scope::Native]);
+            assert!(!status.configured);
+            assert_eq!(status.method, configure_method(status.client));
+        }
+        assert!(report.outcomes.is_empty());
+        assert!(report.backups.is_empty());
+        assert_eq!(report.install_detection, InstallDetection::Supported);
+        assert!(!report.key_present);
+        assert_eq!(report.network, NetworkState::Unknown);
     }
 
     #[test]
