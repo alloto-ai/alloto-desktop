@@ -2,10 +2,25 @@
 //!
 //! The two settings switches describe behavior that must survive a restart, so
 //! a switch may only be shown as enabled when a real store is attached. The
-//! ordinary launch has no preferences provider yet: its switches stay off and
-//! disabled instead of pretending an in-memory value was saved. A future
-//! provider supplies the durable store; nothing here writes a real user
-//! directory, and the synthetic implementation below is test-only.
+//! durable store lives in [`store`]: a versioned, atomic, private file whose
+//! path is injected by the caller. It keeps the approved typed preferences
+//! (language, the two switches, the remember-key choice, the explicitly chosen
+//! model ID, and the target scope) and never stores key material or a model
+//! response.
+//!
+//! The ordinary launch still has no platform provider: the data directory
+//! cannot be chosen here because the installer owner must first confirm a
+//! location that neither an automatic update nor a manual overwrite cleans
+//! (and #17 owns its own backup/state paths). Until then the switches stay off
+//! and disabled instead of pretending an in-memory value was saved. Nothing
+//! here guesses or writes a real user directory; the synthetic implementation
+//! below is test-only and the file store is exercised against injected
+//! temporary paths.
+
+mod store;
+
+#[allow(unused_imports)]
+pub use store::{FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, StoreError, StoredPreferences};
 
 use std::sync::{Arc, Mutex};
 
@@ -38,8 +53,12 @@ pub trait PreferenceApi: Send + Sync {
 
 /// The provider the ordinary launch uses until a durable store is wired.
 ///
-/// There is deliberately no fallback to memory or a file: returning `None`
-/// keeps every switch disabled and off rather than claiming a saved setting.
+/// There is deliberately no fallback to memory or a guessed file path: the
+/// platform data directory is still waiting for the installer owner and #17 to
+/// confirm one that an upgrade never cleans. Returning `None` keeps every
+/// switch disabled and off rather than claiming a saved setting or writing an
+/// unconfirmed user directory. [`FilePreferences`] is ready for that binding
+/// once the path is settled.
 pub fn platform_preferences() -> Option<Arc<dyn PreferenceApi>> {
     None
 }
