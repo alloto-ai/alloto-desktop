@@ -89,6 +89,14 @@ workspace. It never installs or activates a release.
   does not fake a durable write.
 - A second entry point, `check_and_download_update_persisted`, records the
   accepted identity in a durable [`CatalogStateStore`] instead of a callback.
+- A persisted check-only entry point, `check_update_persisted`, uses the same
+  catalog verification, replay check, platform/version compatibility, and
+  durable acceptance, then returns the selected plan without requesting an
+  artifact. It reports `None` when the installed version is current. A write
+  failure is reported, never treated as success, but it does not promise the
+  previous record is unchanged: if the directory sync fails after the atomic
+  replace, the just-written record can already be visible with uncertain
+  durability. The download path calls it before fetching anything.
   The store keeps the highest accepted generation plus the authenticated
   payload SHA-256 (the manifest identity), serializes writers with an exclusive
   advisory file lock, and replaces the record atomically (owner-only on Unix).
@@ -486,6 +494,10 @@ Coverage includes:
   request, exact same-manifest retry accepted and re-written, an accepted
   manifest surviving an artifact failure and being retried, and a state write
   failure aborting before any artifact request;
+- the persisted check-only path: current and available results record the
+  accepted identity without any artifact request, a state write failure aborts
+  before one, and stale/conflicting manifests are still rejected without
+  changing the record;
 - guarded handoff and install trial: unverified or wrong-key bytes cannot become
   a handoff; macOS staging retains the active version and payload until a
   verified startup, promotes only after re-verifying the staged bytes, refuses a
