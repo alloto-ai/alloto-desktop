@@ -14,6 +14,20 @@ use super::types::{
     Selection, SetupMode, Target,
 };
 
+// Do not expose the draft transaction paths until retention and recovery are proven.
+const SETUP_WRITES_AVAILABLE: bool = false;
+const _: () = assert!(!SETUP_WRITES_AVAILABLE);
+
+fn writes_disabled(command: &str) -> Report {
+    Report::failed(
+        command,
+        Issue::new(
+            ErrorCode::PermissionDenied,
+            "Setup writes are disabled in this build; no configuration was read or changed.",
+        ),
+    )
+}
+
 /// Read-only state for the two clients this batch can configure.
 pub fn status() -> Report {
     let platform = Platform::current();
@@ -131,6 +145,9 @@ pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
 }
 
 pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("configure");
+    }
     if !catalog.belongs_to(key) {
         return Report::failed(
             "configure",
@@ -603,6 +620,9 @@ fn commit_transaction(
 }
 
 pub fn undo(selection: Selection) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("undo");
+    }
     match selection {
         Selection::All => {
             let platform = Platform::current();
@@ -1092,6 +1112,22 @@ mod tests {
             Endpoint::production(),
             key,
         )
+    }
+
+    #[test]
+    fn public_mutation_entry_points_refuse_before_resolving_targets() {
+        // Empty selections keep the test free of filesystem access even if
+        // the guard is removed.
+        let key = ApiKey::parse("synthetic-test-input").unwrap();
+        for (command, report) in [
+            ("configure", configure(&key, &catalog(&key), &[])),
+            ("undo", undo(Selection::Targets(Vec::new()))),
+        ] {
+            assert_eq!(report.command, command);
+            assert_eq!(report.exit_code(), 1);
+            assert!(report.results.is_empty());
+            assert_eq!(report.error.unwrap().code, ErrorCode::PermissionDenied);
+        }
     }
 
     fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {

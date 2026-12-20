@@ -73,17 +73,12 @@ fn emit(report: Report) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{SETUP_WRITES_AVAILABLE, report};
+    use super::report;
     use alloto_core::setup::ErrorCode;
     use std::ffi::OsString;
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
-    }
-
-    #[test]
-    fn writes_have_no_runtime_switch() {
-        assert!(!SETUP_WRITES_AVAILABLE);
     }
 
     #[test]

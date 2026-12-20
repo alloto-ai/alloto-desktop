@@ -7,11 +7,10 @@
 //! undo(Selection) -> Report                           (offline)
 //! ```
 //!
-//! This batch enables Claude Code and Codex only. Every other client is
-//! reported as not supported yet, and a WSL target is a structured error, not
-//! a native fallback. `Catalog` can only be built by `fetch_models`, and
-//! `configure` rejects a catalog fetched with a different key. Reports never
-//! contain the key or a rendered client configuration.
+//! `configure` and `undo` are disabled in this build. The draft executor
+//! targets Claude Code and Codex only. `Catalog` can only be built by
+//! `fetch_models`. Reports never contain the key or a rendered client
+//! configuration.
 
 mod adapters;
 mod execute;
