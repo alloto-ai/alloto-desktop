@@ -1531,8 +1531,17 @@ fn check_fixture_update<T: HttpTransport + ?Sized>(
                 return Err("tunneled artifact bytes differ from the fixture".to_owned());
             }
         }
-        crate::CheckOutcome::NoUpdate => {
-            return Err("tunneled update check found no update".to_owned());
+        crate::CheckOutcome::UpToDate => {
+            return Err("tunneled update check found no newer release".to_owned());
+        }
+        crate::CheckOutcome::NoCompatibleRelease => {
+            return Err("tunneled update check found no compatible release".to_owned());
+        }
+        crate::CheckOutcome::ArtifactUnavailable { plan } => {
+            return Err(format!(
+                "tunneled update artifact {} was missing from both hosts",
+                plan.version()
+            ));
         }
     }
     Ok(())
