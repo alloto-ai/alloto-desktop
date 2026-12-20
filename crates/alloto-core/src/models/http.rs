@@ -347,7 +347,7 @@ mod tests {
 mod loopback_tests {
     use super::*;
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread::JoinHandle;
@@ -355,6 +355,55 @@ mod loopback_tests {
 
     /// How long to wait for an additional request after the first response.
     const QUIET_WINDOW: StdDuration = StdDuration::from_millis(100);
+
+    /// Read one request head, however the client splits it across TCP reads.
+    ///
+    /// One `read` is not a request: a loaded runner can deliver the head in
+    /// several segments, or nothing at all until a short socket timeout
+    /// expires. Wait for the blank line that ends the head under a single
+    /// bounded deadline so the fixture never asserts on a truncated or empty
+    /// request.
+    fn read_request_head(stream: &mut TcpStream) -> String {
+        const HEADER_DEADLINE: StdDuration = StdDuration::from_secs(2);
+        const MAX_HEAD_BYTES: usize = 4096;
+        let deadline = Instant::now() + HEADER_DEADLINE;
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out reading request head: {:?}",
+                String::from_utf8_lossy(&head)
+            );
+            stream.set_read_timeout(Some(remaining)).ok();
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) => {
+                    head.extend_from_slice(&chunk[..size]);
+                    if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                    assert!(
+                        head.len() < MAX_HEAD_BYTES,
+                        "request head exceeded {MAX_HEAD_BYTES} bytes"
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    // A per-read timeout under load is not a failed request;
+                    // keep waiting under the overall deadline.
+                }
+                Err(error) => panic!("reading request head failed: {error}"),
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
 
     fn response_with_body(body: &[u8]) -> Vec<u8> {
         let mut response = format!(
@@ -394,10 +443,7 @@ mod loopback_tests {
                         seen.fetch_add(1, Ordering::SeqCst);
                         // macOS may inherit nonblocking from the listener.
                         stream.set_nonblocking(false).unwrap();
-                        stream.set_read_timeout(Some(QUIET_WINDOW)).ok();
-                        let mut request = [0u8; 4096];
-                        let size = stream.read(&mut request).unwrap_or(0);
-                        let text = String::from_utf8_lossy(&request[..size]);
+                        let text = read_request_head(&mut stream);
                         assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
                         let lower = text.to_ascii_lowercase();
                         assert!(lower.contains("authorization: bearer sk-test"), "{text}");
