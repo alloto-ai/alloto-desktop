@@ -29,11 +29,13 @@ cargo run -p alloto-desktop --example ui_preview -- --screen results \
 
 Screens: `key`, `clients`, `results`, `steps`, `settings`.
 Scenarios: `full`, `empty`, `offline`, `invalid-key`, `no-models`,
-`partial-failure`.
+`partial-failure`, `request-failed`.
 Languages: `system`, `en`, `zh`.
 
-The preview is marked **UI trial · fake data** in the window and footer. Do not
-treat it as the finished desktop app.
+Only the `--scenario` preview shows the `演示数据` / `Demo data` badge. The
+ordinary `alloto-desktop` launch never uses this fixture: it shows the read-only
+install inventory and disables Key, configure, undo, sync, and update actions
+that are not wired yet.
 
 ## Headless tests
 
@@ -48,6 +50,15 @@ empty-machine disclosure draws all thirteen rows, restart/Cherry notices draw
 in Results, language switching rerenders, and the fixed offline scenario
 explains `--scenario full` instead of asking for a real request.
 
+The Batch 1 regressions add: the ordinary launch draws only real state and
+disables unwired actions; scrolling the real handle to the end puts the last
+action of Clients, Results, Steps, and Settings fully inside the viewport at
+1080 × 700, 1180 × 820, and 900 × 480; narrow windows wrap actions instead of
+overflowing horizontally; Shift+Tab reveals the newly focused control; and the
+results summary is the same count object the rows use.
+
+GitHub Actions runs this harness in the `UI harness` job of `ci.yml`.
+
 The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 
 ## Production integration plan (after D1)
@@ -58,32 +69,37 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
    surface. The mock's four calls mirror it:
    `status() -> Report`, `fetch_models(&ApiKey) -> Result<Catalog, Issue>`,
    `configure(&ApiKey, &Catalog, &[Target]) -> Report`,
-   `undo(Selection) -> Report`.
+   `undo(Selection) -> Report`. Every core also states `capabilities()`; the
+   ordinary launch answers `Capabilities::UNWIRED`, so nothing on screen claims
+   a key check, a write, an undo, a sync time, or an update that did not happen.
 
    Adapter requirements spelled out for the D1 handoff:
 
    - `Report` must expose one row per client **and scope**; the UI treats
-     `Target { client, scope }` as the row identity.
+     `Target { client, scope }` as the row identity. `Report::stats()` dedupes
+     that identity and is the only count the subtitle and snapshot use.
    - Map D1's per-row `can_undo` into `TargetOutcome::can_undo`; do not infer
      it from the rendered status.
    - Put a report-level failure in `Report::issue` once. Do not duplicate it
-     into every scope row.
+     into every scope row, and do not add rows for a request that failed whole.
    - `Catalog` is opaque data bound to the validated `ApiKey`. Revalidate when
      the key changes and never pair a catalog with a different key.
    - `undo --all` (`Selection::all_recorded_changes`) means every change in
      D1's ownership records, not only the rows currently rendered.
+   - Set `capabilities()` to the actions the real services can actually do in
+     the same change that wires them.
 
 3. Replace the in-memory demo token with the D1 credential module and add the
    production key input. macOS Keychain and Windows Credential Manager; do not
    add a second key store in UI code. The preview deliberately has no editable
    key field, never reads the OS clipboard, and only copies the fixed demo
-   token in the manual-steps screen. Production key-input behavior is the
-   integration TODO.
+   token in the manual-steps screen. The ordinary launch disables Continue with
+   an explanation until this lands.
 4. Add `gpui = { workspace = true, features = ["test-support"] }` as a
    dev-dependency when the shared Cargo files are free, then move the headless
-   tests into the main workspace and let CI run them.
-5. Wire `main.rs` to the real view and remove the module-level `dead_code`
-   allowance once every screen is reachable from the production app.
+   tests into the main workspace (the `UI harness` job already runs them).
+5. Remove the module-level `dead_code` allowance once every screen is reachable
+   from the production app.
 6. Add the visual baseline/screenshot checks in the host CI workflow (D0 owns
    the probe workflow; do not edit it from this slice).
 

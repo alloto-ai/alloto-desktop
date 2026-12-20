@@ -183,6 +183,42 @@ impl AllotoApp {
         self.content_scroll.offset()
     }
 
+    /// Drive the real scroll handle to its maximum, like a user dragging the
+    /// scrollbar to the end. The test must draw once afterwards so prepaint
+    /// applies the new offset.
+    #[cfg(test)]
+    pub fn scroll_content_to_bottom(&self) {
+        self.content_scroll.scroll_to_bottom();
+    }
+
+    #[cfg(test)]
+    pub fn scroll_content_to_top(&self) {
+        self.content_scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    #[cfg(test)]
+    pub fn content_max_offset(&self) -> gpui::Point<Pixels> {
+        self.content_scroll.max_offset()
+    }
+
+    /// Test-only invariant for the keyboard reveal: is the focused control
+    /// fully inside the content viewport after the last paint?
+    #[cfg(test)]
+    pub fn focused_control_is_visible(&self, window: &Window, cx: &Context<Self>) -> Option<bool> {
+        let focused = window.focused(cx)?;
+        let key = self.focus_key_for(&focused)?;
+        let (bounds, recorded_offset_y) = self.focus_tracking.bounds_for(&key)?;
+        let viewport = self.content_scroll.bounds();
+        if viewport.size.height <= px(0.) {
+            return None;
+        }
+        let shift_y = self.content_scroll.offset().y - recorded_offset_y;
+        Some(
+            bounds.top() + shift_y >= viewport.top()
+                && bounds.bottom() + shift_y <= viewport.bottom(),
+        )
+    }
+
     #[cfg(test)]
     pub fn rendered_result_scopes(&self) -> Vec<String> {
         self.rendered_result_scopes.borrow().clone()
@@ -262,7 +298,8 @@ impl AllotoApp {
     /// dispatch. The attempt is view-local: the model keeps its normal transition,
     /// and the tag prevents queued callbacks from acting on a later attempt.
     fn begin_demo_validation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_validation_attempt.is_some()
+        if !self.session.capabilities().demo_token
+            || self.active_validation_attempt.is_some()
             || self.session.state.screen != Screen::Key
             || self.session.state.key_state == KeyState::Validating
         {
@@ -403,8 +440,13 @@ impl AllotoApp {
                         div()
                             .w_full()
                             .max_w(px(width))
-                            .mt(px(top))
-                            .mb(px(40.))
+                            // Padding, not margin: GPUI computes a scroll
+                            // container's extent from its children's layout
+                            // bounds, so a top margin would leave the last
+                            // `top` points permanently below the reachable
+                            // bottom.
+                            .pt(px(top))
+                            .pb(px(40.))
                             .flex()
                             .flex_col()
                             .gap(px(12.))
@@ -598,17 +640,27 @@ impl AllotoApp {
             .unwrap_or_default();
         let input_focus = self.focus_for("key-input-field", cx);
         let focused = input_focus.is_focused(window);
+        let can_validate = self.session.capabilities().demo_token;
 
         // A click sets a view-local pending flag and paints one loading frame
         // before the synchronous demo dispatch runs, so the spinner is real
-        // without changing the state machine.
-        let validating =
-            self.active_validation_attempt.is_some() || state.key_state == KeyState::Validating;
+        // without changing the state machine. Only the preview core advertises
+        // this seam; the ordinary launch renders a disabled action instead.
+        let validating = can_validate
+            && (self.active_validation_attempt.is_some()
+                || state.key_state == KeyState::Validating);
         let (border, trailing, helper, helper_tone) = if validating {
             (
                 theme.input_line,
                 Some(assets::ICON_SPINNER),
                 copy.text("正在验证…", "Validating…").to_owned(),
+                theme.muted,
+            )
+        } else if !can_validate {
+            (
+                theme.input_line,
+                Some(assets::ICON_INFO),
+                copy.key_unavailable_guidance().to_owned(),
                 theme.muted,
             )
         } else {
@@ -667,11 +719,12 @@ impl AllotoApp {
                 }
             }
         };
-        let focusable_field = validating
-            || matches!(
-                state.key_state,
-                KeyState::Missing | KeyState::Ready | KeyState::Validating
-            );
+        let focusable_field = can_validate
+            && (validating
+                || matches!(
+                    state.key_state,
+                    KeyState::Missing | KeyState::Ready | KeyState::Validating
+                ));
         let border = if focused && focusable_field {
             theme.accent
         } else {
@@ -709,14 +762,18 @@ impl AllotoApp {
             .border_color(color(border))
             .cursor_text()
             .track_focus(&input_focus)
-            .tab_stop(true)
+            .tab_stop(can_validate)
             .focus_visible({
                 let ring = focus_ring(theme);
                 move |style| style.shadow(ring.clone())
             })
             .on_click({
                 let handle = input_focus.clone();
-                move |_: &ClickEvent, window, cx| handle.focus(window, cx)
+                move |_: &ClickEvent, window, cx| {
+                    if can_validate {
+                        handle.focus(window, cx);
+                    }
+                }
             })
             .child(self.focus_probe("key-input-field"))
             .child(icon(assets::ICON_KEY, 18.0, theme.muted))
@@ -742,7 +799,7 @@ impl AllotoApp {
                 ButtonLabel::Validating.text(copy.language),
                 theme,
             ));
-        } else {
+        } else if can_validate {
             let label = ButtonLabel::Continue.text(copy.language);
             field = field.child(primary_button(
                 "btn-demo-token".to_owned(),
@@ -754,6 +811,13 @@ impl AllotoApp {
                 cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.begin_demo_validation(window, cx);
                 }),
+            ));
+        } else {
+            field = field.child(disabled_button(
+                "btn-continue-unavailable",
+                ButtonLabel::Continue.text(copy.language),
+                Some(assets::ICON_ARROW_RIGHT),
+                theme,
             ));
         }
 
@@ -815,7 +879,8 @@ impl AllotoApp {
         let installed = self.session.installed_clients();
         let uninstalled_count = self.session.uninstalled_count();
         let installed_is_empty = installed.is_empty();
-        let can_configure = self.session.selected_target_count() > 0;
+        let can_write = self.session.capabilities().configure;
+        let can_configure = can_write && self.session.selected_target_count() > 0;
 
         let mut content = div()
             .id("screen-clients")
@@ -825,7 +890,14 @@ impl AllotoApp {
             .child(self.page_header(copy, theme, Screen::Clients, None));
 
         if self.session.masked_key().is_none() {
-            content = content.child(warning_note(theme, copy.no_key_guidance()));
+            content = content.child(warning_note(
+                theme,
+                if self.session.capabilities().demo_token {
+                    copy.no_key_guidance()
+                } else {
+                    copy.key_unavailable_guidance()
+                },
+            ));
         }
 
         if installed_is_empty {
@@ -874,6 +946,7 @@ impl AllotoApp {
         let mut footer =
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(16.))
                 .child(
@@ -940,7 +1013,8 @@ impl AllotoApp {
                 }),
             ));
         } else {
-            footer = footer.child(disabled_primary_button(
+            footer = footer.child(disabled_button(
+                "btn-configure-disabled",
                 ButtonLabel::ConfigureSelected.text(copy.language),
                 Some(assets::ICON_ARROW_RIGHT),
                 theme,
@@ -955,8 +1029,12 @@ impl AllotoApp {
                     .px(px(4.))
                     .text_size(px(13.))
                     .line_height(px(19.))
-                    .text_color(color(theme.muted))
-                    .child(copy.no_selection_guidance()),
+                    .text_color(color(if can_write { theme.muted } else { theme.warn }))
+                    .child(if can_write {
+                        copy.no_selection_guidance()
+                    } else {
+                        copy.configure_unavailable_guidance()
+                    }),
             );
         }
 
@@ -1293,7 +1371,11 @@ impl AllotoApp {
                         .text_size(px(12.))
                         .line_height(px(18.))
                         .text_color(color(theme.warn))
-                        .child(copy.no_key_guidance()),
+                        .child(if self.session.capabilities().demo_token {
+                            copy.no_key_guidance()
+                        } else {
+                            copy.key_unavailable_guidance()
+                        }),
                 );
             }
             return div()
@@ -1315,11 +1397,7 @@ impl AllotoApp {
                 copy,
                 theme,
                 Screen::Results,
-                Some(copy.results_summary(
-                    report.configured_count(),
-                    report.failed_count(),
-                    report.manual_count(),
-                )),
+                Some(copy.results_summary(&report.stats())),
             ));
 
         if let Some(issue) = &report.issue {
@@ -1355,38 +1433,38 @@ impl AllotoApp {
             rows.push(self.result_row(outcome, index, animate_rows, show_scope, theme, cx));
         }
 
-        content = content.child(list_card(theme).children(rows)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .child(link_button(
-                    "btn-undo-all".to_owned(),
-                    self.focus_for("btn-undo-all", cx),
-                    self.focus_probe("btn-undo-all"),
-                    ButtonLabel::UndoAll.text(copy.language),
-                    Some(assets::ICON_UNDO),
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.undo_all();
-                        cx.notify();
-                    }),
-                ))
-                .child(div().flex_1())
-                .child(primary_button(
-                    "btn-back-to-clients".to_owned(),
-                    self.focus_for("btn-back-to-clients", cx),
-                    self.focus_probe("btn-back-to-clients"),
-                    ButtonLabel::Done.text(copy.language),
-                    Some(assets::ICON_ARROW_RIGHT),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.back_to_clients();
-                        cx.notify();
-                    }),
-                )),
-        );
+        if !rows.is_empty() {
+            content = content.child(list_card(theme).children(rows));
+        }
+
+        let mut footer = div().flex().flex_wrap().items_center().gap(px(16.));
+        if self.session.capabilities().undo {
+            footer = footer.child(link_button(
+                "btn-undo-all".to_owned(),
+                self.focus_for("btn-undo-all", cx),
+                self.focus_probe("btn-undo-all"),
+                ButtonLabel::UndoAll.text(copy.language),
+                Some(assets::ICON_UNDO),
+                theme.muted,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.undo_all();
+                    cx.notify();
+                }),
+            ));
+        }
+        content = content.child(footer.child(div().flex_1()).child(primary_button(
+            "btn-back-to-clients".to_owned(),
+            self.focus_for("btn-back-to-clients", cx),
+            self.focus_probe("btn-back-to-clients"),
+            ButtonLabel::Done.text(copy.language),
+            Some(assets::ICON_ARROW_RIGHT),
+            theme,
+            cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.session.back_to_clients();
+                cx.notify();
+            }),
+        )));
 
         content.into_any_element()
     }
@@ -1487,7 +1565,7 @@ impl AllotoApp {
                 }),
             ));
         }
-        if outcome.can_undo {
+        if outcome.can_undo && self.session.capabilities().undo {
             let undo_target = outcome.target.clone();
             let id = action_id("undo-target");
             actions = actions.child(link_button(
@@ -1675,7 +1753,14 @@ impl AllotoApp {
 
         if key.is_none() {
             content = content
-                .child(warning_note(theme, copy.steps_no_key()))
+                .child(warning_note(
+                    theme,
+                    if self.session.capabilities().demo_token {
+                        copy.steps_no_key()
+                    } else {
+                        copy.key_unavailable_guidance()
+                    },
+                ))
                 .child(
                     div()
                         .flex()
@@ -1804,12 +1889,15 @@ impl AllotoApp {
         content = content.child(segment).child(values).child(step_list).child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(12.))
                 .mt(px(10.))
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(12.))
                         .child(secondary_button(
@@ -1916,6 +2004,7 @@ impl AllotoApp {
 
     fn screen_settings(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.session.state;
+        let capabilities = self.session.capabilities();
         let change_key = link_button(
             "btn-change-key".to_owned(),
             self.focus_for("btn-change-key", cx),
@@ -1929,37 +2018,57 @@ impl AllotoApp {
                 cx.notify();
             }),
         );
-        let sync_now = link_button(
-            "btn-sync-now".to_owned(),
-            self.focus_for("btn-sync-now", cx),
-            self.focus_probe("btn-sync-now"),
-            ButtonLabel::SyncNow.text(copy.language),
-            None,
-            theme.muted,
-            theme,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.session.sync_models_now();
-                cx.notify();
-            }),
-        );
-        let check_updates = link_button(
-            "btn-check-updates".to_owned(),
-            self.focus_for("btn-check-updates", cx),
-            self.focus_probe("btn-check-updates"),
-            ButtonLabel::CheckForUpdates.text(copy.language),
-            None,
-            theme.muted,
-            theme,
-            cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.session.check_for_updates();
-                cx.notify();
-            }),
-        );
-
         let key_subtitle = self
             .session
             .masked_key()
             .unwrap_or_else(|| copy.text("未填写", "Not set").to_owned());
+        let sync_trailing = if capabilities.sync_models {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(link_button(
+                        "btn-sync-now".to_owned(),
+                        self.focus_for("btn-sync-now", cx),
+                        self.focus_probe("btn-sync-now"),
+                        ButtonLabel::SyncNow.text(copy.language),
+                        None,
+                        theme.muted,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.sync_models_now();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch(
+                        "toggle-sync-models".to_owned(),
+                        self.focus_for("toggle-sync-models", cx),
+                        self.focus_probe("toggle-sync-models"),
+                        state.settings.sync_new_models,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.toggle_sync_new_models();
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                switch_disabled(
+                    "toggle-sync-models-disabled",
+                    state.settings.sync_new_models,
+                    theme,
+                )
+                .into_any_element(),
+            )
+        };
+        let sync_subtitle = if capabilities.sync_models {
+            copy.settings_sync_last(state.settings.last_sync.as_deref())
+        } else {
+            copy.sync_unavailable_guidance().to_owned()
+        };
         let account = list_card(theme)
             .child(settings_row(
                 theme,
@@ -1973,53 +2082,64 @@ impl AllotoApp {
                 theme,
                 assets::ICON_BOX,
                 copy.settings_sync_heading(),
-                copy.settings_sync_last(state.settings.last_sync.as_deref()),
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(sync_now)
-                        .child(switch(
-                            "toggle-sync-models".to_owned(),
-                            self.focus_for("toggle-sync-models", cx),
-                            self.focus_probe("toggle-sync-models"),
-                            state.settings.sync_new_models,
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.toggle_sync_new_models();
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element(),
-                ),
+                sync_subtitle,
+                sync_trailing,
             ));
 
+        let update_trailing = if capabilities.check_updates {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(link_button(
+                        "btn-check-updates".to_owned(),
+                        self.focus_for("btn-check-updates", cx),
+                        self.focus_probe("btn-check-updates"),
+                        ButtonLabel::CheckForUpdates.text(copy.language),
+                        None,
+                        theme.muted,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.check_for_updates();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(switch(
+                        "toggle-auto-update".to_owned(),
+                        self.focus_for("toggle-auto-update", cx),
+                        self.focus_probe("toggle-auto-update"),
+                        state.settings.auto_update,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.toggle_auto_update();
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            )
+        } else {
+            Some(
+                switch_disabled(
+                    "toggle-auto-update-disabled",
+                    state.settings.auto_update,
+                    theme,
+                )
+                .into_any_element(),
+            )
+        };
+        let update_subtitle = if capabilities.check_updates {
+            copy.update_state(&state.settings.update)
+        } else {
+            copy.update_unavailable_guidance().to_owned()
+        };
         let updates = list_card(theme)
             .child(settings_row(
                 theme,
                 assets::ICON_REFRESH,
                 copy.settings_update_heading(),
-                copy.update_state(&state.settings.update),
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(check_updates)
-                        .child(switch(
-                            "toggle-auto-update".to_owned(),
-                            self.focus_for("toggle-auto-update", cx),
-                            self.focus_probe("toggle-auto-update"),
-                            state.settings.auto_update,
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.toggle_auto_update();
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element(),
-                ),
+                update_subtitle,
+                update_trailing,
             ))
             .when(!state.status.backups.is_empty(), |this| {
                 let count = state.status.backups.len();
@@ -2136,13 +2256,17 @@ impl AllotoApp {
                 Some(language.into_any_element()),
             ))
             .child(divider(theme))
-            .child(settings_row(
-                theme,
-                assets::ICON_INFO,
-                copy.settings_about_heading(),
-                format!("{} {}", copy.text("版本", "Version"), copy.about_version()),
-                None,
-            ));
+            .child(
+                div()
+                    .debug_selector(|| "settings-about-row".to_owned())
+                    .child(settings_row(
+                        theme,
+                        assets::ICON_INFO,
+                        copy.settings_about_heading(),
+                        format!("{} {}", copy.text("版本", "Version"), copy.about_version()),
+                        None,
+                    )),
+            );
 
         let mut content = div()
             .id("screen-settings")
@@ -2572,14 +2696,15 @@ fn loading_button(label: String, theme: Theme) -> AnyElement {
 
 /// An unavailable primary action: same shape as the accent button but dimmed,
 /// with no focus handle and no click handler, so it is not a tab stop.
-fn disabled_primary_button(
+fn disabled_button(
+    id: &'static str,
     label: String,
     trailing_icon: Option<&'static str>,
     theme: Theme,
 ) -> AnyElement {
     let (ink, background) = theme.primary_button_colors(ButtonState::Default);
     let mut button = div()
-        .debug_selector(|| "btn-configure-disabled".to_owned())
+        .debug_selector(move || id.to_owned())
         .flex()
         .flex_none()
         .items_center()
@@ -2599,6 +2724,27 @@ fn disabled_primary_button(
         button = button.child(inherited_icon(path, 16.0));
     }
     button.into_any_element()
+}
+
+/// A switch whose setting cannot take effect in this build: same shape, no
+/// focus handle and no click handler.
+fn switch_disabled(id: &'static str, value: bool, theme: Theme) -> impl IntoElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .w(px(38.))
+        .h(px(22.))
+        .flex_none()
+        .rounded_full()
+        .bg(color(theme.line))
+        .flex()
+        .items_center()
+        .when(value, |this| this.justify_end())
+        .when(!value, |this| this.justify_start())
+        .p(px(2.))
+        .opacity(0.6)
+        .cursor_default()
+        .child(div().size(px(18.)).rounded_full().bg(color(theme.muted)))
 }
 
 fn secondary_button(

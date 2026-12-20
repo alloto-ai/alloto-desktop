@@ -16,9 +16,8 @@ use std::time::Duration;
 
 use alloto_core::{CLIENTS, PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
 use alloto_desktop::ui::{
-    AllotoApp, LanguageSetting, Scenario, Screen, UiSession,
+    AllotoApp, UiSession,
     assets::{self as ui_assets, UiAssets},
-    mock::preview_session,
 };
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -189,13 +188,13 @@ fn arm_probe_shutdown(hold_seconds: u64) {
 }
 
 fn ordinary_session() -> UiSession {
-    preview_session(Scenario::Full, Screen::Key, LanguageSetting::System)
+    // Real install evidence only. The demo token, fake status, and fake writes
+    // stay in the explicitly marked preview example and the tests.
+    alloto_desktop::ui::ordinary::ordinary_session()
 }
 
 fn ordinary_app() -> AllotoApp {
-    // The fixture marks its session as simulated; the ordinary launch must not
-    // show the preview demo label.
-    AllotoApp::new(ordinary_session()).with_demo_badge(false)
+    AllotoApp::new(ordinary_session())
 }
 
 fn open_probe_window(cx: &mut App, ready_file: Option<PathBuf>) {
@@ -318,16 +317,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloto_core::install;
+    use alloto_desktop::ui::{KeyState, LanguageSetting, Screen, UpdateState};
 
     #[test]
-    fn ordinary_launch_uses_the_new_app_without_the_demo_label() {
-        let app = ordinary_app();
-        assert_eq!(app.session().state.screen, Screen::Key);
-        assert_eq!(
-            app.session().state.language_setting,
-            LanguageSetting::System
-        );
+    fn ordinary_launch_shows_real_state_without_fake_data_or_demo_logic() {
+        let mut session = ordinary_session();
+        let app = AllotoApp::new(ordinary_session());
+
         assert!(!app.shows_demo_badge());
+        assert!(!session.state.simulated);
+        assert_eq!(session.state.screen, Screen::Key);
+        assert_eq!(session.state.language_setting, LanguageSetting::System);
+        assert!(session.state.key_state == KeyState::Missing);
+        assert!(session.masked_key().is_none());
+        assert!(session.state.status.backups.is_empty());
+        assert!(session.state.results.is_none());
+        assert!(session.state.settings.last_sync.is_none());
+        assert_eq!(session.state.settings.update, UpdateState::Idle);
+        assert_eq!(session.state.status.outcomes.len(), 0);
+
+        // The client rows are the read-only inventory, not a fixture.
+        let inventory = install::status();
+        assert_eq!(session.state.status.clients.len(), inventory.results.len());
+        for (status, row) in session.state.status.clients.iter().zip(&inventory.results) {
+            assert_eq!(status.client.as_str(), row.client_id);
+            assert_eq!(status.installed, row.installed);
+        }
+
+        // No demo success and no fabricated write result are reachable.
+        assert!(session.use_demo_token().is_err());
+        assert!(session.masked_key().is_none());
+        assert!(session.configure().is_none());
+        assert!(session.state.results.is_none());
+        session.undo_all();
+        assert!(session.state.results.is_none());
     }
 
     #[test]

@@ -539,15 +539,76 @@ impl Copy {
         )
     }
 
-    pub fn results_summary(self, configured: usize, failed: usize, manual: usize) -> String {
+    pub fn results_summary(self, stats: &super::contract::ReportStats) -> String {
+        let mut counts = Vec::new();
         match self.language {
             Language::Chinese => {
-                format!("完成 {configured} 项，失败 {failed} 项，需手动 {manual} 项")
+                counts.push(format!("完成 {} 项", stats.configured));
+                counts.push(format!("失败 {} 项", stats.failed));
+                counts.push(format!("需手动 {} 项", stats.manual));
+                counts.push(format!("待确认 {} 项", stats.awaiting));
+                if stats.undone > 0 {
+                    counts.push(format!("已撤销 {} 项", stats.undone));
+                }
+                if stats.skipped > 0 {
+                    counts.push(format!("已跳过 {} 项", stats.skipped));
+                }
+                format!("共 {} 项目标：{}", stats.total(), counts.join("，"))
             }
             Language::English => {
-                format!("{configured} completed, {failed} failed, {manual} need manual steps")
+                counts.push(format!("{} completed", stats.configured));
+                counts.push(format!("{} failed", stats.failed));
+                counts.push(format!("{} need manual steps", stats.manual));
+                counts.push(format!("{} awaiting confirmation", stats.awaiting));
+                if stats.undone > 0 {
+                    counts.push(format!("{} undone", stats.undone));
+                }
+                if stats.skipped > 0 {
+                    counts.push(format!("{} skipped", stats.skipped));
+                }
+                format!("{} targets: {}", stats.total(), counts.join(", "))
             }
         }
+    }
+
+    /// Shown when this build cannot accept or validate a key yet.
+    pub fn key_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通 Key 输入和验证，不会真的联网。先到“客户端”页查看本机安装检测结果。",
+            "This build does not accept or validate a key yet and makes no network request. Use the client list to see what this computer actually reports.",
+        )
+    }
+
+    /// Shown when this build cannot write client configuration yet.
+    pub fn configure_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通配置写入，选中项不会改动任何文件。",
+            "This build does not write client configuration yet; the selection changes nothing on disk.",
+        )
+    }
+
+    /// Shown when this build cannot restore a backup yet.
+    pub fn undo_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通撤销，备份不会被恢复。",
+            "This build cannot undo a write yet; no backup is restored.",
+        )
+    }
+
+    /// Shown when this build cannot sync the model catalog yet.
+    pub fn sync_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通模型同步，不会更新同步时间。",
+            "This build does not sync the model list yet, so no sync time is recorded.",
+        )
+    }
+
+    /// Shown when this build cannot check for a newer release yet.
+    pub fn update_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通更新检查，不会显示已是最新版。",
+            "This build does not check for updates yet, so it never claims to be current.",
+        )
     }
 
     pub fn result_status(self, status: super::contract::OutcomeStatus) -> &'static str {

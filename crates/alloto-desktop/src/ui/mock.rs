@@ -8,8 +8,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::contract::{
-    ApiKey, Backup, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi, ErrorCode, Issue,
-    Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome,
+    ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
+    ErrorCode, Issue, Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target,
+    TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -30,16 +31,19 @@ pub enum Scenario {
     NoModels,
     /// Some targets fail with structured issues after a successful fetch.
     PartialFailure,
+    /// The whole configure request fails at report level and changes nothing.
+    RequestFailed,
 }
 
 impl Scenario {
-    pub const ALL: [Scenario; 6] = [
+    pub const ALL: [Scenario; 7] = [
         Scenario::Full,
         Scenario::EmptyMachine,
         Scenario::NoNetwork,
         Scenario::InvalidKey,
         Scenario::NoModels,
         Scenario::PartialFailure,
+        Scenario::RequestFailed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -50,6 +54,7 @@ impl Scenario {
             Self::InvalidKey => "invalid-key",
             Self::NoModels => "no-models",
             Self::PartialFailure => "partial-failure",
+            Self::RequestFailed => "request-failed",
         }
     }
 
@@ -116,14 +121,9 @@ pub fn fake_catalog() -> Catalog {
 }
 
 /// The D1 plan's method per client. The real status report will provide this;
-/// the fake uses it so the UI can be built before D1 lands.
+/// the fake uses the same shared table so the preview cannot invent a method.
 pub fn expected_method(client: ClientId) -> ConfigureMethod {
-    match client.as_str() {
-        "claude-desktop" => ConfigureMethod::AutomaticRestart,
-        "cherry-studio" => ConfigureMethod::Confirm,
-        "cursor" | "cline" => ConfigureMethod::Steps,
-        _ => ConfigureMethod::Automatic,
-    }
+    super::contract::configure_method(client)
 }
 
 fn fake_backups() -> Vec<Backup> {
@@ -254,6 +254,21 @@ impl CoreApi for FakeCore {
             .collect();
         stats.last_configure_targets = targets.to_vec();
 
+        if self.scenario == Scenario::RequestFailed {
+            // A request-level failure never fabricates per-target rows.
+            return Report {
+                key_present: true,
+                network: self.status.network,
+                clients: self.status.clients.clone(),
+                outcomes: Vec::new(),
+                backups: self.status.backups.clone(),
+                issue: Some(
+                    Issue::new(ErrorCode::PermissionDenied)
+                        .with_detail("simulated request failure"),
+                ),
+            };
+        }
+
         let outcomes = targets
             .iter()
             .map(|target| {
@@ -327,6 +342,18 @@ impl CoreApi for FakeCore {
             backups: self.status.backups.clone(),
             issue: None,
         }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::PREVIEW
+    }
+
+    fn sync_models(&mut self) -> Result<Option<String>, Issue> {
+        Ok(Some("2026-12-19 10:20".to_owned()))
+    }
+
+    fn check_update(&mut self) -> Result<Option<String>, Issue> {
+        Ok(None)
     }
 
     fn undo(&mut self, selection: Selection) -> Report {

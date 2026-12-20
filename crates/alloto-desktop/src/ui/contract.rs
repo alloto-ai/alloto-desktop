@@ -14,6 +14,7 @@
 //! stores the key in memory for the lifetime of the session only; production
 //! credential storage belongs to D1 and is intentionally not wired yet.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use alloto_core::CLIENTS;
@@ -96,6 +97,59 @@ pub enum ConfigureMethod {
     Confirm,
     /// Alloto only shows steps and values; it does not write.
     Steps,
+}
+
+/// The method each client needs, independent of detection.
+///
+/// This is product metadata, not a detected fact: the client list, the preview,
+/// and the ordinary launch all use this one table so they cannot disagree about
+/// whether a client needs a restart or manual steps.
+pub fn configure_method(client: ClientId) -> ConfigureMethod {
+    match client.as_str() {
+        "claude-desktop" => ConfigureMethod::AutomaticRestart,
+        "cherry-studio" => ConfigureMethod::Confirm,
+        "cursor" | "cline" => ConfigureMethod::Steps,
+        _ => ConfigureMethod::Automatic,
+    }
+}
+
+/// What the current [`CoreApi`] can actually do.
+///
+/// The ordinary launch starts on a core whose credential and setup work is not
+/// wired yet. The view must disable those actions and explain why instead of
+/// painting a believable fake success. The preview core opts in explicitly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    /// The preview may press Continue with its fixed demo token.
+    pub demo_token: bool,
+    /// `configure` writes real client configuration.
+    pub configure: bool,
+    /// `undo` restores real backups.
+    pub undo: bool,
+    /// The settings screen can sync the model catalog.
+    pub sync_models: bool,
+    /// The settings screen can check for a newer release.
+    pub check_updates: bool,
+}
+
+impl Capabilities {
+    /// Every preview/test seam. Never used by the ordinary launch.
+    pub const PREVIEW: Self = Self {
+        demo_token: true,
+        configure: true,
+        undo: true,
+        sync_models: true,
+        check_updates: true,
+    };
+
+    /// The ordinary launch until the real setup core is plugged in.
+    pub const UNWIRED: Self = Self {
+        demo_token: false,
+        configure: false,
+        undo: false,
+        sync_models: false,
+        check_updates: false,
+    };
 }
 
 /// A single client + scope pair. This is the unit D1 configures and undoes.
@@ -373,30 +427,44 @@ pub struct Report {
 }
 
 impl Report {
+    /// One mutually exclusive count per [`OutcomeStatus`], computed from the
+    /// same row set the screen renders. `configured` includes rows that still
+    /// need a restart; those rows keep their inline restart hint.
+    pub fn stats(&self) -> ReportStats {
+        let mut seen = BTreeSet::new();
+        let mut stats = ReportStats::default();
+        for outcome in &self.outcomes {
+            // One client + scope combination counts once, even if an adapter
+            // returns the same target twice.
+            if !seen.insert(&outcome.target) {
+                continue;
+            }
+            match outcome.status {
+                OutcomeStatus::Configured => stats.configured += 1,
+                OutcomeStatus::NeedsRestart => {
+                    stats.configured += 1;
+                    stats.needs_restart += 1;
+                }
+                OutcomeStatus::ManualSteps => stats.manual += 1,
+                OutcomeStatus::AwaitingConfirmation => stats.awaiting += 1,
+                OutcomeStatus::Failed => stats.failed += 1,
+                OutcomeStatus::Undone => stats.undone += 1,
+                OutcomeStatus::Skipped => stats.skipped += 1,
+            }
+        }
+        stats
+    }
+
     pub fn configured_count(&self) -> usize {
-        self.outcomes
-            .iter()
-            .filter(|outcome| {
-                matches!(
-                    outcome.status,
-                    OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
-                )
-            })
-            .count()
+        self.stats().configured
     }
 
     pub fn failed_count(&self) -> usize {
-        self.outcomes
-            .iter()
-            .filter(|outcome| outcome.status == OutcomeStatus::Failed)
-            .count()
+        self.stats().failed
     }
 
     pub fn manual_count(&self) -> usize {
-        self.outcomes
-            .iter()
-            .filter(|outcome| outcome.status == OutcomeStatus::ManualSteps)
-            .count()
+        self.stats().manual
     }
 
     pub fn warning_clients(&self) -> impl Iterator<Item = ClientId> + '_ {
@@ -412,6 +480,26 @@ impl Report {
             .find(|outcome| &outcome.target == target)
     }
 
+    /// Collapse duplicate client + scope rows, keeping the last one an adapter
+    /// reported. The count and the rendered detail must stay the same size.
+    pub fn dedupe_outcomes(&mut self) {
+        let mut unique: Vec<TargetOutcome> = Vec::with_capacity(self.outcomes.len());
+        for outcome in self.outcomes.drain(..) {
+            if let Some(existing) = unique
+                .iter_mut()
+                .find(|existing| existing.target == outcome.target)
+            {
+                *existing = outcome;
+            } else {
+                unique.push(outcome);
+            }
+        }
+        self.outcomes = unique;
+    }
+
+    /// Replace the rows for the targets in `replacement` and leave every other
+    /// row untouched. A retry or undo never changes the number of targets the
+    /// report already knows about.
     pub fn replace_outcomes(&mut self, replacement: Report) {
         for outcome in replacement.outcomes {
             if let Some(existing) = self
@@ -424,6 +512,28 @@ impl Report {
                 self.outcomes.push(outcome);
             }
         }
+        self.dedupe_outcomes();
+    }
+}
+
+/// The one statistics view shared by the results subtitle, the screen body, and
+/// the plain-text snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReportStats {
+    /// Configured rows, including rows that still need a restart.
+    pub configured: usize,
+    /// Subset of `configured` whose client must be restarted by the user.
+    pub needs_restart: usize,
+    pub failed: usize,
+    pub manual: usize,
+    pub awaiting: usize,
+    pub undone: usize,
+    pub skipped: usize,
+}
+
+impl ReportStats {
+    pub fn total(&self) -> usize {
+        self.configured + self.failed + self.manual + self.awaiting + self.undone + self.skipped
     }
 }
 
@@ -446,4 +556,20 @@ pub trait CoreApi {
     fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue>;
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report;
     fn undo(&mut self, selection: Selection) -> Report;
+
+    /// What this core can actually do. Every core states it explicitly so a
+    /// not-yet-wired build cannot inherit a demo success by accident.
+    fn capabilities(&self) -> Capabilities;
+
+    /// The last successful model sync, for the settings screen. The preview
+    /// core supplies its fixed clock; a real adapter supplies the real time.
+    fn sync_models(&mut self) -> Result<Option<String>, Issue> {
+        Err(Issue::new(ErrorCode::UnsupportedReplace))
+    }
+
+    /// The newest available version, or `None` when already current. The
+    /// preview core returns `None`; the real updater lands later.
+    fn check_update(&mut self) -> Result<Option<String>, Issue> {
+        Err(Issue::new(ErrorCode::UnsupportedReplace))
+    }
 }

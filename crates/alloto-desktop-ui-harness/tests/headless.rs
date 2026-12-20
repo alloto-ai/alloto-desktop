@@ -955,3 +955,369 @@ async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestApp
         })
         .expect("window update/read");
 }
+
+// ---------------------------------------------------------------------------
+// Batch 1 regressions: honest ordinary launch, reachable bottom controls, and
+// one shared result count.
+// ---------------------------------------------------------------------------
+
+fn resize(
+    cx: &TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    width: f32,
+    height: f32,
+) {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    {
+        let visual = gpui::VisualTestContext::from_window(handle, cx);
+        visual.simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+    }
+    cx.background_executor.run_until_parked();
+}
+
+/// Let every page/row/checkbox animation finish before asserting layout.
+fn settle(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    cx.dispatcher.advance_clock(std::time::Duration::from_millis(600));
+    next_frame(cx, window);
+    draw(window, cx);
+    draw(window, cx);
+}
+
+#[cfg(target_os = "macos")]
+fn viewport(
+    cx: &mut TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+) -> gpui::Size<gpui::Pixels> {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    cx.update_window(handle, |_, window, _| window.viewport_size())
+        .expect("window open")
+}
+
+#[cfg(target_os = "macos")]
+fn painted(
+    cx: &TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} was not painted"))
+}
+
+#[cfg(target_os = "macos")]
+fn assert_fully_visible(
+    cx: &mut TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    selector: &'static str,
+) {
+    let bounds = painted(cx, window, selector);
+    let viewport = viewport(cx, window);
+    assert!(
+        bounds.top() >= gpui::px(0.),
+        "{selector} starts above the viewport: {bounds:?}"
+    );
+    assert!(
+        bounds.bottom() <= viewport.height + gpui::px(1.),
+        "{selector} is cut off at the bottom: {bounds:?}, viewport {viewport:?}"
+    );
+    assert!(
+        bounds.left() >= gpui::px(0.),
+        "{selector} starts left of the viewport: {bounds:?}"
+    );
+    assert!(
+        bounds.right() <= viewport.width + gpui::px(1.),
+        "{selector} overflows to the right: {bounds:?}, viewport {viewport:?}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn assert_horizontally_inside(
+    cx: &mut TestAppContext,
+    window: &WindowHandle<AllotoApp>,
+    selector: &'static str,
+) {
+    let bounds = painted(cx, window, selector);
+    let viewport = viewport(cx, window);
+    assert!(
+        bounds.left() >= gpui::px(0.),
+        "{selector} starts left of the viewport: {bounds:?}"
+    );
+    assert!(
+        bounds.right() <= viewport.width + gpui::px(1.),
+        "{selector} overflows to the right: {bounds:?}, viewport {viewport:?}"
+    );
+}
+
+fn scroll_to_bottom(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
+    window
+        .update(cx, |app, _window, cx| {
+            app.scroll_content_to_bottom();
+            cx.notify();
+        })
+        .expect("window update");
+    // The first draw turns the request into a real offset; the second paints
+    // the scrolled frame the way the platform frame loop does.
+    draw(window, cx);
+    draw(window, cx);
+}
+
+#[gpui::test]
+async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut TestAppContext) {
+    let session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.shows_demo_badge());
+            assert!(!app.session().state.simulated);
+            assert!(app.session().state.results.is_none());
+            assert!(app.session().state.status.outcomes.is_empty());
+            assert!(app.session().state.status.backups.is_empty());
+            assert!(app.session().state.settings.last_sync.is_none());
+            assert_eq!(
+                app.session().state.settings.update,
+                ui::UpdateState::Idle
+            );
+            assert!(
+                !app.is_focus_mounted("btn-demo-token"),
+                "the demo token action must not exist on the ordinary launch"
+            );
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                !snapshot.iter().any(|line| line == "演示数据"),
+                "ordinary launch must not claim demo data: {snapshot:?}"
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通 Key 输入和验证"))
+            );
+        })
+        .expect("window update/read");
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(has_debug_bounds(cx, &window, "btn-continue-unavailable"));
+        assert!(!has_debug_bounds(cx, &window, "btn-demo-token"));
+    }
+
+    // Enter on the only reachable control changes no state and fabricates no key.
+    keystrokes(cx, &window, "tab");
+    press(cx, &window, "enter");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(app.session().masked_key().is_none());
+            assert!(app.session().state.results.is_none());
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContext) {
+    let session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().set_screen(Screen::Settings);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.is_focus_mounted("btn-sync-now"));
+            assert!(!app.is_focus_mounted("btn-check-updates"));
+            assert!(!app.is_focus_mounted("toggle-sync-models"));
+            assert!(!app.is_focus_mounted("toggle-auto-update"));
+            let snapshot = app.session().text_snapshot();
+            assert!(snapshot.iter().any(|line| line.contains("还没有接通模型同步")));
+            assert!(snapshot.iter().any(|line| line.contains("还没有接通更新检查")));
+            let up_to_date = app
+                .session()
+                .copy()
+                .update_state(&ui::UpdateState::UpToDate);
+            assert!(
+                !snapshot.iter().any(|line| line == &up_to_date),
+                "the ordinary launch must not claim to be current"
+            );
+        })
+        .expect("window update/read");
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(has_debug_bounds(cx, &window, "toggle-sync-models-disabled"));
+        assert!(has_debug_bounds(cx, &window, "toggle-auto-update-disabled"));
+    }
+}
+
+#[gpui::test]
+async fn scrolling_to_bottom_reveals_the_last_control_on_every_page(cx: &mut TestAppContext) {
+    let cases: [(Scenario, Screen, &[&'static str]); 4] = [
+        (
+            Scenario::Full,
+            Screen::Clients,
+            &["btn-refresh-clients", "btn-configure"],
+        ),
+        (
+            Scenario::Full,
+            Screen::Results,
+            &["btn-undo-all", "btn-back-to-clients"],
+        ),
+        (
+            Scenario::PartialFailure,
+            Screen::Results,
+            &["btn-undo-all", "btn-back-to-clients"],
+        ),
+        (Scenario::Full, Screen::Settings, &["settings-about-row"]),
+    ];
+
+    for (width, height) in [(1080., 700.), (1180., 820.), (900., 480.)] {
+        for (scenario, screen, selectors) in cases {
+            let session = preview_session(scenario, screen, LanguageSetting::English);
+            let window = cx.add_window(|_, _| AllotoApp::new(session));
+            resize(cx, &window, width, height);
+            draw(&window, cx);
+            settle(cx, &window);
+            scroll_to_bottom(cx, &window);
+
+            let offset = window
+                .read_with(cx, |app, _| app.content_scroll_offset())
+                .expect("window update/read");
+            assert!(
+                offset.y <= gpui::px(0.),
+                "{scenario:?}/{screen:?} at {width}x{height} scrolled the wrong way: {offset:?}"
+            );
+            #[cfg(target_os = "macos")]
+            {
+                for selector in selectors {
+                    assert_fully_visible(cx, &window, selector);
+                }
+            }
+        }
+    }
+}
+
+#[gpui::test]
+async fn narrow_windows_wrap_actions_without_horizontal_overflow(cx: &mut TestAppContext) {
+    for (scenario, screen, selectors) in [
+        (
+            Scenario::Full,
+            Screen::Clients,
+            &["btn-select-all", "btn-refresh-clients", "btn-configure"][..],
+        ),
+        (
+            Scenario::Full,
+            Screen::Results,
+            &["btn-undo-all", "btn-back-to-clients"][..],
+        ),
+        (
+            Scenario::Full,
+            Screen::Steps,
+            &["btn-steps-back-clients", "btn-back-results"][..],
+        ),
+    ] {
+        let session = preview_session(scenario, screen, LanguageSetting::English);
+        let window = cx.add_window(|_, _| AllotoApp::new(session));
+        resize(cx, &window, 900., 480.);
+        draw(&window, cx);
+        settle(cx, &window);
+        scroll_to_bottom(cx, &window);
+
+        #[cfg(target_os = "macos")]
+        {
+            for selector in selectors {
+                assert_horizontally_inside(cx, &window, selector);
+            }
+        }
+    }
+}
+
+#[gpui::test]
+async fn shift_tab_reveals_the_newly_focused_control(cx: &mut TestAppContext) {
+    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::English);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 900., 480.);
+    draw(&window, cx);
+    settle(cx, &window);
+    scroll_to_bottom(cx, &window);
+
+    let done = window
+        .update(cx, |app, window, cx| {
+            let done = app
+                .focus_handle_for("btn-back-to-clients")
+                .expect("done button has a focus handle");
+            window.focus(&done, cx);
+            done
+        })
+        .expect("window update");
+    draw(&window, cx);
+    assert_eq!(focused(cx, &window), Some(done));
+
+    // Move the scroll back to the top so the focused control is below the fold,
+    // then let Shift+Tab reveal the control it moves to.
+    window
+        .update(cx, |app, _window, cx| {
+            app.scroll_content_to_top();
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+    draw(&window, cx);
+
+    keystrokes(cx, &window, "shift-tab");
+    draw(&window, cx);
+    let (visible, offset) = window
+        .update(cx, |app, window, cx| {
+            (
+                app.focused_control_is_visible(window, cx),
+                app.content_scroll_offset(),
+            )
+        })
+        .expect("window update/read");
+    assert_eq!(
+        visible,
+        Some(true),
+        "Shift+Tab must scroll the newly focused control into view"
+    );
+    assert!(
+        offset.y < gpui::px(0.),
+        "revealing a control above the fold must scroll: {offset:?}"
+    );
+}
+
+#[gpui::test]
+async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
+    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::Chinese);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            let report = app.session().state.results.as_ref().expect("results");
+            let stats = report.stats();
+            assert_eq!(
+                (
+                    stats.total(),
+                    stats.configured,
+                    stats.failed,
+                    stats.manual,
+                    stats.awaiting
+                ),
+                (11, 8, 0, 2, 1)
+            );
+            assert_eq!(
+                app.session().text_snapshot().iter().filter(|line| {
+                    line.as_str() == app.session().copy().results_summary(&stats)
+                }).count(),
+                1,
+                "the rendered summary and the snapshot must be one string"
+            );
+        })
+        .expect("window update/read");
+}
