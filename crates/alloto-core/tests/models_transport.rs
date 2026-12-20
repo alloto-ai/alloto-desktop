@@ -7,13 +7,61 @@
 #![cfg(feature = "test-endpoint")]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use alloto_core::models::{ApiKey, Endpoint, ErrorCode, fetch_models_at};
 
 const QUIET_WINDOW: Duration = Duration::from_millis(100);
+
+/// Read one request head, however the client splits it across TCP reads.
+///
+/// One `read` is not a request: a loaded runner can deliver the head in several
+/// segments, or nothing at all until a short socket timeout expires. Wait for
+/// the blank line that ends the head under a single bounded deadline so the
+/// fixture never asserts on a truncated or empty request.
+fn read_request_head(stream: &mut TcpStream) -> String {
+    const HEADER_DEADLINE: Duration = Duration::from_secs(2);
+    const MAX_HEAD_BYTES: usize = 4096;
+    let deadline = Instant::now() + HEADER_DEADLINE;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 512];
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out reading request head: {:?}",
+            String::from_utf8_lossy(&head)
+        );
+        stream.set_read_timeout(Some(remaining)).ok();
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(size) => {
+                head.extend_from_slice(&chunk[..size]);
+                if head.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+                assert!(
+                    head.len() < MAX_HEAD_BYTES,
+                    "request head exceeded {MAX_HEAD_BYTES} bytes"
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                // A per-read timeout under load is not a failed request; keep
+                // waiting under the overall deadline.
+            }
+            Err(error) => panic!("reading request head failed: {error}"),
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
 
 fn serve(response: Vec<u8>) -> (u16, JoinHandle<usize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -29,10 +77,7 @@ fn serve(response: Vec<u8>) -> (u16, JoinHandle<usize>) {
                     count += 1;
                     // macOS may inherit nonblocking from the listener.
                     stream.set_nonblocking(false).unwrap();
-                    stream.set_read_timeout(Some(QUIET_WINDOW)).ok();
-                    let mut request = [0u8; 4096];
-                    let size = stream.read(&mut request).unwrap_or(0);
-                    let text = String::from_utf8_lossy(&request[..size]);
+                    let text = read_request_head(&mut stream);
                     assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
                     let lower = text.to_ascii_lowercase();
                     assert!(lower.contains("authorization: bearer sk-test"), "{text}");
@@ -75,6 +120,31 @@ fn loopback_transport_makes_exactly_one_request() {
     assert!(catalog.belongs_to(&key));
     assert_eq!(handle.join().unwrap(), 1);
     assert!(!format!("{catalog:?}").contains("sk-test"));
+}
+
+#[test]
+fn loopback_fixture_reads_a_late_and_split_request_head() {
+    // Regression for the hosted-runner failure where the old fixture did one
+    // `read` with a 100 ms timeout, saw zero bytes, and panicked before it
+    // answered. A late first segment followed by a split authorization line
+    // must still be read as one request.
+    let (port, handle) = serve(body_response(br#"{"data":[{"id":"m1"}]}"#));
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    client
+        .write_all(b"GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    client
+        .write_all(b"Authorization: Bearer sk-test\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    assert_eq!(handle.join().unwrap(), 1);
 }
 
 #[test]
