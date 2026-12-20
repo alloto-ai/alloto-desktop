@@ -102,11 +102,11 @@ reviewed exact-SHA ledger first. There is no URL, path, flag, environment, or
 automatic-expansion input.
 
 The module does not prepare a fixture, freeze files, fetch, build, or use a
-cache, and its CLI only refuses with exit `2`. Real fetched-cache and build
-verification will be integrated separately once a proven runner exists. The
-full 659-package closure (638 registry, 18 Git, 3 workspace), hosted toolchain
-provenance, network isolation, process cleanup, and cancellation remain
-unproved. Synthetic coverage:
+cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
+below exercises the fixture-scale fetch/freeze/offline boundary; it does not
+prove the full closure. The full 659-package closure (638 registry, 18 Git, 3
+workspace), hosted toolchain provenance, network isolation, process cleanup,
+and cancellation remain unproved. Synthetic coverage:
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
@@ -161,6 +161,61 @@ tests and actionlint on a host:
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_toolchain_preflight.py' -v
 actionlint .github/workflows/d1-toolchain-preflight.yml
+```
+
+## Dependency trial — Round 4 A2
+
+Workflow: `.github/workflows/d1-dependency-trial.yml`
+Check: `dependency-trial`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
+does not use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, process-tree
+cleanup, cancellation, publish, deploy, or any client/user configuration. It
+reuses the reviewed `#40` toolchain module and pins its exact module bytes and
+toolchain pins, then records the `#42` pinned Alloto dependency inventory as
+the baseline handoff without building or running Alloto.
+
+The fixture is the reviewed `#36` draft fixture (`a289f9a`): one crates.io
+package (`cfg-if` 1.0.0, checksum
+`baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd`) and one
+local Git package. The fixture source hashes, registry checksum, manifest/lock
+and deterministic Git commit `df71bbd10f27845f2e9547c8ef90b61da22e8257` (tree
+`91cf1d3f4d0d4a63a01bdfada3c873d72ac95510`) are independently checked before
+use. The reviewed `.cargo/config.toml` fixes the crates.io sparse protocol and
+disables Git CLI fetching; the only Git URL is the private local `file://`
+fixture.
+
+The script materializes the reviewed `Cargo.toml`, `Cargo.lock`,
+`.cargo/config.toml` and local Git repository in a private `0700` scratch tree
+from pinned bytes, freezes files to `0444` and directories to `0555`, and takes
+a snapshot that records content, mode, owner, device and inode. The trusted
+fetch runs under a `sandbox-exec` profile that denies writes to the source tree
+and its ancestors (only `CARGO_HOME`, home, tmp, logs and a disposable fetch
+target are writable) and enables network only for that fixed step. The snapshot
+must be identical after the fetch.
+
+After the fetch, the script verifies the populated cache contains the exact
+`.crate` checksum, the reviewed crate source, the local Git database commit and
+the Git checkout commit/source hashes, and re-verifies the cache immediately
+before the build. A separate build target must be empty. The locked offline
+build and the fixture binary run under an OS profile that denies networking;
+a real loopback listener proves the denial with unsandboxed positive controls
+before and after. A second locked offline build with an empty cache must fail,
+proving the populated cache was required. The report goes directly to the job
+log; no report file is written.
+
+This trial proves only the two-package fixture boundary. The full 659-package
+Alloto closure, the `#31` gate, the `#36` candidate runner, process-tree
+cleanup, cancellation, accounts, and hosted candidate execution remain
+unproved and need separate reviewed work. The workflow is not dispatched by
+this branch; it must be merged and manually dispatched from `main`. Run only
+the benign synthetic tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_trial.py' -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-dependency-trial.yml
 ```
 
 ## Verification

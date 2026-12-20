@@ -1,0 +1,1815 @@
+#!/usr/bin/env python3
+"""Trusted fixture fetch/freeze/offline-boundary trial (Round 4 A2).
+
+This is the second, independently reviewable Round 4 A slice.  It is *not* the
+D1 candidate gate and it does not build Alloto.  It reuses the pinned #40
+toolchain verification and exercises the reviewed two-package fixture closure
+only: one crates.io package (``cfg-if`` 1.0.0) and one local Git package.
+
+The trial proves, for that fixture only:
+
+* the reviewed fixture bytes and deterministic local Git commit/tree were
+  independently reproduced from the checked-in sources;
+* the reviewed ``Cargo.toml``, ``Cargo.lock``, ``.cargo/config.toml`` and local
+  Git repository are materialized in a private scratch tree and frozen before
+  any trusted fetch;
+* the trusted fetch runs with OS-enforced write denial over the whole source
+  tree, including its ancestors and the Git input, and network enabled only
+  for that fixed step;
+* the source snapshot is byte-for-byte, mode-for-mode and inode-for-inode
+  unchanged after the fetch;
+* the fetched cache contains the exact reviewed crate/source/Git artifacts and
+  is re-verified immediately before the build, so the build cannot pass with
+  an empty cache;
+* the locked build and the fixture binary run under native OS network denial;
+* a second build with an empty cache fails, proving the populated cache was
+  required; and
+* the #42 pinned Alloto dependency inventory is recorded as the baseline
+  handoff, without building or running Alloto.
+
+The full 659-package Alloto closure, the #31 gate, the #36 candidate runner,
+process-tree cleanup, cancellation, accounts, sudo, publish and deploy remain
+out of scope.  A hosted run is required; this script refuses to do anything
+outside the exact GitHub-hosted ``main`` dispatch context.
+
+Pins are carried from the reviewed #36 fixture draft (a289f9a).  The fixture
+source hashes, registry checksum and local Git commit/tree are checked before
+use.  See scripts/tests/README.md.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform as platform_module
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+# Reuse the reviewed #40 toolchain verifier, not a mutable runner toolchain.
+import d1_toolchain_preflight as toolchain  # noqa: E402
+# Reuse the reviewed #42 inventory for the baseline handoff only.
+import d1_dependency_inputs as inventory  # noqa: E402
+
+EXIT_OK = 0
+EXIT_FAILED = 1
+
+REPOSITORY = "alloto-ai/alloto-desktop"
+WORKFLOW_FILE = "d1-dependency-trial.yml"
+WORKFLOW_NAME = "d1-dependency-trial"
+CHECK_NAME = "dependency-trial"
+REQUIRED_REF = "refs/heads/main"
+REQUIRED_EVENT = "workflow_dispatch"
+WORKFLOW_REF = f"{REPOSITORY}/.github/workflows/{WORKFLOW_FILE}@{REQUIRED_REF}"
+APPROVED_RUNNER = "macos-15"
+
+# Exact #40 toolchain reuse contract.  The imported module must still carry the
+# reviewed pins and verifier bytes; a change needs a separate review.
+TOOLCHAIN_MODULE_SHA256 = (
+    "adc9806c765f292115b0210803e303c148378954e2be6a0fefbb37b24651f990"
+)
+TOOLCHAIN_RUST_VERSION = "1.100.1"
+TOOLCHAIN_HOST_TRIPLE = "aarch64-apple-darwin"
+TOOLCHAIN_RUSTC_COMMIT = "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf"
+TOOLCHAIN_CARGO_COMMIT = "3acc79c0c841844675bc53a605922dbfc441e750"
+TOOLCHAIN_CHANNEL_SHA256 = (
+    "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
+)
+TOOLCHAIN_ARCHIVE_SHA256 = (
+    "d3ef86b9c27587497485824d8d485146c6759041c6f343e81f962213b3ea6752"
+)
+TOOLCHAIN_COMPONENTS = ("rustc", f"rust-std-{TOOLCHAIN_HOST_TRIPLE}", "cargo")
+
+# Exact #42 inventory baseline reuse contract.
+INVENTORY_MODULE_SHA256 = (
+    "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
+)
+REVIEWED_LOCK_SHA256 = (
+    "4773def655a0a67b3dd2ef7e14b1f54540ea3d027ea43f1492ee4e4859f3574f"
+)
+REVIEWED_LEDGER_SHA256 = (
+    "4800c3824a1c0eb1afe39827f0d35a63ad14dcc641d44b5b8989f7b3514cd482"
+)
+
+# Reviewed fixture pins.  The fixture is the fixed #36 synthetic closure:
+# cfg-if 1.0.0 from crates.io and a deterministic local Git package.
+FIXTURE_FILES = {
+    "Cargo.toml.in": (
+        "08e2fd207ae1bb6c1e913a104bcf4e050e8bedd7b754de794c54aa80ef04d34c"
+    ),
+    "Cargo.lock.in": (
+        "70b8cba94c3d7f2cac91c3dc08a5ddd31e34a50288382d2cd2da62bfd4f3d958"
+    ),
+    "src/main.rs": (
+        "08c6ea0a8ef58ca4d387f2a11ce39da58e0a26bdb07ee464c123422e5f2ed4fa"
+    ),
+    "git-dep/Cargo.toml": (
+        "f360387f16de38b2853f4a1f76cd8c48f886137f370e9ff8988e7f82cf377f60"
+    ),
+    "git-dep/src/lib.rs": (
+        "063991b0f2a4da3a222b56e845ba9fd3c32083f1b181af99e0d5339755de41c4"
+    ),
+    "cargo-config.toml": (
+        "6900d87c528f5a132ba66134ecec32f41a7e25bf235aa64db92d3b5a27fb2cf9"
+    ),
+}
+FIXTURE_DIR = HERE / "fixtures" / "dependency-trial"
+GIT_FIXTURE_COMMIT = "df71bbd10f27845f2e9547c8ef90b61da22e8257"
+GIT_FIXTURE_TREE = "91cf1d3f4d0d4a63a01bdfada3c873d72ac95510"
+FIXTURE_GIT_AUTHOR_NAME = "Alloto Preflight"
+FIXTURE_GIT_AUTHOR_EMAIL = (
+    "preflight@example.invalid"
+)
+FIXTURE_GIT_DATE = "2000-01-01T00:00:00Z"
+FIXTURE_GIT_MESSAGE = "fixture v1"
+
+REGISTRY_NAME = "cfg-if"
+REGISTRY_VERSION = "1.0.0"
+REGISTRY_CHECKSUM = (
+    "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"
+)
+REGISTRY_SOURCE_SHA256 = (
+    "54b0f108b0dc48a077c52c0bcd22b64ef4de083e5e2b7d405e50ae4d78224f1b"
+)
+
+MAX_CHANNEL_BYTES = 2 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+MAX_INSTALL_OUTPUT = 2 * 1024 * 1024
+MAX_FETCH_OUTPUT = 4 * 1024 * 1024
+MAX_BUILD_OUTPUT = 8 * 1024 * 1024
+MAX_RUN_OUTPUT = 64 * 1024
+MAX_NEGATIVE_OUTPUT = 1024 * 1024
+MAX_REPORT_BYTES = 256 * 1024
+FETCH_TIMEOUT = 900
+BUILD_TIMEOUT = 900
+NEGATIVE_TIMEOUT = 120
+INSTALL_TIMEOUT = 900
+
+SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+GIT_BIN = Path("/usr/bin/git")
+TEMP_PARENT = Path("/private/var/tmp")
+TRUSTED_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+NEGATIVE_MARKERS = (
+    "offline",
+    "no matching package",
+    "failed to select a version",
+    "not found in the cache",
+    "unable to update registry",
+)
+
+HARNESS_SOURCE = """\
+# Standalone loopback control harness for the dependency trial sandbox.
+import socket
+import sys
+
+
+def main():
+    port = int(sys.argv[-1])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(("127.0.0.1", port))
+    except PermissionError as exc:
+        print(f"denied:{exc.errno}")
+        return 3
+    except OSError as exc:
+        print(f"error:{exc.errno}")
+        return 4
+    else:
+        print("connected")
+        return 0
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+"""
+
+
+class PreflightError(RuntimeError):
+    """A required prerequisite or proof failed."""
+
+
+def timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise PreflightError(message)
+
+
+def sha256_file(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return sha256_stream(handle)
+
+
+def sha256_stream(handle) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def copy_pinned(source: Path, destination: Path, expected: str, label: str) -> str:
+    data = source.read_bytes()
+    actual = sha256_bytes(data)
+    require(actual == expected, f"reviewed fixture source changed: {label}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.write_bytes(data)
+    os.chmod(destination, 0o644)
+    return actual
+
+
+def canonical_json(document: dict) -> str:
+    return json.dumps(document, sort_keys=True, separators=(",", ":"))
+
+
+def quote_profile_path(path: Path) -> str:
+    return str(path).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def verify_private_dir(path: Path) -> dict:
+    info = os.lstat(path)
+    require(stat.S_ISDIR(info.st_mode), f"not a directory: {path.name}")
+    require(not stat.S_ISLNK(info.st_mode), f"linked directory: {path.name}")
+    require(info.st_uid == os.geteuid(), f"unexpected owner: {path.name}")
+    require(info.st_mode & 0o077 == 0, f"directory is not private: {path.name}")
+    return {
+        "mode": stat.S_IMODE(info.st_mode),
+        "uid": info.st_uid,
+        "gid": info.st_gid,
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+    }
+
+
+def validate_launch(
+    environ: dict[str, str],
+    *,
+    system: str,
+    machine: str,
+    euid: int,
+) -> dict:
+    require(system == "Darwin", f"{system}: this trial is macOS-only")
+    require(euid != 0, "this trial must not run as root or through sudo")
+    require(machine == "arm64", f"{machine}: expected an arm64 hosted runner")
+    required = {
+        "GITHUB_ACTIONS": "true",
+        "GITHUB_EVENT_NAME": REQUIRED_EVENT,
+        "GITHUB_REPOSITORY": REPOSITORY,
+        "GITHUB_REF": REQUIRED_REF,
+        "GITHUB_WORKFLOW_REF": WORKFLOW_REF,
+        "GITHUB_WORKFLOW": WORKFLOW_NAME,
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "macOS",
+        "RUNNER_ARCH": "ARM64",
+    }
+    for key, expected in required.items():
+        require(
+            environ.get(key) == expected,
+            f"trusted launch marker mismatch for {key}",
+        )
+    workflow_sha = environ.get("GITHUB_SHA", "")
+    require(
+        re.fullmatch(r"[0-9a-f]{64}", workflow_sha) is not None,
+        "trusted launch has no full 64-character commit SHA",
+    )
+    return {
+        "repository": REPOSITORY,
+        "event": REQUIRED_EVENT,
+        "ref": REQUIRED_REF,
+        "workflow_ref": WORKFLOW_REF,
+        "workflow": WORKFLOW_NAME,
+        "github_sha": workflow_sha,
+        "runner_environment": "github-hosted",
+        "runner_os": "macOS",
+        "runner_arch": "ARM64",
+        "approved_runner": APPROVED_RUNNER,
+        "machine": machine,
+        "candidate_sha": None,
+        "candidate_code_executed": False,
+    }
+
+
+def verify_module_pins() -> dict:
+    toolchain_path = Path(toolchain.__file__).resolve()
+    require(
+        sha256_file(toolchain_path) == TOOLCHAIN_MODULE_SHA256,
+        "the reviewed #40 toolchain module changed",
+    )
+    inventory_path = Path(inventory.__file__).resolve()
+    require(
+        sha256_file(inventory_path) == INVENTORY_MODULE_SHA256,
+        "the reviewed #42 inventory module changed",
+    )
+    require(
+        toolchain.RUST_VERSION == TOOLCHAIN_RUST_VERSION,
+        "#40 toolchain release pin changed",
+    )
+    require(
+        toolchain.HOST_TRIPLE == TOOLCHAIN_HOST_TRIPLE,
+        "#40 toolchain host pin changed",
+    )
+    require(
+        toolchain.RUSTC_COMMIT == TOOLCHAIN_RUSTC_COMMIT,
+        "#40 rustc commit pin changed",
+    )
+    require(
+        toolchain.CARGO_COMMIT == TOOLCHAIN_CARGO_COMMIT,
+        "#40 cargo commit pin changed",
+    )
+    require(
+        toolchain.RUST_CHANNEL_SHA256 == TOOLCHAIN_CHANNEL_SHA256,
+        "#40 channel hash pin changed",
+    )
+    require(
+        toolchain.RUST_ARCHIVE_SHA256 == TOOLCHAIN_ARCHIVE_SHA256,
+        "#40 archive hash pin changed",
+    )
+    require(
+        toolchain.REQUIRED_COMPONENTS == TOOLCHAIN_COMPONENTS,
+        "#40 component set changed",
+    )
+    require(
+        inventory.REVIEWED_LOCK_SHA256 == REVIEWED_LOCK_SHA256,
+        "#42 reviewed lock pin changed",
+    )
+    require(
+        inventory.REVIEWED_LEDGER_SHA256 == REVIEWED_LEDGER_SHA256,
+        "#42 reviewed ledger pin changed",
+    )
+    return {
+        "toolchain_module_sha256": TOOLCHAIN_MODULE_SHA256,
+        "inventory_module_sha256": INVENTORY_MODULE_SHA256,
+        "rust_version": toolchain.RUST_VERSION,
+        "host": toolchain.HOST_TRIPLE,
+        "rustc_commit": toolchain.RUSTC_COMMIT,
+        "cargo_commit": toolchain.CARGO_COMMIT,
+        "channel_sha256": toolchain.RUST_CHANNEL_SHA256,
+        "archive_sha256": toolchain.RUST_ARCHIVE_SHA256,
+        "components": list(toolchain.REQUIRED_COMPONENTS),
+    }
+
+
+def verify_fixture_sources(fixtures: Path) -> dict:
+    require(fixtures.is_dir(), "the reviewed fixture directory is missing")
+    checked: dict[str, str] = {}
+    for relative, expected in FIXTURE_FILES.items():
+        path = fixtures / relative
+        require(path.is_file(), f"reviewed fixture file is missing: {relative}")
+        require(not path.is_symlink(), f"reviewed fixture file is a link: {relative}")
+        actual = sha256_file(path)
+        require(actual == expected, f"reviewed fixture source changed: {relative}")
+        checked[relative] = actual
+    allowed = set(FIXTURE_FILES) | {".gitattributes"}
+    for path in sorted(fixtures.rglob("*")):
+        relative = path.relative_to(fixtures).as_posix()
+        if path.is_dir():
+            continue
+        require(relative in allowed, f"unexpected fixture source: {relative}")
+        require(not path.is_symlink(), f"unexpected fixture link: {relative}")
+    return checked
+
+
+def git_environment(base: Path) -> dict[str, str]:
+    env = toolchain.clean_environment(base)
+    env.update(
+        {
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_DEFAULT_HASH": "sha1",
+            "GIT_OPTIONAL_LOCKS": "0",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_AUTHOR_NAME": FIXTURE_GIT_AUTHOR_NAME,
+            "GIT_AUTHOR_EMAIL": FIXTURE_GIT_AUTHOR_EMAIL,
+            "GIT_COMMITTER_NAME": FIXTURE_GIT_AUTHOR_NAME,
+            "GIT_COMMITTER_EMAIL": FIXTURE_GIT_AUTHOR_EMAIL,
+            "GIT_AUTHOR_DATE": FIXTURE_GIT_DATE,
+            "GIT_COMMITTER_DATE": FIXTURE_GIT_DATE,
+        }
+    )
+    return env
+
+
+def run_git(
+    argv: list[str | Path],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    label: str,
+    timeout: int = 60,
+    max_output: int = 8192,
+) -> subprocess.CompletedProcess:
+    require(GIT_BIN.is_file(), "the reviewed Git binary is missing")
+    return toolchain.run_checked(
+        [GIT_BIN, *argv],
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        label=label,
+        max_output=max_output,
+    )
+
+
+def initialize_git_fixture(
+    *,
+    source: Path,
+    destination: Path,
+    base: Path,
+) -> dict:
+    require(not destination.exists(), "Git fixture destination already exists")
+    destination.mkdir(mode=0o700)
+    (destination / "src").mkdir(mode=0o700)
+    copy_pinned(
+        source / "Cargo.toml",
+        destination / "Cargo.toml",
+        FIXTURE_FILES["git-dep/Cargo.toml"],
+        "git-dep/Cargo.toml",
+    )
+    copy_pinned(
+        source / "src/lib.rs",
+        destination / "src/lib.rs",
+        FIXTURE_FILES["git-dep/src/lib.rs"],
+        "git-dep/src/lib.rs",
+    )
+    env = git_environment(base)
+    commands = (
+        (["init", "-q", "-b", "main", "--object-format=sha1"], "git init"),
+        (["add", "Cargo.toml", "src/lib.rs"], "git add"),
+        (["commit", "-q", "-m", FIXTURE_GIT_MESSAGE], "git commit"),
+        (["rev-parse", "HEAD"], "git rev-parse HEAD"),
+        (["rev-parse", "HEAD^{tree}"], "git rev-parse tree"),
+        (["status", "--porcelain"], "git status"),
+    )
+    outputs: list[str] = []
+    for argv, label in commands:
+        result = run_git(argv, cwd=destination, env=env, label=label)
+        outputs.append(result.stdout.strip())
+    commit, tree, status = outputs[-3], outputs[-2], outputs[-1]
+    require(commit == GIT_FIXTURE_COMMIT, "local Git fixture commit changed")
+    require(tree == GIT_FIXTURE_TREE, "local Git fixture tree changed")
+    require(status == "", "local Git fixture is not clean")
+    source_hashes = {
+        "Cargo.toml": sha256_file(destination / "Cargo.toml"),
+        "src/lib.rs": sha256_file(destination / "src/lib.rs"),
+    }
+    require(
+        source_hashes["Cargo.toml"] == FIXTURE_FILES["git-dep/Cargo.toml"],
+        "local Git fixture Cargo.toml changed",
+    )
+    require(
+        source_hashes["src/lib.rs"] == FIXTURE_FILES["git-dep/src/lib.rs"],
+        "local Git fixture lib.rs changed",
+    )
+    return {
+        "commit": commit,
+        "tree": tree,
+        "clean": True,
+        "source_sha256": source_hashes,
+        "url_scheme": "file",
+    }
+
+
+def verify_git_repository(repo: Path, *, base: Path) -> dict:
+    env = git_environment(base)
+    commit = run_git(
+        ["rev-parse", "HEAD"], cwd=repo, env=env, label="git rev-parse"
+    ).stdout.strip()
+    tree = run_git(
+        ["rev-parse", "HEAD^{tree}"], cwd=repo, env=env, label="git rev-parse tree"
+    ).stdout.strip()
+    require(commit == GIT_FIXTURE_COMMIT, "local Git fixture HEAD changed")
+    require(tree == GIT_FIXTURE_TREE, "local Git fixture tree changed")
+    return {"commit": commit, "tree": tree, "clean": True}
+
+
+def parse_manifest(text: str) -> dict[str, dict[str, str]]:
+    sections: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = line[1:-1].strip()
+            require(current not in sections, "manifest repeats a section")
+            sections[current] = {}
+            continue
+        require(current is not None, "manifest field is outside a section")
+        require("=" in line, "manifest row has no assignment")
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        require(key != "", "manifest row has no key")
+        require(key not in sections[current], "manifest repeats a field")
+        sections[current][key] = value
+    return sections
+
+
+def unquote_manifest_value(value: str) -> str:
+    require(
+        len(value) >= 2 and value[0] == '"' and value[-1] == '"',
+        "manifest value is not a quoted string",
+    )
+    inner = value[1:-1]
+    require('"' not in inner and "\\" not in inner, "unsupported manifest escape")
+    return inner
+
+
+def render_manifest(template: Path, *, git_url: str, destination: Path) -> dict:
+    data = template.read_bytes()
+    require(
+        sha256_bytes(data) == FIXTURE_FILES["Cargo.toml.in"],
+        "reviewed manifest template changed",
+    )
+    text = data.decode("utf-8")
+    require(text.count("@GIT_URL@") == 1, "manifest URL placeholder changed")
+    require(text.count("@GIT_REV@") == 1, "manifest revision placeholder changed")
+    text = text.replace("@GIT_URL@", git_url).replace(
+        "@GIT_REV@", GIT_FIXTURE_COMMIT
+    )
+    require("@GIT_" not in text, "manifest has an unresolved placeholder")
+    destination.write_text(text, encoding="utf-8")
+    os.chmod(destination, 0o644)
+    sections = parse_manifest(text)
+    require(
+        set(sections) == {"package", "dependencies", "[bin]"},
+        "manifest section set changed",
+    )
+    package = sections["package"]
+    require(
+        set(package) == {"name", "version", "edition", "publish"},
+        "manifest package fields changed",
+    )
+    require(
+        unquote_manifest_value(package["version"]) == "0.1.0",
+        "manifest package version changed",
+    )
+    require(
+        unquote_manifest_value(package["edition"]) == "2021",
+        "manifest edition changed",
+    )
+    require(package["publish"] == "false", "fixture must not be publishable")
+    dependencies = sections["dependencies"]
+    require(
+        set(dependencies) == {"cfg-if", "alloto-preflight-git"},
+        "manifest dependency set changed",
+    )
+    require(
+        unquote_manifest_value(dependencies["cfg-if"]) == f"={REGISTRY_VERSION}",
+        "manifest registry pin changed",
+    )
+    git_value = dependencies[
+        "alloto-preflight-git"
+    ]
+    git_match = re.fullmatch(
+        r'\{\s*git\s*=\s*"([^"]+)"\s*,\s*rev\s*=\s*"([0-9a-f]{40})"\s*\}',
+        git_value,
+    )
+    require(git_match is not None, "manifest Git dependency is not a strict table")
+    require(git_match.group(1) == git_url, "manifest Git URL changed")
+    require(
+        git_match.group(2) == GIT_FIXTURE_COMMIT,
+        "manifest Git revision changed",
+    )
+    bin_section = sections["[bin]"]
+    require(
+        set(bin_section) == {"name", "path"},
+        "manifest binary fields changed",
+    )
+    require(
+        unquote_manifest_value(bin_section["path"]) == "src/main.rs",
+        "fixture binary path changed",
+    )
+    return {
+        "root_name": unquote_manifest_value(package["name"]),
+        "bin_name": unquote_manifest_value(bin_section["name"]),
+        "git_name": "alloto-preflight-git",
+        "git_url": git_url,
+        "git_rev": GIT_FIXTURE_COMMIT,
+        "rendered_sha256": sha256_file(destination),
+    }
+
+
+def render_lock(template: Path, *, git_url: str, destination: Path) -> str:
+    data = template.read_bytes()
+    require(
+        sha256_bytes(data) == FIXTURE_FILES["Cargo.lock.in"],
+        "reviewed lock template changed",
+    )
+    text = data.decode("utf-8")
+    require(text.count("@GIT_URL@") == 1, "lock URL placeholder changed")
+    require(
+        text.count(GIT_FIXTURE_COMMIT) == 2,
+        "lock does not carry the reviewed Git revision twice",
+    )
+    text = text.replace("@GIT_URL@", git_url)
+    require("@GIT_URL@" not in text, "lock has an unresolved placeholder")
+    destination.write_text(text, encoding="utf-8")
+    os.chmod(destination, 0o644)
+    return text
+
+
+def verify_lock_document(
+    text: str,
+    *,
+    git_url: str,
+    root_name: str,
+    git_name: str,
+) -> dict:
+    try:
+        format_version, packages = inventory.parse_lock_document(text)
+    except inventory.LedgerRejected as exc:
+        raise PreflightError(f"fixture lock was rejected: {exc}") from exc
+    require(format_version == 4, "fixture lock format changed")
+    require(len(packages) == 3, "fixture lock package count changed")
+    by_name: dict[str, dict] = {}
+    for entry in packages:
+        name = entry.get("name")
+        require(isinstance(name, str) and name != "", "lock package has no name")
+        require(name not in by_name, "lock repeats a package name")
+        by_name[name] = entry
+    require(
+        set(by_name) == {root_name, REGISTRY_NAME, git_name},
+        "fixture lock package set changed",
+    )
+    root = by_name[root_name]
+    require(root.get("version") == "0.1.0", "fixture root version changed")
+    require(root.get("source") is None, "fixture root has an unexpected source")
+    require(root.get("checksum") is None, "fixture root has an unexpected checksum")
+    require(
+        set(root.get("dependencies", [])) == {REGISTRY_NAME, git_name},
+        "fixture root dependency set changed",
+    )
+    registry = by_name[REGISTRY_NAME]
+    require(registry.get("version") == REGISTRY_VERSION, "registry version changed")
+    require(
+        registry.get("source") == inventory.REGISTRY_ORIGIN,
+        "registry source changed",
+    )
+    require(
+        registry.get("checksum") == REGISTRY_CHECKSUM,
+        "registry checksum changed",
+    )
+    git = by_name[git_name]
+    require(git.get("version") == "0.1.0", "Git package version changed")
+    expected_source = (
+        f"git+{git_url}?rev={GIT_FIXTURE_COMMIT}#{GIT_FIXTURE_COMMIT}"
+    )
+    require(git.get("source") == expected_source, "Git package source changed")
+    require(git.get("checksum") is None, "Git package unexpectedly has a checksum")
+    return {
+        "format": format_version,
+        "packages": sorted(by_name),
+        "registry_checksum": REGISTRY_CHECKSUM,
+        "git_source": expected_source,
+        "git_commit": GIT_FIXTURE_COMMIT,
+    }
+
+
+def materialize_fixture(temp: Path) -> dict:
+    fixture = temp / "fixture"
+    fixture.mkdir(mode=0o700)
+    (fixture / "src").mkdir(mode=0o700)
+    (fixture / ".cargo").mkdir(mode=0o700)
+    git_url = (fixture / "git-dep").as_uri()
+    require(git_url.startswith("file://"), "the local Git URL is not a file URL")
+    git_info = initialize_git_fixture(
+        source=FIXTURE_DIR / "git-dep",
+        destination=fixture / "git-dep",
+        base=temp,
+    )
+    copy_pinned(
+        FIXTURE_DIR / "src" / "main.rs",
+        fixture / "src" / "main.rs",
+        FIXTURE_FILES["src/main.rs"],
+        "src/main.rs",
+    )
+    copy_pinned(
+        FIXTURE_DIR / "cargo-config.toml",
+        fixture / ".cargo" / "config.toml",
+        FIXTURE_FILES["cargo-config.toml"],
+        "cargo-config.toml",
+    )
+    manifest_info = render_manifest(
+        FIXTURE_DIR / "Cargo.toml.in",
+        git_url=git_url,
+        destination=fixture / "Cargo.toml",
+    )
+    lock_text = render_lock(
+        FIXTURE_DIR / "Cargo.lock.in",
+        git_url=git_url,
+        destination=fixture / "Cargo.lock",
+    )
+    lock_info = verify_lock_document(
+        lock_text,
+        git_url=git_url,
+        root_name=manifest_info["root_name"],
+        git_name=manifest_info["git_name"],
+    )
+    for relative in (
+        "Cargo.toml",
+        "Cargo.lock",
+        "src/main.rs",
+        ".cargo/config.toml",
+        "git-dep/Cargo.toml",
+        "git-dep/src/lib.rs",
+    ):
+        require((fixture / relative).is_file(), f"fixture file missing: {relative}")
+    git_after_render = verify_git_repository(fixture / "git-dep", base=temp)
+    require(git_after_render["commit"] == git_info["commit"], "Git commit changed")
+    require(git_after_render["tree"] == git_info["tree"], "Git tree changed")
+    return {
+        "path": fixture,
+        "git_url": git_url,
+        "git": git_info,
+        "manifest": manifest_info,
+        "lock": lock_info,
+        "rendered": {
+            "Cargo.toml": sha256_file(fixture / "Cargo.toml"),
+            "Cargo.lock": sha256_file(fixture / "Cargo.lock"),
+            "src/main.rs": sha256_file(fixture / "src" / "main.rs"),
+            ".cargo/config.toml": sha256_file(
+                fixture / ".cargo" / "config.toml"
+            ),
+            "git-dep/Cargo.toml": sha256_file(
+                fixture / "git-dep" / "Cargo.toml"
+            ),
+            "git-dep/src/lib.rs": sha256_file(
+                fixture / "git-dep" / "src" / "lib.rs"
+            ),
+        },
+    }
+
+
+def snapshot_tree(root: Path) -> dict:
+    root = root.absolute()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(root, flags)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISDIR(info.st_mode), f"snapshot root is not a directory: {root.name}")
+        document: dict = {
+            "root": {
+                "mode": stat.S_IMODE(info.st_mode),
+                "uid": info.st_uid,
+                "gid": info.st_gid,
+                "dev": info.st_dev,
+                "ino": info.st_ino,
+            },
+            "dirs": {},
+            "files": {},
+        }
+        _snapshot_directory(fd, "", document)
+        return document
+    finally:
+        os.close(fd)
+
+
+def _snapshot_directory(fd: int, prefix: str, document: dict) -> None:
+    for name in sorted(os.listdir(fd)):
+        require(name not in (".", ".."), "unexpected directory entry")
+        require("/" not in name, "unexpected slash in directory entry")
+        relative = name if prefix == "" else f"{prefix}/{name}"
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = os.open(
+                name,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                dir_fd=fd,
+            )
+            try:
+                child_info = os.fstat(child)
+                require(
+                    (child_info.st_dev, child_info.st_ino)
+                    == (info.st_dev, info.st_ino),
+                    f"directory changed during snapshot: {relative}",
+                )
+                document["dirs"][relative] = {
+                    "mode": stat.S_IMODE(child_info.st_mode),
+                    "uid": child_info.st_uid,
+                    "gid": child_info.st_gid,
+                    "dev": child_info.st_dev,
+                    "ino": child_info.st_ino,
+                }
+                _snapshot_directory(child, relative, document)
+            finally:
+                os.close(child)
+            continue
+        require(
+            stat.S_ISREG(info.st_mode),
+            f"unsupported fixture entry: {relative}",
+        )
+        require(info.st_nlink == 1, f"linked fixture entry: {relative}")
+        file_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=fd,
+        )
+        try:
+            opened = os.fstat(file_fd)
+            require(
+                stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1,
+                f"fixture entry changed kind: {relative}",
+            )
+            require(
+                (opened.st_dev, opened.st_ino) == (info.st_dev, info.st_ino),
+                f"fixture entry was replaced during snapshot: {relative}",
+            )
+            digest = None
+            with os.fdopen(file_fd, "rb", closefd=False) as handle:
+                digest = sha256_stream(handle)
+            after = os.fstat(file_fd)
+            require(
+                after.st_size == opened.st_size
+                and after.st_mtime_ns == opened.st_mtime_ns,
+                f"fixture entry changed during snapshot: {relative}",
+            )
+            document["files"][relative] = {
+                "sha256": digest,
+                "size": opened.st_size,
+                "mode": stat.S_IMODE(opened.st_mode),
+                "uid": opened.st_uid,
+                "gid": opened.st_gid,
+                "nlink": opened.st_nlink,
+                "dev": opened.st_dev,
+                "ino": opened.st_ino,
+            }
+        finally:
+            os.close(file_fd)
+
+
+def freeze_tree(root: Path) -> None:
+    document = snapshot_tree(root)
+    for relative in sorted(document["files"]):
+        os.chmod(root / relative, 0o444, follow_symlinks=False)
+    for relative in sorted(document["dirs"], reverse=True):
+        os.chmod(root / relative, 0o555, follow_symlinks=False)
+    os.chmod(root, 0o555, follow_symlinks=False)
+
+
+def thaw_tree(root: Path) -> None:
+    if not root.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                os.chmod(path, 0o600, follow_symlinks=False)
+            except OSError:
+                pass
+        for name in dirnames:
+            path = Path(dirpath) / name
+            try:
+                os.chmod(path, 0o700, follow_symlinks=False)
+            except OSError:
+                pass
+    try:
+        os.chmod(root, 0o700, follow_symlinks=False)
+    except OSError:
+        pass
+
+
+def force_rmtree(root: Path) -> None:
+    if not root.exists():
+        return
+    thaw_tree(root)
+    shutil.rmtree(root, ignore_errors=True)
+
+
+def require_snapshot_equal(before: dict, after: dict, label: str) -> None:
+    if before == after:
+        return
+    before_files = set(before["files"])
+    after_files = set(after["files"])
+    changed = sorted(
+        (before_files ^ after_files)
+        | {
+            relative
+            for relative in before_files & after_files
+            if before["files"][relative] != after["files"][relative]
+        }
+    )
+    raise PreflightError(
+        f"{label}: fixture source changed: {', '.join(changed[:5]) or 'metadata'}"
+    )
+
+
+def snapshot_summary(document: dict) -> dict:
+    return {
+        "files": len(document["files"]),
+        "dirs": len(document["dirs"]),
+        "bytes": sum(item["size"] for item in document["files"].values()),
+        "sha256": hashlib.sha256(
+            canonical_json(document).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+def verify_empty_directory(path: Path, label: str) -> None:
+    require(path.is_dir(), f"{label} is missing")
+    require(not any(path.iterdir()), f"{label} is not empty")
+
+
+def find_exactly_one(root: Path, pattern: str) -> Path:
+    matches = [path for path in root.glob(pattern) if path.is_file()]
+    require(len(matches) == 1, f"expected exactly one {pattern} under {root.name}")
+    match = matches[0]
+    require(not match.is_symlink(), f"fetched artifact is a link: {pattern}")
+    return match
+
+
+def verify_cache(cache: Path, *, base: Path) -> dict:
+    require(cache.is_dir(), "the fetched cache is missing")
+    require(any(cache.iterdir()), "the fetched cache is empty")
+    crate = find_exactly_one(
+        cache, f"registry/cache/*/{REGISTRY_NAME}-{REGISTRY_VERSION}.crate"
+    )
+    require(sha256_file(crate) == REGISTRY_CHECKSUM, "fetched crate checksum changed")
+    source = find_exactly_one(
+        cache,
+        f"registry/src/*/{REGISTRY_NAME}-{REGISTRY_VERSION}/src/lib.rs",
+    )
+    require(
+        sha256_file(source) == REGISTRY_SOURCE_SHA256,
+        "fetched crate source changed",
+    )
+    checkouts = [
+        path
+        for path in (cache / "git" / "checkouts").glob("*/*")
+        if path.is_dir()
+    ]
+    require(
+        len(checkouts) == 1,
+        "expected exactly one fetched Git checkout",
+    )
+    git_fixture = checkouts[0]
+    git_fixture_info = verify_git_repository(git_fixture, base=base)
+    require(
+        sha256_file(git_fixture / "Cargo.toml")
+        == FIXTURE_FILES["git-dep/Cargo.toml"],
+        "fetched Git Cargo.toml changed",
+    )
+    require(
+        sha256_file(git_fixture / "src" / "lib.rs")
+        == FIXTURE_FILES["git-dep/src/lib.rs"],
+        "fetched Git lib.rs changed",
+    )
+    databases = [
+        path for path in (cache / "git" / "db").glob("*") if path.is_dir()
+    ]
+    require(len(databases) == 1, "expected exactly one fetched Git database")
+    database = databases[0]
+    env = git_environment(base)
+    run_git(
+        ["-C", database, "cat-file", "-e", f"{GIT_FIXTURE_COMMIT}^{{commit}}"],
+        cwd=base,
+        env=env,
+        label="git database commit probe",
+    )
+    files = [path for path in cache.rglob("*") if path.is_file()]
+    return {
+        "populated": True,
+        "crate": crate.relative_to(cache).as_posix(),
+        "crate_sha256": REGISTRY_CHECKSUM,
+        "source": source.relative_to(cache).as_posix(),
+        "source_sha256": REGISTRY_SOURCE_SHA256,
+        "git_checkout": git_fixture.relative_to(cache).as_posix(),
+        "git_database": database.relative_to(cache).as_posix(),
+        "git_commit": git_fixture_info["commit"],
+        "git_tree": git_fixture_info["tree"],
+        "git_cargo_sha256": FIXTURE_FILES["git-dep/Cargo.toml"],
+        "git_lib_sha256": FIXTURE_FILES["git-dep/src/lib.rs"],
+        "file_count": len(files),
+        "bytes": sum(path.stat().st_size for path in files),
+    }
+
+
+def cache_artifact_hashes(cache_info: dict) -> dict:
+    return {
+        "crate_sha256": cache_info["crate_sha256"],
+        "source_sha256": cache_info["source_sha256"],
+        "git_commit": cache_info["git_commit"],
+        "git_tree": cache_info["git_tree"],
+        "git_cargo_sha256": cache_info["git_cargo_sha256"],
+        "git_lib_sha256": cache_info["git_lib_sha256"],
+    }
+
+
+def verify_toolchain_tree(metadata: dict, toolchain_path: Path) -> dict:
+    installed = toolchain.verify_installed_tree(
+        toolchain_path,
+        expected_files=metadata["expected_files"],
+        required_components=toolchain.REQUIRED_COMPONENTS,
+    )
+    require(
+        installed["tree_sha256"] == metadata["expected_tree_sha256"],
+        "installed toolchain tree does not match the verified archive",
+    )
+    return installed
+
+
+def install_toolchain(temp: Path) -> dict:
+    downloads = temp / "downloads"
+    channel = downloads / f"channel-rust-{toolchain.RUST_VERSION}.toml"
+    channel_info = toolchain.download_pinned_file(
+        url=toolchain.RUST_CHANNEL_URL,
+        expected_sha256=toolchain.RUST_CHANNEL_SHA256,
+        destination=channel,
+        max_bytes=MAX_CHANNEL_BYTES,
+        mode=0o444,
+        label="Rust channel manifest",
+    )
+    channel_text = toolchain.read_bounded(channel, max_bytes=MAX_CHANNEL_BYTES)
+    channel_metadata = toolchain.verify_channel_metadata(channel_text)
+    archive = downloads / (
+        f"rust-{toolchain.RUST_VERSION}-{toolchain.HOST_TRIPLE}.tar.xz"
+    )
+    archive_info = toolchain.download_pinned_file(
+        url=toolchain.RUST_ARCHIVE_URL,
+        expected_sha256=toolchain.RUST_ARCHIVE_SHA256,
+        destination=archive,
+        max_bytes=MAX_ARCHIVE_BYTES,
+        mode=0o444,
+        label="Rust distribution archive",
+    )
+    metadata = toolchain.archive_metadata(archive)
+    extract_root = temp / "dist"
+    toolchain.extract_selected(archive, destination=extract_root, metadata=metadata)
+    source_dir = extract_root / metadata["top"]
+    installer = source_dir / "install.sh"
+    require(installer.is_file(), "the official Rust installer is missing")
+    toolchain_path = temp / "toolchain"
+    install_env = toolchain.clean_environment(temp)
+    install_result = toolchain.run_checked(
+        [
+            "/bin/bash",
+            installer,
+            f"--prefix={toolchain_path}",
+            f"--components={','.join(toolchain.REQUIRED_COMPONENTS)}",
+            "--disable-ldconfig",
+        ],
+        cwd=source_dir,
+        env=install_env,
+        timeout=INSTALL_TIMEOUT,
+        label="official Rust installer",
+        max_output=MAX_INSTALL_OUTPUT,
+    )
+    installed = verify_toolchain_tree(metadata, toolchain_path)
+    rustc = toolchain_path / "bin" / "rustc"
+    cargo = toolchain_path / "bin" / "cargo"
+    require(rustc.is_file() and cargo.is_file(), "the pinned toolchain binaries are missing")
+    version_env = toolchain.clean_environment(temp)
+    version_env["PATH"] = f"{toolchain_path / 'bin'}:{TRUSTED_PATH}"
+    rustc_result = toolchain.run_checked(
+        [rustc, "-vV"],
+        cwd=temp,
+        env=version_env,
+        timeout=60,
+        label="rustc version probe",
+        max_output=MAX_RUN_OUTPUT,
+    )
+    cargo_result = toolchain.run_checked(
+        [cargo, "-V"],
+        cwd=temp,
+        env=version_env,
+        timeout=60,
+        label="cargo version probe",
+        max_output=MAX_RUN_OUTPUT,
+    )
+    rustc_values: dict[str, str] = {}
+    for line in rustc_result.stdout.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            rustc_values[key.strip()] = value.strip()
+    require(
+        rustc_values.get("release") == toolchain.RUST_VERSION,
+        "rustc release is not the reviewed version",
+    )
+    require(
+        rustc_values.get("commit-hash") == toolchain.RUSTC_COMMIT,
+        "rustc commit is not the reviewed commit",
+    )
+    require(
+        rustc_values.get("host") == toolchain.HOST_TRIPLE,
+        "rustc host is not the reviewed host",
+    )
+    cargo_text = cargo_result.stdout.strip()
+    require(
+        cargo_text.startswith(f"cargo {toolchain.RUST_VERSION} "),
+        "cargo release is not the reviewed version",
+    )
+    require(
+        toolchain.CARGO_COMMIT[:9] in cargo_text,
+        "cargo commit is not the reviewed commit",
+    )
+    return {
+        "path": toolchain_path,
+        "metadata": metadata,
+        "channel": {**channel_info, **channel_metadata},
+        "archive": archive_info,
+        "installation": {
+            "method": "official rust-*.tar.xz install.sh",
+            "prefix": "private synthetic temp tree",
+            "installer_exit": install_result.returncode,
+            "installed_file_count": installed["file_count"],
+            "installed_tree_sha256": installed["tree_sha256"],
+            "installed_component_list": installed["component_list"],
+            "installed_binary_sha256": installed["binary_sha256"],
+        },
+        "versions": {
+            "rustc_release": rustc_values.get("release"),
+            "rustc_commit": rustc_values.get("commit-hash"),
+            "rustc_host": rustc_values.get("host"),
+            "cargo": cargo_text,
+        },
+    }
+
+
+def sandbox_profile(
+    *,
+    scratch: Path,
+    source: Path,
+    writable: tuple[Path, ...],
+    network: bool,
+) -> str:
+    lines = [
+        "(version 1)",
+        "(allow default)",
+    ]
+    if not network:
+        lines.append("(deny network*)")
+    lines.extend(
+        [
+            "(deny file-write*)",
+            f'(deny file-write* (subpath "{quote_profile_path(source)}"))',
+        ]
+    )
+    for path in writable:
+        lines.append(f'(allow file-write* (subpath "{quote_profile_path(path)}"))')
+    lines.extend(
+        [
+            '(allow file-write* (literal "/dev/null") (literal "/dev/urandom") '
+            '(literal "/dev/random"))',
+            '(deny file-read* (subpath "/Users"))',
+            f'(allow file-read* (subpath "{quote_profile_path(scratch)}"))',
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def write_profile(temp: Path, name: str, text: str) -> Path:
+    path = temp / "profiles" / f"{name}.sb"
+    path.write_text(text, encoding="utf-8")
+    os.chmod(path, 0o444)
+    return path
+
+
+def write_harness(temp: Path) -> Path:
+    path = temp / "harness.py"
+    path.write_text(HARNESS_SOURCE, encoding="utf-8")
+    os.chmod(path, 0o444)
+    return path
+
+
+def run_sandboxed(
+    profile: Path,
+    argv: list[str | Path],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    timeout: int,
+    label: str,
+    max_output: int,
+) -> subprocess.CompletedProcess:
+    require(SANDBOX_EXEC.is_file(), "the macOS sandbox launcher is missing")
+    return toolchain.run_checked(
+        [SANDBOX_EXEC, "-f", profile, *argv],
+        cwd=cwd,
+        env=env,
+        timeout=timeout,
+        label=label,
+        max_output=max_output,
+    )
+
+
+def cargo_environment(temp: Path, toolchain_info: dict) -> dict[str, str]:
+    env = toolchain.clean_environment(temp)
+    env.update(
+        {
+            "PATH": f"{toolchain_info['path'] / 'bin'}:{TRUSTED_PATH}",
+            "CARGO_TERM_COLOR": "never",
+            "GIT_TERMINAL_PROMPT": "0",
+            "GIT_CONFIG_GLOBAL": "/dev/null",
+            "GIT_CONFIG_SYSTEM": "/dev/null",
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "RUST_BACKTRACE": "0",
+        }
+    )
+    return env
+
+
+def fetch_fixture(
+    *,
+    fixture: Path,
+    cache: Path,
+    fetch_target: Path,
+    profile: Path,
+    env: dict[str, str],
+) -> dict:
+    verify_empty_directory(cache, "CARGO_HOME")
+    verify_empty_directory(fetch_target, "fetch target")
+    require(not (fixture / "target").exists(), "fixture has an unexpected target")
+    fetch_env = dict(env)
+    fetch_env.update(
+        {
+            "CARGO_HOME": str(cache),
+            "CARGO_TARGET_DIR": str(fetch_target),
+            "CARGO_NET_OFFLINE": "false",
+        }
+    )
+    result = run_sandboxed(
+        profile,
+        [str(toolchain_info_path(env)), "fetch", "--locked"],
+        cwd=fixture,
+        env=fetch_env,
+        timeout=FETCH_TIMEOUT,
+        label="trusted fixture fetch",
+        max_output=MAX_FETCH_OUTPUT,
+    )
+    return {
+        "exit": result.returncode,
+        "output_bytes": len(result.stdout) + len(result.stderr),
+        "output_sha256": sha256_text(result.stdout + result.stderr),
+        "network": "enabled only for this fixed reviewed source tree",
+    }
+
+
+def toolchain_info_path(env: dict[str, str]) -> Path:
+    # The PATH prefix is the verified toolchain's bin directory.
+    first = env["PATH"].split(":", 1)[0]
+    cargo = Path(first) / "cargo"
+    require(cargo.is_file(), "the verified cargo binary is missing")
+    return cargo
+
+
+def build_fixture(
+    *,
+    fixture: Path,
+    cache: Path,
+    target: Path,
+    profile: Path,
+    env: dict[str, str],
+    bin_name: str,
+) -> dict:
+    verify_empty_directory(target, "build target")
+    build_env = dict(env)
+    build_env.update(
+        {
+            "CARGO_HOME": str(cache),
+            "CARGO_TARGET_DIR": str(target),
+            "CARGO_NET_OFFLINE": "true",
+        }
+    )
+    result = run_sandboxed(
+        profile,
+        [str(toolchain_info_path(env)), "build", "--locked", "--offline"],
+        cwd=fixture,
+        env=build_env,
+        timeout=BUILD_TIMEOUT,
+        label="locked offline fixture build",
+        max_output=MAX_BUILD_OUTPUT,
+    )
+    binary = target / "debug" / bin_name
+    require(binary.is_file(), "the fixture binary is missing")
+    require(not binary.is_symlink(), "the fixture binary is a link")
+    binary_info = os.lstat(binary)
+    require(stat.S_ISREG(binary_info.st_mode), "the fixture binary is not regular")
+    require(binary_info.st_nlink == 1, "the fixture binary is hard-linked")
+    run = run_sandboxed(
+        profile,
+        [binary],
+        cwd=target,
+        env=build_env,
+        timeout=60,
+        label="sandboxed fixture run",
+        max_output=MAX_RUN_OUTPUT,
+    )
+    return {
+        "exit": result.returncode,
+        "output_bytes": len(result.stdout) + len(result.stderr),
+        "output_sha256": sha256_text(result.stdout + result.stderr),
+        "binary": {
+            "name": bin_name,
+            "sha256": sha256_file(binary),
+            "bytes": binary_info.st_size,
+        },
+        "run_exit": run.returncode,
+        "stdout": run.stdout.strip(),
+        "stdout_sha256": sha256_text(run.stdout),
+    }
+
+
+def negative_control(
+    *,
+    temp: Path,
+    fixture: Path,
+    bin_name: str,
+    expected_names: tuple[str, ...],
+    env: dict[str, str],
+) -> dict:
+    negative_fixture = temp / "negative-fixture"
+    shutil.copytree(fixture, negative_fixture, symlinks=False)
+    freeze_tree(negative_fixture)
+    before = snapshot_tree(negative_fixture)
+    cache = temp / "negative-cache"
+    target = temp / "negative-target"
+    home = temp / "negative-home"
+    tmp = temp / "negative-tmp"
+    logs = temp / "negative-logs"
+    for path in (cache, target, home, tmp, logs):
+        path.mkdir(mode=0o700)
+    profile = write_profile(
+        temp,
+        "negative",
+        sandbox_profile(
+            scratch=temp,
+            source=negative_fixture,
+            writable=(cache, target, home, tmp, logs),
+            network=False,
+        ),
+    )
+    negative_env = dict(env)
+    negative_env.update(
+        {
+            "CARGO_HOME": str(cache),
+            "CARGO_TARGET_DIR": str(target),
+            "CARGO_NET_OFFLINE": "true",
+            "HOME": str(home),
+            "TMPDIR": str(tmp),
+        }
+    )
+    require(SANDBOX_EXEC.is_file(), "the macOS sandbox launcher is missing")
+    result = subprocess.run(
+        [
+            str(SANDBOX_EXEC),
+            "-f",
+            str(profile),
+            str(toolchain_info_path(env)),
+            "build",
+            "--locked",
+            "--offline",
+        ],
+        cwd=str(negative_fixture),
+        env=negative_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=NEGATIVE_TIMEOUT,
+    )
+    combined = result.stdout + result.stderr
+    require(
+        len(combined) <= MAX_NEGATIVE_OUTPUT,
+        "negative control output exceeded its bound",
+    )
+    after = snapshot_tree(negative_fixture)
+    require_snapshot_equal(before, after, "negative control")
+    binary = target / "debug" / bin_name
+    require(not binary.exists(), "the empty-cache negative control produced a binary")
+    lowered = combined.lower()
+    failed_as_expected = (
+        result.returncode != 0
+        and any(marker in lowered for marker in NEGATIVE_MARKERS)
+        and any(name.lower() in lowered for name in expected_names)
+    )
+    require(
+        failed_as_expected,
+        "the empty-cache negative control did not fail on missing offline inputs",
+    )
+    return {
+        "empty_cache": True,
+        "exit": result.returncode,
+        "failed_as_expected": failed_as_expected,
+        "output_bytes": len(combined),
+        "output_sha256": sha256_text(combined),
+        "output_tail": combined[-400:].strip(),
+        "source_unchanged": True,
+        "binary_absent": True,
+    }
+
+
+def extract_git_marker(fixture: Path) -> str:
+    text = (fixture / "git-dep" / "src" / "lib.rs").read_text(encoding="utf-8")
+    match = re.search(r'pub const MARKER: &str = "([^"]+)";', text)
+    require(match is not None, "the reviewed Git marker is missing")
+    return match.group(1)
+
+
+def new_report() -> dict:
+    return {
+        "schema": 1,
+        "kind": "d1-dependency-trial",
+        "name": WORKFLOW_NAME,
+        "workflow": WORKFLOW_FILE,
+        "check": CHECK_NAME,
+        "started_at": timestamp(),
+        "finished_at": None,
+        "status": "running",
+        "stage": "launch",
+        "reason": "",
+        "provenance": {},
+        "reuse": {},
+        "fixture": {},
+        "toolchain": {},
+        "freeze": {},
+        "fetch": {},
+        "cache": {},
+        "build": {},
+        "network": {},
+        "negative_control": {},
+        "baseline": {},
+        "checks": {},
+        "limits": [
+            "fixture closure only: one crates.io crate and one local Git package; "
+            "the full 659-package Alloto closure is not attempted",
+            "no candidate, #17, #31 or #36 execution, accounts, sudo, "
+            "process-tree cleanup, cancellation, publish or deploy",
+            "no client config, credential, real user path, external service or "
+            "application execution",
+            "the fetched-cache/build boundary is proved for this fixture only; the "
+            "full closure needs separate reviewed work",
+        ],
+    }
+
+
+def write_report(report: dict) -> None:
+    text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > MAX_REPORT_BYTES:
+        text = json.dumps(
+            {
+                "schema": 1,
+                "kind": "d1-dependency-trial",
+                "status": "failed",
+                "reason": "report exceeded its reviewed bound",
+            },
+            sort_keys=True,
+        ) + "\n"
+    print(text, end="")
+
+
+def finish(report: dict) -> None:
+    report["finished_at"] = timestamp()
+    write_report(report)
+
+
+def run_trial(report: dict, provenance: dict) -> None:
+    report["stage"] = "reuse"
+    report["reuse"] = verify_module_pins()
+    report["checks"]["reuse_pins"] = True
+
+    report["stage"] = "baseline"
+    ledger = inventory.derive_reviewed_ledger()
+    require(
+        ledger["lock_sha256"] == REVIEWED_LOCK_SHA256,
+        "#42 baseline lock hash changed",
+    )
+    require(
+        ledger["ledger_sha256"] == REVIEWED_LEDGER_SHA256,
+        "#42 baseline ledger hash changed",
+    )
+    report["baseline"] = {
+        "lock_sha256": ledger["lock_sha256"],
+        "ledger_sha256": ledger["ledger_sha256"],
+        "counts": ledger["counts"],
+        "origins": ledger["origins"],
+        "full_closure": {
+            "status": "unproved",
+            "reason": (
+                "the fixture trial proves only its two-package fetch/freeze/"
+                "offline boundary; the 659-package Alloto closure is separate work"
+            ),
+        },
+    }
+    report["checks"]["baseline_42"] = True
+
+    report["stage"] = "temp"
+    require(SANDBOX_EXEC.is_file(), "the macOS sandbox launcher is missing")
+    require(GIT_BIN.is_file(), "the reviewed Git binary is missing")
+    with toolchain.directory_fd(TEMP_PARENT, system_temp=True):
+        temp = Path(
+            tempfile.mkdtemp(prefix="alloto-dependency-trial-", dir=TEMP_PARENT)
+        )
+    try:
+        layout = {}
+        for name in (
+            "home",
+            "tmp",
+            "downloads",
+            "cache",
+            "fetch-target",
+            "target",
+            "logs",
+            "profiles",
+        ):
+            path = temp / name
+            path.mkdir(mode=0o700)
+            layout[name] = verify_private_dir(path)
+        (temp / "home" / ".cargo").mkdir(mode=0o700)
+        temp_identity = verify_private_dir(temp)
+        report["temp"] = {
+            "parent": "validated Darwin system temp",
+            "private": True,
+            "dirs": sorted(layout),
+            "identity": temp_identity,
+        }
+
+        report["stage"] = "fixture"
+        source_hashes = verify_fixture_sources(FIXTURE_DIR)
+        fixture_info = materialize_fixture(temp)
+        fixture = fixture_info["path"]
+        report["fixture"] = {
+            "source_hashes": source_hashes,
+            "git": fixture_info["git"],
+            "manifest": fixture_info["manifest"],
+            "lock": fixture_info["lock"],
+            "rendered": fixture_info["rendered"],
+        }
+        report["checks"]["fixture_sources"] = True
+        report["checks"]["fixture_git_pin"] = True
+        report["checks"]["fixture_lock"] = True
+
+        report["stage"] = "freeze"
+        freeze_tree(fixture)
+        before = snapshot_tree(fixture)
+        for relative, expected in fixture_info["rendered"].items():
+            require(
+                relative in before["files"],
+                f"frozen fixture file is missing: {relative}",
+            )
+            require(
+                before["files"][relative]["sha256"] == expected,
+                f"frozen fixture file changed: {relative}",
+            )
+        report["checks"]["frozen_pins"] = True
+        report["freeze"] = {
+            "source": snapshot_summary(before),
+            "files": "0444",
+            "directories": "0555",
+            "enforcement": (
+                "private 0700 scratch; snapshot includes content, mode, owner, "
+                "inode and device; fetch profile denies writes to the source "
+                "tree and every ancestor outside the writable cache roots"
+            ),
+        }
+        report["checks"]["source_frozen"] = True
+
+        report["stage"] = "toolchain"
+        toolchain_info = install_toolchain(temp)
+        report["toolchain"] = {
+            "reused_module": "d1_toolchain_preflight",
+            "module_sha256": TOOLCHAIN_MODULE_SHA256,
+            "channel": toolchain_info["channel"],
+            "archive": toolchain_info["archive"],
+            "installation": toolchain_info["installation"],
+            "versions": toolchain_info["versions"],
+        }
+        report["checks"]["toolchain_installed"] = True
+        report["checks"]["toolchain_versions"] = True
+
+        metadata = toolchain_info["metadata"]
+        toolchain_path = toolchain_info["path"]
+        verify_toolchain_tree(metadata, toolchain_path)
+        report["toolchain"]["tree_verified_before_fetch"] = True
+        report["checks"]["toolchain_verified_before_fetch"] = True
+        require_snapshot_equal(before, snapshot_tree(fixture), "after toolchain install")
+        report["checks"]["source_unchanged_after_toolchain"] = True
+
+        cache = temp / "cache"
+        fetch_target = temp / "fetch-target"
+        target = temp / "target"
+        home = temp / "home"
+        tmp = temp / "tmp"
+        logs = temp / "logs"
+        fetch_profile = write_profile(
+            temp,
+            "fetch",
+            sandbox_profile(
+                scratch=temp,
+                source=fixture,
+                writable=(cache, home, tmp, logs, fetch_target),
+                network=True,
+            ),
+        )
+        build_profile = write_profile(
+            temp,
+            "build",
+            sandbox_profile(
+                scratch=temp,
+                source=fixture,
+                writable=(cache, target, home, tmp, logs),
+                network=False,
+            ),
+        )
+        env = cargo_environment(temp, toolchain_info)
+
+        report["stage"] = "fetch"
+        report["fetch"] = fetch_fixture(
+            fixture=fixture,
+            cache=cache,
+            fetch_target=fetch_target,
+            profile=fetch_profile,
+            env=env,
+        )
+        report["checks"]["fetch_exit"] = True
+        after_fetch = snapshot_tree(fixture)
+        require_snapshot_equal(before, after_fetch, "after trusted fetch")
+        require(
+            verify_private_dir(temp) == temp_identity,
+            "scratch root changed after trusted fetch",
+        )
+        report["checks"]["source_unchanged_after_fetch"] = True
+        report["checks"]["scratch_root_unchanged_after_fetch"] = True
+        verify_empty_directory(target, "build target after fetch")
+        report["checks"]["target_empty_after_fetch"] = True
+        cache_info = verify_cache(cache, base=temp)
+        report["cache"] = cache_info
+        report["checks"]["cache_populated"] = True
+        report["checks"]["cache_artifacts"] = True
+
+        report["stage"] = "prebuild"
+        require_snapshot_equal(before, snapshot_tree(fixture), "before build")
+        cache_before_build = verify_cache(cache, base=temp)
+        require(
+            cache_artifact_hashes(cache_before_build)
+            == cache_artifact_hashes(cache_info),
+            "fetched cache artifacts changed before the build",
+        )
+        verify_toolchain_tree(metadata, toolchain_path)
+        report["checks"]["toolchain_verified_before_build"] = True
+        report["checks"]["cache_verified_before_build"] = True
+        report["checks"]["source_unchanged_before_build"] = True
+
+        report["stage"] = "network_control"
+        harness = write_harness(temp)
+        network_report: dict = {"checks": {}}
+        toolchain.network_controls(
+            temp=temp,
+            profile=build_profile,
+            harness=harness,
+            report=network_report,
+        )
+        report["network"] = network_report.get("network", {})
+        report["checks"].update(network_report.get("checks", {}))
+        report["checks"]["network_denied"] = True
+        report["checks"]["network_listener_live"] = True
+
+        report["stage"] = "build"
+        build_info = build_fixture(
+            fixture=fixture,
+            cache=cache,
+            target=target,
+            profile=build_profile,
+            env=env,
+            bin_name=fixture_info["manifest"]["bin_name"],
+        )
+        report["build"] = build_info
+        require_snapshot_equal(before, snapshot_tree(fixture), "after offline build")
+        require(
+            verify_private_dir(temp) == temp_identity,
+            "scratch root changed during the offline build",
+        )
+        report["checks"]["scratch_root_unchanged_after_build"] = True
+        cache_after_build = verify_cache(cache, base=temp)
+        require(
+            cache_artifact_hashes(cache_after_build)
+            == cache_artifact_hashes(cache_info),
+            "fetched cache artifacts changed during the offline build",
+        )
+        expected_marker = f"fixture-ok {extract_git_marker(fixture)}"
+        require(
+            build_info["stdout"] == expected_marker,
+            "the fixture marker is wrong",
+        )
+        report["checks"]["build_offline"] = True
+        report["checks"]["source_unchanged_after_build"] = True
+        report["checks"]["cache_unchanged_after_build"] = True
+        report["checks"]["binary"] = True
+        report["checks"]["run_marker"] = True
+
+        report["stage"] = "negative"
+        report["negative_control"] = negative_control(
+            temp=temp,
+            fixture=fixture,
+            bin_name=fixture_info["manifest"]["bin_name"],
+            expected_names=(
+                REGISTRY_NAME,
+                fixture_info["manifest"]["git_name"],
+                fixture_info["manifest"]["root_name"],
+            ),
+            env=env,
+        )
+        report["checks"]["negative_empty_cache"] = True
+        report["checks"]["negative_failed"] = True
+        report["checks"]["negative_source_unchanged"] = True
+
+        report["stage"] = "complete"
+        report["status"] = "passed"
+        report["reason"] = (
+            "reviewed fixture frozen; trusted fetch populated a checked cache; "
+            "locked offline build and run passed under OS network denial; "
+            "empty-cache negative control failed as expected"
+        )
+    finally:
+        force_rmtree(temp)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    system: str | None = None,
+    machine: str | None = None,
+    euid: int | None = None,
+    environ: dict[str, str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(
+        description="Trusted fixture fetch/freeze/offline-boundary trial."
+    )
+    parser.add_argument("--_connect", type=int, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    if args._connect is not None:
+        return connect_main(args._connect)
+
+    system = platform_module.system() if system is None else system
+    machine = platform_module.machine() if machine is None else machine
+    euid = os.geteuid() if euid is None else euid
+    environ = dict(os.environ) if environ is None else environ
+    report = new_report()
+    exit_code = EXIT_FAILED
+    try:
+        provenance = validate_launch(
+            environ, system=system, machine=machine, euid=euid
+        )
+        report["provenance"] = provenance
+        report["checks"]["launch"] = True
+        run_trial(report, provenance)
+        exit_code = EXIT_OK
+    except (
+        PreflightError,
+        OSError,
+        ValueError,
+        subprocess.SubprocessError,
+        inventory.LedgerRejected,
+    ) as exc:
+        report["status"] = "failed"
+        report["reason"] = f"{type(exc).__name__}: {exc}"
+        exit_code = EXIT_FAILED
+    finally:
+        finish(report)
+    return exit_code
+
+
+def connect_main(port: int) -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(1.0)
+        sock.connect(("127.0.0.1", port))
+    except PermissionError as exc:
+        print(f"denied:{exc.errno}")
+        return 3
+    except OSError as exc:
+        print(f"error:{exc.errno}")
+        return 4
+    else:
+        print("connected")
+        return 0
+    finally:
+        sock.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
