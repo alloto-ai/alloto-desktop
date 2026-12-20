@@ -7,8 +7,11 @@
 //! A retained sibling can contain credentials and edits saved later through an
 //! editor's open handle. Retention is therefore refused unless the existing
 //! file and its directory are owned by the effective user with no group or
-//! other permission bits. Modes are never changed to make a file eligible, and
-//! no retained file is removed automatically.
+//! other permission bits and their effective native ACL is absent. Both are
+//! opened and checked through pinned descriptors; macOS extended ACLs and
+//! Linux POSIX ACLs are inspected. Platforms or paths where that cannot be
+//! proven are refused. Modes are never changed to make a file eligible, and no
+//! retained file is removed automatically.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -19,6 +22,20 @@ use super::types::{ErrorCode, Issue};
 
 #[cfg(windows)]
 mod private_win32;
+
+#[cfg(target_os = "macos")]
+mod macos_acl {
+    use std::ffi::c_void;
+    use std::os::fd::RawFd;
+
+    pub const ACL_TYPE_EXTENDED: i32 = 0x0000_0100;
+    pub type AclT = *mut c_void;
+
+    unsafe extern "C" {
+        pub fn acl_get_fd_np(fd: RawFd, acl_type: i32) -> AclT;
+        pub fn acl_free(obj: *mut c_void) -> i32;
+    }
+}
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -275,16 +292,34 @@ pub struct StagedFile {
     pub identity: FileIdentity,
 }
 
+impl Drop for StagedFile {
+    fn drop(&mut self) {
+        // Successful commits rename the stage away. Any other path must not
+        // leave credential-bearing bytes behind; only remove the exact inode
+        // Alloto staged.
+        if matches!(identity(&self.temp), Ok(current) if current == self.identity) {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+}
+
+struct StagedTemp {
+    path: PathBuf,
+    identity: FileIdentity,
+}
+
 /// Stage sensitive bytes in the target directory before the journal begins.
 /// The staged inode is the one that will appear at the destination, so its
 /// identity can be recorded without ever reading the destination later.
 pub fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<StagedFile, Issue> {
-    let temp = stage_new(path, bytes, private)?;
-    let identity = identity(&temp)?;
-    Ok(StagedFile { temp, identity })
+    let staged = stage_new(path, bytes, private)?;
+    Ok(StagedFile {
+        temp: staged.path,
+        identity: staged.identity,
+    })
 }
 
-fn stage_new(path: &Path, bytes: &[u8], private: bool) -> Result<PathBuf, Issue> {
+fn stage_new(path: &Path, bytes: &[u8], private: bool) -> Result<StagedTemp, Issue> {
     check_path(path)?;
     let parent = path
         .parent()
@@ -300,20 +335,64 @@ fn stage_new(path: &Path, bytes: &[u8], private: bool) -> Result<PathBuf, Issue>
         std::process::id()
     ));
     write_new(&temp, path, bytes, private)?;
-    Ok(temp)
+    match identity(&temp) {
+        Ok(identity) => Ok(StagedTemp {
+            path: temp,
+            identity,
+        }),
+        Err(mut issue) => {
+            // The stage was just created with `create_new`; a failure to read
+            // its identity must not leave key-bearing bytes behind.
+            if fs::remove_file(&temp).is_err() && temp.exists() {
+                issue
+                    .message
+                    .push_str(" A staged copy could not be removed and needs review.");
+                issue.path = Some(temp.display().to_string());
+            }
+            Err(issue)
+        }
+    }
+}
+
+/// Remove a staged file only while it is still the inode Alloto created. A
+/// mismatched or unreadable path is left untouched and reported, so user
+/// content is never deleted.
+fn discard_staged(staged: &StagedTemp, mut issue: Issue) -> Issue {
+    let removed = match identity(&staged.path) {
+        Ok(current) if current == staged.identity => fs::remove_file(&staged.path).is_ok(),
+        Ok(_) => false,
+        Err(_) if !staged.path.exists() => true,
+        Err(_) => false,
+    };
+    if !removed {
+        issue
+            .message
+            .push_str(" A staged copy could not be removed and needs review.");
+        issue.path = Some(staged.path.display().to_string());
+    }
+    issue
 }
 
 /// Commit a staged file only when the destination is still absent. Used for
 /// the API-key `auth.json` Alloto creates after moving official auth aside.
 pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
+    let cleanup = StagedTemp {
+        path: staged.temp.clone(),
+        identity: staged.identity,
+    };
     if path.exists() {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The destination appeared while Alloto staged the new file.",
-        )
-        .at_path(path.display().to_string()));
+        return Err(discard_staged(
+            &cleanup,
+            Issue::new(
+                ErrorCode::Conflict,
+                "The destination appeared while Alloto staged the new file.",
+            )
+            .at_path(path.display().to_string()),
+        ));
     }
-    rename_noclobber(&staged.temp, path)?;
+    if let Err(issue) = rename_noclobber(&staged.temp, path) {
+        return Err(discard_staged(&cleanup, issue));
+    }
     if let Some(parent) = path.parent() {
         sync_parent(parent);
     }
@@ -331,41 +410,96 @@ pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Iss
 }
 
 /// Refuse to retain a credential-bearing sibling unless this process owns the
-/// existing file and its directory and neither grants any group or other
-/// permission. The check is metadata-only: the file is never opened, no bytes
-/// are read, and its mode is never changed. A missing file, a link in the path,
-/// another owner, a directory with group/other access, or a platform without
-/// POSIX owner and mode bits (including Windows) is refused.
+/// existing file and its directory, neither grants any group or other
+/// permission, and neither has an effective native ACL. The file is opened
+/// without following a final link so its metadata and ACL come from the same
+/// pinned inode; no bytes are read and no mode is changed. A missing file, a
+/// link in the path, another owner, a directory with group/other access, an
+/// extended ACL, or a platform/path where the ACL cannot be inspected is
+/// refused.
 pub fn ensure_retention_eligible(path: &Path) -> Result<(), Issue> {
-    // Use one fixed, redacted refusal for every unsafe path, ownership or mode
-    // rather than echoing a more specific path diagnostic.
+    // Use one fixed, redacted refusal for every unsafe path, ownership, mode or
+    // ACL rather than echoing a more specific diagnostic.
     check_path(path).map_err(|_| retention_refused(path))?;
     let parent = path.parent().ok_or_else(|| retention_refused(path))?;
-    let parent_metadata = fs::symlink_metadata(parent).map_err(|_| retention_refused(path))?;
-    let file_metadata = fs::symlink_metadata(path).map_err(|_| retention_refused(path))?;
-    if super::paths::is_link(&parent_metadata)
-        || !parent_metadata.is_dir()
-        || super::paths::is_link(&file_metadata)
-        || !file_metadata.is_file()
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        return Err(retention_refused(path));
-    }
-    #[cfg(unix)]
-    {
+        use std::os::fd::AsRawFd;
+
+        let file = open_pinned(path, false).map_err(|_| retention_refused(path))?;
+        let directory = open_pinned(parent, true).map_err(|_| retention_refused(path))?;
+        let file_metadata = file.metadata().map_err(|_| retention_refused(path))?;
+        let directory_metadata = directory.metadata().map_err(|_| retention_refused(path))?;
         let euid = unsafe { libc::geteuid() } as u32;
-        if !private_metadata(&parent_metadata, euid) || !private_metadata(&file_metadata, euid) {
+        if !file_metadata.is_file()
+            || !directory_metadata.is_dir()
+            || !private_metadata(&file_metadata, euid)
+            || !private_metadata(&directory_metadata, euid)
+            || !native_acl_is_clear(file.as_raw_fd())
+            || !native_acl_is_clear(directory.as_raw_fd())
+        {
             return Err(retention_refused(path));
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (parent_metadata, file_metadata);
+        let _ = parent;
         Err(retention_refused(path))
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn open_pinned(path: &Path, directory: bool) -> std::io::Result<File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    #[cfg(target_os = "macos")]
+    // O_EVTONLY pins the inode for metadata/ACL inspection without requiring
+    // read permission and without reading any bytes.
+    let mut flags = libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    #[cfg(target_os = "linux")]
+    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    if directory {
+        flags |= libc::O_DIRECTORY;
+    }
+    let fd = unsafe { libc::open(name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(target_os = "macos")]
+fn native_acl_is_clear(fd: std::os::fd::RawFd) -> bool {
+    // macOS exposes ACLs only through the extended (NFSv4-style) type. A
+    // missing ACL is reported as NULL/ENOENT; any other result means an ACL is
+    // present or could not be inspected, so it is not provably clear.
+    let acl = unsafe { macos_acl::acl_get_fd_np(fd, macos_acl::ACL_TYPE_EXTENDED) };
+    if acl.is_null() {
+        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT);
+    }
+    unsafe {
+        macos_acl::acl_free(acl);
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn native_acl_is_clear(fd: std::os::fd::RawFd) -> bool {
+    // Any access ACL is a risk we do not try to reinterpret. ENODATA is the
+    // only proof that no POSIX access ACL exists; other errors are refusals.
+    const ACCESS_ACL: &[u8] = b"system.posix_acl_access\0";
+    let size = unsafe { libc::fgetxattr(fd, ACCESS_ACL.as_ptr().cast(), std::ptr::null_mut(), 0) };
+    if size >= 0 {
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::ENODATA)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn private_metadata(metadata: &fs::Metadata, euid: u32) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.uid() == euid && metadata.mode() & 0o077 == 0
@@ -389,33 +523,32 @@ pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> 
         .at_path(path.display().to_string()));
     }
     // Check before staging so a refusal cannot leave a secret-bearing temp file
-    // in the client directory.
-    if write.private && write.expected.is_some() {
+    // in the client directory. Every displaced config is validated, whether or
+    // not Alloto's replacement bytes are marked private.
+    if write.expected.is_some() {
         ensure_retention_eligible(path)?;
     }
 
-    let temp = stage_new(path, &write.bytes, write.private)?;
-    if let Some(expected) = write.expected {
-        displace_verified(path, displaced, expected)?;
-    }
-    // No-replace also protects a new file created after the displacement.
-    archive_noclobber(&temp, path).map_err(|mut issue| {
-        if write.expected.is_some() {
-            issue
-                .message
-                .push_str(" The displaced file was retained beside the target.");
-            issue.path = Some(displaced.display().to_string());
+    let staged = stage_new(path, &write.bytes, write.private)?;
+    let result = (|| {
+        if let Some(expected) = write.expected {
+            displace_verified(path, displaced, expected)?;
         }
-        issue
-    })
+        // No-replace also protects a new file created after the displacement.
+        archive_noclobber(&staged.path, path).map_err(|mut issue| {
+            if write.expected.is_some() {
+                issue
+                    .message
+                    .push_str(" The displaced file was retained beside the target.");
+                issue.path = Some(displaced.display().to_string());
+            }
+            issue
+        })
+    })();
+    result.map_err(|issue| discard_staged(&staged, issue))
 }
 
-pub fn preserve_owned(
-    path: &Path,
-    displaced: &Path,
-    expected: ContentHash,
-    private: bool,
-) -> Result<(), Issue> {
+pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> Result<(), Issue> {
     if file_hash(path)? != Some(expected) {
         return Err(Issue::new(
             ErrorCode::Conflict,
@@ -423,9 +556,7 @@ pub fn preserve_owned(
         )
         .at_path(path.display().to_string()));
     }
-    if private {
-        ensure_retention_eligible(path)?;
-    }
+    ensure_retention_eligible(path)?;
     displace_verified(path, displaced, expected)
 }
 
@@ -470,11 +601,20 @@ pub fn replace_locked_state(
     bytes: &[u8],
     expected: Option<ContentHash>,
 ) -> Result<(), Issue> {
-    let temp = stage_new(path, bytes, true)?;
-    if file_hash(path)? != expected {
-        return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()));
+    let staged = stage_new(path, bytes, true)?;
+    let current = match file_hash(path) {
+        Ok(current) => current,
+        Err(issue) => return Err(discard_staged(&staged, issue)),
+    };
+    if current != expected {
+        return Err(discard_staged(
+            &staged,
+            Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
+        ));
     }
-    fs::rename(&temp, path).map_err(|error| Issue::io(path, &error))?;
+    if let Err(error) = fs::rename(&staged.path, path) {
+        return Err(discard_staged(&staged, Issue::io(path, &error)));
+    }
     if let Some(parent) = path.parent() {
         sync_parent(parent);
     }
@@ -514,9 +654,19 @@ fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<
     };
     #[cfg(not(any(unix, windows)))]
     let mut file: File = return Err(Issue::code(ErrorCode::UnsupportedReplace));
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| Issue::io(path, &error))
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let mut issue = Issue::io(path, &error);
+        // The file did not exist before this `create_new`; remove the partial
+        // stage rather than leaving secret bytes behind.
+        if fs::remove_file(path).is_err() && path.exists() {
+            issue
+                .message
+                .push_str(" A staged copy could not be removed and needs review.");
+        }
+        return Err(issue);
+    }
+    Ok(())
 }
 
 fn sync_parent(parent: &Path) {
@@ -845,7 +995,7 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn retention_requires_the_effective_owner() {
         let dir = super::super::execute::test_tempdir();
@@ -854,6 +1004,105 @@ mod tests {
         let euid = unsafe { libc::geteuid() } as u32;
         assert!(private_metadata(&metadata, euid));
         assert!(!private_metadata(&metadata, euid.wrapping_add(1)));
+    }
+
+    #[cfg(unix)]
+    fn assert_no_staged_leftovers(dir: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".alloto-stage-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a staged secret survived the failure: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_after_staging_removes_only_its_stage_and_keeps_user_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let path = synthetic_private_file(dir.path());
+        let secret = std::fs::read(&path).unwrap();
+        let displaced = dir.path().join(".alloto-displaced-test");
+        std::fs::write(&displaced, b"user's displaced content").unwrap();
+        std::fs::set_permissions(&displaced, fs::Permissions::from_mode(0o600)).unwrap();
+        let write = StagedWrite {
+            path: path.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(&secret)),
+        };
+
+        assert!(write_atomic(&write, &displaced).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), secret);
+        assert_eq!(
+            std::fs::read(&displaced).unwrap(),
+            b"user's displaced content"
+        );
+        assert_no_staged_leftovers(dir.path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_credential_is_removed_when_its_destination_appears() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        std::fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.path().join("auth.json");
+        let staged = stage_bytes(&path, b"sk-synthetic-secret", true).unwrap();
+        std::fs::write(&path, b"user content").unwrap();
+
+        assert!(commit_staged(&staged, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"user content");
+        assert!(!staged.temp.exists());
+        assert_no_staged_leftovers(dir.path());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn add_native_acl(path: &Path) {
+        let status = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read"])
+            .arg(path)
+            .status()
+            .expect("run chmod");
+        assert!(status.success(), "add a synthetic ACL to a temp path");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retention_refuses_a_native_acl_on_the_file() {
+        let dir = super::super::execute::test_tempdir();
+        let path = synthetic_private_file(dir.path());
+        assert!(ensure_retention_eligible(&path).is_ok());
+        add_native_acl(&path);
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let error = ensure_retention_eligible(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retention_refuses_a_native_acl_on_the_directory() {
+        let dir = super::super::execute::test_tempdir();
+        let path = synthetic_private_file(dir.path());
+        assert!(ensure_retention_eligible(&path).is_ok());
+        add_native_acl(dir.path());
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let error = ensure_retention_eligible(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
     }
 
     #[cfg(unix)]

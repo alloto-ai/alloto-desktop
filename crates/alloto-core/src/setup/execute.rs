@@ -276,6 +276,11 @@ fn execute_plan_locked(
     let mut seen = HashSet::new();
     for write in &plan.writes {
         ensure_safe_path(&context.allowed_roots(), &write.path)?;
+        // An existing file will be displaced and retained. Validate that
+        // before any baseline, stage or journal entry is created.
+        if write.expected.is_some() {
+            fsops::ensure_retention_eligible(&write.path)?;
+        }
         if !seen.insert(write.path.clone()) {
             return Err(Issue::new(
                 ErrorCode::InvalidConfig,
@@ -308,6 +313,11 @@ fn execute_plan_locked(
     }
     for path in &plan.opaque_moves {
         ensure_safe_path(&context.allowed_roots(), path)?;
+        // This file will be moved aside before its replacement is committed.
+        // Validate retention before any secret-bearing stage is created.
+        if path.exists() {
+            fsops::ensure_retention_eligible(path)?;
+        }
     }
     let mut lock_paths: Vec<PathBuf> = plan.paths();
     if let Some(record) = existing {
@@ -325,8 +335,6 @@ fn execute_plan_locked(
         let existing_file =
             existing.and_then(|record| record.files.iter().find(|file| file.path() == write.path));
         if write.opaque {
-            let staged_file = fsops::stage_bytes(&write.path, &write.bytes, write.private)?;
-            let after_identity = staged_file.identity.to_json();
             let (baseline_existed, baseline_backup, baseline_hash) = existing_file
                 .map(|file| (file.existed, file.backup.clone(), file.before_hash.clone()))
                 .unwrap_or((false, None, None));
@@ -370,6 +378,14 @@ fn execute_plan_locked(
                 } else {
                     (false, None, None)
                 };
+            // Whichever credential occupies this path will be retained beside
+            // it. Validate that before creating the replacement's secret
+            // stage; the conflict and identity checks above run first.
+            if write.path.exists() {
+                fsops::ensure_retention_eligible(&write.path)?;
+            }
+            let staged_file = fsops::stage_bytes(&write.path, &write.bytes, write.private)?;
+            let after_identity = staged_file.identity.to_json();
             files.push(FileRecord {
                 path: write.path.display().to_string(),
                 private: write.private,
@@ -981,12 +997,7 @@ fn commit_undo_transaction(undo_record: &Record, restores: Vec<Restore>) -> Resu
                 let Some(expected) = file.rollback_hash_value() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::preserve_owned(
-                    &file.path(),
-                    &undo_record.displaced_path(file),
-                    expected,
-                    file.private,
-                )?;
+                fsops::preserve_owned(&file.path(), &undo_record.displaced_path(file), expected)?;
             }
         }
     }
