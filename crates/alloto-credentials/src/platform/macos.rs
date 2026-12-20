@@ -257,8 +257,8 @@ impl NativeBackend {
     }
 }
 
-impl Backend for NativeBackend {
-    fn read(&self) -> Result<ReadOutcome, CredentialError> {
+impl NativeBackend {
+    fn read_key(&self) -> Result<ReadOutcome, CredentialError> {
         self.ensure_pinned_file()?;
         let mut options = self.search_options();
         options.load_data(true).limit(1_i64);
@@ -281,6 +281,23 @@ impl Backend for NativeBackend {
             Err(error) if error.code() == errSecItemNotFound => Ok(ReadOutcome::Missing),
             Err(error) => Err(map_error(error)),
         }
+    }
+}
+
+impl Backend for NativeBackend {
+    fn read(&self) -> Result<ReadOutcome, CredentialError> {
+        self.read_key()
+    }
+
+    fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+        // The interaction flag is process-wide. If the caller already disabled
+        // it, run inside that policy and do not drop a new guard, because the
+        // safe wrapper's guard restores interaction to "allowed" on drop.
+        if !SecKeychain::user_interaction_allowed().map_err(map_error)? {
+            return self.read_key();
+        }
+        let _guard = SecKeychain::disable_user_interaction().map_err(map_error)?;
+        self.read_key()
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {

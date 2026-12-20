@@ -28,6 +28,14 @@
 //! authorize the item again or re-enter the key. A failed replace never
 //! deletes the previous item.
 //!
+//! [`CredentialStore::read_noninteractive`] is the startup/background read: it
+//! temporarily disables Keychain user interaction for one query, returns
+//! [`CredentialError::InteractionRequired`] or [`CredentialError::AccessDenied`]
+//! when the item is locked or this build is unauthorized, and leaves the
+//! stored item unchanged. [`CredentialStore::read`] is the interactive read and
+//! may show the system prompt, so it must follow an explicit user action such
+//! as "Load" or "Authorize". Neither method writes or falls back.
+//!
 //! Before a macOS save, the current user default must match the pinned
 //! keychain and its file must still exist. The legacy Security framework
 //! caches the user-domain default for a short interval (currently 30
@@ -136,9 +144,32 @@ impl CredentialStore {
     /// Read the fixed Alloto API key, or report that it is absent.
     ///
     /// Missing is an outcome, not an error. No fallback store is consulted.
+    ///
+    /// This call may show the operating-system authorization prompt on macOS
+    /// (for example when a different app build created the item). Call it only
+    /// after an explicit user action. For automatic load at startup use
+    /// [`read_noninteractive`](Self::read_noninteractive).
     pub fn read(&self) -> Result<ReadOutcome, CredentialError> {
         let _gate = self.lock();
         self.backend.read()
+    }
+
+    /// Read the fixed Alloto API key without allowing an OS prompt.
+    ///
+    /// This is the method for an automatic load at startup or any other
+    /// background path. On macOS it temporarily disables Keychain user
+    /// interaction for this one query and restores the previous policy before
+    /// returning. If the item is locked, or this app build is not authorized to
+    /// decrypt it, the call returns [`CredentialError::InteractionRequired`] or
+    /// [`CredentialError::AccessDenied`]; the stored item is left unchanged and
+    /// the user can then choose to authorize access or re-enter the key.
+    ///
+    /// If interaction was already disabled by the caller, this method leaves it
+    /// disabled. Missing and found remain outcomes, not errors. There is no
+    /// fallback store and nothing is written.
+    pub fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+        let _gate = self.lock();
+        self.backend.read_noninteractive()
     }
 
     /// Store (or replace) only the Alloto API key under the fixed identity.
@@ -318,6 +349,34 @@ mod tests {
         assert!(matches!(store.read(), Ok(ReadOutcome::Missing)));
         assert_eq!(store.status().expect("status"), CredentialStatus::Missing);
         assert_eq!(mock.calls(), ["read", "status"]);
+    }
+
+    #[test]
+    fn noninteractive_read_uses_the_same_outcome_contract() {
+        let mock = Mock::default();
+        let store = CredentialStore::with_backend(mock.clone());
+        let api_key = key("alloto-unit-test-key");
+
+        assert!(matches!(
+            store.read_noninteractive(),
+            Ok(ReadOutcome::Missing)
+        ));
+
+        store.store(&api_key).expect("store");
+        match store.read_noninteractive().expect("noninteractive read") {
+            ReadOutcome::Found(found) => assert!(
+                found.expose() == api_key.expose(),
+                "noninteractive read returned a different key"
+            ),
+            ReadOutcome::Missing => panic!("stored key was not found without prompts"),
+        }
+        assert_eq!(mock.calls(), ["read", "store", "read"]);
+
+        mock.fail_next(CredentialError::InteractionRequired);
+        assert_eq!(
+            store.read_noninteractive().map(|_| ()),
+            Err(CredentialError::InteractionRequired)
+        );
     }
 
     #[test]

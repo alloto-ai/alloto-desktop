@@ -18,8 +18,14 @@ validation.
 - `CredentialStore::native()` pins the macOS file keychain once and records its
   path. All queries use that exact `SecKeychain`, never the default search
   list. Resolution failure fails closed.
-- A small synchronous API: `read`, `store`, `remove`, and `status` on
-  `CredentialStore`.
+- A small synchronous API: `read`, `read_noninteractive`, `store`, `remove`,
+  and `status` on `CredentialStore`.
+- Two read paths. `read_noninteractive` is for automatic load at startup or
+  another background path: it temporarily disables Keychain user interaction,
+  returns a typed denial when the item is locked or this build is not
+  authorized, and leaves the stored item unchanged. `read` may show the system
+  authorization prompt and must follow an explicit user action such as "Load"
+  or "Authorize". Neither path writes or falls back.
 - **macOS first save works.** `store` creates the fixed item on the first call
   and replaces it on later calls. Creation passes the explicit pinned
   keychain reference and uses the **default Keychain access object**, which
@@ -79,7 +85,27 @@ user, not to an application. Until Alloto has a packaged/signed app identity
 with app-bound protection, `CredentialStore::native()` returns
 `CredentialError::Unavailable` on Windows and does not read, write, or delete a
 credential. The fixed-target backend code is kept for a future explicit opt-in
-once an app identity exists; it is not reachable by default.
+once an app identity exists; it is not reachable by default. Windows
+persistence therefore remains **unpassed**; the app stays session-only, which
+is a deliberate limitation rather than a fallback.
+
+Blockers that must be closed before enabling persistent Windows storage:
+
+- No packaged or signed Alloto application identity. The current installer
+  target starts an unsigned executable, so there is no package identity,
+  publisher identity, or stable app-bound principal to key protection to.
+- A generic credential (`CRED_TYPE_GENERIC`) is per-user and readable by any
+  process running as that user. It has no per-application ACL, so another app
+  under the same account could read the API key.
+- DPAPI `CryptProtectData` and environment variables are also scoped to the
+  user, not to the Alloto app, and an environment variable or file would be a
+  plaintext-equivalent fallback. Neither is acceptable.
+- Windows Hello / certificate-backed protection still needs a verified Alloto
+  identity and an end-to-end close/reopen, sign-out/sign-in, package-update,
+  and cross-app-denial test on a hosted Windows guest.
+
+Do not enable the fixed-target backend, relax its ACL, or add a file/env
+fallback until those capabilities exist and have synthetic evidence.
 
 ## Deliberately absent
 
@@ -102,12 +128,17 @@ let store = CredentialStore::native()?; // Windows: Unavailable by default
 let key = ApiKey::parse(user_input)?;
 store.store(&key)?; // macOS first save creates; later calls replace
 
-match store.read()? {
+// Startup / background: never prompts; a locked or unauthorized item is a
+// typed error and the stored item is left untouched.
+match store.read_noninteractive()? {
     ReadOutcome::Found(key) => {
         // Pass `key.expose()` only to the one request that needs it.
     }
-    ReadOutcome::Missing => { /* first run, or no authorized item */ }
+    ReadOutcome::Missing => { /* first run, or no stored item */ }
 }
+
+// Explicit "Load"/"Authorize" action only: this may show the system prompt.
+let _ = store.read()?;
 
 let _ = store.status()?;   // Present / Missing, without returning the key
 let _ = store.remove()?;   // Removed / Missing
@@ -118,8 +149,9 @@ values over 2560 bytes. It does **not** trim or rewrite a valid key.
 
 ## Blocking and GPUI integration
 
-All methods are blocking and may wait for an OS unlock prompt. The desktop
-adapter must:
+All methods are blocking. `read` and `store` may wait for an OS authorization
+or unlock prompt; `read_noninteractive` and `status` never request interaction.
+The desktop adapter must:
 
 1. Resolve `CredentialStore::native()?` once and keep it as one
    `Arc<CredentialStore>` for the process. Construction can fail closed on
@@ -128,16 +160,23 @@ adapter must:
 2. Call it from a background task (`cx.background_executor()` or equivalent),
    never from a GPUI render/update closure, and deliver the typed result back
    to the foreground through a channel.
-3. Not create competing long-lived stores. The per-instance mutex serializes
+3. Use `read_noninteractive` for startup/automatic load. Use `read` or `store`
+   only after the user explicitly chose Load, Authorize, Save, or Replace. A
+   typed `InteractionRequired`/`AccessDenied` from the background read means
+   the UI should offer that explicit action, not start a prompt on its own.
+4. Not create competing long-lived stores. The per-instance mutex serializes
    calls, but it does not make a nested call from a prompt callback, `Drop`
    implementation, or another thread holding the gate safe. Do not re-enter a
    store call while one is in flight.
-4. Treat `InteractionRequired` as "ask the user to unlock and retry later".
-   Treat `AccessDenied` as a refusal or cancelled prompt; after an app update it
-   can mean the user must reauthorize the item or re-enter the key. On Windows,
+5. Treat `InteractionRequired` as "ask the user to unlock and retry later".
+   A background read cannot distinguish a locked keychain from an item that
+   this build is not yet authorized to decrypt, so after an app update also
+   offer the explicit Authorize or re-enter actions. Treat `AccessDenied` as a
+   refusal or cancelled prompt; it can mean the user must reauthorize the item
+   or re-enter the key. On Windows,
    `Unavailable` from `native()` means persistent storage is intentionally
    disabled. Never fall back to a file, environment variable, or another store.
-5. Map outcomes into the UI without adding the key or the stored bytes to
+6. Map outcomes into the UI without adding the key or the stored bytes to
    reports. The UI's `ApiKey` and this crate's `ApiKey` are distinct on purpose;
    expose the secret only at the HTTP call site.
 
@@ -173,10 +212,13 @@ restores/deletes the temporary keychain on drop. It checks:
 3. first create with the default app-bound access object;
 4. replace;
 5. reopening the store in the same build;
-6. a locked keychain returns a typed failure for read and replace, not a
-   prompt or a plaintext fallback;
-7. the failed replace still reads the previous value after unlock;
-8. delete and missing-again.
+6. a noninteractive (startup/background) read of an authorized item succeeds,
+   restores the previous interaction policy, and does not re-enable interaction
+   that the caller had already disabled;
+7. a locked keychain returns a typed failure for read, noninteractive read, and
+   replace, not a prompt or a plaintext fallback;
+8. the failed replace still reads the previous value after unlock;
+9. delete and missing-again.
 
 The cross-build check builds the current crate and a read-only fixture pinned
 from commit `380a224`:
