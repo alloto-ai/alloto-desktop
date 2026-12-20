@@ -207,7 +207,7 @@ class WslTests(unittest.TestCase):
         self.assertIsNone(result["distro_count"])
 
 
-class FixtureRunTests(unittest.TestCase):
+class FixtureHarness(unittest.TestCase):
     def _make_fixture(self, root: Path) -> Path:
         home = root / "home"
         (home / ".claude").mkdir(parents=True)
@@ -239,7 +239,9 @@ class FixtureRunTests(unittest.TestCase):
         (app / "Info.plist").write_text("<plist>9.9.9</plist>", encoding="utf-8")
         return sentinel
 
-    def _run_fixture(self, root: Path, out: Path) -> subprocess.CompletedProcess[str]:
+    def _run_fixture(
+        self, root: Path, out: Path, extra_args: tuple[str, ...] = ()
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.pop("GITHUB_ACTIONS", None)
         env.pop("RUNNER_OS", None)
@@ -256,6 +258,7 @@ class FixtureRunTests(unittest.TestCase):
                 "--platform",
                 "macos",
                 "--no-probe-wsl",
+                *extra_args,
             ],
             capture_output=True,
             text=True,
@@ -263,6 +266,8 @@ class FixtureRunTests(unittest.TestCase):
             timeout=120,
         )
 
+
+class FixtureRunTests(FixtureHarness):
     def test_client_binary_is_never_executed_and_outputs_are_sanitized(self) -> None:
         with tempfile.TemporaryDirectory(prefix="alice-secret-user-") as tmp_name:
             root = Path(tmp_name)
@@ -404,6 +409,449 @@ class WorkflowTests(unittest.TestCase):
             "state_5.sqlite",
         ):
             self.assertNotIn(forbidden, lowered)
+
+    def test_manual_observation_input_is_optional_and_used_by_both_runs(self) -> None:
+        self.assertIn("observations_path:", self.text)
+        input_block = self.text.split("observations_path:", 1)[1].split(
+            "permissions:", 1
+        )[0]
+        self.assertIn('default: ""', input_block)
+        self.assertIn("required: false", input_block)
+        self.assertIn(
+            "ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}", self.text
+        )
+        self.assertEqual(self.text.count("--observations"), 2)
+        self.assertIn("manual verification matrix missing", self.text)
+
+    def test_the_assert_step_checks_the_manual_matrix(self) -> None:
+        assert_step = self.text.split("Assert both report files exist (macOS)", 1)[1]
+        assert_step = assert_step.split("Upload the two known report files", 1)[0]
+        self.assertIn('doc.get("slice") != 2', assert_step)
+        windows_step = self.text.split("Assert both report files exist (Windows)", 1)[1]
+        windows_step = windows_step.split(
+            "Assert both report files exist (macOS)", 1
+        )[0]
+        self.assertIn("manual_verification.rows", windows_step)
+
+
+class ManualMatrixTests(unittest.TestCase):
+    def _client(self, client_id: str) -> dict:
+        return _clients()[client_id]
+
+    def test_every_client_expands_all_six_items_on_the_native_scope(self) -> None:
+        ctx = SimpleNamespace(platform="macos")
+        expected = {
+            "version": "requires_client_execution",
+            "config_path": "requires_real_install",
+            "config_read": "requires_config_read",
+            "session_visibility_after_switch_back": "requires_login",
+            "gateway_request": "requires_paid_request",
+        }
+        seen_reasons = set()
+        for client in manifest()["clients"]:
+            with self.subTest(client=client["id"]):
+                result = verify.build_manual_verification(ctx, client, None)
+                self.assertEqual(len(result["rows"]), 1)
+                row = result["rows"][0]
+                self.assertEqual(row["scope"], "native")
+                self.assertEqual(row["status"], "pending_manual")
+                self.assertEqual(set(row["items"]), set(verify.MANUAL_ITEMS))
+                for item, entry in row["items"].items():
+                    self.assertEqual(entry["status"], "pending_manual")
+                    seen_reasons.add(entry["reason"])
+                    if item == "restart":
+                        expected_reason = (
+                            "requires_restart_observation"
+                            if client["kind"] == "cli"
+                            else "requires_gui_click"
+                        )
+                    else:
+                        expected_reason = expected[item]
+                    self.assertEqual(entry["reason"], expected_reason)
+                self.assertEqual(result["status"], "pending_manual")
+        self.assertLessEqual(seen_reasons, set(verify.PENDING_REASONS))
+
+    def test_windows_cli_clients_get_a_wsl_row_and_desktop_ones_do_not(self) -> None:
+        ctx = SimpleNamespace(platform="windows")
+        for client in manifest()["clients"]:
+            with self.subTest(client=client["id"]):
+                result = verify.build_manual_verification(ctx, client, None)
+                scopes = [row["scope"] for row in result["rows"]]
+                if client["kind"] == "cli":
+                    self.assertEqual(scopes, ["native", "wsl"])
+                    wsl = result["rows"][1]
+                    for entry in wsl["items"].values():
+                        self.assertEqual(entry["reason"], "requires_wsl_distribution")
+                else:
+                    self.assertEqual(scopes, ["native"])
+
+    def test_gateway_stays_pending_even_with_a_full_observation(self) -> None:
+        ctx = SimpleNamespace(platform="macos")
+        client = self._client("claude-code")
+        observation = _entry(
+            version="1.2.3-test",
+            version_source="cli_output",
+            path_declared="~/.claude/settings.json",
+            path_matches_declared=True,
+            config_read=True,
+            restart_needed=False,
+            restart_mode="none",
+            session_visible_after_switch_back=True,
+        )
+        result = verify.build_manual_verification(
+            ctx, client, {("claude-code", "macos", "native"): observation}
+        )
+        row = result["rows"][0]
+        self.assertEqual(row["items"]["gateway_request"]["status"], "pending_manual")
+        self.assertEqual(
+            row["items"]["gateway_request"]["reason"], "requires_paid_request"
+        )
+        self.assertEqual(row["status"], "partially_observed")
+        self.assertEqual(result["status"], "partially_observed")
+        self.assertEqual(row["checked_by"], "manual")
+        self.assertEqual(row["evidence"], ["claude-code-version.txt"])
+
+    def test_a_pack_cannot_mark_a_row_fully_observed(self) -> None:
+        ctx = SimpleNamespace(platform="macos")
+        for client in manifest()["clients"]:
+            observation = _entry(
+                version="1.2.3-test",
+                version_source="about_dialog",
+                path_declared=client["macos"]["config_candidates"][0],
+                path_matches_declared=False,
+                config_read=False,
+                restart_needed=True,
+                restart_mode="reopen",
+                session_visible_after_switch_back=False,
+            )
+            result = verify.build_manual_verification(
+                ctx, client, {(client["id"], "macos", "native"): observation}
+            )
+            with self.subTest(client=client["id"]):
+                self.assertNotEqual(result["status"], "observed")
+
+
+class ObservationValidationTests(unittest.TestCase):
+    def _validate(self, entry: dict) -> dict:
+        return verify._validate_observation(entry, _clients())
+
+    def _assert_error(self, code: str, entry: dict) -> None:
+        with self.assertRaises(verify.VerificationError) as caught:
+            self._validate(entry)
+        self.assertEqual(str(caught.exception), code)
+
+    def test_a_complete_manual_entry_is_accepted(self) -> None:
+        entry = _entry(
+            version="1.2.3-test",
+            version_source="cli_output",
+            path_declared="~/.claude/settings.json",
+            path_matches_declared=True,
+            config_read=True,
+            restart_needed=False,
+            restart_mode="none",
+            session_visible_after_switch_back=True,
+        )
+        self.assertEqual(self._validate(entry), entry)
+
+    def test_observed_fields_require_relative_evidence(self) -> None:
+        self._assert_error(
+            "observations_evidence_required",
+            _entry(version="1.2.3", version_source="cli_output", evidence=[]),
+        )
+
+        for evidence in (
+            ["/tmp/result.txt"],
+            ["../result.txt"],
+            ["C:\\temp\\result.txt"],
+            ["with space.txt"],
+            [""],
+            "not-a-list",
+        ):
+            with self.subTest(evidence=evidence):
+                self._assert_error(
+                    "observations_evidence_invalid",
+                    _entry(version="1.2.3", evidence=evidence),
+                )
+
+    def test_unknown_client_platform_scope_and_checker_are_refused(self) -> None:
+        self._assert_error(
+            "observations_unknown_client", _entry(client_id="not-a-client")
+        )
+        self._assert_error("observations_platform_invalid", _entry(platform="linux"))
+        self._assert_error("observations_scope_invalid", _entry(scope="container"))
+        self._assert_error(
+            "observations_checked_by_invalid", _entry(checked_by="automated")
+        )
+
+    def test_wsl_scope_is_windows_cli_only(self) -> None:
+        self._assert_error("observations_scope_invalid", _entry(scope="wsl"))
+        self._assert_error(
+            "observations_scope_invalid",
+            _entry(client_id="cursor", platform="windows", scope="wsl"),
+        )
+        accepted = _entry(
+            client_id="claude-code", platform="windows", scope="wsl"
+        )
+        self.assertEqual(self._validate(accepted), accepted)
+
+    def test_unknown_keys_and_bad_enums_are_refused(self) -> None:
+        self._assert_error("observations_unknown_field", _entry(guess="value"))
+        self._assert_error(
+            "observations_version_source_invalid",
+            _entry(version="1.2.3", version_source="guess"),
+        )
+        self._assert_error(
+            "observations_unknown_field", _entry(gateway_request="succeeded")
+        )
+        self._assert_error(
+            "observations_restart_mode_invalid",
+            _entry(restart_needed=True, restart_mode="reboot"),
+        )
+
+    def test_version_must_be_bounded_and_never_a_path(self) -> None:
+        for version in (
+            "",
+            "v1.2.3",
+            "1.2.3 relative-or-absolute",
+            "1.2.3\nrm",
+            "1.2" + "3" * 80,
+        ):
+            with self.subTest(version=version):
+                self._assert_error(
+                    "observations_version_invalid",
+                    _entry(version=version, version_source="cli_output"),
+                )
+        self._assert_error(
+            "observations_version_source_invalid", _entry(version="1.2.3")
+        )
+
+    def test_path_must_be_a_declared_candidate_and_paired(self) -> None:
+        self._assert_error(
+            "observations_path_not_declared",
+            _entry(
+                path_declared="~/.claude/not-a-candidate.json",
+                path_matches_declared=True,
+            ),
+        )
+        self._assert_error(
+            "observations_path_incomplete", _entry(path_declared="~/.claude/settings.json")
+        )
+        self._assert_error(
+            "observations_path_incomplete", _entry(path_matches_declared=True)
+        )
+
+    def test_restart_flag_and_mode_must_agree(self) -> None:
+        self._assert_error(
+            "observations_restart_inconsistent",
+            _entry(restart_needed=False, restart_mode="reload"),
+        )
+        self._assert_error(
+            "observations_restart_inconsistent",
+            _entry(restart_needed=True, restart_mode="none"),
+        )
+        self._assert_error(
+            "observations_restart_mode_invalid",
+            _entry(restart_needed=True, restart_mode="reboot"),
+        )
+        self._assert_error(
+            "observations_restart_incomplete", _entry(restart_needed=True)
+        )
+
+    def test_boolean_fields_reject_strings(self) -> None:
+        self._assert_error("observations_read_invalid", _entry(config_read="yes"))
+        self._assert_error(
+            "observations_session_invalid",
+            _entry(session_visible_after_switch_back="visible"),
+        )
+
+
+class ObservationPackTests(unittest.TestCase):
+    def _load(self, pack: dict, platform: str = "macos"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pack.json"
+            path.write_text(json.dumps(pack), encoding="utf-8")
+            return verify.load_observations(path, manifest(), platform)
+
+    def test_duplicate_entries_are_refused(self) -> None:
+        pack = _pack([_entry(version="1.2.3", version_source="cli_output")] * 2)
+        with self.assertRaises(verify.VerificationError) as caught:
+            self._load(pack)
+        self.assertEqual(str(caught.exception), "observations_duplicate_entry")
+
+    def test_other_platform_entries_are_counted_not_used(self) -> None:
+        pack = _pack(
+            [
+                _entry(version="1.2.3", version_source="cli_output"),
+                _entry(
+                    client_id="codex", platform="windows", version="1.2.4",
+                    version_source="cli_output",
+                ),
+            ]
+        )
+        index, ignored = self._load(pack, "macos")
+        self.assertEqual(list(index), [("claude-code", "macos", "native")])
+        self.assertEqual(ignored, 1)
+        index_windows, ignored_windows = self._load(pack, "windows")
+        self.assertEqual(sorted(index_windows), [("codex", "windows", "native")])
+        # The claude-code entry above was written for macOS.
+        self.assertEqual(ignored_windows, 1)
+
+    def test_pack_shape_and_schema_are_strict(self) -> None:
+        for pack in (
+            [],
+            {"schema_version": 2, "observations": [_entry()]},
+            {"schema_version": 1, "observations": []},
+            {"schema_version": 1, "observations": [], "extra": True},
+            {"observations": [_entry()]},
+        ):
+            with self.subTest(pack=pack):
+                with self.assertRaises(verify.VerificationError):
+                    self._load(pack)
+
+
+class ObservationEndToEndTests(FixtureHarness):
+    def test_pack_marks_only_supplied_items_and_outputs_stay_sanitized(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bob-secret-user-") as tmp_name:
+            root = Path(tmp_name)
+            sentinel = self._make_fixture(root)
+            pack = _pack(
+                [
+                    _entry(
+                        version="1.2.3-test",
+                        version_source="cli_output",
+                        path_declared="~/.claude/settings.json",
+                        path_matches_declared=True,
+                        config_read=True,
+                        restart_needed=False,
+                        restart_mode="none",
+                        session_visible_after_switch_back=True,
+                    )
+                ]
+            )
+            pack_path = root / "observations.json"
+            pack_path.write_text(json.dumps(pack), encoding="utf-8")
+            out = root / "out"
+            completed = self._run_fixture(
+                root, out, ("--observations", str(pack_path))
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertFalse(sentinel.exists())
+
+            doc = json.loads((out / "observations.json").read_text(encoding="utf-8"))
+            self.assertTrue(doc["manual_verification"]["pack_provided"])
+            self.assertEqual(doc["manual_verification"]["entries_used"], 1)
+            self.assertEqual(doc["summary"]["manual_checks_observed"], 5)
+            self.assertGreater(doc["summary"]["manual_checks_pending"], 0)
+            for flag, value in doc["safety"].items():
+                self.assertFalse(value, flag)
+
+            by_id = {client["id"]: client for client in doc["clients"]}
+            claude = by_id["claude-code"]["manual_verification"]["rows"][0]
+            self.assertEqual(claude["status"], "partially_observed")
+            self.assertEqual(claude["items"]["version"]["value"], "1.2.3-test")
+            self.assertEqual(claude["items"]["config_read"]["read"], True)
+            self.assertEqual(claude["items"]["restart"]["mode"], "none")
+            self.assertEqual(
+                claude["items"]["session_visibility_after_switch_back"][
+                    "visible_after_switch_back"
+                ],
+                True,
+            )
+            self.assertEqual(
+                claude["items"]["config_path"]["declared"], "~/.claude/settings.json"
+            )
+            codex = by_id["codex"]["manual_verification"]["rows"][0]
+            self.assertEqual(codex["status"], "pending_manual")
+
+            report = (out / "report.md").read_text(encoding="utf-8")
+            summary = (root / "summary.md").read_text(encoding="utf-8")
+            combined = report + summary + completed.stdout + completed.stderr
+            self.assertIn("`1.2.3-test`", report)
+            self.assertIn("match=true", report)
+            self.assertIn("已读取", report)
+            self.assertIn("无需重启", report)
+            self.assertIn("可见", report)
+            self.assertIn("partially_observed", report)
+            for forbidden in (str(root), "bob-secret-user", "SENTINEL_CONFIG_CONTENT"):
+                self.assertNotIn(forbidden, combined)
+
+    def test_invalid_pack_fails_before_writing_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            self._make_fixture(root)
+            pack_path = root / "observations.json"
+            pack_path.write_text(
+                json.dumps(
+                    _pack(
+                        [
+                            _entry(
+                                version="1.2.3",
+                                version_source="cli_output",
+                                evidence=["/absolute/evidence.txt"],
+                            )
+                        ]
+                    )
+                ),
+                encoding="utf-8",
+            )
+            out = root / "out"
+            completed = self._run_fixture(
+                root, out, ("--observations", str(pack_path))
+            )
+            self.assertEqual(completed.returncode, 2)
+            self.assertIn("observations_evidence_invalid", completed.stderr)
+            self.assertFalse((out / "observations.json").exists())
+
+    def test_repo_confinement_applies_outside_fixture_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            pack_path = Path(tmp_name) / "pack.json"
+            pack_path.write_text(
+                json.dumps(_pack([_entry(version="1.2.3", version_source="cli_output")])),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env["GITHUB_ACTIONS"] = "true"
+            env["RUNNER_OS"] = "macOS"
+            env.pop("GITHUB_STEP_SUMMARY", None)
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    str(VERIFY_DIR / "verify.py"),
+                    "--out",
+                    str(Path(tmp_name) / "out"),
+                    "--platform",
+                    "macos",
+                    "--no-probe-wsl",
+                    "--observations",
+                    str(pack_path),
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=60,
+            )
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertIn("observations_path_outside_repo", completed.stderr)
+
+
+def _clients() -> dict:
+    return {client["id"]: client for client in manifest()["clients"]}
+
+
+def _entry(**overrides) -> dict:
+    entry = {
+        "client_id": "claude-code",
+        "platform": "macos",
+        "scope": "native",
+        "checked_by": "manual",
+        "evidence": ["claude-code-version.txt"],
+    }
+    entry.update(overrides)
+    return entry
+
+
+def _pack(entries: list[dict]) -> dict:
+    return {"schema_version": 1, "observations": entries}
 
 
 if __name__ == "__main__":

@@ -22,6 +22,18 @@
 #     a count only for usable list output and always reports `provisioned: unknown`.
 #     It never verifies WSL2 or touches a distro.
 #
+# Slice 2 keeps the same metadata/fixture collection and adds a per-client,
+# per-system, per-scope manual checklist. Every version, real-path, config-read,
+# restart, session-visibility and gateway item stays `pending_manual` with a
+# fixed reason unless a human supplies a validated observation pack. This
+# workflow still executes no client, installs nothing, reads no real config,
+# and sends no client traffic.
+#
+# Its remaining manual-only scope:
+#   * version from a client's About dialog or CLI output (typed by a human);
+#   * real config path match, config read, restart, and session visibility;
+#   * real /v1/models or chat requests (owned by D4/D7b).
+#
 # It uses no secrets, requests `contents: read`, never uses pull_request_target,
 # takes no paid action, and uploads exactly two known report files. Upload runs
 # only after the collection step succeeded and both files are known to exist.
@@ -49,6 +61,11 @@ on:
         required: false
         type: boolean
         default: true
+      observations_path:
+        description: Optional repo-relative JSON pack of human observations; validated, runs nothing.
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -75,12 +92,19 @@ jobs:
         shell: bash
         env:
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}
           PYTHONUNBUFFERED: "1"
         run: |
           set -euo pipefail
-          python3 scripts/client-verification/verify.py \
-            --out client-verification-output \
+          verifyArgs=(
+            scripts/client-verification/verify.py
+            --out client-verification-output
             --platform macos
+          )
+          if [ -n "${ALLOTO_VERIFY_OBSERVATIONS:-}" ]; then
+            verifyArgs+=(--observations "$ALLOTO_VERIFY_OBSERVATIONS")
+          fi
+          python3 "${verifyArgs[@]}"
 
       - name: Run metadata-only verification (Windows)
         if: runner.os == 'Windows'
@@ -88,6 +112,7 @@ jobs:
         env:
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
           ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
+          ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}
           PYTHONUNBUFFERED: "1"
         run: |
           $ErrorActionPreference = 'Stop'
@@ -108,6 +133,9 @@ jobs:
           } else {
             $verifyArgs += '--no-probe-wsl'
           }
+          if (-not [string]::IsNullOrWhiteSpace($env:ALLOTO_VERIFY_OBSERVATIONS)) {
+            $verifyArgs += @('--observations', $env:ALLOTO_VERIFY_OBSERVATIONS)
+          }
 
           & $python @verifyArgs
           if ($LASTEXITCODE -ne 0) { throw "verify.py exited with $LASTEXITCODE" }
@@ -119,6 +147,19 @@ jobs:
           set -euo pipefail
           test -s client-verification-output/report.md
           test -s client-verification-output/observations.json
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          doc = json.loads(
+              Path("client-verification-output/observations.json").read_text(
+                  encoding="utf-8"
+              )
+          )
+          rows = doc.get("manual_verification", {}).get("rows", [])
+          if doc.get("slice") != 2 or not rows:
+              raise SystemExit("manual verification matrix missing")
+          PY
 
       - name: Assert both report files exist (Windows)
         if: runner.os == 'Windows'
@@ -133,6 +174,10 @@ jobs:
             if ((Get-Item -LiteralPath $path).Length -le 0) {
               throw "empty report file: $name"
             }
+          }
+          $doc = Get-Content -Raw -LiteralPath 'client-verification-output/observations.json' | ConvertFrom-Json
+          if ($null -eq $doc.manual_verification -or @($doc.manual_verification.rows).Count -eq 0) {
+            throw 'manual verification matrix missing'
           }
 
       - name: Upload the two known report files

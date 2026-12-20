@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Metadata-only, fixture-first observation for the Alloto desktop clients.
+"""Metadata-first observation for the Alloto desktop clients (slice 2).
 
-This first slice is intentionally inert:
+The collection stays inert:
 
 * it never executes a client binary, never runs ``--version``, never installs a
   package, and never reads a real config/auth file;
@@ -12,7 +12,12 @@ This first slice is intentionally inert:
 * on Windows it may run exactly one fixed OS command, ``wsl.exe --list
   --quiet``, and reports a count only if it finds usable list entries.
   Provisioning is always unknown. It does not verify WSL2 and never creates,
-  imports, starts, or writes a distribution.
+  imports, starts, or writes a distribution;
+* it expands a per-client/per-system/per-scope manual checklist. Version, real
+  path match, config read, restart, session visibility, and gateway request stay
+  ``pending_manual`` with a fixed reason until a human supplies a validated
+  observation pack (``--observations``). The pack itself is data; this script
+  still runs no client.
 
 The script refuses to run outside GitHub Actions unless it is pointed at a
 synthetic fixture root with ``--allow-local-fixture``. That guard keeps an
@@ -52,6 +57,59 @@ EXACT_IMAGES = (
 
 DETECTION_STATUSES = ("present", "absent", "unknown")
 WSL_STATUSES = ("not_applicable", "not_requested", "listed", "unknown")
+
+# Slice 2 manual matrix. Every item below needs a real install, a real config
+# read, GUI interaction, a login, or a paid/keyed request. None of them can be
+# established by this metadata-only harness, so they stay ``pending_manual``
+# with a fixed reason until a human observation pack is supplied.
+MANUAL_ITEMS = (
+    "version",
+    "config_path",
+    "config_read",
+    "restart",
+    "session_visibility_after_switch_back",
+    "gateway_request",
+)
+
+PENDING_REASONS = (
+    "requires_client_execution",
+    "requires_real_install",
+    "requires_config_read",
+    "requires_gui_click",
+    "requires_restart_observation",
+    "requires_login",
+    "requires_paid_request",
+    "requires_wsl_distribution",
+)
+
+OBSERVATION_SOURCES = ("about_dialog", "cli_output", "package_manager")
+RESTART_MODES = ("none", "reload", "quit_reopen", "reopen")
+VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+_-]{0,63}$")
+EVIDENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*$")
+OBSERVATION_ENTRY_KEYS = frozenset(
+    {
+        "client_id",
+        "platform",
+        "scope",
+        "checked_by",
+        "evidence",
+        "version",
+        "version_source",
+        "path_declared",
+        "path_matches_declared",
+        "config_read",
+        "restart_needed",
+        "restart_mode",
+        "session_visible_after_switch_back",
+    }
+)
+OBSERVED_FIELDS = (
+    "version",
+    "path_declared",
+    "config_read",
+    "restart_needed",
+    "session_visible_after_switch_back",
+)
 
 
 class VerificationError(RuntimeError):
@@ -417,6 +475,264 @@ def probe_wsl(ctx: RunContext) -> dict[str, Any]:
     return interpret_wsl_result(completed.returncode, completed.stdout, completed.stderr)
 
 
+def _valid_evidence(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 128
+        and ".." not in value
+        and "\\" not in value
+        and EVIDENCE_RE.match(value) is not None
+    )
+
+
+def _has_observed_fields(entry: dict[str, Any]) -> bool:
+    return any(field in entry for field in OBSERVED_FIELDS)
+
+
+def _validate_observation(
+    entry: Any, clients: dict[str, dict[str, Any]]
+) -> dict[str, Any]:
+    """Validate one human-supplied observation before it can appear in a report.
+
+    The pack is the only way a slice-2 field becomes ``observed``. Strict keys,
+    fixed enums, manifest-declared paths, and relative evidence names keep a
+    typo or an absolute path from leaking into a hosted artifact.
+    """
+
+    if not isinstance(entry, dict):
+        raise VerificationError("observations_entry_invalid")
+    unknown = set(entry) - OBSERVATION_ENTRY_KEYS
+    if unknown:
+        raise VerificationError("observations_unknown_field")
+
+    client_id = entry.get("client_id")
+    if client_id not in clients:
+        raise VerificationError("observations_unknown_client")
+    platform = entry.get("platform")
+    if platform not in ("macos", "windows"):
+        raise VerificationError("observations_platform_invalid")
+    scope = entry.get("scope", "native")
+    if scope not in ("native", "wsl"):
+        raise VerificationError("observations_scope_invalid")
+    client = clients[client_id]
+    if scope == "wsl" and not (platform == "windows" and client["kind"] == "cli"):
+        raise VerificationError("observations_scope_invalid")
+    if entry.get("checked_by", "manual") != "manual":
+        raise VerificationError("observations_checked_by_invalid")
+
+    evidence = entry.get("evidence", [])
+    if not isinstance(evidence, list) or not all(_valid_evidence(item) for item in evidence):
+        raise VerificationError("observations_evidence_invalid")
+    if _has_observed_fields(entry) and not evidence:
+        raise VerificationError("observations_evidence_required")
+
+    if ("version" in entry) != ("version_source" in entry):
+        raise VerificationError("observations_version_source_invalid")
+    if "version" in entry:
+        if not isinstance(entry["version"], str) or not VERSION_RE.match(entry["version"]):
+            raise VerificationError("observations_version_invalid")
+        if entry["version_source"] not in OBSERVATION_SOURCES:
+            raise VerificationError("observations_version_source_invalid")
+
+    if ("path_declared" in entry) != ("path_matches_declared" in entry):
+        raise VerificationError("observations_path_incomplete")
+    if "path_declared" in entry:
+        if (
+            not isinstance(entry["path_declared"], str)
+            or entry["path_declared"] not in client[platform]["config_candidates"]
+        ):
+            raise VerificationError("observations_path_not_declared")
+        if not isinstance(entry["path_matches_declared"], bool):
+            raise VerificationError("observations_path_incomplete")
+
+    if "config_read" in entry and not isinstance(entry["config_read"], bool):
+        raise VerificationError("observations_read_invalid")
+
+    if ("restart_needed" in entry) != ("restart_mode" in entry):
+        raise VerificationError("observations_restart_incomplete")
+    if "restart_needed" in entry:
+        if not isinstance(entry["restart_needed"], bool):
+            raise VerificationError("observations_restart_incomplete")
+        if entry["restart_mode"] not in RESTART_MODES:
+            raise VerificationError("observations_restart_mode_invalid")
+        if entry["restart_needed"] != (entry["restart_mode"] != "none"):
+            raise VerificationError("observations_restart_inconsistent")
+
+    if "session_visible_after_switch_back" in entry and not isinstance(
+        entry["session_visible_after_switch_back"], bool
+    ):
+        raise VerificationError("observations_session_invalid")
+
+    return dict(entry)
+
+
+def load_observations(
+    path: Path, manifest: dict[str, Any], platform: str
+) -> tuple[dict[tuple[str, str, str], dict[str, Any]], int]:
+    """Load and validate a manual observation pack.
+
+    Returns an index keyed by ``(client_id, platform, scope)`` plus the count of
+    entries for the other platform. Entries for the other platform are ignored,
+    not failed: one pack can be reused on a macOS and a Windows dispatch, and the
+    ignored count is reported so silence never implies coverage.
+    """
+
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise VerificationError("observations_read_failed") from exc
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VerificationError("observations_invalid_json") from exc
+    if not isinstance(data, dict) or set(data) - {"schema_version", "observations"}:
+        raise VerificationError("observations_invalid_shape")
+    if data.get("schema_version") != 1:
+        raise VerificationError("observations_schema_version_unsupported")
+    entries = data.get("observations")
+    if not isinstance(entries, list) or not entries:
+        raise VerificationError("observations_entries_missing")
+
+    clients = {client["id"]: client for client in manifest["clients"]}
+    index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    ignored = 0
+    for entry in entries:
+        validated = _validate_observation(entry, clients)
+        if validated["platform"] != platform:
+            ignored += 1
+            continue
+        key = (validated["client_id"], validated["platform"], validated.get("scope", "native"))
+        if key in index:
+            raise VerificationError("observations_duplicate_entry")
+        index[key] = validated
+    return index, ignored
+
+
+def manual_default_reason(client: dict[str, Any], item: str, scope: str) -> str:
+    if scope == "wsl":
+        return "requires_wsl_distribution"
+    if item == "version":
+        return "requires_client_execution"
+    if item == "config_path":
+        return "requires_real_install"
+    if item == "config_read":
+        return "requires_config_read"
+    if item == "restart":
+        if client["kind"] == "cli":
+            return "requires_restart_observation"
+        return "requires_gui_click"
+    if item == "session_visibility_after_switch_back":
+        return "requires_login"
+    if item == "gateway_request":
+        return "requires_paid_request"
+    raise VerificationError("manual_item_unknown")
+
+
+def _row_status(items: dict[str, Any]) -> str:
+    statuses = [item["status"] for item in items.values()]
+    if all(status == "observed" for status in statuses):
+        return "observed"
+    if any(status == "observed" for status in statuses):
+        return "partially_observed"
+    return "pending_manual"
+
+
+def build_manual_row(
+    ctx: RunContext,
+    client: dict[str, Any],
+    scope: str,
+    observation: dict[str, Any] | None,
+) -> dict[str, Any]:
+    items = {
+        name: {
+            "status": "pending_manual",
+            "reason": manual_default_reason(client, name, scope),
+        }
+        for name in MANUAL_ITEMS
+    }
+    evidence: list[str] = []
+    if observation:
+        evidence = list(observation.get("evidence", []))
+        if "version" in observation:
+            items["version"] = {
+                "status": "observed",
+                "value": observation["version"],
+                "source": observation["version_source"],
+                "verified_by": "manual",
+            }
+        if "path_declared" in observation:
+            items["config_path"] = {
+                "status": "observed",
+                "declared": observation["path_declared"],
+                "matches_declared": bool(observation["path_matches_declared"]),
+                "verified_by": "manual",
+            }
+        if "config_read" in observation:
+            items["config_read"] = {
+                "status": "observed",
+                "read": bool(observation["config_read"]),
+                "verified_by": "manual",
+            }
+        if "restart_needed" in observation:
+            items["restart"] = {
+                "status": "observed",
+                "needed": bool(observation["restart_needed"]),
+                "mode": observation["restart_mode"],
+                "verified_by": "manual",
+            }
+        if "session_visible_after_switch_back" in observation:
+            items["session_visibility_after_switch_back"] = {
+                "status": "observed",
+                "visible_after_switch_back": bool(
+                    observation["session_visible_after_switch_back"]
+                ),
+                "verified_by": "manual",
+            }
+
+    status = _row_status(items)
+    return {
+        "platform": ctx.platform,
+        "scope": scope,
+        "status": status,
+        "checked_by": "manual" if status != "pending_manual" else None,
+        "evidence": evidence if status != "pending_manual" else [],
+        "items": items,
+    }
+
+
+def build_manual_verification(
+    ctx: RunContext,
+    client: dict[str, Any],
+    observations: dict[tuple[str, str, str], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    scopes = ["native"]
+    if ctx.platform == "windows" and client["kind"] == "cli":
+        scopes.append("wsl")
+    rows = []
+    for scope in scopes:
+        observation = None
+        if observations:
+            observation = observations.get((client["id"], ctx.platform, scope))
+        rows.append(build_manual_row(ctx, client, scope, observation))
+
+    reasons = sorted(
+        {
+            item["reason"]
+            for row in rows
+            for item in row["items"].values()
+            if item["status"] == "pending_manual"
+        }
+    )
+    statuses = {row["status"] for row in rows}
+    if statuses == {"observed"}:
+        status = "observed"
+    elif statuses & {"observed", "partially_observed"}:
+        status = "partially_observed"
+    else:
+        status = "pending_manual"
+    return {"status": status, "pending_reasons": reasons, "rows": rows}
+
+
 def strip_jsonc(text: str) -> str:
     """Remove comments and trailing commas so json.loads can parse a JSONC sample."""
 
@@ -520,7 +836,10 @@ def parse_format_sample(sample: Path, parser: str) -> dict[str, Any]:
 
 
 def observe_client(
-    ctx: RunContext, client: dict[str, Any], format_result: dict[str, Any] | None
+    ctx: RunContext,
+    client: dict[str, Any],
+    format_result: dict[str, Any] | None,
+    observations: dict[tuple[str, str, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     platform_section = client[ctx.platform]
     commands = command_checks(ctx, platform_section.get("commands", []))
@@ -564,22 +883,29 @@ def observe_client(
         "format_sample_check": format_result,
         "install_check": {
             "status": "deferred",
-            "reason": "no_install_in_slice_1",
+            "reason": "no_install_in_metadata_slice",
         },
         "version_check": {
             "status": "deferred",
-            "reason": "no_client_execution_in_slice_1",
+            "reason": "no_client_execution_in_metadata_slice",
         },
         "reload_expectation": {
             "status": "not_verified",
             "text": (client.get("reload_expectation") or {}).get("text", ""),
             "source": (client.get("reload_expectation") or {}).get("source", ""),
         },
+        "manual_verification": build_manual_verification(ctx, client, observations),
         "interactive_gaps": client.get("interactive_gaps", []),
     }
 
 
-def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> dict[str, Any]:
+def collect(
+    ctx: RunContext,
+    manifest: dict[str, Any],
+    manifest_label: str,
+    manual_observations: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+    ignored_observation_entries: int = 0,
+) -> dict[str, Any]:
     clients = manifest["clients"]
     observations = []
     for client in clients:
@@ -593,7 +919,9 @@ def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> d
             format_result["sample"] = sample
             format_result["synthetic"] = True
             format_result["note"] = format_config.get("note", "")
-        observations.append(observe_client(ctx, client, format_result))
+        observations.append(
+            observe_client(ctx, client, format_result, manual_observations)
+        )
 
     present = [item for item in observations if item["detected"] == "present"]
     absent = [item for item in observations if item["detected"] == "absent"]
@@ -623,9 +951,27 @@ def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> d
         and item["format_sample_check"]["status"] == "invalid"
     ]
 
+    manual_rows = [
+        row for item in observations for row in item["manual_verification"]["rows"]
+    ]
+    manual_total = sum(len(row["items"]) for row in manual_rows)
+    manual_observed = sum(
+        1
+        for row in manual_rows
+        for entry in row["items"].values()
+        if entry["status"] == "observed"
+    )
+    pending_by_reason: dict[str, int] = {}
+    for row in manual_rows:
+        for entry in row["items"].values():
+            if entry["status"] != "pending_manual":
+                continue
+            reason = entry["reason"]
+            pending_by_reason[reason] = pending_by_reason.get(reason, 0) + 1
+
     return {
         "schema_version": 2,
-        "slice": 1,
+        "slice": 2,
         "mode": "metadata_fixture_only",
         "generated_at_utc": utc_now(),
         "runner": {
@@ -657,6 +1003,23 @@ def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> d
             "format_samples_invalid": len(format_invalid),
             "install_checks_deferred": len(observations),
             "version_checks_deferred": len(observations),
+            "manual_checks_total": manual_total,
+            "manual_checks_observed": manual_observed,
+            "manual_checks_pending": manual_total - manual_observed,
+            "manual_clients_pending": sum(
+                1
+                for item in observations
+                if item["manual_verification"]["status"] != "observed"
+            ),
+        },
+        "manual_verification": {
+            "pack_provided": manual_observations is not None,
+            "entries_used": len(manual_observations or {}),
+            "entries_ignored_other_platform": ignored_observation_entries,
+            "checks_total": manual_total,
+            "checks_observed": manual_observed,
+            "checks_pending": manual_total - manual_observed,
+            "pending_by_reason": dict(sorted(pending_by_reason.items())),
         },
         "manifest": {
             "path": manifest_label,
@@ -676,6 +1039,8 @@ def collect(ctx: RunContext, manifest: dict[str, Any], manifest_label: str) -> d
             "That any real client config has the synthetic format shown here.",
             "That switching accounts preserves sessions, that signed thinking is accepted, or that keychain access is non-interactive.",
             "That WSL2 is present or usable; WSL is a failed-safe list/count only and is never started.",
+            "That an item in the manual matrix is real unless a human observation pack supplied it with evidence; without a pack every item is a pending checklist entry.",
+            "That a real absolute client path, version, or session result is contained in this artifact; the matrix records declared templates and match booleans. Raw paths belong to the outer report, outside this workflow.",
         ],
     }
 
@@ -712,15 +1077,49 @@ def _detection_details(client: dict[str, Any]) -> list[str]:
     return details
 
 
+def _manual_item_cell(item: dict[str, Any]) -> str:
+    if item["status"] != "observed":
+        return f"待核对 (`{item['reason']}`)"
+    if "value" in item:
+        return f"`{item['value']}`"
+    if "declared" in item:
+        return f"`{item['declared']}` match={str(item['matches_declared']).lower()}"
+    if "read" in item:
+        return "已读取" if item["read"] else "未读取"
+    if "needed" in item:
+        if item["needed"]:
+            return f"需要重启（`{item['mode']}`）"
+        return "无需重启"
+    if "visible_after_switch_back" in item:
+        return (
+            "可见"
+            if item["visible_after_switch_back"]
+            else "不可见"
+        )
+    return "observed"
+
+
+def _manual_row_reasons(row: dict[str, Any]) -> str:
+    reasons = sorted(
+        {
+            item["reason"]
+            for item in row["items"].values()
+            if item["status"] == "pending_manual"
+        }
+    )
+    return ", ".join(f"`{reason}`" for reason in reasons) or "—"
+
+
 def render_markdown(doc: dict[str, Any]) -> str:
     runner = doc["runner"]
     summary = doc["summary"]
     lines: list[str] = []
-    lines.append("# Alloto 客户端逐家核对：元数据/夹具模式（第 1 段）")
+    lines.append("# Alloto 客户端逐家核对：元数据/夹具 + 人工核对矩阵（第 2 段）")
     lines.append("")
     lines.append(
         "本报告由 `scripts/client-verification/verify.py` 生成，只记录本次的"
-        "安装痕迹元数据、配置候选的 `lstat` 元数据和仓库内合成格式样本。"
+        "安装痕迹元数据、配置候选的 `lstat` 元数据、仓库内合成格式样本，以及"
+        "按客户端/系统/作用域展开的人工核对清单。"
         "它不执行客户端、不读客户端配置内容、不安装、不登录、不发客户端 API 流量。"
     )
     lines.append("")
@@ -757,6 +1156,12 @@ def render_markdown(doc: dict[str, Any]) -> str:
     lines.append(
         f"- 安装检查：deferred（{summary['install_checks_deferred']} 家）；"
         f"版本检查：deferred（{summary['version_checks_deferred']} 家）"
+    )
+    lines.append(
+        f"- 人工核对项：共 {summary['manual_checks_total']} 项，"
+        f"已有人工证据 {summary['manual_checks_observed']} 项，"
+        f"待人工 {summary['manual_checks_pending']} 项；"
+        f"待人工客户端 {summary['manual_clients_pending']} 家"
     )
     lines.append("")
     lines.append("## 逐家元数据")
@@ -818,6 +1223,68 @@ def render_markdown(doc: dict[str, Any]) -> str:
     if count == 0:
         lines.append("- 没有登记格式样本。")
     lines.append("")
+    lines.append("## 人工核对矩阵（本次平台）")
+    lines.append("")
+    lines.append(
+        "每个“客户端 × 系统 × 作用域”一行。`pending` 是待办清单，不是实测；"
+        "只有带人工证据的 observation pack 才能把某项变成 observed。"
+        "版本、真实路径匹配、是否读取、是否重启、切回后会话可见这五项都需要"
+        "真实安装、客户端交互、登录或带 Key 的请求，本工作流不执行这些动作。"
+    )
+    lines.append("")
+    lines.append(
+        "| 客户端 | 版本 | 系统 | 作用域 | 真实路径（声明模板） | 读取配置 | 重启 | 切回后会话可见 | 状态/待办原因 |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for client in doc["clients"]:
+        for row in client["manual_verification"]["rows"]:
+            items = row["items"]
+            lines.append(
+                "| {name} | {version} | {platform} | {scope} | {path} | {read} | {restart} | {session} | {status} |".format(
+                    name=_md_cell(client["display_name"]),
+                    version=_md_cell(_manual_item_cell(items["version"])),
+                    platform=row["platform"],
+                    scope=row["scope"],
+                    path=_md_cell(_manual_item_cell(items["config_path"])),
+                    read=_md_cell(_manual_item_cell(items["config_read"])),
+                    restart=_md_cell(_manual_item_cell(items["restart"])),
+                    session=_md_cell(
+                        _manual_item_cell(items["session_visibility_after_switch_back"])
+                    ),
+                    status=_md_cell(
+                        row["status"] + ("；" + _manual_row_reasons(row) if row["status"] != "observed" else "")
+                    ),
+                )
+            )
+    lines.append("")
+    lines.append(
+        "`gateway_request` 固定为待人工（`requires_paid_request`）：真实 `/v1/models` "
+        "或提问需要有效 Key，可能产生用量；按计划由 D4/D7b 在模拟网关和私有测试中处理，"
+        "本矩阵不代填结果。"
+    )
+    lines.append("")
+    lines.append("### 待人工核对原因")
+    lines.append("")
+    grouped: dict[str, list[str]] = {}
+    for client in doc["clients"]:
+        for row in client["manual_verification"]["rows"]:
+            for reason in sorted(
+                {
+                    item["reason"]
+                    for item in row["items"].values()
+                    if item["status"] == "pending_manual"
+                }
+            ):
+                grouped.setdefault(reason, []).append(
+                    f"{client['display_name']}（{row['scope']}）"
+                )
+    if grouped:
+        for reason in sorted(grouped):
+            names = "、".join(dict.fromkeys(grouped[reason]))
+            lines.append(f"- `{reason}`：{names}")
+    else:
+        lines.append("- 没有待人工项。")
+    lines.append("")
     lines.append("## WSL")
     lines.append("")
     wsl = doc["wsl"]
@@ -849,6 +1316,18 @@ def render_markdown(doc: dict[str, Any]) -> str:
     lines.append(
         "python3 scripts/client-verification/verify.py "
         "--out client-verification-output"
+    )
+    lines.append("```")
+    lines.append("")
+    lines.append(
+        "人工核对包（可选）由人工填写后提交到仓库，再在 dispatch 时给出路径："
+    )
+    lines.append("")
+    lines.append("```sh")
+    lines.append(
+        "python3 scripts/client-verification/verify.py \\\n"
+        "  --out client-verification-output \\\n"
+        "  --observations scripts/client-verification/observations/<pack>.json"
     )
     lines.append("```")
     lines.append("")
@@ -913,6 +1392,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow the local fixture-only path outside GitHub Actions",
     )
+    parser.add_argument(
+        "--observations",
+        default=None,
+        help="optional repo-relative JSON pack of human observations; validated before use",
+    )
     return parser
 
 
@@ -927,7 +1411,26 @@ def main(argv: list[str] | None = None) -> int:
             label = str(manifest_path.relative_to(REPO_ROOT))
         except ValueError:
             label = "custom_manifest"
-        doc = collect(ctx, manifest, label)
+        manual_observations = None
+        ignored_entries = 0
+        if args.observations:
+            observations_path = Path(args.observations)
+            if not observations_path.is_absolute():
+                observations_path = REPO_ROOT / observations_path
+            observations_path = observations_path.resolve()
+            if not ctx.fixture_mode:
+                try:
+                    observations_path.relative_to(REPO_ROOT)
+                except ValueError as exc:
+                    raise VerificationError("observations_path_outside_repo") from exc
+            if observations_path.suffix != ".json":
+                raise VerificationError("observations_path_not_json")
+            manual_observations, ignored_entries = load_observations(
+                observations_path, manifest, ctx.platform
+            )
+        doc = collect(
+            ctx, manifest, label, manual_observations, ignored_entries
+        )
         write_outputs(ctx, doc)
     except VerificationError as exc:
         print(f"error: {exc}", file=sys.stderr)

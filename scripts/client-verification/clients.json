@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "slice": 1,
-  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. Slice 1 never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed.",
+  "slice": 2,
+  "purpose": "Read-only, fixture-first metadata for the thirteen Alloto desktop clients, plus a per-client/per-system/per-scope manual checklist. Paths and reload expectations here are starting points from the D1 plan and public documentation, not verified conclusions. This harness never executes a client, installs a package, or reads a config file; only fixed presence and lstat metadata are observed. Every manual item stays pending until a human supplies a validated observation pack with relative evidence.",
   "safety": {
     "executes_client_binaries": false,
     "installs_packages": false,
