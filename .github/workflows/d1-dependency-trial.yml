@@ -1,4 +1,4 @@
-# Round 4 A2: trusted fixture fetch/freeze/offline boundary trial.
+# Round 4 A2: trusted fixture download/vendor/offline boundary trial.
 #
 # Input-free, manual-only.  This is deliberately not the D1 candidate gate and
 # it does not build Alloto.  It reuses the pinned #40 toolchain verification and
@@ -9,10 +9,12 @@
 # trusted checkout action; expressions are only passed through
 # env, never interpolated into shell source.  The script then materializes the
 # reviewed Cargo.toml, Cargo.lock, .cargo/config.toml and local Git repository
-# in a private scratch tree, freezes them, runs the trusted fetch with OS write
-# denial over the source and its ancestors, verifies the populated cache, and
-# runs the locked offline build and fixture binary under OS network denial.  An
-# empty-cache negative control must fail.
+# in a private scratch tree, freezes them, downloads only the pinned crate with
+# the fixed-origin trusted downloader, reconstructs an authenticated read-only
+# vendor source and sanitized build config, and runs the locked offline build
+# and fixture binary under OS network denial.  Cargo never uses network; the
+# negative control must explicitly identify missing cfg-if.  No OS per-host
+# egress rule is claimed.
 #
 # No candidate, #17, #31 or #36 execution, dependency closure, sudo, new
 # accounts, process-tree cleanup, cancellation, publish, deploy or client
@@ -84,7 +86,7 @@ jobs:
           python3 -B -m unittest discover -s scripts/tests \
             -p 'test_d1_dependency_inputs.py' -v
 
-      - name: Prove the trusted fetch, freeze, and offline boundary
+      - name: Prove the trusted download, vendor, and offline boundary
         shell: bash
         run: |
           set -euo pipefail

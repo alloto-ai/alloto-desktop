@@ -9,9 +9,7 @@ workflow contract with temporary synthetic paths only.
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -19,7 +17,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,15 +29,43 @@ REPO_ROOT = HERE.parents[1]
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+TOOLCHAIN_MODULE_SHA256 = (
+    "adc9806c765f292115b0210803e303c148378954e2be6a0fefbb37b24651f990"
+)
+INVENTORY_MODULE_SHA256 = (
+    "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
+)
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_pinned_file(path: Path, expected_sha256: str) -> bytes:
+    data = path.read_bytes()
+    actual = sha256_bytes(data)
+    assert actual == expected_sha256, f"pinned bytes changed: {path.name}"
+    return data
+
 
 def load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
+    data = path.read_bytes()
+    code = compile(data, str(path), "exec")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__package__ = ""
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    exec(code, module.__dict__)
     return module
 
+
+# The ordinary tests must not import or execute #40/#42 until their exact
+# pinned bytes have been checked.  The trial module repeats the same check
+# before loading them from those bytes.
+_toolchain_matches = sorted(HERE.glob("d1_toolchain_*.py"))
+assert len(_toolchain_matches) == 1, "expected one #40 toolchain module"
+verify_pinned_file(_toolchain_matches[0], TOOLCHAIN_MODULE_SHA256)
+verify_pinned_file(HERE / "d1_dependency_inputs.py", INVENTORY_MODULE_SHA256)
 
 trial = load_module("d1_dependency_trial", HERE / "d1_dependency_trial.py")
 
@@ -84,6 +112,27 @@ class ReusePinTests(unittest.TestCase):
         self.assertEqual(
             ledger["counts"],
             {"packages": 659, "registry": 638, "git": 18, "workspace": 3},
+        )
+
+    def test_ordinary_tests_verify_pinned_bytes_before_exec(self):
+        trial_test = (HERE / "test_d1_dependency_trial.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertLess(
+            trial_test.index("verify_pinned_file(_toolchain_matches[0]"),
+            trial_test.index('trial = load_module("d1_dependency_trial"'),
+        )
+        self.assertLess(
+            trial_test.index('verify_pinned_file(HERE / "d1_dependency_inputs.py"'),
+            trial_test.index('trial = load_module("d1_dependency_trial"'),
+        )
+        inputs_test = (HERE / "test_d1_dependency_inputs.py").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("REVIEWED_MODULE_SHA256", inputs_test)
+        self.assertLess(
+            inputs_test.index("actual = hashlib.sha256(data).hexdigest()"),
+            inputs_test.index('dep = load_module("d1_dependency_inputs"'),
         )
 
 
@@ -266,6 +315,215 @@ class FixtureTests(unittest.TestCase):
             (root / "src" / "main.rs").write_text("x\n", encoding="utf-8")
 
 
+class VendorTests(unittest.TestCase):
+    top = "cfg-if-1.0.0"
+    source = b"pub const SYNTHETIC: u8 = 1;\n"
+
+    def synthetic_crate(self, path: Path, *, source: bytes | None = None) -> str:
+        payload = self.source if source is None else source
+        with tarfile.open(path, mode="w:gz") as bundle:
+            def add_dir(name: str) -> None:
+                info = tarfile.TarInfo(name)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                bundle.addfile(info)
+
+            def add_file(name: str, data: bytes) -> None:
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                info.mode = 0o644
+                bundle.addfile(info, io.BytesIO(data))
+
+            add_dir(self.top)
+            add_dir(f"{self.top}/src")
+            add_file(
+                f"{self.top}/Cargo.toml",
+                b'[package]\nname = "cfg-if"\nversion = "1.0.0"\n',
+            )
+            add_file(f"{self.top}/src/lib.rs", payload)
+        return hashlib.sha256(payload).hexdigest()
+
+    def test_crate_url_is_the_fixed_reviewed_origin(self):
+        self.assertEqual(
+            trial.CRATE_URL,
+            "https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate",
+        )
+        self.assertEqual(len(trial.REGISTRY_CHECKSUM), 64)
+
+    def test_crate_vendor_reconstruction_authenticates_files(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            crate = root / "cfg-if-1.0.0.crate"
+            source_hash = self.synthetic_crate(crate)
+            package = "a" * 64
+            destination = root / "vendor" / "cfg-if"
+            destination.parent.mkdir()
+            info = trial.extract_crate_vendor(
+                crate,
+                destination,
+                expected_source_sha256=source_hash,
+                expected_package_checksum=package,
+            )
+            self.assertEqual(info["file_count"], 2)
+            self.assertEqual(info["package"], package)
+            checksum = trial.read_vendor_checksum(destination)
+            self.assertEqual(checksum["package"], package)
+            self.assertEqual(checksum["files"]["src/lib.rs"], source_hash)
+            self.assertEqual(
+                checksum["files"]["Cargo.toml"],
+                trial.sha256_file(destination / "Cargo.toml"),
+            )
+            self.assertEqual(
+                trial.sha256_file(destination / "src" / "lib.rs"), source_hash
+            )
+
+    def test_crate_vendor_rejects_links_absolute_paths_and_wrong_source(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            for member_kind in ("link", "absolute", "escape"):
+                crate = root / f"{member_kind}.crate"
+                with tarfile.open(crate, mode="w:gz") as bundle:
+                    info = tarfile.TarInfo(f"{self.top}/Cargo.toml")
+                    info.size = 2
+                    bundle.addfile(info, io.BytesIO(b"x\n"))
+                    if member_kind == "link":
+                        link = tarfile.TarInfo(f"{self.top}/src/lib.rs")
+                        link.type = tarfile.SYMTYPE
+                        link.linkname = "/etc/passwd"
+                        bundle.addfile(link)
+                    elif member_kind == "absolute":
+                        absolute = tarfile.TarInfo("/absolute")
+                        absolute.size = 1
+                        bundle.addfile(absolute, io.BytesIO(b"x"))
+                    else:
+                        escape = tarfile.TarInfo(f"{self.top}/../escape")
+                        escape.size = 1
+                        bundle.addfile(escape, io.BytesIO(b"x"))
+                with self.subTest(kind=member_kind):
+                    destination = root / f"vendor-{member_kind}" / "cfg-if"
+                    destination.parent.mkdir()
+                    with self.assertRaises(trial.PreflightError):
+                        trial.extract_crate_vendor(
+                            crate,
+                            destination,
+                            expected_source_sha256="a" * 64,
+                            expected_package_checksum="b" * 64,
+                        )
+            crate = root / "wrong-source.crate"
+            self.synthetic_crate(crate, source=b"different\n")
+            destination = root / "vendor-wrong" / "cfg-if"
+            destination.parent.mkdir()
+            with self.assertRaises(trial.PreflightError):
+                trial.extract_crate_vendor(
+                    crate,
+                    destination,
+                    expected_source_sha256=self.synthetic_crate(
+                        root / "expected.crate"
+                    ),
+                    expected_package_checksum="b" * 64,
+                )
+
+    def test_vendor_and_build_config_are_authenticated(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            vendor = root / "vendor"
+            vendor.mkdir()
+            crate = root / "cfg-if-1.0.0.crate"
+            source_hash = self.synthetic_crate(crate)
+            package = "a" * 64
+            trial.extract_crate_vendor(
+                crate,
+                vendor / "cfg-if",
+                expected_source_sha256=source_hash,
+                expected_package_checksum=package,
+            )
+            git_name = "alloto-test-git"
+            trial.vendor_git_package(trial.FIXTURE_DIR / "git-dep", vendor / git_name)
+            trial.freeze_tree(vendor)
+            with (
+                mock.patch.object(trial, "REGISTRY_CHECKSUM", package),
+                mock.patch.object(trial, "REGISTRY_SOURCE_SHA256", source_hash),
+            ):
+                info = trial.verify_vendor(vendor, git_name=git_name)
+            self.assertEqual(info["packages"], sorted(["cfg-if", git_name]))
+            self.assertEqual(info["cfg_if_package_sha256"], package)
+            self.assertEqual(info["git_package_sha256"], None)
+            self.assertEqual(
+                info["git_files"],
+                {
+                    "Cargo.toml": trial.FIXTURE_FILES["git-dep/Cargo.toml"],
+                    "src/lib.rs": trial.FIXTURE_FILES["git-dep/src/lib.rs"],
+                },
+            )
+            config = trial.build_config_text(
+                vendor=vendor,
+                git_url="file:///tmp/git-dep",
+                git_commit="a" * 40,
+            )
+            self.assertIn("[source.crates-io]", config)
+            self.assertIn(
+                '[source."git+file:///tmp/git-dep?rev=' + "a" * 40 + '"]',
+                config,
+            )
+            self.assertIn(f'directory = "{vendor}"', config)
+
+    def test_ancestor_and_home_cargo_config_are_rejected(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            fixture = root / "fixture"
+            (fixture / ".cargo").mkdir(parents=True)
+            shutil.copyfile(
+                trial.FIXTURE_DIR / "cargo-config.toml",
+                fixture / ".cargo" / "config.toml",
+            )
+            home = root / "home"
+            (home / ".cargo").mkdir(parents=True)
+            build_home = root / "build-home"
+            build_home.mkdir()
+            (build_home / "config.toml").write_text("x", encoding="utf-8")
+            vendor = root / "vendor"
+            (vendor / "cfg-if").mkdir(parents=True)
+            (vendor / "git").mkdir()
+            audit = trial.assert_no_ancestor_cargo_config(
+                fixture=fixture,
+                home=home,
+                build_home=build_home,
+                vendor=vendor,
+            )
+            self.assertTrue(audit["build_config_only"])
+            (root / ".cargo").mkdir()
+            (root / ".cargo" / "config.toml").write_text("x", encoding="utf-8")
+            with self.assertRaises(trial.PreflightError):
+                trial.assert_no_ancestor_cargo_config(
+                    fixture=fixture,
+                    home=home,
+                    build_home=build_home,
+                    vendor=vendor,
+                )
+
+    def test_negative_failure_must_name_cfg_if_not_root_or_generic_offline(self):
+        self.assertTrue(
+            trial.negative_failure_identifies_cfg_if(
+                101, "error: no matching package named `cfg-if` found"
+            )
+        )
+        self.assertFalse(
+            trial.negative_failure_identifies_cfg_if(
+                101, "error: no matching package named `alloto-fixture` found"
+            )
+        )
+        self.assertFalse(
+            trial.negative_failure_identifies_cfg_if(
+                101, "error: offline mode (--offline)"
+            )
+        )
+        self.assertFalse(
+            trial.negative_failure_identifies_cfg_if(
+                0, "no matching package named `cfg-if` found"
+            )
+        )
+
+
 class LaunchTests(unittest.TestCase):
     def environ(self, **overrides) -> dict[str, str]:
         document = {
@@ -332,47 +590,46 @@ class LaunchTests(unittest.TestCase):
 
 
 class ProfileTests(unittest.TestCase):
-    def profile(self, *, network: bool) -> tuple[str, Path, Path]:
+    def profile(self) -> tuple[str, Path, Path, Path, Path]:
         raw = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, raw, True)
         scratch = Path(raw)
         source = scratch / "fixture"
         source.mkdir()
-        cache = scratch / "cache"
-        cache.mkdir()
+        vendor = scratch / "vendor"
+        vendor.mkdir()
+        build_home = scratch / "build-home"
+        build_home.mkdir()
         target = scratch / "target"
         target.mkdir()
         text = trial.sandbox_profile(
             scratch=scratch,
-            source=source,
-            writable=(cache, target) if network else (target,),
-            network=network,
+            protected=(source, vendor, build_home),
+            writable=(target,),
         )
-        return text, scratch, source
+        return text, scratch, source, vendor, build_home
 
-    def test_fetch_profile_allows_network_and_denies_source_writes(self):
-        text, scratch, source = self.profile(network=True)
-        self.assertIn("(allow default)", text)
-        self.assertNotIn("(deny network*)", text)
-        self.assertIn("(deny file-write*)", text)
-        self.assertIn(f'(deny file-write* (subpath "{source}"))', text)
-        self.assertNotIn(f'(allow file-write* (subpath "{source}"))', text)
-        self.assertIn(f'(allow file-read* (subpath "{scratch}"))', text)
-        self.assertIn('(deny file-read* (subpath "/Users"))', text)
-
-    def test_build_profile_denies_network_after_permissive_default(self):
-        text, scratch, source = self.profile(network=False)
+    def test_profile_always_denies_network_and_protected_writes(self):
+        text, scratch, source, vendor, build_home = self.profile()
         self.assertIn("(allow default)", text)
         self.assertIn("(deny network*)", text)
         self.assertIn("(deny file-write*)", text)
-        self.assertIn(f'(deny file-write* (subpath "{source}"))', text)
-        self.assertNotIn(f'(allow file-write* (subpath "{source}"))', text)
+        for protected in (source, vendor, build_home):
+            self.assertIn(
+                f'(deny file-write* (subpath "{protected}"))', text
+            )
+            self.assertNotIn(
+                f'(allow file-write* (subpath "{protected}"))', text
+            )
+        self.assertIn(f'(allow file-read* (subpath "{scratch}"))', text)
+        self.assertIn('(deny file-read* (subpath "/Users"))', text)
         self.assertLess(
             text.index("(allow default)"), text.index("(deny network*)")
         )
         self.assertLess(
             text.index("(deny network*)"), text.index("(allow file-write* (subpath ")
         )
+        self.assertNotIn("(deny network*)", text.replace("(deny network*)", "", 1))
 
     def test_harness_is_standalone_and_matches_network_control_contract(self):
         source = trial.HARNESS_SOURCE
@@ -413,6 +670,8 @@ class RefusalTests(unittest.TestCase):
         self.assertTrue(any("659-package" in item for item in report["limits"]))
         self.assertTrue(any("process-tree" in item for item in report["limits"]))
         self.assertTrue(any("#31" in item for item in report["limits"]))
+        self.assertTrue(any("per-host egress" in item for item in report["limits"]))
+        self.assertTrue(any("Cargo never uses network" in item for item in report["limits"]))
         out = io.StringIO()
         with mock.patch("sys.stdout", out):
             trial.finish(report)
@@ -506,7 +765,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("test_d1_dependency_trial.py", tests_commands)
         self.assertIn("test_d1_dependency_inputs.py", tests_commands)
         step = self.active.split(
-            "name: Prove the trusted fetch, freeze, and offline boundary", 1
+            "name: Prove the trusted download, vendor, and offline boundary", 1
         )[1]
         commands = step.split("run: |", 1)[1]
         with tempfile.TemporaryDirectory() as raw:
@@ -535,27 +794,61 @@ class ScriptBoundaryTests(unittest.TestCase):
             "(deny network*)", "(deny file-write*)", "--offline", "--locked",
             "RUST_ARCHIVE_SHA256", "RUST_CHANNEL_SHA256", "sandbox-exec",
             "verify_installed_tree", "freeze_tree", "snapshot_tree",
-            "negative_control", "derive_reviewed_ledger",
-            "GIT_FIXTURE_COMMIT", "GIT_FIXTURE_TREE",
-            "cache_verified_before_build", "source_unchanged_after_fetch",
+            "derive_reviewed_ledger", "GIT_FIXTURE_COMMIT", "GIT_FIXTURE_TREE",
+            "download_pinned_crate", "extract_crate_vendor",
+            "vendor_git_package", "verify_vendor", "CRATE_URL",
+            "build_config_text", "assert_no_ancestor_cargo_config",
+            "assert_no_ambient_cargo_config",
+            "negative_failure_identifies_cfg_if", "cargo_offline_only",
+            "vendor_unchanged_after_build",
+            "build_config_unchanged_after_build",
         ):
             self.assertIn(required, text)
+        # No Cargo fetch/network path remains.
+        self.assertNotIn('"fetch", "--locked"', text)
+        self.assertNotIn('"CARGO_NET_OFFLINE": "false"', text)
         body = text.split("def run_trial", 1)[1]
         for first, second in (
-            ('freeze_tree(fixture)', 'report["stage"] = "fetch"'),
-            ('report["stage"] = "fetch"', 'report["stage"] = "prebuild"'),
+            ('freeze_tree(fixture)', 'report["stage"] = "download"'),
+            ('report["stage"] = "download"', 'report["stage"] = "vendor"'),
+            ('report["stage"] = "vendor"', 'report["stage"] = "prebuild"'),
             ('report["stage"] = "prebuild"', 'report["stage"] = "build"'),
             ('report["stage"] = "build"', 'report["stage"] = "negative"'),
         ):
             self.assertLess(body.index(first), body.index(second))
         self.assertLess(
             body.index("verify_toolchain_tree(metadata, toolchain_path)"),
-            body.index('report["stage"] = "fetch"'),
+            body.index('report["stage"] = "download"'),
         )
         self.assertLess(
-            body.index("cache_before_build = verify_cache(cache, base=temp)"),
-            body.index('report["stage"] = "build"'),
+            body.index("verify_vendor(vendor, git_name=git_name)"),
+            body.index('report["stage"] = "prebuild"'),
         )
+        self.assertLess(
+            body.index("assert_no_ancestor_cargo_config("),
+            body.index('report["stage"] = "prebuild"'),
+        )
+        self.assertLess(
+            body.index("assert_no_ambient_cargo_config("),
+            body.index('report["stage"] = "toolchain"'),
+        )
+
+    def test_script_loads_40_and_42_only_after_byte_pin_checks(self):
+        text = (HERE / "d1_dependency_trial.py").read_text(encoding="utf-8")
+        self.assertNotIn("import d1_toolchain_", text)
+        self.assertNotIn("import d1_dependency_inputs", text)
+        self.assertIn("def load_verified_module(", text)
+        self.assertIn("TOOLCHAIN_MODULE_SHA256", text)
+        self.assertIn("INVENTORY_MODULE_SHA256", text)
+        self.assertLess(
+            text.index("def load_verified_module("),
+            text.index("toolchain = load_verified_module("),
+        )
+        self.assertLess(
+            text.index("toolchain = load_verified_module("),
+            text.index("def verify_module_pins("),
+        )
+        self.assertNotIn("spec_from_file_location", text)
 
     def test_script_refuses_arguments_and_has_only_hidden_probe_mode(self):
         text = (HERE / "d1_dependency_trial.py").read_text(encoding="utf-8")

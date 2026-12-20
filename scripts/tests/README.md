@@ -103,7 +103,7 @@ automatic-expansion input.
 
 The module does not prepare a fixture, freeze files, fetch, build, or use a
 cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
-below exercises the fixture-scale fetch/freeze/offline boundary; it does not
+below exercises the fixture-scale download/vendor/offline boundary; it does not
 prove the full closure. The full 659-package closure (638 registry, 18 Git, 3
 workspace), hosted toolchain provenance, network isolation, process cleanup,
 and cancellation remain unproved. Synthetic coverage:
@@ -172,9 +172,11 @@ This is a separate, input-free `workflow_dispatch` job for the exact
 `alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
 does not use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, process-tree
 cleanup, cancellation, publish, deploy, or any client/user configuration. It
-reuses the reviewed `#40` toolchain module and pins its exact module bytes and
-toolchain pins, then records the `#42` pinned Alloto dependency inventory as
-the baseline handoff without building or running Alloto.
+reuses the reviewed `#40` toolchain module and `#42` inventory module only after
+their exact pinned SHA-256 bytes have been checked; the same check runs before
+ordinary tests or any import/execution of those modules. It records the `#42`
+pinned Alloto dependency inventory as the baseline handoff without building or
+running Alloto.
 
 The fixture is the reviewed `#36` draft fixture (`a289f9a`): one crates.io
 package (`cfg-if` 1.0.0, checksum
@@ -189,21 +191,32 @@ fixture.
 The script materializes the reviewed `Cargo.toml`, `Cargo.lock`,
 `.cargo/config.toml` and local Git repository in a private `0700` scratch tree
 from pinned bytes, freezes files to `0444` and directories to `0555`, and takes
-a snapshot that records content, mode, owner, device and inode. The trusted
-fetch runs under a `sandbox-exec` profile that denies writes to the source tree
-and its ancestors (only `CARGO_HOME`, home, tmp, logs and a disposable fetch
-target are writable) and enables network only for that fixed step. The snapshot
-must be identical after the fetch.
+a snapshot that records content, mode, owner, device and inode before any
+network step. A fixed-origin trusted downloader fetches only
+`https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate` and requires the
+reviewed SHA-256; the pinned `#40` toolchain download is the only other network
+step. Cargo is never invoked with network enabled, and no OS per-host egress
+rule is claimed.
 
-After the fetch, the script verifies the populated cache contains the exact
-`.crate` checksum, the reviewed crate source, the local Git database commit and
-the Git checkout commit/source hashes, and re-verifies the cache immediately
-before the build. A separate build target must be empty. The locked offline
-build and the fixture binary run under an OS profile that denies networking;
-a real loopback listener proves the denial with unsandboxed positive controls
-before and after. A second locked offline build with an empty cache must fail,
-proving the populated cache was required. The report goes directly to the job
-log; no report file is written.
+The script reconstructs a fresh sanitized vendor source from the verified crate
+archive and the verified local Git input, writes Cargo's
+`.cargo-checksum.json` entries, authenticates the vendor tree, and freezes it
+read-only. A sanitized read-only `CARGO_HOME/config.toml` maps `crates-io` and
+the exact local Git source to that vendor directory; the reviewed source config
+is hash-checked and any home or ancestor Cargo config is rejected. No registry
+index or registry cache is build-visible; the directory source replaces
+`crates-io` entirely. The frozen source, vendor source, build config and
+toolchain are re-verified immediately before the build, and the separate build
+target must be empty.
+
+The locked offline build and the fixture binary run under an OS profile that
+denies networking and writes to the source, vendor and build-config roots; only
+the disposable target/home/tmp/logs are writable. A real loopback listener
+proves the denial with unsandboxed positive controls before and after. A second
+build in the same frozen context, with the Git vendor package present but
+`cfg-if` absent, must fail and explicitly name the missing pinned `cfg-if`
+dependency rather than generic offline or root-package output. The report goes
+directly to the job log; no report file is written.
 
 This trial proves only the two-package fixture boundary. The full 659-package
 Alloto closure, the `#31` gate, the `#36` candidate runner, process-tree
