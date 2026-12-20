@@ -358,9 +358,22 @@ fn ordinary_inventory_copy_names_every_source_and_never_claims_registry_only() {
             "stale registry-only copy: {text}"
         );
     }
-    assert!(chinese.clients_empty_guidance().contains("PATH"));
-    assert!(chinese.clients_empty_guidance().contains("WSL2"));
-    assert!(chinese.clients_partial_guidance().contains("WSL2"));
+    let empty = chinese.clients_empty_guidance();
+    assert!(empty.contains("macOS"));
+    assert!(empty.contains("Windows 卸载注册表"));
+    assert!(empty.contains("WSL2 注册"));
+    assert!(empty.contains("PATH"));
+    assert!(empty.contains("VS Code"));
+    assert!(
+        !empty.contains("完整名单") && !empty.contains("所有客户端"),
+        "the expanded list is not promised to be complete: {empty}"
+    );
+    let partial = chinese.clients_partial_guidance();
+    assert!(partial.contains("WSL2"));
+    assert!(
+        partial.contains("注册") && partial.contains("内部"),
+        "WSL registrations must be distinguished from distribution interiors: {partial}"
+    );
 
     let english = Copy::new(Language::English);
     for text in [
@@ -375,8 +388,25 @@ fn ordinary_inventory_copy_names_every_source_and_never_claims_registry_only() {
             "stale registry-only copy: {text}"
         );
     }
-    assert!(english.clients_empty_guidance().contains("WSL2"));
-    assert!(english.clients_partial_guidance().contains("WSL2"));
+    let empty = english.clients_empty_guidance();
+    assert!(empty.contains("WSL2 registrations"));
+    assert!(empty.contains("distribution interiors"));
+    assert!(
+        !empty.to_lowercase().contains("full list")
+            && !empty.to_lowercase().contains("full registry"),
+        "the expanded list is not promised to be complete: {empty}"
+    );
+    let partial = english.clients_partial_guidance();
+    assert!(partial.contains("WSL2"));
+    assert!(partial.contains("registration") && partial.contains("interiors"));
+
+    for copy in [chinese, english] {
+        let subtitle = copy.screen_subtitle(Screen::Clients);
+        assert!(
+            !subtitle.contains("完整名单") && !subtitle.contains("full list"),
+            "the client subtitle still promises a full list: {subtitle}"
+        );
+    }
 }
 
 #[test]

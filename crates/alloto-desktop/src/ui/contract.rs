@@ -348,13 +348,14 @@ pub enum NetworkState {
 /// `installed: false` always means "no supported evidence", never a confirmed
 /// absence. Detection reads native application locations, `PATH` command shims
 /// and VS Code family extensions on every platform, plus the Windows uninstall
-/// registry and WSL2 distributions on Windows.
+/// registry and WSL2 registrations on Windows. WSL2 distribution interiors are
+/// not read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InstallDetection {
     /// Every applicable source was read.
     Supported,
     /// At least one source was read, but another could not be. The affected
-    /// clients or WSL2 distributions are omitted instead of being reported as
+    /// clients or WSL2 scopes are omitted instead of being reported as
     /// uninstalled.
     Partial,
     /// This platform has no supported evidence source in this build.

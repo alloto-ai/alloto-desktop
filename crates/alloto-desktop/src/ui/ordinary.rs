@@ -50,26 +50,7 @@ fn current_detection() -> Detection {
     install::detect(platform, &install::NativeHost::new(platform))
 }
 
-/// Whether this run could read every applicable install evidence source.
-///
-/// Detection covers application bundles on macOS, `PATH` command shims and VS
-/// Code family extension directories everywhere, and the Windows uninstall
-/// registry plus WSL2 distributions on Windows. `Partial` means at least one
-/// source was unreadable: affected clients or WSL2 distributions are omitted
-/// from the rows instead of being reported as absent.
-pub fn install_detection() -> InstallDetection {
-    install_detection_for(&current_detection())
-}
-
-fn install_detection_for(detection: &Detection) -> InstallDetection {
-    if detection.complete() {
-        InstallDetection::Supported
-    } else {
-        InstallDetection::Partial
-    }
-}
-
-/// The honest starting report: one row per client with the evidence the
+/// Build the honest starting report: one row per client with the evidence the
 /// read-only detector found. `installed: false` means "no supported evidence",
 /// not a confirmed absence. Native and WSL2 rows are grouped so a client appears
 /// once, with every scope that has evidence.
@@ -79,11 +60,21 @@ pub fn status_report() -> Report {
 
 /// Map one detection result onto the window report.
 ///
+/// Detection covers application bundles on macOS, `PATH` command shims and VS
+/// Code family extension directories everywhere, and the Windows uninstall
+/// registry plus WSL2 registrations on Windows. WSL2 distribution interiors are
+/// deliberately not read (opening a share can start a stopped distribution), so
+/// a registered WSL2 distribution leaves its scope undetermined instead of
+/// claiming absence. `Partial` means at least one source could not be read:
+/// affected clients or WSL2 scopes are omitted from the rows.
+///
 /// A client whose native row was omitted because a source could not be read is
 /// omitted here too rather than shown as uninstalled; [`Report::install_detection`]
-/// is [`InstallDetection::Partial`] instead. WSL rows keep their distribution
-/// scope, so a client installed only inside WSL2 is shown with that scope and no
-/// fabricated native scope.
+/// is [`InstallDetection::Partial`] instead. If a detection result includes WSL
+/// rows, they keep the distribution scope, so a client with only that evidence
+/// is shown with the WSL scope and no fabricated native scope. The current
+/// detector defers distribution interiors, so on Windows a registered WSL2
+/// distribution contributes a partial result rather than rows.
 pub fn status_report_from(detection: Detection) -> Report {
     let mut clients = Vec::with_capacity(alloto_core::CLIENTS.len());
     for spec in alloto_core::CLIENTS {
@@ -128,7 +119,11 @@ pub fn status_report_from(detection: Detection) -> Report {
         outcomes: Vec::new(),
         backups: Vec::new(),
         issue: None,
-        install_detection: install_detection_for(&detection),
+        install_detection: if detection.complete() {
+            InstallDetection::Supported
+        } else {
+            InstallDetection::Partial
+        },
     }
 }
 
@@ -212,6 +207,9 @@ mod tests {
 
     #[test]
     fn ordinary_status_maps_native_and_wsl_rows_once_per_client() {
+        // The current detector defers WSL2 interiors, but a detection result may
+        // later carry per-distribution rows; map them without duplicating the
+        // client or inventing a native scope.
         let mut rows = native_rows(&["claude-code", "codex"]);
         rows.push(ClientInstall {
             client_id: "claude-code".to_owned(),
@@ -289,6 +287,32 @@ mod tests {
                 .iter()
                 .all(|status| status.client.as_str() != "cursor"),
             "an unreadable source must not turn into an uninstalled row"
+        );
+    }
+
+    #[test]
+    fn wsl_registration_only_is_partial_and_adds_no_wsl_scope() {
+        let report = status_report_from(Detection {
+            rows: native_rows(&["claude-code"]),
+            issues: vec![InstallIssue::new(
+                install::ErrorCode::Unavailable,
+                "WSL2 distribution Ubuntu could not be read (unavailable); its rows are omitted.",
+            )],
+        });
+
+        assert_eq!(report.install_detection, InstallDetection::Partial);
+        assert!(
+            report
+                .clients
+                .iter()
+                .all(|status| { status.scopes.iter().all(|scope| scope.is_native()) })
+        );
+        assert!(
+            report.clients.iter().all(|status| !status
+                .scopes
+                .iter()
+                .any(|scope| matches!(scope, Scope::Wsl { .. }))),
+            "a registration-only result must not claim a distribution interior was read"
         );
     }
 

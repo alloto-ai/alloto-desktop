@@ -239,7 +239,7 @@ impl Copy {
                 "Get an API key; Alloto then configures the coding tools on this computer.",
             ),
             Screen::Clients => self.text(
-                "只显示检测到安装证据的客户端；其余收成一行，展开后可以看到完整名单。",
+                "只显示检测到安装证据的客户端；其余收成一行，展开后可以查看。",
                 "Only clients with install evidence are shown; the rest collapse into one row you can expand.",
             ),
             Screen::Results => self.text(
@@ -455,8 +455,8 @@ impl Copy {
 
     pub fn clients_empty_guidance(self) -> &'static str {
         self.text(
-            "这个版本会读取本机支持的安装证据：应用位置、PATH 命令、VS Code 扩展目录、Windows 卸载注册表和 WSL2 发行版；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看完整名单。",
-            "This build reads supported install evidence on this machine: application locations, PATH commands, VS Code extension directories, the Windows uninstall registry, and WSL2 distributions. No evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see the full registry.",
+            "这个版本按系统读取安装证据：macOS 的应用位置、Windows 卸载注册表和 WSL2 注册状态，以及 PATH 命令和 VS Code 扩展目录。WSL2 只确认发行版注册，不读取发行版内部；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看其余客户端。",
+            "This build reads evidence per system: macOS application locations, the Windows uninstall registry and WSL2 registrations, plus PATH commands and VS Code extension directories. WSL2 registrations are checked, but distribution interiors are not read; no evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see the other clients.",
         )
     }
 
@@ -485,8 +485,8 @@ impl Copy {
 
     pub fn clients_partial_guidance(self) -> &'static str {
         self.text(
-            "读取失败的客户端或 WSL2 发行版没有列在下面；这不代表没有安装。",
-            "Clients or WSL2 distributions whose evidence could not be read are omitted below; this does not mean they are missing.",
+            "读取失败的客户端没有列在下面；WSL2 发行版只确认注册，不读取内部，因此也不会列出。这不代表没有安装。",
+            "Clients whose evidence could not be read are omitted below. WSL2 distributions are checked only for registration, not their interiors, so they are not listed either. This does not mean they are missing.",
         )
     }
 
