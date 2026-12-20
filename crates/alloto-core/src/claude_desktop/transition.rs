@@ -9,17 +9,20 @@
 //!
 //! 1. reopen the active target;
 //! 2. plan the edit with the pure byte-preserving editor;
-//! 3. for a real replacement only, persist a field-only undo receipt bound to
-//!    the target's identity, incarnation, owner, and committed key/account
-//!    revisions, then compare-and-swap the whole document;
-//! 4. map a rejected or uncertain commit to a distinct error and leave the
-//!    persisted receipt in place.
+//! 3. for a real replacement only, stage a distinguishable field-only undo
+//!    receipt bound to the target's identity, incarnation, owner, and committed
+//!    key/account revisions, then compare-and-swap the whole document. Staging
+//!    appends: a second attempt never replaces an earlier usable undo;
+//! 4. report a rejected commit without writing and return an opaque recovery
+//!    handle for an uncertain commit. Both outcomes leave every staged receipt
+//!    in place.
 //!
 //! Restore reopens both the target and the persisted receipt, proves the
 //! binding, and replaces only the owned field if it still contains the exact
 //! bytes this transaction wrote. Unrelated later edits are preserved by the
 //! byte-preserving editor. A changed field or target aborts without a write and
-//! leaves the undo receipt for inspection.
+//! leaves the undo receipt for inspection. [`recover`] resolves an uncertain
+//! apply to either the landed undo or the prior undo of a not-landed attempt.
 
 use super::json::{self, FieldSnapshot};
 use super::{EditOutcome, Error, ErrorCode, plan_edit};
@@ -57,6 +60,9 @@ pub(crate) struct Target {
 /// The private, field-only undo receipt.
 ///
 /// It carries the previous field bytes or absence and the exact bytes written.
+/// Receipts are staged by target and written value, so a second attempt never
+/// replaces an earlier usable undo before the attempt is resolved.
+///
 /// It deliberately has no `Debug` or `Display` implementation: the only raw
 /// bytes it can contain are the owned `inferenceModels` value, never a whole
 /// profile and never the opaque profile key.
@@ -85,15 +91,23 @@ pub(crate) enum ApplyOutcome {
     NoChange,
     /// The document was replaced and this receipt can restore the field.
     Applied(Receipt),
+    /// The compare-and-swap found a different target or original document.
+    /// Nothing was written, and any earlier undo receipt is untouched.
+    Rejected,
+    /// The compare-and-swap may have written. This opaque handle can recover
+    /// both the landed and not-landed outcomes without exposing profile bytes.
+    Uncertain(Recovery),
 }
 
 impl ApplyOutcome {
-    /// Whether this outcome persisted an undo receipt.
+    /// Whether this outcome staged a new undo receipt. A rejected attempt has
+    /// staged a receipt too, even though the live target still needs its
+    /// earlier undo.
     pub(crate) fn should_backup(&self) -> bool {
-        matches!(self, Self::Applied(_))
+        !matches!(self, Self::NoChange)
     }
 
-    /// Whether this outcome replaced the profile.
+    /// Whether this outcome is known to have replaced the profile.
     pub(crate) fn should_write(&self) -> bool {
         matches!(self, Self::Applied(_))
     }
@@ -102,6 +116,37 @@ impl ApplyOutcome {
     pub(crate) fn should_restart(&self) -> bool {
         matches!(self, Self::Applied(_))
     }
+}
+
+/// An opaque handle for an apply whose commit could not be proven.
+///
+/// It carries the exact target binding and the attempted field states, never a
+/// whole profile or the opaque key. Pass it to [`recover`] to find which undo
+/// receipt applies to the live target.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct Recovery {
+    binding: TargetBinding,
+    previous: FieldSnapshot,
+    written: Vec<u8>,
+}
+
+impl Recovery {
+    fn from_receipt(receipt: &Receipt) -> Self {
+        Self {
+            binding: receipt.binding.clone(),
+            previous: receipt.previous.clone(),
+            written: receipt.written.clone(),
+        }
+    }
+}
+
+/// Which staged undo receipt applies after an uncertain apply.
+pub(crate) enum RecoveryOutcome {
+    /// The attempted write landed. This receipt restores the field it wrote.
+    Applied(Receipt),
+    /// The attempted write did not land. `Some` is the prior usable undo, if
+    /// one exists; the live field is unchanged.
+    NotApplied(Option<Receipt>),
 }
 
 /// What a restore did without carrying any profile bytes.
@@ -141,26 +186,40 @@ pub(crate) trait TransactionStore {
     /// Reopen the active target and return its binding with its exact bytes.
     fn read_target(&mut self) -> Result<Target, Error>;
 
-    /// Durably persist the field-only undo receipt before any replacement.
-    fn persist_backup(&mut self, receipt: &Receipt) -> Result<(), Error>;
+    /// Durably stage the field-only undo receipt before any replacement.
+    ///
+    /// Staging must append rather than replace an earlier receipt for the same
+    /// binding. A rejected or uncertain attempt must leave every earlier usable
+    /// receipt intact.
+    fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error>;
 
-    /// Reopen the persisted undo receipt for this exact target binding.
-    fn read_backup(&mut self, binding: &TargetBinding) -> Result<Receipt, Error>;
+    /// Typed lookup for a receipt bound to this exact target binding and
+    /// written field value.
+    ///
+    /// If more than one attempt wrote the same value, the latest staged receipt
+    /// is returned. The lookup must not return a receipt for a different
+    /// identity, incarnation, owner, or revision.
+    fn lookup_backup(
+        &mut self,
+        binding: &TargetBinding,
+        written: &[u8],
+    ) -> Result<Option<Receipt>, Error>;
 
     /// Atomically compare the target binding and the exact original document
     /// bytes with `expected`, then replace the document with `new_bytes`.
     ///
     /// `Rejected` means nothing was written. `Uncertain` means the write may
-    /// have happened and the caller must keep the undo receipt.
+    /// have happened and the caller must keep every staged undo receipt.
     fn compare_and_swap(&mut self, expected: &Target, new_bytes: &[u8]) -> Commit;
 }
 
 /// Plan and apply one catalog edit through the injected boundary.
 ///
-/// A no-op returns before any backup or write. A real replacement persists the
+/// A no-op returns before any staging or write. A real replacement stages the
 /// field-only receipt first and only then conditionally replaces the document.
-/// A rejected or uncertain commit is a distinct error; in both cases the
-/// persisted receipt is left in place.
+/// The receipt is appended, so an earlier usable undo survives a rejected or
+/// uncertain attempt. An uncertain commit returns an opaque [`Recovery`]
+/// handle instead of a fixed error.
 ///
 /// The caller must supply a catalog fetched for the key/account revision in
 /// the target binding. This pure slice cannot re-derive that binding without
@@ -185,12 +244,57 @@ pub(crate) fn apply<S: TransactionStore + ?Sized>(
         previous,
         written: new_value,
     };
-    store.persist_backup(&receipt)?;
+    store.stage_backup(&receipt)?;
     match store.compare_and_swap(&target, &bytes) {
         Commit::Committed => Ok(ApplyOutcome::Applied(receipt)),
-        Commit::Rejected => Err(Error::new(ErrorCode::CommitRejected)),
-        Commit::Uncertain => Err(Error::new(ErrorCode::CommitUncertain)),
+        Commit::Rejected => Ok(ApplyOutcome::Rejected),
+        Commit::Uncertain => Ok(ApplyOutcome::Uncertain(Recovery::from_receipt(&receipt))),
     }
+}
+
+/// Reopen an uncertain apply and report which staged undo receipt applies.
+///
+/// The recovery handle binds the exact target/revision and both attempted field
+/// states. If the write landed, [`RecoveryOutcome::Applied`] carries the undo
+/// for the new value. If it did not land, [`RecoveryOutcome::NotApplied`]
+/// carries the prior usable undo when one exists. Any other live field is a
+/// stale field and aborts without a write.
+pub(crate) fn recover<S: TransactionStore + ?Sized>(
+    _lease: &BackendLease,
+    store: &mut S,
+    recovery: &Recovery,
+) -> Result<RecoveryOutcome, Error> {
+    let target = store.read_target()?;
+    if target.binding != recovery.binding {
+        return Err(Error::new(ErrorCode::StaleTarget));
+    }
+    let current = owned_field(&target.bytes)?;
+    if current.present && current.bytes == recovery.written {
+        let receipt = store
+            .lookup_backup(&target.binding, &recovery.written)?
+            .ok_or_else(|| Error::new(ErrorCode::StaleBackup))?;
+        if receipt.binding != recovery.binding
+            || receipt.previous != recovery.previous
+            || receipt.written != recovery.written
+        {
+            return Err(Error::new(ErrorCode::StaleBackup));
+        }
+        return Ok(RecoveryOutcome::Applied(receipt));
+    }
+    if current == recovery.previous {
+        let prior = if recovery.previous.present {
+            store.lookup_backup(&target.binding, &recovery.previous.bytes)?
+        } else {
+            None
+        };
+        if let Some(receipt) = &prior
+            && (receipt.binding != target.binding || receipt.written != recovery.previous.bytes)
+        {
+            return Err(Error::new(ErrorCode::StaleBackup));
+        }
+        return Ok(RecoveryOutcome::NotApplied(prior));
+    }
+    Err(Error::new(ErrorCode::StaleField))
 }
 
 /// Reopen the target and its persisted receipt, then conditionally restore only
@@ -210,7 +314,9 @@ pub(crate) fn restore<S: TransactionStore + ?Sized>(
     if target.binding != receipt.binding {
         return Err(Error::new(ErrorCode::StaleTarget));
     }
-    let persisted = store.read_backup(&target.binding)?;
+    let persisted = store
+        .lookup_backup(&target.binding, &receipt.written)?
+        .ok_or_else(|| Error::new(ErrorCode::StaleBackup))?;
     if persisted.binding != receipt.binding
         || persisted.previous != receipt.previous
         || persisted.written != receipt.written
@@ -228,6 +334,22 @@ pub(crate) fn restore<S: TransactionStore + ?Sized>(
             Commit::Uncertain => Err(Error::new(ErrorCode::CommitUncertain)),
         },
     }
+}
+
+/// Read only the owned field's exact raw value, or its absence.
+fn owned_field(bytes: &[u8]) -> Result<FieldSnapshot, Error> {
+    let parsed = json::parse_object(bytes)?;
+    let field = match parsed
+        .members
+        .iter()
+        .find(|member| member.key == json::INFERENCE_MODELS)
+    {
+        Some(member) => {
+            FieldSnapshot::present(bytes[member.value_start..member.value_end].to_vec())
+        }
+        None => FieldSnapshot::absent(),
+    };
+    Ok(field)
 }
 
 #[cfg(test)]
@@ -265,7 +387,14 @@ mod tests {
     fn applied(outcome: ApplyOutcome) -> Receipt {
         match outcome {
             ApplyOutcome::Applied(receipt) => receipt,
-            ApplyOutcome::NoChange => panic!("expected an applied transaction"),
+            _ => panic!("expected an applied transaction"),
+        }
+    }
+
+    fn uncertain(outcome: ApplyOutcome) -> Recovery {
+        match outcome {
+            ApplyOutcome::Uncertain(recovery) => recovery,
+            _ => panic!("expected an uncertain transaction"),
         }
     }
 
@@ -280,6 +409,22 @@ mod tests {
         }
     }
 
+    fn recover_error(result: Result<RecoveryOutcome, Error>) -> Error {
+        match result {
+            Ok(_) => panic!("expected a recovery error"),
+            Err(error) => error,
+        }
+    }
+
+    fn second_apply_uncertain(landed: bool) -> (MemoryStore, Receipt, Recovery) {
+        let mut store = MemoryStore::new(br#"{"inferenceModels":["old"],"keep":1}"#);
+        let first = apply_ok(&mut store, &["claude-b"]);
+        store.commit = Commit::Uncertain;
+        store.apply_on_uncertain = landed;
+        let recovery = uncertain(apply(&lease(), &mut store, &catalog(&["claude-c"])).unwrap());
+        (store, first, recovery)
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Race {
         None,
@@ -289,14 +434,15 @@ mod tests {
 
     struct MemoryStore {
         target: Target,
-        backup: Option<Receipt>,
+        backups: Vec<Receipt>,
         sequence: Vec<&'static str>,
-        persist_calls: usize,
+        stage_calls: usize,
         cas_calls: usize,
         race: Race,
         commit: Commit,
+        apply_on_uncertain: bool,
         fail_read: bool,
-        fail_persist: bool,
+        fail_stage: bool,
     }
 
     impl MemoryStore {
@@ -306,14 +452,15 @@ mod tests {
                     binding: binding(),
                     bytes: bytes.to_vec(),
                 },
-                backup: None,
+                backups: Vec::new(),
                 sequence: Vec::new(),
-                persist_calls: 0,
+                stage_calls: 0,
                 cas_calls: 0,
                 race: Race::None,
                 commit: Commit::Committed,
+                apply_on_uncertain: false,
                 fail_read: false,
-                fail_persist: false,
+                fail_stage: false,
             }
         }
     }
@@ -327,23 +474,28 @@ mod tests {
             Ok(self.target.clone())
         }
 
-        fn persist_backup(&mut self, receipt: &Receipt) -> Result<(), Error> {
-            self.sequence.push("persist_backup");
-            self.persist_calls += 1;
-            if self.fail_persist {
+        fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error> {
+            self.sequence.push("stage_backup");
+            self.stage_calls += 1;
+            if self.fail_stage {
                 return Err(Error::new(ErrorCode::StorageUnavailable));
             }
-            self.backup = Some(receipt.clone());
+            self.backups.push(receipt.clone());
             Ok(())
         }
 
-        fn read_backup(&mut self, binding: &TargetBinding) -> Result<Receipt, Error> {
-            self.sequence.push("read_backup");
-            match &self.backup {
-                Some(receipt) if &receipt.binding == binding => Ok(receipt.clone()),
-                Some(_) => Err(Error::new(ErrorCode::StaleBackup)),
-                None => Err(Error::new(ErrorCode::StorageUnavailable)),
-            }
+        fn lookup_backup(
+            &mut self,
+            binding: &TargetBinding,
+            written: &[u8],
+        ) -> Result<Option<Receipt>, Error> {
+            self.sequence.push("lookup_backup");
+            Ok(self
+                .backups
+                .iter()
+                .rev()
+                .find(|receipt| &receipt.binding == binding && receipt.written == written)
+                .cloned())
         }
 
         fn compare_and_swap(&mut self, expected: &Target, new_bytes: &[u8]) -> Commit {
@@ -355,8 +507,18 @@ mod tests {
                 Race::None => {}
             }
             self.race = Race::None;
-            if self.commit == Commit::Uncertain {
-                return Commit::Uncertain;
+            match self.commit {
+                Commit::Committed => {}
+                Commit::Rejected => return Commit::Rejected,
+                Commit::Uncertain => {
+                    if self.apply_on_uncertain
+                        && self.target.binding == expected.binding
+                        && self.target.bytes == expected.bytes
+                    {
+                        self.target.bytes = new_bytes.to_vec();
+                    }
+                    return Commit::Uncertain;
+                }
             }
             if self.target.binding != expected.binding || self.target.bytes != expected.bytes {
                 return Commit::Rejected;
@@ -385,9 +547,9 @@ mod tests {
             assert!(!outcome.should_write());
             assert!(!outcome.should_restart());
             assert_eq!(store.sequence, ["read_target"]);
-            assert_eq!(store.persist_calls, 0);
+            assert_eq!(store.stage_calls, 0);
             assert_eq!(store.cas_calls, 0);
-            assert!(store.backup.is_none());
+            assert!(store.backups.is_empty());
             assert!(store.target.bytes == profile);
         }
     }
@@ -398,11 +560,12 @@ mod tests {
         let receipt = apply_ok(&mut store, &["claude-a", "claude-b"]);
         assert_eq!(
             store.sequence,
-            ["read_target", "persist_backup", "compare_and_swap"]
+            ["read_target", "stage_backup", "compare_and_swap"]
         );
-        assert_eq!(store.persist_calls, 1);
+        assert_eq!(store.stage_calls, 1);
         assert_eq!(store.cas_calls, 1);
-        let backup = store.backup.as_ref().expect("backup");
+        assert_eq!(store.backups.len(), 1);
+        let backup = store.backups.first().expect("backup");
         assert!(backup == &receipt);
         assert!(!receipt.previous.present);
         assert!(receipt.previous.bytes.is_empty());
@@ -424,7 +587,8 @@ mod tests {
         assert!(receipt.previous.present);
         assert!(receipt.previous.bytes == br#"[ "old-model" ]"#);
         assert!(receipt.written == br#"["claude-new"]"#);
-        let backup = store.backup.as_ref().expect("backup");
+        assert_eq!(store.backups.len(), 1);
+        let backup = store.backups.first().expect("backup");
         assert!(backup.previous.bytes == br#"[ "old-model" ]"#);
         assert!(receipt.binding == store.target.binding);
         assert!(
@@ -442,23 +606,23 @@ mod tests {
     }
 
     #[test]
-    fn a_read_or_backup_failure_stops_before_any_write() {
+    fn a_read_or_stage_failure_stops_before_any_write() {
         let original = br#"{"inferenceModels":["old"],"keep":1}"#;
 
         let mut store = MemoryStore::new(original);
         store.fail_read = true;
         let error = apply_error(apply(&lease(), &mut store, &catalog(&["claude-new"])));
         assert_eq!(error.code(), ErrorCode::StorageUnavailable);
-        assert_eq!(store.persist_calls, 0);
+        assert_eq!(store.stage_calls, 0);
         assert_eq!(store.cas_calls, 0);
-        assert!(store.backup.is_none());
+        assert!(store.backups.is_empty());
 
         let mut store = MemoryStore::new(original);
-        store.fail_persist = true;
+        store.fail_stage = true;
         let error = apply_error(apply(&lease(), &mut store, &catalog(&["claude-new"])));
         assert_eq!(error.code(), ErrorCode::StorageUnavailable);
         assert_eq!(store.cas_calls, 0);
-        assert!(store.backup.is_none());
+        assert!(store.backups.is_empty());
         assert!(store.target.bytes == original);
     }
 
@@ -468,23 +632,134 @@ mod tests {
             let original = br#"{"inferenceModels":["old"],"keep":1}"#;
             let mut store = MemoryStore::new(original);
             store.race = race;
-            let error = apply_error(apply(&lease(), &mut store, &catalog(&["claude-new"])));
-            assert_eq!(error.code(), ErrorCode::CommitRejected);
-            assert!(store.backup.is_some());
+            let outcome = apply(&lease(), &mut store, &catalog(&["claude-new"])).unwrap();
+            assert!(matches!(outcome, ApplyOutcome::Rejected));
+            assert!(outcome.should_backup());
+            assert!(!outcome.should_write());
+            assert!(!outcome.should_restart());
+            assert_eq!(store.backups.len(), 1);
             assert_eq!(store.cas_calls, 1);
         }
     }
 
     #[test]
-    fn an_uncertain_commit_is_distinct_and_keeps_the_backup() {
-        let original = br#"{"keep":1}"#;
+    fn an_uncertain_first_commit_is_recoverable_and_keeps_the_backup() {
+        let original = br#"{"inferenceModels":["old"],"keep":1}"#;
         let mut store = MemoryStore::new(original);
         store.commit = Commit::Uncertain;
-        let error = apply_error(apply(&lease(), &mut store, &catalog(&["claude-new"])));
-        assert_eq!(error.code(), ErrorCode::CommitUncertain);
-        assert!(error.code() != ErrorCode::CommitRejected);
-        assert!(store.backup.is_some());
+        let outcome = apply(&lease(), &mut store, &catalog(&["claude-new"])).unwrap();
+        assert!(outcome.should_backup());
+        assert!(!outcome.should_write());
+        assert!(!outcome.should_restart());
+        let recovery = uncertain(outcome);
+        assert_eq!(store.backups.len(), 1);
         assert!(store.target.bytes == original);
+        match recover(&lease(), &mut store, &recovery).unwrap() {
+            RecoveryOutcome::NotApplied(None) => {}
+            _ => panic!("first uncertain apply has no prior undo"),
+        }
+    }
+
+    #[test]
+    fn a_second_apply_rejection_keeps_the_prior_undo() {
+        let original = br#"{"inferenceModels":["old"],"keep":1}"#;
+        let mut store = MemoryStore::new(original);
+        let first = apply_ok(&mut store, &["claude-b"]);
+        let b_state = store.target.bytes.clone();
+        store.commit = Commit::Rejected;
+        let outcome = apply(&lease(), &mut store, &catalog(&["claude-c"])).unwrap();
+        assert!(matches!(outcome, ApplyOutcome::Rejected));
+        assert_eq!(store.backups.len(), 2);
+        assert!(store.backups[0] == first);
+        assert!(store.backups[1].previous.bytes == br#"["claude-b"]"#);
+        assert!(store.backups[1].written == br#"["claude-c"]"#);
+        assert!(store.target.bytes == b_state);
+
+        store.commit = Commit::Committed;
+        let outcome = restore(&lease(), &mut store, &first).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(store.target.bytes == original);
+    }
+
+    #[test]
+    fn a_second_apply_stage_failure_keeps_the_prior_undo() {
+        let original = br#"{"inferenceModels":["old"],"keep":1}"#;
+        let mut store = MemoryStore::new(original);
+        let first = apply_ok(&mut store, &["claude-b"]);
+        let b_state = store.target.bytes.clone();
+        store.fail_stage = true;
+        let error = apply_error(apply(&lease(), &mut store, &catalog(&["claude-c"])));
+        assert_eq!(error.code(), ErrorCode::StorageUnavailable);
+        assert_eq!(store.backups.len(), 1);
+        assert!(store.backups[0] == first);
+        assert!(store.target.bytes == b_state);
+
+        store.fail_stage = false;
+        let outcome = restore(&lease(), &mut store, &first).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(store.target.bytes == original);
+    }
+
+    #[test]
+    fn an_uncertain_second_apply_that_did_not_land_recovers_the_prior_undo() {
+        let (mut store, first, recovery) = second_apply_uncertain(false);
+        let b_state = store.target.bytes.clone();
+        assert_eq!(store.backups.len(), 2);
+        assert!(store.backups[0] == first);
+        let cas_before = store.cas_calls;
+        match recover(&lease(), &mut store, &recovery).unwrap() {
+            RecoveryOutcome::NotApplied(Some(receipt)) => assert!(receipt == first),
+            _ => panic!("expected the prior undo"),
+        }
+        assert_eq!(store.cas_calls, cas_before);
+        assert!(store.target.bytes == b_state);
+        assert_eq!(store.backups.len(), 2);
+
+        store.commit = Commit::Committed;
+        let outcome = restore(&lease(), &mut store, &first).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(store.target.bytes == br#"{"inferenceModels":["old"],"keep":1}"#);
+    }
+
+    #[test]
+    fn an_uncertain_second_apply_that_landed_recovers_its_own_undo() {
+        let (mut store, first, recovery) = second_apply_uncertain(true);
+        let c_state = store.target.bytes.clone();
+        assert_eq!(store.backups.len(), 2);
+        let cas_before = store.cas_calls;
+        let second = match recover(&lease(), &mut store, &recovery).unwrap() {
+            RecoveryOutcome::Applied(receipt) => receipt,
+            _ => panic!("expected the landed undo"),
+        };
+        assert_eq!(store.cas_calls, cas_before);
+        assert!(store.target.bytes == c_state);
+        assert!(second.previous.bytes == br#"["claude-b"]"#);
+        assert!(second.written == br#"["claude-c"]"#);
+
+        store.commit = Commit::Committed;
+        let outcome = restore(&lease(), &mut store, &second).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(store.target.bytes == br#"{"inferenceModels":["claude-b"],"keep":1}"#);
+        let outcome = restore(&lease(), &mut store, &first).unwrap();
+        assert_eq!(outcome, RestoreOutcome::Restored);
+        assert!(store.target.bytes == br#"{"inferenceModels":["old"],"keep":1}"#);
+    }
+
+    #[test]
+    fn recovery_aborts_on_a_stale_field_or_target() {
+        let (mut store, _, recovery) = second_apply_uncertain(false);
+        store.target.bytes = br#"{"inferenceModels":["later"],"keep":1}"#.to_vec();
+        let cas_before = store.cas_calls;
+        let error = recover_error(recover(&lease(), &mut store, &recovery));
+        assert_eq!(error.code(), ErrorCode::StaleField);
+        assert_eq!(store.cas_calls, cas_before);
+        assert_eq!(store.backups.len(), 2);
+
+        let (mut store, _, recovery) = second_apply_uncertain(false);
+        store.target.binding.owner.push_str("-other");
+        let error = recover_error(recover(&lease(), &mut store, &recovery));
+        assert_eq!(error.code(), ErrorCode::StaleTarget);
+        assert_eq!(store.backups.len(), 2);
     }
 
     #[test]
@@ -507,7 +782,7 @@ mod tests {
         let outcome = restore(&lease(), &mut store, &receipt).unwrap();
         assert_eq!(outcome, RestoreOutcome::Restored);
         assert!(store.target.bytes == b"{\n  \"keep\": 2,\n  \"inferenceModels\": [ \"old\" ]\n}");
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
         assert_eq!(store.cas_calls, 2);
     }
 
@@ -525,7 +800,7 @@ mod tests {
         let outcome = restore(&lease(), &mut store, &receipt).unwrap();
         assert_eq!(outcome, RestoreOutcome::AlreadyAbsent);
         assert_eq!(store.cas_calls, cas_after_first);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
     }
 
     #[test]
@@ -537,7 +812,7 @@ mod tests {
         let error = restore(&lease(), &mut store, &receipt).unwrap_err();
         assert_eq!(error.code(), ErrorCode::StaleField);
         assert_eq!(store.cas_calls, cas_after_apply);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
         assert!(store.target.bytes == br#"{"inferenceModels":["later"],"keep":1}"#);
     }
 
@@ -558,7 +833,7 @@ mod tests {
             let error = restore(&lease(), &mut store, &receipt).unwrap_err();
             assert_eq!(error.code(), ErrorCode::StaleTarget);
             assert_eq!(store.cas_calls, cas_after_apply);
-            assert!(store.backup.is_some());
+            assert!(!store.backups.is_empty());
         }
     }
 
@@ -567,11 +842,11 @@ mod tests {
         let mut store = MemoryStore::new(br#"{"inferenceModels":["old"]}"#);
         let receipt = apply_ok(&mut store, &["claude-new"]);
         let cas_after_apply = store.cas_calls;
-        store.backup.as_mut().expect("backup").written = br#"["tampered"]"#.to_vec();
+        store.backups[0].previous = FieldSnapshot::absent();
         let error = restore(&lease(), &mut store, &receipt).unwrap_err();
         assert_eq!(error.code(), ErrorCode::StaleBackup);
         assert_eq!(store.cas_calls, cas_after_apply);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
     }
 
     #[test]
@@ -582,14 +857,14 @@ mod tests {
         store.commit = Commit::Uncertain;
         let error = restore(&lease(), &mut store, &receipt).unwrap_err();
         assert_eq!(error.code(), ErrorCode::CommitUncertain);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
         assert!(store.target.bytes != original);
 
         store.commit = Commit::Committed;
         let outcome = restore(&lease(), &mut store, &receipt).unwrap();
         assert_eq!(outcome, RestoreOutcome::Restored);
         assert!(store.target.bytes == original);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
     }
 
     #[test]
@@ -599,7 +874,7 @@ mod tests {
         store.race = Race::Binding;
         let error = restore(&lease(), &mut store, &receipt).unwrap_err();
         assert_eq!(error.code(), ErrorCode::CommitRejected);
-        assert!(store.backup.is_some());
+        assert!(!store.backups.is_empty());
     }
 
     #[test]

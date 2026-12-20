@@ -8,10 +8,10 @@
 //!   `inferenceGatewayApiKey` - untouched;
 //! * a field-only, conflict-aware in-memory restore that keeps later edits;
 //! * integration with the catalog helper's exact ordered-ID plan;
-//! * pure transaction sequencing over one injected storage boundary, with a
-//!   field-only undo receipt and an explicit restart signal. The synthetic
-//!   store and lease are test-only; no production backend exists in this
-//!   slice.
+//! * pure transaction sequencing over one injected storage boundary, with
+//!   append-only field-only undo receipts, an opaque uncertainty recovery
+//!   handle, and an explicit restart signal. The synthetic store and lease are
+//!   test-only; no production backend exists in this slice.
 //!
 //! The catalog helper (`crate::models::plan_inference_models`) owns model
 //! selection. Equivalent existing strings or objects with unknown metadata and
