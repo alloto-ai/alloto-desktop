@@ -1,0 +1,224 @@
+{
+  "schema": 1,
+  "kind": "alloto-desktop-upgrade-matrix",
+  "slice": "V first slice: two distinct builds, synthesized baseline, explicit blocked installed-upgrade cells",
+  "old": {
+    "ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
+    "version": "0.1.0"
+  },
+  "new": {
+    "ref": "HEAD",
+    "version": "0.1.1"
+  },
+  "targets": [
+    {
+      "id": "macos-arm64",
+      "label": "macOS ARM64",
+      "runner": "macos-15",
+      "os": "macOS",
+      "arch": "arm64",
+      "packaging": "macos",
+      "payload_arch": "aarch64"
+    },
+    {
+      "id": "macos-x64",
+      "label": "macOS x64",
+      "runner": "macos-15-intel",
+      "os": "macOS",
+      "arch": "x64",
+      "packaging": "macos",
+      "payload_arch": "x64"
+    },
+    {
+      "id": "windows-x64",
+      "label": "Windows x64",
+      "runner": "windows-2022",
+      "os": "Windows",
+      "arch": "x64",
+      "packaging": "windows",
+      "payload_arch": "x64"
+    },
+    {
+      "id": "windows-arm64",
+      "label": "Windows ARM64",
+      "runner": "windows-11-arm",
+      "os": "Windows",
+      "arch": "arm64",
+      "packaging": "windows",
+      "payload_arch": "arm64"
+    }
+  ],
+  "modes": [
+    {
+      "id": "auto-update-restart",
+      "label": "自动下载并重启 (auto-download+restart)",
+      "requires": ["U", "I", "J"]
+    },
+    {
+      "id": "manual-overlay",
+      "label": "手动覆盖 (manual overlay)",
+      "requires": ["I", "J"]
+    },
+    {
+      "id": "interrupted-recovery",
+      "label": "中断或失败恢复 (interrupted/failed recovery)",
+      "requires": ["U", "I"]
+    },
+    {
+      "id": "post-upgrade-undo",
+      "label": "升级后撤销旧配置 (post-upgrade undo)",
+      "requires": ["#17", "J"]
+    }
+  ],
+  "cells": [
+    {
+      "target": "macos-arm64",
+      "mode": "auto-update-restart",
+      "status": "blocked",
+      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+    },
+    {
+      "target": "macos-arm64",
+      "mode": "manual-overlay",
+      "status": "blocked",
+      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+    },
+    {
+      "target": "macos-arm64",
+      "mode": "interrupted-recovery",
+      "status": "blocked",
+      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+    },
+    {
+      "target": "macos-arm64",
+      "mode": "post-upgrade-undo",
+      "status": "blocked",
+      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+    },
+    {
+      "target": "macos-x64",
+      "mode": "auto-update-restart",
+      "status": "blocked",
+      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+    },
+    {
+      "target": "macos-x64",
+      "mode": "manual-overlay",
+      "status": "blocked",
+      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+    },
+    {
+      "target": "macos-x64",
+      "mode": "interrupted-recovery",
+      "status": "blocked",
+      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+    },
+    {
+      "target": "macos-x64",
+      "mode": "post-upgrade-undo",
+      "status": "blocked",
+      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+    },
+    {
+      "target": "windows-x64",
+      "mode": "auto-update-restart",
+      "status": "blocked",
+      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+    },
+    {
+      "target": "windows-x64",
+      "mode": "manual-overlay",
+      "status": "blocked",
+      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+    },
+    {
+      "target": "windows-x64",
+      "mode": "interrupted-recovery",
+      "status": "blocked",
+      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+    },
+    {
+      "target": "windows-x64",
+      "mode": "post-upgrade-undo",
+      "status": "blocked",
+      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+    },
+    {
+      "target": "windows-arm64",
+      "mode": "auto-update-restart",
+      "status": "blocked",
+      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+    },
+    {
+      "target": "windows-arm64",
+      "mode": "manual-overlay",
+      "status": "blocked",
+      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+    },
+    {
+      "target": "windows-arm64",
+      "mode": "interrupted-recovery",
+      "status": "blocked",
+      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+    },
+    {
+      "target": "windows-arm64",
+      "mode": "post-upgrade-undo",
+      "status": "blocked",
+      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+    }
+  ],
+  "failure_modes": [
+    {
+      "id": "offline",
+      "label": "断网 (offline)",
+      "status": "blocked",
+      "reason": "Blocked: requires U's real transport and I's staging/install; no network fault injection is possible in this harness."
+    },
+    {
+      "id": "http-404",
+      "label": "HTTP 404 / missing artifact",
+      "status": "blocked",
+      "reason": "Blocked: requires a local test update source and U selection; no production update source is used."
+    },
+    {
+      "id": "bad-signature",
+      "label": "signature or manifest rejected",
+      "status": "blocked",
+      "reason": "Blocked: U signature verification is not merged; the HMAC fixture is explicitly not updater Ed25519."
+    },
+    {
+      "id": "corrupt-package",
+      "label": "corrupt package bytes",
+      "status": "blocked",
+      "reason": "Blocked: I replacement/verification is not merged; no package bytes are installed."
+    },
+    {
+      "id": "incompatible-system",
+      "label": "incompatible OS or architecture",
+      "status": "blocked",
+      "reason": "Blocked: I compatibility selection is not merged; the matrix only records target metadata."
+    },
+    {
+      "id": "process-in-use",
+      "label": "old process holds the install path",
+      "status": "blocked",
+      "reason": "Blocked: I replacement/relaunch is not merged; no running app or install path is exercised."
+    },
+    {
+      "id": "first-launch-failure",
+      "label": "new version fails its first launch",
+      "status": "blocked",
+      "reason": "Blocked: I launch confirmation/rollback is not merged; no installed app is launched."
+    }
+  ],
+  "builds": {
+    "status": "pending",
+    "reason": "No hosted two-version build has been recorded in this first slice. The manual desktop-upgrade workflow can build the pinned old version and the checked-out new version without installing them.",
+    "non_claims": [
+      "No package is installed, launched, or upgraded by this slice.",
+      "A build or payload digest is not upgrade evidence.",
+      "Synthetic baseline files are not product preference or client-config formats."
+    ]
+  }
+}

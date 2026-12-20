@@ -1,0 +1,368 @@
+# Manual V first-slice cross-version harness. Not a release workflow.
+#
+# This workflow has two purposes:
+#   * run the offline matrix/harness regressions, and
+#   * on request, build the pinned old version and the checked-out new version
+#     on the four free hosted targets, with distinct injected versions.
+#
+# Guarantees enforced here:
+#   * workflow_dispatch only; no tag, pull_request, push, schedule, or
+#     workflow_run trigger and no untrusted commit/ref/URL input,
+#   * standard free hosted labels only: macos-15, macos-15-intel, windows-2022,
+#     windows-11-arm; no xlarge/paid image and no self-hosted runner,
+#   * permissions: contents: read, no secrets, no environment, no write token,
+#   * the repository clone sets persist-credentials: false and never uses a PR head ref; the
+#     builder additionally rejects pull_request events and head refs,
+#   * no artifact upload, Release, R2/DNS step, signing, notarization, or
+#     publication. Build evidence is printed as names, bytes, and SHA-256 only,
+#   * no package is installed, mounted, launched, or upgraded. Windows NSIS is
+#     never executed. Every installed-upgrade matrix cell stays blocked until
+#     U/I/J (and #17 for undo) land,
+#   * the only writes are below RUNNER_TEMP/workspace and disposable tool/cargo
+#     caches; no real client config, credential, keychain item, or production
+#     update source is read or written.
+#
+# The build job is opt-in because it compiles one unsigned package per
+# target/version job. The platform/version matrix is split with target + side
+# labels so old and new build on separate fresh hosted runners: on Windows the
+# packaging validator reserves %LOCALAPPDATA%\.cargo-packager and refuses a
+# second native run in the same account. This workflow never builds both
+# versions in one account, reuses a cache, or modifies the packaging script.
+# Evidence is paired by the target + side labels; one side alone is not a
+# two-version build. A build digest is not upgrade evidence.
+
+name: desktop-upgrade
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_two_versions:
+        description: Build the pinned old version and the checked-out new version on all four hosted targets (no install/upgrade).
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+concurrency:
+  group: desktop-upgrade-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  harness:
+    name: offline harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Validate the committed run matrix
+        shell: bash
+        run: python3 scripts/upgrade-tests/upgrade_matrix.py validate
+
+      - name: Run offline harness regressions
+        shell: bash
+        run: python3 -m unittest discover -s scripts/upgrade-tests/tests -p 'test_*.py' -v
+
+      - name: Render committed matrix to the job summary
+        shell: bash
+        run: python3 scripts/upgrade-tests/upgrade_matrix.py render --github-summary "$GITHUB_STEP_SUMMARY"
+
+  prepare:
+    name: prepare baseline (${{ matrix.id }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: macos-arm64
+            os: macos-15
+          - id: macos-x64
+            os: macos-15-intel
+          - id: windows-x64
+            os: windows-2022
+          - id: windows-arm64
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Prepare synthesized baseline and build plan (Unix)
+        id: prepare-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          UPGRADE_TARGET: ${{ matrix.id }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/alloto-upgrade-v-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UPGRADE_TARGET"
+          python3 scripts/upgrade-tests/upgrade_matrix.py prepare \
+            --root "$root" \
+            --target "$UPGRADE_TARGET" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare synthesized baseline and build plan (Windows)
+        id: prepare-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UPGRADE_TARGET: ${{ matrix.id }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "alloto-upgrade-v-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:UPGRADE_TARGET"
+          python scripts/upgrade-tests/upgrade_matrix.py prepare `
+            --root "$root" `
+            --target "$env:UPGRADE_TARGET" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) { throw 'upgrade baseline preparation failed' }
+
+      - name: Record the preparation outcome (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare-unix.outcome }}
+        run: |
+          {
+            echo ""
+            if [ "$PREPARE_OUTCOME" = "success" ]; then
+              echo "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only."
+            else
+              echo "Preparation did not complete: no synthesized baseline or witness is claimed as written."
+            fi
+            echo "No package was installed, launched, or upgraded and no real client config was read."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the preparation outcome (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare-windows.outcome }}
+        run: |
+          $lines = @("")
+          if ($env:PREPARE_OUTCOME -eq 'success') {
+            $lines += "Installed upgrade cells remain blocked: this job wrote synthesized baseline/witness files only."
+          } else {
+            $lines += "Preparation did not complete: no synthesized baseline or witness is claimed as written."
+          }
+          $lines += "No package was installed, launched, or upgraded and no real client config was read."
+          $lines += ""
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+  build:
+    name: build (${{ matrix.target }} ${{ matrix.side }})
+    if: ${{ inputs.build_two_versions }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            side: old
+            os: macos-15
+          - target: macos-arm64
+            side: new
+            os: macos-15
+          - target: macos-x64
+            side: old
+            os: macos-15-intel
+          - target: macos-x64
+            side: new
+            os: macos-15-intel
+          - target: windows-x64
+            side: old
+            os: windows-2022
+          - target: windows-x64
+            side: new
+            os: windows-2022
+          - target: windows-arm64
+            side: old
+            os: windows-11-arm
+          - target: windows-arm64
+            side: new
+            os: windows-11-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      UPGRADE_TARGET: ${{ matrix.target }}
+      UPGRADE_SIDE: ${{ matrix.side }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The pinned old commit is an ancestor; full history makes it present
+          # without accepting a dispatch-supplied ref.
+          fetch-depth: 0
+
+      - name: Read pinned Rust toolchain (Unix)
+        id: rust-toolchain-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Read pinned Rust toolchain (Windows)
+        id: rust-toolchain-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (Unix)
+        if: runner.os != 'Windows'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain-unix.outputs.channel }}
+
+      - name: Setup Rust (Windows, native rustup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain-windows.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned cargo-packager (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          cargo install cargo-packager --version '=0.11.8' --locked
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Install pinned cargo-packager (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install cargo-packager --version '=0.11.8' --locked
+          if ($LASTEXITCODE -ne 0) { throw 'cargo install cargo-packager failed' }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Join-Path $env:CARGO_HOME 'bin')
+
+      - name: Build one side of the pair (Unix)
+        id: build-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/alloto-upgrade-v-build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$UPGRADE_TARGET-$UPGRADE_SIDE"
+          python3 scripts/upgrade-tests/build_two_versions.py \
+            --target "$UPGRADE_TARGET" \
+            --side "$UPGRADE_SIDE" \
+            --root "$root" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Build one side of the pair (Windows)
+        id: build-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "alloto-upgrade-v-build-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-$env:UPGRADE_TARGET-$env:UPGRADE_SIDE"
+          python scripts/upgrade-tests/build_two_versions.py `
+            --target "$env:UPGRADE_TARGET" `
+            --side "$env:UPGRADE_SIDE" `
+            --root "$root" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) { throw 'two-version build failed' }
+
+      - name: Record the build outcome (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build-unix.outcome }}
+        run: |
+          {
+            echo ""
+            if [ "$BUILD_OUTCOME" = "success" ]; then
+              echo "Built one unsigned payload for $UPGRADE_TARGET ($UPGRADE_SIDE) on this fresh runner only."
+              echo "The sibling side runs in a separate fresh hosted job; pairing is by target + side labels."
+            else
+              echo "Build did not complete for $UPGRADE_TARGET ($UPGRADE_SIDE); no payload is claimed as built."
+            fi
+            echo "Nothing was installed, mounted, launched, or upgraded; a payload digest is build evidence, not upgrade evidence."
+            echo "Installed-upgrade cells stay blocked."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the build outcome (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          BUILD_OUTCOME: ${{ steps.build-windows.outcome }}
+        run: |
+          $lines = @("")
+          if ($env:BUILD_OUTCOME -eq 'success') {
+            $lines += "Built one unsigned payload for $env:UPGRADE_TARGET ($env:UPGRADE_SIDE) on this fresh runner only."
+            $lines += "The sibling side runs in a separate fresh hosted job; pairing is by target + side labels."
+          } else {
+            $lines += "Build did not complete for $env:UPGRADE_TARGET ($env:UPGRADE_SIDE); no payload is claimed as built."
+          }
+          $lines += "Nothing was installed, mounted, launched, or upgraded; a payload digest is build evidence, not upgrade evidence."
+          $lines += "Installed-upgrade cells stay blocked."
+          $lines += ""
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
