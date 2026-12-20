@@ -102,11 +102,11 @@ reviewed exact-SHA ledger first. There is no URL, path, flag, environment, or
 automatic-expansion input.
 
 The module does not prepare a fixture, freeze files, fetch, build, or use a
-cache, and its CLI only refuses with exit `2`. Real fetched-cache and build
-verification will be integrated separately once a proven runner exists. The
-full 659-package closure (638 registry, 18 Git, 3 workspace), hosted toolchain
-provenance, network isolation, process cleanup, and cancellation remain
-unproved. Synthetic coverage:
+cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
+below exercises the fixture-scale download/vendor/offline boundary; it does not
+prove the full closure. The full 659-package closure (638 registry, 18 Git, 3
+workspace), hosted toolchain provenance, network isolation, process cleanup,
+and cancellation remain unproved. Synthetic coverage:
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
@@ -161,6 +161,80 @@ tests and actionlint on a host:
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_toolchain_preflight.py' -v
 actionlint .github/workflows/d1-toolchain-preflight.yml
+```
+
+## Dependency trial — Round 4 A2
+
+Workflow: `.github/workflows/d1-dependency-trial.yml`
+Check: `dependency-trial`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
+does not use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, process-tree
+cleanup, cancellation, publish, deploy, or any client/user configuration. It
+reuses the reviewed `#40` toolchain module and `#42` inventory module only after
+their exact pinned SHA-256 bytes have been checked; the same check runs before
+ordinary tests or any import/execution of those modules. It records the `#42`
+pinned Alloto dependency inventory as the baseline handoff without building or
+running Alloto.
+
+The fixture is the reviewed `#36` draft fixture (`a289f9a`): one crates.io
+package (`cfg-if` 1.0.0, checksum
+`baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd`) and one
+local Git package. The fixture source hashes, registry checksum, manifest/lock
+and deterministic Git commit `df71bbd10f27845f2e9547c8ef90b61da22e8257` (tree
+`91cf1d3f4d0d4a63a01bdfada3c873d72ac95510`) are independently checked before
+use. The reviewed `.cargo/config.toml` fixes the crates.io sparse protocol and
+disables Git CLI fetching; the only Git URL is the private local `file://`
+fixture.
+
+The script materializes the reviewed `Cargo.toml`, `Cargo.lock`,
+`.cargo/config.toml` and local Git repository in a private `0700` scratch tree
+from pinned bytes, freezes files to `0444` and directories to `0555`, and takes
+a snapshot that records content, mode, owner, device and inode before any
+network step. The trial-local downloader allows only the two exact `#40`
+`https://static.rust-lang.org/` URLs and
+`https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate`. It rejects all
+redirects before following them and verifies the pinned SHA-256 of each
+response. This is an application-level rule, not OS per-host egress control.
+
+The script reconstructs a fresh sanitized vendor source from the verified crate
+archive and the verified local Git input, writes Cargo's
+`.cargo-checksum.json` entries, authenticates the vendor tree, and freezes it
+read-only. A sanitized read-only `CARGO_HOME/config.toml` maps `crates-io` and
+the exact local Git source to that vendor directory. Both build profiles deny
+data reads of ambient `.cargo/config` and `.cargo/config.toml`, with an exact
+exception for that build's frozen, hash-checked fixture `.cargo/config.toml`.
+This supplements the preflight config audit. The `CARGO_HOME` contains no
+registry index or cache; the directory source replaces `crates-io` entirely.
+The frozen source, vendor source, build config and toolchain are re-verified
+immediately before the build, and the separate build target must be empty.
+
+The locked offline build and the fixture binary run under an OS profile that
+denies networking and writes to the source, vendor and build-config roots; only
+the disposable target/home/tmp/logs are writable. A real loopback listener
+tests the ordinary build profile's denial with unsandboxed positive controls
+before and after. The two
+dependency-resolving Cargo invocations use `--locked --offline` under OS
+network denial; the earlier version-only `cargo -V` probe is unsandboxed. The
+negative build retains the Git vendor package but omits `cfg-if`. It must fail
+with Cargo's exact offline diagnostic naming `cfg-if` from the negative
+directory source replacing `crates-io` and the reviewed fixture that requires
+it. The frozen manifest and lock pin `cfg-if` at 1.0.0; Cargo's diagnostic
+does not print the version. The report goes directly to the job log; no report
+file is written.
+
+This trial proves only the two-package fixture boundary. The full 659-package
+Alloto closure, the `#31` gate, the `#36` candidate runner, process-tree
+cleanup, cancellation, accounts, and hosted candidate execution remain
+unproved and need separate reviewed work. The workflow is not dispatched by
+this branch; it must be merged and manually dispatched from `main`. Run only
+the benign synthetic tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_trial.py' -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-dependency-trial.yml
 ```
 
 ## Verification

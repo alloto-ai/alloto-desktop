@@ -1,0 +1,12 @@
+# Reviewed Cargo configuration for the trusted dependency trial.
+#
+# The crates.io source is fixed to the sparse protocol (the canonical
+# crates.io source); the local Git fixture is fetched with Cargo's library,
+# not an ambient Git configuration or credential helper.  The reviewed lock
+# carries the exact registry package and checksum.
+[registries.crates-io]
+protocol = "sparse"
+
+[net]
+git-fetch-with-cli = false
+retry = 1
