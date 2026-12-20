@@ -91,6 +91,27 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
+## Trusted dependency ledger — inert
+
+`d1_dependency_inputs.py` is the #36 A2 dependency-only work package. It
+derives package identities, checksums, and Git commits only from the exact
+reviewed `5c2d40d` `Cargo.lock` (`REVIEWED_LOCK_SHA256`). Its scoped origins are
+the crates.io index, the exact `zed-industries/gpui` revision, and the three
+workspace packages. A different lock is rejected: any delta needs a separately
+reviewed exact-SHA ledger first. There is no URL, path, flag, environment, or
+automatic-expansion input.
+
+The module does not prepare a fixture, freeze files, fetch, build, or use a
+cache, and its CLI only refuses with exit `2`. Real fetched-cache and build
+verification will be integrated separately once a proven runner exists. The
+full 659-package closure (638 registry, 18 Git, 3 workspace), hosted toolchain
+provenance, network isolation, process cleanup, and cancellation remain
+unproved. Synthetic coverage:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+```
+
 ## Toolchain preflight — Round 4 A first slice
 
 Workflow: `.github/workflows/d1-toolchain-preflight.yml`
