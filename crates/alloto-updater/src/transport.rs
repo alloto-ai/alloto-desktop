@@ -733,8 +733,11 @@ where
 /// A `None` result means no compatible release is newer than the installed
 /// version. The accepted catalog is still recorded, exactly as in the download
 /// path, so replay protection advances even when only availability is checked.
-/// A state load or write failure aborts the check with [`CheckError::State`]
-/// and leaves the previous record unchanged.
+/// A state load or write failure aborts the check with [`CheckError::State`].
+/// A failed write is reported, never treated as success, but it does not
+/// guarantee the previous record is unchanged: when the directory sync fails
+/// after the atomic replace, the just-written record can already be visible
+/// with uncertain durability.
 ///
 /// This function never requests an artifact, installs anything, or activates a
 /// release. The record is independent of the installed application version, so

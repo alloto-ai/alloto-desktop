@@ -92,9 +92,11 @@ workspace. It never installs or activates a release.
 - A persisted check-only entry point, `check_update_persisted`, uses the same
   catalog verification, replay check, platform/version compatibility, and
   durable acceptance, then returns the selected plan without requesting an
-  artifact. It reports `None` when the installed version is current and leaves
-  the previous record unchanged on failure. The download path calls it before
-  fetching anything.
+  artifact. It reports `None` when the installed version is current. A write
+  failure is reported, never treated as success, but it does not promise the
+  previous record is unchanged: if the directory sync fails after the atomic
+  replace, the just-written record can already be visible with uncertain
+  durability. The download path calls it before fetching anything.
   The store keeps the highest accepted generation plus the authenticated
   payload SHA-256 (the manifest identity), serializes writers with an exclusive
   advisory file lock, and replaces the record atomically (owner-only on Unix).
