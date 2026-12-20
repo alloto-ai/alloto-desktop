@@ -1,0 +1,54 @@
+# Round 4 A first slice: pinned hosted Rust toolchain preflight only.
+#
+# Input-free, manual-only, exact public repository/main guard, GitHub-hosted
+# macOS 15, read-only token, pinned trusted checkout.  No candidate, #17,
+# sudo, new accounts, publish/deploy, dependency closure or cleanup suite is
+# used.  The script verifies the official archive from fixed pins, installs it
+# from those reviewed bytes with the official installer, and compiles/runs a
+# dependency-free example under native OS network denial.
+
+name: d1-toolchain-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d1-toolchain-preflight
+  cancel-in-progress: false
+
+jobs:
+  toolchain-preflight:
+    name: toolchain-preflight
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Check out the reviewed main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify pinned toolchain and offline example
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/d1-toolchain-report.json"
+          /usr/bin/python3 -B scripts/tests/d1_toolchain_preflight.py \
+            --report "$report"
+          {
+            echo "### D1 toolchain preflight (first slice)"
+            echo ""
+            echo "- check: toolchain-preflight"
+            echo "- workflow: d1-toolchain-preflight.yml"
+            echo "- archive, components, version, arch, network and example checks: passed"
+            echo ""
+            echo '```json'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

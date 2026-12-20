@@ -91,6 +91,42 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
+## Toolchain preflight — Round 4 A first slice
+
+Workflow: `.github/workflows/d1-toolchain-preflight.yml`
+Check: `toolchain-preflight`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
+uses a read-only token and the pinned trusted checkout action. It does not use a
+candidate, `#17`, `sudo`, new accounts, rustup, a dependency closure, publish,
+deploy, or the inert `#31` gate.
+
+The script downloads the official pinned Rust channel manifest and
+`rust-1.100.1-<host>.tar.xz` archive, verifies their exact hashes, and
+independently checks the channel's version/commit and archive URL/hash plus the
+archive's components and `rustc`/`cargo` bytes. It extracts only the reviewed
+components and installs them with the archive's official `install.sh` into a
+private synthetic temp prefix; no rustup remote or self-update path is used.
+
+Installed `rustc`/`cargo` bytes, release, commit and host are checked. An empty
+`CARGO_HOME` and target are created and a fixed dependency-free example is
+compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
+profile that denies all networking and writes outside the temp tree. A real
+loopback listener first accepts an unsandboxed same-user control, then the same
+connection is denied through the profile. The report records the runner,
+64-character `GITHUB_SHA`, channel/archive hashes, installed hashes, network
+checks, build/run exit codes and the example marker. Prerequisites fail closed.
+
+This slice does not prove the full Alloto dependency closure, process-tree
+cleanup, cancellation, accounts or a candidate. Run only the benign synthetic
+tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_toolchain_preflight.py' -v
+actionlint .github/workflows/d1-toolchain-preflight.yml
+```
+
 ## Verification
 
 Run only the hosted scaffold's synthetic tests on a real host:
