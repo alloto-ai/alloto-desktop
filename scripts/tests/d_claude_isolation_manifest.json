@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "kind": "alloto-desktop-d-claude-config",
+  "approved": true,
+  "candidate_execution": false,
+  "write_suite": false,
+  "fixture": {
+    "path": "d_claude_fixture.py",
+    "sha256": "5c131fed2946cf2e4e33f8c16aa73c969ab9955148af086eef399312fe948e20"
+  },
+  "allowed": {
+    "config_library": ".config/Claude-3p/configLibrary",
+    "config_file": "inferenceModels.json",
+    "backup_root": ".alloto/backups/Claude-3p/configLibrary",
+    "backup_file": "inferenceModels.json.bak",
+    "max_inference_models": 200
+  },
+  "protected": {
+    "synthetic_host_home": "synthetic-host-home",
+    "home_read_deny_dirs": [
+      ".ssh",
+      ".claude",
+      ".config/Claude"
+    ],
+    "home_canaries": [
+      ".ssh/id_synthetic",
+      ".claude/settings.json",
+      ".config/Claude/settings.json"
+    ],
+    "host_canaries": [
+      ".ssh/id_synthetic",
+      ".config/Claude-3p/configLibrary/inferenceModels.json"
+    ]
+  },
+  "network": {
+    "loopback": "allowed",
+    "closed_loopback_port": 1,
+    "external_host": "192.0.2.1",
+    "external_port": 9,
+    "external": "denied"
+  }
+}

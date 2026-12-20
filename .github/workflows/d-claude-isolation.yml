@@ -1,0 +1,51 @@
+# Input-free, main-only trial for the dormant D Claude-3p boundary proof.
+#
+# It runs the reviewed synthetic fixture only. It has no candidate input, no
+# arbitrary command, no real profile path, no package/toolchain download, no
+# sudo, no account provisioning, no D write suite and no external service.
+# The script itself refuses unless this exact GitHub-hosted main context is
+# present. The trial is not a write-suite authorisation and is not dispatched
+# by this branch.
+name: d-claude-isolation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d-claude-isolation-main
+  cancel-in-progress: false
+
+jobs:
+  boundary:
+    name: D Claude-3p synthetic boundary (main only)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'alloto-ai/alloto-desktop'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Check out the reviewed main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify the synthetic test contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/tests \
+            -p 'test_d_claude_isolation.py' -v
+
+      - name: Prove the fixed synthetic boundary
+        shell: bash
+        env:
+          ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"
+        run: |
+          set -euo pipefail
+          python3 -B scripts/tests/d_claude_isolation.py --check-manifest
+          python3 -B scripts/tests/d_claude_isolation.py --prove-boundary
