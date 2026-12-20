@@ -1,0 +1,211 @@
+# Manual, non-release installed-window smoke for the macOS 15 ARM64 runner.
+#
+# This workflow is deliberately separate from desktop-installed-smoke.yml,
+# which keeps the settled D0 probe coverage. It proves two distinguishable
+# installed variants without changing the required merge gate:
+#
+#   1. regular: the ordinary release package, launched with zero arguments and
+#      no endpoint override, inside an OS sandbox that denies all IP network.
+#   2. test-endpoint: an explicit test-only `installed-smoke` package, launched
+#      with zero arguments, allowed to reach only the literal
+#      127.0.0.1:<fixture-port> fixture, driven through synthetic GPUI
+#      PlatformInput hit-testing, and required to show one matching GET, the
+#      rendered fixture model, and its removal after a key change.
+#
+# It is workflow_dispatch only, contents: read, standard hosted macos-15, no
+# secrets, no environment, no write token, no self-hosted or paid runner. It
+# never uploads a screenshot, log, installer, or artifact of any kind, never
+# publishes a release, and never touches a real client configuration, native
+# keychain, native clipboard, or production endpoint.
+#
+# The test-endpoint variant is explicitly labelled as synthetic installed
+# interaction: it proves the installed ordinary window and the UI's own GPUI
+# input routing, not native keyboard/mouse or accessibility injection.
+
+name: desktop-installed-ordinary-smoke
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  # Must match INSTALLED_SMOKE_LOOPBACK_PORT in crates/alloto-desktop/src/ui/ordinary.rs.
+  ALLOTO_INSTALLED_SMOKE_PORT: "47831"
+
+concurrency:
+  group: desktop-installed-ordinary-smoke-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  regular:
+    name: regular installed ordinary window (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-installed-ordinary
+          save-if: false
+
+      - name: Setup Python for the guarded packaging and fixture scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline installed-smoke and fixture tests
+        shell: bash
+        run: |
+          bash scripts/release/tests/test_smoke_installed_macos.sh
+          python3 -B scripts/release/tests/test_loopback_fixture.py
+
+      - name: Install pinned cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Build the guarded regular macOS package
+        shell: bash
+        run: bash scripts/release/package-macos.sh
+
+      - name: Record observed regular updater payload bytes and digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/check-packaging-config.py \
+            --verify-payload macos-arm64 \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Launch the installed regular app with zero arguments
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-ordinary-window.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --mode ordinary \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Regular installed ordinary-window capability record"
+            echo ""
+            echo "- Attempted: DMG install into a throwaway Applications root, zero-argument launch of the installed regular app, exactly-one owned on-screen window proven before and after capture, window-only capture, all IP network denied by the launch sandbox."
+            echo "- Not attempted: any endpoint override, updater activation, two-version upgrade, rollback, signing, notarization, installer/photo/log upload, or publication."
+            echo "- Windows installation/launch remains unproven and is not claimed."
+            echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
+          } >>"$GITHUB_STEP_SUMMARY"
+
+  test-endpoint:
+    name: test-only installed interaction (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-installed-interaction
+          save-if: false
+
+      - name: Setup Python for the guarded packaging and fixture scripts
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline installed-smoke and fixture tests
+        shell: bash
+        run: |
+          bash scripts/release/tests/test_smoke_installed_macos.sh
+          python3 -B scripts/release/tests/test_loopback_fixture.py
+
+      - name: Install pinned cargo-packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      # Explicit test-only switch, not a generic feature override. This build
+      # also produces no updater archive or release artifact.
+      - name: Build the explicit test-only macOS package
+        shell: bash
+        run: bash scripts/release/package-macos.sh --test-only-smoke
+
+      - name: Launch the installed test-only app with zero arguments
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-installed-interaction.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --mode test-endpoint \
+            --fixture-port "$ALLOTO_INSTALLED_SMOKE_PORT" \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Test-only installed interaction capability record"
+            echo ""
+            echo "- Attempted: DMG install into a throwaway Applications root, zero-argument launch of the explicit test-only build, one literal 127.0.0.1:$ALLOTO_INSTALLED_SMOKE_PORT fixture socket, exactly-one owned on-screen window, synthetic GPUI PlatformInput clicks/typing, one matching GET, rendered fixture model, and model removal after a key change."
+            echo "- The launch sandbox denied every IP connection except that exact loopback socket; a reachable control on the next loopback port was denied by the same profile."
+            echo "- Interaction is synthetic installed interaction through GPUI's own hit testing and focus routing. It is **not** native keyboard/mouse or accessibility proof."
+            echo "- Not attempted: native input injection, TCC/accessibility prompts, real client configuration, native keychain, native clipboard, production endpoint access, updater activation, upgrade, rollback, signing, notarization, or any upload/publication."
+            echo "- Windows installation/launch remains unproven and is not claimed."
+            echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
+          } >>"$GITHUB_STEP_SUMMARY"
