@@ -1,0 +1,323 @@
+//! Durable catalog acceptance state.
+//!
+//! The application must persist the highest accepted catalog generation and its
+//! authenticated manifest identity (the SHA-256 of the exact signed payload
+//! bytes). Without it, replay protection cannot work: an older manifest or a
+//! different manifest under the same generation would be accepted again.
+//!
+//! [`CatalogStateStore`] owns that record:
+//!
+//! * writes are serialized with an exclusive advisory file lock, so two
+//!   updater processes cannot interleave a read-modify-write;
+//! * the record is replaced atomically (temporary file, flush, rename) and is
+//!   owner-only on Unix;
+//! * generations are monotonic: an older generation is rejected and the record
+//!   is never lowered, including after the application itself is rolled back to
+//!   an older version;
+//! * an equal generation with the exact same manifest identity is an idempotent
+//!   retry that re-writes the record (re-asserting durability); an equal
+//!   generation with different bytes is a conflict;
+//! * a corrupt record fails closed. It is never treated as a first run and it is
+//!   never overwritten.
+//!
+//! On Unix the replacement and its directory entry are flushed. Storage runs
+//! relative to an open directory handle without following symlinks. Hosts
+//! without this backend (including Windows) return an unsupported I/O error;
+//! they must not treat the catalog as accepted or the state as missing.
+//!
+//! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
+//! decided only by the generation and identity above; this crate makes no
+//! expiry promise.
+//!
+//! The store never fetches, verifies, installs, or activates anything; it only
+//! records the caller's accepted identity.
+
+use std::{
+    ffi::OsStr,
+    fs, io,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde::Deserialize;
+use thiserror::Error;
+
+use crate::{
+    LastAcceptedCatalog, Sha256Digest,
+    fsutil::{self, ScopedDir},
+};
+
+/// Exact schema string of the durable state file.
+pub const STATE_SCHEMA: &str = "alloto-desktop-update-state/v1";
+
+/// Maximum accepted state file size.
+pub const MAX_STATE_BYTES: usize = 4096;
+
+/// How long a writer waits for the state lock before failing closed.
+const LOCK_WAIT: Duration = Duration::from_secs(5);
+
+/// Poll interval while waiting for the state lock.
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// The durable catalog identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CatalogState {
+    generation: u64,
+    payload_sha256: Sha256Digest,
+}
+
+impl CatalogState {
+    pub const fn new(generation: u64, payload_sha256: Sha256Digest) -> Self {
+        Self {
+            generation,
+            payload_sha256,
+        }
+    }
+
+    /// The highest accepted catalog generation.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// SHA-256 of the exact authenticated manifest (payload) bytes.
+    pub const fn payload_sha256(&self) -> Sha256Digest {
+        self.payload_sha256
+    }
+
+    /// Convert to the replay-tracking record used by selection.
+    pub const fn last_accepted(self) -> LastAcceptedCatalog {
+        LastAcceptedCatalog::new(self.generation, self.payload_sha256)
+    }
+}
+
+impl From<LastAcceptedCatalog> for CatalogState {
+    fn from(acceptance: LastAcceptedCatalog) -> Self {
+        Self::new(acceptance.generation, acceptance.payload_sha256)
+    }
+}
+
+impl From<CatalogState> for LastAcceptedCatalog {
+    fn from(state: CatalogState) -> Self {
+        state.last_accepted()
+    }
+}
+
+/// Result of recording a catalog identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordedState {
+    /// A newer generation was written durably.
+    Recorded,
+    /// The same generation and the exact same manifest identity were already
+    /// accepted. The record is written again so the accepted identity is durable
+    /// even if the earlier write was lost or ambiguously durable.
+    AlreadyAccepted,
+}
+
+/// A failure while loading or recording the durable catalog identity.
+#[derive(Debug, Error)]
+pub enum StateError {
+    #[error("update state I/O failed: {0}")]
+    Io(#[source] io::Error),
+
+    #[error("update state is corrupt: {reason}")]
+    Corrupt { reason: &'static str },
+
+    #[error(
+        "update state has generation {current}; refusing to replace it with older generation {attempted}"
+    )]
+    Stale { current: u64, attempted: u64 },
+
+    #[error(
+        "update state generation {generation} was already accepted with a different manifest identity"
+    )]
+    Conflict { generation: u64 },
+
+    #[error("timed out waiting for the update state lock")]
+    Locked,
+
+    #[error("refusing to record catalog generation 0")]
+    InvalidGeneration,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateWire {
+    schema: String,
+    generation: u64,
+    payload_sha256: String,
+}
+
+/// A durable record of the highest accepted catalog identity.
+///
+/// Construct one per application data directory. The file does not exist on a
+/// first run; [`Self::load`] returns `None` until the first accepted catalog is
+/// recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogStateStore {
+    path: PathBuf,
+}
+
+impl CatalogStateStore {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// The state file path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The advisory lock file that serializes writers.
+    pub fn lock_path(&self) -> PathBuf {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state.json");
+        fsutil::parent_directory(&self.path).join(format!(".{name}.lock"))
+    }
+
+    /// Load the accepted identity, or `None` if nothing has been accepted yet.
+    ///
+    /// A present but invalid file is [`StateError::Corrupt`]; missing is the
+    /// only case that means "first run".
+    pub fn load(&self) -> Result<Option<CatalogState>, StateError> {
+        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let name = state_name(&path)?;
+        let directory = match ScopedDir::open(fsutil::parent_directory(&path)) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StateError::Io(error)),
+        };
+        Self::load_in(&directory, name)
+    }
+
+    fn load_in(directory: &ScopedDir, name: &OsStr) -> Result<Option<CatalogState>, StateError> {
+        let file = match directory.open_regular(name, false) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(StateError::Io(error)),
+        };
+        let bytes = fsutil::read_bounded(&file, MAX_STATE_BYTES).map_err(StateError::Io)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(StateError::Corrupt {
+                reason: "exceeds the 4096-byte limit",
+            });
+        }
+
+        let wire: StateWire = serde_json::from_slice(&bytes).map_err(|_| StateError::Corrupt {
+            reason: "is not valid JSON for the update state schema",
+        })?;
+        if wire.schema != STATE_SCHEMA {
+            return Err(StateError::Corrupt {
+                reason: "schema mismatch",
+            });
+        }
+        if wire.generation == 0 {
+            return Err(StateError::Corrupt {
+                reason: "generation is zero",
+            });
+        }
+        let payload_sha256 =
+            Sha256Digest::from_hex(&wire.payload_sha256).map_err(|_| StateError::Corrupt {
+                reason: "manifest identity is not 64 lowercase hexadecimal characters",
+            })?;
+
+        Ok(Some(CatalogState::new(wire.generation, payload_sha256)))
+    }
+
+    /// Durably record an accepted catalog identity.
+    ///
+    /// * a newer generation replaces the record atomically;
+    /// * the same generation with the exact same identity is
+    ///   [`RecordedState::AlreadyAccepted`] **and is written again**, so a lost or
+    ///   ambiguously durable earlier write is re-established instead of trusted;
+    /// * an older generation is [`StateError::Stale`];
+    /// * the same generation with different bytes is [`StateError::Conflict`].
+    ///
+    /// All decisions and the write happen while holding the state lock. A write
+    /// error is returned to the caller even when the previous value is still
+    /// readable; the caller must not treat the identity as accepted.
+    pub fn record(&self, acceptance: LastAcceptedCatalog) -> Result<RecordedState, StateError> {
+        if acceptance.generation == 0 {
+            return Err(StateError::InvalidGeneration);
+        }
+        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let name = state_name(&path)?;
+        let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
+        let lock_path = self.lock_path();
+        let _guard = Self::lock(&directory, state_name(&lock_path)?)?;
+
+        let outcome = match Self::load_in(&directory, name)? {
+            Some(current) => match current.generation.cmp(&acceptance.generation) {
+                std::cmp::Ordering::Greater => {
+                    return Err(StateError::Stale {
+                        current: current.generation,
+                        attempted: acceptance.generation,
+                    });
+                }
+                std::cmp::Ordering::Equal => {
+                    if current.payload_sha256 != acceptance.payload_sha256 {
+                        return Err(StateError::Conflict {
+                            generation: acceptance.generation,
+                        });
+                    }
+                    RecordedState::AlreadyAccepted
+                }
+                std::cmp::Ordering::Less => RecordedState::Recorded,
+            },
+            None => RecordedState::Recorded,
+        };
+
+        let wire = format!(
+            "{{\"schema\":\"{STATE_SCHEMA}\",\"generation\":{},\"payload_sha256\":\"{}\"}}\n",
+            acceptance.generation,
+            acceptance.payload_sha256.to_hex()
+        );
+        directory
+            .check_regular_or_missing(name)
+            .map_err(StateError::Io)?;
+        directory
+            .write_atomic(name, wire.as_bytes())
+            .map_err(StateError::Io)?;
+        Ok(outcome)
+    }
+
+    fn lock(directory: &ScopedDir, name: &OsStr) -> Result<StateLock, StateError> {
+        let file = directory.open_regular(name, true).map_err(StateError::Io)?;
+
+        let deadline = Instant::now() + LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(StateLock { file }),
+                Err(fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(StateError::Locked);
+                    }
+                    thread::sleep(LOCK_POLL);
+                }
+                Err(fs::TryLockError::Error(error)) => return Err(StateError::Io(error)),
+            }
+        }
+    }
+}
+
+fn state_name(path: &Path) -> Result<&OsStr, StateError> {
+    path.file_name().ok_or_else(|| {
+        StateError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state path has no file name",
+        ))
+    })
+}
+
+struct StateLock {
+    file: fs::File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}

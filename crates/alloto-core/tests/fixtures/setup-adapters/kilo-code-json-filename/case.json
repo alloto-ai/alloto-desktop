@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "kilo-code",
+  "label": "Kilo Code existing kilo.json filename",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "failure",
+  "expected_absent": [".config/kilo/kilo.jsonc"],
+  "failure": {
+    "kind": "unsupported_filename_variant",
+    "summary": "Only kilo.json exists. The reference adapter would create kilo.jsonc and leave the existing file unread; fail closed and ask instead of reporting a write."
+  },
+  "notes": "Synthetic failure sample for the Kilo filename gap. Official docs name kilo.jsonc, while V lists kilo.json and opencode.json[c] as compatible starting points. The desired behavior is to detect the variant and not silently create a second file.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/kilo.jsonc"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/kilo.jsonc"]
+}

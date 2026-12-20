@@ -343,15 +343,21 @@ pub enum NetworkState {
     Unknown,
 }
 
-/// Whether the report could consult any supported install evidence source.
+/// Whether the report could consult the supported install evidence sources.
 ///
 /// `installed: false` always means "no supported evidence", never a confirmed
-/// absence. This flag lets the UI say which is true for the current platform:
-/// the install-only build reads only the Windows uninstall registry.
+/// absence. Detection reads native application locations, `PATH` command shims
+/// and VS Code family extensions on every platform, plus the Windows uninstall
+/// registry and WSL2 registrations on Windows. WSL2 distribution interiors are
+/// not read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InstallDetection {
-    /// At least one supported source was consulted (Windows uninstall registry).
+    /// Every applicable source was read.
     Supported,
+    /// At least one source was read, but another could not be. The affected
+    /// clients or WSL2 scopes are omitted instead of being reported as
+    /// uninstalled.
+    Partial,
     /// This platform has no supported evidence source in this build.
     #[default]
     Unsupported,
@@ -438,7 +444,7 @@ pub struct Report {
     /// prevents a per-scope write). D1 adapters must surface it once here,
     /// rather than copying it into every row.
     pub issue: Option<Issue>,
-    /// Whether `clients[].installed` was readable on this platform at all.
+    /// Whether every supported install evidence source was readable.
     pub install_detection: InstallDetection,
 }
 

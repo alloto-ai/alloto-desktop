@@ -1,0 +1,7 @@
+{
+  "apiProvider": "openai",
+  "openAiBaseUrl": "https://api.example.invalid/v1",
+  "openAiApiKey": "SYNTHETIC-NOT-A-KEY",
+  "openAiModelId": "alloto-sample-model",
+  "allotoManaged": true
+}

@@ -22,22 +22,37 @@
 //!   platform/`*_PROXY`/`NO_PROXY` proxy policy, timeouts, byte caps
 //!   enforced on the bytes actually read, and a separate 128 MiB trial
 //!   in-memory budget below the 4 GiB wire maximum;
-//! * verification of downloaded artifact bytes before they are handed on.
+//! * verification of downloaded artifact bytes before they are handed on;
+//! * a Unix durable, locked, atomically replaced record of the highest accepted
+//!   catalog generation and authenticated manifest identity, with exact-retry
+//!   idempotency and fail-closed corrupt-state handling; the record is
+//!   independent of the installed application version, so it survives an app
+//!   rollback;
+//! * a guarded [`VerifiedUpdate`] handoff and an install-trial seam that stages
+//!   verified bytes into a scoped root, retains the previous macOS version until
+//!   a verified startup, and models a startup failure/rollback. Windows
+//!   targets are handoff-only; Windows hosts refuse the scoped disk backend
+//!   and retain the in-memory verified handoff;
+//! * build-time-only trust availability; this trial ships no production public
+//!   key, so updates report unavailable and there is no runtime override.
 //!
-//! It deliberately does not contain installer invocation, app/UI integration,
-//! privilege elevation, automatic update checks, acceptance or download
-//! persistence, catalog generation, key generation, release packaging, or CI
-//! wiring. Those remain unclaimed by this slice. See `README.md` and
-//! `WIRE_FORMAT.md` in this crate.
+//! It deliberately does not contain installer invocation, privilege elevation,
+//! automatic update checks, release activation, catalog generation, key
+//! generation, release packaging, or CI wiring. The install trial never runs an
+//! installer or activates a release. V1 has no expiry field and the client makes
+//! no expiry promise. See `README.md` and `WIRE_FORMAT.md` in this crate.
 //!
 //! # Trust
 //!
 //! Load [`UpdateKey`] from trusted application configuration, never from a
-//! catalog, response, or user file. Persist [`VerifiedCatalog::acceptance`] (the
-//! generation and authenticated payload SHA-256) after each accepted catalog so
-//! replay protection is effective. Re-fetching the same generation and exact
-//! payload is idempotent; a different payload under the same generation is
-//! rejected.
+//! catalog, response, or user file. [`trusted_update_key`] is the build-time
+//! entry point for the released key; this trial ships none, so it reports
+//! updates as unavailable and there is no runtime override. Persist
+//! [`VerifiedCatalog::acceptance`] (the generation and authenticated payload
+//! SHA-256) after each accepted catalog so replay protection is effective; use
+//! [`CatalogStateStore`] or an equivalent durable store. Re-fetching the same
+//! generation and exact payload is idempotent; a different payload under the
+//! same generation is rejected.
 //!
 //! # Integration status
 //!
@@ -51,11 +66,16 @@
 mod catalog;
 mod digest;
 mod error;
+mod fsutil;
+mod handoff;
+mod install_trial;
 mod key;
 mod proxy;
 mod select;
 mod sources;
+mod state;
 mod transport;
+mod trust;
 mod version;
 mod wire;
 
@@ -70,6 +90,12 @@ pub use catalog::{
 };
 pub use digest::Sha256Digest;
 pub use error::Error;
+pub use handoff::VerifiedUpdate;
+pub use install_trial::{
+    ExplicitHandoff, InstallTrial, MAX_TRIAL_STATE_BYTES, PendingInstall, RollbackOutcome,
+    StageOutcome, StagedInstall, StartupConfirmation, TRIAL_STATE_SCHEMA, TrialError, TrialState,
+    TrialVersion,
+};
 pub use key::UpdateKey;
 pub use select::{
     DetachedSignature, PlannedArtifact, UpdatePlan, UpdateTrust, select_update, verify_artifact,
@@ -77,10 +103,17 @@ pub use select::{
 pub use sources::{
     CATALOG_URL, DownloadSource, DownloadTarget, GITHUB_BASE, PRIMARY_BASE, ReleaseSources,
 };
+pub use state::{
+    CatalogState, CatalogStateStore, MAX_STATE_BYTES, RecordedState, STATE_SCHEMA, StateError,
+};
 pub use transport::{
     AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
     HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
     TransportConfig, TransportFailure, TransportSetupError, check_and_download_update,
-    download_catalog_bytes, fetch_verified_artifact, fetch_verified_catalog,
+    check_and_download_update_persisted, download_catalog_bytes, fetch_verified_artifact,
+    fetch_verified_catalog,
+};
+pub use trust::{
+    PRODUCTION_UPDATE_PUBLIC_KEY, UnavailableReason, UpdateAvailability, trusted_update_key,
 };
 pub use version::{Arch, MACOS_MINIMUM, Os, OsVersion, Target, WINDOWS_MINIMUM};

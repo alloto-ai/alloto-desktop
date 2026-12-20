@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "workbuddy",
+  "label": "WorkBuddy both edition directories are ambiguous",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "ambiguous",
+  "expected_absent": [],
+  "ambiguity": "Both .workbuddy/models.json and .workbuddy-ai/models.json exist with different user models. Alloto cannot tell which edition the user runs, so it must ask instead of writing both; V reports edition detection as GUI-only and unobserved.",
+  "notes": "Synthetic ambiguity sample. The reference adapter writes both edition directories, which would assert an edition the user may not have. This case exists to keep that decision visible for 4A/4B; it is not real client state.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/workbuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/workbuddy-models.json"]
+}

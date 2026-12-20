@@ -253,7 +253,8 @@ fn parse_certutil_store_output(
         ));
     }
 
-    let Some((&"CertUtil: -store command completed successfully.", mut records)) = body.split_last()
+    let Some((&"CertUtil: -store command completed successfully.", mut records)) =
+        body.split_last()
     else {
         return Err("certutil -store did not report its success footer".to_owned());
     };
@@ -381,7 +382,9 @@ fn require_unique_fixture_match(
         ));
     }
     if entries[0].serial != fixture_serial
-        || !entries[0].thumbprint.eq_ignore_ascii_case(fixture_thumbprint)
+        || !entries[0]
+            .thumbprint
+            .eq_ignore_ascii_case(fixture_thumbprint)
     {
         return Err(
             "the sole certutil serial selector match is not the fixture; refusing serial deletion"
@@ -785,14 +788,25 @@ fn describe_observed(world: &World) -> String {
 #[cfg(target_os = "macos")]
 fn assert_direct_positive(world: &World) -> Result<(), String> {
     let records = world.records.lock().expect("records");
-    if !records.connects.is_empty() {
+    assert_direct_positive_records(&records)
+}
+
+/// The direct positive must reach the fixture origin without the proxy. Any
+/// CONNECT to the fixture hostname is proxy use even when the loopback proxy
+/// rejected it, and any established tunnel is proxy use. Rejected CONNECTs to
+/// unrelated hostnames are ambient runner traffic sharing the native system
+/// proxy and must not fail this phase.
+fn assert_direct_positive_records(records: &super::Records) -> Result<(), String> {
+    let authority = format!("{NATIVE_HOST}:443");
+    if records.connects.iter().any(|connect| {
+        connect.authority == authority || connect_established(connect.response_status)
+    }) {
         return Err(format!(
             "the direct positive /probe still used the proxy: {}",
-            describe_records(&records)
+            describe_records(records)
         ));
     }
-    require_origin(&records.origins, NATIVE_HOST, "/probe")?;
-    Ok(())
+    require_origin(&records.origins, NATIVE_HOST, "/probe")
 }
 
 fn describe_records(records: &super::Records) -> String {
@@ -3753,7 +3767,10 @@ mod parser_tests {
             }
         }
         let capture = Mutex::new(BoundedCapture::new());
-        assert!(!drain_pipe(b"prefix".as_slice().chain(FailedRead), &capture));
+        assert!(!drain_pipe(
+            b"prefix".as_slice().chain(FailedRead),
+            &capture
+        ));
         assert_eq!(captured_bytes(&capture), (b"prefix".to_vec(), false));
         assert!(drain_pipe(io::empty(), &capture));
     }
@@ -3872,7 +3889,8 @@ mod parser_tests {
 
     const STORE_ROOT_HEADER: &str = "Root \"Trusted Root Certification Authorities\"\n";
     const STORE_SUCCESS: &str = "CertUtil: -store command completed successfully.\n";
-    const STORE_NOT_FOUND: &[u8] = b"CertUtil: -store command FAILED: 0x80090011 (-2146893807 NTE_NOT_FOUND)\n\
+    const STORE_NOT_FOUND: &[u8] =
+        b"CertUtil: -store command FAILED: 0x80090011 (-2146893807 NTE_NOT_FOUND)\n\
         CertUtil: Object was not found.\n";
 
     fn synthetic_store_entry(number: usize, serial: &str, thumbprint: &str) -> String {
@@ -3962,7 +3980,10 @@ mod parser_tests {
                 b"CertUtil: Object was not found.\n".as_slice(),
             ),
             (format!("{STORE_ROOT_HEADER}{fixture}"), STORE_NOT_FOUND),
-            (format!("{STORE_ROOT_HEADER}{STORE_SUCCESS}"), STORE_NOT_FOUND),
+            (
+                format!("{STORE_ROOT_HEADER}{STORE_SUCCESS}"),
+                STORE_NOT_FOUND,
+            ),
         ] {
             assert!(
                 parse_certutil_store_output(stdout.as_bytes(), stderr, false, Some(-2146893807))
@@ -3984,8 +4005,12 @@ mod parser_tests {
             thumbprint: other.clone(),
         };
 
-        assert!(require_unique_fixture_match(std::slice::from_ref(&exact), "0123", &fixture).is_ok());
-        assert!(require_unique_fixture_match(std::slice::from_ref(&exact), "4567", &fixture).is_err());
+        assert!(
+            require_unique_fixture_match(std::slice::from_ref(&exact), "0123", &fixture).is_ok()
+        );
+        assert!(
+            require_unique_fixture_match(std::slice::from_ref(&exact), "4567", &fixture).is_err()
+        );
         assert!(require_unique_fixture_match(&[], "0123", &fixture).is_err());
         assert!(
             require_unique_fixture_match(std::slice::from_ref(&collision), "0123", &fixture)
@@ -4354,6 +4379,64 @@ mod parser_tests {
             let error = assert_bypassed_records(&records)
                 .expect_err("an established tunnel must fail the bypass phase");
             assert!(error.contains("established a CONNECT tunnel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_ignores_rejected_unrelated_connects() {
+        let records = synthetic_records(
+            &[
+                ("ambient.invalid:443", Some(502)),
+                ("ambient.invalid:443", Some(407)),
+                ("ambient.invalid:443", None),
+            ],
+            &[(NATIVE_HOST, "/probe")],
+        );
+        assert_direct_positive_records(&records)
+            .expect("rejected ambient CONNECTs are not proxy use");
+        assert!(!describe_records(&records).contains("ambient.invalid"));
+    }
+
+    #[test]
+    fn direct_positive_evidence_rejects_any_fixture_hostname_attempt() {
+        for status in [Some(502), Some(407), None, Some(200)] {
+            let records = synthetic_records(
+                &[
+                    ("ambient.invalid:443", Some(502)),
+                    (FIXTURE_AUTHORITY, status),
+                ],
+                &[(NATIVE_HOST, "/probe")],
+            );
+            let error = assert_direct_positive_records(&records)
+                .expect_err("a fixture hostname CONNECT must fail the direct phase");
+            assert!(error.contains("still used the proxy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_rejects_every_established_tunnel() {
+        for status in [Some(200), Some(204), Some(299)] {
+            let records = synthetic_records(
+                &[("ambient.invalid:443", status)],
+                &[(NATIVE_HOST, "/probe")],
+            );
+            let error = assert_direct_positive_records(&records)
+                .expect_err("an established tunnel must fail the direct phase");
+            assert!(error.contains("still used the proxy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_requires_the_exact_fixture_origin() {
+        for origins in [
+            vec![(NATIVE_HOST, "/desktop/latest.json")],
+            vec![("ambient.invalid", "/probe")],
+            vec![(NATIVE_HOST, "/probe?token=1")],
+        ] {
+            let records = synthetic_records(&[], &origins);
+            let error = assert_direct_positive_records(&records)
+                .expect_err("the exact fixture /probe origin is required");
+            assert!(error.contains("missing direct origin request"), "{error}");
         }
     }
 

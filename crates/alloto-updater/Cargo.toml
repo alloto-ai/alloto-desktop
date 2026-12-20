@@ -73,6 +73,10 @@ url = "2.5.9"
 rcgen = { version = "0.14.10", default-features = false, features = ["ring"] }
 sha1 = "0.10.6"
 
+# Descriptor-relative scoped storage is only implemented on Unix.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
 # Secure private-key handling is macOS-only. Keeping these target-specific
 # avoids claiming or requiring it on other platforms. The same platform split
 # carries the narrow native proxy readers; no other OS dependency is added.
