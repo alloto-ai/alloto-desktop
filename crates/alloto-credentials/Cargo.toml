@@ -1,0 +1,40 @@
+[package]
+name = "alloto-credentials"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Alloto API key storage in macOS Keychain; Windows persistent storage is disabled"
+
+# D1 is merged, so this crate is a normal workspace member instead of the
+# earlier standalone D2 trial workspace. Keeping one lockfile makes the normal
+# `cargo fmt`, `cargo clippy --workspace`, and `cargo nextest --workspace`
+# checks cover it on every desktop image.
+
+[features]
+# Build the macOS-only process helper used by the cross-build check. The normal
+# library and tests do not need it, and skipping it on Windows/Linux keeps
+# `cargo clippy --all-targets` cross-platform.
+macos-test-helper = []
+
+[[example]]
+name = "keychain_probe"
+required-features = ["macos-test-helper"]
+
+[dependencies]
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+security-framework = { version = "3.7.0", default-features = false, features = [
+    "macos-12",
+] }
+security-framework-sys = { version = "2.17.0", default-features = false, features = [
+    "macos-12",
+] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+] }

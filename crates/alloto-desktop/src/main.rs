@@ -317,13 +317,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloto_core::install;
-    use alloto_desktop::ui::{KeyState, LanguageSetting, Screen, UpdateState};
+    use alloto_core::install::{ClientInstall, Detection, SCOPE_NATIVE};
+    use alloto_desktop::ui::contract::InstallDetection;
+    use alloto_desktop::ui::{KeyState, Language, LanguageSetting, Scope, Screen, UpdateState};
+
+    fn fixture_detection() -> Detection {
+        let installed = ["claude-code", "codex"];
+        Detection {
+            rows: CLIENTS
+                .iter()
+                .map(|client| ClientInstall {
+                    client_id: client.id.to_owned(),
+                    scope: SCOPE_NATIVE.to_owned(),
+                    installed: installed.contains(&client.id),
+                })
+                .collect(),
+            issues: Vec::new(),
+        }
+    }
 
     #[test]
     fn ordinary_launch_shows_real_state_without_fake_data_or_demo_logic() {
-        // Exercise the production wiring, not a hand-built session.
-        let mut app = ordinary_app();
+        // Drive the same ordinary mapping with a fixture instead of this host's
+        // inventory, so the test is deterministic on every runner.
+        let mut app = AllotoApp::new(
+            alloto_desktop::ui::ordinary::ordinary_session_with_detection(
+                fixture_detection(),
+                Language::Chinese,
+            ),
+        );
         assert!(!app.shows_demo_badge());
 
         let session = app.session();
@@ -339,16 +361,20 @@ mod tests {
         assert_eq!(session.state.status.outcomes.len(), 0);
         assert_eq!(
             session.state.status.install_detection,
-            alloto_desktop::ui::ordinary::install_detection(),
-            "the ordinary report states whether install evidence is readable"
+            InstallDetection::Supported,
+            "a complete fixture must not report a partial scan"
         );
 
-        // The client rows are the read-only inventory, not a fixture.
-        let inventory = install::status();
-        assert_eq!(session.state.status.clients.len(), inventory.results.len());
-        for (status, row) in session.state.status.clients.iter().zip(&inventory.results) {
-            assert_eq!(status.client.as_str(), row.client_id);
-            assert_eq!(status.installed, row.installed);
+        // The client rows come from the detection fixture through the same
+        // mapping the ordinary core uses, not from a second live scan.
+        assert_eq!(session.state.status.clients.len(), CLIENTS.len());
+        for (status, client) in session.state.status.clients.iter().zip(CLIENTS) {
+            assert_eq!(status.client.as_str(), client.id);
+            assert_eq!(
+                status.installed,
+                matches!(client.id, "claude-code" | "codex")
+            );
+            assert_eq!(status.scopes, vec![Scope::Native]);
         }
 
         // No demo success and no fabricated write result are reachable.

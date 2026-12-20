@@ -1,0 +1,7 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "theme": "light",
+  "provider": {
+    "keep": { "name": "Keep" }
+  }
+}

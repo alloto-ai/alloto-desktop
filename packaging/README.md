@@ -7,7 +7,8 @@ DMG 与**按架构命名**的更新包 `.app.tar.gz`、Windows 的 per-user NSIS
 **本切片不做**：签名与密钥生成、更新器集成、更新清单/目录生成、真实签名、真实
 tag/Release、R2 上传、DNS、secret/environment 创建、付费 runner、GUI 运行时验证。
 发布流程的设计见后文「未来的 tag-only 发布设计」，实现要等 updater 的 wire
-contract 定稿并经过协调者复核。
+contract 定稿并经过协调者复核；本切片新增的离线顺序演练（rehearsal）只校验计划，
+不实现也不激活发布流程。
 
 > 签名格式已由独立的 updater 切片写定为**普通 Ed25519 原始 detached 字节**
 > （待独立复核），不是 Minisign 信封。生产用的标准库 keygen/sign helper 会与
@@ -21,6 +22,7 @@ packaging/macos/Packager.toml             cargo-packager 0.11.8 的 macOS 配置
 packaging/windows/Packager.toml           cargo-packager 0.11.8 的 Windows 配置
 scripts/release/check-packaging-config.py 共享静态检查、受保护的打包入口与载荷大小证据（无参数仅检查）
 scripts/release/dry-run-packaging.sh      只打印命令和产物名，不构建、不打包
+scripts/release/rehearse-release.py       离线演练 tag-only 发布顺序，不发布
 scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存按架构命名的 .app.tar.gz
 scripts/release/package-windows.ps1       Windows 实际构建、per-user NSIS
 scripts/release/resolve-packaging-python.ps1 为 Windows 脚本选定唯一的 python.exe
@@ -197,6 +199,38 @@ artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置�
 4. CI 端到端（后续）：构建新旧两版，本机起清单服务，静默装旧版、触发更新、确认
    跑起来的是新版；被篡改的包和指向不存在文件的清单必须拒绝并保持旧版。
 5. 本切片不生成更新清单、不构造目录、不写 promotion 脚本、不生成密钥。
+
+## 离线发布演练（rehearsal，不是发布 workflow）
+
+`scripts/release/rehearse-release.py` 是不联网、不读密钥、不写文件的状态机，用于在
+写正式 workflow 前演练上面的第一版 D3 顺序。它只接受 `mode = "rehearsal"` 的计划，
+并检查：
+
+- 只接受 `v<稳定 SemVer>` 的 tag 触发；SemVer 只允许 ASCII 数字，tag 必须精确等于
+  `v` 加运行版本，且四个产物和 `latest.json` 的版本也必须一致；
+- `environment: release` 的审批必须发生在任何上传之前；
+- 同一并发组必须串行（`cancel_in_progress = false`）；活动运行期间到达的新 tag
+  只是排队，不取消当前运行，必须在当前运行结束后才开始。提前开始或启动已撤回
+  （yank）的排队 tag 都会被拒绝；
+- 每个平台目标必须记录一个独立的、以 `v<version>/` 开头的上传路径；四个平台产物
+  （macOS arm64/x64、Windows x64/arm64）全部上传后才允许发布 `latest.json`，清单
+  必须逐字重复这些路径，且发布后不能再上传产物；
+- 拒绝过期版本、乱序或重复的 `latest.json`、缺少产物或清单不完整；
+- 拒绝 `mode = "live"`、非 tag 触发，以及结束前没有完成或没有发布 `latest.json` 的运行。
+
+计划是只读 JSON：`mode` 为 `rehearsal`，`concurrency` 声明不取消的并发组，`events`
+按顺序列出 `run-start`、`approval`、四个带版本化 `path` 的 `artifact-upload`、
+`publish-latest` 和 `run-complete`；活动运行期间的新 tag 用 `tag-arrival` 排队，
+用 `tag-yank` 演练撤回。
+
+```sh
+python3 scripts/release/rehearse-release.py --plan /path/to/rehearsal-plan.json
+```
+
+它只校验计划，不会打 tag、创建 Release、激活 workflow、访问网络、上传、读取 secret
+或做任何签名。成功和拒绝的输出都会明确写着 “nothing was tagged, released,
+published, or downloaded”。正式的 tag-only 发布 workflow 仍不在本切片中创建；
+演练通过只代表顺序自洽，不代表已经发布。
 
 ## 不做代码签名时的首次打开
 

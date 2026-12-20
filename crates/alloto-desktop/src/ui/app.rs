@@ -926,6 +926,16 @@ impl AllotoApp {
             content = content.child(self.uninstalled_section(copy, theme, cx));
         }
 
+        if self.session.state.status.install_detection == super::contract::InstallDetection::Partial
+        {
+            content = content.child(guidance_panel(
+                theme,
+                copy.clients_partial_title(),
+                copy.clients_partial_guidance(),
+                theme.warn,
+            ));
+        }
+
         let has_wsl = installed.iter().any(|status| {
             status
                 .scopes

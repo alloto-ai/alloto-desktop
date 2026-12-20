@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "synthetic": true,
+  "client_id": "workbuddy",
+  "label": "WorkBuddy global edition only",
+  "platform": "macos",
+  "scope": "native",
+  "setup_mode": "automatic",
+  "expected_result": "write",
+  "expected_absent": [".workbuddy/models.json"],
+  "notes": "Synthetic WorkBuddy global-edition sample. Only .workbuddy-ai/models.json exists, so only that file is updated; the CN directory must not be created. Edition detection remains unverified in V.",
+  "provenance": {
+    "reference_commit": "1e9f01c",
+    "reference_path": "crates/alloto-core/src/setup/adapters/mod.rs",
+    "v_sample": "scripts/client-verification/fixtures/formats/workbuddy-models.json"
+  },
+  "reuses": ["scripts/client-verification/fixtures/formats/workbuddy-models.json"]
+}

@@ -41,13 +41,14 @@ use rustls::{
     server::ParsedCertificate,
 };
 use rustls_platform_verifier::Verifier;
+use semver::Version;
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    CATALOG_URL, Error as VerifyError, LastAcceptedCatalog, MAX_ENVELOPE_BYTES, ReleaseSources,
-    Target, UpdateKey, UpdatePlan, UpdateTrust, VerifiedCatalog, select_update,
-    sources::DownloadSource, verify_artifact, verify_catalog,
+    CATALOG_URL, CatalogStateStore, Error as VerifyError, LastAcceptedCatalog, MAX_ENVELOPE_BYTES,
+    ReleaseSources, StateError, Target, UpdateKey, UpdatePlan, UpdateTrust, VerifiedCatalog,
+    select_update, sources::DownloadSource, verify_artifact, verify_catalog,
 };
 
 /// Maximum redirects per download for both the primary and the GitHub fallback.
@@ -548,6 +549,9 @@ pub enum CheckError {
 
     #[error("failed to persist catalog acceptance: {0}")]
     Persist(#[source] Box<dyn StdError + Send + Sync>),
+
+    #[error(transparent)]
+    State(#[from] StateError),
 }
 
 /// Error type returned by the injectable acceptance callback.
@@ -698,6 +702,60 @@ where
     let selection = select_update(&catalog, target, trust)?;
 
     persist_acceptance(catalog.acceptance()).map_err(CheckError::Persist)?;
+
+    let Some(plan) = selection else {
+        return Ok(CheckOutcome::NoUpdate);
+    };
+
+    match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+        ArtifactDownload::Verified(bytes) => Ok(CheckOutcome::ArtifactReady {
+            plan: Box::new(plan),
+            bytes,
+        }),
+        ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::NoUpdate),
+    }
+}
+
+/// Check for an update and persist the accepted catalog identity in a durable
+/// monotonic record.
+///
+/// Same ordering as [`check_and_download_update`], with the acceptance store
+/// as the only persistence boundary:
+///
+/// 1. load the last accepted `(generation, manifest identity)`;
+/// 2. fetch and verify the catalog;
+/// 3. select an update; an older generation or a same-generation conflict is
+///    [`VerifyError::Replay`]/[`VerifyError::ReplayConflict`] here, before any
+///    artifact request;
+/// 4. record the accepted identity; an exact same-generation retry is
+///    idempotent and re-writes the record so durability is re-established;
+/// 5. only then request the selected artifact.
+///
+/// A state load or write failure aborts the check with [`CheckError::State`].
+/// The record is independent of the installed application version, so a
+/// rollback of the application does not erase it and cannot re-accept a stale
+/// manifest.
+///
+/// V1 has no expiry field and this function makes no wall-clock expiry
+/// promise; staleness is decided by the recorded generation and identity.
+pub fn check_and_download_update_persisted<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    sources: &ReleaseSources,
+    target: Target,
+    installed_version: Version,
+    store: &CatalogStateStore,
+) -> Result<CheckOutcome, CheckError> {
+    let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
+    let trust = UpdateTrust::new(installed_version, last_accepted);
+
+    let catalog = fetch_verified_catalog(transport, config, key)?;
+    // Replay and compatibility are decided before the record is advanced and
+    // before any artifact request.
+    let selection = select_update(&catalog, target, &trust)?;
+
+    store.record(catalog.acceptance())?;
 
     let Some(plan) = selection else {
         return Ok(CheckOutcome::NoUpdate);

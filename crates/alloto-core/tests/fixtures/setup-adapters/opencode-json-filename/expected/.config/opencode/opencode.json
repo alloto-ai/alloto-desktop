@@ -1,0 +1,20 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "theme": "light",
+  "providers": {
+    "keep": { "name": "Keep" },
+    "alloto": {
+      "name": "Alloto",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.example.invalid/v1",
+        "apiKey": "SYNTHETIC-NOT-A-KEY"
+      },
+      "models": {
+        "alloto-sample-model": { "name": "Alloto sample model" },
+        "alloto-sample-model-2": { "name": "alloto-sample-model-2" }
+      }
+    }
+  },
+  "model": "alloto/alloto-sample-model"
+}

@@ -87,6 +87,51 @@ workspace. It never installs or activates a release.
   request, downloads only the selected plan, and returns verified artifact bytes
   without installing anything. A callback failure aborts the check; this crate
   does not fake a durable write.
+- A second entry point, `check_and_download_update_persisted`, records the
+  accepted identity in a durable [`CatalogStateStore`] instead of a callback.
+  The store keeps the highest accepted generation plus the authenticated
+  payload SHA-256 (the manifest identity), serializes writers with an exclusive
+  advisory file lock, and replaces the record atomically (owner-only on Unix).
+  An older generation is rejected and never lowers the record, including after
+  the application itself is rolled back; the exact same generation with the same
+  identity is an idempotent retry that **re-writes the record** so a lost or
+  ambiguously durable earlier write is re-established rather than trusted; the
+  same generation with different bytes is a conflict; a corrupt record fails
+  closed and is never overwritten. Stale or conflicted manifests are rejected
+  **before** any artifact request. On Unix the store resolves each path
+  component without following symlinks, then locks, reads, replaces, and
+  flushes relative to one held directory handle per record operation. A bare
+  name uses the working directory at the start of the operation. Hosts without
+  this backend (including Windows) refuse persisted checks rather than claim
+  durable acceptance. The callback API remains available for callers with an
+  independently proven durable store.
+- A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
+  seam accepts. It can only be built after exact size, SHA-256, and detached
+  Ed25519 verification with the trusted key.
+- An install-trial seam (`InstallTrial`) stages those verified bytes into a
+  dedicated, owner-only Unix trial root. Each handle locks and operates on the
+  same directory identity for its lifetime; resolving a relative path at open
+  or create cannot retarget I/O after a working-directory change. A second
+  handle fails with `TrialError::Locked` until the first drops. macOS
+  staging retains the active version and its payload until a verified startup,
+  promotes it only after re-verifying the staged bytes on disk, and can clear a
+  failed startup so the same verified update is retried; a retained previous
+  version can then be discarded after its cleared reference is flushed. Stage
+  and promotion both require a strictly newer version; a restored equal or
+  older pending macOS version can still be cleared. Reads, writes and
+  nonrecursive removal are descriptor-relative and do not follow links.
+  A failed state write always returns an error, leaves memory unchanged, and
+  requires reopening; interrupted cleanup may leave an orphan. Windows targets
+  can only be staged for an explicit handoff on a supported host. On Windows
+  hosts scoped disk operations are unsupported; verified bytes are available
+  in memory only. Nothing in this seam executes an installer, elevates privileges,
+  launches a process, writes to a real application bundle, or activates a
+  release. Rolling back or discarding an install never clears the catalog
+  acceptance record.
+- Update trust is available only from the crate's build-time production public
+  key constant. This trial ships none, so `trusted_update_key` reports updates
+  as unavailable. There is no runtime override from an environment variable,
+  file, argument, catalog field, or response.
 
 The catalog itself is fetched from `https://dl.alloto.ai/desktop/latest.json`.
 Wire contract: [`WIRE_FORMAT.md`](WIRE_FORMAT.md). Inert examples:
@@ -178,12 +223,14 @@ These remain unclaimed and must be done by the packaging/integration slices:
 - streaming a verified body to disk and retry scheduling; the trial transport
   holds at most the selected plan's size cap plus one byte in memory and
   rejects artifacts above its 128 MiB budget before requesting them;
-- installer invocation, silent install, privilege elevation, relaunch,
-  rollback, and any automatic update check;
+- installer invocation, silent install, privilege elevation, relaunch, and any
+  automatic update check. The install-trial seam only proves the filesystem
+  transaction shape for staged bytes; it never runs an installer;
 - app/UI integration, settings, progress, user prompts, and release activation;
-- durable persistence of the accepted catalog identity and selected plan; the
-  caller supplies the acceptance callback and decides the storage format;
-- production key custody and secret storage; the local CLI above only writes a
+- app wiring of the durable catalog state (the store exists, but main.rs and the
+  UI do not call it yet);
+- production key custody and secret storage; the constant in `src/trust.rs` is
+  empty until packaging provisions it, and the local CLI above only writes a
   seed at the owner's explicit path and never publishes;
 - packaging, R2/GitHub upload, release workflow, and CI wiring of the local
   signing tool (the user-run CLI above is non-activating);
@@ -191,12 +238,26 @@ These remain unclaimed and must be done by the packaging/integration slices:
 
 Known limitations of this trial slice:
 
+- V1 has no expiry, "not after", or wall-clock freshness field, and the client
+  makes no expiry promise. Staleness is decided only by the accepted generation
+  and manifest identity.
 - A downloaded body is held in memory (at most the chosen cap plus one byte)
   under a separate 128 MiB trial budget. Artifacts above that budget are
   rejected before any request. Disk streaming and resumable transfer are not
-  implemented.
+  implemented, so the 128 MiB limit must still be checked against real built
+  packages by the separate package-acceptance task.
 - Timeouts are per connect/read/write operation; there is no separate aggregate
   deadline for a whole redirect chain or slow-drip body.
+- Use private, local storage with working OS directory flush and advisory
+  locks. These APIs do not authenticate arbitrary edits by another writer to
+  that private storage. Paths returned in staging outcomes are diagnostic, not
+  handles to verified files. There is no automatic pruning or real application
+  activation, and no Windows disk backend or startup/rollback transaction.
+- The durable state store expects one application writer per data directory. A
+  crashed writer's lock is released by the operating system when its handle
+  closes; the lock file itself may remain as an empty file. Cross-process
+  serialization is advisory and scoped to the same state file path; the install
+  trial additionally refuses a second handle in the same process.
 - The real `ReqwestTransport` proxy and TLS behavior is covered by two layers.
   Inert/loopback tests use a local `CONNECT` proxy and an ephemeral test CA for
   the environment proxy path, a simulated native system proxy (including a full
@@ -301,64 +362,73 @@ Do not load a public key or download URL from the catalog itself.
 
 ## API sketch
 
-Rust-like pseudocode: `persist_acceptance_durably` and `install` are
-app-side placeholders, not crate APIs. The crate supplies the verifier, the
-inert transport, and the read-only orchestration.
+Rust-like pseudocode for the Unix storage backend: `install` is an app-side
+placeholder, not a crate API. The crate supplies the verifier, the inert
+transport, the durable state store, and the install-trial seam.
 
 ```rust
 use alloto_updater::{
-    Arch, CheckOutcome, Os, OsVersion, ReleaseSources, ReqwestTransport, Target,
-    TransportConfig, UpdateKey, UpdateTrust, check_and_download_update,
+    Arch, CatalogStateStore, CheckOutcome, InstallTrial, Os, OsVersion, ReleaseSources,
+    ReqwestTransport, StageOutcome, Target, TransportConfig, UpdateKey, VerifiedUpdate,
+    check_and_download_update_persisted, trusted_update_key,
 };
 
-let key = UpdateKey::from_base64(trusted_public_key_base64)?;
+let key = match trusted_update_key() {
+    alloto_updater::UpdateAvailability::Available(key) => key,
+    // No production key in this build: show updates as unavailable.
+    alloto_updater::UpdateAvailability::Unavailable(_) => return Ok(Unavailable),
+};
 let config = TransportConfig::default();
 let transport = ReqwestTransport::new(&config)?;
 let sources = ReleaseSources::new("alloto-labs", "alloto-desktop")?;
-let trust = UpdateTrust::new(installed_version, persisted_last_accepted);
 let target = Target::new(Os::Macos, Arch::Aarch64, OsVersion::new(12, 0, 0, 0));
+let store = CatalogStateStore::new(app_data_dir.join("update-state.json"));
 
-let outcome = check_and_download_update(
+let outcome = check_and_download_update_persisted(
     &transport,
     &config,
     &key,
     &sources,
     target,
-    &trust,
-    |acceptance| {
-        // Must be a real durable write. Returning Err aborts before any
-        // artifact request.
-        persist_acceptance_durably(acceptance)
-            .map_err(|error| Box::new(error) as alloto_updater::AcceptanceError)
-    },
+    installed_version,
+    &store,
 )?;
 
-match outcome {
-    CheckOutcome::NoUpdate => Ok(()),
-    CheckOutcome::ArtifactReady { plan, bytes } => {
-        // App-side step outside this slice. Only these verified bytes may be
-        // handed on; there is no downgrade or substitution path.
-        install(plan, bytes)?;
-        Ok(())
+let Some(update) = VerifiedUpdate::from_outcome(outcome, &key)? else {
+    return Ok(UpToDate);
+};
+
+// Trial seam only: no installer runs here. `trial_root` is a dedicated,
+// owner-only directory, never a real application bundle.
+let mut trial = InstallTrial::open(&trial_root)?;
+match trial.stage(&update)? {
+    StageOutcome::Staged(_) => {
+        // App-side: install/launch, then on success `confirm_startup()`, or on
+        // failure `rollback_failed_startup()` and retry the same update.
+    }
+    StageOutcome::HandoffOnly(_) => {
+        // Windows: hand the verified path to the caller; no transaction is
+        // claimed until it is proven.
     }
 }
 ```
 
-The catalog is verified and replay-checked before the callback runs, and the
-callback runs before any artifact request. No compatible update, or a `404`
-from both hosts, leaves the installation in place. The mirror uses the same
-plan; it is never reselected. Fallback eligibility is limited to a transport
-availability failure, `404`, `408`, `429`, or a `5xx` from the primary. Any
-unexpected status, rejected redirect, oversized body, size/hash/signature
-mismatch, or catalog trust failure is terminal and never rerouted.
+The catalog is loaded, verified, and replay-checked against the durable record
+before any artifact request, and the accepted identity is written before the
+artifact request. No compatible update, or a `404` from both hosts, leaves the
+installation in place. The mirror uses the same plan; it is never reselected.
+Fallback eligibility is limited to a transport availability failure, `404`,
+`408`, `429`, or a `5xx` from the primary. Any unexpected status, rejected
+redirect, oversized body, size/hash/signature mismatch, or catalog trust failure
+is terminal and never rerouted.
 
 ## Tests
 
 Run inside this crate:
 
 ```sh
-cargo test --offline
-cargo clippy --offline --all-targets -- -D warnings
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
@@ -400,7 +470,38 @@ Coverage includes:
   destinations, bounded key and payload reads, stdout write and flush reporting,
   and a generated-key envelope plus artifact signature that the verifier
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
-  inert fixture signatures from the inert test seed.
+  inert fixture signatures from the inert test seed;
+- durable catalog state: first-run `None`, owner-only atomic record, exact
+  same-generation retry re-writing the record (proved with a read-only directory
+  so a skipped write would fail the test), older generation rejected and never
+  lowering the record (including after an app rollback), same-generation
+  conflict, corrupt/oversized/unknown-field/trailing-byte state failing closed
+  without being overwritten, missing parent and read-only directory failures
+  preserving the previous record, symlinked state and lock files failing closed
+  without touching their targets, a bare state file name normalizing its parent
+  to the working directory, concurrent writers serialized without regression,
+  and a held lock blocking then releasing another writer;
+- the persisted check flow: stale and same-generation conflicts rejected before
+  any artifact request, the manifest identity recorded before the artifact
+  request, exact same-manifest retry accepted and re-written, an accepted
+  manifest surviving an artifact failure and being retried, and a state write
+  failure aborting before any artifact request;
+- guarded handoff and install trial: unverified or wrong-key bytes cannot become
+  a handoff; macOS staging retains the active version and payload until a
+  verified startup, promotes only after re-verifying the staged bytes, refuses a
+  tampered pending payload, clears a failed startup back to the retained version
+  and allows the exact retry, survives reopening, treats an exact restage as
+  idempotent and re-establishes a deleted state file, refuses a different
+  pending install, refuses promotion of a restored equal or older pending
+  version but permits cleanup, and refuses a second handle until the first
+  drops. Checks cover absolute identity after a working-directory change,
+  no-follow storage, and a directory-sync error after rename that leaves the
+  previous payload intact. Windows targets are handoff-only on supported
+  hosts; unsupported hosts do not read or write state;
+- trust availability: this trial reports updates unavailable with no production
+  key, from a nullary build-time-only entry point.
+- trust availability: this trial reports updates unavailable with no production
+  key, from a nullary build-time-only entry point.
 
 The test key seeds live only in `tests/support/mod.rs`. They are inert and must
 never be used for production releases.

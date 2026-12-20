@@ -5,6 +5,13 @@
 
 #![allow(dead_code)]
 
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
 use alloto_updater::{
     Arch, Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, ENVELOPE_SCHEMA, Os,
     OsVersion, Release, UpdateKey,
@@ -13,6 +20,56 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use ed25519_dalek::{Signer as _, SigningKey};
 use semver::Version;
 use sha2::{Digest as _, Sha256};
+
+static NEXT_TEMP_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// A unique, owner-only temporary directory owned by one test.
+///
+/// Tests must not rely on the process umask for permissions, so the mode is set
+/// explicitly and can be asserted by the caller. The directory lives under the
+/// platform temporary directory and is removed on drop.
+pub struct TempRoot {
+    path: PathBuf,
+}
+
+impl TempRoot {
+    pub fn new(label: &str) -> Self {
+        let nonce = NEXT_TEMP_ROOT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock is after the Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "alloto-updater-{label}-{}-{nanos}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create unique temporary directory");
+        let path = fs::canonicalize(&path).expect("canonicalize temporary directory");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("temporary directory is owner-only");
+        }
+
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn join(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+}
+
+impl Drop for TempRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Inert, test-only signing seed. Not a production key.
 pub const TEST_ONLY_SIGNING_SEED: [u8; 32] = [0x5a; 32];
