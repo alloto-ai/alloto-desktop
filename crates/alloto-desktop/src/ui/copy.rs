@@ -121,6 +121,7 @@ macro_rules! button_labels {
 button_labels! {
     Continue => "Continue", "继续";
     SaveKey => "Save key", "保存 Key";
+    TestKey => "Test key", "测试 Key";
     LoadSavedKey => "Load saved key", "载入已保存的 Key";
     PasteKey => "Paste", "粘贴";
     UseSessionKey => "Use for this run", "仅在本次运行中使用";
@@ -390,13 +391,13 @@ impl Copy {
         )
     }
 
-    /// Shown on the ordinary Key screen. Saving is the explicit submit: one
-    /// model-list request validates the connection, while writes and undo stay
-    /// unavailable.
+    /// Shown on the ordinary Key screen. Saving does not make a network request;
+    /// the explicit Test action validates the private draft (or the loaded key)
+    /// with one model-list request. Writes and undo stay unavailable.
     pub fn key_entry_guidance(self) -> &'static str {
         self.text(
-            "可以输入并保存这份 Key。保存成功后会请求一次模型清单来验证连接；配置写入和撤销还没有接通。",
-            "You can enter and save this key. A successful save requests the model list once to validate the connection; configuration writes and undo are not wired yet.",
+            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单。配置写入和撤销还没有接通。",
+            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request. Configuration writes and undo are not wired yet.",
         )
     }
 
@@ -453,8 +454,8 @@ impl Copy {
     /// The manual-steps screen never shows or copies a real credential.
     pub fn key_entry_steps_deferred(self) -> &'static str {
         self.text(
-            "还没有同一次验证成功的模型清单；回到连接页验证 Key 后，可复制服务地址和模型名。保存的 Key 不会在这里显示或复制。",
-            "No model list from a successful validation yet. Validate the key on the connect screen to copy the service address and model name. A saved key is never shown or copied here.",
+            "还没有同一次测试成功的模型清单；回到连接页点“测试 Key”后，可复制服务地址和模型名。Key 不会在这里显示或复制。",
+            "No model list from a successful test yet. Test the key on the connect screen to copy the service address and model name. The key is never shown or copied here.",
         )
     }
 

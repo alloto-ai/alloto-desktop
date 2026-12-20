@@ -323,6 +323,27 @@ impl KeyEntry {
         self.in_flight.is_some()
     }
 
+    /// True while the explicit Test action's one model-list check is in flight.
+    pub fn is_validating(&self) -> bool {
+        self.validation_in_flight
+    }
+
+    /// The current key revision. It changes on every accepted edit, rejected
+    /// input, load, save, clear, and Change Key, so evidence can be bound to it.
+    pub(crate) fn revision(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the explicit Test action may start. It needs a private draft or
+    /// an active key, no credential operation in flight, and no check already
+    /// running. It does not depend on a previous save or load result.
+    pub fn can_start_test(&self) -> bool {
+        self.can_accept_input()
+            && self.in_flight.is_none()
+            && !self.validation_in_flight
+            && (self.has_draft() || self.active.is_some())
+    }
+
     /// The only rendering of a non-empty draft or active secret.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)
@@ -552,18 +573,24 @@ impl KeyEntry {
         }
     }
 
-    /// Start exactly one model-list check for the active key. A save or load
-    /// still in flight, another check in flight, or no active key starts
-    /// nothing, so a repeated submit cannot issue a second GET.
-    pub(crate) fn begin_validation(
+    /// Start exactly one explicit Test check. A private draft is validated
+    /// first and is not moved, saved, or used to change the active key. When
+    /// there is no draft, the explicitly loaded/active key is checked. A
+    /// credential operation or another Test in flight starts nothing, so a
+    /// repeated submission cannot issue a second GET.
+    pub(crate) fn begin_test(
         &mut self,
         validator: Arc<dyn KeyValidator>,
     ) -> Option<KeyValidationJob> {
         if self.validation_in_flight || self.in_flight.is_some() {
             return None;
         }
-        let active = self.active.as_ref()?;
-        let key = UiApiKey::new(active.expose().to_owned());
+        let key = if self.has_draft() {
+            let draft = self.draft.duplicate();
+            UiApiKey::new(draft.into_string())
+        } else {
+            UiApiKey::new(self.active.as_ref()?.expose().to_owned())
+        };
         self.validation_request = self.validation_request.wrapping_add(1);
         self.validation_in_flight = true;
         Some(KeyValidationJob {
@@ -574,13 +601,13 @@ impl KeyEntry {
         })
     }
 
-    /// Accept a model-list result only when both the request id and the key
-    /// revision still match. A late response for a replaced or edited key is
-    /// discarded without touching the current request.
+    /// Accept a Test result only when both its request id and key revision
+    /// still match. A late result for a replaced or edited key is discarded
+    /// without touching the current request.
     pub(crate) fn apply_validation(
         &mut self,
         outcome: KeyValidationOutcome,
-    ) -> Option<Result<KeyValidation, UiIssue>> {
+    ) -> Option<AcceptedKeyValidation> {
         if !self.validation_in_flight || outcome.request != self.validation_request {
             return None;
         }
@@ -588,13 +615,19 @@ impl KeyEntry {
         if outcome.revision != self.generation {
             return None;
         }
-        Some(outcome.result)
+        Some(AcceptedKeyValidation {
+            request: outcome.request,
+            revision: outcome.revision,
+            result: outcome.result,
+        })
     }
+}
 
-    /// Borrow the active secret only to bind the validated result to it.
-    pub(crate) fn active_exposed(&self) -> Option<&str> {
-        self.active.as_ref().map(ApiKey::expose)
-    }
+/// A Test result accepted for the current request and key revision.
+pub(crate) struct AcceptedKeyValidation {
+    pub request: u64,
+    pub revision: u64,
+    pub result: Result<KeyValidation, UiIssue>,
 }
 
 /// One model-list check for a specific key revision. The secret stays in this

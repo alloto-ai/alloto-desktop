@@ -27,44 +27,53 @@ use super::contract::{
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
 
-/// The single read-only model request used by the ordinary launch.
+/// Where the ordinary model check may go.
 ///
-/// Production always calls `alloto_core::models::fetch_models`, the only
-/// runtime HTTP client for the model list. In test builds this type refuses to
-/// fall back to the production endpoint: a test must pass the literal loopback
-/// address from `OrdinaryCore::with_test_endpoint`, so no ordinary UI test can
-/// reach `api.alloto.ai`.
-struct ModelValidator {
+/// `new()` (the real app) always uses the immutable #35 HTTPS route. An
+/// injected detection/library fixture is `Disabled` unless it was built with
+/// the explicit literal loopback address, so it can never make live I/O.
+enum ModelRoute {
+    Production,
+    Disabled,
     #[cfg(any(test, feature = "test-endpoint"))]
-    endpoint: Option<model_api::Endpoint>,
+    Loopback(model_api::Endpoint),
+}
+
+/// The single read-only model request used by the ordinary launch.
+struct ModelValidator {
+    route: ModelRoute,
 }
 
 impl ModelValidator {
     fn production() -> Self {
         Self {
-            #[cfg(any(test, feature = "test-endpoint"))]
-            endpoint: None,
+            route: ModelRoute::Production,
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            route: ModelRoute::Disabled,
         }
     }
 
     #[cfg(any(test, feature = "test-endpoint"))]
     fn loopback(endpoint: model_api::Endpoint) -> Self {
         Self {
-            endpoint: Some(endpoint),
+            route: ModelRoute::Loopback(endpoint),
         }
     }
 
     fn fetch(&self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         let key = model_api::ApiKey::parse(key.expose()).map_err(map_models_issue)?;
-        #[cfg(any(test, feature = "test-endpoint"))]
-        let catalog = match &self.endpoint {
-            Some(endpoint) => model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue),
-            // A test build without the explicit literal loopback address must
-            // fail closed instead of quietly reaching the production service.
-            None => Err(not_wired()),
+        let catalog = match &self.route {
+            ModelRoute::Production => model_api::fetch_models(&key).map_err(map_models_issue),
+            ModelRoute::Disabled => Err(not_wired()),
+            #[cfg(any(test, feature = "test-endpoint"))]
+            ModelRoute::Loopback(endpoint) => {
+                model_api::fetch_models_at(&key, endpoint).map_err(map_models_issue)
+            }
         };
-        #[cfg(not(any(test, feature = "test-endpoint")))]
-        let catalog = model_api::fetch_models(&key).map_err(map_models_issue);
 
         let catalog = catalog?;
         Ok(KeyValidation {
@@ -124,10 +133,12 @@ impl OrdinaryCore {
 
     /// Build a core from a supplied detection result. Tests use this to exercise
     /// partial, WSL and undetermined inventories without reading host state.
+    /// The model route is Disabled unless the caller also supplies the literal
+    /// test endpoint, so an injected fixture never performs live I/O.
     pub fn with_detection(detection: Detection) -> Self {
         Self {
             detection: Some(detection),
-            validator: Arc::new(ModelValidator::production()),
+            validator: Arc::new(ModelValidator::disabled()),
         }
     }
 
@@ -290,11 +301,16 @@ pub fn ordinary_session() -> UiSession {
     )
 }
 
-/// Same as [`ordinary_session`] with an explicit UI language, for tests.
+/// Same as [`ordinary_session`] with an explicit UI language, for tests. It
+/// uses an injected detection snapshot and the Disabled model route, so a test
+/// cannot reach the production endpoint by accident.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
     attach_platform_preferences(
-        UiSession::new(Box::new(OrdinaryCore::new()), language)
-            .with_key_entry(super::credentials::platform_credentials()),
+        UiSession::new(
+            Box::new(OrdinaryCore::with_detection(current_detection())),
+            language,
+        )
+        .with_key_entry(super::credentials::platform_credentials()),
     )
 }
 

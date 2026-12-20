@@ -1270,6 +1270,8 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
     {
         assert!(has_debug_bounds(cx, &window, "btn-continue-unavailable"));
         assert!(has_debug_bounds(cx, &window, "btn-save-key-disabled"));
+        assert!(has_debug_bounds(cx, &window, "btn-test-key-disabled"));
+        assert!(!has_debug_bounds(cx, &window, "btn-test-key"));
         assert!(!has_debug_bounds(cx, &window, "btn-demo-token"));
     }
 
@@ -2124,7 +2126,7 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
 }
 
 #[gpui::test]
-async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replacement(
+async fn ordinary_test_action_uses_test_clipboard_and_revokes_on_replacement(
     cx: &mut TestAppContext,
 ) {
     let (port, count, handle) = harness_loopback(vec![
@@ -2140,7 +2142,7 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
         port,
     )
     .expect("literal loopback endpoint");
-    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api);
+    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
     session
         .paste_key_text(HARNESS_LOOPBACK_KEY)
         .expect("single-line test key");
@@ -2149,7 +2151,7 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
 
     window
         .update(cx, |app, _window, cx| {
-            app.start_key_save_for_test(cx);
+            app.start_key_test_for_test(cx);
         })
         .expect("window update");
     drain_background(cx, &window);
@@ -2157,6 +2159,11 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
     window
         .read_with(cx, |app, _| {
             assert_eq!(app.session().state.key_state, KeyState::Valid);
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Idle),
+                "Test is independent of a save result"
+            );
             assert!(app.session().has_key());
             assert!(app.session().key_for_copy().is_none());
             assert!(
@@ -2165,6 +2172,7 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
                     .iter()
                     .any(|line| line == "模型: alpha")
             );
+            assert!(api.calls().is_empty(), "Test must not touch the store");
         })
         .expect("window read");
 
@@ -2177,6 +2185,14 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
         })
         .expect("window update");
     draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(
+                app.focus_handle_for("btn-copy-key").is_none(),
+                "Steps must not mount a key copy control"
+            );
+        })
+        .expect("window read");
     let activate = |cx: &mut TestAppContext, id: &str| {
         draw(&window, cx);
         window
@@ -2217,7 +2233,7 @@ async fn ordinary_loopback_validation_uses_test_clipboard_and_revokes_on_replace
             app.session_mut()
                 .paste_key_text("sk-replacement")
                 .expect("replacement draft");
-            app.start_key_save_for_test(cx);
+            app.start_key_test_for_test(cx);
         })
         .expect("window update");
     drain_background(cx, &window);

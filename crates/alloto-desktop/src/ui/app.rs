@@ -361,40 +361,30 @@ impl AllotoApp {
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
+                // A save or load result is never a validation result. The user
+                // must press Test explicitly, so retained storage status never
+                // starts network I/O.
                 this.session.apply_key_outcome(outcome);
-                // A successful read or save only becomes useful when the one
-                // model-list check runs. It starts on the background executor,
-                // never inline with the frame that shows the save result.
-                this.maybe_start_key_validation(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn start_key_validation(&mut self, cx: &mut Context<Self>) {
-        let Some(job) = self.session.begin_key_validation() else {
+    fn start_key_test(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.session.begin_key_test() else {
             return;
         };
         let task = cx.background_spawn(async move { job.execute() });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.session.apply_key_validation(outcome);
+                this.session.apply_key_test(outcome);
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
-    }
-
-    fn maybe_start_key_validation(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.session.key_entry_status(),
-            Some(KeyEntryStatus::Saved | KeyEntryStatus::Loaded | KeyEntryStatus::SessionOnly)
-        ) {
-            self.start_key_validation(cx);
-        }
     }
 
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
@@ -407,10 +397,6 @@ impl AllotoApp {
     fn start_key_save(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_key_save() {
             self.run_key_job(job, cx);
-        } else {
-            // Windows session-only keys become active without a store job, so
-            // this explicit submit starts its one model-list check here.
-            self.maybe_start_key_validation(cx);
         }
         cx.notify();
     }
@@ -508,6 +494,11 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
         self.start_key_save(cx);
+    }
+
+    #[cfg(test)]
+    pub fn start_key_test_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_test(cx);
     }
 
     /// Put the state machine into the real in-flight save state without calling
@@ -838,6 +829,8 @@ impl AllotoApp {
             .unwrap_or(KeyEntryStatus::Idle);
         let key_pending = self.session.key_entry_is_pending();
         let key_accepts_edits = self.session.key_entry_accepts_edits();
+        let key_validating = self.session.key_entry_is_validating();
+        let can_test = self.session.key_entry_can_test();
         let can_save = key_entry
             && key_accepts_edits
             && self.session.key_entry_has_draft()
@@ -1048,39 +1041,67 @@ impl AllotoApp {
                     copy.text("处理中…", "Working…").to_owned(),
                     theme,
                 ));
-            } else if can_save {
-                let label = if availability == CredentialAvailability::SessionOnly {
-                    ButtonLabel::UseSessionKey
-                } else {
-                    ButtonLabel::SaveKey
-                };
-                field = field.child(primary_button(
-                    "btn-save-key".to_owned(),
-                    self.focus_for("btn-save-key", cx),
-                    self.focus_probe("btn-save-key"),
-                    label.text(copy.language),
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_key_save(cx);
-                    }),
-                ));
             } else {
-                let label = if availability == CredentialAvailability::SessionOnly {
-                    ButtonLabel::UseSessionKey
+                if can_save {
+                    let label = if availability == CredentialAvailability::SessionOnly {
+                        ButtonLabel::UseSessionKey
+                    } else {
+                        ButtonLabel::SaveKey
+                    };
+                    field = field.child(primary_button(
+                        "btn-save-key".to_owned(),
+                        self.focus_for("btn-save-key", cx),
+                        self.focus_probe("btn-save-key"),
+                        label.text(copy.language),
+                        Some(assets::ICON_CHECK_CIRCLE),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_key_save(cx);
+                        }),
+                    ));
                 } else {
-                    ButtonLabel::SaveKey
-                };
-                field = field.child(disabled_button(
-                    "btn-save-key-disabled",
-                    label.text(copy.language),
-                    Some(assets::ICON_CHECK_CIRCLE),
-                    theme,
-                ));
+                    let label = if availability == CredentialAvailability::SessionOnly {
+                        ButtonLabel::UseSessionKey
+                    } else {
+                        ButtonLabel::SaveKey
+                    };
+                    field = field.child(disabled_button(
+                        "btn-save-key-disabled",
+                        label.text(copy.language),
+                        Some(assets::ICON_CHECK_CIRCLE),
+                        theme,
+                    ));
+                }
+                // Test is an explicit action independent of saving/loading.
+                // Only this button can start the one model-list request.
+                if key_validating {
+                    field = field.child(loading_button(
+                        ButtonLabel::Validating.text(copy.language),
+                        theme,
+                    ));
+                } else if can_test {
+                    field = field.child(secondary_button(
+                        "btn-test-key".to_owned(),
+                        self.focus_for("btn-test-key", cx),
+                        self.focus_probe("btn-test-key"),
+                        ButtonLabel::TestKey.text(copy.language),
+                        Some(assets::ICON_BOLT),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_key_test(cx);
+                        }),
+                    ));
+                } else {
+                    field = field.child(disabled_button(
+                        "btn-test-key-disabled",
+                        ButtonLabel::TestKey.text(copy.language),
+                        Some(assets::ICON_BOLT),
+                        theme,
+                    ));
+                }
             }
-            // Model fetch and configuration are still deferred, so Continue
-            // remains visibly unavailable even though the key itself can be
-            // entered and saved.
+            // Model fetch is available through Test; configuration writes and
+            // undo are still deferred, so Continue remains visibly unavailable.
             field = field.child(disabled_button(
                 "btn-continue-unavailable",
                 ButtonLabel::Continue.text(copy.language),
@@ -2246,10 +2267,6 @@ impl AllotoApp {
         }
 
         let manual_available = manual.is_ok();
-        let key_copyable = manual
-            .as_ref()
-            .map(|config| config.key_copyable())
-            .unwrap_or(false);
         let base_url = manual
             .as_ref()
             .map(|config| config.value(ManualField::BaseUrl).to_owned())
@@ -2258,13 +2275,6 @@ impl AllotoApp {
             .as_ref()
             .map(|config| config.value(ManualField::Model).to_owned())
             .unwrap_or_else(|_| "—".to_owned());
-        let key_display = if manual_available {
-            self.session
-                .masked_key()
-                .unwrap_or_else(|| "••••••••".to_owned())
-        } else {
-            "—".to_owned()
-        };
 
         let cursor_id = ClientId::from_static("cursor");
         let cline_id = ClientId::from_static("cline");
@@ -2289,19 +2299,6 @@ impl AllotoApp {
                 self.focus_for("btn-copy-base-url", cx),
                 self.focus_probe("btn-copy-base-url"),
                 None,
-                theme,
-                cx,
-            ))
-            .child(divider(theme))
-            .child(self.manual_value_row(
-                copy.key_label(),
-                key_display,
-                ManualField::Key,
-                manual_available && key_copyable,
-                "btn-copy-key".to_owned(),
-                self.focus_for("btn-copy-key", cx),
-                self.focus_probe("btn-copy-key"),
-                Some(assets::ICON_EYE),
                 theme,
                 cx,
             ))
