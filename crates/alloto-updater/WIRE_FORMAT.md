@@ -310,15 +310,23 @@ accepted identity (`generation` plus authenticated payload SHA-256), and
 2. fetch, verify, and replay-check the catalog;
 3. select an update (an older generation or a same-generation conflict is
    rejected here, before any artifact request);
-4. record the accepted identity — an exact same-generation retry is idempotent,
-   while an older generation is refused and the record is never lowered;
+4. record the accepted identity — an exact same-generation retry is idempotent
+   but re-writes the record (re-asserting durability), while an older generation
+   is refused and the record is never lowered;
 5. only then request the selected artifact.
 
 The state file is independent of the installed application version, so rolling
 the application back does not erase it and cannot re-accept a stale manifest. It
 is written under an exclusive advisory lock and replaced atomically; a corrupt
-file fails closed. The callback-based `check_and_download_update` remains
-available for callers that already own a durable store.
+file or a symlinked state/lock file fails closed, and a bare file name is
+normalized to the working directory. The callback-based
+`check_and_download_update` remains available for callers that already own a
+durable store.
+
+Durability is qualified by platform: Unix flushes the file and the directory
+entry after the rename; Windows flushes the temporary file and renames
+atomically, but std cannot flush the directory, so directory-entry durability
+across a crash is not proven there.
 
 V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
 is decided only by the generation and authenticated payload identity; the client
@@ -329,11 +337,15 @@ older release.
 
 Installing: `VerifiedUpdate` (exact size, SHA-256, and signature verified) is the
 only input to the install-trial seam. That seam stages bytes into a dedicated,
-owner-only root. On macOS it retains the active version and its payload until a
-verified startup, re-verifies the staged bytes before promotion, and can clear a
-failed startup so the same update is retried. On Windows it stops at an explicit
-handoff; startup verification and transactional rollback are not claimed until
-proven. It never executes an installer or activates a release.
+owner-only root owned exclusively by one handle. On macOS it retains the active
+version and its payload until a verified startup, re-verifies the staged bytes
+before promotion, and can clear a failed startup so the same update is retried.
+A version that is not strictly newer than the active one is refused, so a
+delayed download cannot downgrade. All writes and removes are scoped with
+no-follow checks, and next state is written durably before memory changes. On
+Windows it stops at an explicit handoff; startup verification and transactional
+rollback are not claimed until proven. It never executes an installer or
+activates a release.
 
 ## 5. Rejection matrix
 

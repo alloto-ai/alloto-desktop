@@ -109,7 +109,85 @@ fn the_exact_same_generation_and_manifest_identity_is_an_idempotent_retry() {
     assert_eq!(
         read_state_file(store.path()),
         before,
-        "an exact retry must not rewrite the durable record"
+        "the re-written record is the same deterministic value"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exact_retry_re_asserts_durability_with_a_real_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempRoot::new("state-retry-durable");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let record = acceptance(7, b"exact catalog payload");
+    store.record(record).expect("first record");
+
+    let directory = root.path();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500))
+        .expect("make the directory read-only");
+    let probe = directory.join(".write-probe");
+    let writable = fs::write(&probe, b"probe").is_ok();
+    let outcome = store.record(record);
+    let _ = fs::remove_file(&probe);
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
+        .expect("restore the directory mode");
+
+    if writable {
+        eprintln!("skipping the read-only assertion: this user can write anyway");
+        return;
+    }
+    let error = outcome
+        .expect_err("an exact retry must attempt a durable write, so a read-only directory fails");
+    assert!(matches!(error, StateError::Io(_)), "{error:?}");
+    assert_eq!(
+        store.load().expect("load").expect("state").generation(),
+        7,
+        "the failed re-assertion leaves the previous durable record intact"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_state_or_lock_files_fail_closed_without_touching_outside() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("state-symlink");
+    let outside = root.join("outside.json");
+    fs::write(
+        &outside,
+        br#"{"schema":"alloto-desktop-update-state/v1","generation":9,"payload_sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+"#,
+    )
+    .expect("write the outside target");
+    let before = read_state_file(&outside);
+
+    let state_path = root.join("state.json");
+    symlink(&outside, &state_path).expect("symlink the state file");
+    let store = CatalogStateStore::new(&state_path);
+    let error = store.load().expect_err("a symlinked state file is refused");
+    assert!(matches!(error, StateError::Io(_)), "{error:?}");
+    let error = store
+        .record(acceptance(10, b"new catalog"))
+        .expect_err("a symlinked state file is refused");
+    assert!(matches!(error, StateError::Io(_)), "{error:?}");
+    assert_eq!(
+        read_state_file(&outside),
+        before,
+        "the outside target must not be read or overwritten"
+    );
+
+    fs::remove_file(&state_path).expect("remove the symlink");
+    let lock_path = store.lock_path();
+    fs::remove_file(&lock_path).expect("remove the earlier lock file");
+    symlink(&outside, &lock_path).expect("symlink the lock file");
+    let error = store
+        .record(acceptance(10, b"new catalog"))
+        .expect_err("a symlinked lock file is refused");
+    assert!(matches!(error, StateError::Io(_)), "{error:?}");
+    assert!(
+        !state_path.exists(),
+        "no state may be written via a symlinked lock"
     );
 }
 

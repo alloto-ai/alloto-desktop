@@ -15,9 +15,17 @@
 //!   is never lowered, including after the application itself is rolled back to
 //!   an older version;
 //! * an equal generation with the exact same manifest identity is an idempotent
-//!   retry, while an equal generation with different bytes is a conflict;
+//!   retry that re-writes the record (re-asserting durability); an equal
+//!   generation with different bytes is a conflict;
 //! * a corrupt record fails closed. It is never treated as a first run and it is
 //!   never overwritten.
+//!
+//! Durability: on Unix the replacement and its directory entry are flushed, so
+//! an accepted record is durable across a crash. Windows has no directory-handle
+//! flush through std: the temporary file is flushed and the rename is atomic,
+//! but directory-entry durability across a crash is **not proven**. Do not claim
+//! crash-durable replacement on Windows; the exact-retry rewrite above repairs a
+//! lost record on the next run.
 //!
 //! V1 has no expiry, "not after", or wall-clock freshness field. Staleness is
 //! decided only by the generation and identity above; this crate makes no
@@ -99,7 +107,8 @@ pub enum RecordedState {
     /// A newer generation was written durably.
     Recorded,
     /// The same generation and the exact same manifest identity were already
-    /// accepted; the durable record was left untouched.
+    /// accepted. The record is written again so the accepted identity is durable
+    /// even if the earlier write was lost or ambiguously durable.
     AlreadyAccepted,
 }
 
@@ -164,10 +173,7 @@ impl CatalogStateStore {
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("state.json");
-        self.path
-            .parent()
-            .map(|parent| parent.join(format!(".{name}.lock")))
-            .unwrap_or_else(|| PathBuf::from(format!(".{name}.lock")))
+        fsutil::parent_directory(&self.path).join(format!(".{name}.lock"))
     }
 
     /// Load the accepted identity, or `None` if nothing has been accepted yet.
@@ -211,19 +217,22 @@ impl CatalogStateStore {
     ///
     /// * a newer generation replaces the record atomically;
     /// * the same generation with the exact same identity is
-    ///   [`RecordedState::AlreadyAccepted`] and does not rewrite the file;
+    ///   [`RecordedState::AlreadyAccepted`] **and is written again**, so a lost or
+    ///   ambiguously durable earlier write is re-established instead of trusted;
     /// * an older generation is [`StateError::Stale`];
     /// * the same generation with different bytes is [`StateError::Conflict`].
     ///
-    /// All decisions and the write happen while holding the state lock.
+    /// All decisions and the write happen while holding the state lock. A write
+    /// error is returned to the caller even when the previous value is still
+    /// readable; the caller must not treat the identity as accepted.
     pub fn record(&self, acceptance: LastAcceptedCatalog) -> Result<RecordedState, StateError> {
         if acceptance.generation == 0 {
             return Err(StateError::InvalidGeneration);
         }
         let _guard = self.lock()?;
 
-        if let Some(current) = self.load()? {
-            match current.generation.cmp(&acceptance.generation) {
+        let outcome = match self.load()? {
+            Some(current) => match current.generation.cmp(&acceptance.generation) {
                 std::cmp::Ordering::Greater => {
                     return Err(StateError::Stale {
                         current: current.generation,
@@ -236,11 +245,12 @@ impl CatalogStateStore {
                             generation: acceptance.generation,
                         });
                     }
-                    return Ok(RecordedState::AlreadyAccepted);
+                    RecordedState::AlreadyAccepted
                 }
-                std::cmp::Ordering::Less => {}
-            }
-        }
+                std::cmp::Ordering::Less => RecordedState::Recorded,
+            },
+            None => RecordedState::Recorded,
+        };
 
         let wire = format!(
             "{{\"schema\":\"{STATE_SCHEMA}\",\"generation\":{},\"payload_sha256\":\"{}\"}}\n",
@@ -248,11 +258,24 @@ impl CatalogStateStore {
             acceptance.payload_sha256.to_hex()
         );
         fsutil::write_atomic(&self.path, wire.as_bytes()).map_err(StateError::Io)?;
-        Ok(RecordedState::Recorded)
+        Ok(outcome)
     }
 
     fn lock(&self) -> Result<StateLock, StateError> {
         let path = self.lock_path();
+        // The lock file is an implementation detail beside the state file. A
+        // symlink there is never followed and always fails closed.
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(StateError::Io(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "state lock path is not a regular file (symlinks are not followed)",
+                )));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(StateError::Io(error)),
+        }
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]

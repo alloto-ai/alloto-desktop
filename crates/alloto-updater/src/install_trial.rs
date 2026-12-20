@@ -8,7 +8,9 @@
 //!
 //! 1. [`InstallTrial::stage`] takes only a [`VerifiedUpdate`] and writes its
 //!    exact bytes into a scoped trial root, leaving the active version and its
-//!    payload untouched (the previous version is retained).
+//!    payload untouched (the previous version is retained). A version that is
+//!    not strictly newer than the active one is refused, so a delayed download
+//!    can never downgrade or re-stage the active release.
 //! 2. macOS: [`InstallTrial::confirm_startup`] re-verifies the staged payload on
 //!    disk before promoting it, and records the previously active version as
 //!    `previous` (retained until explicitly discarded).
@@ -20,6 +22,41 @@
 //!    are not proven there, so both operations fail with
 //!    [`TrialError::PlatformTransactionsUnproven`] instead of claiming support.
 //!
+//! # Serialization
+//!
+//! One [`InstallTrial`] handle owns its root for its whole lifetime through an
+//! exclusive advisory lock file (`.install-trial.lock`). A second handle cannot
+//! open the same root while the first lives; it fails closed with
+//! [`TrialError::Locked`]. A crashed process releases the operating-system lock
+//! when its handle closes.
+//!
+//! # Durability and failure ordering
+//!
+//! State transitions build the next state, write it durably, and only then
+//! update the in-memory state. A write error is treated as ambiguous: the state
+//! file is read back, and the in-memory state becomes whatever is durable (or is
+//! left unchanged if that cannot be read). Never does memory claim a transition
+//! that was not written.
+//!
+//! The state file is replaced atomically. On Unix the directory entry is
+//! flushed too. On Windows the temporary file is flushed and the rename is
+//! atomic, but std offers no directory flush, so directory-entry durability
+//! across a crash is **not proven** there. Do not claim it.
+//!
+//! # Scoping
+//!
+//! Every write and remove stays inside the trial root. Paths are re-checked with
+//! no-follow metadata: the root, the `payloads` directory, each version
+//! directory, and the state/lock files must be plain files or directories, never
+//! symlinks. A symlink or other unexpected object fails closed with
+//! [`TrialError::ScopeViolation`]; nothing outside the root is read, replaced, or
+//! removed. A failed startup keeps the failed version's payload so the same
+//! verified update can be retried; pruning it is the caller's decision.
+//!
+//! The trial never touches the catalog acceptance record. Rolling back or
+//! dropping an install therefore cannot clear the durable manifest identity, and
+//! the same catalog is still checked for staleness on the next run.
+//!
 //! # What this is not
 //!
 //! This module never executes an installer, elevates privileges, launches a
@@ -27,23 +64,12 @@
 //! caller still owns installation. The trial root is a dedicated directory
 //! created by [`InstallTrial::create`], never a user or system application
 //! directory, and every operation stays inside it.
-//!
-//! The trial state file is replaced atomically. Only one application process is
-//! expected to drive one trial root; unlike the catalog state, this record does
-//! not take a cross-process lock.
-//!
-//! A failed startup keeps the failed version's payload so the same verified
-//! update can be retried; pruning it is the caller's decision. A crash between
-//! writing a payload and recording the pending install leaves an unreferenced
-//! payload file, which the next stage of that version simply replaces.
-//!
-//! The trial never touches the catalog acceptance record. Rolling back or
-//! dropping an install therefore cannot clear the durable manifest identity, and
-//! the same catalog is still checked for staleness on the next run.
 
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 use semver::Version;
@@ -59,6 +85,7 @@ pub const TRIAL_STATE_SCHEMA: &str = "alloto-desktop-install-trial/v1";
 pub const MAX_TRIAL_STATE_BYTES: usize = 16 * 1024;
 
 const STATE_FILE: &str = "state.json";
+const LOCK_FILE: &str = ".install-trial.lock";
 const PAYLOAD_DIRECTORY: &str = "payloads";
 
 /// One recorded version and the identity of its staged payload.
@@ -175,14 +202,20 @@ pub enum TrialError {
     #[error("install trial root is not a plain directory: {path}")]
     InvalidRoot { path: PathBuf },
 
+    #[error("path is outside the scoped trial layout: {path}: {reason}")]
+    ScopeViolation { path: PathBuf, reason: &'static str },
+
+    #[error("another install trial handle owns this root: {path}")]
+    Locked { path: PathBuf },
+
     #[error("install trial state is corrupt: {reason}")]
     Corrupt { reason: &'static str },
 
     #[error("another install is already pending: {version}")]
     PendingConflict { version: String },
 
-    #[error("the active version {version} is already installed")]
-    AlreadyActive { version: Version },
+    #[error("update version {attempted} is not newer than the active version {active}")]
+    NotNewer { active: Version, attempted: Version },
 
     #[error("no install is pending")]
     NoPendingInstall,
@@ -224,11 +257,15 @@ struct PendingWire {
 /// A scoped trial root and its state.
 ///
 /// `create` refuses an existing path (including a symlink) and makes the new
-/// directory owner-only on Unix. `open` refuses a symlink or non-directory.
-#[derive(Clone, Debug)]
+/// directory owner-only on Unix. `open` refuses a symlink or non-directory. The
+/// handle holds an exclusive advisory lock for its lifetime; a second handle for
+/// the same root fails with [`TrialError::Locked`].
+#[derive(Debug)]
 pub struct InstallTrial {
     root: PathBuf,
     state: TrialState,
+    /// Held for the handle's lifetime; dropping it releases the root lock.
+    _lock: RootLock,
 }
 
 impl InstallTrial {
@@ -250,35 +287,31 @@ impl InstallTrial {
             fs::set_permissions(root, fs::Permissions::from_mode(0o700)).map_err(TrialError::Io)?;
         }
 
-        let trial = Self {
+        let lock = acquire_lock(root)?;
+        let mut trial = Self {
             root: root.to_path_buf(),
             state: TrialState::default(),
+            _lock: lock,
         };
-        trial.write_state()?;
+        trial.persist(TrialState::default())?;
         Ok(trial)
     }
 
     /// Open an existing trial root.
     pub fn open(root: &Path) -> Result<Self, TrialError> {
-        let metadata = match fs::symlink_metadata(root) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(TrialError::MissingRoot {
-                    path: root.to_path_buf(),
-                });
-            }
-            Err(error) => return Err(TrialError::Io(error)),
-        };
-        if !metadata.file_type().is_dir() {
-            return Err(TrialError::InvalidRoot {
+        ensure_plain_directory(
+            root,
+            TrialError::MissingRoot {
                 path: root.to_path_buf(),
-            });
-        }
+            },
+        )?;
 
+        let lock = acquire_lock(root)?;
         let state = read_state(root)?;
         Ok(Self {
             root: root.to_path_buf(),
             state,
+            _lock: lock,
         })
     }
 
@@ -296,18 +329,24 @@ impl InstallTrial {
 
     /// Stage a verified update into this scoped root.
     ///
-    /// The active version and its payload are never modified. A matching
-    /// pending install is an idempotent retry unless its on-disk payload no
-    /// longer verifies, in which case the exact verified bytes are rewritten.
+    /// The update version must be strictly newer than the active version; an
+    /// older or equal version is refused so a delayed download cannot downgrade
+    /// or replace the active release. The active version and its payload are
+    /// never modified. A matching pending install is an idempotent retry unless
+    /// its on-disk payload no longer verifies, in which case the exact verified
+    /// bytes are rewritten.
     pub fn stage(&mut self, update: &VerifiedUpdate) -> Result<StageOutcome, TrialError> {
+        self.ensure_root()?;
+
         let plan = update.plan();
         let artifact = plan.artifact();
 
         if let Some(active) = &self.state.active
-            && active.version == *plan.version()
+            && plan.version() <= &active.version
         {
-            return Err(TrialError::AlreadyActive {
-                version: plan.version().clone(),
+            return Err(TrialError::NotNewer {
+                active: active.version.clone(),
+                attempted: plan.version().clone(),
             });
         }
 
@@ -322,14 +361,16 @@ impl InstallTrial {
                 .verify_payload_file(&payload_path, pending.size, pending.sha256)
                 .is_ok()
             {
+                // Re-write even for an exact retry: a previous write may have
+                // been lost or its durability ambiguous, and the caller is
+                // asking for this pending install to be established.
+                self.persist(self.state.clone())?;
                 return Ok(self.outcome(&pending, true));
             }
         }
 
+        self.ensure_payload_directory(plan.version())?;
         let payload_path = self.payload_path(plan.version(), &artifact.file_name);
-        if let Some(parent) = payload_path.parent() {
-            fs::create_dir_all(parent).map_err(TrialError::Io)?;
-        }
         fsutil::write_atomic(&payload_path, update.bytes()).map_err(TrialError::Io)?;
         self.verify_payload_file(&payload_path, artifact.size, artifact.sha256)?;
 
@@ -341,8 +382,9 @@ impl InstallTrial {
             file_name: artifact.file_name.clone(),
             size: artifact.size,
         };
-        self.state.pending = Some(pending.clone());
-        self.write_state()?;
+        let mut next = self.state.clone();
+        next.pending = Some(pending.clone());
+        self.persist(next)?;
         Ok(self.outcome(&pending, false))
     }
 
@@ -352,6 +394,8 @@ impl InstallTrial {
     /// macOS only. The staged payload is re-verified on disk first; a tampered
     /// payload fails closed and leaves the trial pending.
     pub fn confirm_startup(&mut self) -> Result<StartupConfirmation, TrialError> {
+        self.ensure_root()?;
+
         let pending = self.pending()?;
         require_transaction_support(pending.os)?;
 
@@ -362,10 +406,11 @@ impl InstallTrial {
             version: pending.version.clone(),
             sha256: pending.sha256,
         };
-        let previous = self.state.active.replace(active.clone());
-        self.state.previous = previous.clone();
-        self.state.pending = None;
-        self.write_state()?;
+        let mut next = self.state.clone();
+        let previous = next.active.replace(active.clone());
+        next.previous = previous.clone();
+        next.pending = None;
+        self.persist(next)?;
 
         Ok(StartupConfirmation {
             active,
@@ -379,11 +424,14 @@ impl InstallTrial {
     /// removed, so the application keeps running the version it had. The failed
     /// payload is retained so the same verified update can be retried.
     pub fn rollback_failed_startup(&mut self) -> Result<RollbackOutcome, TrialError> {
+        self.ensure_root()?;
+
         let pending = self.pending()?;
         require_transaction_support(pending.os)?;
 
-        self.state.pending = None;
-        self.write_state()?;
+        let mut next = self.state.clone();
+        next.pending = None;
+        self.persist(next)?;
 
         Ok(RollbackOutcome {
             restored: self.state.active.clone(),
@@ -395,7 +443,14 @@ impl InstallTrial {
     ///
     /// macOS only in practice; on Windows no previous version is recorded, so
     /// this returns `None`. The active version is never removed.
+    ///
+    /// The previous reference is cleared and persisted **before** the payload is
+    /// removed, so a crash or a refused removal can never leave a duplicate
+    /// previous reference behind. A symlinked or non-directory payload path is
+    /// refused and nothing outside the root is removed.
     pub fn discard_previous(&mut self) -> Result<Option<TrialVersion>, TrialError> {
+        self.ensure_root()?;
+
         let Some(previous) = self.state.previous.clone() else {
             return Ok(None);
         };
@@ -410,18 +465,11 @@ impl InstallTrial {
             });
         }
 
-        let directory = self
-            .root
-            .join(PAYLOAD_DIRECTORY)
-            .join(previous.version.to_string());
-        match fs::remove_dir_all(&directory) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(TrialError::Io(error)),
-        }
+        let mut next = self.state.clone();
+        next.previous = None;
+        self.persist(next)?;
 
-        self.state.previous = None;
-        self.write_state()?;
+        self.remove_payload_directory(&previous.version)?;
         Ok(Some(previous))
     }
 
@@ -456,6 +504,51 @@ impl InstallTrial {
         }
     }
 
+    fn ensure_root(&self) -> Result<(), TrialError> {
+        let metadata = fs::symlink_metadata(&self.root).map_err(TrialError::Io)?;
+        if !metadata.file_type().is_dir() {
+            return Err(TrialError::InvalidRoot {
+                path: self.root.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    fn ensure_payload_directory(&self, version: &Version) -> Result<(), TrialError> {
+        let payloads = self.root.join(PAYLOAD_DIRECTORY);
+        ensure_plain_directory(
+            &payloads,
+            TrialError::ScopeViolation {
+                path: payloads.clone(),
+                reason: "the payload directory is not a plain directory",
+            },
+        )?;
+        let version_directory = payloads.join(version.to_string());
+        ensure_plain_directory(
+            &version_directory,
+            TrialError::ScopeViolation {
+                path: version_directory.clone(),
+                reason: "the version directory is not a plain directory",
+            },
+        )
+    }
+
+    fn remove_payload_directory(&self, version: &Version) -> Result<(), TrialError> {
+        let directory = self.root.join(PAYLOAD_DIRECTORY).join(version.to_string());
+        let metadata = match fs::symlink_metadata(&directory) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(TrialError::Io(error)),
+        };
+        if !metadata.file_type().is_dir() {
+            return Err(TrialError::ScopeViolation {
+                path: directory,
+                reason: "refusing to remove a non-directory or symlinked payload path",
+            });
+        }
+        fs::remove_dir_all(&directory).map_err(TrialError::Io)
+    }
+
     fn verify_payload_file(
         &self,
         path: &Path,
@@ -470,6 +563,12 @@ impl InstallTrial {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Err(TrialError::PayloadMismatch {
                     reason: "staged payload is missing",
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                return Err(TrialError::ScopeViolation {
+                    path: path.to_path_buf(),
+                    reason: "the staged payload is not a regular file",
                 });
             }
             Err(error) => return Err(TrialError::Io(error)),
@@ -487,34 +586,181 @@ impl InstallTrial {
         Ok(())
     }
 
-    fn write_state(&self) -> Result<(), TrialError> {
-        let wire = StateWire {
-            schema: TRIAL_STATE_SCHEMA.to_owned(),
-            active: self.state.active.as_ref().map(version_wire),
-            previous: self.state.previous.as_ref().map(version_wire),
-            pending: self.state.pending.as_ref().map(|pending| PendingWire {
-                version: pending.version.clone(),
-                sha256: pending.sha256.to_hex(),
-                generation: pending.generation,
-                os: pending.os,
-                file_name: pending.file_name.clone(),
-                size: pending.size,
-            }),
-        };
-        let mut bytes = serde_json::to_vec(&wire).map_err(|_| {
-            TrialError::Io(io::Error::other(
-                "could not serialize the install trial state",
-            ))
-        })?;
-        bytes.push(b'\n');
-        fsutil::write_atomic(&self.root.join(STATE_FILE), &bytes).map_err(TrialError::Io)
+    /// Write the next state durably, then adopt it in memory.
+    ///
+    /// A write error is ambiguous (the rename may have landed). The state file is
+    /// read back: if it now equals `next`, the transition is treated as
+    /// committed; otherwise memory becomes the durable value and the error is
+    /// returned.
+    fn persist(&mut self, next: TrialState) -> Result<(), TrialError> {
+        let bytes = state_bytes(&next)?;
+        match fsutil::write_atomic(&self.root.join(STATE_FILE), &bytes) {
+            Ok(()) => {
+                self.state = next;
+                Ok(())
+            }
+            Err(error) => match read_state(&self.root) {
+                Ok(durable) if durable == next => {
+                    self.state = durable;
+                    Ok(())
+                }
+                Ok(durable) => {
+                    self.state = durable;
+                    Err(TrialError::Io(error))
+                }
+                Err(_) => Err(TrialError::Io(error)),
+            },
+        }
     }
+}
+
+fn state_bytes(state: &TrialState) -> Result<Vec<u8>, TrialError> {
+    let wire = StateWire {
+        schema: TRIAL_STATE_SCHEMA.to_owned(),
+        active: state.active.as_ref().map(version_wire),
+        previous: state.previous.as_ref().map(version_wire),
+        pending: state.pending.as_ref().map(|pending| PendingWire {
+            version: pending.version.clone(),
+            sha256: pending.sha256.to_hex(),
+            generation: pending.generation,
+            os: pending.os,
+            file_name: pending.file_name.clone(),
+            size: pending.size,
+        }),
+    };
+    let mut bytes = serde_json::to_vec(&wire).map_err(|_| {
+        TrialError::Io(io::Error::other(
+            "could not serialize the install trial state",
+        ))
+    })?;
+    bytes.push(b'\n');
+    Ok(bytes)
 }
 
 fn version_wire(version: &TrialVersion) -> VersionWire {
     VersionWire {
         version: version.version.clone(),
         sha256: version.sha256.to_hex(),
+    }
+}
+
+#[derive(Debug)]
+struct RootLock {
+    file: fs::File,
+    canonical_root: PathBuf,
+}
+
+impl Drop for RootLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+        let mut registry = active_roots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.remove(&self.canonical_root);
+    }
+}
+
+fn active_roots() -> &'static Mutex<HashSet<PathBuf>> {
+    static ACTIVE_ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE_ROOTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Take the root for this handle's lifetime.
+///
+/// A process-wide registry refuses a second handle in the same process on every
+/// platform; the advisory lock file additionally excludes other processes. Both
+/// are released when the handle drops.
+fn acquire_lock(root: &Path) -> Result<RootLock, TrialError> {
+    let canonical_root = fs::canonicalize(root).map_err(TrialError::Io)?;
+    {
+        let mut registry = active_roots()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !registry.insert(canonical_root.clone()) {
+            return Err(TrialError::Locked {
+                path: root.join(LOCK_FILE),
+            });
+        }
+    }
+
+    let outcome = (|| -> Result<fs::File, TrialError> {
+        let path = root.join(LOCK_FILE);
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.file_type().is_file() => {
+                return Err(TrialError::ScopeViolation {
+                    path,
+                    reason: "the trial lock is not a plain file (symlinks are not followed)",
+                });
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(TrialError::Io(error)),
+        }
+
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(TrialError::Io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(fs::TryLockError::WouldBlock) => Err(TrialError::Locked { path }),
+            Err(fs::TryLockError::Error(error)) => Err(TrialError::Io(error)),
+        }
+    })();
+
+    match outcome {
+        Ok(file) => Ok(RootLock {
+            file,
+            canonical_root,
+        }),
+        Err(error) => {
+            let mut registry = active_roots()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.remove(&canonical_root);
+            Err(error)
+        }
+    }
+}
+
+/// Require an existing plain directory, or create one when `missing` describes
+/// a missing path.
+fn ensure_plain_directory(path: &Path, missing: TrialError) -> Result<(), TrialError> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(TrialError::ScopeViolation {
+            path: path.to_path_buf(),
+            reason: "path is not a plain directory (symlinks are not followed)",
+        }),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match missing {
+            TrialError::MissingRoot { .. } => Err(missing),
+            _ => {
+                fs::create_dir(path).map_err(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        TrialError::ScopeViolation {
+                            path: path.to_path_buf(),
+                            reason: "path appeared concurrently and is not a plain directory",
+                        }
+                    } else {
+                        TrialError::Io(error)
+                    }
+                })?;
+                let metadata = fs::symlink_metadata(path).map_err(TrialError::Io)?;
+                if metadata.file_type().is_dir() {
+                    Ok(())
+                } else {
+                    Err(TrialError::ScopeViolation {
+                        path: path.to_path_buf(),
+                        reason: "path is not a plain directory after creation",
+                    })
+                }
+            }
+        },
+        Err(error) => Err(TrialError::Io(error)),
     }
 }
 
@@ -529,14 +775,17 @@ fn require_transaction_support(os: Os) -> Result<(), TrialError> {
 }
 
 fn read_state(root: &Path) -> Result<TrialState, TrialError> {
+    let path = root.join(STATE_FILE);
     let bytes =
-        fsutil::read_bounded(&root.join(STATE_FILE), MAX_TRIAL_STATE_BYTES).map_err(|error| {
-            match error.kind() {
-                io::ErrorKind::NotFound => TrialError::Corrupt {
-                    reason: "state file is missing",
-                },
-                _ => TrialError::Io(error),
-            }
+        fsutil::read_bounded(&path, MAX_TRIAL_STATE_BYTES).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => TrialError::Corrupt {
+                reason: "state file is missing",
+            },
+            io::ErrorKind::InvalidInput => TrialError::ScopeViolation {
+                path: path.clone(),
+                reason: "the state file is not a regular file",
+            },
+            _ => TrialError::Io(error),
         })?;
     if bytes.len() > MAX_TRIAL_STATE_BYTES {
         return Err(TrialError::Corrupt {

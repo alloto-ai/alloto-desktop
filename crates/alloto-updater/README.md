@@ -94,22 +94,40 @@ workspace. It never installs or activates a release.
   advisory file lock, and replaces the record atomically (owner-only on Unix).
   An older generation is rejected and never lowers the record, including after
   the application itself is rolled back; the exact same generation with the same
-  identity is an idempotent retry; the same generation with different bytes is
-  a conflict; a corrupt record fails closed and is never overwritten. Stale or
-  conflicted manifests are rejected **before** any artifact request.
+  identity is an idempotent retry that **re-writes the record** so a lost or
+  ambiguously durable earlier write is re-established rather than trusted; the
+  same generation with different bytes is a conflict; a corrupt record fails
+  closed and is never overwritten. Stale or conflicted manifests are rejected
+  **before** any artifact request. A bare state file name is normalized to the
+  working directory, and a symlinked state or lock file fails closed.
+  Durability is qualified: on Unix the file and directory entry are flushed; on
+  Windows the flush happens before an atomic rename, but std has no directory
+  flush, so directory-entry durability across a crash is **not proven** there.
 - A guarded handoff type, `VerifiedUpdate`, is the only input the install-trial
   seam accepts. It can only be built after exact size, SHA-256, and detached
   Ed25519 verification with the trusted key.
 - An install-trial seam (`InstallTrial`) stages those verified bytes into a
-  dedicated, owner-only trial root: macOS staging retains the active version and
-  its payload until a verified startup, promotes it only after re-verifying the
-  staged bytes on disk, and can clear a failed startup so the same verified
-  update is retried; a retained previous version can then be discarded.
-  Windows staging is verification plus an explicit handoff only: startup
-  verification and transactional rollback fail closed as unproven rather than
-  claiming support. Nothing in this seam executes an installer, elevates
-  privileges, launches a process, writes to a real application bundle, or
-  activates a release.
+  dedicated, owner-only trial root. One handle owns the root for its lifetime
+  through a process-wide registry plus an exclusive advisory lock file; a second
+  handle fails closed with `TrialError::Locked` until the first drops. macOS
+  staging retains the active version and its payload until a verified startup,
+  promotes it only after re-verifying the staged bytes on disk, and can clear a
+  failed startup so the same verified update is retried; a retained previous
+  version can then be discarded (its reference is cleared before deletion). A
+  version that is not strictly newer than the active one is refused, so a
+  delayed download cannot downgrade the installation. Every write and remove is
+  scoped to the root with no-follow checks on the root, payload directories,
+  payload files, and state/lock files; a symlink or other unexpected object
+  fails closed and nothing outside the root is read, replaced, or removed.
+  Next state is written durably before memory changes, and an ambiguous write
+  error is reconciled by re-reading the durable state. Windows staging is
+  verification plus an explicit handoff only: startup verification and
+  transactional rollback fail closed as unproven rather than claiming support,
+  and Windows state replacement is atomic but its directory-entry durability is
+  not proven. Nothing in this seam executes an installer, elevates privileges,
+  launches a process, writes to a real application bundle, or activates a
+  release. Rolling back or discarding an install never clears the catalog
+  acceptance record.
 - Update trust is available only from the crate's build-time production public
   key constant. This trial ships none, so `trusted_update_key` reports updates
   as unavailable. There is no runtime override from an environment variable,
@@ -233,12 +251,20 @@ Known limitations of this trial slice:
 - The install-trial root is a dedicated directory the caller creates. This slice
   does not locate or write a real application bundle, does not elevate, and
   does not prove any Windows startup/rollback transaction; Windows staging ends
-  at an explicit handoff. A failed startup's payload is retained for retry and
-  is pruned only by an explicit `discard_previous` of a retained previous
-  version, never automatically.
+  at an explicit handoff. A handle holds an exclusive lock for its lifetime, so
+  only one process/handle drives a root at a time. A failed startup's payload is
+  retained for retry and is pruned only by an explicit `discard_previous` of a
+  retained previous version, never automatically.
+- Durability is qualified per platform. On Unix, state replacement flushes the
+  file and the directory entry. On Windows the temporary file is flushed and the
+  rename is atomic, but there is no directory flush through std, so
+  directory-entry durability across a crash is not proven; the exact-retry
+  rewrite repairs a lost record on the next run.
 - The durable state store expects one application writer per data directory. A
   crashed writer's lock is released by the operating system when its handle
-  closes; the lock file itself may remain as an empty file.
+  closes; the lock file itself may remain as an empty file. Cross-process
+  serialization is advisory and scoped to the same state file path; the install
+  trial additionally refuses a second handle in the same process.
 - The real `ReqwestTransport` proxy and TLS behavior is covered by two layers.
   Inert/loopback tests use a local `CONNECT` proxy and an ephemeral test CA for
   the environment proxy path, a simulated native system proxy (including a full
@@ -453,15 +479,18 @@ Coverage includes:
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
   inert fixture signatures from the inert test seed;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
-  same-generation retry not rewriting the file, older generation rejected and
-  never lowering the record (including after an app rollback), same-generation
+  same-generation retry re-writing the record (proved with a read-only directory
+  so a skipped write would fail the test), older generation rejected and never
+  lowering the record (including after an app rollback), same-generation
   conflict, corrupt/oversized/unknown-field/trailing-byte state failing closed
   without being overwritten, missing parent and read-only directory failures
-  preserving the previous record, concurrent writers serialized without
-  regression, and a held lock blocking then releasing another writer;
+  preserving the previous record, symlinked state and lock files failing closed
+  without touching their targets, a bare state file name normalizing its parent
+  to the working directory, concurrent writers serialized without regression,
+  and a held lock blocking then releasing another writer;
 - the persisted check flow: stale and same-generation conflicts rejected before
   any artifact request, the manifest identity recorded before the artifact
-  request, exact same-manifest retry accepted without rewriting, an accepted
+  request, exact same-manifest retry accepted and re-written, an accepted
   manifest surviving an artifact failure and being retried, and a state write
   failure aborting before any artifact request;
 - guarded handoff and install trial: unverified or wrong-key bytes cannot become
@@ -469,11 +498,18 @@ Coverage includes:
   verified startup, promotes only after re-verifying the staged bytes, refuses a
   tampered pending payload, clears a failed startup back to the retained version
   and allows the exact retry, survives reopening, treats an exact restage as
-  idempotent, refuses a different pending install or re-staging the active
-  version, and is idempotent/atomic in a scoped owner-only root; Windows staging
-  returns an explicit handoff with an on-disk verified payload while startup
-  confirmation and rollback fail as unproven; existing, missing, and symlinked
-  roots and corrupt trial state fail closed;
+  idempotent and re-establishes a deleted state file, refuses a different
+  pending install, refuses an equal or older version so a delayed download cannot
+  downgrade, refuses a second handle until the first drops, does not advance
+  memory on a failed durable write, and is idempotent/atomic in a scoped
+  owner-only root; symlinked root, payload directory, version directory, and
+  previous-version directory fail closed while a symlinked payload file is
+  replaced without following it, and nothing outside the root is read, written,
+  or removed; Windows staging returns an explicit handoff with an on-disk
+  verified payload while startup confirmation and rollback fail as unproven;
+  existing and missing roots and corrupt trial state fail closed;
+- trust availability: this trial reports updates unavailable with no production
+  key, from a nullary build-time-only entry point.
 - trust availability: this trial reports updates unavailable with no production
   key, from a nullary build-time-only entry point.
 

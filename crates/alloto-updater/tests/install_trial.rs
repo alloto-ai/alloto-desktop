@@ -260,21 +260,56 @@ fn an_exact_restage_is_idempotent_but_a_different_pending_version_conflicts() {
 }
 
 #[test]
-fn staging_the_active_version_again_is_refused() {
+fn staging_the_active_or_an_older_version_is_refused() {
     let root = TempRoot::new("install-active");
     let trial_root = root.join("trial");
     let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
-    let update = verified_update(Os::Macos, Arch::Aarch64, "0.3.0");
-    trial.stage(&update).expect("stage");
+    let active = verified_update(Os::Macos, Arch::Aarch64, "0.3.0");
+    trial.stage(&active).expect("stage");
     trial.confirm_startup().expect("startup");
 
-    let error = trial
-        .stage(&update)
+    let same = trial
+        .stage(&active)
         .expect_err("the active version is not a new install");
     assert!(
-        matches!(&error, TrialError::AlreadyActive { version: active } if active == &support::version("0.3.0")),
+        matches!(
+            &same,
+            TrialError::NotNewer { active, attempted }
+                if active == &support::version("0.3.0") && attempted == &support::version("0.3.0")
+        ),
+        "{same:?}"
+    );
+
+    // A delayed download of an older release must never downgrade the trial.
+    let older = verified_update(Os::Macos, Arch::Aarch64, "0.2.0");
+    let error = trial
+        .stage(&older)
+        .expect_err("an older version must not replace the active one");
+    assert!(
+        matches!(
+            &error,
+            TrialError::NotNewer { active, attempted }
+                if active == &support::version("0.3.0") && attempted == &support::version("0.2.0")
+        ),
         "{error:?}"
     );
+    assert_eq!(
+        trial.state().active.as_ref().expect("active").version,
+        support::version("0.3.0")
+    );
+    assert!(
+        trial.state().pending.is_none(),
+        "a refused stage leaves no pending install"
+    );
+    assert!(
+        !payload_path(&trial_root, "0.2.0", "Alloto-installer.dmg").exists(),
+        "a refused downgrade writes no payload"
+    );
+
+    let newer = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    trial
+        .stage(&newer)
+        .expect("a strictly newer version is accepted");
 }
 
 #[test]
@@ -394,7 +429,10 @@ fn the_trial_root_is_scoped_and_refuses_existing_missing_or_symlinked_roots() {
         let link = root.join("link");
         symlink(&trial_root, &link).expect("create a symlinked root");
         let error = InstallTrial::open(&link).expect_err("a symlinked root is refused");
-        assert!(matches!(error, TrialError::InvalidRoot { .. }), "{error:?}");
+        assert!(
+            matches!(error, TrialError::ScopeViolation { .. }),
+            "{error:?}"
+        );
     }
 }
 
@@ -482,4 +520,245 @@ fn an_install_rollback_does_not_clear_the_accepted_manifest_identity() {
         7,
         "an install rollback must not clear the durable manifest identity"
     );
+}
+
+#[test]
+fn a_second_handle_cannot_share_a_trial_root_until_the_first_drops() {
+    let root = TempRoot::new("install-multi-handle");
+    let trial_root = root.join("trial");
+    let mut first = InstallTrial::create(&trial_root).expect("create trial root");
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    first.stage(&update).expect("first handle stages");
+
+    let error = InstallTrial::open(&trial_root).expect_err("a second handle must be refused");
+    assert!(matches!(error, TrialError::Locked { .. }), "{error:?}");
+    // The refused handle must not have disturbed the durable state.
+    assert_eq!(
+        first.state().pending.as_ref().expect("pending").version,
+        version("0.4.0")
+    );
+    first.confirm_startup().expect("first handle still works");
+    drop(first);
+
+    let reopened = InstallTrial::open(&trial_root).expect("the lock is released on drop");
+    assert_eq!(
+        reopened.state().active.as_ref().expect("active").version,
+        version("0.4.0")
+    );
+}
+
+#[test]
+fn an_exact_restage_reestablishes_a_lost_state_file() {
+    let root = TempRoot::new("install-restage-durable");
+    let trial_root = root.join("trial");
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    trial.stage(&update).expect("stage");
+    let state_path = trial_root.join("state.json");
+    assert!(state_path.is_file());
+
+    // Simulate an ambiguous/lost earlier write: the durable record disappeared.
+    fs::remove_file(&state_path).expect("remove the state file");
+    let StageOutcome::Staged(again) = trial.stage(&update).expect("exact restage") else {
+        panic!("macOS staging outcome");
+    };
+    assert!(again.already_staged);
+    assert!(
+        state_path.is_file(),
+        "an exact retry must re-establish the durable state"
+    );
+    drop(trial);
+
+    let reopened = InstallTrial::open(&trial_root).expect("reopened after the exact retry");
+    assert_eq!(
+        reopened
+            .state()
+            .pending
+            .as_ref()
+            .expect("pending survives")
+            .version,
+        version("0.4.0")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_staging_refuses_symlinked_payload_directories() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-symlink-payloads");
+    let trial_root = root.join("trial");
+    let outside = root.join("outside");
+    fs::create_dir(&outside).expect("create the outside directory");
+    fs::write(outside.join("marker"), b"untouched").expect("marker");
+
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    symlink(&outside, trial_root.join("payloads")).expect("symlink the payload directory");
+
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    let error = trial
+        .stage(&update)
+        .expect_err("a symlinked payload directory must fail closed");
+    assert!(
+        matches!(error, TrialError::ScopeViolation { .. }),
+        "{error:?}"
+    );
+    assert!(
+        fs::read_dir(&outside)
+            .expect("list the outside directory")
+            .all(|entry| entry.expect("entry").file_name() == "marker"),
+        "nothing may be written outside the trial root"
+    );
+    assert!(trial.state().pending.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn scoped_staging_refuses_a_symlinked_version_directory() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-symlink-version");
+    let trial_root = root.join("trial");
+    let outside = root.join("outside");
+    fs::create_dir(&outside).expect("create the outside directory");
+    fs::write(outside.join("marker"), b"untouched").expect("marker");
+
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    fs::create_dir(trial_root.join("payloads")).expect("create payloads");
+    symlink(&outside, trial_root.join("payloads").join("0.4.0")).expect("symlink the version");
+
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    let error = trial
+        .stage(&update)
+        .expect_err("a symlinked version directory must fail closed");
+    assert!(
+        matches!(error, TrialError::ScopeViolation { .. }),
+        "{error:?}"
+    );
+    assert!(
+        fs::read_dir(&outside)
+            .expect("list the outside directory")
+            .all(|entry| entry.expect("entry").file_name() == "marker"),
+        "nothing may be written outside the trial root"
+    );
+    assert!(trial.state().pending.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_staged_payload_is_replaced_not_followed() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-symlink-file");
+    let trial_root = root.join("trial");
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    trial.stage(&update).expect("stage");
+    let payload = payload_path(&trial_root, "0.4.0", "Alloto-installer.dmg");
+
+    let outside = root.join("outside-target");
+    fs::write(&outside, b"outside bytes").expect("outside target");
+    fs::remove_file(&payload).expect("remove the staged payload");
+    symlink(&outside, &payload).expect("symlink the payload path");
+
+    // The exact retry cannot verify through the symlink; it rewrites the path
+    // atomically, replacing the link itself.
+    trial.stage(&update).expect("restage replaces the symlink");
+    let metadata = fs::symlink_metadata(&payload).expect("payload metadata");
+    assert!(
+        metadata.file_type().is_file(),
+        "the link is replaced by a file"
+    );
+    assert_eq!(
+        fs::read(&outside).expect("outside target is untouched"),
+        b"outside bytes"
+    );
+    assert_eq!(
+        size_and_digest(&payload),
+        (
+            update.bytes().len() as u64,
+            alloto_updater::Sha256Digest::of(update.bytes()).to_hex()
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn discarding_a_symlinked_previous_payload_clears_the_reference_and_removes_nothing_outside() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("install-symlink-previous");
+    let trial_root = root.join("trial");
+    let outside = root.join("outside-previous");
+    fs::create_dir(&outside).expect("create the outside directory");
+    fs::write(outside.join("marker"), b"untouched").expect("marker");
+
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    let first = verified_update(Os::Macos, Arch::Aarch64, "0.3.0");
+    trial.stage(&first).expect("stage first");
+    trial.confirm_startup().expect("first starts");
+    let second = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+    trial.stage(&second).expect("stage second");
+    trial.confirm_startup().expect("second starts");
+    assert_eq!(
+        trial.state().previous.as_ref().expect("previous").version,
+        version("0.3.0")
+    );
+
+    let previous_directory = trial_root.join("payloads").join("0.3.0");
+    fs::remove_dir_all(&previous_directory).expect("remove the real previous directory");
+    symlink(&outside, &previous_directory).expect("symlink the previous directory");
+
+    let error = trial
+        .discard_previous()
+        .expect_err("a symlinked previous payload must fail closed");
+    assert!(
+        matches!(error, TrialError::ScopeViolation { .. }),
+        "{error:?}"
+    );
+    assert!(
+        trial.state().previous.is_none(),
+        "the previous reference is cleared before removal"
+    );
+    assert!(
+        fs::read_dir(&outside)
+            .expect("list the outside directory")
+            .all(|entry| entry.expect("entry").file_name() == "marker"),
+        "nothing may be removed outside the trial root"
+    );
+    assert_eq!(trial.discard_previous().expect("retry is a no-op"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_durable_write_does_not_advance_in_memory_state() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let root = TempRoot::new("install-persist-order");
+    let trial_root = root.join("trial");
+    let mut trial = InstallTrial::create(&trial_root).expect("create trial root");
+    let update = verified_update(Os::Macos, Arch::Aarch64, "0.4.0");
+
+    fs::set_permissions(&trial_root, fs::Permissions::from_mode(0o500))
+        .expect("make the trial root read-only");
+    let probe = trial_root.join(".write-probe");
+    let writable = fs::write(&probe, b"probe").is_ok();
+    let outcome = trial.stage(&update);
+    let _ = fs::remove_file(&probe);
+    fs::set_permissions(&trial_root, fs::Permissions::from_mode(0o700))
+        .expect("restore the trial root mode");
+
+    if writable {
+        eprintln!("skipping the read-only assertion: this user can write anyway");
+        return;
+    }
+    assert!(matches!(outcome, Err(TrialError::Io(_))), "{outcome:?}");
+    assert!(
+        trial.state().pending.is_none(),
+        "memory must not advance when the durable write failed"
+    );
+    trial
+        .stage(&update)
+        .expect("the same update is retryable after the failure");
+    assert!(trial.state().pending.is_some());
 }

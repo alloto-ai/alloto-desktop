@@ -1275,7 +1275,7 @@ fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_r
     assert_eq!(
         fs::read(store.path()).expect("read state"),
         before,
-        "an exact retry must not rewrite the durable identity"
+        "an exact retry re-writes the same durable identity value"
     );
 }
 

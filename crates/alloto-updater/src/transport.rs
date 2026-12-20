@@ -728,7 +728,7 @@ where
 ///    [`VerifyError::Replay`]/[`VerifyError::ReplayConflict`] here, before any
 ///    artifact request;
 /// 4. record the accepted identity; an exact same-generation retry is
-///    idempotent and does not rewrite the record;
+///    idempotent and re-writes the record so durability is re-established;
 /// 5. only then request the selected artifact.
 ///
 /// A state load or write failure aborts the check with [`CheckError::State`].
