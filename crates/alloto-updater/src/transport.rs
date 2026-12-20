@@ -529,7 +529,8 @@ impl DownloadError {
     /// Whether the GitHub mirror may be tried for the same selected artifact.
     ///
     /// `NotFound` is handled separately by [`fetch_verified_artifact`] because
-    /// a missing primary is eligible, while both hosts missing means "stay".
+    /// a missing primary is eligible, while both hosts missing is reported as
+    /// [`ArtifactDownload::MissingFromBoth`], not as an error.
     pub fn is_availability_failure(&self) -> bool {
         matches!(
             self,
@@ -563,22 +564,82 @@ pub type AcceptanceError = Box<dyn StdError + Send + Sync>;
 pub enum ArtifactDownload {
     /// Exact, verified bytes for the selected plan.
     Verified(Vec<u8>),
-    /// Both trusted hosts returned 404. Stay on the installed version.
+    /// Both trusted hosts returned 404 for the exact artifact. The caller keeps
+    /// the installed version and reports this as distinct from "current" and
+    /// "no compatible release".
     MissingFromBoth,
 }
 
-/// A completed read-only update check.
+/// The answer to a check that requests no artifact: is a newer compatible
+/// release available?
+///
+/// The two "nothing to do" cases are deliberately separate. `UpToDate` means
+/// the verified catalog has no release newer than the installed version;
+/// `NoCompatibleRelease` means a newer release exists but none of its artifacts
+/// matches this host's OS, architecture, or minimum OS. An offline or otherwise
+/// failed check is not represented here at all: it is a [`CheckError`].
+#[derive(Debug)]
+pub enum CheckStatus {
+    /// The verified catalog has no release newer than the installed version.
+    UpToDate,
+    /// At least one release is newer, but no newer release has a compatible
+    /// artifact for this host target.
+    NoCompatibleRelease,
+    /// A newer compatible release was selected. No artifact was requested.
+    Available(Box<UpdatePlan>),
+}
+
+/// A completed update check that may have requested an artifact.
+///
+/// Every non-product outcome is distinct: the installed version is current
+/// ([`Self::UpToDate`]), newer releases exist but none runs here
+/// ([`Self::NoCompatibleRelease`]), a compatible release was selected and both
+/// trusted download hosts returned 404 for its artifact
+/// ([`Self::ArtifactUnavailable`]), or the artifact bytes verified
+/// ([`Self::ArtifactReady`]). An offline or otherwise failed download is a
+/// [`CheckError`], never an outcome. In every outcome the accepted catalog
+/// identity has already been recorded (once verification succeeded).
 #[derive(Debug)]
 pub enum CheckOutcome {
-    /// Nothing newer is compatible, or both hosts lack the artifact. Keep the
-    /// installed version.
-    NoUpdate,
+    /// The verified catalog has no release newer than the installed version.
+    UpToDate,
+    /// At least one release is newer, but no newer release has a compatible
+    /// artifact for this host target.
+    NoCompatibleRelease,
+    /// A newer compatible release was selected, but both `dl.alloto.ai` and the
+    /// GitHub fallback returned 404 for the exact artifact. Keep the installed
+    /// version; the plan is carried so the caller can report which release is
+    /// missing without reselecting or requesting another artifact.
+    ArtifactUnavailable { plan: Box<UpdatePlan> },
     /// The selected artifact bytes passed size, SHA-256, and signature checks.
     /// No installer has run.
     ArtifactReady {
         plan: Box<UpdatePlan>,
         bytes: Vec<u8>,
     },
+}
+
+/// Classify a selection without conflating "nothing newer" with "nothing
+/// compatible". Selection itself is unchanged and still never falls back to an
+/// older release.
+fn classify_selection(
+    catalog: &VerifiedCatalog,
+    installed_version: &Version,
+    selection: Option<UpdatePlan>,
+) -> CheckStatus {
+    match selection {
+        Some(plan) => CheckStatus::Available(Box::new(plan)),
+        None if catalog
+            .releases()
+            .iter()
+            .any(|release| release.version > *installed_version) =>
+        {
+            // A newer release exists, so the absence of a plan means every
+            // newer release lacked a compatible artifact for this target.
+            CheckStatus::NoCompatibleRelease
+        }
+        None => CheckStatus::UpToDate,
+    }
 }
 
 /// Download the catalog envelope with the fixed catalog URL and byte cap.
@@ -619,9 +680,12 @@ pub fn fetch_verified_catalog<T: HttpTransport + ?Sized>(
 ///   disallowed host, unexpected status, oversized body, or any verification
 ///   failure is terminal and never rerouted.
 ///
-/// A `404` from both hosts is [`ArtifactDownload::MissingFromBoth`]: stay on
-/// the installed version. The mirror always uses the same version, path, size,
-/// SHA-256, and signature as the primary plan.
+/// A `404` from both hosts is [`ArtifactDownload::MissingFromBoth`]: keep the
+/// installed version. A `404` from the mirror after the primary failed for a
+/// non-404 reason (for example it was unreachable) reports the primary failure:
+/// the mirror alone cannot prove the artifact is missing from both hosts. The
+/// mirror always uses the same version, path, size, SHA-256, and signature as
+/// the primary plan.
 pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
     plan: &UpdatePlan,
     sources: &ReleaseSources,
@@ -670,6 +734,11 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
         Err(DownloadError::NotFound) if matches!(primary_error, DownloadError::NotFound) => {
             Ok(ArtifactDownload::MissingFromBoth)
         }
+        // The primary did not answer with 404 (it was unreachable, timed out, or
+        // returned a retryable status), so a mirror 404 cannot prove the
+        // artifact is missing from both hosts. Report the primary's
+        // availability failure instead of a misleading "not found".
+        Err(DownloadError::NotFound) => Err(primary_error.into()),
         Err(error) => Err(error.into()),
     }
 }
@@ -684,7 +753,9 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
 /// touches durable state, and it must report real write success or failure.
 ///
 /// No installer, activation, or automatic scheduler is involved. The returned
-/// bytes are inert until the caller decides to install them.
+/// bytes are inert until the caller decides to install them. The result keeps
+/// current, no-compatible-release, and artifact-missing separate; an offline
+/// failure is a [`CheckError`], never an outcome.
 pub fn check_and_download_update<T, P>(
     transport: &T,
     config: &TransportConfig,
@@ -703,16 +774,17 @@ where
 
     persist_acceptance(catalog.acceptance()).map_err(CheckError::Persist)?;
 
-    let Some(plan) = selection else {
-        return Ok(CheckOutcome::NoUpdate);
-    };
-
-    match fetch_verified_artifact(&plan, sources, transport, config, key)? {
-        ArtifactDownload::Verified(bytes) => Ok(CheckOutcome::ArtifactReady {
-            plan: Box::new(plan),
-            bytes,
-        }),
-        ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::NoUpdate),
+    match classify_selection(&catalog, &trust.current_version, selection) {
+        CheckStatus::UpToDate => Ok(CheckOutcome::UpToDate),
+        CheckStatus::NoCompatibleRelease => Ok(CheckOutcome::NoCompatibleRelease),
+        CheckStatus::Available(plan) => {
+            match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+                ArtifactDownload::Verified(bytes) => {
+                    Ok(CheckOutcome::ArtifactReady { plan, bytes })
+                }
+                ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::ArtifactUnavailable { plan }),
+            }
+        }
     }
 }
 
@@ -730,9 +802,11 @@ where
 /// 4. record the accepted identity; an exact same-generation retry is
 ///    idempotent and re-writes the record so durability is re-established.
 ///
-/// A `None` result means no compatible release is newer than the installed
-/// version. The accepted catalog is still recorded, exactly as in the download
-/// path, so replay protection advances even when only availability is checked.
+/// [`CheckStatus::UpToDate`] means the verified catalog has no release newer
+/// than the installed version; [`CheckStatus::NoCompatibleRelease`] means newer
+/// releases exist but none has a compatible artifact for this host. The accepted
+/// catalog is still recorded, exactly as in the download path, so replay
+/// protection advances even when only availability is checked.
 /// A state load or write failure aborts the check with [`CheckError::State`].
 /// A failed write is reported, never treated as success, but it does not
 /// guarantee the previous record is unchanged: when the directory sync fails
@@ -753,16 +827,16 @@ pub fn check_update_persisted<T: HttpTransport + ?Sized>(
     target: Target,
     installed_version: Version,
     store: &CatalogStateStore,
-) -> Result<Option<UpdatePlan>, CheckError> {
+) -> Result<CheckStatus, CheckError> {
     let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
-    let trust = UpdateTrust::new(installed_version, last_accepted);
+    let trust = UpdateTrust::new(installed_version.clone(), last_accepted);
 
     let catalog = fetch_verified_catalog(transport, config, key)?;
     // Replay and compatibility are decided before the record is advanced.
     let selection = select_update(&catalog, target, &trust)?;
 
     store.record(catalog.acceptance())?;
-    Ok(selection)
+    Ok(classify_selection(&catalog, &installed_version, selection))
 }
 
 /// Check for an update, persist the accepted catalog identity, then download
@@ -788,18 +862,20 @@ pub fn check_and_download_update_persisted<T: HttpTransport + ?Sized>(
     installed_version: Version,
     store: &CatalogStateStore,
 ) -> Result<CheckOutcome, CheckError> {
-    let Some(plan) =
-        check_update_persisted(transport, config, key, target, installed_version, store)?
-    else {
-        return Ok(CheckOutcome::NoUpdate);
-    };
+    let selection =
+        check_update_persisted(transport, config, key, target, installed_version, store)?;
 
-    match fetch_verified_artifact(&plan, sources, transport, config, key)? {
-        ArtifactDownload::Verified(bytes) => Ok(CheckOutcome::ArtifactReady {
-            plan: Box::new(plan),
-            bytes,
-        }),
-        ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::NoUpdate),
+    match selection {
+        CheckStatus::UpToDate => Ok(CheckOutcome::UpToDate),
+        CheckStatus::NoCompatibleRelease => Ok(CheckOutcome::NoCompatibleRelease),
+        CheckStatus::Available(plan) => {
+            match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+                ArtifactDownload::Verified(bytes) => {
+                    Ok(CheckOutcome::ArtifactReady { plan, bytes })
+                }
+                ArtifactDownload::MissingFromBoth => Ok(CheckOutcome::ArtifactUnavailable { plan }),
+            }
+        }
     }
 }
 
