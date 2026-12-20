@@ -91,65 +91,44 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
-## Trusted runner preflight — manual, synthetic only
+## Trusted runner preflight (#36) — disabled
 
-`.github/workflows/d1-runner-preflight.yml` is a separate, input-free
-`workflow_dispatch` job that only runs from `main` on a fresh GitHub-hosted
-`macos-15` runner. It is not the D1 candidate gate: it does not enable
-`d1-isolation.yml`, does not consult `d1_trusted_pins.json`, and never fetches,
-builds or accepts a candidate commit. The complete Alloto dependency closure
-remains unproved.
+**`IMPLEMENTER_BLOCKED`: no hosted synthetic boundary has been proved.** The
+separate, input-free `d1-runner-preflight.yml` dispatch from `main` now contains
+only a refusal step (exit `2`) with no token permissions requested, checkout, network
+preparation, `sudo`, or harness execution. The Python CLI also refuses with
+exit `2` before parsing arguments or opening any requested path, including
+the internal helper modes. This does not change or authorize the D1 candidate
+gate (#31).
 
-The preflight prepares a fresh `CARGO_HOME` and a separate build-owned
-`RUSTUP_HOME`; the root-owned rustup launcher lives in a third, separate
-directory. With no cache action, it verifies the pinned rustup installer, the
-official `channel-rust-1.100.1.toml` hash, and the exact host
-`rust-1.100.1-aarch64-apple-darwin.tar.xz` distribution hash before
-installing. The installed `rustc`/`cargo` bytes are compared with the verified
-archive, and every version probe runs as the synthetic build identity in a
-synthetic working directory, never as root.
+Three re-review findings remain open. Do not enable the draft until they have
+been addressed and independently reviewed:
 
-A reviewed minimal fixture builds with one fixed crates.io package
-(`cfg-if 1.0.0`, published checksum `baf1de43…40fd`) and one deterministic
-local Git commit (`df71bbd1…8257`), whose source and tree hashes are pinned
-independently. The reviewed `Cargo.lock.in` is rendered, validated and made
-immutable before any fetch; its bytes are re-read after fetch and again before
-the offline compile. The frozen manifest, lockfile, source and local Git
-objects then build/test with `--locked --offline` under a sandbox that denies
-all networking and every file write outside the disposable tree.
+1. **Toolchain provenance.** The draft uses rustup before comparing installed
+   binaries with the archive. The checked-in pins and synthetic tar tests do not
+   verify the official release bytes or installation layout. Install directly
+   from the independently pinned, verified official release archive using a
+   trusted extraction and validation path; do not run rustup or execute
+   build-owned tools as root.
+2. **Immutable fetch inputs.** A root-owned read-only lockfile is insufficient
+   when its directory or ancestors can be changed by the fetch identity. Freeze
+   the manifest, lockfile, source, local Git inputs and their ancestor paths
+   before fetch. Keep the writable cache and target separate and independently
+   verify the frozen inputs again before compile.
+3. **Teardown evidence.** The normal case does not produce a child marker,
+   and post-teardown PID absence does not prove a child was live. For normal,
+   non-zero, timeout and output overflow, an independent observer must match a
+   live process to the expected child marker (PID, UID and PGID) before shutdown.
+   Independently confirm both synthetic UIDs are idle and both throwaway
+   accounts are absent by name and UID after cleanup.
 
-A loopback listener is started by the trusted parent. A control process
-connects successfully without the sandbox, then the same connection is denied
-with the sandboxed profile. A separate synthetic directory outside the sandbox
-writable tree is world-writable: the same throwaway UID writes it successfully
-without the sandbox, while the sandboxed probe is denied both overwrite and
-fresh creation, and its bytes are checked unchanged. A probe also requires
-writes to the synthetic scratch to succeed, while a deliberately world-writable
-control inside the protected tree is still denied for reads, writes and fresh
-creation. The protected manifest bytes are snapshotted before and after. These
-are real reachable controls, not assumptions that networking or UNIX
-permissions are broken.
-
-The trusted root parent observes PIDs by UID with `/bin/ps`, outside the
-sandbox. Before every teardown it records the parent PID, process group,
-identity UID, and every live child PID/UID/process group/state. Normal,
-non-zero, timeout and bounded-output-overflow cases each leave a synthetic
-child process behind; the parent terminates the whole session and requires both
-throwaway UIDs to become idle before continuing. The protected manifest is
-snapshotted before and after. Both throwaway accounts are deleted and verified
-absent by name and UID. The synthetic base and outside directories are removed
-even when account setup fails before either identity is created.
-
-Limits recorded in the report:
-
-* only the reviewed synthetic two-package fixture closure is proved;
-* actual GitHub Actions cancellation is **unproved**. The workflow has no
-  `if: always()` cleanup and makes no claim that Python `finally` code survives
-  a runner cancellation. Same-host independent durable cancellation evidence is
-  not available;
-* no candidate code, full Alloto workspace, app, CLI, credential, deployment,
-  runtime service or real user path is used. Public Rust distribution and
-  crates.io inputs are pinned and fetched only during trusted preparation.
+The dormant draft retains the full dispatch SHA handling, reviewed synthetic
+registry and Git fixture pins, and the reachable loopback peer with its
+OS-denied comparison. The local mocked orchestration is not evidence that any
+of these controls ran on the hosted image. The complete Alloto dependency
+closure and actual GitHub Actions cancellation remain **unproved**; no
+`finally` or `if: always()` survival is claimed. Do not run the draft against
+candidate code, native host accounts, real configs or production traffic.
 
 ## Verification
 

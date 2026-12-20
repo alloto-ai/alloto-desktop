@@ -1,30 +1,8 @@
 #!/usr/bin/env python3
-"""Trusted, input-free hosted macOS runner preflight.
+"""Disabled #36 synthetic macOS runner preflight; no hosted proof exists.
 
-This is deliberately not the D1 candidate gate.  It proves only a narrow
-runner boundary with a reviewed synthetic Rust fixture:
-
-* fresh hosted macOS, fresh CARGO_HOME/RUSTUP_HOME and no cache action;
-* a pinned rustup installer, the official channel manifest, the exact host
-  Rust distribution archive, and installed rustc/cargo bytes all verified
-  independently; the launcher and RUSTUP_HOME are separate;
-* one fixed crates.io package with its published checksum and one fixed local
-  Git commit, with the reviewed lock rendered and frozen before any fetch;
-* a locked, offline build/test under an OS sandbox that denies networking and
-  every file write outside the disposable synthetic tree;
-* a real reachable loopback control and a same-UID unsandboxed/denied write
-  control outside the sandbox tree, so a denial is not merely broken networking
-  or UNIX permissions;
-* normal, non-zero, timeout and bounded-output-overflow cases whose parent PID,
-  process group, identity UID and live children are recorded before teardown,
-  then cleared before the two throwaway accounts are removed and verified
-  absent by name and UID. The synthetic base/outside trees are removed even
-  when account setup fails before either identity exists.
-
-The complete Alloto dependency closure is not proved here.  Actual GitHub
-Actions cancellation is recorded as unproved: the runner may kill the job
-without executing Python finally blocks, and this harness makes no claim
-otherwise.  See scripts/tests/README.md.
+The CLI always refuses. The draft below is retained for synthetic tests,
+not for dispatch, native execution or candidate use. See scripts/tests/README.md.
 """
 
 from __future__ import annotations
@@ -1883,13 +1861,27 @@ def finish(report: dict, path: Path | None) -> None:
     write_report(path, report)
 
 
-def main(
+def main() -> int:
+    write_report(None, {
+        "kind": "d1-runner-preflight",
+        "status": "refused",
+        "stage": "hosted-readiness",
+        "reason": "IMPLEMENTER_BLOCKED: toolchain, source immutability, and teardown are unproved",
+        "provenance": {"candidate_code_executed": False},
+        "cancellation": {"status": "unproved"},
+        "alloto_dependency_closure": {"status": "unproved"},
+    })
+    return EXIT_ISOLATION_UNAVAILABLE
+
+
+def _draft_main(
     argv: list[str] | None = None,
     *,
     platform: str | None = None,
     euid: int | None = None,
     environ: dict[str, str] | None = None,
 ) -> int:
+    """Dormant orchestration for mocked tests; never called by the CLI."""
     parser = argparse.ArgumentParser(
         description="Prove the trusted synthetic hosted macOS runner boundary."
     )

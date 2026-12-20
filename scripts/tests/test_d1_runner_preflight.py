@@ -172,6 +172,7 @@ class LaunchAndReportTests(unittest.TestCase):
         )
         self.assertEqual(provenance["ref"], "refs/heads/main")
         self.assertEqual(provenance["repository"], "alloto-ai/alloto-desktop")
+        self.assertEqual(provenance["github_sha"], "a" * 64)
         self.assertIsNone(provenance["candidate_sha"])
         self.assertFalse(provenance["candidate_code_executed"])
 
@@ -211,7 +212,7 @@ class LaunchAndReportTests(unittest.TestCase):
             mock.patch.object(preflight, "tempfile") as temporary,
             mock.patch.object(preflight, "prepare_protected") as protected,
         ):
-            code = preflight.main(
+            code = preflight._draft_main(
                 [], platform="linux", euid=0, environ={}
             )
         self.assertEqual(code, preflight.EXIT_ISOLATION_UNAVAILABLE)
@@ -225,6 +226,40 @@ class LaunchAndReportTests(unittest.TestCase):
             report["alloto_dependency_closure"]["status"], "unproved"
         )
         self.assertFalse(report["provenance"]["candidate_code_executed"])
+
+    def test_draft_cli_refuses_hosted_launch_and_internal_modes_before_side_effects(self):
+        with tempfile.TemporaryDirectory() as raw:
+            report_path = Path(raw) / "report.json"
+            for args in (
+                [],
+                ["--report", str(report_path)],
+                ["--_outside", str(Path(raw) / "outside")],
+                ["--_connect", "1"],
+                ["--_probe", "{}"],
+                ["--help"],
+            ):
+                with (
+                    self.subTest(args=args),
+                    contextlib.redirect_stdout(io.StringIO()) as out,
+                    mock.patch.object(sys, "argv", ["d1_runner_preflight.py", *args]),
+                    mock.patch.dict(os.environ, self.environ(), clear=True),
+                    mock.patch.object(preflight, "validate_trusted_launch",
+                                      side_effect=preflight.legacy.IsolationUnavailable(
+                                          "test stub: don't enter hosted launch")) as launch,
+                    mock.patch.object(preflight, "outside_main", return_value=91) as outside,
+                    mock.patch.object(preflight, "connect_main", return_value=91) as connect,
+                    mock.patch.object(preflight, "probe_main", return_value=91) as probe,
+                ):
+                    self.assertEqual(preflight.main(), 2)
+                    self.assertFalse(report_path.exists())
+                    for action in (launch, outside, connect, probe):
+                        action.assert_not_called()
+                    report = json.loads(out.getvalue())
+                    self.assertEqual(report["status"], "refused")
+                    self.assertEqual(report["stage"], "hosted-readiness")
+                    for proof in ("cancellation", "alloto_dependency_closure"):
+                        self.assertEqual(report[proof]["status"], "unproved")
+                    self.assertFalse(report["provenance"]["candidate_code_executed"])
 
 
 class ProfileTests(unittest.TestCase):
@@ -640,7 +675,7 @@ class EarlySetupCleanupTests(unittest.TestCase):
             mock.patch.object(preflight, "observed_processes", return_value=[]),
             mock.patch.object(preflight.os, "chown"),
         ):
-            code = preflight.main(
+            code = preflight._draft_main(
                 [], platform="darwin", euid=os.geteuid(), environ={}
             )
         report = json.loads(out.getvalue())
@@ -659,10 +694,10 @@ class EarlySetupCleanupTests(unittest.TestCase):
     sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").exists(),
     "the orchestration entry point requires the macOS sandbox launcher",
 )
-class AcceptedOrchestrationTests(unittest.TestCase):
-    """Run the accepted main path with all native/network actions mocked."""
+class DraftOrchestrationTests(unittest.TestCase):
+    """Exercise dormant wiring with mocks, not hosted isolation evidence."""
 
-    def test_accepted_path_reaches_passed_and_cleans_base_without_users_setup(self):
+    def test_mocked_path_reaches_passed_and_cleans_synthetic_directories(self):
         parent = Path(
             tempfile.mkdtemp(prefix="alloto-preflight-orchestration-")
         ).resolve()
@@ -885,7 +920,7 @@ class AcceptedOrchestrationTests(unittest.TestCase):
             mock.patch.object(preflight.os, "chown"),
             mock.patch("pwd.getpwnam", side_effect=fake_pwd),
         ):
-            code = preflight.main(
+            code = preflight._draft_main(
                 [],
                 platform="darwin",
                 euid=os.geteuid(),
@@ -930,10 +965,17 @@ class WorkflowTests(unittest.TestCase):
         for forbidden in ("pull_request:", "pull_request_target:", "push:", "schedule:"):
             self.assertNotIn(forbidden, self.active)
 
-    def test_workflow_is_fresh_pinned_and_does_not_cache(self):
+    def test_workflow_refuses_without_checkout_or_provisioning(self):
+        self.assertIn("permissions: {}", self.active)
+        self.assertEqual(sum(line.startswith("      - ") for line in self.active.splitlines()), 1)
+        self.assertIn("status: refused", self.active)
+        self.assertIn("exit 2", self.active)
+        for forbidden in ("uses:", "sudo", "python3", "scripts/tests/"):
+            self.assertNotIn(forbidden, self.active)
+
+    def test_workflow_keeps_the_pinned_runner_and_does_not_cache(self):
         self.assertIn("runs-on: macos-15", self.active)
         self.assertNotIn("-latest", self.active)
-        self.assertIn("actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", self.active)
         for forbidden in (
             "actions/cache",
             "Swatinem/rust-cache",
@@ -954,11 +996,8 @@ class WorkflowTests(unittest.TestCase):
             "crates/alloto",
         ):
             self.assertNotIn(forbidden, self.active)
-        self.assertIn("scripts/tests/d1_runner_preflight.py", self.active)
 
     def test_workflow_uses_no_secrets_external_service_or_deploy(self):
-        self.assertIn("permissions:", self.active)
-        self.assertIn("contents: read", self.active)
         for forbidden in (
             "secrets.",
             "contents: write",
