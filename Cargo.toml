@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/alloto-core", "crates/alloto-desktop"]
+members = [
+    "crates/alloto-core",
+    "crates/alloto-credentials",
+    "crates/alloto-desktop",
+]
 
 [workspace.package]
 version = "0.1.0"
