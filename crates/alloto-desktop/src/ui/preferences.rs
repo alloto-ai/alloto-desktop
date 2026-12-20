@@ -8,6 +8,12 @@
 //! model ID, and the target scope) and never stores key material or a model
 //! response.
 //!
+//! Writes are field-level and serialized by a same-directory cross-process
+//! lock: callers submit only what changed, and the store applies it to the
+//! latest on-disk record without rewriting fields it did not see. Replacement
+//! is Unix-only until the Windows durable replace and ACL behavior are tested;
+//! on other targets the file store is explicitly unavailable.
+//!
 //! The ordinary launch still has no platform provider: the data directory
 //! cannot be chosen here because the installer owner must first confirm a
 //! location that neither an automatic update nor a manual overwrite cleans
@@ -20,7 +26,10 @@
 mod store;
 
 #[allow(unused_imports)]
-pub use store::{FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, StoreError, StoredPreferences};
+pub use store::{
+    FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, PreferenceChanges, SelectedModelChange,
+    StoreError, StoredPreferences,
+};
 
 use std::sync::{Arc, Mutex};
 
@@ -36,19 +45,55 @@ pub struct SettingsPreferences {
 /// A secret-free preferences failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreferenceError {
-    /// No durable store is available; nothing was read or written.
+    /// No durable store is available; nothing was read or written. This
+    /// includes platforms whose durable replacement path is not tested.
     Unavailable,
     /// The stored value could not be read.
     ReadFailed,
-    /// The new value could not be written.
+    /// The new value could not be written before it replaced the old one.
     WriteFailed,
+    /// The replacement may have happened, but its durability could not be
+    /// confirmed. The caller must not assume the previous value is still there.
+    WriteUncertain,
+}
+
+/// A change to one or both of the two persisted switches.
+///
+/// `None` keeps the stored value. A caller that owns one switch submits only
+/// that field, so it cannot overwrite a concurrent change to the other one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsChanges {
+    /// `Some` only when the user changed this switch.
+    pub sync_new_models: Option<bool>,
+    /// `Some` only when the user changed this switch.
+    pub auto_update: Option<bool>,
 }
 
 /// Blocking preference reads and writes. Production uses one durable store;
 /// tests inject the in-memory fake so no user directory is touched.
 pub trait PreferenceApi: Send + Sync {
     fn load(&self) -> Result<SettingsPreferences, PreferenceError>;
+
+    /// Save both switches. New callers that own only one switch use
+    /// [`PreferenceApi::save_changes`] so they do not overwrite the other
+    /// field with a stale value.
     fn save(&self, preferences: SettingsPreferences) -> Result<(), PreferenceError>;
+
+    /// Persist only the switches that changed.
+    ///
+    /// The default implementation is for in-memory stores. The file store
+    /// overrides it to apply the patch to the latest record under its
+    /// cross-process lock.
+    fn save_changes(&self, changes: SettingsChanges) -> Result<(), PreferenceError> {
+        let mut preferences = self.load()?;
+        if let Some(sync_new_models) = changes.sync_new_models {
+            preferences.sync_new_models = sync_new_models;
+        }
+        if let Some(auto_update) = changes.auto_update {
+            preferences.auto_update = auto_update;
+        }
+        self.save(preferences)
+    }
 }
 
 /// The provider the ordinary launch uses until a durable store is wired.

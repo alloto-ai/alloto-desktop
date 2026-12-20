@@ -2,8 +2,11 @@
 //!
 //! Every test uses an injected path under the process temporary directory. No
 //! test reads `HOME`, calls `platform_preferences()`, touches a credential
-//! store, or writes a real user directory.
+//! store, or writes a real user directory. The store is Unix-only until the
+//! Windows durable replacement and ACL path are tested; the non-Unix contract
+//! has its own test file.
 
+#![cfg(unix)]
 // The record is intentionally assembled field by field to show exactly which
 // approved preference each case exercises.
 #![allow(clippy::field_reassign_with_default)]
@@ -16,8 +19,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use alloto_desktop::ui::contract::Scope;
 use alloto_desktop::ui::copy::LanguageSetting;
 use alloto_desktop::ui::preferences::{
-    FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, PreferenceApi, PreferenceError,
-    SettingsPreferences, StoreError, StoredPreferences,
+    FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, PreferenceApi, PreferenceChanges,
+    PreferenceError, SelectedModelChange, SettingsChanges, SettingsPreferences, StoreError,
+    StoredPreferences,
 };
 
 #[cfg(unix)]
@@ -66,6 +70,22 @@ fn sample_record() -> StoredPreferences {
     record
 }
 
+/// A full snapshot expressed as field-level changes. Tests use this only to
+/// seed a record; production callers must submit just the fields they changed.
+fn all_fields(record: &StoredPreferences) -> PreferenceChanges {
+    PreferenceChanges {
+        language: Some(record.language),
+        sync_new_models: Some(record.sync_new_models),
+        auto_update: Some(record.auto_update),
+        remember_key: Some(record.remember_key),
+        selected_model: match &record.selected_model {
+            Some(model) => SelectedModelChange::Select(model.clone()),
+            None => SelectedModelChange::Clear,
+        },
+        scope: Some(record.scope.clone()),
+    }
+}
+
 #[test]
 fn missing_file_reads_defaults_without_creating_anything() {
     let tree = TempTree::new();
@@ -90,7 +110,9 @@ fn save_then_load_roundtrips_every_approved_field() {
     let store = FilePreferences::new(&path);
 
     let record = sample_record();
-    store.save_record(&record).expect("save record");
+    store
+        .update(all_fields(&record))
+        .expect("write record from field changes");
 
     assert_eq!(store.load_record().expect("load record"), record);
     // The UI-facing subset is exactly the two switches.
@@ -110,7 +132,7 @@ fn disabled_switches_are_written_explicitly_and_survive_a_restart() {
     let store = FilePreferences::new(&path);
 
     store
-        .save_record(&StoredPreferences::default())
+        .update(PreferenceChanges::default())
         .expect("save defaults");
     let contents = fs::read_to_string(&path).expect("read raw record");
     assert!(
@@ -219,6 +241,71 @@ another_tool = a = b
 }
 
 #[test]
+fn save_changes_updates_only_the_submitted_switch() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(
+        &path,
+        "version = 1\nsync_new_models = false\nauto_update = true\n",
+    )
+    .expect("write record");
+
+    FilePreferences::new(&path)
+        .save_changes(SettingsChanges {
+            sync_new_models: Some(true),
+            auto_update: None,
+        })
+        .expect("save one switch");
+
+    let record = FilePreferences::new(&path)
+        .load_record()
+        .expect("reload record");
+    assert!(record.sync_new_models);
+    assert!(
+        record.auto_update,
+        "a switch the caller did not submit keeps its on-disk value"
+    );
+}
+
+#[test]
+fn only_submitted_fields_change() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(
+        &path,
+        "\
+version = 1
+language = chinese
+sync_new_models = false
+auto_update = false
+remember_key = true
+selected_model = claude-sonnet-4.5
+target_scope = wsl:Ubuntu-24.04
+future_feature = alpha
+",
+    )
+    .expect("write record");
+
+    let store = FilePreferences::new(&path);
+    let before = store.load_record().expect("load before");
+
+    let mut change = PreferenceChanges::default();
+    change.language = Some(LanguageSetting::English);
+    store.update(change).expect("change only the language");
+
+    let after = store.load_record().expect("load after");
+    assert_eq!(after.language, LanguageSetting::English);
+    assert_eq!(after.sync_new_models, before.sync_new_models);
+    assert_eq!(after.auto_update, before.auto_update);
+    assert_eq!(after.remember_key, before.remember_key);
+    assert_eq!(after.selected_model, before.selected_model);
+    assert_eq!(after.scope, before.scope);
+    assert_eq!(after.unknown_fields(), before.unknown_fields());
+}
+
+#[test]
 fn special_characters_roundtrip_within_values() {
     let tree = TempTree::new();
     let path = tree.file();
@@ -227,7 +314,9 @@ fn special_characters_roundtrip_within_values() {
     record.selected_model = Some("model/with:chars = tab\tand\\slash".to_owned());
     record.scope = Scope::wsl("Ubuntu = 24.04 \\ test");
 
-    store.save_record(&record).expect("save escaped record");
+    store
+        .update(all_fields(&record))
+        .expect("save escaped record");
     assert_eq!(store.load_record().expect("load escaped record"), record);
 }
 
@@ -238,12 +327,33 @@ fn saving_the_same_record_is_idempotent() {
     let store = FilePreferences::new(&path);
     let record = sample_record();
 
-    store.save_record(&record).expect("first save");
+    store.update(all_fields(&record)).expect("first save");
     let first = fs::read(&path).expect("read first");
-    store.save_record(&record).expect("second save");
+    store.update(all_fields(&record)).expect("second save");
     let second = fs::read(&path).expect("read second");
 
     assert_eq!(first, second, "normalized saves must be byte-stable");
+}
+
+#[test]
+fn a_no_op_update_is_byte_stable() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+    store
+        .update(all_fields(&sample_record()))
+        .expect("seed record");
+    let before = fs::read(&path).expect("read before no-op");
+
+    store
+        .update(PreferenceChanges::default())
+        .expect("no-op update");
+
+    assert_eq!(
+        fs::read(&path).expect("read after no-op"),
+        before,
+        "an update that submits no fields must not rewrite the record"
+    );
 }
 
 #[test]
@@ -275,8 +385,8 @@ fn future_version_is_refused_and_the_original_is_retained() {
     );
     assert_eq!(
         store
-            .save_record(&StoredPreferences::default())
-            .expect_err("a record save must not overwrite a future file"),
+            .update(PreferenceChanges::default())
+            .expect_err("a field update must not overwrite a future file"),
         StoreError::FutureVersion(999)
     );
 
@@ -315,6 +425,57 @@ fn corrupt_record_is_refused_and_the_original_is_retained() {
         before,
         "the corrupt file must be byte-for-byte unchanged"
     );
+}
+
+#[test]
+fn prohibited_secret_catalog_and_validation_fields_are_refused_without_echoing_values() {
+    const CANARY: &str = "canary-do-not-echo-this-value";
+    let tree = TempTree::new();
+    let path = tree.file();
+    let parent = path.parent().expect("parent").to_owned();
+    fs::create_dir_all(&parent).expect("create parent");
+
+    for key in [
+        "api_key",
+        "openai_api_key",
+        "access_token",
+        "model_catalog",
+        "last_validated",
+        "authorization_result",
+    ] {
+        let contents = format!("version = 1\n{key} = {CANARY}\n");
+        fs::write(&path, &contents).expect("write prohibited field");
+        let before = fs::read(&path).expect("read prohibited field");
+        let store = FilePreferences::new(&path);
+
+        let error = store
+            .load_record()
+            .expect_err("prohibited field is refused");
+        assert_eq!(error, StoreError::ReservedField { line: 2 });
+        let diagnostic = format!("{error:?}");
+        assert!(
+            !diagnostic.contains(CANARY),
+            "the diagnostic must not echo the value: {diagnostic}"
+        );
+
+        assert_eq!(
+            store
+                .update(PreferenceChanges::default())
+                .expect_err("a field update must not rewrite a prohibited field"),
+            StoreError::ReservedField { line: 2 }
+        );
+        assert_eq!(
+            store
+                .save(SettingsPreferences::default())
+                .expect_err("a switch save must not rewrite a prohibited field"),
+            PreferenceError::WriteFailed
+        );
+        assert_eq!(
+            fs::read(&path).expect("read after refusal"),
+            before,
+            "a prohibited field must be left byte-for-byte untouched"
+        );
+    }
 }
 
 #[test]
@@ -383,10 +544,14 @@ fn impossible_destination_reports_failure_without_disturbing_the_original() {
     // The destination cannot exist because its parent is a regular file. The
     // store reports a failure before any write and never touches that file.
     assert_eq!(
-        store
-            .save_record(&StoredPreferences::default())
-            .expect_err("parent is a file"),
+        store.load_record().expect_err("parent is a file"),
         StoreError::Unreadable
+    );
+    assert_eq!(
+        store
+            .update(PreferenceChanges::default())
+            .expect_err("parent is a file"),
+        StoreError::WriteFailed
     );
     assert_eq!(
         store
@@ -403,7 +568,6 @@ fn impossible_destination_reports_failure_without_disturbing_the_original() {
     );
 }
 
-#[cfg(unix)]
 #[test]
 fn new_directory_is_private_and_the_record_is_owner_only() {
     let tree = TempTree::new();
@@ -411,25 +575,60 @@ fn new_directory_is_private_and_the_record_is_owner_only() {
     let store = FilePreferences::new(&path);
 
     store
-        .save_record(&StoredPreferences::default())
+        .update(PreferenceChanges::default())
         .expect("save record");
 
     let directory = path.parent().expect("parent");
     assert_eq!(mode(directory), 0o700);
     assert_eq!(mode(&path), 0o600);
+    let lock = directory.join(".preferences.conf.lock");
+    assert_eq!(mode(&lock), 0o600, "the lock file is owner-only");
 
-    let entries: Vec<_> = fs::read_dir(directory)
+    let mut entries: Vec<_> = fs::read_dir(directory)
         .expect("read data directory")
         .map(|entry| entry.expect("entry").file_name())
         .collect();
+    entries.sort();
+    let expected = vec![
+        std::ffi::OsString::from(".preferences.conf.lock"),
+        path.file_name().expect("file name").to_os_string(),
+    ];
     assert_eq!(
-        entries,
-        vec![path.file_name().expect("file name").to_os_string()],
-        "no temporary file may be left behind"
+        entries, expected,
+        "the record and retained lock file are the only entries; no temporary file is left behind"
     );
 }
 
-#[cfg(unix)]
+#[test]
+fn a_missing_nested_parent_is_created_private() {
+    let tree = TempTree::new();
+    let path = tree
+        .root
+        .join("first")
+        .join("second")
+        .join("preferences.conf");
+    let store = FilePreferences::new(&path);
+
+    store
+        .update(PreferenceChanges::default())
+        .expect("create nested record");
+
+    assert_eq!(mode(path.parent().expect("parent")), 0o700);
+    assert_eq!(
+        mode(
+            path.parent()
+                .expect("parent")
+                .parent()
+                .expect("grandparent")
+        ),
+        0o700
+    );
+    assert_eq!(
+        store.load_record().expect("load nested record"),
+        StoredPreferences::default()
+    );
+}
+
 #[test]
 fn replacing_a_loose_file_tightens_its_permissions() {
     let tree = TempTree::new();
@@ -441,13 +640,93 @@ fn replacing_a_loose_file_tightens_its_permissions() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("loosen record");
 
     FilePreferences::new(&path)
-        .save_record(&StoredPreferences::default())
+        .update(PreferenceChanges::default())
         .expect("replace record");
 
     assert_eq!(mode(&path), 0o600, "the replacement must be owner-only");
+    assert_eq!(mode(&directory.join(".preferences.conf.lock")), 0o600);
     // An existing parent is not silently chmodded: only the record is ours to
     // tighten when the caller chose the directory.
     assert_eq!(mode(directory), 0o755);
+}
+
+#[test]
+fn a_read_only_directory_fails_before_replacing_the_record() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let directory = path.parent().expect("parent");
+    fs::create_dir_all(directory).expect("create existing directory");
+    fs::write(&path, "version = 1\nauto_update = false\n").expect("write valid record");
+    let before = fs::read(&path).expect("read before");
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500))
+        .expect("make directory read-only");
+
+    let result = FilePreferences::new(&path).update(PreferenceChanges::default());
+
+    // Restore write permission before assertions so the temporary tree can be
+    // removed even when a check below fails.
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).expect("restore directory");
+
+    assert_eq!(
+        result.expect_err("read-only directory"),
+        StoreError::WriteFailed
+    );
+    assert_eq!(
+        fs::read(&path).expect("read after"),
+        before,
+        "a pre-rename failure leaves the record untouched"
+    );
+}
+
+#[test]
+fn serialized_bytes_over_the_read_bound_are_rejected_before_replacing() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+
+    let mut change = PreferenceChanges::default();
+    change.selected_model = SelectedModelChange::Select("m".repeat(MAX_FILE_BYTES));
+    assert_eq!(
+        store
+            .update(change)
+            .expect_err("a record larger than the read bound cannot be written"),
+        StoreError::RecordTooLarge
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn non_round_trip_values_are_rejected_before_replacing() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(&path, "version = 1\nsync_new_models = true\n").expect("write valid record");
+    let before = fs::read(&path).expect("read before");
+    let store = FilePreferences::new(&path);
+
+    let mut change = PreferenceChanges::default();
+    change.scope = Some(Scope::wsl("Ubuntu "));
+    assert_eq!(
+        store
+            .update(change)
+            .expect_err("trailing whitespace in the scope would be trimmed on read"),
+        StoreError::NotRoundTrip
+    );
+
+    let mut change = PreferenceChanges::default();
+    change.selected_model = SelectedModelChange::Select("claude ".to_owned());
+    assert_eq!(
+        store
+            .update(change)
+            .expect_err("trailing whitespace in the model ID would be trimmed on read"),
+        StoreError::NotRoundTrip
+    );
+
+    assert_eq!(
+        fs::read(&path).expect("read after"),
+        before,
+        "a rejected update leaves the record untouched"
+    );
 }
 
 #[cfg(unix)]
@@ -461,21 +740,26 @@ fn empty_model_and_distro_are_rejected_before_any_write() {
     let path = tree.file();
     let store = FilePreferences::new(&path);
 
-    let mut empty_model = StoredPreferences::default();
-    empty_model.selected_model = Some(String::new());
+    let mut empty_model = PreferenceChanges::default();
+    empty_model.selected_model = SelectedModelChange::Select(String::new());
     assert_eq!(
-        store.save_record(&empty_model).expect_err("empty model"),
+        store.update(empty_model).expect_err("empty model"),
         StoreError::WriteFailed
     );
     assert!(!path.exists());
+    assert!(
+        !path.parent().expect("parent").exists(),
+        "invalid submitted values are rejected before creating the data directory"
+    );
 
-    let mut empty_distro = StoredPreferences::default();
-    empty_distro.scope = Scope::wsl("");
+    let mut empty_distro = PreferenceChanges::default();
+    empty_distro.scope = Some(Scope::wsl(""));
     assert_eq!(
-        store.save_record(&empty_distro).expect_err("empty distro"),
+        store.update(empty_distro).expect_err("empty distro"),
         StoreError::WriteFailed
     );
     assert!(!path.exists());
+    assert!(!path.parent().expect("parent").exists());
 }
 
 #[test]
@@ -484,7 +768,7 @@ fn the_record_never_mentions_key_material_or_catalog_payloads() {
     let path = tree.file();
     let store = FilePreferences::new(&path);
     store
-        .save_record(&sample_record())
+        .update(all_fields(&sample_record()))
         .expect("save sample record");
 
     let contents = fs::read_to_string(&path).expect("read record");
