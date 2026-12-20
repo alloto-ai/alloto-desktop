@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[path = "../src/ui/mod.rs"]
 mod ui;
@@ -9,12 +10,16 @@ use alloto_core::install::{
     self, ClientInstall, Detection, ErrorCode as InstallErrorCode, Issue as InstallIssue,
     SCOPE_NATIVE,
 };
+use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
     Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope,
     Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
+use ui::credentials::{
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEntryStatus, SyntheticCredentials,
+};
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
@@ -1389,16 +1394,20 @@ fn connect_and_settings_copy_do_not_claim_input_keychain_or_two_calls() {
 
 #[test]
 fn preview_view_has_no_keyboard_or_clipboard_key_input() {
-    let app = include_str!("../src/ui/app.rs");
+    let mut session = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
+    assert!(!session.key_entry_enabled());
+    assert!(session.key_entry_status().is_none());
+    assert!(session.begin_key_load().is_none());
+    assert!(session.begin_key_save().is_none());
+    assert!(session.paste_key_text("sk-test-key").is_err());
+    assert!(session.masked_key().is_none());
+
     let example = include_str!("../examples/ui_preview.rs");
     let copy = include_str!("../src/ui/copy.rs");
-
-    for source in [app, example] {
-        assert!(!source.contains("read_from_clipboard"));
-        assert!(!source.contains("on_key_down"));
-        assert!(!source.contains("set_key_input"));
-        assert!(!source.contains("set_test_key_input"));
-    }
+    assert!(!example.contains("read_from_clipboard"));
+    assert!(!example.contains("on_key_down"));
+    assert!(!example.contains("set_key_input"));
+    assert!(!example.contains("set_test_key_input"));
     assert!(!copy.contains("api.alloto.ai"));
     assert!(!copy.contains("Alloto 控制台"));
 }
@@ -1729,16 +1738,25 @@ fn request_level_failure_adds_no_result_rows() {
 #[test]
 fn ordinary_session_never_claims_a_demo_or_a_write() {
     let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    assert!(session.key_entry_enabled());
+    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
     let key = session.text_snapshot();
     assert!(!key.iter().any(|line| line == "演示数据"));
     assert!(
         key.iter()
+            .any(|line| line.contains("可以输入并保存这份 Key"))
+    );
+    assert!(
+        !key.iter()
             .any(|line| line.contains("还没有接通 Key 输入和验证"))
     );
     assert!(
         !key.iter()
             .any(|line| line.contains("Alloto 会验证这份 Key"))
     );
+    assert!(session.masked_key().is_none());
+    assert!(session.configure().is_none());
+    assert!(session.state.results.is_none());
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
@@ -1746,6 +1764,11 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
         clients
             .iter()
             .any(|line| line.contains("这个版本还没有接通配置写入"))
+    );
+    assert!(
+        clients
+            .iter()
+            .any(|line| line.contains("输入后保存，或载入系统凭据中已保存的 Key"))
     );
 
     session.set_screen(Screen::Results);
@@ -1774,6 +1797,228 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(!settings.iter().any(|line| line == &up_to_date));
     assert!(session.state.settings.last_sync.is_none());
     assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
+}
+
+fn key_entry_session(api: Arc<SyntheticCredentials>) -> UiSession {
+    let detection = native_inventory(&["claude-code"]);
+    UiSession::new(
+        Box::new(ui::ordinary::OrdinaryCore::with_detection(detection)),
+        Language::Chinese,
+    )
+    .with_key_entry(api)
+}
+
+fn apply_load(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
+    let job = session.begin_key_load().expect("load starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    })
+}
+
+fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &str) -> bool {
+    let job = session.begin_key_save().expect("save starts");
+    let CredentialJob::Save { generation, .. } = job else {
+        panic!("expected a save job");
+    };
+    session.apply_key_outcome(CredentialOutcome::Save {
+        generation,
+        result: api.store(&StoredApiKey::parse(candidate).expect("candidate key")),
+    })
+}
+
+#[test]
+fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+
+    let startup = session.text_snapshot();
+    assert!(api.calls().is_empty(), "launch must not touch the store");
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+    assert!(
+        startup
+            .iter()
+            .any(|line| line.contains("可以输入并保存这份 Key"))
+    );
+    assert!(
+        !startup
+            .iter()
+            .any(|line| line.contains("stored-secret-old"))
+    );
+
+    session
+        .paste_key_text("draft-plain-text")
+        .expect("single-line paste");
+    let snapshot = session.text_snapshot();
+    assert_eq!(session.masked_key().as_deref(), Some(KEY_MASK));
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("draft-plain-text"))
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains(&format!("Key: {KEY_MASK}")))
+    );
+    assert!(
+        session.key_for_copy().is_none(),
+        "a credential-store key must never be copyable from Steps"
+    );
+}
+
+#[test]
+fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(session.masked_key().as_deref(), Some(KEY_MASK));
+    assert!(session.key_for_copy().is_none());
+
+    // Reopening a window must load the same stored key only when asked.
+    let mut reopened = key_entry_session(api.clone());
+    assert!(api.calls().iter().all(|call| *call == "read"));
+    assert!(apply_load(&mut reopened, &api));
+    assert_eq!(reopened.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+
+    session
+        .paste_key_text("replacement-secret")
+        .expect("replacement draft");
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(
+        apply_save(&mut session, &api, "replacement-secret"),
+        "the failure result is accepted and shown"
+    );
+    assert!(
+        matches!(
+            session.key_entry_status(),
+            Some(KeyEntryStatus::Unsaved(CredentialError::AccessDenied))
+        ),
+        "failed save must be reported as unsaved"
+    );
+    assert_eq!(
+        session.masked_key().as_deref(),
+        Some(KEY_MASK),
+        "the retry draft stays masked"
+    );
+    assert!(api.stored_matches("stored-secret-old"));
+    let failed = session.text_snapshot();
+    assert!(
+        failed
+            .iter()
+            .any(|line| line.contains("保存失败，保存结果未确认"))
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
+    );
+    for plaintext in ["stored-secret-old", "replacement-secret"] {
+        assert!(!failed.iter().any(|line| line.contains(plaintext)));
+    }
+
+    assert!(apply_save(&mut session, &api, "replacement-secret"));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
+    assert!(api.stored_matches("replacement-secret"));
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("遮罩后的重试草稿已清除"))
+    );
+}
+
+#[test]
+fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    session.paste_key_text("first-secret").expect("first draft");
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(apply_save(&mut session, &api, "first-secret"));
+
+    assert!(!session.key_entry_has_active());
+    assert!(session.key_entry_has_draft());
+    assert!(!api.stored_is_some());
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("已保留遮罩后的重试输入"))
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("本次会话没有已载入的旧 Key"))
+    );
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
+    );
+    assert!(!snapshot.iter().any(|line| line.contains("first-secret")));
+}
+
+#[test]
+fn windows_session_only_key_is_not_saved_and_asks_for_reentry() {
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let mut session = key_entry_session(api.clone());
+    session
+        .paste_key_text("session-only-secret")
+        .expect("session draft");
+    assert!(session.begin_key_save().is_none());
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::SessionOnly)
+    );
+    assert!(api.calls().is_empty(), "no persistence substitute may run");
+    assert_eq!(session.masked_key().as_deref(), Some(KEY_MASK));
+
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("重启后需要重新输入"))
+    );
+    assert!(snapshot.iter().any(|line| line.contains("输入草稿已清除")));
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("未写入任何持久存储"))
+    );
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("session-only-secret"))
+    );
+}
+
+#[test]
+fn denied_access_is_not_reported_as_a_fine_grained_cancel() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Denied));
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("无法区分拒绝和取消"))
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("更新构建后可能需要重新授权"))
+    );
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("已取消") || line.contains("cancelled"))
+    );
 }
 
 fn native_inventory(installed: &[&str]) -> Detection {

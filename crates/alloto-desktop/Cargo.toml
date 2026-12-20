@@ -13,8 +13,14 @@ path = "src/main.rs"
 
 [dependencies]
 alloto-core.workspace = true
+alloto-credentials = { path = "../alloto-credentials" }
 gpui.workspace = true
 gpui_platform.workspace = true
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Used only by the CI screenshot validator; png is already in Cargo.lock as a
 # transitive dependency of GPUI.
 png = "0.18.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }

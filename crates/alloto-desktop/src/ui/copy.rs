@@ -19,7 +19,10 @@
 
 use std::env;
 
+use alloto_credentials::{CredentialError, KeyIssue};
+
 use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope};
+use super::credentials::{CredentialAvailability, KeyEntryStatus};
 use super::model::{ManualCopyUnavailable, Screen};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,6 +120,10 @@ macro_rules! button_labels {
 
 button_labels! {
     Continue => "Continue", "继续";
+    SaveKey => "Save key", "保存 Key";
+    LoadSavedKey => "Load saved key", "载入已保存的 Key";
+    PasteKey => "Paste", "粘贴";
+    UseSessionKey => "Use for this run", "仅在本次运行中使用";
     Validating => "Validating…", "验证中";
     Configure => "Configure", "配置";
     ConfigureSelected => "Configure selected", "配置选中的客户端";
@@ -381,6 +388,182 @@ impl Copy {
             "读取模型清单时会同时验证 Key，后续配置复用这份清单。",
             "Reading the model list also validates the key; later configuration reuses that list.",
         )
+    }
+
+    /// Shown on the ordinary Key screen while model fetch and configuration are
+    /// still deferred. It does not claim the key was validated.
+    pub fn key_entry_guidance(self) -> &'static str {
+        self.text(
+            "可以输入并保存这份 Key。模型获取、配置写入和撤销还没有接通，保存不会联网。",
+            "You can enter and save this key. Model fetch, configuration writes, and undo are not wired yet; saving makes no network request.",
+        )
+    }
+
+    /// Storage explanation for the explicit credential lifecycle. The preview
+    /// keeps the older session-only note through [`Copy::key_storage_note`].
+    pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
+        match availability {
+            CredentialAvailability::Persistent => self.text(
+                "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
+                "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
+            ),
+            CredentialAvailability::SessionOnly => self.text(
+                "Key 只在本次运行中使用；重启后需要重新输入，不会写入文件或其他存储。",
+                "The key is used only for this run. After a restart you must re-enter it; it is never written to a file or another store.",
+            ),
+            CredentialAvailability::Unavailable => self.text(
+                "此构建无法使用系统凭据存储；不会改用文件、环境变量或其他存储。",
+                "This build cannot use the system credential store. It does not fall back to a file, an environment variable, or another store.",
+            ),
+        }
+    }
+
+    pub fn key_entry_missing_guidance(self) -> &'static str {
+        self.text(
+            "还没有可用的 Key。输入后保存，或载入系统凭据中已保存的 Key。",
+            "No key is available yet. Enter and save one, or load a key already saved in the system credential store.",
+        )
+    }
+
+    /// The manual-steps screen never shows or copies a real credential.
+    pub fn key_entry_steps_deferred(self) -> &'static str {
+        self.text(
+            "模型清单还没有接通，手动步骤的模型值暂不可用。保存的 Key 不会在这里显示或复制。",
+            "The model list is not wired yet, so the manual step's model value is unavailable. A saved key is never shown or copied here.",
+        )
+    }
+
+    /// A status line for the explicit Key lifecycle. It never includes the key
+    /// or a fragment of it.
+    pub fn key_entry_status_text(
+        self,
+        status: &KeyEntryStatus,
+        has_draft: bool,
+        has_active: bool,
+        availability: CredentialAvailability,
+    ) -> String {
+        match status {
+            KeyEntryStatus::Idle if availability == CredentialAvailability::SessionOnly => self
+                .text(
+                    "输入后仅在本次运行中使用；重启后需要重新输入。",
+                    "After you enter it, the key is used for this run only; re-enter it after a restart.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Idle if has_draft => self
+                .text(
+                    "输入完成后保存。",
+                    "Finish entering the key, then save it.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Idle => self
+                .text(
+                    "尚未检查系统凭据；选择载入已保存的 Key。",
+                    "The system store has not been checked; choose Load saved key.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Loading => self
+                .text(
+                    "正在读取系统凭据。若系统提示解锁或允许访问，请先完成。",
+                    "Reading the system credential. If the system asks you to unlock or allow access, complete that first.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Saving => self
+                .text(
+                    "正在保存到系统凭据。若系统提示允许访问，请先完成。关闭窗口后，已经开始的保存可能仍会完成；如果退出应用前未确认结果，则保存结果未知。",
+                    "Saving to the system credential. If the system asks you to allow access, complete that first. A save already underway may finish after closing the window. If the app exits before confirming the save, the result is unknown.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Loaded => self
+                .text(
+                    "已授权读取已保存的 Key，本次运行可以使用。",
+                    "The saved key was read with authorization and is available for this run.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Saved => self
+                .text(
+                    "已保存到系统凭据，遮罩后的重试草稿已清除。",
+                    "Saved to the system credential; the masked retry draft was cleared.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Missing => self
+                .text(
+                    "系统凭据中没有 Alloto 的 Key。输入后可以保存。",
+                    "No Alloto key is stored. You can enter one and save it.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Denied => self
+                .text(
+                    "系统拒绝访问，或系统提示未获批准。系统接口无法区分拒绝和取消，请重试；更新构建后可能需要重新授权或重新输入 Key。",
+                    "The system refused access, or its prompt was not approved. The native API cannot tell a refusal from a cancelled prompt; retry. After a build change you may need to authorize it again or re-enter the key.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Locked => self
+                .text(
+                    "系统凭据已锁定。请先在系统中解锁，再选择载入已保存的 Key。",
+                    "The system store is locked. Unlock it in the operating system, then choose Load saved key again.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Unavailable => self
+                .text(
+                    "此构建无法使用系统凭据存储；不会改用文件或其他存储。",
+                    "This build cannot use the system credential store; it does not fall back to a file or another store.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Invalid(issue) => match issue {
+                KeyIssue::Empty => self
+                    .text("Key 不能为空。", "The key cannot be empty.")
+                    .to_owned(),
+                KeyIssue::ControlCharacter => self
+                    .text(
+                        "Key 不能包含换行或其他控制字符；一次只粘贴一行纯文本。",
+                        "The key cannot contain a newline or another control character; paste one plain-text line at a time.",
+                    )
+                    .to_owned(),
+                KeyIssue::TooLong => self
+                    .text("Key 太长。", "The key is too long.")
+                    .to_owned(),
+            },
+            KeyEntryStatus::Unsaved(error) => {
+                let reason = match error {
+                    CredentialError::AccessDenied => self.text(
+                        "保存失败，保存结果未确认：系统拒绝访问，或提示未获批准。",
+                        "Save failed and the result is unconfirmed: the system refused access, or its prompt was not approved. ",
+                    ),
+                    CredentialError::InteractionRequired => self.text(
+                        "保存失败，保存结果未确认：系统凭据已锁定。",
+                        "Save failed and the result is unconfirmed: the system store is locked. ",
+                    ),
+                    _ => self.text(
+                        "保存失败，保存结果未确认。",
+                        "Save failed and the result is unconfirmed. ",
+                    ),
+                };
+                let consequence = if has_active {
+                    self.text(
+                        "已保留遮罩后的重试输入，原来保存或载入的 Key 仍在使用。",
+                        "The masked retry input is kept and the previously saved or loaded key is still in use.",
+                    )
+                } else {
+                    self.text(
+                        "已保留遮罩后的重试输入；本次会话没有已载入的旧 Key。",
+                        "The masked retry input is kept; this session has no previously loaded key.",
+                    )
+                };
+                format!("{reason}{consequence}")
+            }
+            KeyEntryStatus::SessionOnly => self
+                .text(
+                    "已转为本次运行使用，输入草稿已清除；重启后需要重新输入，未写入任何持久存储。",
+                    "Moved into this run and the input draft was cleared; after a restart you must re-enter it, and nothing was persisted.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Failed(_) => self
+                .text(
+                    "读取或保存系统凭据失败。请重试；不会改用文件或其他存储。",
+                    "The system credential operation failed. Retry; there is no file or alternate-store fallback.",
+                )
+                .to_owned(),
+        }
     }
 
     pub fn no_key_guidance(self) -> &'static str {
