@@ -11,7 +11,8 @@
 #   * permissions: contents: read, no secrets, no environment, no write token,
 #   * no artifact upload, no GitHub Release, no R2/DNS/registry step, and no
 #     publication of any kind. Outputs stay on the runner and are printed as
-#     names and SHA-256 digests only,
+#     names and SHA-256 digests only; the job summary records observed updater
+#     payload bytes separately from the configured 128 MiB trial ceiling,
 #   * no machine-wide configuration (no Defender exclusions), and the exact
 #     cargo-packager 0.11.8 release (never a pre-release) is required.
 #
@@ -183,6 +184,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: pwsh -NoProfile -File scripts/release/package-windows.ps1
+
+      - name: Verify and summarize updater payload (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/release/check-packaging-config.py \
+            --verify-payload "${{ matrix.target }}" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify and summarize updater payload (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python scripts/release/check-packaging-config.py `
+            --verify-payload "${{ matrix.target }}" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) {
+            throw "updater payload verification failed"
+          }
 
       - name: Record that nothing was published (Unix)
         if: always() && runner.os != 'Windows'
