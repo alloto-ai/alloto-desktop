@@ -24,3 +24,15 @@ png = "0.18.1"
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }
+
+[dev-dependencies]
+# The ordinary UI tests need the literal loopback model endpoint. Enabling the
+# feature here applies only to test/example targets; production builds keep the
+# immutable HTTPS literal and cannot construct any other endpoint.
+alloto-core = { workspace = true, features = ["test-endpoint"] }
+
+[features]
+# Explicit opt-in for hosted isolation/integration builds. The ordinary UI
+# tests get the same endpoint through the dev-dependency above. Production never
+# enables this feature.
+test-endpoint = ["alloto-core/test-endpoint"]

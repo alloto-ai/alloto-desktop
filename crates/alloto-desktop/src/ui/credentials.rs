@@ -6,6 +6,11 @@
 //! one reused store. Only one request is in flight at a time; a result that
 //! belongs to an older request is ignored.
 //!
+//! After a successful save or load, the session runs exactly one read-only
+//! model-list check off the UI thread. That check has its own request id and
+//! key revision, so a late result for a replaced key is discarded and save
+//! status stays separate from validation status.
+//!
 //! The draft and active secret live here, outside the cloned and debuggable
 //! [`super::model::UiState`]. Both are zeroized on drop, have no `Debug` or
 //! `Clone`, and are never serialized. The field only ever shows a fixed mask;
@@ -24,6 +29,8 @@ use zeroize::Zeroize;
 #[cfg(target_os = "macos")]
 use alloto_credentials::CredentialStore;
 use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES};
+
+use super::contract::{ApiKey as UiApiKey, Issue as UiIssue, KeyValidation, KeyValidator};
 
 /// The fixed mask drawn for any non-empty key. Its length never reveals the
 /// secret's length or any of its characters.
@@ -257,6 +264,8 @@ pub struct KeyEntry {
     status: KeyEntryStatus,
     generation: u64,
     in_flight: Option<InFlight>,
+    validation_request: u64,
+    validation_in_flight: bool,
 }
 
 impl KeyEntry {
@@ -274,6 +283,8 @@ impl KeyEntry {
             },
             generation: 0,
             in_flight: None,
+            validation_request: 0,
+            validation_in_flight: false,
         }
     }
 
@@ -312,20 +323,57 @@ impl KeyEntry {
         self.in_flight.is_some()
     }
 
+    /// True while the explicit Test action's one model-list check is in flight.
+    pub fn is_validating(&self) -> bool {
+        self.validation_in_flight
+    }
+
+    /// The current key revision. It changes on every accepted edit, rejected
+    /// input, load, save, clear, and Change Key, so evidence can be bound to it.
+    pub(crate) fn revision(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether the explicit Test action may start. It needs a private draft or
+    /// an active key, no credential operation in flight, and no check already
+    /// running. It does not depend on a previous save or load result.
+    pub fn can_start_test(&self) -> bool {
+        self.can_accept_input()
+            && self.in_flight.is_none()
+            && !self.validation_in_flight
+            && (self.has_draft() || self.active.is_some())
+    }
+
     /// The only rendering of a non-empty draft or active secret.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)
     }
 
     fn edit_started(&mut self) {
-        if matches!(self.in_flight, Some(InFlight::Load(_))) {
-            // The read continues, but its result must not overwrite the draft
-            // the user has since edited.
-            self.generation = self.generation.wrapping_add(1);
-        }
+        // Every accepted edit starts a new key revision. A read or model check
+        // that belongs to the previous revision must be ignored when it lands,
+        // even if its result says the old key was fine.
+        self.abandon_validation();
+        self.generation = self.generation.wrapping_add(1);
         if !matches!(self.status, KeyEntryStatus::Unsaved(_)) {
             self.status = KeyEntryStatus::Idle;
         }
+    }
+
+    /// Discard any in-flight model check so a replacement, clear, load or save
+    /// cannot let its late result describe the old key.
+    pub(crate) fn abandon_validation(&mut self) {
+        if self.validation_in_flight {
+            self.validation_request = self.validation_request.wrapping_add(1);
+            self.validation_in_flight = false;
+        }
+    }
+
+    /// Withdraw evidence without changing the active key. Used when the user
+    /// asks to change keys or starts a new explicit request.
+    pub(crate) fn invalidate_validation(&mut self) {
+        self.abandon_validation();
+        self.generation = self.generation.wrapping_add(1);
     }
 
     fn busy(&self) -> Result<(), KeyEditError> {
@@ -409,6 +457,7 @@ impl KeyEntry {
         if !self.can_accept_input() || self.in_flight.is_some() || self.has_draft() {
             return None;
         }
+        self.abandon_validation();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.in_flight = Some(InFlight::Load(generation));
@@ -424,6 +473,8 @@ impl KeyEntry {
             return None;
         }
 
+        // A real save attempt supersedes Test evidence even if parsing rejects it.
+        self.invalidate_validation();
         let draft = self.draft.duplicate();
         let key = match ApiKey::parse(draft.into_string()) {
             Ok(key) => key,
@@ -437,6 +488,7 @@ impl KeyEntry {
             }
         };
 
+        let generation = self.generation;
         if self.availability == CredentialAvailability::SessionOnly {
             self.draft.clear();
             self.active = Some(key);
@@ -444,8 +496,6 @@ impl KeyEntry {
             return None;
         }
 
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
         self.in_flight = Some(InFlight::Save(generation));
         self.status = KeyEntryStatus::Saving;
         Some(CredentialJob::Save {
@@ -522,6 +572,90 @@ impl KeyEntry {
             }
         }
     }
+
+    /// Start exactly one explicit Test check. A private draft is validated
+    /// first and is not moved, saved, or used to change the active key. When
+    /// there is no draft, the explicitly loaded/active key is checked. A
+    /// credential operation or another Test in flight starts nothing, so a
+    /// repeated submission cannot issue a second GET.
+    pub(crate) fn begin_test(
+        &mut self,
+        validator: Arc<dyn KeyValidator>,
+    ) -> Option<KeyValidationJob> {
+        if self.validation_in_flight || self.in_flight.is_some() {
+            return None;
+        }
+        let key = if self.has_draft() {
+            let draft = self.draft.duplicate();
+            UiApiKey::new(draft.into_string())
+        } else {
+            UiApiKey::new(self.active.as_ref()?.expose().to_owned())
+        };
+        self.validation_request = self.validation_request.wrapping_add(1);
+        self.validation_in_flight = true;
+        Some(KeyValidationJob {
+            request: self.validation_request,
+            revision: self.generation,
+            key,
+            validator,
+        })
+    }
+
+    /// Accept a Test result only when both its request id and key revision
+    /// still match. A late result for a replaced or edited key is discarded
+    /// without touching the current request.
+    pub(crate) fn apply_validation(
+        &mut self,
+        outcome: KeyValidationOutcome,
+    ) -> Option<AcceptedKeyValidation> {
+        if !self.validation_in_flight || outcome.request != self.validation_request {
+            return None;
+        }
+        self.validation_in_flight = false;
+        if outcome.revision != self.generation {
+            return None;
+        }
+        Some(AcceptedKeyValidation {
+            request: outcome.request,
+            revision: outcome.revision,
+            result: outcome.result,
+        })
+    }
+}
+
+/// A Test result accepted for the current request and key revision.
+pub(crate) struct AcceptedKeyValidation {
+    pub request: u64,
+    pub revision: u64,
+    pub result: Result<KeyValidation, UiIssue>,
+}
+
+/// One model-list check for a specific key revision. The secret stays in this
+/// job until the background executor drops it; the job has no `Debug` output.
+pub struct KeyValidationJob {
+    request: u64,
+    revision: u64,
+    key: UiApiKey,
+    validator: Arc<dyn KeyValidator>,
+}
+
+impl KeyValidationJob {
+    /// Blocking check, run by the caller on a background executor.
+    pub fn execute(self) -> KeyValidationOutcome {
+        let result = self.validator.validate(&self.key);
+        KeyValidationOutcome {
+            request: self.request,
+            revision: self.revision,
+            result,
+        }
+    }
+}
+
+/// The secret-free result the background check sends back to the view.
+pub struct KeyValidationOutcome {
+    request: u64,
+    revision: u64,
+    result: Result<KeyValidation, UiIssue>,
 }
 
 /// A credential operation that the view runs on the background executor.

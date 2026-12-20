@@ -121,6 +121,7 @@ macro_rules! button_labels {
 button_labels! {
     Continue => "Continue", "继续";
     SaveKey => "Save key", "保存 Key";
+    TestKey => "Test key", "测试 Key";
     LoadSavedKey => "Load saved key", "载入已保存的 Key";
     PasteKey => "Paste", "粘贴";
     UseSessionKey => "Use for this run", "仅在本次运行中使用";
@@ -390,12 +391,37 @@ impl Copy {
         )
     }
 
-    /// Shown on the ordinary Key screen while model fetch and configuration are
-    /// still deferred. It does not claim the key was validated.
+    /// Shown on the ordinary Key screen. Saving does not make a network request;
+    /// the explicit Test action validates the private draft (or the loaded key)
+    /// with one model-list request. Writes and undo stay unavailable.
     pub fn key_entry_guidance(self) -> &'static str {
         self.text(
-            "可以输入并保存这份 Key。模型获取、配置写入和撤销还没有接通，保存不会联网。",
-            "You can enter and save this key. Model fetch, configuration writes, and undo are not wired yet; saving makes no network request.",
+            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单。配置写入和撤销还没有接通。",
+            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request. Configuration writes and undo are not wired yet.",
+        )
+    }
+
+    /// A validation request is running off the UI thread.
+    pub fn key_validation_running(self) -> &'static str {
+        self.text(
+            "正在后台验证 Key 并读取模型…",
+            "Validating the key and reading models in the background…",
+        )
+    }
+
+    /// The successful validation summary. Model ids follow on their own lines.
+    pub fn key_validation_success(self, count: usize) -> String {
+        match self.language {
+            Language::Chinese => format!("验证成功，返回 {count} 个模型。"),
+            Language::English => format!("Validated successfully; {count} models returned."),
+        }
+    }
+
+    /// Shown beside a key that belongs to the credential lifecycle.
+    pub fn key_not_copyable_note(self) -> &'static str {
+        self.text(
+            "Key 只在系统凭据中保存，不会在这里显示或复制。",
+            "The key stays in the system credential store and is never shown or copied here.",
         )
     }
 
@@ -428,8 +454,8 @@ impl Copy {
     /// The manual-steps screen never shows or copies a real credential.
     pub fn key_entry_steps_deferred(self) -> &'static str {
         self.text(
-            "模型清单还没有接通，手动步骤的模型值暂不可用。保存的 Key 不会在这里显示或复制。",
-            "The model list is not wired yet, so the manual step's model value is unavailable. A saved key is never shown or copied here.",
+            "还没有同一次测试成功的模型清单；回到连接页点“测试 Key”后，可复制服务地址和模型名。Key 不会在这里显示或复制。",
+            "No model list from a successful test yet. Test the key on the connect screen to copy the service address and model name. The key is never shown or copied here.",
         )
     }
 
@@ -1040,6 +1066,16 @@ impl Copy {
                         "This build has no copy capability. Use a client that can be configured automatically, or wait for a build that wires the real service address.",
                     )
                     .to_owned(),
+                original: None,
+            },
+            ManualCopyUnavailable::KeyNotCopyable => ErrorText {
+                title: self
+                    .text(
+                        "Key 不会在这里显示或复制",
+                        "The key is not shown or copied here",
+                    )
+                    .to_owned(),
+                guidance: self.key_not_copyable_note().to_owned(),
                 original: None,
             },
         }
