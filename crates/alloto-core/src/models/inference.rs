@@ -8,12 +8,20 @@
 //! Eligibility is decided only by the catalog model id: exactly a canonical
 //! `claude-` id. A non-prefix alias with a valid `behaves_as` annotation, such
 //! as the gateway's `ca1-messages-legacy`, is parsed and retained on the
-//! [`Catalog`] but is never published here. An eligible row that carries an
-//! explicit, canonical `behaves_as` becomes an object so Claude Desktop can
-//! keep the visible id while speaking the official model. The object's label
-//! comes only from the exact gateway `display_name` (never the generic model
-//! name), and is omitted when the gateway sent none. Every other eligible row
-//! stays a plain string.
+//! [`Catalog`] but is never published here.
+//!
+//! Publication requires at least one eligible row anywhere in the catalog with
+//! an explicit, canonical `behaves_as` annotation. With no such annotation -
+//! including a successful catalog with zero eligible Claude rows - the catalog
+//! is unannotated: this mapping never writes, and the transaction layer may
+//! restore a proven app-owned previous field. Scanning is complete before the
+//! 200-row selection so a late annotation is not missed; when no annotated row
+//! is in the first 200, one slot is reserved for the first later annotated
+//! row while catalog order is kept. An annotated row becomes an object so
+//! Claude Desktop can keep the visible id while speaking the official model.
+//! The object's label comes only from the exact gateway `display_name` (never
+//! the generic model name), and is omitted when the gateway sent none. Every
+//! other selected eligible row stays a plain string.
 
 use std::collections::HashSet;
 
@@ -57,16 +65,13 @@ impl InferenceModel {
 pub struct InferenceModels(Vec<InferenceModel>);
 
 impl InferenceModels {
-    /// Build the list from the catalog's rows in catalog order. `None` means
-    /// no eligible Claude row; it is never an instruction to clear the
-    /// existing list.
+    /// Build the list only from a catalog that contains at least one eligible
+    /// explicit `behaves_as` annotation anywhere. `None` means unannotated:
+    /// zero eligible Claude rows and eligible rows without a valid annotation
+    /// are both never an instruction to write or clear the existing list.
     pub fn from_catalog(catalog: &Catalog) -> Option<Self> {
-        let entries = eligible_inference_models(catalog);
-        if entries.is_empty() {
-            None
-        } else {
-            Some(Self(entries))
-        }
+        let rows = eligible_rows(catalog);
+        has_explicit_annotation(&rows).then(|| Self(select_rows(&rows)))
     }
 
     /// The exact ordered visible ids.
@@ -74,8 +79,9 @@ impl InferenceModels {
         self.0.iter().map(|entry| entry.name.as_str())
     }
 
-    /// Serialize in order. Eligible rows without an explicit annotation are
-    /// plain strings; an annotated row is an object. No `supports1m` is written.
+    /// Serialize in order. Selected eligible rows without an explicit
+    /// annotation are plain strings; an annotated row is an object. No
+    /// `supports1m` is written.
     pub fn to_json(&self) -> Value {
         Value::Array(self.0.iter().map(InferenceModel::to_json).collect())
     }
@@ -84,8 +90,12 @@ impl InferenceModels {
 /// What the transaction layer should do with `inferenceModels`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InferenceModelsUpdate {
-    /// No eligible Claude rows. Leave the existing value untouched.
+    /// A successful catalog with zero eligible Claude rows. This is
+    /// unannotated: never write the existing list from the catalog.
     NoEligibleModels,
+    /// Eligible Claude rows exist, but none carries a valid, explicit
+    /// `behaves_as` annotation anywhere. This is unannotated too: never write.
+    NoExplicitAnnotation,
     /// The existing entries already represent the same ordered entries. Leave
     /// them untouched, including any object metadata.
     Unchanged,
@@ -103,8 +113,14 @@ impl InferenceModelsUpdate {
     pub fn replacement(&self) -> Option<Value> {
         match self {
             Self::Replace(models) => Some(models.to_json()),
-            Self::NoEligibleModels | Self::Unchanged => None,
+            Self::NoEligibleModels | Self::NoExplicitAnnotation | Self::Unchanged => None,
         }
+    }
+
+    /// Whether a successful catalog is unannotated. The transaction layer may
+    /// restore a proven app-owned field, but it must never write this list.
+    pub fn is_unannotated(&self) -> bool {
+        matches!(self, Self::NoEligibleModels | Self::NoExplicitAnnotation)
     }
 }
 
@@ -125,19 +141,18 @@ fn is_canonical_claude_id(id: &str) -> bool {
         })
 }
 
-/// Extract eligible Claude entries in catalog order, deduplicated and capped.
+/// Extract every eligible Claude row in catalog order, deduplicated by the
+/// first occurrence and deliberately not capped. The complete scan is what
+/// makes a late annotation observable before the 200-row selection.
 ///
 /// Only the catalog id decides eligibility. A `behaves_as` annotation is used
 /// only when it is itself canonical; otherwise the row stays a plain string.
 /// The annotation and the label are never inferred from a generic model name
 /// or an unrelated alias: the label comes only from the exact `display_name`.
-fn eligible_inference_models(catalog: &Catalog) -> Vec<InferenceModel> {
+fn eligible_rows(catalog: &Catalog) -> Vec<InferenceModel> {
     let mut seen = HashSet::new();
     let mut entries = Vec::new();
     for (index, model) in catalog.models().iter().enumerate() {
-        if entries.len() == INFERENCE_MODELS_LIMIT {
-            break;
-        }
         if !is_canonical_claude_id(&model.id) || !seen.insert(model.id.as_str()) {
             continue;
         }
@@ -164,12 +179,42 @@ fn eligible_inference_models(catalog: &Catalog) -> Vec<InferenceModel> {
     entries
 }
 
-/// Extract canonical `claude-` ids in catalog order, deduplicated and capped.
+fn has_explicit_annotation(rows: &[InferenceModel]) -> bool {
+    rows.iter().any(|row| row.behaves_as.is_some())
+}
+
+/// Select at most 200 eligible rows, preserving catalog order.
+///
+/// Normally this is the first 200 rows. The exceptional case is an annotation
+/// that exists only after those 200: reserving its slot means keeping the
+/// first 199 rows and appending the first later annotated row, which is still
+/// catalog order. Callers only reach selection when an annotation exists.
+fn select_rows(rows: &[InferenceModel]) -> Vec<InferenceModel> {
+    if rows.len() <= INFERENCE_MODELS_LIMIT {
+        return rows.to_vec();
+    }
+    if has_explicit_annotation(&rows[..INFERENCE_MODELS_LIMIT]) {
+        return rows[..INFERENCE_MODELS_LIMIT].to_vec();
+    }
+    let Some(late) = rows[INFERENCE_MODELS_LIMIT..]
+        .iter()
+        .position(|row| row.behaves_as.is_some())
+        .map(|offset| INFERENCE_MODELS_LIMIT + offset)
+    else {
+        return rows[..INFERENCE_MODELS_LIMIT].to_vec();
+    };
+    let mut selected = rows[..INFERENCE_MODELS_LIMIT - 1].to_vec();
+    selected.push(rows[late].clone());
+    selected
+}
+
+/// Extract the ids that this mapping would publish. An unannotated successful
+/// catalog publishes no ids, whether it had zero eligible Claude rows or only
+/// plain eligible rows.
 pub fn eligible_inference_model_ids(catalog: &Catalog) -> Vec<String> {
-    eligible_inference_models(catalog)
-        .into_iter()
-        .map(|entry| entry.name)
-        .collect()
+    InferenceModels::from_catalog(catalog)
+        .map(|models| models.ids().map(str::to_owned).collect())
+        .unwrap_or_default()
 }
 
 /// Whether one existing entry represents the expected entry.
@@ -224,9 +269,14 @@ pub fn inference_models_match(existing: Option<&Value>, models: &InferenceModels
 
 /// Pure plan for the transaction layer.
 pub fn plan_inference_models(catalog: &Catalog, existing: Option<&Value>) -> InferenceModelsUpdate {
-    let Some(models) = InferenceModels::from_catalog(catalog) else {
+    let rows = eligible_rows(catalog);
+    if rows.is_empty() {
         return InferenceModelsUpdate::NoEligibleModels;
-    };
+    }
+    if !has_explicit_annotation(&rows) {
+        return InferenceModelsUpdate::NoExplicitAnnotation;
+    }
+    let models = InferenceModels(select_rows(&rows));
     if inference_models_match(existing, &models) {
         InferenceModelsUpdate::Unchanged
     } else {
@@ -273,8 +323,38 @@ mod tests {
         Catalog::new_with_metadata(models, metadata, Endpoint::production(), &key)
     }
 
+    fn catalog_with_first_annotation(ids: &[&str]) -> Catalog {
+        let annotated = ids
+            .iter()
+            .position(|id| is_canonical_claude_id(id))
+            .unwrap_or(0);
+        let rows: Vec<MetadataRow<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    *id,
+                    None,
+                    None,
+                    (index == annotated).then_some("claude-official"),
+                )
+            })
+            .collect();
+        catalog_with_metadata(&rows)
+    }
+
+    /// A lower-level fixture for matcher/serializer tests that do not need to
+    /// exercise the publication gate.
     fn models(ids: &[&str]) -> InferenceModels {
-        InferenceModels::from_catalog(&catalog(ids)).unwrap()
+        InferenceModels(
+            ids.iter()
+                .map(|id| InferenceModel {
+                    name: (*id).to_owned(),
+                    behaves_as: None,
+                    label_override: None,
+                })
+                .collect(),
+        )
     }
 
     #[test]
@@ -311,7 +391,7 @@ mod tests {
         ];
         let ids: Vec<&str> = accepted.iter().chain(rejected.iter()).copied().collect();
         assert_eq!(
-            eligible_inference_model_ids(&catalog(&ids)),
+            eligible_inference_model_ids(&catalog_with_first_annotation(&ids)),
             accepted,
             "the literal prefix and hyphen-separated lowercase tokens are exact"
         );
@@ -329,8 +409,9 @@ mod tests {
             ids.push(format!("claude-m-{index}"));
         }
         let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let catalog = catalog_with_first_annotation(&ids);
 
-        let got = eligible_inference_model_ids(&catalog(&ids));
+        let got = eligible_inference_model_ids(&catalog);
         assert_eq!(got.len(), INFERENCE_MODELS_LIMIT);
         assert_eq!(got[0], "claude-first");
         assert_eq!(got[1], "claude-m-0");
@@ -341,21 +422,10 @@ mod tests {
 
     #[test]
     fn eligibility_uses_the_catalog_id_not_the_display_name() {
-        let key = ApiKey::parse("sk-test").unwrap();
-        let catalog = Catalog::new(
-            vec![
-                Model {
-                    id: "claude-a".to_owned(),
-                    name: Some("Display A".to_owned()),
-                },
-                Model {
-                    id: "gpt-5".to_owned(),
-                    name: Some("claude-b".to_owned()),
-                },
-            ],
-            Endpoint::production(),
-            &key,
-        );
+        let catalog = catalog_with_metadata(&[
+            ("claude-a", Some("Display A"), None, Some("claude-official")),
+            ("gpt-5", Some("claude-b"), None, None),
+        ]);
 
         assert_eq!(eligible_inference_model_ids(&catalog), ["claude-a"]);
     }
@@ -438,14 +508,25 @@ mod tests {
                 "claude-opus-5-5",
                 Some("Claude Opus 5.5"),
                 Some("Claude Opus 5.5"),
-                None,
+                Some("claude-official"),
             ),
         ]);
 
         assert_eq!(eligible_inference_model_ids(&catalog), ["claude-opus-5-5"]);
         assert_eq!(
             InferenceModels::from_catalog(&catalog).unwrap().to_json(),
-            json!(["claude-opus-5-5"])
+            json!([{
+                "name": "claude-opus-5-5",
+                "behavesAs": "claude-official",
+                "labelOverride": "Claude Opus 5.5"
+            }])
+        );
+        assert!(
+            !InferenceModels::from_catalog(&catalog)
+                .unwrap()
+                .to_json()
+                .to_string()
+                .contains("messages-legacy")
         );
     }
 
@@ -471,11 +552,25 @@ mod tests {
                 Some("claude-"),
             ),
             ("claude-d", Some("Generic D"), Some("Delta"), Some("")),
+            ("claude-anchor", None, None, Some("claude-official")),
         ]);
 
         assert_eq!(
             InferenceModels::from_catalog(&catalog).unwrap().to_json(),
-            json!(["claude-a", "claude-b", "claude-c", "claude-d"])
+            json!([
+                "claude-a",
+                "claude-b",
+                "claude-c",
+                "claude-d",
+                {"name": "claude-anchor", "behavesAs": "claude-official"}
+            ])
+        );
+        assert!(
+            !InferenceModels::from_catalog(&catalog)
+                .unwrap()
+                .to_json()
+                .to_string()
+                .contains("Generic")
         );
     }
 
@@ -602,9 +697,14 @@ mod tests {
 
     #[test]
     fn existing_object_metadata_is_unchanged_when_ordered_names_match() {
-        let catalog = catalog(&["claude-a", "claude-b"]);
+        let catalog = catalog_with_first_annotation(&["claude-a", "claude-b"]);
         let existing = json!([
-            {"name": "claude-a", "extra": "keep", "nested": {"flag": true}},
+            {
+                "name": "claude-a",
+                "behavesAs": "claude-official",
+                "extra": "keep",
+                "nested": {"flag": true}
+            },
             {"name": "claude-b", "extra": [1, 2]}
         ]);
         let before = existing.clone();
@@ -623,6 +723,7 @@ mod tests {
 
         let update = plan_inference_models(&empty, Some(&existing));
         assert_eq!(update, InferenceModelsUpdate::NoEligibleModels);
+        assert!(update.is_unannotated());
         assert!(!update.should_write());
         assert_eq!(update.replacement(), None);
         assert_eq!(
@@ -632,9 +733,94 @@ mod tests {
     }
 
     #[test]
+    fn eligible_rows_without_a_valid_explicit_annotation_are_unannotated() {
+        let plain = catalog(&["claude-a", "claude-b"]);
+        for existing in [None, Some(json!(["claude-a", "claude-b"]))] {
+            let update = plan_inference_models(&plain, existing.as_ref());
+            assert_eq!(update, InferenceModelsUpdate::NoExplicitAnnotation);
+            assert!(update.is_unannotated());
+            assert!(!update.should_write());
+            assert_eq!(update.replacement(), None);
+        }
+
+        // A non-prefix alias annotation is not an eligible annotation.
+        let alias_only = catalog_with_metadata(&[
+            ("ca1-messages-legacy", None, None, Some("claude-official")),
+            ("claude-a", None, None, None),
+        ]);
+        assert_eq!(
+            plan_inference_models(&alias_only, None),
+            InferenceModelsUpdate::NoExplicitAnnotation
+        );
+        assert_eq!(
+            eligible_inference_model_ids(&alias_only),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_late_annotation_reserves_one_slot_and_keeps_catalog_order() {
+        let ids: Vec<String> = (0..205).map(|index| format!("claude-m-{index}")).collect();
+
+        let late_rows: Vec<MetadataRow<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    id.as_str(),
+                    None,
+                    None,
+                    (index == 203).then_some("claude-official"),
+                )
+            })
+            .collect();
+        let late = catalog_with_metadata(&late_rows);
+        let models = InferenceModels::from_catalog(&late).unwrap();
+        let expected: Vec<String> = (0..199)
+            .map(|index| format!("claude-m-{index}"))
+            .chain(["claude-m-203".to_owned()])
+            .collect();
+        assert_eq!(
+            models.ids().map(str::to_owned).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            models.to_json().as_array().unwrap().len(),
+            INFERENCE_MODELS_LIMIT
+        );
+        assert_eq!(
+            models.to_json()[INFERENCE_MODELS_LIMIT - 1],
+            json!({"name": "claude-m-203", "behavesAs": "claude-official"})
+        );
+
+        // An annotation inside the first 200 keeps the normal first-200 order.
+        let early_rows: Vec<MetadataRow<'_>> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                (
+                    id.as_str(),
+                    None,
+                    None,
+                    (index == 5 || index == 203).then_some("claude-official"),
+                )
+            })
+            .collect();
+        let early = catalog_with_metadata(&early_rows);
+        let models = InferenceModels::from_catalog(&early).unwrap();
+        assert_eq!(
+            models.ids().map(str::to_owned).collect::<Vec<_>>(),
+            ids[..INFERENCE_MODELS_LIMIT].to_vec()
+        );
+    }
+
+    #[test]
     fn plan_is_a_no_op_only_for_identical_ordered_entries() {
-        let catalog = catalog(&["claude-a", "claude-b"]);
-        let same = json!([{"name": "claude-a"}, "claude-b"]);
+        let catalog = catalog_with_first_annotation(&["claude-a", "claude-b"]);
+        let same = json!([
+            {"name": "claude-a", "behavesAs": "claude-official"},
+            "claude-b"
+        ]);
 
         let unchanged = plan_inference_models(&catalog, Some(&same));
         assert_eq!(unchanged, InferenceModelsUpdate::Unchanged);
@@ -643,7 +829,13 @@ mod tests {
 
         let missing = plan_inference_models(&catalog, None);
         assert!(missing.should_write());
-        assert_eq!(missing.replacement(), Some(json!(["claude-a", "claude-b"])));
+        assert_eq!(
+            missing.replacement(),
+            Some(json!([
+                {"name": "claude-a", "behavesAs": "claude-official"},
+                "claude-b"
+            ]))
+        );
 
         for changed in [
             json!([]),
