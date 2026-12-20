@@ -565,7 +565,9 @@ def select_test_artifact(
         manifest_path = lexical_under(manifest, source_dir)
         source_path = lexical_under(src_path, source_dir)
         executable_path = lexical_under(executable, target_dir)
-        if "alloto-core#" not in package_id:
+        if "#" not in package_id or not (
+            "alloto-core" in package_id or "alloto_core" in package_id
+        ):
             raise GuardFailed("the compiler artifact is not the alloto-core package")
         if manifest_path != expected_manifest:
             raise GuardFailed("the compiler artifact manifest is not the alloto-core crate")
@@ -1584,7 +1586,9 @@ def list_and_run(
     run_text = read_bounded_text(run_path, max_bytes=MAX_TEST_OUTPUT_BYTES)
     if not run_text:
         raise GuardFailed("the suite produced no result output")
-    summary = parse_libtest_results(run_text, listed_names=names)
+    summary = parse_libtest_results(
+        run_text, allow_terse=True, listed_names=names
+    )
     report.passed = summary["passed"]
     report.failed = summary["failed"]
     report.ignored = summary["ignored"]
