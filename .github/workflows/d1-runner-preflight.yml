@@ -1,0 +1,66 @@
+# Trusted synthetic runner preflight.  This is input-free and manual-only.
+#
+# It does not enable or reuse the inert D1 candidate gate, does not fetch or
+# execute a candidate commit, and does not accept #17.  It proves only the
+# smallest hosted boundary with a reviewed two-package Rust fixture:
+# cold pinned toolchain and dependency inputs, an offline locked build under
+# OS-denied networking with a real reachable loopback control, bounded output,
+# whole-process-group teardown for normal/non-zero/timeout/overflow, and
+# verified removal of both throwaway accounts.  The full Alloto dependency
+# closure and actual Actions cancellation remain unproved.
+#
+# No cache action is used.  No secrets, deployment, external service, real
+# user configuration or candidate code is used.
+
+name: d1-runner-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d1-runner-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Synthetic hosted runner preflight
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Check out the reviewed main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prove the synthetic runner boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/alloto-runner-preflight-report.json"
+          /usr/bin/sudo -n /usr/bin/env \
+            GITHUB_ACTIONS="$GITHUB_ACTIONS" \
+            GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" \
+            GITHUB_REPOSITORY="$GITHUB_REPOSITORY" \
+            GITHUB_REF="$GITHUB_REF" \
+            GITHUB_WORKFLOW_REF="$GITHUB_WORKFLOW_REF" \
+            GITHUB_SHA="$GITHUB_SHA" \
+            RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" \
+            RUNNER_OS="$RUNNER_OS" \
+            RUNNER_ARCH="$RUNNER_ARCH" \
+            /usr/bin/python3 -I -B \
+              scripts/tests/d1_runner_preflight.py \
+              --report "$report"
+          {
+            echo "### Synthetic runner preflight"
+            echo ""
+            echo '```json'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

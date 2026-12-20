@@ -91,15 +91,63 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
+## Trusted runner preflight — manual, synthetic only
+
+`.github/workflows/d1-runner-preflight.yml` is a separate, input-free
+`workflow_dispatch` job that only runs from `main` on a fresh GitHub-hosted
+`macos-15` runner. It is not the D1 candidate gate: it does not enable
+`d1-isolation.yml`, does not consult `d1_trusted_pins.json`, and never fetches,
+builds or accepts a candidate commit. The complete Alloto dependency closure
+remains unproved.
+
+The preflight prepares a fresh `CARGO_HOME`/`RUSTUP_HOME` with no cache action,
+installs the pinned `1.100.1` toolchain through rustup, and verifies the exact
+Rust, Cargo, rustup and host identities. A reviewed minimal fixture builds with
+one fixed crates.io package (`cfg-if 1.0.0`, published checksum
+`baf1de43…40fd`) and one deterministic local Git commit
+(`df71bbd1…8257`), whose source and tree hashes are pinned independently. After
+the lockfile and fetched archive are checked, the manifest, lockfile, source
+and local Git objects are frozen and the build/test runs with `--locked
+--offline` under a sandbox that denies all networking and every file write
+outside the disposable tree.
+
+A loopback listener is started by the trusted parent. A control process
+connects successfully without the sandbox, then the same connection is denied
+with the sandboxed profile. A probe also requires writes to the synthetic
+scratch to succeed, while a deliberately world-writable control inside the
+protected tree is still denied for reads, writes and fresh creation. The
+protected manifest bytes are snapshotted before and after. This is a real
+reachable control, not an assumption that networking is broken.
+
+The trusted root parent observes PIDs by UID with `/bin/ps`, outside the
+sandbox. Normal, non-zero, timeout and bounded-output-overflow cases each leave
+a synthetic child process behind; the parent terminates the whole session and
+requires both throwaway UIDs to become idle before continuing. The protected
+manifest is snapshotted before and after. Both throwaway accounts are deleted
+and verified absent by name and UID.
+
+Limits recorded in the report:
+
+* only the reviewed synthetic two-package fixture closure is proved;
+* actual GitHub Actions cancellation is **unproved**. The workflow has no
+  `if: always()` cleanup and makes no claim that Python `finally` code survives
+  a runner cancellation. Same-host independent durable cancellation evidence is
+  not available;
+* no candidate code, full Alloto workspace, app, CLI, credential, deployment,
+  runtime service or real user path is used. Public Rust distribution and
+  crates.io inputs are pinned and fetched only during trusted preparation.
+
 ## Verification
 
-Run only the hosted scaffold's synthetic tests on a real host:
+Run only the synthetic tests on a real host. They create no accounts, run no
+`sudo`, dispatch no workflow, and execute no candidate code.
 
 ```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_runner_preflight.py' -v
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_hosted_isolation.py' -v
+actionlint .github/workflows/d1-runner-preflight.yml
 ```
 
-This command creates no accounts, runs no `sudo` or native probes, and executes
-no candidate code. The #22 wrapper's separate macOS integration tests exercise
-the native policy query; run them only in a disposable guest, not as part of
-the hosted scaffold verification.
+The #22 wrapper's separate macOS integration tests exercise the native policy
+query; run them only in a disposable guest, not as part of the hosted scaffold
+verification.
