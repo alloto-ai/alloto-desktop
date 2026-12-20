@@ -15,6 +15,11 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use alloto_core::{CLIENTS, PROBE_MARKER_COLORS, WINDOW_BACKGROUND_RGB};
+use alloto_desktop::ui::{
+    AllotoApp, LanguageSetting, Scenario, Screen, UiSession,
+    assets::{self as ui_assets, UiAssets},
+    mock::preview_session,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Bounds, Context, IntoElement, ParentElement, QuitMode, Render, Styled,
@@ -183,6 +188,74 @@ fn arm_probe_shutdown(hold_seconds: u64) {
     });
 }
 
+fn ordinary_session() -> UiSession {
+    preview_session(Scenario::Full, Screen::Key, LanguageSetting::System)
+}
+
+fn ordinary_app() -> AllotoApp {
+    // The fixture marks its session as simulated; the ordinary launch must not
+    // show the preview demo label.
+    AllotoApp::new(ordinary_session()).with_demo_badge(false)
+}
+
+fn open_probe_window(cx: &mut App, ready_file: Option<PathBuf>) {
+    let bounds = Bounds::centered(None, size(px(760.0), px(420.0)), cx);
+    let window_options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(PROBE_WINDOW_TITLE.into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+
+    cx.open_window(window_options, move |window, cx| {
+        if let Some(path) = ready_file {
+            window.on_next_frame(move |_, _| {
+                if let Some(parent) = path.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let content = format!(
+                    "alloto-desktop probe marker\nframe_callback=observed\n\
+                     capture=only\nvisual_check=required\nos={}\narch={}\n",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                );
+                match fs::write(&path, content) {
+                    Ok(()) => eprintln!(
+                        "PROBE_FRAME_CALLBACK path={} capture=only visual_check=required",
+                        path.display()
+                    ),
+                    Err(error) => eprintln!(
+                        "PROBE_MARKER_WRITE_FAILED path={} error={error}",
+                        path.display()
+                    ),
+                }
+            });
+        }
+
+        cx.new(|_| AllotoDesktop::new(PROBE_WINDOW_TITLE))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_ordinary_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
+    let window_options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some(WINDOW_TITLE.into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+
+    cx.open_window(window_options, move |_window, cx| {
+        cx.new(|_| ordinary_app())
+    })
+    .detach_and_log_err(cx);
+}
+
 fn main() {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     if arguments
@@ -209,12 +282,8 @@ fn main() {
         Invocation::Probe(probe) => Some(probe),
     };
 
+    let probe_mode = probe.is_some();
     let ready_file = probe.as_ref().and_then(|probe| probe.ready_file.clone());
-    let title = if probe.is_some() {
-        PROBE_WINDOW_TITLE
-    } else {
-        WINDOW_TITLE
-    };
 
     if let Some(probe) = probe {
         arm_probe_shutdown(
@@ -226,46 +295,60 @@ fn main() {
     }
 
     application()
+        .with_assets(UiAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(760.0), px(420.0)), cx);
-            let window_options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some(title.into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
+            if !ui_assets::install_fonts(cx) {
+                eprintln!(
+                    "UI_FONT_FALLBACK family={} asset={}",
+                    ui_assets::SERIF_FAMILY,
+                    ui_assets::FONT_PATH
+                );
+            }
 
-            cx.open_window(window_options, move |window, cx| {
-                if let Some(path) = ready_file {
-                    window.on_next_frame(move |_, _| {
-                        if let Some(parent) = path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        let content = format!(
-                            "alloto-desktop probe marker\nframe_callback=observed\n\
-                             capture=only\nvisual_check=required\nos={}\narch={}\n",
-                            std::env::consts::OS,
-                            std::env::consts::ARCH
-                        );
-                        match fs::write(&path, content) {
-                            Ok(()) => eprintln!(
-                                "PROBE_FRAME_CALLBACK path={} capture=only visual_check=required",
-                                path.display()
-                            ),
-                            Err(error) => eprintln!(
-                                "PROBE_MARKER_WRITE_FAILED path={} error={error}",
-                                path.display()
-                            ),
-                        }
-                    });
-                }
-
-                cx.new(move |_| AllotoDesktop::new(title))
-            })
-            .detach_and_log_err(cx);
+            if probe_mode {
+                open_probe_window(cx, ready_file);
+            } else {
+                open_ordinary_window(cx);
+            }
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_launch_uses_the_new_app_without_the_demo_label() {
+        let app = ordinary_app();
+        assert_eq!(app.session().state.screen, Screen::Key);
+        assert_eq!(
+            app.session().state.language_setting,
+            LanguageSetting::System
+        );
+        assert!(!app.shows_demo_badge());
+    }
+
+    #[test]
+    fn probe_arguments_stay_on_the_probe_path() {
+        assert!(matches!(parse_invocation(&[]), Ok(Invocation::Run)));
+
+        let arguments = [
+            OsString::from("--probe-ready-file"),
+            OsString::from("marker.txt"),
+            OsString::from("--probe-hold-seconds"),
+            OsString::from("25"),
+        ];
+        match parse_invocation(&arguments) {
+            Ok(Invocation::Probe(probe)) => {
+                assert_eq!(
+                    probe.ready_file.as_deref(),
+                    Some(std::path::Path::new("marker.txt"))
+                );
+                assert_eq!(probe.hold_seconds, Some(25));
+            }
+            _ => panic!("probe arguments must select the probe path"),
+        }
+    }
 }

@@ -4,7 +4,9 @@ use std::rc::Rc;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
-use ui::contract::{ClientId, ErrorCode, Issue, NetworkState, OutcomeStatus, Scope, Target};
+use ui::contract::{
+    ClientId, ConfigureMethod, ErrorCode, Issue, NetworkState, OutcomeStatus, Scope, Target,
+};
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
@@ -61,22 +63,68 @@ fn language_setting_overrides_then_returns_to_system() {
     assert_eq!(session.state.language, Language::Chinese);
 }
 
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}')
+}
+
+/// True for `English（中文）`, the pattern removed from Alloto's own buttons.
+fn has_english_word_with_chinese_parentheses(text: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch != '（' || index == 0 || !chars[index - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let mut cursor = index + 1;
+        let mut has_chinese = false;
+        while cursor < chars.len() && chars[cursor] != '）' {
+            has_chinese |= is_cjk(chars[cursor]);
+            cursor += 1;
+        }
+        if has_chinese {
+            return true;
+        }
+    }
+    false
+}
+
 #[test]
-fn chinese_buttons_keep_english_and_append_chinese_in_parentheses() {
-    for label in [
-        ButtonLabel::Continue,
-        ButtonLabel::ConfigureSelected,
-        ButtonLabel::RestartClaudeDesktop,
-        ButtonLabel::OpenCherryStudio,
-        ButtonLabel::CheckForUpdates,
-    ] {
+fn chinese_buttons_are_chinese_only_and_english_buttons_are_english_only() {
+    // ButtonLabel::ALL is the regression guard: a button added later is checked
+    // by this test as soon as it is listed there.
+    for label in ButtonLabel::ALL {
         let chinese = label.text(Language::Chinese);
-        assert!(chinese.starts_with(label.english()), "{chinese}");
+        assert_eq!(chinese, label.chinese(), "{label:?}");
         assert!(
-            chinese.contains('（') && chinese.ends_with('）'),
-            "missing Chinese suffix: {chinese}"
+            chinese.chars().any(is_cjk),
+            "Chinese button has no Chinese text: {chinese}"
         );
-        assert_eq!(label.text(Language::English), label.english());
+        assert!(
+            !chinese.contains('（') && !chinese.contains('）'),
+            "Chinese button kept a parenthetical: {chinese}"
+        );
+        assert!(
+            !has_english_word_with_chinese_parentheses(&chinese),
+            "Chinese button kept an English word: {chinese}"
+        );
+
+        let english = label.text(Language::English);
+        assert_eq!(english, label.english(), "{label:?}");
+        assert!(
+            !english.chars().any(is_cjk),
+            "English button contains Chinese: {english}"
+        );
+    }
+
+    for (label, chinese) in [
+        (ButtonLabel::Continue, "继续"),
+        (ButtonLabel::ConfigureSelected, "配置选中的客户端"),
+        (ButtonLabel::Retry, "重试"),
+        (ButtonLabel::ViewSteps, "查看步骤"),
+        (ButtonLabel::Refresh, "刷新"),
+        (ButtonLabel::RestartClaudeDesktop, "重启 Claude 桌面端"),
+        (ButtonLabel::FilledIn, "我填好了"),
+    ] {
+        assert_eq!(label.text(Language::Chinese), chinese);
     }
 
     let copy = Copy::new(Language::Chinese);
@@ -95,6 +143,191 @@ fn chinese_buttons_keep_english_and_append_chinese_in_parentheses() {
         Copy::new(Language::English).client_name(ClientId::from_static("claude-desktop")),
         "Claude Desktop"
     );
+}
+
+#[test]
+fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party_terms() {
+    let copy = Copy::new(Language::Chinese);
+    let mut strings: Vec<String> = ButtonLabel::ALL
+        .iter()
+        .map(|label| label.text(Language::Chinese))
+        .collect();
+    let screens = [
+        Screen::Key,
+        Screen::Clients,
+        Screen::Results,
+        Screen::Steps,
+        Screen::Settings,
+    ];
+    for screen in screens {
+        strings.push(copy.nav_label(screen).to_owned());
+        strings.push(copy.screen_title(screen).to_owned());
+        strings.push(copy.screen_subtitle(screen).to_owned());
+        strings.push(copy.screen_kicker(screen).to_owned());
+    }
+    let methods = [
+        ConfigureMethod::Automatic,
+        ConfigureMethod::AutomaticRestart,
+        ConfigureMethod::Confirm,
+        ConfigureMethod::Steps,
+    ];
+    for method in methods {
+        strings.push(copy.method_badge(method).to_owned());
+        strings.push(copy.method_explanation(method).to_owned());
+    }
+    for client in ClientId::all() {
+        strings.push(copy.client_name(client).to_owned());
+        if let Some(warning) = copy.client_warning(client) {
+            strings.push(warning);
+        }
+    }
+    for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
+        strings.push(copy.scope_label(&scope));
+        strings.push(copy.scope_note(&scope).to_owned());
+    }
+    for status in [
+        OutcomeStatus::Configured,
+        OutcomeStatus::NeedsRestart,
+        OutcomeStatus::ManualSteps,
+        OutcomeStatus::AwaitingConfirmation,
+        OutcomeStatus::Failed,
+        OutcomeStatus::Undone,
+        OutcomeStatus::Skipped,
+    ] {
+        strings.push(copy.result_status(status).to_owned());
+    }
+    for state in [
+        ui::model::UpdateState::Idle,
+        ui::model::UpdateState::Checking,
+        ui::model::UpdateState::UpToDate,
+        ui::model::UpdateState::Available("0.2.0".to_owned()),
+    ] {
+        strings.push(copy.update_state(&state));
+    }
+    for setting in [
+        LanguageSetting::System,
+        LanguageSetting::English,
+        LanguageSetting::Chinese,
+    ] {
+        strings.push(copy.language_setting_label(setting).to_owned());
+    }
+    for value in [
+        copy.key_heading(),
+        copy.key_label(),
+        copy.key_placeholder(),
+        copy.key_guidance(),
+        copy.key_storage_note(),
+        copy.footer_storage_note(),
+        copy.key_validation_note(),
+        copy.no_key_guidance(),
+        copy.network_guidance(),
+        copy.results_simulated_note(),
+        copy.clients_empty_title(),
+        copy.clients_empty_guidance(),
+        copy.installed_heading(),
+        copy.uninstalled_heading(),
+        copy.not_installed_note(),
+        copy.installed_note(),
+        copy.configured_note(),
+        copy.wsl_heading(),
+        copy.wsl_note(),
+        copy.no_selection_guidance(),
+        copy.results_empty_title(),
+        copy.results_empty_guidance(),
+        copy.undo_next_step(),
+        copy.backups_heading(),
+        copy.backup_empty(),
+        copy.undo_note(),
+        copy.restart_note(),
+        copy.cherry_note(),
+        copy.steps_intro(),
+        copy.steps_no_key(),
+        copy.base_url_label(),
+        copy.model_label(),
+        copy.settings_key_heading(),
+        copy.settings_key_present(),
+        copy.settings_key_missing(),
+        copy.settings_sync_heading(),
+        copy.settings_sync_note(),
+        copy.settings_update_heading(),
+        copy.settings_update_note(),
+        copy.settings_backup_heading(),
+        copy.settings_language_heading(),
+        copy.settings_about_heading(),
+    ] {
+        strings.push(value.to_owned());
+    }
+    strings.push(copy.uninstalled_summary(7));
+    strings.push(copy.uninstalled_disclosure(7));
+    strings.push(copy.selection_summary(3, 6));
+    strings.push(copy.results_summary(2, 1, 2));
+    strings.push(copy.settings_sync_last(None));
+    strings.push(copy.settings_sync_last(Some("今天 10:42")));
+    strings.push(copy.language_current(Language::Chinese));
+    strings.push(copy.language_current(Language::English));
+    strings.extend(copy.about_lines().map(str::to_owned));
+
+    for code in ErrorCode::ALL
+        .into_iter()
+        .filter(|code| *code != ErrorCode::Unknown)
+    {
+        let error = copy.error(&Issue::new(code));
+        strings.push(error.title);
+        strings.push(error.guidance);
+    }
+
+    for text in &strings {
+        for forbidden in ["试运行", "预览", "假数据", "本预览", "模拟"] {
+            assert!(
+                !text.contains(forbidden),
+                "formal copy still contains {forbidden}: {text}"
+            );
+        }
+        assert!(
+            !has_english_word_with_chinese_parentheses(text),
+            "formal copy kept an English button word: {text}"
+        );
+    }
+
+    // The only allowed parentheses point at a third-party app's English UI.
+    let third_party_terms = [
+        "Settings（设置）",
+        "Models（模型）",
+        "Override OpenAI Base URL（覆盖 OpenAI 基础地址）",
+        "API Provider（接口提供方）",
+    ];
+    for step in copy.cursor_steps().into_iter().chain(copy.cline_steps()) {
+        let mut stripped = step.to_owned();
+        for term in third_party_terms {
+            stripped = stripped.replace(term, "");
+        }
+        assert!(
+            !stripped.contains('（'),
+            "step kept an unexplained parenthetical: {step}"
+        );
+    }
+    let steps = copy
+        .cursor_steps()
+        .into_iter()
+        .chain(copy.cline_steps())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for term in [
+        "Settings（设置）",
+        "Models（模型）",
+        "API Provider（接口提供方）",
+    ] {
+        assert!(steps.contains(term), "missing third-party term: {term}");
+    }
+}
+
+#[test]
+fn demo_label_is_the_only_trial_copy_left() {
+    let chinese = Copy::new(Language::Chinese);
+    assert_eq!(chinese.demo_data_badge(), "演示数据");
+    assert_eq!(chinese.trial_badge(), chinese.demo_data_badge());
+    assert_eq!(chinese.trial_note(), "");
+    assert_eq!(Copy::new(Language::English).demo_data_badge(), "Demo data");
 }
 
 #[test]
@@ -200,12 +433,12 @@ fn default_list_hides_uninstalled_until_expanded() {
     assert!(
         collapsed
             .iter()
-            .any(|line| line.contains("另有 5 个未安装的客户端"))
+            .any(|line| line.contains("另有 5 个未安装"))
     );
     assert!(
         collapsed
             .iter()
-            .any(|line| line.contains("安装后点 Refresh（刷新）重新检测"))
+            .any(|line| line.contains("安装后点“刷新”重新检测"))
     );
     assert!(collapsed.iter().any(|line| line.contains("已安装的客户端")));
 
@@ -229,8 +462,11 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
 
     let key = session.text_snapshot();
-    assert!(key.iter().any(|line| line.contains("还没有验证演示 token")));
-    assert!(key.iter().any(|line| line.contains("不读取系统剪贴板")));
+    assert!(key.iter().any(|line| line.contains("还没有可用的 Key")));
+    assert!(
+        key.iter()
+            .any(|line| line.contains("Key 只在本次运行中使用"))
+    );
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
@@ -252,18 +488,14 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
 
     session.set_screen(Screen::Steps);
     let steps = session.text_snapshot();
-    assert!(
-        steps
-            .iter()
-            .any(|line| line.contains("还没有验证演示 token"))
-    );
+    assert!(steps.iter().any(|line| line.contains("还没有可用的 Key")));
 
     session.set_screen(Screen::Settings);
     let settings = session.text_snapshot();
     assert!(
         settings
             .iter()
-            .any(|line| line.contains("还没有验证过演示 token"))
+            .any(|line| line.contains("还没有可用的 Key"))
     );
 
     session.set_screen(Screen::Key);
@@ -400,12 +632,7 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         .expect("cursor outcome");
     assert_eq!(cursor.status, OutcomeStatus::ManualSteps);
     assert!(!cursor.can_undo);
-    assert!(
-        session
-            .copy()
-            .result_next_step(cursor)
-            .contains("View steps（查看步骤）")
-    );
+    assert!(session.copy().result_next_step(cursor).contains("查看步骤"));
 
     let claude = report
         .outcomes
@@ -543,8 +770,12 @@ fn screen_transitions_and_settings_language_work() {
 fn preview_is_fixed_to_the_demo_token_only() {
     let key_screen = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
     let key_text = key_screen.text_snapshot();
-    assert!(key_text.iter().any(|line| line.contains("固定演示 token")));
-    assert!(key_text.iter().any(|line| line.contains("Use demo token")));
+    assert!(key_text.iter().any(|line| line.contains("API Key")));
+    assert!(
+        !key_text
+            .iter()
+            .any(|line| line.contains("Use demo token") || line.contains("使用演示令牌"))
+    );
     assert!(!key_text.iter().any(|line| line.contains("Alloto 控制台")));
     assert!(!key_text.iter().any(|line| line.contains("api.alloto.ai")));
     assert!(!key_text.iter().any(|line| line.contains("粘贴完整的 Key")));
@@ -570,37 +801,143 @@ fn preview_is_fixed_to_the_demo_token_only() {
 }
 
 #[test]
-fn manual_setup_copy_keeps_demo_values_out_of_both_clients() {
-    for (setting, warning, old_directives) in [
-        (
-            LanguageSetting::English,
-            "do not paste or save these demo values",
-            [
-                "enter the values",
-                "enter the demo token",
-                "enter the base url",
-                "save only",
-            ],
-        ),
-        (
-            LanguageSetting::Chinese,
-            "请勿粘贴或保存这些演示值",
-            ["照页面上的值填写", "填入上面的", "后保存", "保存即可"],
-        ),
-    ] {
+fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
+    for setting in [LanguageSetting::English, LanguageSetting::Chinese] {
         let session = preview_session(Scenario::Full, Screen::Results, setting);
         let copy = session.copy();
         let cursor = copy.cursor_steps().join(" ").to_lowercase();
         let cline = copy.cline_steps().join(" ").to_lowercase();
-        let results = session.text_snapshot().join(" ").to_lowercase();
-        for directive in old_directives {
-            assert!(!cursor.contains(directive), "{cursor}");
-            assert!(!cline.contains(directive), "{cline}");
-            assert!(!results.contains(directive), "{results}");
+        let steps = format!("{cursor} {cline}");
+
+        for forbidden in [
+            "preview only",
+            "demo values",
+            "this preview",
+            "试运行",
+            "预览",
+            "假数据",
+            "请勿粘贴",
+            "example.invalid",
+            "粘贴上面的 base url",
+            "paste the base url above",
+            "粘贴上面的模型名",
+            "paste the model name above",
+        ] {
+            assert!(!steps.contains(forbidden), "{forbidden}: {steps}");
         }
-        assert!(cursor.contains(warning), "{cursor}");
-        assert!(cline.contains(warning), "{cline}");
+        assert!(steps.contains("settings"), "{steps}");
+        assert!(steps.contains("models"), "{steps}");
+        assert!(steps.contains("base url"), "{steps}");
+        assert!(steps.contains("api key"), "{steps}");
+        assert!(
+            steps.contains("override openai base url"),
+            "third-party field name lost: {steps}"
+        );
+        assert!(
+            steps.contains("openai api key"),
+            "third-party field name lost: {steps}"
+        );
+        assert!(
+            steps.contains("openai compatible"),
+            "third-party field name lost: {steps}"
+        );
+        assert!(!steps.contains("alloto will write"), "{steps}");
+        assert!(!steps.contains("alloto 会写入"), "{steps}");
+
+        let intro = copy.steps_intro().to_lowercase();
+        assert!(
+            intro.contains("示例") || intro.contains("example"),
+            "shown values are not marked as examples: {intro}"
+        );
+        let done = if copy.language.is_chinese() {
+            "我填好了"
+        } else {
+            "i've filled it in"
+        };
+        assert!(
+            steps.contains(done),
+            "manual steps do not point at the actual continuation {done}: {steps}"
+        );
     }
+
+    let chinese = Copy::new(Language::Chinese);
+    let steps = chinese
+        .cursor_steps()
+        .into_iter()
+        .chain(chinese.cline_steps())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        steps.contains("Settings（设置）→ Models（模型）"),
+        "{steps}"
+    );
+}
+
+#[test]
+fn connect_and_settings_copy_do_not_claim_input_keychain_or_two_calls() {
+    let chinese = Copy::new(Language::Chinese);
+    let mut chinese_texts = vec![
+        chinese.key_placeholder().to_owned(),
+        chinese.key_guidance().to_owned(),
+        chinese.key_storage_note().to_owned(),
+        chinese.footer_storage_note().to_owned(),
+        chinese.key_validation_note().to_owned(),
+        chinese.no_key_guidance().to_owned(),
+        chinese.settings_key_present().to_owned(),
+        chinese.settings_key_missing().to_owned(),
+        chinese.screen_subtitle(Screen::Key).to_owned(),
+    ];
+    chinese_texts.push(chinese.error(&Issue::new(ErrorCode::InvalidKey)).combined());
+    for text in &chinese_texts {
+        for forbidden in ["钥匙串", "粘贴", "先验证", "读取一次"] {
+            assert!(
+                !text.contains(forbidden),
+                "connect/settings copy still claims {forbidden}: {text}"
+            );
+        }
+    }
+    assert!(
+        chinese.key_storage_note().contains("本次运行"),
+        "{}",
+        chinese.key_storage_note()
+    );
+    assert!(
+        chinese.key_validation_note().contains("同时验证"),
+        "{}",
+        chinese.key_validation_note()
+    );
+
+    let english = Copy::new(Language::English);
+    let mut english_texts = vec![
+        english.key_placeholder().to_owned(),
+        english.key_guidance().to_owned(),
+        english.key_storage_note().to_owned(),
+        english.footer_storage_note().to_owned(),
+        english.key_validation_note().to_owned(),
+        english.no_key_guidance().to_owned(),
+        english.settings_key_present().to_owned(),
+        english.settings_key_missing().to_owned(),
+        english.screen_subtitle(Screen::Key).to_owned(),
+    ];
+    english_texts.push(english.error(&Issue::new(ErrorCode::InvalidKey)).combined());
+    for text in &english_texts {
+        for forbidden in ["keychain", "Paste", "paste", "validates the key first"] {
+            assert!(
+                !text.contains(forbidden),
+                "connect/settings copy still claims {forbidden}: {text}"
+            );
+        }
+    }
+    assert!(
+        english.key_storage_note().contains("this run"),
+        "{}",
+        english.key_storage_note()
+    );
+    assert!(
+        english.key_validation_note().contains("also validates"),
+        "{}",
+        english.key_validation_note()
+    );
 }
 
 #[test]
@@ -639,21 +976,26 @@ fn result_warnings_are_scoped_to_rows_that_actually_ran() {
 }
 
 #[test]
-fn restart_and_cherry_notices_are_simulated_in_results() {
+fn restart_and_cherry_notices_are_formal_in_results() {
     let (mut session, _) = session_with_key(Scenario::Full);
     session.configure().expect("report");
 
     session.request_restart(ClientId::from_static("claude-desktop"));
     let restart = session.text_snapshot();
+    assert!(restart.iter().any(|line| line.contains("请手动重启")));
     assert!(
         restart
             .iter()
-            .any(|line| line.contains("重启操作只在本预览里记录"))
+            .any(|line| line.contains("重启完成后再确认配置"))
     );
     assert!(
-        restart
+        !restart
             .iter()
-            .any(|line| line.contains("不会真的启动或关闭应用"))
+            .any(|line| line.contains("本预览") || line.contains("模拟"))
+    );
+    assert!(
+        !restart.iter().any(|line| line.contains("正在重启")),
+        "notice must not claim a restart began"
     );
 
     session.request_cherry_confirmation();
@@ -661,7 +1003,17 @@ fn restart_and_cherry_notices_are_simulated_in_results() {
     assert!(
         cherry
             .iter()
-            .any(|line| line.contains("本预览不会真的打开 Cherry Studio"))
+            .any(|line| line.contains("请手动打开 Cherry Studio"))
+    );
+    assert!(
+        cherry.iter().any(|line| line.contains("确认模型")),
+        "cherry notice should tell the user to verify models"
+    );
+    assert!(
+        !cherry.iter().any(|line| line.contains("本预览")
+            || line.contains("模拟")
+            || line.contains("Alloto 会打开 Cherry Studio")),
+        "notice must not claim Alloto opens Cherry Studio"
     );
 }
 

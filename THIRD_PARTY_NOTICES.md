@@ -40,6 +40,42 @@ GPUI is used as an unmodified Git dependency and is licensed under
 Apache-2.0 by Zed Industries. Its license and bundled-asset notices are
 provided by the upstream crate.
 
+## Source Serif 4
+
+The desktop UI bundles the Source Serif 4 variable font for display headings:
+
+- File: `crates/alloto-desktop/assets/fonts/SourceSerif4-Variable.ttf`
+- Upstream: <https://github.com/adobe-fonts/source-serif>
+- Obtained from the Google Fonts repository:
+  <https://github.com/google/fonts/tree/main/ofl/sourceserif4>
+- License: SIL Open Font License 1.1. The full license text ships with the
+  font at `crates/alloto-desktop/assets/fonts/OFL.txt`.
+
+Copyright 2014 The Source Serif 4 Project Authors
+(<https://github.com/adobe-fonts/source-serif>).
+
+## Client logos (trademarks)
+
+The SVG marks under `crates/alloto-desktop/assets/logos/` were supplied by the
+project owner from the local `3rd-cc-switch` checkout (the upstream project is
+MIT-licensed at <https://github.com/farion1231/cc-switch>). The MIT license
+covers that project's code, not the brand marks. The supplied files are:
+
+- `claude.svg` (Anthropic Claude; used for Claude Code and Claude Desktop)
+- `openai.svg` (OpenAI; used for Codex)
+- `opencode.svg` (OpenCode; recolored for the Alloto light/dark themes)
+- `openclaw.svg` (OpenClaw)
+- `tencent.svg` (Tencent; used for CodeBuddy and WorkBuddy)
+
+These marks remain the trademarks of their respective owners. They are used
+here only to identify the third-party clients Alloto can configure, which is a
+nominative use. The project owner must confirm that the intended distribution
+and branding use are acceptable before a public release.
+
+Cursor, Cline, Kilo Code, Roo Code, Cherry Studio, and Hermes Agent are shown
+with two-letter placeholder squares; no third-party logo is bundled for them
+until its license and trademark conditions are reviewed.
+
 ## magpie
 
 No magpie source is vendored in D0. If later milestones adapt it, its MIT

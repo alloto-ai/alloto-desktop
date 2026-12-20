@@ -12,17 +12,24 @@
 mod ui;
 
 use gpui::{
-    App, AppContext as _, Bounds, QuitMode, TaskExt as _, WindowBounds, WindowOptions, px, size,
+    App, AppContext as _, Bounds, QuitMode, TaskExt as _, WindowAppearance, WindowBounds,
+    WindowOptions, px, size,
 };
 use gpui_platform::application;
 
-use ui::{AllotoApp, LanguageSetting, Scenario, Screen, mock::preview_session};
+use ui::{AllotoApp, LanguageSetting, Scenario, Screen, assets::UiAssets, mock::preview_session};
 
 #[derive(Debug)]
 struct Options {
     screen: Screen,
     language: LanguageSetting,
     scenario: Scenario,
+    /// `None` follows the system. Preview-only; production has no appearance
+    /// setting.
+    appearance: Option<WindowAppearance>,
+    /// True only when `--scenario` appeared on the command line, so the demo
+    /// badge cannot leak into an unflagged preview run.
+    scenario_explicit: bool,
 }
 
 impl Default for Options {
@@ -31,7 +38,18 @@ impl Default for Options {
             screen: Screen::Key,
             language: LanguageSetting::System,
             scenario: Scenario::Full,
+            appearance: None,
+            scenario_explicit: false,
         }
+    }
+}
+
+fn parse_appearance(value: &str) -> Result<Option<WindowAppearance>, String> {
+    match value {
+        "system" => Ok(None),
+        "light" => Ok(Some(WindowAppearance::Light)),
+        "dark" => Ok(Some(WindowAppearance::Dark)),
+        other => Err(format!("unknown --appearance value: {other}")),
     }
 }
 
@@ -72,6 +90,13 @@ fn parse_args() -> Result<Options, String> {
                     .ok_or_else(|| "--scenario needs a value".to_owned())?;
                 options.scenario = Scenario::parse(&value)
                     .ok_or_else(|| format!("unknown --scenario value: {value}"))?;
+                options.scenario_explicit = true;
+            }
+            "--appearance" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| "--appearance needs a value".to_owned())?;
+                options.appearance = parse_appearance(&value)?;
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -86,7 +111,9 @@ fn print_help() {
          Usage: ui_preview [--screen key|clients|results|steps|settings]\n\
          \x20                 [--lang system|en|zh]\n\
          \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure]\n\
+         \x20                 [--appearance system|light|dark]\n\
          \n\
+         The demo badge appears only when --scenario is explicit.\n\
          This preview never writes a key, a client configuration, or the OS keychain."
     );
 }
@@ -101,16 +128,23 @@ fn main() {
     };
 
     let session = preview_session(options.scenario, options.screen, options.language);
-    let title = format!(
-        "Alloto Desktop — D2 UI trial ({} / {})",
-        options.screen.name(),
-        options.scenario.name()
-    );
+    let appearance = options.appearance;
+    let scenario_explicit = options.scenario_explicit;
+    let title = "Alloto Desktop".to_owned();
 
     application()
+        .with_assets(UiAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1180.0), px(820.0)), cx);
+            cx.set_window_appearance(appearance);
+            if !ui::assets::install_fonts(cx) {
+                eprintln!(
+                    "UI_FONT_FALLBACK family={} asset={}",
+                    ui::assets::SERIF_FAMILY,
+                    ui::assets::FONT_PATH
+                );
+            }
+            let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
             cx.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
@@ -120,9 +154,30 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
                 },
-                move |_window, cx| cx.new(|_| AllotoApp::new(session)),
+                move |_window, cx| {
+                    cx.new(|_| AllotoApp::new(session).with_demo_badge(scenario_explicit))
+                },
             )
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appearance_argument_is_preview_only_and_optional() {
+        assert_eq!(parse_appearance("system").unwrap(), None);
+        assert_eq!(
+            parse_appearance("light").unwrap(),
+            Some(WindowAppearance::Light)
+        );
+        assert_eq!(
+            parse_appearance("dark").unwrap(),
+            Some(WindowAppearance::Dark)
+        );
+        assert!(parse_appearance("sepia").is_err());
+    }
 }
