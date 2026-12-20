@@ -16,14 +16,15 @@ use std::{
 };
 
 use alloto_updater::{
-    AcceptanceError, Arch, Artifact, CATALOG_URL, CheckError, CheckOutcome, DownloadError,
-    Error as VerifyError, HttpRequest, HttpResponse, HttpTransport, LastAcceptedCatalog,
-    MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
-    TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure, UpdatePlan, UpdateTrust,
-    check_and_download_update, fetch_verified_catalog, select_update, verify_catalog,
+    AcceptanceError, Arch, Artifact, CATALOG_URL, CatalogStateStore, CheckError, CheckOutcome,
+    DownloadError, Error as VerifyError, HttpRequest, HttpResponse, HttpTransport,
+    LastAcceptedCatalog, MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release,
+    ReleaseSources, Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig,
+    TransportFailure, UpdatePlan, UpdateTrust, check_and_download_update,
+    check_and_download_update_persisted, fetch_verified_catalog, select_update, verify_catalog,
 };
 use support::{
-    ARTIFACT_BYTES, artifact_signed_with, envelope, other_signing_key, payload, release,
+    ARTIFACT_BYTES, TempRoot, artifact_signed_with, envelope, other_signing_key, payload, release,
     signing_key, update_key, version,
 };
 
@@ -1135,4 +1136,224 @@ fn catalog_redirect_off_the_primary_origin_is_terminal() {
         "{error:?}"
     );
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+}
+
+#[test]
+fn a_stale_catalog_is_rejected_before_any_artifact_request() {
+    let root = TempRoot::new("transport-stale");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    store
+        .record(LastAcceptedCatalog::new(
+            8,
+            Sha256Digest::of(b"previously accepted newer catalog"),
+        ))
+        .expect("seed the durable state");
+
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let error = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a stale manifest must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::Replay {
+                generation: 7,
+                last_accepted: 8
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "a stale manifest must be rejected before any artifact request"
+    );
+    assert_eq!(
+        store.load().expect("load").expect("state").generation(),
+        8,
+        "a rejected stale manifest must not change the recorded identity"
+    );
+}
+
+#[test]
+fn a_same_generation_conflict_is_rejected_before_any_artifact_request() {
+    let root = TempRoot::new("transport-conflict");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    store
+        .record(LastAcceptedCatalog::new(
+            7,
+            Sha256Digest::of(b"a different catalog under generation seven"),
+        ))
+        .expect("seed the durable state");
+
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let error = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a same-generation conflict must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ReplayConflict { generation: 7 })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+}
+
+#[test]
+fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_retry() {
+    use std::fs;
+
+    let root = TempRoot::new("transport-persisted");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let outcome = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("the first persisted check succeeds");
+    match &outcome {
+        CheckOutcome::ArtifactReady { plan, bytes } => {
+            assert_eq!(plan.version(), &version("0.3.0"));
+            assert_eq!(bytes, ARTIFACT_BYTES);
+        }
+        other => panic!("expected a verified artifact, got {other:?}"),
+    }
+
+    let recorded = store.load().expect("load").expect("state");
+    let expected_identity = catalog_verified(&catalog).acceptance();
+    assert_eq!(recorded.generation(), 7);
+    assert_eq!(recorded.payload_sha256(), expected_identity.payload_sha256);
+    let before = fs::read(store.path()).expect("read state");
+
+    // The exact same manifest and identity is not a replay.
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+    let retried = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("an exact retry is accepted");
+    assert!(matches!(retried, CheckOutcome::ArtifactReady { .. }));
+    assert_eq!(
+        fs::read(store.path()).expect("read state"),
+        before,
+        "an exact retry must not rewrite the durable identity"
+    );
+}
+
+#[test]
+fn an_accepted_manifest_survives_an_artifact_failure_and_the_same_retry_works() {
+    let root = TempRoot::new("transport-retry");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+    transport.reply(&primary_url, status(404));
+    transport.reply(&fallback_url, status(404));
+
+    let outcome = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("both hosts missing is 'stay', not an error");
+    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    assert_eq!(
+        store.load().expect("load").expect("state").generation(),
+        7,
+        "the accepted manifest identity is durable even without an artifact"
+    );
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+    let retried = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("the exact same manifest can be retried");
+    assert!(matches!(retried, CheckOutcome::ArtifactReady { .. }));
+}
+
+#[test]
+fn a_state_write_failure_aborts_before_any_artifact_request() {
+    let root = TempRoot::new("transport-state-failure");
+    let store = CatalogStateStore::new(root.join("missing-directory/state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let error = check_and_download_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a failed durable write must abort the check");
+
+    assert!(
+        matches!(error, CheckError::State(StateError::Io(_))),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "no artifact may be fetched before the accepted identity is durable"
+    );
 }

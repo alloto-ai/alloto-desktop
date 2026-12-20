@@ -1,8 +1,10 @@
 # Alloto Desktop update wire format (v1)
 
-Status: verification, selection, and the bounded read-only transport are
-implemented and tested by `alloto-updater` in this worktree. Not yet wired into
-the app or release pipeline. The transport is trial/inactive: it never
+Status: verification, selection, the bounded read-only transport, the durable
+catalog acceptance state, and the guarded install-trial seam are implemented and
+tested by `alloto-updater` in this worktree. Not yet wired into the app or
+release pipeline, and this trial ships no production public key, so update
+checking reports unavailable. The transport is trial/inactive: it never
 schedules a check, installs, elevates privileges, or activates a release. Most
 transport tests inject responses; a loopback-only integration test also runs
 the real `ReqwestTransport` through a local `CONNECT` proxy to local TLS origins
@@ -300,15 +302,38 @@ Consequences:
 - Missing architecture or OS artifacts are skipped, not substituted.
 - The installed version is never downgraded.
 
-Persistence note: persistence itself is out of scope for this slice. After the
-catalog is verified and replay-checked, `check_and_download_update` calls the
-caller-supplied acceptance callback with `VerifiedCatalog::acceptance()`
-(generation plus authenticated payload SHA-256) **before** requesting any
-artifact. A callback error aborts the check; this crate does not fake a
-successful write. A failed transport can retry the same plan (primary, then
-mirror). A cryptographic failure is terminal. If both hosts lack the artifact,
-stay on the old version; do not weaken replay checks or substitute an older
-release.
+Persistence: this crate provides a durable [`CatalogStateStore`] for the
+accepted identity (`generation` plus authenticated payload SHA-256), and
+`check_and_download_update_persisted` uses it:
+
+1. load the recorded identity;
+2. fetch, verify, and replay-check the catalog;
+3. select an update (an older generation or a same-generation conflict is
+   rejected here, before any artifact request);
+4. record the accepted identity — an exact same-generation retry is idempotent,
+   while an older generation is refused and the record is never lowered;
+5. only then request the selected artifact.
+
+The state file is independent of the installed application version, so rolling
+the application back does not erase it and cannot re-accept a stale manifest. It
+is written under an exclusive advisory lock and replaced atomically; a corrupt
+file fails closed. The callback-based `check_and_download_update` remains
+available for callers that already own a durable store.
+
+V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
+is decided only by the generation and authenticated payload identity; the client
+makes no expiry promise. A failed transport can retry the same plan (primary,
+then mirror). A cryptographic failure is terminal. If both hosts lack the
+artifact, stay on the old version; do not weaken replay checks or substitute an
+older release.
+
+Installing: `VerifiedUpdate` (exact size, SHA-256, and signature verified) is the
+only input to the install-trial seam. That seam stages bytes into a dedicated,
+owner-only root. On macOS it retains the active version and its payload until a
+verified startup, re-verifies the staged bytes before promotion, and can clear a
+failed startup so the same update is retried. On Windows it stops at an explicit
+handoff; startup verification and transactional rollback are not claimed until
+proven. It never executes an installer or activates a release.
 
 ## 5. Rejection matrix
 
@@ -391,11 +416,15 @@ This slice deliberately leaves these unclaimed:
 - streaming a verified body to disk and retry scheduling; the trial transport
   keeps at most the selected plan's size cap plus one byte in memory and rejects
   artifacts above its 128 MiB budget before requesting them;
-- installer invocation, silent install, privilege elevation, app relaunch,
-  rollback-on-failure, and any automatic update check;
+- installer invocation, silent install, privilege elevation, app relaunch, and
+  any automatic update check. The install-trial seam stages verified bytes only;
+  Windows startup verification and transactional rollback remain unproven, and
+  nothing executes an installer;
 - app/UI integration, settings, progress, user prompts, and release activation;
-- durable persistence of the accepted catalog identity and the selected plan;
-  the caller supplies the acceptance callback;
+- app wiring of the durable catalog state and the install trial (the APIs exist
+  but `main.rs` and the UI do not call them);
+- production key provisioning; `PRODUCTION_UPDATE_PUBLIC_KEY` is empty and is
+  the only accepted trust source (no runtime override);
 - publish automation for the local signing helper, including release-workflow
   and CI wiring;
 - packaging (`cargo-packager`), release workflow, R2/GitHub upload;
