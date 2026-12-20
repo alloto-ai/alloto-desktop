@@ -1321,3 +1321,111 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
         })
         .expect("window update/read");
 }
+
+/// The Steps page has three bottom controls. Scrolling the real handle to the
+/// end must show all of them, in both languages, in both system appearances,
+/// and long step text must wrap instead of overflowing.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(
+    cx: &mut TestAppContext,
+) {
+    for appearance in [
+        gpui::WindowAppearance::Light,
+        gpui::WindowAppearance::Dark,
+    ] {
+        cx.update(|cx| cx.set_window_appearance(Some(appearance)));
+        for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
+            for (width, height) in [(1080., 700.), (900., 480.), (760., 480.)] {
+                let session = preview_session(Scenario::Full, Screen::Steps, setting);
+                let window = cx.add_window(|_, _| AllotoApp::new(session));
+                resize(cx, &window, width, height);
+                draw(&window, cx);
+                settle(cx, &window);
+                scroll_to_bottom(cx, &window);
+
+                for selector in [
+                    "btn-steps-back-clients",
+                    "btn-back-results-link",
+                    "btn-back-results",
+                ] {
+                    assert_fully_visible(cx, &window, selector);
+                }
+                for selector in ["steps-step-1", "steps-step-2", "steps-step-3"] {
+                    assert_horizontally_inside(cx, &window, selector);
+                }
+
+                if width < 800. {
+                    let mut tallest = gpui::px(0.);
+                    for selector in ["steps-step-1", "steps-step-2", "steps-step-3"] {
+                        let height = painted(cx, &window, selector).size.height;
+                        if height > tallest {
+                            tallest = height;
+                        }
+                    }
+                    assert!(
+                        tallest >= gpui::px(30.),
+                        "long step text did not wrap at {width}x{height} ({setting:?}): {tallest:?}"
+                    );
+                }
+            }
+        }
+    }
+    cx.update(|cx| cx.set_window_appearance(None));
+}
+
+/// A retry that fails at request level keeps every row and paints its error
+/// once, not once per row.
+#[gpui::test]
+async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppContext) {
+    let session = preview_session(
+        Scenario::ActionRequestFailed,
+        Screen::Results,
+        LanguageSetting::Chinese,
+    );
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    let (before_len, before_stats, error) = window
+        .read_with(cx, |app, _| {
+            let report = app.session().state.results.as_ref().expect("results");
+            (
+                report.outcomes.len(),
+                report.stats(),
+                app.session()
+                    .copy()
+                    .error(&ui::Issue::new(ui::ErrorCode::PermissionDenied))
+                    .combined(),
+            )
+        })
+        .expect("window update/read");
+    assert_eq!(before_len, 11);
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .retry_target(ui::Target::native(ui::ClientId::from_static("codex")));
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+
+    window
+        .read_with(cx, |app, _| {
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(report.outcomes.len(), before_len);
+            assert_eq!(report.stats(), before_stats);
+            let snapshot = app.session().text_snapshot();
+            assert_eq!(
+                snapshot.iter().filter(|line| **line == error).count(),
+                1,
+                "the request error must appear once: {snapshot:?}"
+            );
+        })
+        .expect("window update/read");
+
+    #[cfg(target_os = "macos")]
+    {
+        assert!(has_debug_bounds(cx, &window, "results-notice"));
+    }
+}

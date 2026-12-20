@@ -426,12 +426,14 @@ impl UiSession {
         };
         let mut report = self.core.configure(key, catalog, &[target]);
         report.dedupe_outcomes();
+        let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
-        self.state.notice = None;
+        // A request-level failure keeps every existing row and is shown once.
+        self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
     pub fn back_to_results(&mut self) {
@@ -449,13 +451,34 @@ impl UiSession {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
             return;
         }
-        let report = self.core.undo(Selection::new([target]));
+        let report = self.core.undo(Selection::new([target.clone()]));
+        let issue = report.issue.clone();
+        let undone = report
+            .outcome_for(&target)
+            .filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
+            .cloned();
+        let changed = undone.is_some();
         if let Some(results) = self.state.results.as_mut() {
-            results.replace_outcomes(report);
-        } else {
-            self.state.results = Some(report);
+            // A single undo changes only the target the adapter explicitly
+            // reported as undone; every other row keeps its status.
+            if let Some(outcome) = undone {
+                let mut replacement = report;
+                replacement.outcomes = vec![outcome];
+                results.replace_outcomes(replacement);
+            }
+        } else if let Some(outcome) = undone {
+            let mut replacement = report;
+            replacement.outcomes = vec![outcome];
+            self.state.results = Some(replacement);
         }
-        self.state.notice = Some(self.copy().undo_next_step().to_owned());
+        // A request-level failure changes no row and is shown once. A success
+        // is claimed only when the adapter explicitly reported this target as
+        // undone.
+        self.state.notice = match issue {
+            Some(issue) => Some(self.copy().error(&issue).combined()),
+            None if changed => Some(self.copy().undo_next_step().to_owned()),
+            None => Some(self.copy().undo_nothing_changed().to_owned()),
+        };
     }
 
     pub fn undo_all(&mut self) {
@@ -466,12 +489,16 @@ impl UiSession {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
+        let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
-        self.state.notice = Some(self.copy().undo_note().to_owned());
+        self.state.notice = match issue {
+            Some(issue) => Some(self.copy().error(&issue).combined()),
+            None => Some(self.copy().undo_note().to_owned()),
+        };
     }
 
     pub fn refresh_status(&mut self) {
@@ -632,8 +659,15 @@ impl UiSession {
             }
             Screen::Clients => {
                 if self.installed_clients().is_empty() {
-                    lines.push(copy.clients_empty_title().to_owned());
-                    lines.push(copy.clients_empty_guidance().to_owned());
+                    if self.state.status.install_detection
+                        == super::contract::InstallDetection::Unsupported
+                    {
+                        lines.push(copy.clients_no_detection_title().to_owned());
+                        lines.push(copy.clients_no_detection_guidance().to_owned());
+                    } else {
+                        lines.push(copy.clients_empty_title().to_owned());
+                        lines.push(copy.clients_empty_guidance().to_owned());
+                    }
                 } else {
                     lines.push(copy.installed_heading().to_owned());
                     for status in self.installed_clients() {
@@ -649,7 +683,7 @@ impl UiSession {
                         lines.push(format!(
                             "{} — {}",
                             copy.client_name(status.client),
-                            copy.not_installed_note()
+                            copy.no_install_evidence()
                         ));
                     }
                 }

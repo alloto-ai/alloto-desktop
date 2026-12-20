@@ -901,12 +901,16 @@ impl AllotoApp {
         }
 
         if installed_is_empty {
-            content = content.child(guidance_panel(
-                theme,
-                copy.clients_empty_title(),
-                copy.clients_empty_guidance(),
-                theme.warn,
-            ));
+            let detection = self.session.state.status.install_detection;
+            let (title, guidance) = if detection == super::contract::InstallDetection::Unsupported {
+                (
+                    copy.clients_no_detection_title(),
+                    copy.clients_no_detection_guidance(),
+                )
+            } else {
+                (copy.clients_empty_title(), copy.clients_empty_guidance())
+            };
+            content = content.child(guidance_panel(theme, title, guidance, theme.warn));
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
             for (index, status) in installed.iter().enumerate() {
@@ -1352,7 +1356,7 @@ impl AllotoApp {
                 div()
                     .text_size(px(13.))
                     .text_color(color(theme.muted))
-                    .child(copy.text("未检测到安装", "Not installed")),
+                    .child(copy.no_install_evidence()),
             )
             .into_any_element()
     }
@@ -1857,9 +1861,12 @@ impl AllotoApp {
         for (index, step) in steps.iter().enumerate() {
             step_list = step_list.child(
                 div()
+                    .id(format!("steps-step-{}", index + 1))
+                    .debug_selector(move || format!("steps-step-{}", index + 1))
                     .flex()
                     .items_start()
                     .gap(px(12.))
+                    .min_w(px(0.))
                     .child(
                         div()
                             .size(px(22.))
@@ -1877,6 +1884,7 @@ impl AllotoApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
                             .pt(px(1.))
                             .text_size(px(14.))
                             .line_height(px(22.))
@@ -2859,7 +2867,7 @@ fn warning_note(theme: Theme, text: &str) -> AnyElement {
         .line_height(px(20.))
         .text_color(color(theme.text))
         .child(icon(assets::ICON_WARNING, 18.0, theme.warn))
-        .child(div().flex_1().child(text.to_owned()))
+        .child(div().flex_1().min_w(px(0.)).child(text.to_owned()))
         .into_any_element()
 }
 

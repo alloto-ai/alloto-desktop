@@ -29,7 +29,7 @@ cargo run -p alloto-desktop --example ui_preview -- --screen results \
 
 Screens: `key`, `clients`, `results`, `steps`, `settings`.
 Scenarios: `full`, `empty`, `offline`, `invalid-key`, `no-models`,
-`partial-failure`, `request-failed`.
+`partial-failure`, `request-failed`, `action-request-failed`.
 Languages: `system`, `en`, `zh`.
 
 Only the `--scenario` preview shows the `演示数据` / `Demo data` badge. The

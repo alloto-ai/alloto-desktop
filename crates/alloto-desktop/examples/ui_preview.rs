@@ -110,7 +110,7 @@ fn print_help() {
          \n\
          Usage: ui_preview [--screen key|clients|results|steps|settings]\n\
          \x20                 [--lang system|en|zh]\n\
-         \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed]\n\
+         \x20                 [--scenario full|empty|offline|invalid-key|no-models|partial-failure|request-failed|action-request-failed]\n\
          \x20                 [--appearance system|light|dark]\n\
          \n\
          The demo badge appears only when --scenario is explicit.\n\

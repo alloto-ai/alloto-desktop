@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use super::contract::{
     ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
-    ErrorCode, Issue, Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target,
-    TargetOutcome,
+    ErrorCode, InstallDetection, Issue, Model, NetworkState, OutcomeStatus, Report, Scope,
+    Selection, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -33,10 +33,12 @@ pub enum Scenario {
     PartialFailure,
     /// The whole configure request fails at report level and changes nothing.
     RequestFailed,
+    /// Configure succeeds once, then a retry or undo fails at report level.
+    ActionRequestFailed,
 }
 
 impl Scenario {
-    pub const ALL: [Scenario; 7] = [
+    pub const ALL: [Scenario; 8] = [
         Scenario::Full,
         Scenario::EmptyMachine,
         Scenario::NoNetwork,
@@ -44,6 +46,7 @@ impl Scenario {
         Scenario::NoModels,
         Scenario::PartialFailure,
         Scenario::RequestFailed,
+        Scenario::ActionRequestFailed,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Scenario {
             Self::NoModels => "no-models",
             Self::PartialFailure => "partial-failure",
             Self::RequestFailed => "request-failed",
+            Self::ActionRequestFailed => "action-request-failed",
         }
     }
 
@@ -174,6 +178,7 @@ pub fn fake_status(scenario: Scenario) -> Report {
         outcomes: Vec::new(),
         backups: fake_backups(),
         issue: None,
+        install_detection: InstallDetection::Supported,
     }
 }
 
@@ -254,7 +259,11 @@ impl CoreApi for FakeCore {
             .collect();
         stats.last_configure_targets = targets.to_vec();
 
-        if self.scenario == Scenario::RequestFailed {
+        if self.scenario == Scenario::RequestFailed
+            || (self.scenario == Scenario::ActionRequestFailed
+                && stats.configure_calls > 1
+                && targets.len() == 1)
+        {
             // A request-level failure never fabricates per-target rows.
             return Report {
                 key_present: true,
@@ -266,6 +275,7 @@ impl CoreApi for FakeCore {
                     Issue::new(ErrorCode::PermissionDenied)
                         .with_detail("simulated request failure"),
                 ),
+                install_detection: self.status.install_detection,
             };
         }
 
@@ -341,6 +351,7 @@ impl CoreApi for FakeCore {
             outcomes,
             backups: self.status.backups.clone(),
             issue: None,
+            install_detection: self.status.install_detection,
         }
     }
 
@@ -357,6 +368,21 @@ impl CoreApi for FakeCore {
     }
 
     fn undo(&mut self, selection: Selection) -> Report {
+        if self.scenario == Scenario::ActionRequestFailed {
+            self.stats.borrow_mut().undo_calls += 1;
+            return Report {
+                key_present: true,
+                network: self.status.network,
+                clients: self.status.clients.clone(),
+                outcomes: Vec::new(),
+                backups: self.status.backups.clone(),
+                issue: Some(
+                    Issue::new(ErrorCode::PermissionDenied)
+                        .with_detail("simulated request failure"),
+                ),
+                install_detection: self.status.install_detection,
+            };
+        }
         let effective_targets = {
             let mut stats = self.stats.borrow_mut();
             stats.undo_calls += 1;
@@ -394,6 +420,7 @@ impl CoreApi for FakeCore {
             outcomes,
             backups: self.status.backups.clone(),
             issue: None,
+            install_detection: self.status.install_detection,
         }
     }
 }

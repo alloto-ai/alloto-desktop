@@ -9,11 +9,11 @@
 //! Nothing here reads client configuration, opens a credential store, reaches
 //! the network, or writes to disk.
 
-use alloto_core::install;
+use alloto_core::install::{self, Platform};
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, Issue, NetworkState, Report, Scope,
-    Selection, Target, configure_method,
+    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, NetworkState,
+    Report, Scope, Selection, Target, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -33,9 +33,19 @@ impl Default for OrdinaryCore {
     }
 }
 
+/// Whether this build has any supported install evidence source here. The
+/// install-only milestone reads only the Windows uninstall registry.
+pub fn install_detection() -> InstallDetection {
+    if Platform::current() == Platform::Windows {
+        InstallDetection::Supported
+    } else {
+        InstallDetection::Unsupported
+    }
+}
+
 /// The honest starting report: one row per registered client with the
-/// `installed` flag from the read-only inventory (false means "no supported
-/// evidence", not a confirmed absence).
+/// `installed` flag from the read-only inventory. `false` means "no supported
+/// evidence", not a confirmed absence.
 pub fn status_report() -> Report {
     let clients = install::status()
         .results
@@ -58,6 +68,7 @@ pub fn status_report() -> Report {
         outcomes: Vec::new(),
         backups: Vec::new(),
         issue: None,
+        install_detection: install_detection(),
     }
 }
 
@@ -123,6 +134,11 @@ mod tests {
         assert!(session.state.status.backups.is_empty());
         assert!(session.state.status.outcomes.is_empty());
         assert_eq!(session.state.status.network, NetworkState::Unknown);
+        assert_eq!(
+            session.state.status.install_detection,
+            install_detection(),
+            "the report says whether this platform has any supported evidence"
+        );
     }
 
     #[test]

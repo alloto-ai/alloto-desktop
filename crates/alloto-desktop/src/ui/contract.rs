@@ -343,6 +343,20 @@ pub enum NetworkState {
     Unknown,
 }
 
+/// Whether the report could consult any supported install evidence source.
+///
+/// `installed: false` always means "no supported evidence", never a confirmed
+/// absence. This flag lets the UI say which is true for the current platform:
+/// the install-only build reads only the Windows uninstall registry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstallDetection {
+    /// At least one supported source was consulted (Windows uninstall registry).
+    Supported,
+    /// This platform has no supported evidence source in this build.
+    #[default]
+    Unsupported,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientStatus {
     pub client: ClientId,
@@ -424,6 +438,8 @@ pub struct Report {
     /// prevents a per-scope write). D1 adapters must surface it once here,
     /// rather than copying it into every row.
     pub issue: Option<Issue>,
+    /// Whether `clients[].installed` was readable on this platform at all.
+    pub install_detection: InstallDetection,
 }
 
 impl Report {

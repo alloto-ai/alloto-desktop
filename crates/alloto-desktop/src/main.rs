@@ -322,10 +322,11 @@ mod tests {
 
     #[test]
     fn ordinary_launch_shows_real_state_without_fake_data_or_demo_logic() {
-        let mut session = ordinary_session();
-        let app = AllotoApp::new(ordinary_session());
-
+        // Exercise the production wiring, not a hand-built session.
+        let mut app = ordinary_app();
         assert!(!app.shows_demo_badge());
+
+        let session = app.session();
         assert!(!session.state.simulated);
         assert_eq!(session.state.screen, Screen::Key);
         assert_eq!(session.state.language_setting, LanguageSetting::System);
@@ -336,6 +337,11 @@ mod tests {
         assert!(session.state.settings.last_sync.is_none());
         assert_eq!(session.state.settings.update, UpdateState::Idle);
         assert_eq!(session.state.status.outcomes.len(), 0);
+        assert_eq!(
+            session.state.status.install_detection,
+            alloto_desktop::ui::ordinary::install_detection(),
+            "the ordinary report states whether install evidence is readable"
+        );
 
         // The client rows are the read-only inventory, not a fixture.
         let inventory = install::status();
@@ -346,6 +352,7 @@ mod tests {
         }
 
         // No demo success and no fabricated write result are reachable.
+        let session = app.session_mut();
         assert!(session.use_demo_token().is_err());
         assert!(session.masked_key().is_none());
         assert!(session.configure().is_none());

@@ -239,8 +239,8 @@ impl Copy {
                 "Get an API key; Alloto then configures the coding tools on this computer.",
             ),
             Screen::Clients => self.text(
-                "只显示已安装的客户端；未安装的收成一行，展开后可以看到完整名单。",
-                "Only installed clients are shown; uninstalled ones are collapsed into one row you can expand.",
+                "只显示检测到安装证据的客户端；其余收成一行，展开后可以看到完整名单。",
+                "Only clients with install evidence are shown; the rest collapse into one row you can expand.",
             ),
             Screen::Results => self.text(
                 "写入结果和每个客户端的下一步都在这里。",
@@ -455,8 +455,23 @@ impl Copy {
 
     pub fn clients_empty_guidance(self) -> &'static str {
         self.text(
-            "先安装一个受支持的客户端，再点“刷新”。安装检测会看应用目录、卸载注册表和 PATH，不只看配置文件。你也可以展开未安装列表查看支持范围。",
-            "Install a supported client, then choose Refresh. Detection checks app folders, the uninstall registry, and PATH, not only configuration files. You can also expand the uninstalled list to see what is supported.",
+            "这个版本只在 Windows 卸载注册表里查找安装证据；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看支持范围。",
+            "This build looks for install evidence only in the Windows uninstall registry; no evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see what is supported.",
+        )
+    }
+
+    /// Shown when this platform has no supported evidence source at all.
+    pub fn clients_no_detection_title(self) -> &'static str {
+        self.text(
+            "本机还没有可用的安装检测",
+            "Install detection is not available on this system",
+        )
+    }
+
+    pub fn clients_no_detection_guidance(self) -> &'static str {
+        self.text(
+            "这个版本只在 Windows 卸载注册表里查找安装证据，所以在这台系统上不会做安装检测；下面的列表不代表客户端没有安装。",
+            "This build reads install evidence only from the Windows uninstall registry, so it does no install detection on this system. The list below does not mean those clients are missing.",
         )
     }
 
@@ -465,31 +480,36 @@ impl Copy {
     }
 
     pub fn uninstalled_heading(self) -> &'static str {
-        self.text("未安装", "Not installed")
+        self.text("没有安装证据", "No install evidence")
     }
 
     pub fn uninstalled_summary(self, count: usize) -> String {
         match self.language {
-            Language::Chinese => format!("另有 {count} 个未安装"),
-            Language::English => format!("{count} more not installed"),
+            Language::Chinese => format!("另有 {count} 个没有安装证据"),
+            Language::English => format!("{count} more without install evidence"),
         }
     }
 
     pub fn uninstalled_disclosure(self, count: usize) -> String {
         match self.language {
             Language::Chinese => format!(
-                "默认只显示已安装的客户端。这里还有 {count} 个未安装；安装后点“刷新”重新检测。"
+                "默认只显示检测到安装证据的客户端。这里还有 {count} 个没有安装证据；安装后点“刷新”重新检测。"
             ),
             Language::English => format!(
-                "Only installed clients are shown by default. {count} more are not installed; install one and choose Refresh to detect it."
+                "Only clients with install evidence are shown by default. {count} more have no evidence; install one and choose Refresh to detect it."
             ),
         }
     }
 
+    /// Short label for one row without supported install evidence.
+    pub fn no_install_evidence(self) -> &'static str {
+        self.text("未检测到安装证据", "No install evidence")
+    }
+
     pub fn not_installed_note(self) -> &'static str {
         self.text(
-            "未检测到安装。配置文件可能还没生成，所以不能只看配置文件判断。",
-            "Not installed. A configuration file may not exist yet, so detection cannot rely on configuration files alone.",
+            "未检测到安装证据。这不代表没有安装；当前版本只在 Windows 卸载注册表里查找。",
+            "No install evidence. This does not mean it is not installed; this build reads only the Windows uninstall registry.",
         )
     }
 
@@ -677,6 +697,14 @@ impl Copy {
         self.text(
             "已恢复写入前的备份。若客户端正在运行，重启后再确认。",
             "The pre-write backup was restored. Restart the client if it is running, then verify.",
+        )
+    }
+
+    /// The adapter did not report the requested target as undone.
+    pub fn undo_nothing_changed(self) -> &'static str {
+        self.text(
+            "没有可撤销的改动；状态未变。",
+            "There was nothing to undo; nothing changed.",
         )
     }
 
