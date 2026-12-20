@@ -62,7 +62,7 @@ fn status_row(context: &TargetContext, store: &Store) -> Row {
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
         }
     };
-    if let Some(record) = record.filter(Record::is_applied) {
+    if let Some(record) = record {
         return match record_state(context, store, &record) {
             RecordState::Matches => {
                 let mut row =
@@ -106,14 +106,18 @@ enum RecordState {
 }
 
 fn record_state(context: &TargetContext, store: &Store, record: &Record) -> RecordState {
-    if store.validate_record(context, record).is_err() {
+    if !record.is_applied() || store.validate_record(context, record).is_err() {
         return RecordState::Recovery;
     }
+    let credential = adapters::credential_path(context);
     for file in &record.files {
         if file.existed && !file.backup_path().is_some_and(|backup| backup.exists()) {
             return RecordState::Recovery;
         }
-        if let Some(identity) = file.after_identity() {
+        if credential.as_deref() == Some(Path::new(&file.path)) {
+            let Some(identity) = file.after_identity() else {
+                return RecordState::Recovery;
+            };
             match fsops::identity_matches(&file.path(), identity) {
                 Ok(true) => {}
                 Ok(false) => return RecordState::Conflict,
@@ -129,11 +133,7 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             }
             continue;
         }
-        match fsops::file_hash(&file.path()) {
-            Ok(current) if current == file.after() => {}
-            Ok(_) => return RecordState::Conflict,
-            Err(_) => return RecordState::Recovery,
-        }
+        return RecordState::Recovery;
     }
     for opaque in &record.opaque {
         if !opaque.identity().is_some_and(|identity| {
@@ -219,7 +219,7 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
     let existing = match store.load_record(&context.key()) {
-        Ok(record) => record.filter(Record::is_applied),
+        Ok(record) => record,
         Err(issue) => {
             return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
         }
@@ -614,10 +614,12 @@ fn execute_plan_locked(
             let Some(staged_file) = staged[index].as_mut() else {
                 return Err(Issue::code(ErrorCode::RecoveryRequired));
             };
-            fsops::fill_staged(staged_file, &write.bytes)?;
             if write.opaque {
+                fsops::fill_staged_identity_only(staged_file, &write.bytes)?;
                 record.files[index].after_identity =
                     Some(staged_file.written_identity()?.to_json());
+            } else {
+                fsops::fill_staged(staged_file, &write.bytes)?;
             }
         }
         record.phase = "written".to_owned();
@@ -625,7 +627,10 @@ fn execute_plan_locked(
         Ok(())
     })();
     if let Err(issue) = fill_result {
-        return match super::store::rollback_record(&record) {
+        return match super::store::rollback_record(
+            &record,
+            adapters::credential_path(context).as_deref(),
+        ) {
             Ok(()) => {
                 let _ = store.journal_abort(&mutation_id, &context.key());
                 Err(issue)
@@ -656,7 +661,10 @@ fn execute_plan_locked(
             Ok(applied)
         }
         Err(issue) => {
-            let rollback = super::store::rollback_record(&record);
+            let rollback = super::store::rollback_record(
+                &record,
+                adapters::credential_path(context).as_deref(),
+            );
             match rollback {
                 Ok(()) => {
                     let _ = store.journal_abort(&mutation_id, &context.key());
@@ -764,7 +772,7 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                 Err(issue) => return Report::failed("undo", issue),
             };
             let mut rows = Vec::new();
-            for record in records.into_iter().filter(Record::is_applied) {
+            for record in records {
                 if let Some(issue) = blocked.get(&record.target_key) {
                     rows.push(record_error_row(&record, issue.clone()));
                     continue;
@@ -831,7 +839,7 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                     continue;
                 }
                 let record = match store.load_record(&context.key()) {
-                    Ok(record) => record.filter(Record::is_applied),
+                    Ok(record) => record,
                     Err(issue) => {
                         rows.push(row(issue));
                         continue;
@@ -953,7 +961,7 @@ fn undo_record_inner(
     let client = context.client.clone();
     let scope = context.scope.clone();
     store.validate_record(context, record)?;
-    if !record.is_applied() || record.operation != "configure" {
+    if !record.is_applied() {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     let conflict_row = |issue: Option<Issue>| {
@@ -980,8 +988,12 @@ fn undo_record_inner(
     let mut files = Vec::new();
     let mut restores = Vec::with_capacity(record.files.len());
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
+    let credential = adapters::credential_path(context);
     for file in &record.files {
-        if let Some(identity) = file.after_identity() {
+        if credential.as_deref() == Some(Path::new(&file.path)) {
+            let identity = file
+                .after_identity()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
             if !fsops::identity_matches(&file.path(), identity)? {
                 return Ok(conflict_row(None));
             }
@@ -1157,7 +1169,7 @@ fn undo_record_inner(
         Ok(())
     })();
     if let Err(issue) = fill_result {
-        return match super::store::rollback_record(&undo_record) {
+        return match super::store::rollback_record(&undo_record, credential.as_deref()) {
             Ok(()) => {
                 let _ = store.journal_abort(&mutation_id, &record.target_key);
                 Ok(Row::new(&client, &scope, RowState::Error).with_error(issue))
@@ -1180,7 +1192,7 @@ fn undo_record_inner(
             Ok(Row::new(&client, &scope, RowState::NotConfigured))
         }
         Err(issue) => {
-            super::store::rollback_record(&undo_record)?;
+            super::store::rollback_record(&undo_record, credential.as_deref())?;
             store.journal_abort(&mutation_id, &record.target_key)?;
             Ok(Row::new(&client, &scope, RowState::Error).with_error(issue))
         }

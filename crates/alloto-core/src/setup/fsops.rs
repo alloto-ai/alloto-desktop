@@ -186,15 +186,19 @@ pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result
 pub fn verify_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        if chain.is_empty() {
-            return Err(Issue::code(ErrorCode::RecoveryRequired));
-        }
-        let current = PinnedParent::open(Path::new(&chain[chain.len() - 1].path))?;
-        if current.chain == chain {
-            Ok(())
-        } else {
-            Err(Issue::code(ErrorCode::RecoveryRequired))
-        }
+        PinnedParent::open_checked(chain).map(drop)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = chain;
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
+pub fn sync_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        PinnedParent::open_checked(chain)?.sync()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -574,14 +578,17 @@ impl StagedFile {
             .file
             .metadata()
             .map_err(|error| Issue::io(&self.temp, &error))?;
-        if object_identity_from_metadata(&metadata) != self.object {
+        let expected = self.written_identity()?;
+        if object_identity_from_metadata(&metadata) != self.object
+            || identity_platform(&self.temp, &metadata)? != expected
+        {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
                 "The staged descriptor no longer names the inode Alloto created.",
             )
             .at_path(self.temp.display().to_string()));
         }
-        Ok(())
+        verify_private_stage(&self.temp, &self.file, &metadata)
     }
 
     fn verify_retained(&self) -> Result<(), Issue> {
@@ -595,6 +602,9 @@ impl StagedFile {
                 "The staged descriptor no longer names the inode Alloto created.",
             )
             .at_path(self.temp.display().to_string()));
+        }
+        if self.private {
+            verify_private_stage(&self.temp, &self.file, &metadata)?;
         }
         if let Some(expected) = self.hash
             && hash_bytes(&self.read_bytes()?) != expected
@@ -643,7 +653,7 @@ pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
         ));
         match parent.create(&name, 0o600) {
             Ok((file, object)) => {
-                sync_parent(parent_path)?;
+                parent.sync()?;
                 return Ok(StagedFile {
                     temp: parent_path.join(&name),
                     object,
@@ -681,7 +691,7 @@ pub fn reserve_empty(path: &Path) -> Result<ObjectIdentity, Issue> {
         .file_name()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
     let (_file, object) = parent.create(name, 0o600)?;
-    sync_parent(parent_path)?;
+    parent.sync()?;
     Ok(object)
 }
 
@@ -691,6 +701,7 @@ pub fn reserve_empty(path: &Path) -> Result<ObjectIdentity, Issue> {
 pub fn open_stage(
     path: &Path,
     expected: ObjectIdentity,
+    chain: &[DirectoryIdentity],
     private: bool,
     final_mode: u32,
 ) -> Result<StagedFile, Issue> {
@@ -699,6 +710,9 @@ pub fn open_stage(
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
     let parent = PinnedParent::open(parent_path)?;
+    if parent.chain() != chain {
+        return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()));
+    }
     let name = path
         .file_name()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
@@ -711,6 +725,7 @@ pub fn open_stage(
         )
         .at_path(path.display().to_string()));
     }
+    verify_private_stage(path, &file, &metadata)?;
     Ok(StagedFile {
         temp: path.to_path_buf(),
         object: expected,
@@ -729,6 +744,14 @@ pub fn open_stage(
 /// creation descriptor's identity is checked first; only then is the file
 /// truncated and filled. A swapped path is never truncated.
 pub fn fill_staged(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
+    fill_staged_with_proof(staged, bytes, false)
+}
+
+pub fn fill_staged_identity_only(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
+    fill_staged_with_proof(staged, bytes, true)
+}
+
+fn fill_staged_with_proof(staged: &mut StagedFile, bytes: &[u8], opaque: bool) -> Result<(), Issue> {
     let metadata = staged
         .file
         .metadata()
@@ -752,6 +775,7 @@ pub fn fill_staged(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
         }
         Err(issue) => return Err(issue),
     }
+    verify_private_stage(&staged.temp, &staged.file, &metadata)?;
     staged
         .file
         .set_len(0)
@@ -770,7 +794,7 @@ pub fn fill_staged(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
         .metadata()
         .map_err(|error| Issue::io(&staged.temp, &error))?;
     staged.file_identity = Some(identity_platform(&staged.temp, &metadata)?);
-    staged.hash = Some(hash_bytes(bytes));
+    staged.hash = (!opaque).then(|| hash_bytes(bytes));
     Ok(())
 }
 
@@ -814,12 +838,12 @@ pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
     if let Err(issue) = staged.verify_retained() {
         return Err(discard_staged(staged, issue));
     }
-    let Some(expected_hash) = staged.hash else {
+    if staged.hash.is_none() {
         return Err(discard_staged(
             staged,
             Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
         ));
-    };
+    }
     match staged.parent.object_identity(&staged.name) {
         Ok(Some(current)) if current == staged.object => {}
         Ok(_) => {
@@ -865,15 +889,15 @@ pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
     {
         return Err(discard_staged(staged, issue));
     }
-    if !verify_identity_and_hash(path, staged.object, expected_hash)? {
+    staged.verify_retained()?;
+    if staged.parent.object_identity(to_name)? != Some(staged.object) {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
             "The published file identity and bytes do not match the reserved stage.",
         )
         .at_path(path.display().to_string()));
     }
-    sync_parent(to_parent_path)?;
-    Ok(())
+    staged.parent.sync()
 }
 
 /// Publish an opaque credential without reading its bytes. Only the retained
@@ -934,6 +958,7 @@ pub fn commit_staged_identity_only(staged: &StagedFile, path: &Path) -> Result<(
     {
         return Err(discard_staged(staged, issue));
     }
+    staged.verify_retained_identity()?;
     match staged.parent.object_identity(to_name) {
         Ok(Some(current)) if current == staged.object => {}
         Ok(_) => {
@@ -945,8 +970,7 @@ pub fn commit_staged_identity_only(staged: &StagedFile, path: &Path) -> Result<(
         }
         Err(issue) => return Err(issue),
     }
-    sync_parent(to_parent_path)?;
-    Ok(())
+    staged.parent.sync()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -966,6 +990,19 @@ struct PinnedParent {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PinnedParent {
+    fn open_checked(chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
+        let last = chain.last().ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+        let parent = Self::open(Path::new(&last.path))?;
+        if parent.chain != chain {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        Ok(parent)
+    }
+
+    fn sync(&self) -> Result<(), Issue> {
+        rustix::fs::fsync(&self.dir).map_err(|error| io_issue(&self.path, error))
+    }
+
     fn open(path: &Path) -> Result<Self, Issue> {
         use rustix::fs::{FileType, Mode, OFlags};
         use std::path::Component;
@@ -1083,7 +1120,7 @@ impl PinnedParent {
         let fd = rustix::fs::openat(
             &self.dir,
             name,
-            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|error| io_issue(&self.path.join(name), error))?;
@@ -1162,6 +1199,10 @@ impl PinnedParent {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl PinnedParent {
+    fn sync(&self) -> Result<(), Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
     fn open(path: &Path) -> Result<Self, Issue> {
         Ok(Self {
             path: path.to_path_buf(),
@@ -1399,6 +1440,19 @@ fn private_metadata(metadata: &fs::Metadata, euid: u32) -> bool {
 
 fn retention_refused(path: &Path) -> Issue {
     Issue::new(ErrorCode::UnsafePath, RETENTION_UNPROVEN).at_path(path.display().to_string())
+}
+
+fn verify_private_stage(path: &Path, file: &File, metadata: &fs::Metadata) -> Result<(), Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if metadata.is_file()
+        && single_link(file, metadata)
+        && private_metadata(metadata, unsafe { libc::geteuid() })
+        && native_acl_is_clear(file.as_raw_fd())
+    {
+        return Ok(());
+    }
+    let _ = (file, metadata);
+    Err(retention_refused(path))
 }
 
 /// Place staged bytes without overwriting a concurrent save at the live path.
@@ -1763,6 +1817,11 @@ fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        PinnedParent::open(path)?.sync()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     sync_parent(path)
 }
 
@@ -1920,13 +1979,20 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
         let from_pinned = PinnedParent::open(from_parent)?;
         let to_pinned = PinnedParent::open(to_parent)?;
         from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name)?;
+        from_pinned.sync()?;
+        if from_pinned.chain != to_pinned.chain {
+            to_pinned.sync()?;
+        }
+        Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    rename_noclobber(from, to)?;
-    for parent in [from.parent(), to.parent()].into_iter().flatten() {
-        sync_parent(parent)?;
+    {
+        rename_noclobber(from, to)?;
+        for parent in [from.parent(), to.parent()].into_iter().flatten() {
+            sync_parent(parent)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Rename without replacing an existing destination. This is the only move
@@ -2319,6 +2385,21 @@ mod tests {
         assert_eq!(staged.object, before);
         assert_eq!(object_identity(&staged.temp).unwrap(), before);
         assert!(staged.temp.exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn reopened_restore_stage_requires_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("empty-stage");
+        let identity = reserve_empty(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let parents = capture_parent_chain(&path).unwrap();
+        let Err(issue) = open_stage(&path, identity, &parents, true, 0o600) else {
+            panic!("recovery accepted a non-private stage");
+        };
+        assert_eq!(issue.code, ErrorCode::UnsafePath);
     }
 
     #[cfg(target_os = "macos")]
