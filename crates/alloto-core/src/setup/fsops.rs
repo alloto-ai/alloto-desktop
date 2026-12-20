@@ -324,13 +324,28 @@ pub fn cleanup_stale_temps(paths: &[PathBuf]) {
         if !seen.insert(parent.to_path_buf()) {
             continue;
         }
+        // Only names belonging to one of these targets: another client may
+        // share the directory and still need its own preserved copy.
+        let file_names: Vec<String> = paths
+            .iter()
+            .filter(|candidate| candidate.parent() == Some(parent))
+            .filter_map(|candidate| candidate.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
         let Ok(entries) = fs::read_dir(parent) else {
             continue;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            if name.starts_with(".alloto-stage-") || name.starts_with(".alloto-tmp-") {
+            let generated = [".alloto-stage-", ".alloto-tmp-", ".alloto-displaced-"]
+                .iter()
+                .any(|prefix| {
+                    file_names
+                        .iter()
+                        .any(|file_name| generated_name_matches(&name, prefix, file_name))
+                });
+            if generated {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -351,9 +366,22 @@ pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Iss
     }
 }
 
-/// Stage a complete write in the same directory, then replace atomically.
+/// Replace an existing file without ever overwriting a concurrent save.
+///
+/// The commit displaces the current file first (an atomic no-replace rename),
+/// verifies the exact displaced bytes, and only then places the staged file
+/// with another no-replace rename. If another program saves in either window,
+/// its bytes are never overwritten: the commit fails closed and the displaced
+/// copy is preserved beside the file.
+///
+/// Every supported platform provides the required primitive (atomic
+/// rename-into-a-new-name): `renamex_np(RENAME_EXCL)` on macOS,
+/// `renameat2(RENAME_NOREPLACE)` on Linux, `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` on Windows, and a hard-link/unlink fallback
+/// elsewhere. A filesystem that cannot do this fails closed.
+///
 /// `expected` is the hash observed during preflight. `None` means the path
-/// must still be absent.
+/// must still be absent and is committed with a single no-replace rename.
 pub fn write_atomic(write: &StagedWrite) -> Result<ContentHash, Issue> {
     let path = &write.path;
     check_path(path)?;
@@ -366,7 +394,8 @@ pub fn write_atomic(write: &StagedWrite) -> Result<ContentHash, Issue> {
     })?;
     fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
 
-    // Recheck right before the rename.
+    // Fast, common-case check before staging. The authoritative check is the
+    // verification of the displaced bytes below.
     let current = file_hash(path)?;
     if current != write.expected {
         return Err(Issue::new(
@@ -386,29 +415,109 @@ pub fn write_atomic(write: &StagedWrite) -> Result<ContentHash, Issue> {
         std::process::id()
     ));
     write_new(&temp, path, &write.bytes, write.private)?;
-    let result = (|| -> Result<(), Issue> {
-        // Recheck again after staging, immediately before commit.
-        let current = file_hash(path)?;
-        if current != write.expected {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "The file changed while Alloto staged the new contents.",
-            )
-            .at_path(path.display().to_string()));
-        }
-        if write.expected.is_none() {
-            rename_noclobber(&temp, path)?;
-        } else {
-            replace_file(&temp, path)?;
-        }
-        sync_parent(parent);
-        Ok(())
-    })();
+    let result = commit_staged_write(&temp, path, write.expected);
     if result.is_err() {
-        let _ = fs::remove_file(&temp);
+        // Only remove the temp when it still holds Alloto's staged bytes.
+        // After a failed restore it may hold an external writer's bytes and
+        // must be preserved.
+        if file_hash(&temp).ok().flatten() == Some(hash_bytes(&write.bytes)) {
+            let _ = fs::remove_file(&temp);
+        }
     }
     result?;
+    sync_parent(parent);
     Ok(hash_bytes(&write.bytes))
+}
+
+fn commit_staged_write(
+    temp: &Path,
+    path: &Path,
+    expected: Option<ContentHash>,
+) -> Result<(), Issue> {
+    let Some(expected) = expected else {
+        // A path Alloto may create: the no-replace rename cannot overwrite a
+        // file that appears concurrently.
+        return rename_noclobber(temp, path);
+    };
+    let displaced = displaced_path(path);
+    // Displace the current file atomically. Nothing is overwritten here; a
+    // file that vanishes first is a conflict, not a reason to create one.
+    if rename_noclobber(path, &displaced).is_err() {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file changed while Alloto replaced it; nothing was overwritten.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    let moved = match file_hash(&displaced) {
+        Ok(hash) => hash,
+        Err(_) => {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The previous file contents could not be verified after being displaced; they were preserved beside the file.",
+            )
+            .at_path(displaced.display().to_string()));
+        }
+    };
+    if moved != Some(expected) {
+        // An external save landed after preflight. Put exactly those bytes
+        // back when the name is still free; never overwrite anything.
+        let restored = rename_noclobber(&displaced, path).is_ok();
+        return Err(if restored {
+            Issue::new(
+                ErrorCode::Conflict,
+                "The file was saved by another program while Alloto replaced it; the newer contents were kept.",
+            )
+            .at_path(path.display().to_string())
+        } else {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The file was saved by another program and could not be moved back; those contents were preserved beside the file.",
+            )
+            .at_path(displaced.display().to_string())
+        });
+    }
+    // The displaced bytes are exactly what preflight read. Placing the staged
+    // file with a no-replace rename fails closed if a writer recreated the
+    // name in the meantime.
+    if rename_noclobber(temp, path).is_err() {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "Another program created the file while Alloto replaced it; the newer contents were kept and the earlier contents were preserved beside the file.",
+        )
+        .at_path(displaced.display().to_string()));
+    }
+    // Verified and placed; removing the displaced copy cannot lose a later
+    // save because a later save would have recreated the name above.
+    let _ = fs::remove_file(&displaced);
+    Ok(())
+}
+
+/// Match `.{prefix}-{pid}-{counter}-{file_name}` exactly, so a neighbour
+/// whose name merely ends with ours is never treated as this target's file.
+fn generated_name_matches(name: &str, prefix: &str, file_name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(prefix) else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, '-');
+    let (Some(pid), Some(counter)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    parts.next() == Some(file_name)
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && counter.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn displaced_path(path: &Path) -> PathBuf {
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "alloto".to_owned());
+    path.with_file_name(format!(
+        ".alloto-displaced-{}-{counter}-{file_name}",
+        std::process::id()
+    ))
 }
 
 #[cfg(unix)]
@@ -463,46 +572,38 @@ fn sync_parent(parent: &Path) {
     let _ = parent;
 }
 
-#[cfg(unix)]
-fn replace_file(temp: &Path, target: &Path) -> Result<(), Issue> {
-    // POSIX rename is atomic within a filesystem, including when the target
-    // exists. WSL paths are ordinary filesystems from Windows' point of view.
-    fs::rename(temp, target).map_err(|error| {
-        Issue::new(ErrorCode::UnsupportedReplace, error.to_string())
-            .at_path(target.display().to_string())
-    })
-}
-
-#[cfg(windows)]
-fn replace_file(temp: &Path, target: &Path) -> Result<(), Issue> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+/// Put back a copy Alloto displaced before a crash, but only when the target
+/// name is still free and the displaced bytes hash to the recorded value. This
+/// never overwrites a file another program created.
+pub fn restore_displaced(path: &Path, expected: ContentHash) -> Result<bool, Issue> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
     };
-    let from = wide(temp);
-    let to = wide(target);
-    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_REPLACE_EXISTING) };
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(Issue::new(
-            ErrorCode::UnsupportedReplace,
-            std::io::Error::last_os_error().to_string(),
-        )
-        .at_path(target.display().to_string()))
+    let Some(file_name) = path.file_name() else {
+        return Ok(false);
+    };
+    let file_name = file_name.to_string_lossy();
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Ok(false);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !generated_name_matches(&name, ".alloto-displaced-", &file_name) {
+            continue;
+        }
+        let candidate = entry.path();
+        if file_hash(&candidate)? != Some(expected) {
+            continue;
+        }
+        match rename_noclobber(&candidate, path) {
+            Ok(()) => return Ok(true),
+            // The name is occupied again: keep the preserved copy and let the
+            // caller report the unknown state.
+            Err(issue) if issue.code == ErrorCode::Conflict => return Ok(false),
+            Err(issue) => return Err(issue),
+        }
     }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn replace_file(temp: &Path, target: &Path) -> Result<(), Issue> {
-    fs::rename(temp, target).map_err(|error| {
-        Issue::new(ErrorCode::UnsupportedReplace, error.to_string())
-            .at_path(target.display().to_string())
-    })
+    Ok(false)
 }
 
 pub fn remove_owned_identity(path: &Path, expected: FileIdentity) -> Result<(), Issue> {
@@ -785,4 +886,102 @@ pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Issue> {
 pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {
     read_optional(path)?
         .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_names_match_one_exact_file_not_a_suffix_neighbour() {
+        assert!(generated_name_matches(
+            ".alloto-tmp-42-7-settings.json",
+            ".alloto-tmp-",
+            "settings.json"
+        ));
+        assert!(generated_name_matches(
+            ".alloto-displaced-42-7-user-settings.json",
+            ".alloto-displaced-",
+            "user-settings.json"
+        ));
+        // A neighbour whose name ends with ours must not match.
+        assert!(!generated_name_matches(
+            ".alloto-displaced-42-7-user-settings.json",
+            ".alloto-displaced-",
+            "settings.json"
+        ));
+        // The pid/counter segments must be decimal.
+        assert!(!generated_name_matches(
+            ".alloto-tmp-x-7-settings.json",
+            ".alloto-tmp-",
+            "settings.json"
+        ));
+        assert!(!generated_name_matches(
+            ".alloto-tmp-42-7-other.json",
+            ".alloto-tmp-",
+            "settings.json"
+        ));
+        assert!(!generated_name_matches(
+            "settings.json",
+            ".alloto-tmp-",
+            "settings.json"
+        ));
+    }
+
+    #[test]
+    #[ignore = "writes files; runs only with proven OS-level isolation"]
+    fn displacement_preserves_and_verifies_bytes_without_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        let displaced = dir.path().join(".alloto-displaced-test");
+        std::fs::write(&target, b"previous").unwrap();
+        rename_noclobber(&target, &displaced).unwrap();
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&displaced).unwrap(), b"previous");
+        std::fs::write(&target, b"editor save").unwrap();
+        // Restoring must never overwrite the name the editor recreated.
+        assert!(rename_noclobber(&displaced, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"editor save");
+        assert_eq!(std::fs::read(&displaced).unwrap(), b"previous");
+    }
+
+    #[test]
+    #[ignore = "writes files; runs only with proven OS-level isolation"]
+    fn a_changed_file_is_never_overwritten_by_a_stale_expected_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, b"editor save").unwrap();
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(b"previous")),
+        };
+        let error = write_atomic(&write).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&target).unwrap(), b"editor save");
+    }
+
+    #[test]
+    #[ignore = "writes files; runs only with proven OS-level isolation"]
+    fn a_completed_replacement_keeps_the_staged_bytes_and_removes_the_displaced_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, b"previous").unwrap();
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(b"previous")),
+        };
+        write_atomic(&write).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"alloto");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".alloto-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+    }
 }

@@ -289,7 +289,13 @@ impl Store {
                     || if record.operation == "configure" {
                         file.after().is_none()
                     } else {
-                        file.after_hash != file.before_hash
+                        // An undo record journals the hash of the bytes it
+                        // actually wrote (an exact baseline or a field-level
+                        // merge), so it is not required to equal `before`.
+                        // Only a malformed hash, or restoring to "absent"
+                        // for a file that existed, is rejected.
+                        (file.after_hash.is_some() && file.after().is_none())
+                            || (file.existed && file.after_hash.is_none())
                     }
                 {
                     return Err(recovery());
@@ -915,7 +921,16 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
         return Ok(());
     }
 
-    let current = fsops::file_hash(&file.path())?;
+    let mut current = fsops::file_hash(&file.path())?;
+    if current.is_none()
+        && !file.expects_absent()
+        && let Some(expected) = file.rollback_hash_value()
+        && fsops::restore_displaced(&file.path(), expected)?
+    {
+        // A crash between displacing and placing left the target missing but
+        // preserved the previous bytes beside it. Put exactly those back.
+        current = Some(expected);
+    }
     if current == file.rollback_hash_value()
         || (file.rollback_expects_absent() && current.is_none())
     {
@@ -1204,5 +1219,120 @@ mod journal_tests {
         // Not the same digest as a plain SHA-256 of the value.
         let plain = fsops::hash_bytes(b"model-a").hex();
         assert_ne!(managed_value_hash("model-a"), plain);
+    }
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+    use crate::setup::execute::{test_context, test_tempdir};
+    use crate::setup::paths::Platform;
+
+    fn hash_of(bytes: &[u8]) -> String {
+        fsops::hash_bytes(bytes).hex()
+    }
+
+    /// A readonly-shaped undo record. `validate_record` only inspects paths and
+    /// hashes, so building it touches no client file.
+    fn undo_record(
+        context: &TargetContext,
+        store: &Store,
+        path: &Path,
+        existed: bool,
+        after_hash: Option<String>,
+    ) -> Record {
+        let mutation_id = "m-undo-test".to_owned();
+        let before = existed.then(|| hash_of(b"original"));
+        let backup = existed.then(|| {
+            store
+                .backup_dir(&context.key(), "m-configure")
+                .join("files")
+                .join("0.baseline")
+                .display()
+                .to_string()
+        });
+        let rollback = store
+            .backup_dir(&context.key(), &mutation_id)
+            .join("rollback")
+            .join("0.rollback")
+            .display()
+            .to_string();
+        Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: context.client.as_str().to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: Some("m-configure".to_owned()),
+            operation: "undo".to_owned(),
+            status: "pending".to_owned(),
+            created_at: 0,
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed,
+                backup,
+                before_hash: before,
+                after_hash,
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback),
+                rollback_hash: Some(hash_of(b"current")),
+                rollback_identity: None,
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn undo_accepts_the_actual_field_level_merge_hash() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let record = undo_record(
+            &context,
+            &store,
+            &path,
+            true,
+            Some(hash_of(b"merged-with-user-edit")),
+        );
+        assert_ne!(record.files[0].after_hash, record.files[0].before_hash);
+        store.validate_record(&context, &record).unwrap();
+    }
+
+    #[test]
+    fn undo_rejects_absent_for_a_file_that_existed_before() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let record = undo_record(&context, &store, &path, true, None);
+        assert_eq!(
+            store.validate_record(&context, &record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[test]
+    fn undo_rejects_a_malformed_after_hash() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let record = undo_record(&context, &store, &path, true, Some("zz".to_owned()));
+        assert_eq!(
+            store.validate_record(&context, &record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
     }
 }

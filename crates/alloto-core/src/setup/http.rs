@@ -51,10 +51,12 @@ fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> 
                 format!("The model list endpoint answered HTTP {status}."),
             ));
         }
-        Err(ureq::Error::Transport(error)) => {
+        Err(ureq::Error::Transport(_)) => {
+            // Never include the transport text: it can carry the endpoint,
+            // proxy details, or other host configuration.
             return Err(Issue::new(
                 ErrorCode::Network,
-                format!("The model list endpoint could not be reached: {error}"),
+                "The model list endpoint could not be reached.",
             ));
         }
     };
@@ -67,9 +69,14 @@ fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> 
 }
 
 fn read_body(response: ureq::Response) -> Result<String, Issue> {
-    response
-        .into_string()
-        .map_err(|error| Issue::new(ErrorCode::Network, error.to_string()))
+    // Response bytes and transport text may mention the endpoint, a proxy, or
+    // an upstream header value. Reports get a fixed message instead.
+    response.into_string().map_err(|_| {
+        Issue::new(
+            ErrorCode::Network,
+            "The model list response could not be read.",
+        )
+    })
 }
 
 fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
@@ -187,6 +194,62 @@ mod loopback_tests {
         let key = ApiKey::parse("sk-test").unwrap();
         let error = fetch_models_at(&key, &Endpoint::from_test_url(url)).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidKey);
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn server_errors_use_a_fixed_message_without_the_endpoint() {
+        let (url, _) = serve(
+            "HTTP/1.1 500 Internal Server Error\r\nX-Echo: sk-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        let key = ApiKey::parse("sk-test").unwrap();
+        let error = fetch_models_at(&key, &Endpoint::from_test_url(url)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(error.message, "The model list endpoint answered HTTP 500.");
+        assert!(!error.message.contains("127.0.0.1"));
+        assert!(!error.message.contains("sk-test"));
+        assert!(!error.message.contains("X-Echo"));
+    }
+
+    #[test]
+    fn transport_failures_are_fixed_and_redacted() {
+        // A port that was just released refuses connections.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        drop(listener);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let error = fetch_models_at(&key, &Endpoint::from_test_url(url)).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list endpoint could not be reached."
+        );
+        assert!(!error.message.contains("127.0.0.1"));
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn a_closed_connection_mid_response_is_fixed_and_redacted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                // Close without writing any response bytes.
+            }
+        });
+        let key = ApiKey::parse("sk-test").unwrap();
+        let error = fetch_models_at(
+            &key,
+            &Endpoint::from_test_url(format!("http://127.0.0.1:{port}")),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list endpoint could not be reached."
+        );
         assert!(!error.message.contains("sk-test"));
     }
 

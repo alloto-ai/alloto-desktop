@@ -324,6 +324,81 @@ fn codex_auth_path(context: &TargetContext) -> PathBuf {
     codex_home(context).join("auth.json")
 }
 
+/// Resolve the provider Codex will actually use. Codex layers
+/// `[profiles.<profile>]` over top-level keys, so a selected profile can
+/// change both the provider and the model. Alloto only writes the built-in
+/// `openai` provider's top-level `openai_base_url` and `model`; anything that
+/// would make those ineffective or ambiguous is refused before a byte is
+/// written.
+fn check_codex_selection(document: &toml_edit::DocumentMut, path: &Path) -> Result<(), Issue> {
+    let conflict = |message: &str| {
+        Issue::new(ErrorCode::Conflict, message.to_owned()).at_path(path.display().to_string())
+    };
+    // A user-defined `[model_providers.openai]` can replace the built-in
+    // provider's endpoint, so Alloto cannot prove which URL is effective.
+    if document
+        .get("model_providers")
+        .and_then(|item| item.as_table())
+        .is_some_and(|table| table.contains_key("openai"))
+    {
+        return Err(conflict(
+            "Codex defines its own openai provider; Alloto cannot verify the effective endpoint. Nothing was changed.",
+        ));
+    }
+    let top_level = match document.get("model_provider") {
+        None => None,
+        Some(item) => Some(item.as_str().ok_or_else(|| {
+            conflict("Codex has an unsupported model provider setting; nothing was changed.")
+        })?),
+    };
+
+    let mut profile_provider = None;
+    if let Some(profile_item) = document.get("profile") {
+        let name = profile_item.as_str().ok_or_else(|| {
+            conflict("Codex has an unsupported profile setting; nothing was changed.")
+        })?;
+        let profile = document
+            .get("profiles")
+            .and_then(|item| item.as_table())
+            .and_then(|table| table.get(name))
+            .and_then(|item| item.as_table());
+        let Some(profile) = profile else {
+            return Err(conflict(
+                "The selected Codex profile is missing or unsupported; nothing was changed.",
+            ));
+        };
+        if let Some(item) = profile.get("model_provider") {
+            let provider = item.as_str().ok_or_else(|| {
+                conflict(
+                    "The selected Codex profile has an unsupported model provider setting; nothing was changed.",
+                )
+            })?;
+            profile_provider = Some(provider);
+        }
+        if profile.contains_key("model") {
+            return Err(conflict(
+                "The selected Codex profile sets its own model; Alloto cannot manage that profile yet.",
+            ));
+        }
+    }
+
+    // Codex precedence: the selected profile wins over the top-level default.
+    let effective = profile_provider.or(top_level).unwrap_or("openai");
+    if effective != "openai" {
+        return Err(conflict(
+            "The effective Codex model provider is not openai; Alloto did not change anything.",
+        ));
+    }
+    // The top-level default is still part of the file Alloto manages: a
+    // non-openai default would take over as soon as the profile is cleared.
+    if top_level.is_some_and(|provider| provider != "openai") {
+        return Err(conflict(
+            "Codex's default model provider is not openai; Alloto did not change anything.",
+        ));
+    }
+    Ok(())
+}
+
 fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
     let config_path = codex_config_path(context);
     let auth_path = codex_auth_path(context);
@@ -343,20 +418,7 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
             .at_line(line_from_span(text, error.span()))
         })?
     };
-    // Codex must keep its built-in `openai` provider. An explicit different
-    // provider is refused before anything is written; Alloto never switches
-    // providers on the user's behalf.
-    match document.get("model_provider") {
-        None => {}
-        Some(item) if item.as_str() == Some("openai") => {}
-        Some(_) => {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "Codex uses a different model provider; Alloto did not change anything.",
-            )
-            .at_path(config_path.display().to_string()));
-        }
-    }
+    check_codex_selection(&document, &config_path)?;
     // Only these two top-level keys. Existing [model_providers.*] tables and
     // every other key stay untouched.
     let base = wire.openai_base();
@@ -845,6 +907,67 @@ mod tests {
         let text = plan_text(&plan, ".codex/config.toml");
         assert!(text.contains("model_provider = \"openai\""));
         assert!(text.contains("openai_base_url = \"https://api.alloto.ai/v1\""));
+    }
+
+    fn plan_with_codex_fixture(fixture: &str) -> (Result<Plan, Issue>, String) {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        write_fixture(&home, ".codex/config.toml", fixture);
+        let result = plan_for("codex", &home, &state);
+        let on_disk = std::fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        (result, on_disk)
+    }
+
+    #[test]
+    fn codex_refuses_a_selected_profile_with_another_provider() {
+        for fixture in [
+            "profile = \"work\"\n\n[profiles.work]\nmodel_provider = \"azure\"\n",
+            "model_provider = \"openai\"\nprofile = \"work\"\n\n[profiles.work]\nmodel_provider = \"azure\"\n",
+        ] {
+            let (result, on_disk) = plan_with_codex_fixture(fixture);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert!(!error.message.contains("azure"));
+            assert_eq!(on_disk, fixture, "nothing may be written");
+        }
+    }
+
+    #[test]
+    fn codex_refuses_a_missing_or_ambiguous_selected_profile() {
+        for fixture in [
+            // Profile selected but not defined.
+            "profile = \"work\"\nmodel = \"gpt-5\"\n",
+            // Profile key is not a string.
+            "profile = 1\n",
+            // Selected profile overrides the model Alloto would write.
+            "profile = \"work\"\n\n[profiles.work]\nmodel = \"gpt-5-mini\"\n",
+            // Top-level provider is not a string.
+            "model_provider = 1\n",
+            // The user redefines the built-in provider endpoint.
+            "[model_providers.openai]\nbase_url = \"https://example.invalid/v1\"\n",
+            // The profile is openai but the top-level default would take over
+            // as soon as the profile is cleared.
+            "model_provider = \"azure\"\nprofile = \"work\"\n\n[profiles.work]\nmodel_provider = \"openai\"\n",
+        ] {
+            let (result, on_disk) = plan_with_codex_fixture(fixture);
+            let error = result.unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict, "{fixture}");
+            assert_eq!(on_disk, fixture, "nothing may be written");
+        }
+    }
+
+    #[test]
+    fn codex_accepts_a_selected_openai_profile_and_keeps_it_untouched() {
+        let fixture = "profile = \"work\"\nmodel = \"gpt-5\"\n\n[profiles.work]\nmodel_provider = \"openai\"\napproval_policy = \"never\"\n";
+        let (result, on_disk) = plan_with_codex_fixture(fixture);
+        let plan = result.unwrap();
+        let text = plan_text(&plan, ".codex/config.toml");
+        assert!(text.contains("profile = \"work\""));
+        assert!(text.contains("[profiles.work]"));
+        assert!(text.contains("approval_policy = \"never\""));
+        assert!(text.contains("openai_base_url = \"https://api.alloto.ai/v1\""));
+        assert_eq!(on_disk, fixture);
     }
 
     #[test]

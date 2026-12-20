@@ -651,33 +651,45 @@ pub fn undo(selection: Selection) -> Report {
         Selection::Targets(targets) => {
             let mut rows = Vec::new();
             for target in targets {
+                // Every failure from here is scoped to this target. Earlier
+                // rows already describe completed work and are never dropped
+                // because a later target is unsupported or unreadable.
+                let row = |issue: Issue| {
+                    Row::new(&target.client, &target.scope, RowState::Error).with_error(issue)
+                };
                 let context = match TargetContext::resolve(&target) {
                     Ok(context) => context,
-                    Err(issue) => return Report::failed("undo", issue),
+                    Err(issue) => {
+                        rows.push(row(issue));
+                        continue;
+                    }
                 };
                 if !adapters::implemented(&context.client) {
-                    rows.push(
-                        Row::new(&context.client, &context.scope, RowState::Error).with_error(
-                            Issue::new(
-                                ErrorCode::InvalidConfig,
-                                "This client is not supported yet.",
-                            ),
-                        ),
-                    );
+                    rows.push(row(Issue::new(
+                        ErrorCode::InvalidConfig,
+                        "This client is not supported yet.",
+                    )));
                     continue;
                 }
                 let store = Store::for_context(&context);
                 let mut lock =
                     match super::lock::SetupLock::acquire(&context.state_root, Vec::new()) {
                         Ok(lock) => lock,
-                        Err(issue) => return Report::failed("undo", issue),
+                        Err(issue) => {
+                            rows.push(row(issue));
+                            continue;
+                        }
                     };
                 if let Err(issue) = store.recover_target(&context) {
-                    return Report::failed("undo", issue);
+                    rows.push(row(issue));
+                    continue;
                 }
                 let record = match store.load_record(&context.key()) {
                     Ok(record) => record.filter(Record::is_applied),
-                    Err(issue) => return Report::failed("undo", issue),
+                    Err(issue) => {
+                        rows.push(row(issue));
+                        continue;
+                    }
                 };
                 let Some(record) = record else {
                     rows.push(Row::new(
@@ -897,13 +909,21 @@ fn undo_record_inner(
             }
         };
         let rollback = store.write_rollback(&context.key(), &mutation_id, files.len(), &current)?;
+        // Journal the hash of the bytes this undo will actually write, not the
+        // baseline hash: a field-level merge differs from the original file,
+        // and recovery must recognize the completed state.
+        let after_hash = match &restored {
+            Restore::Bytes(bytes) => Some(fsops::hash_bytes(bytes).hex()),
+            Restore::Absent => None,
+            Restore::Opaque => unreachable!("handled above"),
+        };
         files.push(FileRecord {
             path: file.path.clone(),
             private: file.private,
             existed: file.existed,
             backup: file.backup.clone(),
             before_hash: file.before_hash.clone(),
-            after_hash: file.before_hash.clone(),
+            after_hash,
             after_identity: None,
             rollback_existed: true,
             rollback_backup: Some(rollback.display().to_string()),
@@ -1345,6 +1365,190 @@ mod tests {
 
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_finalizes_a_merged_undo_with_its_actual_hash() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}\n").unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let configured = execute_plan(&context, plan).unwrap();
+        let store = Store::for_context(&context);
+        let path = home.join(".claude/settings.json");
+
+        // A later unrelated edit, then exactly the bytes undo would write.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        doc.set(&["editor", "fontSize"], &json!(16)).unwrap();
+        std::fs::write(&path, doc.source()).unwrap();
+        let current = std::fs::read(&path).unwrap();
+        let original = std::fs::read(
+            configured.files[0]
+                .backup
+                .as_ref()
+                .expect("baseline")
+                .as_str(),
+        )
+        .unwrap();
+        let merged = adapters::restore_managed(
+            configured.files[0].managed_format,
+            &current,
+            Some(&original),
+            &configured.files[0].managed,
+        )
+        .unwrap();
+        let mutation_id = new_mutation_id();
+        let rollback = store
+            .write_rollback(&context.key(), &mutation_id, 0, &current)
+            .unwrap();
+        let undo = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: Some(configured.mutation_id.clone()),
+            operation: "undo".to_owned(),
+            status: "pending".to_owned(),
+            created_at: now_nanos(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                backup: configured.files[0].backup.clone(),
+                before_hash: configured.files[0].before_hash.clone(),
+                after_hash: Some(fsops::hash_bytes(&merged).hex()),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback.display().to_string()),
+                rollback_hash: Some(fsops::hash_bytes(&current).hex()),
+                rollback_identity: None,
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        };
+        assert_ne!(undo.files[0].after_hash, undo.files[0].before_hash);
+        store.journal_begin(&undo).unwrap();
+        // Crash after the merged bytes were written but before the archive.
+        std::fs::write(&path, &merged).unwrap();
+        store.recover_target(&context).unwrap();
+        assert!(
+            store.load_record(&context.key()).unwrap().is_none(),
+            "the completed undo must be archived, not rolled back"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), merged);
+        assert!(
+            std::fs::read_to_string(store.journal_path())
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("\"phase\":\"commit\"")
+        );
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_rolls_back_an_undo_that_did_not_write_its_files() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/settings.json"), "{}\n").unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let configured = execute_plan(&context, plan).unwrap();
+        let store = Store::for_context(&context);
+        let path = home.join(".claude/settings.json");
+        let current = std::fs::read(&path).unwrap();
+        let mutation_id = new_mutation_id();
+        let rollback = store
+            .write_rollback(&context.key(), &mutation_id, 0, &current)
+            .unwrap();
+        let undo = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: Some(configured.mutation_id.clone()),
+            operation: "undo".to_owned(),
+            status: "pending".to_owned(),
+            created_at: now_nanos(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                backup: configured.files[0].backup.clone(),
+                before_hash: configured.files[0].before_hash.clone(),
+                after_hash: Some(fsops::hash_bytes(b"merged but never written").hex()),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback.display().to_string()),
+                rollback_hash: Some(fsops::hash_bytes(&current).hex()),
+                rollback_identity: None,
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        };
+        store.journal_begin(&undo).unwrap();
+        store.recover_target(&context).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            current,
+            "a partial undo must leave the applied configuration intact"
+        );
+        assert!(
+            store
+                .load_record(&context.key())
+                .unwrap()
+                .is_some_and(|record| record.is_applied())
+        );
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_restores_bytes_displaced_before_a_crash() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let file = temp.path().join(".claude/settings.json");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"before").unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let record = pending_record(
+            &context,
+            &file,
+            Some(b"before"),
+            fsops::hash_bytes(b"after"),
+        );
+        store.journal_begin(&record).unwrap();
+        // Simulate a crash after displacing the file, before placing the new
+        // bytes: the target name is gone and the previous bytes are preserved
+        // beside it under a displacement name.
+        let displaced = file.with_file_name(".alloto-displaced-0-0-settings.json");
+        std::fs::rename(&file, &displaced).unwrap();
+        Store::new(&state).recover_target(&context).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        assert!(!displaced.exists());
+        assert!(
+            Store::new(&state)
+                .load_record(&context.key())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_drops_only_an_incomplete_trailing_append() {
         let temp = test_tempdir();
         let state = temp.path().join("state");
@@ -1491,6 +1695,47 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn unsupported_targets_never_discard_earlier_rows() {
+        // Both targets fail before any state is touched, so this is a
+        // read-only regression: the first row must survive the second target's
+        // scope error instead of being replaced by a top-level failure.
+        let report = undo(Selection::Targets(vec![
+            Target::native("cursor").unwrap(),
+            Target::wsl("codex", "Ubuntu-22.04").unwrap(),
+        ]));
+        assert!(report.error.is_none());
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0].client_id, "cursor");
+        assert_eq!(report.results[0].scope, "native");
+        assert_eq!(report.results[0].state, RowState::Error);
+        assert_eq!(report.results[1].client_id, "codex");
+        assert_eq!(report.results[1].scope, "wsl:Ubuntu-22.04");
+        assert_eq!(
+            report.results[1].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::UnsupportedReplace)
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let report = configure(
+            &key,
+            &catalog,
+            &[
+                Target::native("cursor").unwrap(),
+                Target::wsl("claude-code", "Ubuntu-22.04").unwrap(),
+            ],
+        );
+        assert!(report.error.is_none());
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[1].scope, "wsl:Ubuntu-22.04");
+        assert_eq!(
+            report.results[1].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::UnsupportedReplace)
+        );
     }
 
     #[test]

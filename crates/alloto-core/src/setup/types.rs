@@ -29,10 +29,19 @@ impl ApiKey {
         if value.is_empty() {
             return Err(Issue::new(ErrorCode::InvalidKey, "The API key is empty."));
         }
-        if value.chars().any(char::is_control) {
+        // The key is placed in an `Authorization` header exactly once. Only
+        // ASCII graphic bytes are accepted, so it cannot inject headers,
+        // contain whitespace, or be mangled by a non-ASCII transport encoding.
+        if value.len() > 512 {
             return Err(Issue::new(
                 ErrorCode::InvalidKey,
-                "The API key contains control characters.",
+                "The API key is too long.",
+            ));
+        }
+        if !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
+            return Err(Issue::new(
+                ErrorCode::InvalidKey,
+                "The API key contains characters that cannot be sent in a header.",
             ));
         }
         Ok(Self(value.to_owned()))
@@ -583,16 +592,27 @@ mod tests {
     }
 
     #[test]
-    fn key_parsing_trims_and_rejects_empty_or_control_characters() {
+    fn key_parsing_trims_and_rejects_unsafe_header_bytes() {
         assert!(ApiKey::parse("  sk-test  ").is_ok());
         assert_eq!(
             ApiKey::parse("   ").unwrap_err().code,
             ErrorCode::InvalidKey
         );
-        assert_eq!(
-            ApiKey::parse("sk-\u{7}").unwrap_err().code,
-            ErrorCode::InvalidKey
-        );
+        for bad in [
+            "sk test",
+            "sk\ttest",
+            "sk\ntest",
+            "sk\rtest",
+            "sk-\u{7f}",
+            "sk-\u{e9}",
+            "sk-\u{4e2d}",
+        ] {
+            let error = ApiKey::parse(bad.to_owned()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidKey, "accepted {bad:?}");
+            assert!(!error.message.contains(bad), "echoed the key");
+        }
+        let long = "a".repeat(513);
+        assert_eq!(ApiKey::parse(long).unwrap_err().code, ErrorCode::InvalidKey);
         assert_eq!(
             format!("{:?}", ApiKey::parse("sk-test").unwrap()),
             "ApiKey(<redacted>)"
