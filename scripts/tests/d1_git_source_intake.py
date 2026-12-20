@@ -23,8 +23,9 @@ For the exact reviewed public origin and commit the script:
   approved protocol.  Hooks are pointed at an empty scratch directory and
   nothing is ever checked out;
 * runs every Git command as a bounded child: stdout and stderr are capped
-  while they are read, and the direct child is terminated and reaped on
-  overflow or timeout with a bounded error that never echoes captured output;
+  while they are read, and on overflow or timeout it uses bounded shutdown
+  waits for the direct child and explicitly fails if reaping is unconfirmed;
+  errors never echo captured output;
   the command-output cap is distinct from the post-fetch accepted-store bounds
   and is not a cap on the fetch transport itself;
 * rehashes the raw commit and root tree objects with Git's own SHA-1 object
@@ -111,9 +112,9 @@ TEMP_PARENT = Path("/private/var/tmp")
 SCRATCH_PREFIX = "alloto-git-source-intake-"
 
 # Command timeouts, accepted-store and object bounds.  FETCH_TIMEOUT is a
-# per-command subprocess wall-clock bound; the workflow's job timeout bounds
-# the whole run.  The byte/object bounds are enforced on the fetched store
-# before any manifest is read; the Python layer does not impose a streaming
+# per-command wall-clock deadline before bounded shutdown; the workflow's job
+# timeout bounds the whole run.  The byte/object bounds are enforced on the
+# fetched store before any manifest is read; Python does not impose a streaming
 # byte cap on Git's HTTP transport itself.  Git child stdout/stderr are capped
 # while they are read by run_git(), which is a separate command-output bound.
 FETCH_TIMEOUT = 300
@@ -477,33 +478,24 @@ def git_environment(scratch: Path, *, allowed_protocol: str) -> dict[str, str]:
 
 
 def _stop_child(process: subprocess.Popen) -> None:
-    """Terminate and reap the direct fixed child without reading its streams.
-
-    Only the direct Git process is signalled and reaped; this is not a
-    process-tree or transport-byte guarantee.
-    """
-    if process.poll() is None:
-        try:
-            process.terminate()
-        except OSError:
-            pass
+    """Attempt bounded shutdown and confirm reaping of the direct child only."""
+    try:
+        process.terminate()
+    except OSError:
+        pass
     try:
         process.wait(timeout=CHILD_REAP_TIMEOUT)
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         try:
             process.kill()
         except OSError:
             pass
         try:
             process.wait(timeout=CHILD_REAP_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            pass
-    for stream in (process.stdout, process.stderr):
-        if stream is not None:
-            try:
-                stream.close()
-            except OSError:
-                pass
+        except (subprocess.TimeoutExpired, OSError):
+            raise PreflightError(
+                "could not confirm direct Git child reaping after kill attempt"
+            ) from None
 
 
 def run_git(
@@ -518,9 +510,9 @@ def run_git(
     """Run the fixed Git binary with output caps enforced while reading.
 
     stdout and stderr are read through a selector and each stream is bounded
-    to ``max_output`` bytes while it is being read; an overflow or timeout
-    terminates and reaps the direct child before raising a bounded error that
-    never echoes captured output.
+    to ``max_output`` bytes while it is being read. On overflow or timeout,
+    attempt bounded direct-child shutdown and fail without echoing output,
+    explicitly reporting if reaping cannot be confirmed.
     """
     require(
         GIT_BIN.is_file() and os.access(str(GIT_BIN), os.X_OK),
@@ -539,10 +531,11 @@ def run_git(
         )
     except OSError as exc:
         raise PreflightError(f"{label} could not start: {type(exc).__name__}") from exc
-    selector = selectors.DefaultSelector()
-    buffers = {"stdout": bytearray(), "stderr": bytearray()}
-    deadline = time.monotonic() + timeout
+    selector = None
     try:
+        selector = selectors.DefaultSelector()
+        buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        deadline = time.monotonic() + timeout
         selector.register(process.stdout, selectors.EVENT_READ, "stdout")
         selector.register(process.stderr, selectors.EVENT_READ, "stderr")
         while selector.get_map():
@@ -576,9 +569,14 @@ def run_git(
         _stop_child(process)
         raise
     finally:
-        selector.close()
-        if process.poll() is None:
-            _stop_child(process)
+        if selector is not None:
+            selector.close()
+        for stream in (process.stdout, process.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
     if returncode != 0:
         raise PreflightError(f"{label} failed (exit {returncode})")
     return subprocess.CompletedProcess(
@@ -609,7 +607,7 @@ def git_isolation_config(scratch: Path) -> list[str]:
         "-c",
         "http.emptyAuth=false",
         "-c",
-        "http.proactiveAuth=false",
+        "http.proactiveAuth=none",
         "-c",
         "credential.helper=",
         "-c",
@@ -1682,16 +1680,16 @@ def new_report() -> dict:
             "askpass prompt, netrc/credential-store use disabled by the empty "
             "environment and cleared helper, HTTP empty and proactive "
             "authentication explicitly disabled (http.emptyAuth=false, "
-            "http.proactiveAuth=false), no tags, no submodules, no fallback "
+            "http.proactiveAuth=none), no tags, no submodules, no fallback "
             "origin and only the approved transport protocol",
-            "the per-command subprocess timeout and the workflow job timeout "
-            "bound wall-clock time; each Git command's stdout and stderr are "
-            "capped while they are read and the direct child is terminated and "
-            "reaped on overflow or timeout with a bounded error that never "
-            "echoes captured output; that output cap is not a cap on the fetch "
-            "transport's pack download, and the 256 MiB object-store, 50000-"
-            "object, 20000-entry tree and 256 KiB manifest bounds are enforced "
-            "only on the accepted fetched store before manifest reads. "
+            "each Git command has a wall-clock deadline, and the workflow job "
+            "timeout bounds the run; stdout and stderr are capped while read. "
+            "On overflow or timeout, the runner uses bounded waits for the "
+            "direct child and fails explicitly if reaping cannot be confirmed. "
+            "Errors never echo captured output; the output cap is not a cap on "
+            "the fetch transport's pack download. The 256 MiB object-store, "
+            "50000-object, 20000-entry tree and 256 KiB manifest bounds are "
+            "enforced only on the accepted fetched store before manifest reads. "
             "Process-tree cleanup and cancellation on timeout are not proved",
             "an oversized report falls back to a bounded failed document and "
             "the process exits nonzero even if verification otherwise passed",

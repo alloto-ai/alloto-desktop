@@ -347,7 +347,7 @@ there are no tags, no submodules, no checkout, no repo-controlled hook,
 filter, script or asset execution, no proxy, no credential helper or askpass
 prompt, netrc/credential-store use is unavailable through the empty
 environment and cleared helper, HTTP empty and proactive authentication are
-explicitly disabled (`http.emptyAuth=false`, `http.proactiveAuth=false`), no
+explicitly disabled (`http.emptyAuth=false`, `http.proactiveAuth=none`), no
 redirects (`http.followRedirects=false`), no fallback origin and no weaker TLS
 policy (`http.sslVerify=true`). The scratch repository must contain no refs,
 no `FETCH_HEAD`, no packed refs, no remote/url/hook config keys and only the
@@ -364,11 +364,13 @@ as a bounded TOML subset, resolves `[workspace.package]` version inheritance,
 and requires every one of the 18 ledger identities to match exactly one
 workspace manifest in the pinned commit tree. The tree ID is recorded, not
 independently pinned by the `#42` ledger. The 300-second fetch and 60-second
-plumbing subprocess timeouts bound each command's wall-clock time and the
-workflow's 30-minute job timeout bounds the run. Each Git command's stdout and
-stderr are capped while they are read, and the direct child is terminated and
-reaped on overflow or timeout with a bounded error that never echoes captured
-output; that output cap is not a cap on the fetch transport's pack download.
+plumbing deadlines apply before shutdown; the workflow's 30-minute job timeout
+bounds the run. Each Git command's stdout and stderr are capped while read.
+On overflow or timeout, the runner attempts to terminate the direct child and
+waits up to five seconds, then attempts to kill it and waits up to five more
+seconds if necessary. It fails explicitly if reaping cannot be confirmed and
+never echoes captured output. The output cap is not a cap on the fetch
+transport's pack download.
 The accepted-store bounds are enforced only after the single fixed-origin
 shallow fetch and before any manifest is read; the Python layer does not impose
 a streaming byte cap on Git's HTTP transport, and process-tree cleanup and

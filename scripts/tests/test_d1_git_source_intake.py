@@ -1046,7 +1046,7 @@ class SyntheticGitTests(unittest.TestCase):
             ("http.proxy", ""),
             ("http.sslVerify", "true"),
             ("http.emptyAuth", "false"),
-            ("http.proactiveAuth", "false"),
+            ("http.proactiveAuth", "none"),
             ("credential.helper", ""),
             ("transfer.fsckObjects", "true"),
         ):
@@ -1338,6 +1338,37 @@ class BoundedRunGitTests(unittest.TestCase):
             )
         self.assertLess(time.monotonic() - started, 6)
         self.assert_child_reaped(pidfile)
+
+    def test_unconfirmed_direct_child_reap_fails_without_retry_or_output(self):
+        script = self.script("unconfirmed.sh", "exit 0\n")
+        stdout, write_stdout = os.pipe()
+        stderr, write_stderr = os.pipe()
+        os.close(write_stdout)
+        with os.fdopen(write_stderr, "wb") as writer:
+            writer.write(b"synthetic-output-do-not-log")
+        with os.fdopen(stdout, "rb") as out, os.fdopen(stderr, "rb") as err:
+            child = mock.Mock(spec=subprocess.Popen, stdout=out, stderr=err)
+            child.poll.return_value = None
+            child.wait.side_effect = subprocess.TimeoutExpired(
+                ["synthetic-argv-do-not-log"], intake.CHILD_REAP_TIMEOUT
+            )
+            with mock.patch.object(intake.subprocess, "Popen", return_value=child):
+                with self.assertRaisesRegex(
+                    intake.PreflightError,
+                    "could not confirm direct Git child reaping after kill attempt",
+                ) as caught:
+                    self.run_child(script, max_output=1)
+            self.assertTrue(out.closed)
+            self.assertTrue(err.closed)
+        message = str(caught.exception)
+        self.assertNotIn("do-not-log", message)
+        self.assertLessEqual(len(message), 200)
+        child.terminate.assert_called_once_with()
+        child.kill.assert_called_once_with()
+        self.assertEqual(
+            child.wait.call_args_list,
+            [mock.call(timeout=intake.CHILD_REAP_TIMEOUT)] * 2,
+        )
 
     def test_failure_message_is_bounded_and_does_not_echo_captured_output(self):
         script = self.script(
@@ -1643,10 +1674,10 @@ class RefusalTests(unittest.TestCase):
             "no proxy",
             "credential helper",
             "http.emptyAuth=false",
-            "http.proactiveAuth=false",
+            "http.proactiveAuth=none",
             "SHA-1",
             "not independently pinned",
-            "terminated and reaped",
+            "fails explicitly if reaping cannot be confirmed",
             "not a cap on the fetch transport",
             "oversized report",
             "removed after the run",
@@ -1916,7 +1947,7 @@ class ScriptBoundaryTests(unittest.TestCase):
             "http.proxy=",
             "http.sslVerify=true",
             "http.emptyAuth=false",
-            "http.proactiveAuth=false",
+            "http.proactiveAuth=none",
             "credential.helper=",
             "transfer.fsckObjects=true",
             "GIT_CONFIG_GLOBAL",

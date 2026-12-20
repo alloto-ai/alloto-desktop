@@ -18,10 +18,10 @@
 # tags, no submodules, an empty hooks directory and no ambient config, then
 # rehashes the raw commit/tree objects and matches all 18 ledger manifest
 # identities without checking out or compiling anything.  Git command output
-# is capped while read and the direct child is terminated/reaped on overflow
-# or timeout; the accepted-store bounds remain post-fetch and are not a
-# transport-byte cap.  An oversized report exits nonzero.  The private scratch
-# repository is removed after the run.  No candidate, #17,
+# is capped while read; on overflow or timeout, bounded direct-child shutdown
+# explicitly fails if reaping is unconfirmed.  The accepted-store bounds remain
+# post-fetch and are not a transport-byte cap.  An oversized report exits nonzero.
+# The private scratch repository is removed after the run.  No candidate, #17,
 # #31 or #36 execution, build, cache, accounts, sudo, lifecycle, cancellation,
 # publish or deploy is used.  The 638 registry archives, 3 workspace packages,
 # cold offline build and full closure remain separate reviewed work.  See
