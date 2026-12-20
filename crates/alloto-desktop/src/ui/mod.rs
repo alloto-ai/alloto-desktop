@@ -23,6 +23,7 @@ pub mod credentials;
 pub mod mock;
 pub mod model;
 pub mod ordinary;
+pub mod preferences;
 pub mod theme;
 
 #[allow(unused_imports)]
@@ -41,3 +42,7 @@ pub use mock::{DEMO_TOKEN, FakeCore, Scenario};
 pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
 #[allow(unused_imports)]
 pub use ordinary::{OrdinaryCore, ordinary_session};
+#[allow(unused_imports)]
+pub use preferences::{
+    PreferenceApi, PreferenceError, SettingsPreferences, SyntheticPreferences, platform_preferences,
+};
