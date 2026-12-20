@@ -1,8 +1,8 @@
 # Alloto 桌面端打包原型（D3 第一切片）
 
 本目录只做**打包**：`cargo-packager` 0.11.8 的固定配置、静态校验工具、macOS 的
-DMG 与更新包 `.app.tar.gz`、Windows 的 per-user NSIS x64/ARM64 载荷，以及一个
-只能手动触发、只构建不发布的托管原型 workflow。
+DMG 与**按架构命名**的更新包 `.app.tar.gz`、Windows 的 per-user NSIS x64/ARM64
+载荷，以及一个只能手动触发、只构建不发布、只记录载荷大小证据的托管原型 workflow。
 
 **本切片不做**：签名与密钥生成、更新器集成、更新清单/目录生成、真实签名、真实
 tag/Release、R2 上传、DNS、secret/environment 创建、付费 runner、GUI 运行时验证。
@@ -20,10 +20,10 @@ contract 定稿并经过协调者复核；本切片新增的离线顺序演练�
 ```text
 packaging/macos/Packager.toml             cargo-packager 0.11.8 的 macOS 配置
 packaging/windows/Packager.toml           cargo-packager 0.11.8 的 Windows 配置
-scripts/release/check-packaging-config.py 共享静态检查与受保护的打包入口（无参数仅检查）
+scripts/release/check-packaging-config.py 共享静态检查、受保护的打包入口与载荷大小证据（无参数仅检查）
 scripts/release/dry-run-packaging.sh      只打印命令和产物名，不构建、不打包
 scripts/release/rehearse-release.py       离线演练 tag-only 发布顺序，不发布
-scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存 .app.tar.gz
+scripts/release/package-macos.sh          macOS 实际构建、DMG、暂存按架构命名的 .app.tar.gz
 scripts/release/package-windows.ps1       Windows 实际构建、per-user NSIS
 scripts/release/resolve-packaging-python.ps1 为 Windows 脚本选定唯一的 python.exe
 scripts/release/tests/                    以上工具的静态/离线测试
@@ -42,13 +42,44 @@ scripts/release/tests/                    以上工具的静态/离线测试
 - macOS（Apple 芯片或 Intel 原生构建，**未签名**），在 `target/packager/macos-<随机>/out/`：
   - `Alloto.app`
   - `Alloto_<version>_aarch64.dmg`（Apple 芯片）或 `Alloto_<version>_x64.dmg`（Intel）
-  - `Alloto.app.tar.gz`（更新包载荷，本切片只暂存，不签名）
+  - `Alloto_<version>_aarch64.app.tar.gz`（Apple 芯片）或
+    `Alloto_<version>_x64.app.tar.gz`（Intel）：更新包载荷，本切片只暂存，不签名。
+    两个架构的文件名不同，满足未来扁平 release asset 与清单 `path` 的唯一性要求。
 - Windows（原生 x64 或 ARM64 构建，**未签名**），在 `target/packager/windows-<随机>/out/`：
   - `alloto-desktop_<version>_x64-setup.exe` 或 `alloto-desktop_<version>_arm64-setup.exe`
   - `installMode = "currentUser"`：per-user 安装，不要求管理员权限。
 
 macOS 的 `minimumSystemVersion` 固定为 `12.0`，与 D0 的编译最低系统一致。Windows
 安装器本身不改变 D0 已验证的 Windows 10 清单。
+
+## 更新载荷大小证据（配置值与本次观测分开）
+
+更新器 trial transport 的**配置上限**是 128 MiB（`134217728` 字节，见独立 updater
+切片的 `TRIAL_MAX_IN_MEMORY_BYTES`）。打包原型在自己的脚本里保留同一数值，用来比较
+**本次实际产出**的 updater 载荷，不导入或修改 updater 的源码：
+
+| 平台 | updater 载荷 |
+| --- | --- |
+| macOS | `Alloto_<version>_<arch>.app.tar.gz` |
+| Windows | `alloto-desktop_<version>_<arch>-setup.exe` |
+
+打包脚本在产出后立即检查载荷非空且不超过 128 MiB，超过则以非零状态失败。托管
+workflow 会再对该 job 唯一的新鲜暂存目录运行一次：
+
+```sh
+python3 scripts/release/check-packaging-config.py --verify-payload macos-arm64 \
+  --github-summary "$GITHUB_STEP_SUMMARY"
+```
+
+`--verify-payload` 接受四个 matrix 目标：`macos-arm64`、`macos-x64`、
+`windows-x64`、`windows-arm64`。它在 job summary 中分别写：
+
+- **配置契约（本 job 未测量）**：128 MiB 上限；macOS 另有 `minimumSystemVersion = 12.0`；
+- **本次观测（未签名、未发布）**：载荷文件名、精确字节数、MiB、SHA-256、剩余额度；
+  并明确标注只做了打包，没有安装、启动、签名、上传或发布。
+
+这样不会把配置的最低系统/内存预算说成已经实际运行验证通过。`--verify-payload`
+要求暂存目录里恰好有一个对应平台的 attempt；有旧 attempt 时先人工移走再重跑。
 
 ## 本地静态检查（不构建、不联网、不读密钥）
 
@@ -103,7 +134,8 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
   的二进制；
 - 构建后复制已验证的配置，按 cargo-packager 实际使用的规范路径再次检查配置、二进制
   和空输出目录；拒绝符号链接、Windows 重解析点和重定向路径；
-- 要求 `.app`、DMG、`.app.tar.gz`（或 NSIS setup.exe）全部存在；若出现 `.sig` 则失败。
+- 要求 `.app`、DMG、按架构命名的 `.app.tar.gz`（或 NSIS setup.exe）全部存在；若出现
+  `.sig` 则失败；updater 载荷必须非空且不超过配置的 128 MiB。
 
 脚本保留暂存目录（包括构建中间产物）；不递归删除以前的输出。Windows 上游工具使用
 系统 LocalAppData 下的 `.cargo-packager`，可能重建 NSIS 缓存。脚本只允许使用本次新建
@@ -111,7 +143,7 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
 缓存隔离在本次暂存目录中。首次打包时上游工具可能下载 DMG/NSIS 辅助工具。
 
 脚本打印 SHA-256，**不读密钥、不签名、不上传、不创建 Release**。macOS 脚本用标准 `tar`
-把 `Alloto.app` 暂存为 `Alloto.app.tar.gz`，
+把 `Alloto.app` 暂存为 `Alloto_<version>_<arch>.app.tar.gz`，
 作为未来更新器签名的唯一载荷；签名 helper 由独立切片提供。
 
 ## 签名与密钥（不在本切片）
@@ -121,7 +153,8 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
 - 生产 helper 将使用标准库实现普通 Ed25519 原始 detached 签名，并以独立 updater
   切片审查通过的 `crates/alloto-updater/WIRE_FORMAT.md` 为准（待独立复核）。
   secret 名称、签名覆盖范围、清单字段都由那个切片定义。
-- 在那之前，`Alloto.app.tar.gz` 和 NSIS 安装包只有未签名的字节，不能用于真实发布。
+- 在那之前，`Alloto_<version>_<arch>.app.tar.gz` 和 NSIS 安装包只有未签名的字节，
+  不能用于真实发布。
 
 ## 托管原型构建路径
 
@@ -137,10 +170,13 @@ pwsh -NoProfile -File scripts/release/package-windows.ps1
 
 不使用 `xlarge`/付费镜像、不用 self-hosted、不读 secrets、没有 environment、没有
 artifact 上传、没有 Release 或 R2 步骤，也不改任何机器级设置（不添加 Defender 排除项）。
-各 job 用 `actions/setup-python` 装 Python 3.12，并运行同一配置检查；产物只留在 runner 上，
-summary 只写说明。
+各 job 用 `actions/setup-python` 装 Python 3.12，并运行同一配置检查；产物只留在 runner 上。
+打包完成后每个 job 都运行一次 `--verify-payload`，把**配置的** 128 MiB 上限、macOS
+最低系统与**本次实际观测**的载荷字节数、MiB、SHA-256 和剩余额度分开写进 job summary；
+不安装、不启动、不上传。
 这是原型验证；真正发版 workflow 必须是 tag-only，且在本切片里**不创建**。
-本切片没有手动触发过它；首次手动运行若在某个 ARM/Intel 镜像上暴露工具链差异，
+当前 `50580367310` 的 hosted run 属于独立基线，不作为本切片的观测证据；本切片没有
+手动触发过新 workflow。首次手动运行若在某个 ARM/Intel 镜像上暴露工具链差异，
 按实际输出记录并在后续切片修正，不影响主 CI 的 `ci-gate`。
 
 ## 未来的 tag-only 发布设计（只记录，不实现）
@@ -209,9 +245,12 @@ published, or downloaded”。正式的 tag-only 发布 workflow 仍不在本切
 
 ## 已知限制
 
-- 只有打包配置和工具，没有 updater 集成；`.app.tar.gz` 目前只是按正确格式暂存，
-  尚未被任何程序消费。若最终 wire contract 要求由更新器工具链自己生成 tar.gz，
-  这个暂存步骤会替换；当前只保证 `.app` 目录内容与命名。
+- 只有打包配置和工具，没有 updater 集成；按架构命名的 `.app.tar.gz` 目前只是按正确
+  格式暂存，尚未被任何程序消费。若最终 wire contract 要求由更新器工具链自己生成
+  tar.gz，这个暂存步骤会替换；当前只保证 `.app` 目录内容、按架构命名与 128 MiB
+  上限内的载荷大小。
+- 128 MiB 是 updater trial 的配置上限，不是已经完成的运行时验证；本切片只比较实际
+  打包出的字节，且没有安装、启动或执行更新流程。
 - 未配置图标、资源、文件关联、深链、hook；静态检查会拒绝这些键，避免原型悄悄
   执行命令或引用不存在的文件。
 - 代码签名、公证、Windows 安装包签名都未实现。
