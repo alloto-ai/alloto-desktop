@@ -52,6 +52,8 @@ pub struct Snapshot {
     pub hash: Option<ContentHash>,
     /// Object identity of the exact inode whose bytes were read.
     pub identity: Option<super::fsops::ObjectIdentity>,
+    /// The retained source descriptor used to verify the same object later.
+    pub source: Option<std::sync::Arc<std::fs::File>>,
     pub style: TextStyle,
     pub text: String,
 }
@@ -66,6 +68,8 @@ pub struct PlannedWrite {
     /// Object identity captured with those bytes; checked before and after a
     /// displacement.
     pub expected_identity: Option<super::fsops::ObjectIdentity>,
+    /// Retained descriptor for the exact source object captured above.
+    pub source: Option<std::sync::Arc<std::fs::File>>,
     pub input: Option<Vec<u8>>,
     /// Sensitive credential content (Codex's new `auth.json`). The executor
     /// stages it and records an inode identity instead of ever hashing the
@@ -108,6 +112,7 @@ impl Plan {
             private,
             expected: snapshot.hash,
             expected_identity: snapshot.identity,
+            source: snapshot.source.clone(),
             input: snapshot.raw.clone(),
             opaque: false,
             format,
@@ -123,6 +128,7 @@ impl Plan {
             private,
             expected: None,
             expected_identity: None,
+            source: None,
             input: None,
             opaque: true,
             format: ManagedFormat::None,
@@ -444,7 +450,7 @@ fn codex(context: &TargetContext, wire: &Wire<'_>) -> Result<Plan, Issue> {
         .write_snapshot(
             config_path,
             config_bytes,
-            false,
+            true,
             &config_snapshot,
             ManagedFormat::Toml,
             managed,
@@ -466,8 +472,11 @@ fn managed(path: &str, value: &str) -> ManagedField {
 }
 
 pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issue> {
-    match super::fsops::read_optional_with_identity(path)? {
-        Some((bytes, identity)) => {
+    match super::fsops::read_optional_captured(path)? {
+        Some(captured) => {
+            let bytes = captured.bytes;
+            let identity = captured.identity;
+            let source = Some(captured.file);
             let (style, _) = TextStyle::detect(&bytes);
             // Reject invalid UTF-8 instead of silently replacing bytes.
             let text = String::from_utf8(bytes_without_bom(&bytes).to_vec()).map_err(|_| {
@@ -480,6 +489,7 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
             Ok(Snapshot {
                 hash: Some(super::fsops::hash_bytes(&bytes)),
                 identity: Some(identity),
+                source,
                 raw: Some(bytes),
                 style,
                 text,
@@ -489,6 +499,7 @@ pub(crate) fn load_snapshot(path: &Path, default: &str) -> Result<Snapshot, Issu
             raw: None,
             hash: None,
             identity: None,
+            source: None,
             style: TextStyle {
                 bom: false,
                 newline: super::text::Newline::Lf,
@@ -781,6 +792,27 @@ mod tests {
                 )
             });
         String::from_utf8(write.bytes.clone()).unwrap()
+    }
+
+    #[test]
+    fn codex_config_and_auth_are_planned_owner_private() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let plan = plan_for("codex", &home, &state).unwrap();
+        let config = plan
+            .writes
+            .iter()
+            .find(|write| write.path.ends_with("config.toml"))
+            .expect("config write");
+        let auth = plan
+            .writes
+            .iter()
+            .find(|write| write.path.ends_with("auth.json"))
+            .expect("auth write");
+        assert!(config.private);
+        assert!(auth.private);
+        assert!(auth.opaque);
     }
 
     #[test]

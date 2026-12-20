@@ -23,8 +23,9 @@
 //! retained file is removed automatically.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::types::{ErrorCode, Issue};
@@ -202,15 +203,19 @@ pub fn verify_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
     }
 }
 
-pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
-    Ok(read_optional_with_identity(path)?.map(|(bytes, _)| bytes))
+pub struct CapturedRead {
+    pub file: Arc<File>,
+    pub bytes: Vec<u8>,
+    pub identity: ObjectIdentity,
 }
 
-/// Read a file through a no-follow descriptor and capture the object identity
-/// of the exact inode whose bytes were returned.
-pub fn read_optional_with_identity(
-    path: &Path,
-) -> Result<Option<(Vec<u8>, ObjectIdentity)>, Issue> {
+pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
+    Ok(read_optional_captured(path)?.map(|captured| captured.bytes))
+}
+
+/// Read a file through a no-follow descriptor and retain the exact descriptor
+/// whose identity and bytes were captured.
+pub fn read_optional_captured(path: &Path) -> Result<Option<CapturedRead>, Issue> {
     check_path(path)?;
     let mut options = OpenOptions::new();
     options.read(true);
@@ -237,13 +242,75 @@ pub fn read_optional_with_identity(
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|error| Issue::io(path, &error))?;
-    Ok(Some((
+    Ok(Some(CapturedRead {
+        file: Arc::new(file),
         bytes,
-        ObjectIdentity {
+        identity: ObjectIdentity {
             device: identity.device,
             inode: identity.inode,
         },
-    )))
+    }))
+}
+
+pub fn read_optional_with_identity(
+    path: &Path,
+) -> Result<Option<(Vec<u8>, ObjectIdentity)>, Issue> {
+    Ok(read_optional_captured(path)?.map(|captured| (captured.bytes, captured.identity)))
+}
+
+fn hash_descriptor(file: &File, path: &Path) -> Result<(ObjectIdentity, ContentHash), Issue> {
+    let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
+    let identity = object_identity_from_metadata(&metadata);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        let length = metadata.len() as usize;
+        let mut bytes = vec![0u8; length];
+        let mut offset = 0usize;
+        while offset < length {
+            let read = file
+                .read_at(&mut bytes[offset..], offset as u64)
+                .map_err(|error| Issue::io(path, &error))?;
+            if read == 0 {
+                break;
+            }
+            offset += read;
+        }
+        bytes.truncate(offset);
+        Ok((identity, hash_bytes(&bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = identity;
+        Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(path.display().to_string()))
+    }
+}
+
+/// Read bytes, object identity and hash from one no-follow descriptor. Two
+/// separately opened files with identical bytes are not interchangeable.
+pub fn read_verified_bytes(
+    path: &Path,
+) -> Result<Option<(Vec<u8>, ObjectIdentity, ContentHash)>, Issue> {
+    let Some((bytes, identity)) = read_optional_with_identity(path)? else {
+        return Ok(None);
+    };
+    let hash = hash_bytes(&bytes);
+    Ok(Some((bytes, identity, hash)))
+}
+
+pub fn read_verified(path: &Path) -> Result<Option<(ObjectIdentity, ContentHash)>, Issue> {
+    Ok(read_verified_bytes(path)?.map(|(_, identity, hash)| (identity, hash)))
+}
+
+pub fn verify_identity_and_hash(
+    path: &Path,
+    expected_identity: ObjectIdentity,
+    expected_hash: ContentHash,
+) -> Result<bool, Issue> {
+    Ok(matches!(
+        read_verified(path)?,
+        Some((identity, hash)) if identity == expected_identity && hash == expected_hash
+    ))
 }
 
 fn check_path(path: &Path) -> Result<(), Issue> {
@@ -422,12 +489,17 @@ fn identity_from_metadata(metadata: &fs::Metadata) -> FileIdentity {
 #[derive(Debug, Clone)]
 pub struct StagedWrite {
     pub path: PathBuf,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub bytes: Vec<u8>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub private: bool,
     pub expected: Option<ContentHash>,
     /// Object identity captured from the exact source inode read by the
     /// adapter. A hash alone cannot prove the same object was displaced.
     pub expected_identity: Option<ObjectIdentity>,
+    /// The exact source descriptor retained from capture. Its identity and
+    /// bytes are used for preflight and post-move verification.
+    pub source_file: Option<Arc<File>>,
 }
 
 pub struct StagedFile {
@@ -443,6 +515,13 @@ pub struct StagedFile {
     name: std::ffi::OsString,
     private: bool,
     final_mode: u32,
+    /// The exact descriptor returned by owner-only creation. All writes,
+    /// fsyncs and identity checks go through this descriptor; the path is
+    /// never reopened with O_TRUNC.
+    file: File,
+    /// A rollback stage must survive an interrupted rollback so recovery can
+    /// verify and resume it.
+    persist: bool,
 }
 
 impl StagedFile {
@@ -455,10 +534,86 @@ impl StagedFile {
             Issue::code(ErrorCode::RecoveryRequired).at_path(self.temp.display().to_string())
         })
     }
+
+    pub fn disarm(&mut self) {
+        self.persist = true;
+    }
+
+    fn read_bytes(&self) -> Result<Vec<u8>, Issue> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let length = self
+                .file
+                .metadata()
+                .map_err(|error| Issue::io(&self.temp, &error))?
+                .len() as usize;
+            let mut bytes = vec![0u8; length];
+            let mut offset = 0usize;
+            while offset < length {
+                let read = self
+                    .file
+                    .read_at(&mut bytes[offset..], offset as u64)
+                    .map_err(|error| Issue::io(&self.temp, &error))?;
+                if read == 0 {
+                    break;
+                }
+                offset += read;
+            }
+            bytes.truncate(offset);
+            Ok(bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(self.temp.display().to_string()))
+        }
+    }
+
+    fn verify_retained_identity(&self) -> Result<(), Issue> {
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| Issue::io(&self.temp, &error))?;
+        if object_identity_from_metadata(&metadata) != self.object {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged descriptor no longer names the inode Alloto created.",
+            )
+            .at_path(self.temp.display().to_string()));
+        }
+        Ok(())
+    }
+
+    fn verify_retained(&self) -> Result<(), Issue> {
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|error| Issue::io(&self.temp, &error))?;
+        if object_identity_from_metadata(&metadata) != self.object {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged descriptor no longer names the inode Alloto created.",
+            )
+            .at_path(self.temp.display().to_string()));
+        }
+        if let Some(expected) = self.hash
+            && hash_bytes(&self.read_bytes()?) != expected
+        {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged bytes and their identity disagree.",
+            )
+            .at_path(self.temp.display().to_string()));
+        }
+        Ok(())
+    }
 }
 
 impl Drop for StagedFile {
     fn drop(&mut self) {
+        if self.persist {
+            return;
+        }
         // Successful commits rename the stage away. Any other path must not
         // leave credential-bearing bytes behind; only remove the exact inode
         // Alloto staged, through the pinned parent descriptor.
@@ -473,7 +628,7 @@ pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
     let parent_path = path
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    fs::create_dir_all(parent_path).map_err(|error| Issue::io(parent_path, &error))?;
+    ensure_private_dirs(parent_path)?;
     let parent = PinnedParent::open(parent_path)?;
     let file_name = path
         .file_name()
@@ -487,7 +642,8 @@ pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
             std::process::id()
         ));
         match parent.create(&name, 0o600) {
-            Ok((_, object)) => {
+            Ok((file, object)) => {
+                sync_parent(parent_path)?;
                 return Ok(StagedFile {
                     temp: parent_path.join(&name),
                     object,
@@ -497,6 +653,8 @@ pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
                     name,
                     private,
                     final_mode,
+                    file,
+                    persist: false,
                 });
             }
             Err(issue) if issue.code == ErrorCode::Conflict => continue,
@@ -510,34 +668,108 @@ pub fn stage_empty(path: &Path, private: bool) -> Result<StagedFile, Issue> {
     .at_path(path.display().to_string()))
 }
 
-/// Write the actual bytes into an already journaled empty stage. The stage
-/// object identity is checked first, so a swapped path is never written.
+/// Reserve an empty, owner-only file at an exact sibling name. The file has no
+/// cleanup guard: it is the durable rollback stage recorded in the journal.
+pub fn reserve_empty(path: &Path) -> Result<ObjectIdentity, Issue> {
+    check_path(path)?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    ensure_private_dirs(parent_path)?;
+    let parent = PinnedParent::open(parent_path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let (_file, object) = parent.create(name, 0o600)?;
+    sync_parent(parent_path)?;
+    Ok(object)
+}
+
+/// Re-open a previously reserved stage through its pinned parent. The
+/// descriptor is verified against the recorded identity before any data is
+/// touched; no O_TRUNC happens before that check.
+pub fn open_stage(
+    path: &Path,
+    expected: ObjectIdentity,
+    private: bool,
+    final_mode: u32,
+) -> Result<StagedFile, Issue> {
+    check_path(path)?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let parent = PinnedParent::open(parent_path)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let file = parent.open_existing_rdwr(name)?;
+    let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
+    if object_identity_from_metadata(&metadata) != expected {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The reserved stage path no longer names the inode Alloto created.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    Ok(StagedFile {
+        temp: path.to_path_buf(),
+        object: expected,
+        file_identity: None,
+        hash: None,
+        parent,
+        name: name.to_owned(),
+        private,
+        final_mode,
+        file,
+        persist: false,
+    })
+}
+
+/// Write the actual bytes into an already journaled empty stage. The retained
+/// creation descriptor's identity is checked first; only then is the file
+/// truncated and filled. A swapped path is never truncated.
 pub fn fill_staged(staged: &mut StagedFile, bytes: &[u8]) -> Result<(), Issue> {
-    let mut file = staged.parent.open_existing(&staged.name)?;
-    let metadata = file
+    let metadata = staged
+        .file
         .metadata()
         .map_err(|error| Issue::io(&staged.temp, &error))?;
     let current = object_identity_from_metadata(&metadata);
     if current != staged.object {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
-            "The staged file identity changed before its bytes were written.",
+            "The staged descriptor identity changed before its bytes were written.",
         )
         .at_path(staged.temp.display().to_string()));
     }
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+    match staged.parent.object_identity(&staged.name) {
+        Ok(Some(current)) if current == staged.object => {}
+        Ok(_) => {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged path no longer names the descriptor Alloto reserved.",
+            )
+            .at_path(staged.temp.display().to_string()));
+        }
+        Err(issue) => return Err(issue),
+    }
+    staged
+        .file
+        .set_len(0)
+        .and_then(|()| staged.file.seek(SeekFrom::Start(0)).map(|_| ()))
+        .and_then(|()| staged.file.write_all(bytes))
+        .and_then(|()| staged.file.sync_all())
         .map_err(|error| Issue::io(&staged.temp, &error))?;
     if !staged.private {
         staged
             .parent
-            .set_mode(&file, staged.final_mode)
+            .set_mode(&staged.file, staged.final_mode)
             .map_err(|error| Issue::io(&staged.temp, &error))?;
     }
-    let metadata = file
+    let metadata = staged
+        .file
         .metadata()
         .map_err(|error| Issue::io(&staged.temp, &error))?;
-    staged.file_identity = Some(identity_from_metadata(&metadata));
+    staged.file_identity = Some(identity_platform(&staged.temp, &metadata)?);
     staged.hash = Some(hash_bytes(bytes));
     Ok(())
 }
@@ -554,6 +786,9 @@ pub fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<StagedFil
 /// mismatched or unreadable path is left untouched and reported, so user
 /// content is never deleted.
 fn discard_staged(staged: &StagedFile, mut issue: Issue) -> Issue {
+    if staged.persist {
+        return issue;
+    }
     let removed = staged
         .parent
         .unlink_if_object(&staged.name, staged.object)
@@ -576,6 +811,29 @@ pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
     let to_name = path
         .file_name()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if let Err(issue) = staged.verify_retained() {
+        return Err(discard_staged(staged, issue));
+    }
+    let Some(expected_hash) = staged.hash else {
+        return Err(discard_staged(
+            staged,
+            Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
+        ));
+    };
+    match staged.parent.object_identity(&staged.name) {
+        Ok(Some(current)) if current == staged.object => {}
+        Ok(_) => {
+            return Err(discard_staged(
+                staged,
+                Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The staged path no longer names the descriptor Alloto reserved.",
+                )
+                .at_path(staged.temp.display().to_string()),
+            ));
+        }
+        Err(issue) => return Err(discard_staged(staged, issue)),
+    }
     if to_parent_path != staged.parent.path() {
         return Err(discard_staged(
             staged,
@@ -607,27 +865,87 @@ pub fn commit_staged(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
     {
         return Err(discard_staged(staged, issue));
     }
+    if !verify_identity_and_hash(path, staged.object, expected_hash)? {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The published file identity and bytes do not match the reserved stage.",
+        )
+        .at_path(path.display().to_string()));
+    }
+    sync_parent(to_parent_path)?;
+    Ok(())
+}
+
+/// Publish an opaque credential without reading its bytes. Only the retained
+/// descriptor identity, the linked name and the destination absence are
+/// checked.
+pub fn commit_staged_identity_only(staged: &StagedFile, path: &Path) -> Result<(), Issue> {
+    let to_parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if to_parent_path != staged.parent.path() {
+        return Err(discard_staged(
+            staged,
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The staged credential and its destination are not in the same directory.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    if let Err(issue) = staged.verify_retained_identity() {
+        return Err(discard_staged(staged, issue));
+    }
+    match staged.parent.object_identity(&staged.name) {
+        Ok(Some(current)) if current == staged.object => {}
+        Ok(_) => {
+            return Err(discard_staged(
+                staged,
+                Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The staged path no longer names the descriptor Alloto reserved.",
+                )
+                .at_path(staged.temp.display().to_string()),
+            ));
+        }
+        Err(issue) => return Err(discard_staged(staged, issue)),
+    }
+    if staged
+        .parent
+        .object_identity(to_name)
+        .map_err(|issue| discard_staged(staged, issue))?
+        .is_some()
+    {
+        return Err(discard_staged(
+            staged,
+            Issue::new(
+                ErrorCode::Conflict,
+                "The destination appeared while Alloto staged the new credential.",
+            )
+            .at_path(path.display().to_string()),
+        ));
+    }
+    if let Err(issue) = staged
+        .parent
+        .rename_noclobber_to(&staged.name, &staged.parent, to_name)
+    {
+        return Err(discard_staged(staged, issue));
+    }
     match staged.parent.object_identity(to_name) {
         Ok(Some(current)) if current == staged.object => {}
         Ok(_) => {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
-                "The staged credential did not keep its object identity.",
+                "The published credential did not keep its object identity.",
             )
             .at_path(path.display().to_string()));
         }
         Err(issue) => return Err(issue),
     }
-    if let Some(expected) = staged.hash
-        && file_hash(path)? != Some(expected)
-    {
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "The staged bytes changed before the file became visible.",
-        )
-        .at_path(path.display().to_string()));
-    }
-    sync_parent(to_parent_path);
+    sync_parent(to_parent_path)?;
     Ok(())
 }
 
@@ -717,7 +1035,7 @@ impl PinnedParent {
         let fd = rustix::fs::openat(
             &self.dir,
             name,
-            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_bits_truncate(mode as u16),
         )
         .map_err(|error| {
@@ -760,12 +1078,12 @@ impl PinnedParent {
         ))
     }
 
-    fn open_existing(&self, name: &std::ffi::OsStr) -> Result<File, Issue> {
+    fn open_existing_rdwr(&self, name: &std::ffi::OsStr) -> Result<File, Issue> {
         use rustix::fs::{Mode, OFlags};
         let fd = rustix::fs::openat(
             &self.dir,
             name,
-            OFlags::WRONLY | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|error| io_issue(&self.path.join(name), error))?;
@@ -863,7 +1181,7 @@ impl PinnedParent {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
 
-    fn open_existing(&self, _name: &std::ffi::OsStr) -> Result<File, Issue> {
+    fn open_existing_rdwr(&self, _name: &std::ffi::OsStr) -> Result<File, Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
 
@@ -1087,25 +1405,65 @@ fn retention_refused(path: &Path) -> Issue {
 ///
 /// `displaced` is the transaction's reserved sibling for the old file.
 /// `None` for the expected hash requires the target to remain absent.
-pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> {
-    // Refuse before staging whenever possible, so a failed preflight cannot
-    // leave key-bearing bytes in the client directory.
-    if file_hash(&write.path)? != write.expected {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The file changed after Alloto read it.",
-        )
-        .at_path(write.path.display().to_string()));
-    }
-    if let Some(expected) = write.expected_identity
-        && !object_identity_matches(&write.path, expected)?
+fn verify_retained_source(write: &StagedWrite, staged: &StagedFile) -> Result<(), Issue> {
+    let Some(source) = &write.source_file else {
+        return verify_source(write, &write.path);
+    };
+    let (identity, hash) = hash_descriptor(source, &write.path)?;
+    if Some(hash) != write.expected
+        || write
+            .expected_identity
+            .is_some_and(|expected| identity != expected)
     {
         return Err(Issue::new(
             ErrorCode::Conflict,
-            "The file object changed after Alloto read it; nothing was changed.",
+            "The retained source descriptor identity or bytes changed; nothing was changed.",
         )
         .at_path(write.path.display().to_string()));
     }
+    let name = write
+        .path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if staged.parent.object_identity(name)? != Some(identity) {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The source path no longer names the retained source object; nothing was changed.",
+        )
+        .at_path(write.path.display().to_string()));
+    }
+    Ok(())
+}
+
+fn verify_source(write: &StagedWrite, path: &Path) -> Result<(), Issue> {
+    match read_verified(path)? {
+        Some((identity, hash))
+            if Some(hash) == write.expected
+                && write
+                    .expected_identity
+                    .is_none_or(|expected| identity == expected) =>
+        {
+            Ok(())
+        }
+        Some(_) => Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file identity or bytes changed after Alloto read them; nothing was changed.",
+        )
+        .at_path(path.display().to_string())),
+        None if write.expected.is_none() => Ok(()),
+        None => Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file disappeared after Alloto read it; nothing was changed.",
+        )
+        .at_path(path.display().to_string())),
+    }
+}
+
+#[cfg(test)]
+pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> {
+    // Refuse before staging whenever possible, so a failed preflight cannot
+    // leave key-bearing bytes in the client directory.
+    verify_source(write, &write.path)?;
     if write.expected.is_some() {
         ensure_retention_eligible(&write.path)?;
     }
@@ -1133,27 +1491,8 @@ pub fn write_atomic_prepared(
             .at_path(path.display().to_string()),
         ));
     }
-    if file_hash(path)? != write.expected {
-        return Err(discard_staged(
-            staged,
-            Issue::new(
-                ErrorCode::Conflict,
-                "The file changed after Alloto read it.",
-            )
-            .at_path(path.display().to_string()),
-        ));
-    }
-    if let Some(expected) = write.expected_identity
-        && !object_identity_matches(path, expected)?
-    {
-        return Err(discard_staged(
-            staged,
-            Issue::new(
-                ErrorCode::Conflict,
-                "The file was replaced after Alloto read it; nothing was changed.",
-            )
-            .at_path(path.display().to_string()),
-        ));
+    if let Err(issue) = verify_retained_source(write, staged) {
+        return Err(discard_staged(staged, issue));
     }
     // Check before publishing so a refusal cannot leave a secret-bearing temp
     // file in the client directory. Every displaced config is validated,
@@ -1166,7 +1505,14 @@ pub fn write_atomic_prepared(
 
     let result = (|| {
         if let Some(expected) = write.expected {
-            displace_verified(path, displaced, expected, write.expected_identity)?;
+            displace_verified(
+                path,
+                displaced,
+                expected,
+                write.expected_identity,
+                write.source_file.as_deref(),
+                Some(&staged.parent),
+            )?;
         }
         // No-replace also protects a new file created after the displacement.
         commit_staged(staged, path).map_err(|mut issue| {
@@ -1187,13 +1533,63 @@ pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> R
     preserve_owned_verified(path, displaced, expected, None)
 }
 
+/// Move exactly the captured object to a sibling. The source identity and hash
+/// are read from one descriptor before the move, and the moved object is
+/// verified again after the no-replace rename.
+pub fn move_verified(
+    from: &Path,
+    to: &Path,
+    expected_identity: ObjectIdentity,
+    expected_hash: ContentHash,
+) -> Result<(), Issue> {
+    let Some((_, identity, hash)) = read_verified_bytes(from)? else {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file disappeared before it could be moved.",
+        )
+        .at_path(from.display().to_string()));
+    };
+    if identity != expected_identity || hash != expected_hash {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file identity or bytes changed before the move; it was left in place.",
+        )
+        .at_path(from.display().to_string()));
+    }
+    archive_noclobber(from, to)?;
+    if !verify_identity_and_hash(to, expected_identity, expected_hash)? {
+        let restored = archive_noclobber(to, from).is_ok();
+        return Err(if restored {
+            Issue::new(
+                ErrorCode::Conflict,
+                "The moved file did not keep the captured identity; it was put back.",
+            )
+            .at_path(from.display().to_string())
+        } else {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The moved file did not keep the captured identity; it was preserved beside the file.",
+            )
+            .at_path(to.display().to_string())
+        });
+    }
+    Ok(())
+}
+
 pub fn preserve_owned_verified(
     path: &Path,
     displaced: &Path,
     expected: ContentHash,
     expected_identity: Option<ObjectIdentity>,
 ) -> Result<(), Issue> {
-    if file_hash(path)? != Some(expected) {
+    let Some((identity, hash)) = read_verified(path)? else {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The file disappeared after Alloto wrote it; nothing was moved.",
+        )
+        .at_path(path.display().to_string()));
+    };
+    if hash != expected || expected_identity.is_some_and(|expected| identity != expected) {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The file changed after Alloto wrote it; nothing was moved.",
@@ -1201,7 +1597,7 @@ pub fn preserve_owned_verified(
         .at_path(path.display().to_string()));
     }
     ensure_retention_eligible(path)?;
-    displace_verified(path, displaced, expected, expected_identity)
+    displace_verified(path, displaced, expected, expected_identity, None, None)
 }
 
 fn displace_verified(
@@ -1209,32 +1605,65 @@ fn displace_verified(
     displaced: &Path,
     expected: ContentHash,
     expected_identity: Option<ObjectIdentity>,
+    source_file: Option<&File>,
+    parent: Option<&PinnedParent>,
 ) -> Result<(), Issue> {
-    let captured = object_identity(path)?;
-    if let Some(expected) = expected_identity
-        && captured != expected
+    let (captured_identity, captured_hash) = if let Some(file) = source_file {
+        hash_descriptor(file, path)?
+    } else {
+        let Some(captured) = read_verified(path)? else {
+            return Err(Issue::new(
+                ErrorCode::Conflict,
+                "The file disappeared after Alloto captured it; nothing was moved.",
+            )
+            .at_path(path.display().to_string()));
+        };
+        captured
+    };
+    if captured_hash != expected
+        || expected_identity.is_some_and(|expected| captured_identity != expected)
     {
+        // A competing save is still in place. Its bytes and the captured
+        // baseline copy are both preserved; nothing is renamed.
         return Err(Issue::new(
             ErrorCode::Conflict,
-            "The file object changed after Alloto captured it; nothing was moved.",
+            "The file changed after Alloto captured it; the newer contents were kept.",
         )
         .at_path(path.display().to_string()));
     }
-    archive_noclobber(path, displaced)?;
-    let moved = match file_hash(displaced) {
-        Ok(hash) => hash,
-        Err(_) => {
+    if let Some(parent) = parent {
+        let name = path
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        if parent.object_identity(name)? != Some(captured_identity) {
             return Err(Issue::new(
-                ErrorCode::RecoveryRequired,
-                "The previous file contents could not be verified after being displaced; they were preserved beside the file.",
+                ErrorCode::Conflict,
+                "The source path no longer names the retained source object; nothing was moved.",
             )
-            .at_path(displaced.display().to_string()));
+            .at_path(path.display().to_string()));
         }
+    }
+    archive_noclobber(path, displaced)?;
+    let verified = if let Some(file) = source_file {
+        let (identity, hash) = hash_descriptor(file, displaced)?;
+        let displaced_parent = displaced
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let displaced_name = displaced
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        identity == captured_identity
+            && hash == captured_hash
+            && PinnedParent::open(displaced_parent)?.object_identity(displaced_name)?
+                == Some(captured_identity)
+    } else {
+        matches!(
+            read_verified(displaced),
+            Ok(Some((identity, hash)))
+                if identity == captured_identity && hash == captured_hash
+        )
     };
-    let moved_identity = object_identity(displaced).ok();
-    if moved != Some(expected)
-        || expected_identity.is_some_and(|expected| moved_identity != Some(expected))
-    {
+    if !verified {
         // An external save landed after preflight. Put exactly those bytes
         // back when the name is still free; never overwrite anything.
         let restored = archive_noclobber(displaced, path).is_ok();
@@ -1252,7 +1681,6 @@ fn displace_verified(
             .at_path(displaced.display().to_string())
         });
     }
-    // A matching hash cannot prove that the displaced inode has no writers.
     Ok(())
 }
 
@@ -1287,23 +1715,26 @@ pub fn replace_locked_state(
             Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()),
         ));
     }
+    if let Err(issue) = staged.verify_retained() {
+        return Err(discard_staged(&staged, issue));
+    }
     if let Err(issue) = staged
         .parent
         .rename_replace_to(&staged.name, &staged.parent, name)
     {
         return Err(discard_staged(&staged, issue));
     }
-    if staged
-        .hash
-        .is_some_and(|hash| file_hash(path).ok().flatten() != Some(hash))
-    {
+    let Some(hash) = staged.hash else {
+        return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(path.display().to_string()));
+    };
+    if !verify_identity_and_hash(path, staged.object, hash)? {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
-            "The internal state bytes changed before they became visible.",
+            "The internal state identity and bytes changed before they became visible.",
         )
         .at_path(path.display().to_string()));
     }
-    sync_parent(parent_path);
+    sync_parent(parent_path)?;
     Ok(())
 }
 
@@ -1323,7 +1754,7 @@ fn desired_mode(target: &Path, private: bool) -> u32 {
 fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<(), Issue> {
     check_path(path)?;
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
+        ensure_private_dirs(parent)?;
     }
     // `stage_bytes` creates the file owner-only and only then writes the
     // key-bearing bytes. The final rename refuses to replace an existing name.
@@ -1331,14 +1762,69 @@ fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<
     commit_staged(&staged, path)
 }
 
-fn sync_parent(parent: &Path) {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), Issue> {
+    sync_parent(path)
+}
+
+fn sync_parent(parent: &Path) -> Result<(), Issue> {
     #[cfg(unix)]
     {
-        if let Ok(directory) = File::open(parent) {
-            let _ = directory.sync_all();
-        }
+        let directory = File::open(parent).map_err(|error| Issue::io(parent, &error))?;
+        directory
+            .sync_all()
+            .map_err(|error| Issue::io(parent, &error))?;
     }
     let _ = parent;
+    Ok(())
+}
+
+/// Create only missing client directories owner-only. Existing directories are
+/// left at their current mode; every component is checked as a real directory.
+pub(crate) fn ensure_private_dirs(path: &Path) -> Result<(), Issue> {
+    if !path.is_absolute() {
+        return Err(Issue::code(ErrorCode::UnsafePath));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut cursor = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    cursor.push(component);
+                    continue;
+                }
+                std::path::Component::Normal(name) => cursor.push(name),
+                _ => return Err(Issue::code(ErrorCode::UnsafePath)),
+            }
+            match fs::symlink_metadata(&cursor) {
+                Ok(metadata) => {
+                    if super::paths::is_link(&metadata) || !metadata.is_dir() {
+                        return Err(Issue::new(
+                            ErrorCode::UnsafePath,
+                            "A symlink or non-directory is not allowed in a client path.",
+                        )
+                        .at_path(cursor.display().to_string()));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::DirBuilder::new()
+                        .mode(0o700)
+                        .create(&cursor)
+                        .map_err(|error| Issue::io(&cursor, &error))?;
+                    if let Some(parent) = cursor.parent() {
+                        sync_parent(parent)?;
+                    }
+                }
+                Err(error) => return Err(Issue::io(&cursor, &error)),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path).map_err(|error| Issue::io(path, &error))
+    }
 }
 
 /// Move an existing opaque credential file out of the way. The file is never
@@ -1372,7 +1858,7 @@ pub fn move_opaque(source: &Path, backup: &Path, expected: FileIdentity) -> Resu
         .at_path(source.display().to_string()));
     }
     if let Some(parent) = source.parent() {
-        sync_parent(parent);
+        sync_parent(parent)?;
     }
     Ok(())
 }
@@ -1438,7 +1924,7 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     rename_noclobber(from, to)?;
     for parent in [from.parent(), to.parent()].into_iter().flatten() {
-        sync_parent(parent);
+        sync_parent(parent)?;
     }
     Ok(())
 }
@@ -1523,12 +2009,12 @@ pub fn protect_private_file(path: &Path) {
 pub fn write_private_bytes(path: &Path, bytes: &[u8]) -> Result<(), Issue> {
     check_path(path)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| Issue::io(parent, &error))?;
+        ensure_private_dirs(parent)?;
         protect_directory(parent);
     }
     write_new(path, path, bytes, true)?;
     if let Some(parent) = path.parent() {
-        sync_parent(parent);
+        sync_parent(parent)?;
     }
     Ok(())
 }
@@ -1571,6 +2057,7 @@ mod tests {
             private: true,
             expected: Some(hash_bytes(b"previous")),
             expected_identity: None,
+            source_file: None,
         };
         let error = write_atomic(&write, &dir.path().join(".alloto-displaced-test")).unwrap_err();
         assert_eq!(error.code, ErrorCode::Conflict);
@@ -1596,6 +2083,7 @@ mod tests {
             private: true,
             expected: Some(hash_bytes(b"previous")),
             expected_identity: None,
+            source_file: None,
         };
         write_atomic(&write, &displaced).unwrap();
         editor.write_all(b" and a later save").unwrap();
@@ -1689,6 +2177,7 @@ mod tests {
             private: true,
             expected: Some(hash_bytes(&secret)),
             expected_identity: None,
+            source_file: None,
         };
 
         assert!(write_atomic(&write, &displaced).is_err());
@@ -1726,6 +2215,97 @@ mod tests {
         symlink(dir.path(), &link).unwrap();
         let error = PinnedParent::open(&link).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_stage_name_is_never_filled() {
+        let dir = super::super::execute::test_tempdir();
+        let target = dir.path().join("settings.json");
+        let mut staged = stage_empty(&target, true).unwrap();
+        let original = staged.temp.clone();
+        let moved = dir.path().join(".moved-stage");
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::write(&original, b"keep").unwrap();
+
+        let error = fill_staged(&mut staged, b"sk-synthetic-secret").unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_swapped_stage_name_is_never_published() {
+        let dir = super::super::execute::test_tempdir();
+        let target = dir.path().join("settings.json");
+        let staged = stage_bytes(&target, b"alloto", true).unwrap();
+        let original = staged.temp.clone();
+        let moved = dir.path().join(".moved-stage");
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::write(&original, b"keep").unwrap();
+
+        assert!(commit_staged(&staged, &target).is_err());
+        assert!(!target.exists());
+        assert_eq!(std::fs::read(&original).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&moved).unwrap(), b"alloto");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_bytes_on_a_new_inode_are_not_the_captured_source() {
+        let dir = super::super::execute::test_tempdir();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, b"same").unwrap();
+        let (identity, hash) = read_verified(&target).unwrap().unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"same").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+        let (new_identity, new_hash) = read_verified(&target).unwrap().unwrap();
+        assert_eq!(new_hash, hash);
+        assert_ne!(new_identity, identity);
+
+        let staged = stage_bytes(&target, b"alloto", true).unwrap();
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash),
+            expected_identity: Some(identity),
+            source_file: None,
+        };
+        let displaced = dir.path().join(".alloto-displaced-test");
+        let error = write_atomic_prepared(&write, &staged, &displaced).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&target).unwrap(), b"same");
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_source_with_a_retained_descriptor_is_not_displaced() {
+        let dir = super::super::execute::test_tempdir();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, b"same").unwrap();
+        let captured = read_optional_captured(&target).unwrap().unwrap();
+        let replacement = dir.path().join("replacement");
+        std::fs::write(&replacement, b"same").unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+
+        let staged = stage_bytes(&target, b"alloto", true).unwrap();
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(b"same")),
+            expected_identity: Some(captured.identity),
+            source_file: Some(captured.file),
+        };
+        let displaced = dir.path().join(".alloto-displaced-test");
+        let error = write_atomic_prepared(&write, &staged, &displaced).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&target).unwrap(), b"same");
+        assert!(!displaced.exists());
     }
 
     #[cfg(unix)]
@@ -1865,6 +2445,7 @@ mod tests {
             private: true,
             expected: Some(hash_bytes(secret)),
             expected_identity: None,
+            source_file: None,
         };
 
         let error = write_atomic(&write, &displaced).unwrap_err();

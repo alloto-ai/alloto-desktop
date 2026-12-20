@@ -121,6 +121,14 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             }
             continue;
         }
+        if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
+            match fsops::verify_identity_and_hash(&file.path(), identity, hash) {
+                Ok(true) => {}
+                Ok(false) => return RecordState::Conflict,
+                Err(_) => return RecordState::Recovery,
+            }
+            continue;
+        }
         match fsops::file_hash(&file.path()) {
             Ok(current) if current == file.after() => {}
             Ok(_) => return RecordState::Conflict,
@@ -475,10 +483,23 @@ fn execute_plan_locked(
         }
         let staged_file = fsops::stage_empty(&write.path, write.private)?;
         let parents = staged_file.parent_chain().to_vec();
-        let before_identity = if write.opaque {
+        let credential = write.opaque;
+        let source_absent = if write.opaque {
+            !write.path.exists()
+        } else {
+            write.expected.is_none()
+        };
+        let before_identity = if credential {
             None
         } else {
             write.expected_identity.map(|identity| identity.to_json())
+        };
+        let (restore_stage_path, restore_stage_identity) = if !credential && rollback_existed {
+            let path = store.restore_stage_path(&write.path, &mutation_id, index);
+            let identity = fsops::reserve_empty(&path)?;
+            (Some(path.display().to_string()), Some(identity.to_json()))
+        } else {
+            (None, None)
         };
         let rollback_backup_identity = if write.opaque {
             // The opaque rollback sibling is a destination name, not a file
@@ -508,9 +529,13 @@ fn execute_plan_locked(
             rollback_backup,
             rollback_hash,
             rollback_identity,
+            credential,
+            source_absent,
             before_identity,
             stage_path: Some(staged_file.temp.display().to_string()),
             stage_identity: Some(staged_file.object.to_json()),
+            restore_stage_path,
+            restore_stage_identity,
             parents,
             backup_identity: baseline_identity,
             rollback_backup_identity,
@@ -619,6 +644,14 @@ fn execute_plan_locked(
             applied.status = "applied".to_owned();
             applied.phase = "applied".to_owned();
             store.save_record(&applied)?;
+            for file in &applied.files {
+                if let (Some(path), Some(identity)) = (
+                    file.restore_stage_path_path(),
+                    file.restore_stage_identity_value(),
+                ) {
+                    let _ = fsops::remove_object_if_matches(&path, identity);
+                }
+            }
             store.journal_commit(&mutation_id, &context.key())?;
             Ok(applied)
         }
@@ -668,7 +701,7 @@ fn commit_transaction(
             let staged_file = staged[index]
                 .as_ref()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
-            fsops::commit_staged(staged_file, &write.path)?;
+            fsops::commit_staged_identity_only(staged_file, &write.path)?;
             let identity = file
                 .after_identity()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
@@ -690,6 +723,7 @@ fn commit_transaction(
                     private: write.private,
                     expected: write.expected,
                     expected_identity: file.before_identity_value(),
+                    source_file: write.source.clone(),
                 },
                 staged_file,
                 &record.displaced_path(file),
@@ -968,9 +1002,13 @@ fn undo_record_inner(
                 ),
                 rollback_hash: None,
                 rollback_identity: Some(identity.to_json()),
+                credential: file.credential,
+                source_absent: false,
                 before_identity: None,
                 stage_path: None,
                 stage_identity: None,
+                restore_stage_path: None,
+                restore_stage_identity: None,
                 parents: fsops::capture_parent_chain(&file.path())?,
                 backup_identity: file.backup_identity.clone(),
                 rollback_backup_identity: None,
@@ -987,9 +1025,21 @@ fn undo_record_inner(
             return Ok(conflict_row(None));
         };
         let current_hash = fsops::hash_bytes(&current);
+        if Some(current_hash) == file.after() && Some(current_object) != file.stage_identity_value()
+        {
+            return Ok(conflict_row(Some(
+                Issue::new(
+                    ErrorCode::Conflict,
+                    "The file bytes match but its identity changed; nothing was changed.",
+                )
+                .at_path(file.path.clone()),
+            )));
+        }
         let baseline = if let Some(backup) = file.backup_path() {
-            let original = fsops::read_private(&backup)?;
-            if Some(fsops::hash_bytes(&original)) != file.before() {
+            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            };
+            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
                 return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
             }
             Some(original)
@@ -1036,6 +1086,8 @@ fn undo_record_inner(
             .as_ref()
             .map(|staged| staged.temp.display().to_string());
         let stage_identity = staged_file.as_ref().map(|staged| staged.object.to_json());
+        let restore_stage = store.restore_stage_path(&file.path(), &mutation_id, files.len());
+        let restore_stage_identity = fsops::reserve_empty(&restore_stage)?;
         // Journal the hash of the bytes this undo will actually write, not the
         // baseline hash: a field-level merge differs from the original file,
         // and recovery must recognize the completed state.
@@ -1056,9 +1108,13 @@ fn undo_record_inner(
             rollback_backup: Some(rollback.display().to_string()),
             rollback_hash: Some(current_hash.hex()),
             rollback_identity: None,
+            credential: file.credential,
+            source_absent: false,
             before_identity: Some(current_object.to_json()),
             stage_path,
             stage_identity,
+            restore_stage_path: Some(restore_stage.display().to_string()),
+            restore_stage_identity: Some(restore_stage_identity.to_json()),
             parents: fsops::capture_parent_chain(&file.path())?,
             backup_identity: file.backup_identity.clone(),
             rollback_backup_identity: Some(fsops::object_identity(&rollback)?.to_json()),
@@ -1113,6 +1169,14 @@ fn undo_record_inner(
     match result {
         Ok(()) => {
             store.finish_undo(&undo_record)?;
+            for file in &undo_record.files {
+                if let (Some(path), Some(identity)) = (
+                    file.restore_stage_path_path(),
+                    file.restore_stage_identity_value(),
+                ) {
+                    let _ = fsops::remove_object_if_matches(&path, identity);
+                }
+            }
             Ok(Row::new(&client, &scope, RowState::NotConfigured))
         }
         Err(issue) => {
@@ -1152,6 +1216,7 @@ fn commit_undo_transaction(
                         private: file.private,
                         expected: file.rollback_hash_value(),
                         expected_identity: file.before_identity_value(),
+                        source_file: None,
                     },
                     staged_file,
                     &undo_record.displaced_path(file),
@@ -1654,10 +1719,18 @@ mod tests {
                         .display()
                         .to_string(),
                 ),
-                stage_identity: Some(
+                stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                credential: false,
+                source_absent: false,
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
                     fsops::ObjectIdentity {
-                        device: 13,
-                        inode: 14,
+                        device: 19,
+                        inode: 20,
                     }
                     .to_json(),
                 ),
@@ -1740,10 +1813,18 @@ mod tests {
                         .display()
                         .to_string(),
                 ),
-                stage_identity: Some(
+                stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                credential: false,
+                source_absent: false,
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
                     fsops::ObjectIdentity {
-                        device: 13,
-                        inode: 14,
+                        device: 19,
+                        inode: 20,
                     }
                     .to_json(),
                 ),
@@ -2035,6 +2116,15 @@ mod tests {
     ) -> Record {
         let store = Store::for_context(context);
         let mutation_id = new_mutation_id();
+        let baseline = before.map(|bytes| {
+            store
+                .write_baseline(&context.key(), &mutation_id, 0, bytes)
+                .unwrap()
+        });
+        let baseline_identity = baseline
+            .as_ref()
+            .map(|path| fsops::object_identity(path).unwrap().to_json());
+        let baseline = baseline.map(|path| path.display().to_string());
         let rollback_backup = before.map(|bytes| {
             store
                 .write_rollback(&context.key(), &mutation_id, 0, bytes)
@@ -2044,6 +2134,18 @@ mod tests {
             .as_ref()
             .map(|path| fsops::object_identity(path).unwrap().to_json());
         let rollback_backup = rollback_backup.map(|path| path.display().to_string());
+        let before_identity = before.map(|_| fsops::object_identity(path).unwrap().to_json());
+        let source_absent = before.is_none();
+        let (restore_stage_path, restore_stage_identity) = if before.is_some() {
+            let restore = path.with_file_name(format!(".alloto-restore-{mutation_id}"));
+            let identity = fsops::reserve_empty(&restore).unwrap();
+            (
+                Some(restore.display().to_string()),
+                Some(identity.to_json()),
+            )
+        } else {
+            (None, None)
+        };
         Record {
             schema_version: 1,
             target_key: context.key(),
@@ -2058,30 +2160,28 @@ mod tests {
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
-                existed: false,
-                backup: None,
-                before_hash: None,
+                existed: before.is_some(),
+                backup: baseline,
+                before_hash: before.map(|bytes| fsops::hash_bytes(bytes).hex()),
                 after_hash: Some(after.hex()),
                 after_identity: None,
                 rollback_existed: before.is_some(),
                 rollback_backup,
                 rollback_hash: before.map(|bytes| fsops::hash_bytes(bytes).hex()),
                 rollback_identity: None,
-                before_identity: None,
+                credential: false,
+                source_absent,
+                before_identity,
                 stage_path: Some(
                     path.with_file_name(".alloto-stage-test")
                         .display()
                         .to_string(),
                 ),
-                stage_identity: Some(
-                    fsops::ObjectIdentity {
-                        device: 11,
-                        inode: 12,
-                    }
-                    .to_json(),
-                ),
+                stage_identity: Some(fsops::object_identity(path).unwrap().to_json()),
+                restore_stage_path,
+                restore_stage_identity,
                 parents: fsops::capture_parent_chain(path).unwrap(),
-                backup_identity: None,
+                backup_identity: baseline_identity,
                 rollback_backup_identity,
                 mode: None,
                 managed_format: ManagedFormat::None,

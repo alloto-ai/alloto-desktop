@@ -99,6 +99,14 @@ pub struct FileRecord {
     pub rollback_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_identity: Option<serde_json::Value>,
+    /// This path is Codex's opaque credential and must never be opened, read
+    /// or hashed by generic recovery, even before an identity exists.
+    #[serde(default)]
+    pub credential: bool,
+    /// The client path itself was absent before this transaction. This is
+    /// distinct from whether an immutable baseline copy exists.
+    #[serde(default)]
+    pub source_absent: bool,
     /// Object identity of the exact source inode captured with its bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_identity: Option<serde_json::Value>,
@@ -107,6 +115,12 @@ pub struct FileRecord {
     pub stage_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_identity: Option<serde_json::Value>,
+    /// Empty owner-only stage reserved for a crash-resumable rollback. It is
+    /// filled only if rollback is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_stage_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_stage_identity: Option<serde_json::Value>,
     /// Pinned chain from the filesystem root to the file's parent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<fsops::DirectoryIdentity>,
@@ -157,10 +171,6 @@ impl FileRecord {
             .and_then(FileIdentity::from_json)
     }
 
-    pub fn rollback_expects_absent(&self) -> bool {
-        !self.rollback_existed && self.rollback_hash.is_none() && self.rollback_identity.is_none()
-    }
-
     pub fn before_identity_value(&self) -> Option<fsops::ObjectIdentity> {
         self.before_identity
             .as_ref()
@@ -175,6 +185,16 @@ impl FileRecord {
 
     pub fn stage_path_path(&self) -> Option<PathBuf> {
         self.stage_path.as_ref().map(PathBuf::from)
+    }
+
+    pub fn restore_stage_path_path(&self) -> Option<PathBuf> {
+        self.restore_stage_path.as_ref().map(PathBuf::from)
+    }
+
+    pub fn restore_stage_identity_value(&self) -> Option<fsops::ObjectIdentity> {
+        self.restore_stage_identity
+            .as_ref()
+            .and_then(fsops::ObjectIdentity::from_json)
     }
 
     pub fn backup_identity_value(&self) -> Option<fsops::ObjectIdentity> {
@@ -319,19 +339,35 @@ impl Store {
             // New records carry the proof captured before any action. A
             // legacy record without it is recovery-only rather than being
             // interpreted through a hash or a path alone.
-            let source_existed = if record.operation == "configure" {
-                file.existed
+            let source_existed = !file.source_absent;
+            let before_ok = if file.credential {
+                file.before_identity.is_none()
             } else {
-                file.rollback_hash_value().is_some()
+                source_existed == file.before_identity_value().is_some()
             };
             if file.parents.is_empty()
-                || source_existed != file.before_identity_value().is_some()
+                || !before_ok
                 || file.backup.is_some() != file.backup_identity_value().is_some()
                 || (file.rollback_backup.is_some()
                     && file.rollback_identity.is_none()
                     && file.rollback_backup_identity_value().is_none())
             {
                 return Err(recovery());
+            }
+            if file.credential != (auth.as_ref() == Some(&path)) {
+                return Err(recovery());
+            }
+            if !file.credential
+                && record.operation == "configure"
+                && file.existed == file.source_absent
+            {
+                return Err(recovery());
+            }
+            if record.operation == "configure" && file.credential {
+                let has_opaque = record.opaque.iter().any(|opaque| opaque.path() == path);
+                if has_opaque == file.source_absent {
+                    return Err(recovery());
+                }
             }
             let needs_stage = record.operation == "configure" || file.after_hash.is_some();
             if needs_stage {
@@ -348,6 +384,25 @@ impl Store {
                     return Err(recovery());
                 }
                 super::paths::ensure_safe_path(&roots, &stage)?;
+            }
+            if file.credential || !file.rollback_existed {
+                if file.restore_stage_path.is_some() || file.restore_stage_identity.is_some() {
+                    return Err(recovery());
+                }
+            } else {
+                let Some(restore) = file.restore_stage_path_path() else {
+                    return Err(recovery());
+                };
+                let Some(restore_name) = restore.file_name().and_then(|name| name.to_str()) else {
+                    return Err(recovery());
+                };
+                if restore.parent() != path.parent()
+                    || !restore_name.starts_with(".alloto-restore-")
+                    || file.restore_stage_identity_value().is_none()
+                {
+                    return Err(recovery());
+                }
+                super::paths::ensure_safe_path(&roots, &restore)?;
             }
             if auth.as_ref() == Some(&path) {
                 let valid_identity = if record.operation == "undo" {
@@ -507,7 +562,7 @@ impl Store {
             self.root.join("locks"),
         ] {
             super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
-            fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+            fsops::ensure_private_dirs(&directory)?;
             fsops::protect_directory(&directory);
         }
         Ok(())
@@ -625,7 +680,7 @@ impl Store {
     ) -> Result<PathBuf, Issue> {
         let directory = self.backup_dir(target_key, mutation_id).join("files");
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
-        fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+        fsops::ensure_private_dirs(&directory)?;
         fsops::protect_directory(&directory);
         let path = directory.join(format!("{index}.baseline"));
         fsops::write_private_bytes(&path, bytes)?;
@@ -643,7 +698,7 @@ impl Store {
     ) -> Result<PathBuf, Issue> {
         let directory = self.backup_dir(target_key, mutation_id).join("rollback");
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
-        fs::create_dir_all(&directory).map_err(|error| Issue::io(&directory, &error))?;
+        fsops::ensure_private_dirs(&directory)?;
         fsops::protect_directory(&directory);
         let path = directory.join(format!("{index}.rollback"));
         fsops::write_private_bytes(&path, bytes)?;
@@ -666,6 +721,15 @@ impl Store {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "auth.json".to_owned());
         source.with_file_name(format!(".alloto-opaque-{mutation_id}-{index}-{name}"))
+    }
+
+    /// Durable, deterministic sibling used only to roll this mutation back.
+    pub fn restore_stage_path(&self, source: &Path, mutation_id: &str, index: usize) -> PathBuf {
+        let name = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_owned());
+        source.with_file_name(format!(".alloto-restore-{mutation_id}-{index}-{name}"))
     }
 
     pub fn journal_begin(&self, record: &Record) -> Result<(), Issue> {
@@ -715,6 +779,7 @@ impl Store {
             .map_err(|error| Issue::io(&self.journal_path(), &error))?;
         file.sync_all()
             .map_err(|error| Issue::io(&self.journal_path(), &error))?;
+        fsops::sync_directory(&self.root)?;
         Ok(())
     }
 
@@ -930,7 +995,7 @@ fn recovery() -> Issue {
 }
 
 fn is_credential(file: &FileRecord) -> bool {
-    file.after_identity().is_some() || file.rollback_identity.is_some()
+    file.credential || file.after_identity().is_some() || file.rollback_identity.is_some()
 }
 
 fn is_credential_for(record: &Record, file: &FileRecord) -> bool {
@@ -970,6 +1035,9 @@ fn file_matches_after(record: &Record, file: &FileRecord) -> Result<bool, Issue>
             && file.rollback_hash_value().is_some()
             && fsops::file_hash(&record.displaced_path(file))? == file.rollback_hash_value());
     }
+    if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
+        return fsops::verify_identity_and_hash(&file.path(), identity, hash);
+    }
     Ok(fsops::file_hash(&file.path())? == file.after())
 }
 
@@ -1003,6 +1071,17 @@ pub(crate) fn rollback_record(record: &Record) -> Result<(), Issue> {
     first_error.map_or(Ok(()), Err)
 }
 
+/// A restore stage is ours alone. After rollback completes by another route,
+/// remove only the exact inode so no key-bearing stage is orphaned.
+fn cleanup_restore_stage(file: &FileRecord) {
+    if let (Some(path), Some(identity)) = (
+        file.restore_stage_path_path(),
+        file.restore_stage_identity_value(),
+    ) {
+        let _ = fsops::remove_object_if_matches(&path, identity);
+    }
+}
+
 /// Remove a journaled stage only while the path still names the inode Alloto
 /// reserved. A successful commit already renamed it away.
 fn cleanup_stage(file: &FileRecord) -> Result<(), Issue> {
@@ -1011,6 +1090,30 @@ fn cleanup_stage(file: &FileRecord) -> Result<(), Issue> {
     };
     fsops::remove_object_if_matches(&path, expected)?;
     Ok(())
+}
+
+/// If the forward displacement already holds the pre-transaction object, put
+/// the same inode back. This recognizes the sibling left by a crash between
+/// displacement and publication.
+fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, Issue> {
+    let forward = record.displaced_path(file);
+    if !forward
+        .try_exists()
+        .map_err(|error| Issue::io(&forward, &error))?
+    {
+        return Ok(false);
+    }
+    let Some(identity) = file.before_identity_value() else {
+        return Err(unknown_rollback(file));
+    };
+    let Some(hash) = file.rollback_hash_value() else {
+        return Err(unknown_rollback(file));
+    };
+    if !fsops::verify_identity_and_hash(&forward, identity, hash)? {
+        return Err(unknown_rollback(file));
+    }
+    fsops::move_verified(&forward, &file.path(), identity, hash)?;
+    Ok(true)
 }
 
 fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
@@ -1067,101 +1170,117 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
     }
 
     let path = file.path();
-    let current = fsops::file_hash(&path)?;
-    let rollback_displaced = record.rollback_displaced_path(file);
+    let source_hash = file
+        .after()
+        .or_else(|| {
+            (file.after_hash.is_none() && file.rollback_existed)
+                .then(|| file.rollback_hash_value())
+                .flatten()
+        })
+        .ok_or_else(|| unknown_rollback(file))?;
+    let source_identity = if file.after_hash.is_some() {
+        file.stage_identity_value()
+    } else {
+        file.before_identity_value()
+    }
+    .ok_or_else(|| unknown_rollback(file))?;
+    let restore_hash = file.rollback_hash_value();
+    let restore_identity = file.restore_stage_identity_value();
+    let current = fsops::read_verified(&path)?;
+
+    if file.rollback_existed {
+        let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
+            return Err(recovery());
+        };
+        if matches!(
+            &current,
+            Some((identity, hash)) if *identity == restore_identity && *hash == restore_hash
+        ) {
+            // The durable restore stage was already published.
+            cleanup_restore_stage(file);
+            return Ok(());
+        }
+        if matches!(
+            &current,
+            Some((identity, hash))
+                if *hash == restore_hash
+                    && Some(*identity) == file.before_identity_value()
+        ) {
+            // The mutation never published its output; the pre-transaction
+            // source is still in place.
+            cleanup_restore_stage(file);
+            return Ok(());
+        }
+    }
+
     match current {
-        None => {
-            let forward = record.displaced_path(file);
-            let reverse_hash = fsops::file_hash(&rollback_displaced)?;
-            let forward_hash = if reverse_hash.is_none() {
-                fsops::file_hash(&forward)?
-            } else {
-                None
-            };
-            match missing_rollback(file, forward_hash, reverse_hash)? {
-                MissingRollback::AlreadyAbsent => return Ok(()),
-                MissingRollback::PutBack => {
-                    fsops::archive_noclobber(&forward, &path)?;
-                    let hash_matches = fsops::file_hash(&path)? == file.rollback_hash_value();
-                    let identity_matches = match file.before_identity_value() {
-                        Some(expected) => fsops::object_identity_matches(&path, expected)?,
-                        None => true,
-                    };
-                    return if hash_matches && identity_matches {
-                        Ok(())
-                    } else {
-                        Err(unknown_rollback(file))
-                    };
-                }
-                MissingRollback::FromBackup => {}
+        Some((identity, hash)) if identity == source_identity && hash == source_hash => {
+            fsops::move_verified(
+                &path,
+                &record.rollback_displaced_path(file),
+                source_identity,
+                source_hash,
+            )?;
+            if restore_forward_sibling(record, file)? {
+                cleanup_restore_stage(file);
+                return Ok(());
             }
         }
-        Some(_) if current == file.rollback_hash_value() => return Ok(()),
-        Some(_) if current == file.after() => {}
-        Some(_) => return Err(unknown_rollback(file)),
-    }
-    if file.rollback_existed {
-        let Some(backup) = file.rollback_backup_path() else {
-            return Err(Issue::code(ErrorCode::RecoveryRequired));
-        };
-        let bytes = fsops::read_private(&backup)?;
-        if Some(fsops::hash_bytes(&bytes)) != file.rollback_hash_value() {
-            return Err(recovery());
+        None => {
+            if restore_forward_sibling(record, file)? {
+                cleanup_restore_stage(file);
+                return Ok(());
+            }
+            let reverse = record.rollback_displaced_path(file);
+            let reverse_exists = reverse
+                .try_exists()
+                .map_err(|error| Issue::io(&reverse, &error))?;
+            if reverse_exists {
+                if !fsops::verify_identity_and_hash(&reverse, source_identity, source_hash)? {
+                    return Err(unknown_rollback(file));
+                }
+            } else if file.rollback_existed {
+                return Err(unknown_rollback(file));
+            }
         }
-        fsops::write_atomic(
-            &fsops::StagedWrite {
-                path,
-                bytes,
-                // Without a live file there is no mode to inherit safely.
-                private: file.private || current.is_none(),
-                expected: current,
-                // The stage inode is the file Alloto published at this path.
-                expected_identity: file.stage_identity_value(),
-            },
-            &rollback_displaced,
-        )?;
-    } else if let Some(current) = current {
-        fsops::preserve_owned_verified(
-            &path,
-            &rollback_displaced,
-            current,
-            file.stage_identity_value(),
-        )?;
+        Some(_) => {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "A competing save occupies the path; nothing was overwritten.",
+            )
+            .at_path(file.path.clone()));
+        }
     }
+
+    if !file.rollback_existed {
+        cleanup_restore_stage(file);
+        return Ok(());
+    }
+    let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
+        return Err(recovery());
+    };
+    let Some(backup) = file.rollback_backup_path() else {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    };
+    let Some((bytes, backup_identity, backup_hash)) = fsops::read_verified_bytes(&backup)? else {
+        return Err(recovery());
+    };
+    if backup_hash != restore_hash || Some(backup_identity) != file.rollback_backup_identity_value()
+    {
+        return Err(recovery());
+    }
+    let Some(stage_path) = file.restore_stage_path_path() else {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    };
+    let mode = file
+        .mode
+        .unwrap_or(if file.private { 0o600 } else { 0o644 });
+    let mut stage = fsops::open_stage(&stage_path, restore_identity, file.private, mode)?;
+    // Keep the stage for the next recovery if publishing is interrupted.
+    stage.disarm();
+    fsops::fill_staged(&mut stage, &bytes)?;
+    fsops::commit_staged(&stage, &path)?;
     Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum MissingRollback {
-    AlreadyAbsent,
-    PutBack,
-    FromBackup,
-}
-
-fn missing_rollback(
-    file: &FileRecord,
-    forward: Option<ContentHash>,
-    reverse: Option<ContentHash>,
-) -> Result<MissingRollback, Issue> {
-    if reverse.is_some() {
-        // Rollback had already displaced the output (which may be a merged
-        // undo). Keep that inode and recreate the target from verified backup.
-        if reverse != file.after() {
-            return Err(unknown_rollback(file));
-        }
-        return Ok(if file.rollback_existed {
-            MissingRollback::FromBackup
-        } else {
-            MissingRollback::AlreadyAbsent
-        });
-    }
-    if forward.is_some() && forward == file.rollback_hash_value() {
-        return Ok(MissingRollback::PutBack);
-    }
-    if file.rollback_expects_absent() && forward.is_none() {
-        return Ok(MissingRollback::AlreadyAbsent);
-    }
-    Err(unknown_rollback(file))
 }
 
 fn unknown_rollback(file: &FileRecord) -> Issue {
@@ -1314,6 +1433,18 @@ mod tests {
                 .to_json(),
             );
             file.parents = fsops::capture_parent_chain(&path).unwrap();
+            file.restore_stage_path = Some(
+                path.with_file_name(".alloto-restore-test")
+                    .display()
+                    .to_string(),
+            );
+            file.restore_stage_identity = Some(
+                fsops::ObjectIdentity {
+                    device: 21,
+                    inode: 22,
+                }
+                .to_json(),
+            );
             store.journal_begin(&undo).unwrap();
             fs::create_dir(path.parent().unwrap()).unwrap();
             fs::write(&path, b"alloto config").unwrap();
@@ -1449,7 +1580,7 @@ mod journal_tests {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
-    use crate::setup::execute::{isolated_mutation_test_tempdir, test_context, test_tempdir};
+    use crate::setup::execute::{test_context, test_tempdir};
     use crate::setup::paths::Platform;
 
     fn hash_of(bytes: &[u8]) -> String {
@@ -1504,6 +1635,8 @@ mod validation_tests {
                 rollback_backup: Some(rollback),
                 rollback_hash: Some(hash_of(b"current")),
                 rollback_identity: None,
+                credential: false,
+                source_absent: false,
                 before_identity: Some(
                     fsops::ObjectIdentity {
                         device: 3,
@@ -1520,6 +1653,18 @@ mod validation_tests {
                     fsops::ObjectIdentity {
                         device: 5,
                         inode: 6,
+                    }
+                    .to_json(),
+                ),
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 17,
+                        inode: 18,
                     }
                     .to_json(),
                 ),
@@ -1670,78 +1815,207 @@ mod validation_tests {
     }
 
     #[test]
-    fn missing_undo_target_requires_evidence_of_which_move_happened() {
-        let home = Path::new("/synthetic-home");
-        let state = home.join("state");
-        let context = test_context("claude-code", home, &state, Platform::MacOs);
+    fn a_codex_auth_record_without_the_credential_marker_is_recovery_only() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("codex", &home, &state, Platform::MacOs);
         let store = Store::new(&state);
-        let file = &undo_record(
+        let auth = super::super::adapters::credential_path(&context).unwrap();
+        let record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "codex".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: "m-auth-test".to_owned(),
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            files: vec![FileRecord {
+                path: auth.display().to_string(),
+                private: true,
+                existed: false,
+                after_identity: Some(
+                    fsops::FileIdentity {
+                        device: 1,
+                        inode: 2,
+                        size: 3,
+                        modified_nanos: 4,
+                    }
+                    .to_json(),
+                ),
+                credential: false,
+                source_absent: true,
+                stage_path: Some(
+                    auth.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 5,
+                        inode: 6,
+                    }
+                    .to_json(),
+                ),
+                parents: vec![fsops::DirectoryIdentity {
+                    path: auth
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default(),
+                    device: 7,
+                    inode: 8,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            store.validate_record(&context, &record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[test]
+    fn a_rollback_without_a_reserved_restore_stage_is_recovery_only() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let mut record = undo_record(
             &context,
             &store,
-            &home.join(".claude/settings.json"),
+            &path,
             true,
-            Some(hash_of(b"merged undo output")),
-        )
-        .files[0];
-        let before = Some(fsops::hash_bytes(b"current"));
-        let after = Some(fsops::hash_bytes(b"merged undo output"));
-
-        assert_eq!(
-            missing_rollback(file, before, None).unwrap(),
-            MissingRollback::PutBack
+            Some(hash_of(b"merged-with-user-edit")),
         );
+        record.files[0].restore_stage_path = None;
+        record.files[0].restore_stage_identity = None;
         assert_eq!(
-            missing_rollback(file, before, after).unwrap(),
-            MissingRollback::FromBackup
+            store.validate_record(&context, &record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
         );
-        assert_eq!(
-            missing_rollback(file, None, after).unwrap(),
-            MissingRollback::FromBackup
-        );
-        for (forward, reverse) in [(None, None), (after, None), (before, before)] {
-            assert!(missing_rollback(file, forward, reverse).is_err());
-        }
     }
 
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn rollback_recreates_a_missing_target_only_from_its_verified_backup() {
-        let temp = isolated_mutation_test_tempdir();
-        let home = temp.path();
-        let state = home.join("state");
-        let context = test_context("claude-code", home, &state, Platform::MacOs);
+        let (_temp, mut record, _forward, reverse) = rollback_record_fixture(true, false);
+        let path = record.files[0].path();
+        let backup = record.files[0].rollback_backup_path().unwrap();
+
+        fs::write(&backup, b"wrong bytes").unwrap();
+        assert_eq!(
+            rollback_record(&record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert!(!path.exists());
+
+        // Identical bytes on a new backup inode are still not the recorded
+        // backup object.
+        fs::write(&backup, b"before").unwrap();
+        assert_eq!(
+            rollback_record(&record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        assert!(!path.exists());
+
+        record.files[0].rollback_backup_identity =
+            Some(fsops::object_identity(&backup).unwrap().to_json());
+        rollback_record(&record).unwrap();
+        rollback_record(&record).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert_eq!(fs::read(&reverse).unwrap(), b"after");
+    }
+
+    fn rollback_record_fixture(
+        reverse: bool,
+        forward: bool,
+    ) -> (tempfile::TempDir, Record, PathBuf, PathBuf) {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
         let store = Store::new(&state);
         let path = home.join(".claude/settings.json");
-        let _lock = super::super::lock::SetupLock::acquire(&state, [path.clone()]).unwrap();
-        let undo = undo_record(&context, &store, &path, true, Some(hash_of(b"merged")));
-        let file = &undo.files[0];
-        let backup = file.rollback_backup_path().unwrap();
-        let forward = undo.displaced_path(file);
-        let reverse = undo.rollback_displaced_path(file);
-        fs::create_dir_all(backup.parent().unwrap()).unwrap();
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&backup, b"wrong bytes").unwrap();
-        fs::write(&reverse, b"merged").unwrap();
-        fs::write(&forward, b"later editor save").unwrap();
+        let mutation_id = "m-rollback-test".to_owned();
+        let before = b"before";
+        let after = b"after";
+        let file = FileRecord {
+            path: path.display().to_string(),
+            private: true,
+            existed: true,
+            before_hash: Some(hash_of(before)),
+            after_hash: Some(hash_of(after)),
+            rollback_existed: true,
+            rollback_hash: Some(hash_of(before)),
+            credential: false,
+            source_absent: false,
+            before_identity: None,
+            stage_identity: None,
+            parents: fsops::capture_parent_chain(&path).unwrap(),
+            restore_stage_path: None,
+            restore_stage_identity: None,
+            mode: Some(0o600),
+            ..Default::default()
+        };
+        let record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            files: vec![file],
+            ..Default::default()
+        };
+        let forward_path = record.displaced_path(&record.files[0]);
+        let reverse_path = record.rollback_displaced_path(&record.files[0]);
+        let mut record = record;
+        let file = &mut record.files[0];
+        if forward {
+            std::fs::write(&forward_path, before).unwrap();
+            file.before_identity = Some(fsops::object_identity(&forward_path).unwrap().to_json());
+        }
+        if reverse {
+            std::fs::write(&reverse_path, after).unwrap();
+            file.stage_identity = Some(fsops::object_identity(&reverse_path).unwrap().to_json());
+        }
+        let rollback = store
+            .write_rollback(&record.target_key, &record.mutation_id, 0, before)
+            .unwrap();
+        file.rollback_backup = Some(rollback.display().to_string());
+        file.rollback_backup_identity = Some(fsops::object_identity(&rollback).unwrap().to_json());
+        let restore = store.restore_stage_path(&path, &record.mutation_id, 0);
+        let restore_identity = fsops::reserve_empty(&restore).unwrap();
+        file.restore_stage_path = Some(restore.display().to_string());
+        file.restore_stage_identity = Some(restore_identity.to_json());
+        (temp, record, forward_path, reverse_path)
+    }
 
-        assert_eq!(
-            rollback_record(&undo).unwrap_err().code,
-            ErrorCode::RecoveryRequired
-        );
-        assert!(!path.exists());
-        fs::write(&backup, b"current").unwrap();
-        // A matching backup alone does not authorize recreating the target.
-        fs::write(&reverse, b"unexpected bytes").unwrap();
-        assert_eq!(
-            rollback_record(&undo).unwrap_err().code,
-            ErrorCode::RecoveryRequired
-        );
-        assert!(!path.exists());
-        fs::write(&reverse, b"merged").unwrap();
-        rollback_record(&undo).unwrap();
-        rollback_record(&undo).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"current");
-        assert_eq!(fs::read(&reverse).unwrap(), b"merged");
-        assert_eq!(fs::read(&forward).unwrap(), b"later editor save");
+    #[test]
+    fn rollback_restores_the_forward_sibling_after_the_output_was_moved() {
+        let (_temp, record, forward, reverse) = rollback_record_fixture(true, true);
+        let path = record.files[0].path();
+        rollback_record(&record).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert!(!forward.exists());
+        assert_eq!(fs::read(&reverse).unwrap(), b"after");
+    }
+
+    #[test]
+    fn rollback_publishes_the_reserved_restore_stage_without_a_forward_sibling() {
+        let (_temp, record, _forward, reverse) = rollback_record_fixture(true, false);
+        let path = record.files[0].path();
+        let restore_identity = record.files[0].restore_stage_identity_value().unwrap();
+        rollback_record(&record).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert_eq!(fsops::object_identity(&path).unwrap(), restore_identity);
+        assert_eq!(fs::read(&reverse).unwrap(), b"after");
     }
 }
