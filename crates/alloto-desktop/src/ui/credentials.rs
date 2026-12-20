@@ -473,6 +473,8 @@ impl KeyEntry {
             return None;
         }
 
+        // A real save attempt supersedes Test evidence even if parsing rejects it.
+        self.invalidate_validation();
         let draft = self.draft.duplicate();
         let key = match ApiKey::parse(draft.into_string()) {
             Ok(key) => key,
@@ -486,8 +488,6 @@ impl KeyEntry {
             }
         };
 
-        self.abandon_validation();
-        self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         if self.availability == CredentialAvailability::SessionOnly {
             self.draft.clear();

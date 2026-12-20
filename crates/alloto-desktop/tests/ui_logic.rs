@@ -2901,6 +2901,56 @@ fn ordinary_test_action_validates_private_unsaved_draft_without_store_or_key_cop
 }
 
 #[test]
+fn windows_session_only_no_op_save_keeps_test_evidence() {
+    let (port, count, handle) = loopback_sequence(vec![json_reply(r#"{"data":[{"id":"alpha"}]}"#)]);
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let mut session = ordinary_loopback_session(port, api.clone());
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("session draft");
+    assert!(session.begin_key_save().is_none());
+    assert!(!session.key_entry_has_draft());
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::SessionOnly)
+    );
+
+    let job = session
+        .begin_key_test()
+        .expect("Test starts for the active key");
+    assert!(session.apply_key_test(job.execute()));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+
+    // Enter in the key field calls the same save path, even without a draft.
+    for _ in 0..2 {
+        assert!(session.begin_key_save().is_none());
+    }
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+    assert!(api.calls().is_empty());
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert_eq!(
+        session
+            .state
+            .catalog
+            .as_ref()
+            .and_then(Catalog::first_model_id),
+        Some("alpha")
+    );
+
+    let mut clipboard = ClipboardStandIn::default();
+    for field in [ManualField::BaseUrl, ManualField::Model] {
+        session
+            .copy_manual_value(field, |value| clipboard.write(value))
+            .expect("the successful Test still permits non-secret copy");
+    }
+    assert_eq!(
+        clipboard.entries,
+        [format!("http://127.0.0.1:{port}/v1"), "alpha".to_owned()]
+    );
+}
+
+#[test]
 fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     let (port, count, handle) = loopback_sequence(vec![
         json_reply(r#"{"data":[{"id":"alpha"}]}"#),

@@ -576,15 +576,7 @@ impl UiSession {
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
         let before = self.key_entry_revision();
         let job = self.key_entry.as_mut().and_then(KeyEntry::begin_save);
-        let rejected = matches!(
-            self.key_entry.as_ref().map(KeyEntry::status),
-            Some(KeyEntryStatus::SessionOnly | KeyEntryStatus::Invalid(_))
-        );
         self.sync_key_entry_revision(before);
-        if job.is_some() || rejected {
-            self.withdraw_validation_evidence();
-            self.state.key_state = KeyState::Missing;
-        }
         job
     }
 
