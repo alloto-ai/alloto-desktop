@@ -790,6 +790,7 @@ impl UiSession {
                         ));
                     }
                 }
+                lines.push(copy.retained_files_note().to_owned());
                 lines.push(copy.settings_language_heading().to_owned());
                 lines.push(copy.language_current(self.state.language));
                 lines.push(copy.settings_about_heading().to_owned());

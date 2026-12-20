@@ -249,6 +249,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.undo_nothing_changed(),
         copy.backups_heading(),
         copy.backup_empty(),
+        copy.retained_files_note(),
         copy.undo_note(),
         copy.restart_note(),
         copy.cherry_note(),
@@ -1348,6 +1349,7 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
             .iter()
             .any(|line| line.contains("还没有接通更新检查"))
     );
+    assert!(settings.iter().any(|line| line.contains("不会自动清理")));
     let up_to_date = session
         .copy()
         .update_state(&ui::model::UpdateState::UpToDate);

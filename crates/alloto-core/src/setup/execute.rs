@@ -541,7 +541,7 @@ fn commit_transaction(
         if existing_opaque.contains(&item.path()) {
             continue;
         }
-        fsops::move_opaque(
+        fsops::retain_opaque(
             &item.path(),
             &item.backup_path(),
             item.identity()
@@ -555,7 +555,7 @@ fn commit_transaction(
                 let Some(rollback_path) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::move_opaque(&write.path, &rollback_path, rollback_identity)?;
+                fsops::retain_opaque(&write.path, &rollback_path, rollback_identity)?;
             }
             let staged_file = staged[index]
                 .as_ref()
@@ -963,7 +963,7 @@ fn commit_undo_transaction(undo_record: &Record, restores: Vec<Restore>) -> Resu
                 let Some(rollback) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::move_opaque(&file.path(), &rollback, identity)?;
+                fsops::retain_opaque(&file.path(), &rollback, identity)?;
             }
             Restore::Bytes(bytes) => {
                 fsops::write_atomic(
@@ -981,7 +981,12 @@ fn commit_undo_transaction(undo_record: &Record, restores: Vec<Restore>) -> Resu
                 let Some(expected) = file.rollback_hash_value() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::preserve_owned(&file.path(), &undo_record.displaced_path(file), expected)?;
+                fsops::preserve_owned(
+                    &file.path(),
+                    &undo_record.displaced_path(file),
+                    expected,
+                    file.private,
+                )?;
             }
         }
     }

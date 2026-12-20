@@ -3,6 +3,12 @@
 //! Client writes use same-directory, no-replace renames. Displaced files stay
 //! named because a client may still write to the old inode through an open
 //! handle. Codex's `auth.json` is moved and checked by metadata only.
+//!
+//! A retained sibling can contain credentials and edits saved later through an
+//! editor's open handle. Retention is therefore refused unless the existing
+//! file and its directory are owned by the effective user with no group or
+//! other permission bits. Modes are never changed to make a file eligible, and
+//! no retained file is removed automatically.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -15,6 +21,10 @@ use super::types::{ErrorCode, Issue};
 mod private_win32;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Fixed refusal for a credential-bearing sibling that cannot be proven
+/// private. It never contains file contents, a credential, a mode or an owner.
+const RETENTION_UNPROVEN: &str = "Retained copies can contain secrets or later edits, but this file and its folder are not provably private to their owner. Nothing was changed.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ContentHash(pub [u8; 32]);
@@ -320,6 +330,51 @@ pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Iss
     }
 }
 
+/// Refuse to retain a credential-bearing sibling unless this process owns the
+/// existing file and its directory and neither grants any group or other
+/// permission. The check is metadata-only: the file is never opened, no bytes
+/// are read, and its mode is never changed. A missing file, a link in the path,
+/// another owner, a directory with group/other access, or a platform without
+/// POSIX owner and mode bits (including Windows) is refused.
+pub fn ensure_retention_eligible(path: &Path) -> Result<(), Issue> {
+    // Use one fixed, redacted refusal for every unsafe path, ownership or mode
+    // rather than echoing a more specific path diagnostic.
+    check_path(path).map_err(|_| retention_refused(path))?;
+    let parent = path.parent().ok_or_else(|| retention_refused(path))?;
+    let parent_metadata = fs::symlink_metadata(parent).map_err(|_| retention_refused(path))?;
+    let file_metadata = fs::symlink_metadata(path).map_err(|_| retention_refused(path))?;
+    if super::paths::is_link(&parent_metadata)
+        || !parent_metadata.is_dir()
+        || super::paths::is_link(&file_metadata)
+        || !file_metadata.is_file()
+    {
+        return Err(retention_refused(path));
+    }
+    #[cfg(unix)]
+    {
+        let euid = unsafe { libc::geteuid() } as u32;
+        if !private_metadata(&parent_metadata, euid) || !private_metadata(&file_metadata, euid) {
+            return Err(retention_refused(path));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent_metadata, file_metadata);
+        Err(retention_refused(path))
+    }
+}
+
+#[cfg(unix)]
+fn private_metadata(metadata: &fs::Metadata, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.uid() == euid && metadata.mode() & 0o077 == 0
+}
+
+fn retention_refused(path: &Path) -> Issue {
+    Issue::new(ErrorCode::UnsafePath, RETENTION_UNPROVEN).at_path(path.display().to_string())
+}
+
 /// Place staged bytes without overwriting a concurrent save at the live path.
 ///
 /// `displaced` is the transaction's reserved sibling for the old file.
@@ -332,6 +387,11 @@ pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> 
             "The file changed after Alloto read it.",
         )
         .at_path(path.display().to_string()));
+    }
+    // Check before staging so a refusal cannot leave a secret-bearing temp file
+    // in the client directory.
+    if write.private && write.expected.is_some() {
+        ensure_retention_eligible(path)?;
     }
 
     let temp = stage_new(path, &write.bytes, write.private)?;
@@ -350,13 +410,21 @@ pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> 
     })
 }
 
-pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> Result<(), Issue> {
+pub fn preserve_owned(
+    path: &Path,
+    displaced: &Path,
+    expected: ContentHash,
+    private: bool,
+) -> Result<(), Issue> {
     if file_hash(path)? != Some(expected) {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The file changed after Alloto wrote it; nothing was moved.",
         )
         .at_path(path.display().to_string()));
+    }
+    if private {
+        ensure_retention_eligible(path)?;
     }
     displace_verified(path, displaced, expected)
 }
@@ -495,6 +563,14 @@ pub fn move_opaque(source: &Path, backup: &Path, expected: FileIdentity) -> Resu
         sync_parent(parent);
     }
     Ok(())
+}
+
+/// Move a credential file to a retained sibling only when that sibling can be
+/// proven private. Restoring a previously retained file uses [`move_opaque`]
+/// directly: the retention decision was already made.
+pub fn retain_opaque(source: &Path, backup: &Path, expected: FileIdentity) -> Result<(), Issue> {
+    ensure_retention_eligible(source)?;
+    move_opaque(source, backup, expected)
 }
 
 /// Restore an opaque credential file without overwriting anything. The target
@@ -706,6 +782,10 @@ mod tests {
         let target = dir.path().join("settings.json");
         let displaced = dir.path().join(".alloto-displaced-test");
         std::fs::write(&target, b"previous").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         let mut editor = OpenOptions::new().append(true).open(&target).unwrap();
         let write = StagedWrite {
             path: target.clone(),
@@ -720,5 +800,145 @@ mod tests {
             std::fs::read(&displaced).unwrap(),
             b"previous and a later save"
         );
+    }
+
+    #[cfg(unix)]
+    fn synthetic_private_file(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("settings.json");
+        std::fs::write(&path, b"sk-synthetic-secret").unwrap();
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_requires_owner_only_file_and_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let path = synthetic_private_file(dir.path());
+        assert!(ensure_retention_eligible(&path).is_ok());
+
+        for mode in [0o400, 0o600, 0o700] {
+            std::fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(ensure_retention_eligible(&path).is_ok(), "mode {mode:o}");
+        }
+
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for mode in [0o640, 0o604, 0o660, 0o644] {
+            std::fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            let error = ensure_retention_eligible(&path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "mode {mode:o}");
+            assert_eq!(error.message, RETENTION_UNPROVEN, "mode {mode:o}");
+            // The fixed failure never repeats the synthetic file body.
+            let serialized = serde_json::to_string(&error).unwrap();
+            assert!(!serialized.contains("sk-synthetic-secret"));
+        }
+
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        for mode in [0o750, 0o705, 0o770, 0o755] {
+            std::fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+            let error = ensure_retention_eligible(&path).unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsafePath, "dir mode {mode:o}");
+            assert_eq!(error.message, RETENTION_UNPROVEN, "dir mode {mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_requires_the_effective_owner() {
+        let dir = super::super::execute::test_tempdir();
+        let path = synthetic_private_file(dir.path());
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        let euid = unsafe { libc::geteuid() } as u32;
+        assert!(private_metadata(&metadata, euid));
+        assert!(!private_metadata(&metadata, euid.wrapping_add(1)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retention_refuses_a_symlink_without_following_it() {
+        use std::os::unix::fs::symlink;
+        let dir = super::super::execute::test_tempdir();
+        let real = synthetic_private_file(dir.path());
+        let link = dir.path().join("linked-settings.json");
+        symlink(&real, &link).unwrap();
+        let error = ensure_retention_eligible(&link).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+        // The target file was not changed or removed.
+        assert!(real.exists());
+    }
+
+    #[test]
+    fn retention_refuses_a_missing_file_with_a_fixed_failure() {
+        let dir = super::super::execute::test_tempdir();
+        let missing = dir.path().join("missing-settings.json");
+        let error = ensure_retention_eligible(&missing).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ineligible_secret_is_refused_before_staging_or_displacing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("settings.json");
+        let secret = b"sk-synthetic-secret";
+        std::fs::write(&path, secret).unwrap();
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let displaced = dir.path().join(".alloto-displaced-test");
+        let write = StagedWrite {
+            path: path.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(secret)),
+        };
+
+        let error = write_atomic(&write, &displaced).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+        assert_eq!(std::fs::read(&path).unwrap(), secret);
+        assert!(!displaced.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".alloto-stage-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staged a secret after refusing: {leftovers:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retain_opaque_refuses_an_ineligible_credential_before_moving_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("auth.json");
+        std::fs::write(&path, b"sk-synthetic-secret").unwrap();
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let identity = identity(&path).unwrap();
+        let retained = dir.path().join(".alloto-opaque-test-auth.json");
+
+        let error = retain_opaque(&path, &retained, identity).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+        assert!(path.exists());
+        assert!(!retained.exists());
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn retention_is_refused_where_private_ownership_cannot_be_proven() {
+        let dir = super::super::execute::test_tempdir();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"sk-synthetic-secret").unwrap();
+        let error = ensure_retention_eligible(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
     }
 }

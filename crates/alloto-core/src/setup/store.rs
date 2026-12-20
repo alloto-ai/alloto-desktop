@@ -896,7 +896,7 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
         if let Some(after_identity) = file.after_identity()
             && current_matches_after
         {
-            fsops::move_opaque(
+            fsops::retain_opaque(
                 &file.path(),
                 &record.rollback_displaced_path(file),
                 after_identity,
@@ -984,7 +984,7 @@ fn rollback_file(record: &Record, file: &FileRecord) -> Result<(), Issue> {
             &rollback_displaced,
         )?;
     } else if let Some(current) = current {
-        fsops::preserve_owned(&path, &rollback_displaced, current)?;
+        fsops::preserve_owned(&path, &rollback_displaced, current, file.private)?;
     }
     Ok(())
 }
@@ -1167,6 +1167,7 @@ mod tests {
                 &path,
                 &undo.displaced_path(&undo.files[0]),
                 fsops::hash_bytes(b"alloto config"),
+                true,
             )
             .unwrap();
             if archived {
