@@ -11,6 +11,10 @@ use super::contract::{
     Selection, Target,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
+use super::credentials::{
+    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
+    KeyEditError, KeyEntry, KeyEntryStatus,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
@@ -110,6 +114,7 @@ pub struct UiState {
 pub struct UiSession {
     pub state: UiState,
     key: Option<ApiKey>,
+    key_entry: Option<KeyEntry>,
     core: Box<dyn CoreApi>,
 }
 
@@ -140,8 +145,16 @@ impl UiSession {
         Self {
             state,
             key: None,
+            key_entry: None,
             core,
         }
+    }
+
+    /// Attach the explicit Key entry lifecycle. The ordinary launch uses this
+    /// with the platform credential API; preview sessions deliberately do not.
+    pub fn with_key_entry(mut self, api: std::sync::Arc<dyn CredentialApi>) -> Self {
+        self.key_entry = Some(KeyEntry::new(api));
+        self
     }
 
     pub fn copy(&self) -> Copy {
@@ -171,9 +184,9 @@ impl UiSession {
         self.state.simulated_offline = offline;
     }
 
-    /// Test-only seam for the pure state tests. The preview never calls this;
-    /// its only key path is the fixed demo token below. Production key input is
-    /// an integration TODO for the D1 credential work.
+    /// Test-only seam for the pure preview state tests. The preview never calls
+    /// it; its only key path is the fixed demo token below. The ordinary Key
+    /// screen uses the explicit credential lifecycle instead.
     #[cfg(test)]
     pub fn set_test_key_input(&mut self, value: impl Into<String>) {
         self.state.key_input = value.into();
@@ -228,13 +241,101 @@ impl UiSession {
     }
 
     pub fn masked_key(&self) -> Option<String> {
+        if let Some(mask) = self.key_entry_mask() {
+            return Some(mask.to_owned());
+        }
         self.key.as_ref().map(ApiKey::masked)
     }
 
     /// The raw key is only exposed to the copy button on the manual-steps
-    /// screen. It is never written to disk or logs.
+    /// screen for the fixed preview token. A Key saved through the explicit
+    /// credential lifecycle is never returned here, so the Steps screen cannot
+    /// reveal or copy a real value.
     pub fn key_for_copy(&self) -> Option<&str> {
         self.key.as_ref().map(ApiKey::expose)
+    }
+
+    pub fn key_entry_enabled(&self) -> bool {
+        self.key_entry.is_some()
+    }
+
+    pub fn key_entry_availability(&self) -> Option<CredentialAvailability> {
+        self.key_entry.as_ref().map(KeyEntry::availability)
+    }
+
+    pub fn key_entry_status(&self) -> Option<&KeyEntryStatus> {
+        self.key_entry.as_ref().map(KeyEntry::status)
+    }
+
+    pub fn key_entry_can_input(&self) -> bool {
+        self.key_entry
+            .as_ref()
+            .is_some_and(KeyEntry::can_accept_input)
+    }
+
+    pub fn key_entry_has_draft(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::has_draft)
+    }
+
+    pub fn key_entry_has_active(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::has_active)
+    }
+
+    pub fn key_entry_is_pending(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_pending)
+    }
+
+    pub fn key_entry_accepts_edits(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::accepts_edits)
+    }
+
+    pub fn key_entry_is_saving(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
+    }
+
+    pub fn key_entry_mask(&self) -> Option<&'static str> {
+        self.key_entry.as_ref().and_then(KeyEntry::mask)
+    }
+
+    pub fn append_key_text(&mut self, text: &str) {
+        if let Some(entry) = &mut self.key_entry {
+            let _ = entry.append_text(text);
+        }
+    }
+
+    pub fn backspace_key(&mut self) {
+        if let Some(entry) = &mut self.key_entry {
+            entry.backspace();
+        }
+    }
+
+    pub fn paste_key_text(&mut self, text: &str) -> Result<(), KeyEditError> {
+        match &mut self.key_entry {
+            Some(entry) => entry.paste_text(text),
+            None => Err(KeyEditError::Invalid(alloto_credentials::KeyIssue::Empty)),
+        }
+    }
+
+    pub fn clear_key_draft(&mut self) {
+        if let Some(entry) = &mut self.key_entry {
+            entry.clear_draft();
+        }
+    }
+
+    pub fn begin_key_load(&mut self) -> Option<CredentialJob> {
+        self.key_entry.as_mut().and_then(KeyEntry::begin_load)
+    }
+
+    pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
+        self.key_entry.as_mut().and_then(KeyEntry::begin_save)
+    }
+
+    /// Apply a background result. Returns false when a newer request or edit
+    /// made it stale.
+    pub fn apply_key_outcome(&mut self, outcome: CredentialOutcome) -> bool {
+        self.key_entry
+            .as_mut()
+            .is_some_and(|entry| entry.apply(outcome))
     }
 
     /// Validate the key with exactly one `fetch_models` call and reuse the
@@ -638,15 +739,32 @@ impl UiSession {
         match self.state.screen {
             Screen::Key => {
                 lines.push(copy.key_heading().to_owned());
-                if capabilities.demo_token {
-                    lines.push(copy.key_guidance().to_owned());
-                    lines.push(copy.key_validation_note().to_owned());
+                if self.key_entry_enabled() {
+                    let availability = self
+                        .key_entry_availability()
+                        .unwrap_or(CredentialAvailability::Unavailable);
+                    lines.push(copy.key_entry_guidance().to_owned());
+                    lines.push(copy.key_entry_storage_note(availability).to_owned());
+                    lines.push(copy.key_entry_status_text(
+                        self.key_entry_status().unwrap_or(&KeyEntryStatus::Idle),
+                        self.key_entry_has_draft(),
+                        self.key_entry_has_active(),
+                        availability,
+                    ));
+                    if self.key_entry_mask().is_some() {
+                        lines.push(format!("{}: {KEY_MASK}", copy.key_label()));
+                    }
                 } else {
-                    lines.push(copy.key_unavailable_guidance().to_owned());
-                }
-                lines.push(copy.key_storage_note().to_owned());
-                if self.key.is_none() && capabilities.demo_token {
-                    lines.push(copy.no_key_guidance().to_owned());
+                    if capabilities.demo_token {
+                        lines.push(copy.key_guidance().to_owned());
+                        lines.push(copy.key_validation_note().to_owned());
+                    } else {
+                        lines.push(copy.key_unavailable_guidance().to_owned());
+                    }
+                    lines.push(copy.key_storage_note().to_owned());
+                    if self.key.is_none() && capabilities.demo_token {
+                        lines.push(copy.no_key_guidance().to_owned());
+                    }
                 }
                 if matches!(self.state.key_state, KeyState::Validating) {
                     lines.push(copy.text("正在验证…", "Validating…").to_owned());
@@ -702,6 +820,9 @@ impl UiSession {
                 if self.state.key_state != KeyState::Valid && capabilities.demo_token {
                     lines.push(copy.no_key_guidance().to_owned());
                 }
+                if self.key_entry_enabled() && self.masked_key().is_none() {
+                    lines.push(copy.key_entry_missing_guidance().to_owned());
+                }
                 if !capabilities.configure {
                     lines.push(copy.configure_unavailable_guidance().to_owned());
                 }
@@ -734,16 +855,27 @@ impl UiSession {
                     } else if self.key.is_none() {
                         lines.push(copy.no_key_guidance().to_owned());
                     }
+                    if self.key_entry_enabled() && self.masked_key().is_none() {
+                        lines.push(copy.key_entry_missing_guidance().to_owned());
+                    }
                 }
             }
             Screen::Steps => {
                 lines.push(copy.steps_intro().to_owned());
                 if self.key.is_none() {
-                    lines.push(if capabilities.demo_token {
-                        copy.steps_no_key().to_owned()
+                    if self.key_entry_enabled() {
+                        lines.push(if self.masked_key().is_none() {
+                            copy.key_entry_missing_guidance().to_owned()
+                        } else {
+                            copy.key_entry_steps_deferred().to_owned()
+                        });
                     } else {
-                        copy.key_unavailable_guidance().to_owned()
-                    });
+                        lines.push(if capabilities.demo_token {
+                            copy.steps_no_key().to_owned()
+                        } else {
+                            copy.key_unavailable_guidance().to_owned()
+                        });
+                    }
                 } else {
                     lines.push(format!(
                         "{}: {}",
@@ -764,8 +896,10 @@ impl UiSession {
             }
             Screen::Settings => {
                 lines.push(copy.settings_key_heading().to_owned());
-                lines.push(if self.key.is_some() {
+                lines.push(if self.masked_key().is_some() {
                     copy.settings_key_present().to_owned()
+                } else if self.key_entry_enabled() {
+                    copy.key_entry_missing_guidance().to_owned()
                 } else {
                     copy.settings_key_missing().to_owned()
                 });

@@ -10,9 +10,9 @@
 //! undo(Selection) -> Report
 //! ```
 //!
-//! Nothing here writes to disk, talks to the network, or persists a key. The UI
-//! stores the key in memory for the lifetime of the session only; production
-//! credential storage belongs to D1 and is intentionally not wired yet.
+//! Nothing here writes to disk, talks to the network, or persists a key. The
+//! preview core stores its fixed demo key in memory for the session only; the
+//! ordinary Key screen uses the separate explicit `credentials` lifecycle.
 
 use std::collections::BTreeSet;
 use std::fmt;
