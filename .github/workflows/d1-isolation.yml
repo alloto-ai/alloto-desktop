@@ -1,0 +1,39 @@
+# Inert D1 scaffold. No input, environment variable, or pin can enable a run.
+# Reopening requires independent review of the cold dependency/toolchain inputs
+# and full process-tree shutdown/account cleanup; see scripts/tests/README.md.
+name: d1-isolation
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: Exact full 64-hex SHA from scripts/tests/d1_trusted_pins.json (execution disabled).
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  isolated-setup-suite:
+    name: D1 hosted isolation (disabled)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.repository == 'alloto-ai/alloto-desktop'
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - name: Refuse unproved hosted execution
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '::error::D1 hosted execution refused; not a hosted proof. No candidate fetched or run.'
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ### D1 hosted isolation — disabled
+
+          - status: refused
+          - candidate fetched or run: no
+          - reason: independent cold dependency/toolchain trust and full process-tree/account cleanup are unproved
+          - config-writing tests: not authorized
+          EOF
+          exit 2
