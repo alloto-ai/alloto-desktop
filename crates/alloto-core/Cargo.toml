@@ -7,12 +7,27 @@ publish.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# One-way managed-field binding for the read-only model catalog. Already in
+# the workspace lockfile.
+sha2 = "0.11"
+# Blocking HTTPS for exactly one model-list request per validation. Bundled
+# roots keep the trust decision identical on every supported host.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# The API key is zeroized on drop. Same version and feature set as the desktop
+# credential cache.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+[features]
+# Compiles the explicit literal loopback model-list endpoint used by hosted
+# isolation and integration tests. Production builds have no endpoint override
+# and always use the immutable HTTPS literal.
+test-endpoint = []
 
 [target.'cfg(windows)'.dependencies]
 # Registry and no-follow filesystem access, using an already locked version.
