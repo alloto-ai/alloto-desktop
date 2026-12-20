@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""Offline orchestration tests for the Windows-native trial (fake native backend)."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+NATIVE_DIR = TESTS_DIR.parent
+if str(NATIVE_DIR) not in sys.path:
+    sys.path.insert(0, str(NATIVE_DIR))
+
+import layout_contract as contract  # noqa: E402
+import run_native_trial as trial  # noqa: E402
+
+CONFIG = contract.load_config()
+REPO_ROOT = TESTS_DIR.parents[4]
+KNOWN = r"C:\Users\trial\AppData\Local"
+DEFAULT_ROOT = KNOWN + r"\Alloto"
+DATA_ROOT = KNOWN + r"\AllotoData\desktop"
+CUSTOM_ROOT = r"D:\a\_temp\alloto-native-custom-install\Alloto"
+STAGED_SHA = "2" * 64
+INSTALLER_SHA = "1" * 64
+
+
+def _key(raw: str) -> tuple[str, ...]:
+    return contract.parse_windows_path(raw, "fake path").key
+
+
+class FakeBackend:
+    """A deterministic stand-in for WindowsBackend; no filesystem or registry."""
+
+    def __init__(
+        self,
+        *,
+        known: str = KNOWN,
+        env: str | None = KNOWN,
+        custom: str = CUSTOM_ROOT,
+        data_parent_exists: bool = False,
+        default_root_exists: bool = False,
+        custom_parent_exists: bool = False,
+        saved_key_exists: bool = False,
+        uninstall_key_exists: bool = False,
+        nonzero_step: str | None = None,
+        error_step: str | None = None,
+    ) -> None:
+        self.known = known
+        self.env = env
+        self.custom = custom
+        self.data_parent_exists = data_parent_exists
+        self.default_root_exists = default_root_exists
+        self.custom_parent_exists = custom_parent_exists
+        self.saved_key_exists = saved_key_exists
+        self.uninstall_key_exists = uninstall_key_exists
+        self.nonzero_step = nonzero_step
+        self.error_step = error_step
+        self.saved_root: str | None = None
+        self.installs: dict[tuple[str, ...], dict[str, object]] = {}
+        self.witness_bytes: bytes | None = None
+        self.sleeps: list[float] = []
+        self.run_calls: list[tuple[str, list[str]]] = []
+        self.clock_ns = 1_000_000_000
+        self.clock = 1_000.0
+
+    def os_info(self) -> dict[str, object]:
+        return {"platform": "Windows", "machine": "AMD64", "release": "10", "python": "3.12.10"}
+
+    def packager_probe(self) -> dict[str, object]:
+        return {
+            "tool_path": r"C:\hostedtoolcache\cargo-packager.exe",
+            "tool_version": contract.PINNED_TOOL_VERSION,
+            "tool_probe_exit_code": 0,
+        }
+
+    def packaging_inputs(self, repo_root: Path, target: str) -> dict[str, object]:
+        arch = {"windows-x64": "x64", "windows-arm64": "arm64"}[target]
+        name = f"alloto-desktop_{CONFIG['version']}_{arch}-setup.exe"
+        return {
+            "installer": {
+                "path": rf"C:\repo\target\packager\windows-fake\out\{name}",
+                "name": name,
+                "bytes": 8123456,
+                "sha256": INSTALLER_SHA,
+                "staged_binary_path": r"C:\repo\target\packager\windows-fake\bin\alloto-desktop.exe",
+                "staged_binary_sha256": STAGED_SHA,
+            },
+            "crate_archive_path": r"C:\cargo\registry\cache\index\cargo-packager-0.11.8.crate",
+            "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
+            "template_path": r"C:\cargo\registry\src\index\cargo-packager-0.11.8\src\package\nsis\installer.nsi",
+            "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+        }
+
+    def resolve_known_folder(self) -> str:
+        return self.known
+
+    def env_local_appdata(self) -> str | None:
+        return self.env
+
+    def custom_target(self) -> str:
+        return self.custom
+
+    def path_lexists(self, path: str) -> bool:
+        key = _key(path)
+        existing = set()
+        if self.data_parent_exists:
+            existing.add(_key(str(contract.parse_windows_path(DATA_ROOT, "data").parent)))
+        if self.default_root_exists:
+            existing.add(_key(DEFAULT_ROOT))
+        if self.custom_parent_exists:
+            existing.add(_key(str(contract.parse_windows_path(self.custom, "custom").parent)))
+        return key in existing
+
+    def registry_keys(self) -> dict[str, bool]:
+        return {
+            "saved_location_key_exists": self.saved_key_exists,
+            "uninstall_key_exists": self.uninstall_key_exists,
+        }
+
+    def create_witness(
+        self, data_parent: str, data_root: str, witness_path: str, payload: bytes
+    ) -> None:
+        if self.data_parent_exists:
+            raise AssertionError("create_witness must not run when AllotoData exists")
+        self.witness_bytes = payload
+
+    def snapshot_witness(self, witness_path: str) -> dict[str, object]:
+        if self.witness_bytes is None:
+            return {"exists": False, "sha256": None, "bytes": None}
+        import hashlib
+
+        return {
+            "exists": True,
+            "sha256": hashlib.sha256(self.witness_bytes).hexdigest(),
+            "bytes": len(self.witness_bytes),
+        }
+
+    def run_installer(self, installer: str, args: list[str]) -> tuple[int | None, str | None]:
+        step_names = ["default_install", "default_overwrite", "custom_install", "custom_overwrite"]
+        index = len(self.run_calls)
+        name = step_names[index]
+        self.run_calls.append((name, list(args)))
+        custom_value = next(
+            (argument[len("/D=") :] for argument in args if argument.startswith("/D=")),
+            None,
+        )
+        target = custom_value or self.saved_root or DEFAULT_ROOT
+        self.clock_ns += 1_000_000_000
+        self.installs[_key(target)] = {"root": target, "mtime": self.clock_ns}
+        self.saved_root = target
+        if name == self.nonzero_step:
+            return 1, None
+        if name == self.error_step:
+            return None, "simulated installer failure"
+        return 0, None
+
+    def read_registry_views(self) -> dict[str, dict[str, object]]:
+        empty = {
+            "uninstall_key_exists": False,
+            "install_location_raw": None,
+            "uninstall_string_raw": None,
+            "display_version": None,
+            "display_name": None,
+            "saved_location_key_exists": False,
+            "saved_location_raw": None,
+        }
+        if self.saved_root is None:
+            return {"view64": dict(empty), "view32": dict(empty)}
+        populated = {
+            "uninstall_key_exists": True,
+            "install_location_raw": f'"{self.saved_root}"',
+            "uninstall_string_raw": f'"{self.saved_root}\\uninstall.exe"',
+            "display_version": CONFIG["version"],
+            "display_name": "Alloto",
+            "saved_location_key_exists": True,
+            "saved_location_raw": self.saved_root,
+        }
+        return {"view64": populated, "view32": dict(empty)}
+
+    def snapshot_install_files(self, root: str) -> dict[str, object]:
+        state = self.installs.get(_key(root))
+        if state is None:
+            return {
+                "root": root,
+                "root_exists": False,
+                "app_exe_exists": False,
+                "app_exe_sha256": None,
+                "uninstaller_exists": False,
+                "uninstaller_sha256": None,
+                "uninstaller_modified_ns": None,
+            }
+        return {
+            "root": root,
+            "root_exists": True,
+            "app_exe_exists": True,
+            "app_exe_sha256": STAGED_SHA,
+            "uninstaller_exists": True,
+            "uninstaller_sha256": "4" * 64,
+            "uninstaller_modified_ns": state["mtime"],
+        }
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+
+    def now(self) -> float:
+        self.clock += 0.5
+        return self.clock
+
+
+class NativeTrialTests(unittest.TestCase):
+    def run_fake(self, backend: FakeBackend | None = None) -> tuple[dict, list[str], FakeBackend, Path]:
+        backend = backend or FakeBackend()
+        directory = tempfile.mkdtemp(prefix="alloto-native-test-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        observation, errors = trial.run_trial(
+            REPO_ROOT, "windows-x64", observation_path, backend
+        )
+        return observation, errors, backend, observation_path
+
+    def test_full_trial_observes_both_roots_and_passes_the_contract(self) -> None:
+        observation, errors, backend, observation_path = self.run_fake()
+        self.assertEqual(errors, [])
+        self.assertTrue(observation_path.is_file())
+        self.assertEqual(
+            [step["name"] for step in observation["steps"]],
+            list(contract.STEP_ORDER),
+        )
+        self.assertEqual(observation["steps"][0]["observed_install_root"], DEFAULT_ROOT)
+        self.assertEqual(observation["steps"][1]["observed_install_root"], DEFAULT_ROOT)
+        self.assertEqual(observation["steps"][2]["observed_install_root"], CUSTOM_ROOT)
+        self.assertEqual(observation["steps"][3]["observed_install_root"], CUSTOM_ROOT)
+        self.assertEqual(backend.run_calls[2][1], ["/S", "/NS", f"/D={CUSTOM_ROOT}"])
+        self.assertEqual(backend.run_calls[3][1], ["/S", "/NS"])
+        self.assertEqual(len(backend.sleeps), 2)
+        self.assertTrue(backend.sleeps[0] >= 1.0)
+        verdict_errors, _facts, _notes = contract.evaluate(observation, CONFIG)
+        self.assertEqual(verdict_errors, [])
+
+    def test_preconditions_refuse_before_creating_or_installing(self) -> None:
+        backend = FakeBackend(data_parent_exists=True)
+        backend.witness_bytes = None
+        directory = tempfile.mkdtemp(prefix="alloto-native-test-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        with self.assertRaises(trial.TrialRefused):
+            trial.run_trial(REPO_ROOT, "windows-x64", observation_path, backend)
+        self.assertEqual(backend.run_calls, [])
+        self.assertIsNone(backend.witness_bytes)
+        written = json.loads(observation_path.read_text(encoding="utf-8"))
+        self.assertIn("precondition failed", written["aborted"])
+        verdict_errors, _facts, _notes = contract.evaluate(written, CONFIG)
+        self.assertEqual(len(verdict_errors), 1)
+        self.assertIn("trial aborted", verdict_errors[0])
+
+    def test_existing_default_install_root_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(FakeBackend(default_root_exists=True))
+
+    def test_existing_registry_key_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(FakeBackend(saved_key_exists=True))
+
+    def test_custom_target_overlapping_data_root_refuses_before_write(self) -> None:
+        backend = FakeBackend(custom=DATA_ROOT + r"\Alloto")
+        directory = tempfile.mkdtemp(prefix="alloto-native-test-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        with self.assertRaises(trial.TrialRefused):
+            trial.run_trial(REPO_ROOT, "windows-x64", observation_path, backend)
+        self.assertEqual(backend.run_calls, [])
+        self.assertFalse(observation_path.exists())
+
+    def test_custom_target_containing_data_root_refuses(self) -> None:
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(FakeBackend(custom=KNOWN + r"\AllotoData"))
+
+    def test_nonzero_installer_exit_stops_and_is_rejected(self) -> None:
+        observation, errors, _backend, _path = self.run_fake(
+            FakeBackend(nonzero_step="default_overwrite")
+        )
+        self.assertTrue(errors)
+        self.assertEqual(
+            [step["name"] for step in observation["steps"]],
+            ["default_install", "default_overwrite"],
+        )
+        verdict_errors, _facts, _notes = contract.evaluate(observation, CONFIG)
+        self.assertTrue(verdict_errors)
+
+    def test_installer_error_stops_and_is_rejected(self) -> None:
+        observation, errors, _backend, _path = self.run_fake(
+            FakeBackend(error_step="custom_install")
+        )
+        self.assertTrue(errors)
+        self.assertEqual(
+            [step["name"] for step in observation["steps"]],
+            ["default_install", "default_overwrite", "custom_install"],
+        )
+        self.assertEqual(
+            observation["steps"][2]["error"], "simulated installer failure"
+        )
+
+    def test_witness_payload_is_explicitly_test_only(self) -> None:
+        payload = trial._witness_payload("0123456789abcdef0123456789abcdef")
+        document = json.loads(payload)
+        self.assertIs(document["synthetic"], True)
+        self.assertIn("never real user data", document["note"])
+        self.assertEqual(document["nonce"], "0123456789abcdef0123456789abcdef")
+
+    def test_sha256_file_matches_hashlib(self) -> None:
+        import hashlib
+
+        directory = tempfile.mkdtemp(prefix="alloto-native-hash-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        path = Path(directory) / "payload.bin"
+        path.write_bytes(b"alloto witness bytes")
+        self.assertEqual(trial.sha256_file(path), hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def test_choose_registry_root_requires_agreeing_views(self) -> None:
+        empty = {
+            "uninstall_key_exists": False,
+            "install_location_raw": None,
+            "uninstall_string_raw": None,
+            "display_version": None,
+            "display_name": None,
+            "saved_location_key_exists": False,
+            "saved_location_raw": None,
+        }
+        populated = dict(empty)
+        populated.update(
+            {
+                "uninstall_key_exists": True,
+                "install_location_raw": f'"{DEFAULT_ROOT}"',
+                "uninstall_string_raw": f'"{DEFAULT_ROOT}\\uninstall.exe"',
+                "display_version": CONFIG["version"],
+                "saved_location_key_exists": True,
+                "saved_location_raw": DEFAULT_ROOT,
+            }
+        )
+        root, view = trial.choose_registry_root({"view64": populated, "view32": empty})
+        self.assertEqual(root, DEFAULT_ROOT)
+        self.assertEqual(view, "view64")
+        other = dict(populated)
+        other["install_location_raw"] = f'"{CUSTOM_ROOT}"'
+        root, view = trial.choose_registry_root({"view64": populated, "view32": other})
+        self.assertIsNone(root)
+        self.assertIsNone(view)
+
+    def test_platform_guard_refuses_on_non_windows(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("this guard is for development hosts")
+        directory = tempfile.mkdtemp(prefix="alloto-native-guard-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        err = StringIO()
+        with redirect_stderr(err):
+            code = trial.main(
+                ["--target", "windows-x64", "--observation", str(observation_path)]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("native Windows", err.getvalue())
+        self.assertFalse(observation_path.exists())
+
+    def test_step_plan_never_auto_runs_the_app(self) -> None:
+        for name, args, _settle in trial.STEP_PLAN:
+            if args is not None:
+                self.assertNotIn("/R", args, name)
+
+    def test_static_contract_of_the_native_runner(self) -> None:
+        source = (NATIVE_DIR / "run_native_trial.py").read_text(encoding="utf-8")
+        self.assertIn("SHGetKnownFolderPath", source)
+        self.assertIn("FOLDERID_LOCAL_APPDATA", source)
+        self.assertNotRegex(source, r"(?i)\bLOCALAPPDATA\b\s*=")
+        self.assertIn('if os.name != "nt" or sys.platform != "win32"', source)
+
+
+class PackagingInputTests(unittest.TestCase):
+    def test_locate_inputs_from_a_fresh_attempt_and_cargo_registry(self) -> None:
+        directory = tempfile.mkdtemp(prefix="alloto-native-inputs-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        repo = Path(directory) / "repo"
+        (repo / "packaging" / "windows").mkdir(parents=True)
+        shutil.copyfile(REPO_ROOT / "Cargo.toml", repo / "Cargo.toml")
+        shutil.copyfile(
+            REPO_ROOT / "packaging" / "windows" / "Packager.toml",
+            repo / "packaging" / "windows" / "Packager.toml",
+        )
+        attempt = repo / "target" / "packager" / "windows-fake"
+        (attempt / "out").mkdir(parents=True)
+        (attempt / "bin").mkdir()
+        version = CONFIG["version"]
+        installer = attempt / "out" / f"alloto-desktop_{version}_x64-setup.exe"
+        installer.write_bytes(b"synthetic installer bytes")
+        staged = attempt / "bin" / "alloto-desktop.exe"
+        staged.write_bytes(b"synthetic staged binary")
+        cargo_home = Path(directory) / "cargo"
+        crate = cargo_home / "registry" / "cache" / "index" / "cargo-packager-0.11.8.crate"
+        crate.parent.mkdir(parents=True)
+        crate.write_bytes(b"synthetic crate")
+        template = (
+            cargo_home
+            / "registry"
+            / "src"
+            / "index"
+            / "cargo-packager-0.11.8"
+            / "src"
+            / "package"
+            / "nsis"
+            / "installer.nsi"
+        )
+        template.parent.mkdir(parents=True)
+        template.write_bytes(b"synthetic template")
+
+        backend = trial.WindowsBackend(cargo_home=cargo_home)
+        inputs = backend.packaging_inputs(repo, "windows-x64")
+        self.assertEqual(inputs["installer"]["name"], installer.name)
+        self.assertEqual(inputs["installer"]["bytes"], len(installer.read_bytes()))
+        self.assertEqual(
+            inputs["installer"]["staged_binary_sha256"], trial.sha256_file(staged)
+        )
+        self.assertEqual(inputs["crate_archive_sha256"], trial.sha256_file(crate))
+        self.assertEqual(inputs["template_sha256"], trial.sha256_file(template))
+
+    def test_missing_attempt_fails_closed(self) -> None:
+        directory = tempfile.mkdtemp(prefix="alloto-native-missing-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        repo = Path(directory) / "repo"
+        (repo / "packaging" / "windows").mkdir(parents=True)
+        shutil.copyfile(REPO_ROOT / "Cargo.toml", repo / "Cargo.toml")
+        shutil.copyfile(
+            REPO_ROOT / "packaging" / "windows" / "Packager.toml",
+            repo / "packaging" / "windows" / "Packager.toml",
+        )
+        backend = trial.WindowsBackend(cargo_home=Path(directory) / "cargo")
+        with self.assertRaises(trial.TrialRefused):
+            backend.packaging_inputs(repo, "windows-x64")
+
+
+if __name__ == "__main__":
+    unittest.main()

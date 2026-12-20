@@ -1,0 +1,136 @@
+# Windows 原生 NSIS 安装位置与 synthetic 见证试验（I 切片）
+
+本目录只做一件事：在**一次性托管的 Windows 主机**上，用仓库当前钉死的
+`cargo-packager 0.11.8` 产出的真实未签名 NSIS 安装包，实测 per-user 安装器的
+**默认**和**自定义**安装目录，并与
+`FOLDERID_LocalAppData\AllotoData\desktop` 这个私有数据根对照，确认二者互不包含；
+同时在数据根放一个合成 synthetic 见证文件，确认**普通覆盖安装不会删除或改写它**。
+
+这是对续单第 26 行 Windows 项的独立试验，不接管 #46/#49 的文件：
+
+- 不修改 `packaging/windows/Packager.toml`、`scripts/release/upgrade/README.md`、
+  `scripts/release/upgrade/check-install-layout.py`、`rehearse-replace.py` 或它们的测试；
+- 不修改 `.github/workflows/desktop-upgrade.yml` 或 `scripts/upgrade-tests/`；
+- 不修改 #17 的路径或运行时状态根；
+- 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。检测到已有
+  Alloto 安装目录、`AllotoData` 目录或 HKCU 安装键时，原生脚本在**任何写入之前拒绝**，
+  不碰真实用户数据。
+
+## 文件
+
+```text
+scripts/release/upgrade/windows-native/
+  layout_contract.py      纯 Python 契约与裁决：Windows 路径语义、期望安装根/数据根、
+                          钉死打包工具摘要、重叠拒绝、synthetic 见证与观测裁决（可在任意宿主跑）
+  run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
+                          读注册表和文件、写原始观测 JSON（从不启动应用）
+  tests/                  两者的离线回归和 workflow 静态契约
+.github/workflows/desktop-windows-native-install-layout.yml
+                          只能手动触发、仅 windows-2022、只读权限、无上传/发布
+```
+
+## 事实来源：钉死的 NSIS 模板
+
+证据不是文档转述，而是 `cargo-packager 0.11.8` 归档里的真实模板。哈希与 #46 记录一致：
+
+| 项目 | 值 |
+| --- | --- |
+| crates.io 归档 | `cargo-packager-0.11.8.crate`，sha256 `9aa0f5056c4191007702931dce47054c98fe78cbbebbaff8c7c39d5ebeed123d` |
+| 模板 | `src/package/nsis/installer.nsi`，sha256 `3ff5fde09ae24dfc031ab91f939b290f394e2c6d3549f2c43c37414716a47b7a` |
+| per-user 默认安装根 | 模板第 404–406 行：`StrCpy $INSTDIR "$LOCALAPPDATA\${PRODUCTNAME}"` |
+| 自定义安装位置 | 第 298–299 行始终插入 `MUI_PAGE_DIRECTORY`；静默模式用 `/D=` |
+| 复用上次位置 | 第 408 行 `Call RestorePreviousInstallLocation`，第 652–656 行读 `HKCU\Software\Alloto\Alloto` 默认值 |
+| 静默覆盖不跑目录页 | 目录/重装页都被 `SkipIfPassive` 等页回调包住；`/S` 下不显示页面，也不会先执行旧卸载器 |
+| 覆盖时重写卸载器 | 第 511 行 `WriteUninstaller "$INSTDIR\uninstall.exe"`；本试验用它的修改时间推进证明覆盖步骤真的执行 |
+| 应用启动 | 第 555–566 行：只有 GUI 完成页或静默 `/R` 会启动应用；本试验永不传 `/R` |
+| 递归删除用户数据 | 只在可选的 `appdata_paths` 块内（第 637–645 行）；仓库配置没有该键，本试验也不运行卸载器 |
+
+上游模板的 `$LOCALAPPDATA` 是 shell 已知文件夹，不是当前进程的环境变量。因此本试验：
+
+- 用 Win32 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 读**原生**路径；
+- 只把 `LOCALAPPDATA` 环境变量作为观测记录，**不用它推导任何期望值**；
+- 期望的默认安装根固定为 `<原生 FOLDERID_LocalAppData>\<productName>`；
+- 期望的数据根固定为 `<原生 FOLDERID_LocalAppData>\AllotoData\desktop`。
+
+`layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
+的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
+
+## 试验步骤（同一次全新 runner 内）
+
+1. 前置检查，全部必须为真，否则在写入前拒绝：
+   `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
+   不存在、HKCU 两个 Alloto 安装键都不存在。
+2. 显式创建 `<LocalAppData>\AllotoData\desktop` 和
+   `synthetic-witness.json`（含随机 nonce，内容明确标注
+   synthetic 测试数据），记录 SHA-256 与字节数。
+3. 静默默认安装：`setup.exe /S /NS`，观察真实选中的安装根（从
+   `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Alloto` 的
+   `InstallLocation`，并与 `HKCU\Software\Alloto\Alloto` 的默认值对照）。
+4. 普通覆盖：再次 `setup.exe /S /NS`（不带 `/D=`）。观察它恢复上一次默认位置；比较
+   卸载器修改时间确实推进；检查 synthetic 见证摘要不变。
+5. 自定义静默安装：`setup.exe /S /NS /D=<RUNNER_TEMP 下独立目录>`。`/D=` 必须最后且
+   路径不含空白；观察真实选中根等于自定义目录，且与数据根不重叠。
+6. 自定义安装后的普通覆盖：再次 `setup.exe /S /NS`（不带 `/D=`）。观察安装器从
+   `HKCU\Software\Alloto\Alloto` 恢复上一次**自定义**位置并覆盖它；卸载器修改时间推进；
+   synthetic 见证摘要不变。
+7. 写出原始观测 JSON；`layout_contract.py` 独立重算所有期望并给出 PASS/FAIL。
+
+注意：第 3 步装到默认目录后再用 `/D=` 装到自定义目录，是静默模式下的“另一个目录安装”；
+模板在静默模式不执行旧卸载器，所以早先的默认目录文件会留在 runner 上。这是本序列的
+已知行为，不表示自定义安装替换了默认安装；每一步只裁决**当次真实选中**的安装根与
+数据根的关系。
+
+## 绿了能说明什么 / 仍不能说明什么
+
+**一次托管运行的 PASS 只说明（且都来自该次真实观测）：**
+
+- 这台 Windows 上原生 `FOLDERID_LocalAppData` 的实际路径；
+- 默认 `/S /NS` 安装真的落在 `<原生 LocalAppData>\Alloto`；
+- 自定义 `/S /NS /D=...` 安装真的落在给定目录；
+- 两次不带 `/D=` 的普通覆盖都恢复了上一次位置（默认和自定义各一次）；
+- 数据根 `<原生 LocalAppData>\AllotoData\desktop` 与默认/自定义安装根都互不包含；
+- synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
+- 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
+  打包工具产出的真实载荷；
+- 使用的 cargo-packager 版本、crate 归档摘要、NSIS 模板摘要都精确匹配本目录的钉死值。
+
+**没有做、不能从绿结果推断：**
+
+- 没有启动打包后的应用。应用实际使用的运行时数据根、#17 采用后的路径、真实用户
+  配置/凭据都没有验证；这里的数据根是试验自己创建的合成目录。
+- 没有运行卸载器，因此卸载清理、`appdataPaths` 勾选删除、回退都没有验证。
+- 没有跨版本升级、更新器交接、重启确认或回滚；四次都是同一未签名版本的安装/覆盖。
+- 只覆盖 `windows-2022` x64；Windows 11 ARM64 原生安装仍待实机。
+- 没有签名、公证、上传、发布或生产请求；没有证明 SmartScreen/Gatekeeper 行为。
+- 没有修改 #46/#49/#17 的任何文件；本试验通过只读地复用现有打包入口和当前配置工作。
+
+## 本地/托管运行
+
+离线测试（任意宿主，不安装、不联网）：
+
+```sh
+python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
+python3 -B scripts/release/upgrade/windows-native/layout_contract.py --help
+```
+
+托管：手动触发 `desktop-windows-native-install-layout`。它只使用免费标准
+`windows-2022`，`contents: read`，无 secrets/environment/artifact 上传/发布；先跑离线
+测试和现有打包配置检查，再安装钉死 `cargo-packager`、运行现有
+`scripts/release/package-windows.ps1`，然后执行原生试验并独立裁决。所有证据只写 job
+summary 和 runner 临时目录。
+
+在一次性 Windows VM/测试账户里手动复现：
+
+```powershell
+cargo install cargo-packager --version '=0.11.8' --locked
+pwsh -NoProfile -File scripts/release/package-windows.ps1
+$obs = Join-Path $env:TEMP 'alloto-windows-native\observation.json'
+python -B scripts/release/upgrade/windows-native/run_native_trial.py `
+  --target windows-x64 --observation $obs
+python -B scripts/release/upgrade/windows-native/layout_contract.py `
+  --observation $obs
+```
+
+不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并可能创建开始菜单/桌面
+快捷方式；本试验用 `/NS` 避免静默模式下额外的快捷方式，但卸载键和保存位置仍会写。
+脚本会在发现已有 Alloto 安装/数据时拒绝，但这只是最后一道保护，不是隔离环境。

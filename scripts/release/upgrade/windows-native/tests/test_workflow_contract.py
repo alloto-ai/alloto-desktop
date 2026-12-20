@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Static contract tests for the separate manual Windows-native workflow."""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+TESTS_DIR = Path(__file__).resolve().parent
+NATIVE_DIR = TESTS_DIR.parent
+REPO_ROOT = NATIVE_DIR.parents[3]
+WORKFLOW = (
+    REPO_ROOT
+    / ".github"
+    / "workflows"
+    / "desktop-windows-native-install-layout.yml"
+)
+RUNNER = NATIVE_DIR / "run_native_trial.py"
+CONTRACT = NATIVE_DIR / "layout_contract.py"
+
+
+class WorkflowContractTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+
+    def test_manual_dispatch_only(self) -> None:
+        self.assertRegex(self.text, r"(?m)^on:\n  workflow_dispatch:\n")
+        for forbidden in ("pull_request:", "push:", "schedule:", "workflow_run:"):
+            self.assertNotIn(forbidden, self.text)
+
+    def test_read_only_standard_hosted_windows_runner(self) -> None:
+        self.assertIn("permissions:\n  contents: read", self.text)
+        self.assertIn("runs-on: ${{ matrix.os }}", self.text)
+        self.assertIn("os: windows-2022", self.text)
+        runner_lines = [
+            line.strip().removeprefix("- ")
+            for line in self.text.splitlines()
+            if line.strip().removeprefix("- ").startswith(("runs-on:", "os:"))
+        ]
+        self.assertEqual(sorted(runner_lines), ["os: windows-2022", "runs-on: ${{ matrix.os }}"])
+        for forbidden in ("self-hosted", "xlarge"):
+            self.assertNotIn(forbidden, " ".join(runner_lines))
+        self.assertIn("persist-credentials: false", self.text)
+
+    def test_no_secrets_environment_upload_or_publication(self) -> None:
+        for forbidden in (
+            "${{ secrets",
+            "actions/upload-artifact",
+            "environment:",
+            "gh release",
+            "r2 ",
+            "upload-artifact",
+        ):
+            self.assertNotIn(forbidden, self.text)
+
+    def test_actions_are_pinned_to_commit_shas(self) -> None:
+        for line in self.text.splitlines():
+            match = re.search(r"uses:\s+([^#\s]+)", line)
+            if match:
+                reference = match.group(1)
+                self.assertRegex(
+                    reference,
+                    r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{40}$",
+                    f"action is not pinned to a full commit SHA: {reference}",
+                )
+
+    def test_pins_and_runs_the_guarded_packaging_path(self) -> None:
+        self.assertIn(
+            "cargo install cargo-packager --version '=0.11.8' --locked", self.text
+        )
+        self.assertIn("pwsh -NoProfile -File scripts/release/package-windows.ps1", self.text)
+        self.assertIn("scripts/release/upgrade/windows-native/run_native_trial.py", self.text)
+        self.assertIn("scripts/release/upgrade/windows-native/layout_contract.py", self.text)
+        self.assertIn("windows-native/tests", self.text)
+
+    def test_never_sets_localappdata_or_reuses_other_slices(self) -> None:
+        self.assertNotRegex(self.text, r"(?i)\$env:LOCALAPPDATA\s*=")
+        self.assertNotRegex(self.text, r"(?i)\bLOCALAPPDATA\s*=")
+        self.assertNotIn("check-install-layout.py", self.text)
+        self.assertNotIn("rehearse-replace.py", self.text)
+        self.assertNotIn("desktop-upgrade.yml", self.text)
+        self.assertNotIn("scripts/upgrade-tests", self.text)
+
+    def test_evaluation_step_runs_even_if_the_trial_fails(self) -> None:
+        self.assertIn("name: Evaluate observed layout, pins and synthetic witness\n        id: verdict\n        if: always()", self.text)
+        self.assertIn("if ($LASTEXITCODE -ne 0)", self.text)
+
+    def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
+        runner = RUNNER.read_text(encoding="utf-8")
+        helper = CONTRACT.read_text(encoding="utf-8")
+        self.assertIn("SHGetKnownFolderPath", runner)
+        self.assertIn("FOLDERID_LocalAppData", helper)
+        self.assertIn('"/S", "/NS"', runner)
+        self.assertIn('f"/D={custom}"', runner)
+        self.assertNotIn('"/R"', runner)
+        self.assertIn("PINNED_CRATE_SHA256", helper)
+        self.assertIn("PINNED_NSIS_TEMPLATE_SHA256", helper)
+
+
+if __name__ == "__main__":
+    unittest.main()

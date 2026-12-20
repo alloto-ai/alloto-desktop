@@ -1,0 +1,196 @@
+# Manual, hosted-only Windows native install-layout validation (I slice trial).
+#
+# This workflow is deliberately separate from the release packaging prototype,
+# the installed macOS smokes, the V cross-version harness, and ci.yml. It exists
+# to observe, on a fresh disposable windows-2022 runner:
+#
+#   * the native FOLDERID_LocalAppData known folder (never an inherited
+#     LOCALAPPDATA environment variable used as the expected path),
+#   * the actual default per-user NSIS install root selected by the installer,
+#   * a custom per-user NSIS install root selected with a literal /D= argument,
+#   * a synthetic witness under
+#     <FOLDERID_LocalAppData>\AllotoData\desktop, checked before/after both
+#     installs and both normal overwrites,
+#   * the pinned cargo-packager 0.11.8 crate and NSIS template digests and the
+#     staged packaged binary digest, via the existing guarded
+#     scripts/release/package-windows.ps1 (unchanged).
+#
+# Guarantees enforced here:
+#   * workflow_dispatch only; no tag, push, pull_request, schedule, or
+#     workflow_run trigger and no dispatch-supplied ref/SHA/URL,
+#   * standard free hosted windows-2022 only; no xlarge/paid image and no
+#     self-hosted runner,
+#   * permissions: contents: read, no secrets, no environment, no write token,
+#   * no artifact upload, Release, R2/DNS/registry step, signing,
+#     notarization, publishing, or any network write beyond dependency/tool
+#     installation; evidence stays in the job summary,
+#   * the packaged app is never launched. The installer runs only silently
+#     (/S /NS); /R is never passed. No runtime Windows app, real profile,
+#     credential, production endpoint, or uninstaller run is exercised.
+#   * the harness refuses if any Alloto install/data registry key or directory
+#     already exists, and never sets LOCALAPPDATA to fake isolation.
+#
+# Not claimed even on a green run: the app's runtime data root (#17), uninstall
+# cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
+# integration, Windows 11 ARM64 native installation, or code signing.
+
+name: desktop-windows-native-install-layout
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The trial package is unsigned and disposable; skip DWARF.
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+
+concurrency:
+  group: desktop-windows-native-install-layout-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  windows-native-layout:
+    name: native install layout (${{ matrix.target }} on ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $text = Get-Content -LiteralPath rust-toolchain.toml -Raw
+          $match = [regex]::Match($text, '(?m)^\s*channel\s*=\s*"([^"]+)"')
+          if (-not $match.Success) {
+            throw "rust-toolchain.toml has no pinned channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "channel=$($match.Groups[1].Value)" -Encoding ascii
+
+      - name: Setup Rust (native rustup)
+        shell: pwsh
+        env:
+          RUST_TOOLCHAIN_CHANNEL: ${{ steps.rust-toolchain.outputs.channel }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $channel = $env:RUST_TOOLCHAIN_CHANNEL
+          if ([string]::IsNullOrWhiteSpace($channel)) {
+            throw "pinned Rust toolchain channel is empty"
+          }
+          rustup toolchain install $channel --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) {
+            throw "rustup toolchain install failed for $channel"
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "RUSTUP_TOOLCHAIN=$channel" -Encoding ascii
+          rustup run $channel rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "pinned Rust toolchain $channel is not usable"
+          }
+
+      - name: Cache Rust dependencies, not build outputs
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          cache-targets: false
+          shared-key: alloto-desktop-windows-native-layout
+          save-if: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline helper and contract tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "offline helper/contract tests failed"
+          }
+
+      - name: Static packaging config contract
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/check-packaging-config.py
+          if ($LASTEXITCODE -ne 0) {
+            throw "packaging config contract failed"
+          }
+
+      - name: Install pinned cargo-packager
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo install cargo-packager --version '=0.11.8' --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo install cargo-packager failed"
+          }
+
+      - name: Build the guarded Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          pwsh -NoProfile -File scripts/release/package-windows.ps1
+          if ($LASTEXITCODE -ne 0) {
+            throw "guarded Windows packaging failed"
+          }
+
+      - name: Run native default/custom install-layout trial
+        id: trial
+        shell: pwsh
+        env:
+          OBSERVATION: ${{ runner.temp }}\alloto-windows-native\observation.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/run_native_trial.py `
+            --target "${{ matrix.target }}" `
+            --observation "$env:OBSERVATION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "native install-layout trial did not complete"
+          }
+
+      - name: Evaluate observed layout, pins and synthetic witness
+        id: verdict
+        if: always()
+        shell: pwsh
+        env:
+          OBSERVATION: ${{ runner.temp }}\alloto-windows-native\observation.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/layout_contract.py `
+            --observation "$env:OBSERVATION" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
+          if ($LASTEXITCODE -ne 0) {
+            throw "native layout verdict failed"
+          }
+
+      - name: Record capability limits and non-claims
+        if: always()
+        shell: pwsh
+        env:
+          TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+          VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
+        run: |
+          $lines = @("", "### Windows native install-layout trial capability record", "")
+          if ($env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
+            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 facts, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
+            $lines += "Not claimed: app launch, runtime data-root adoption by the app or #17, uninstaller behavior, cross-version upgrade, updater integration, Windows 11 ARM64 native installation, signing, upload, or any real user data."
+          } else {
+            $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. Helper tests or packaging may still have passed, but they are not installed-layout evidence."
+          }
+          $lines += "This workflow is manual, runs only on a fresh hosted windows-2022 runner, uses no secrets, uploads nothing, and does not change the required merge gate."
+          $lines += ""
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
