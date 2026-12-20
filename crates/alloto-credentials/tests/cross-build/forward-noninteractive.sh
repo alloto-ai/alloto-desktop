@@ -39,7 +39,7 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
   exit 0
 fi
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 writer_dir="$root/crates/alloto-credentials/tests/cross-build/pinned-62b4cb2-writer"
 password="alloto-forward-synthetic-keychain"
 synthetic_key="alloto-forward-cross-build-test-key-not-a-real-secret"
@@ -70,15 +70,14 @@ old_writer_bin="${ALLOTO_CREDENTIAL_PINNED_WRITER_BIN:-}"
 
 if [[ -z "$new_bin" ]]; then
   new_bin="$(
-    cd "$root"
-    cargo build --locked -p alloto-credentials --features macos-test-helper \
+    cd "$root" && cargo build --locked -p alloto-credentials --features macos-test-helper \
       --example keychain_probe --message-format=json | artifact_path
   )"
 fi
 if [[ -z "$old_writer_bin" ]]; then
   old_writer_bin="$(
-    cd "$writer_dir"
-    CARGO_TARGET_DIR="$writer_dir/target" cargo build --locked --message-format=json | artifact_path
+    cd "$writer_dir" && CARGO_TARGET_DIR="$writer_dir/target" \
+      cargo build --locked --message-format=json | artifact_path
   )"
 fi
 if [[ -z "$new_bin" || -z "$old_writer_bin" ]]; then

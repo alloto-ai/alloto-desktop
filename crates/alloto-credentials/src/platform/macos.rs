@@ -26,7 +26,9 @@ use core_foundation::base::TCFType;
 use core_foundation_sys::base::OSStatus;
 use security_framework::base::Error as SecurityError;
 use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
-use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+use security_framework::os::macos::keychain::{
+    KeychainUserInteractionLock, SecKeychain, SecPreferencesDomain,
+};
 use security_framework::os::macos::keychain_item::SecKeychainItem;
 use security_framework_sys::base::{
     SecAccessRef, SecKeychainAttribute, SecKeychainAttributeList, SecKeychainItemRef,
@@ -110,7 +112,9 @@ fn keychain_path(keychain: &SecKeychain) -> Result<String, CredentialError> {
         .map_err(|_| CredentialError::Unavailable)
 }
 
-pub(crate) struct NativeBackend {
+pub(crate) struct NativeBackend<K = FileKeychain>(K);
+
+pub(crate) struct FileKeychain {
     keychain: SecKeychain,
     path: String,
 }
@@ -122,11 +126,13 @@ impl NativeBackend {
         let keychain =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(map_error)?;
         let path = keychain_path(&keychain)?;
-        let backend = Self { keychain, path };
-        backend.ensure_pinned_file()?;
-        Ok(backend)
+        let file = FileKeychain { keychain, path };
+        file.ensure_pinned_file()?;
+        Ok(Self(file))
     }
+}
 
+impl FileKeychain {
     fn search_options(&self) -> ItemSearchOptions {
         let mut options = ItemSearchOptions::new();
         options
@@ -257,8 +263,8 @@ impl NativeBackend {
     }
 }
 
-impl NativeBackend {
-    fn read_key(&self) -> Result<ReadOutcome, CredentialError> {
+impl Backend for FileKeychain {
+    fn read(&self) -> Result<ReadOutcome, CredentialError> {
         self.ensure_pinned_file()?;
         let mut options = self.search_options();
         options.load_data(true).limit(1_i64);
@@ -282,24 +288,6 @@ impl NativeBackend {
             Err(error) => Err(map_error(error)),
         }
     }
-}
-
-impl Backend for NativeBackend {
-    fn read(&self) -> Result<ReadOutcome, CredentialError> {
-        self.read_key()
-    }
-
-    fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
-        // The interaction flag is process-wide. If the caller already disabled
-        // it, run inside that policy and do not drop a new guard, because the
-        // safe wrapper's guard restores interaction to "allowed" on drop.
-        if !SecKeychain::user_interaction_allowed().map_err(map_error)? {
-            return self.read_key();
-        }
-        let _guard = SecKeychain::disable_user_interaction().map_err(map_error)?;
-        self.read_key()
-    }
-
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
         self.ensure_pinned_is_default()?;
         let mut item = match self.find_item()? {
@@ -348,6 +336,54 @@ impl Backend for NativeBackend {
     }
 }
 
+trait KeychainInteraction: Backend {
+    type Guard;
+
+    fn interaction_allowed(&self) -> Result<bool, CredentialError>;
+    fn disable_interaction(&self) -> Result<Self::Guard, CredentialError>;
+}
+
+impl KeychainInteraction for FileKeychain {
+    type Guard = KeychainUserInteractionLock;
+
+    fn interaction_allowed(&self) -> Result<bool, CredentialError> {
+        SecKeychain::user_interaction_allowed().map_err(map_error)
+    }
+
+    fn disable_interaction(&self) -> Result<Self::Guard, CredentialError> {
+        SecKeychain::disable_user_interaction().map_err(map_error)
+    }
+}
+
+impl<K: KeychainInteraction> Backend for NativeBackend<K> {
+    fn read(&self) -> Result<ReadOutcome, CredentialError> {
+        self.0.read()
+    }
+
+    fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+        // Do not install a new guard when the caller already disabled prompts:
+        // dropping it would restore interaction to "allowed".
+        let _guard = if self.0.interaction_allowed()? {
+            Some(self.0.disable_interaction()?)
+        } else {
+            None
+        };
+        self.read()
+    }
+
+    fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
+        self.0.store(key)
+    }
+
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+        self.0.remove()
+    }
+
+    fn status(&self) -> Result<CredentialStatus, CredentialError> {
+        self.0.status()
+    }
+}
+
 fn map_error(error: SecurityError) -> CredentialError {
     classify_status(error.code())
 }
@@ -374,6 +410,94 @@ fn classify_status(code: i32) -> CredentialError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{CredentialStore, NATIVE_GATE, NATIVE_GATE_HELD};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, Mutex, TryLockError};
+
+    #[derive(Clone)]
+    struct SyntheticKeychain {
+        interaction_allowed: Arc<AtomicBool>,
+        queries: Arc<Mutex<Vec<bool>>>,
+    }
+
+    struct RestoreInteraction(Arc<AtomicBool>);
+
+    impl Drop for RestoreInteraction {
+        fn drop(&mut self) {
+            assert!(
+                NATIVE_GATE_HELD.get(),
+                "the gate must cover policy restoration"
+            );
+            self.0.store(true, Relaxed);
+        }
+    }
+
+    impl KeychainInteraction for SyntheticKeychain {
+        type Guard = RestoreInteraction;
+
+        fn interaction_allowed(&self) -> Result<bool, CredentialError> {
+            Ok(self.interaction_allowed.load(Relaxed))
+        }
+
+        fn disable_interaction(&self) -> Result<Self::Guard, CredentialError> {
+            assert!(NATIVE_GATE_HELD.get(), "the gate must cover policy changes");
+            assert!(self.interaction_allowed.swap(false, Relaxed));
+            Ok(RestoreInteraction(Arc::clone(&self.interaction_allowed)))
+        }
+    }
+
+    impl Backend for SyntheticKeychain {
+        fn read(&self) -> Result<ReadOutcome, CredentialError> {
+            assert!(
+                NATIVE_GATE_HELD.get(),
+                "the query must own the process gate"
+            );
+            assert!(matches!(
+                NATIVE_GATE.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+            let allowed = self.interaction_allowed.load(Relaxed);
+            self.queries.lock().unwrap().push(allowed);
+            if allowed {
+                Ok(ReadOutcome::Missing)
+            } else {
+                Err(CredentialError::InteractionRequired)
+            }
+        }
+
+        fn store(&self, _: &ApiKey) -> Result<(), CredentialError> {
+            unreachable!("read-only fixture")
+        }
+
+        fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+            unreachable!("read-only fixture")
+        }
+    }
+
+    #[test]
+    fn noninteractive_query_suppresses_prompts_under_the_process_gate() {
+        let keychain = SyntheticKeychain {
+            interaction_allowed: Arc::new(AtomicBool::new(true)),
+            queries: Arc::new(Mutex::new(Vec::new())),
+        };
+        let background = CredentialStore::with_backend(NativeBackend(keychain.clone()));
+        let interactive = CredentialStore::with_backend(NativeBackend(keychain.clone()));
+
+        assert!(matches!(
+            background.read_noninteractive(),
+            Err(CredentialError::InteractionRequired)
+        ));
+        assert!(!NATIVE_GATE_HELD.get());
+        assert!(matches!(interactive.read(), Ok(ReadOutcome::Missing)));
+
+        keychain.interaction_allowed.store(false, Relaxed);
+        assert!(matches!(
+            background.read_noninteractive(),
+            Err(CredentialError::InteractionRequired)
+        ));
+        assert!(!keychain.interaction_allowed.load(Relaxed));
+        assert_eq!(*keychain.queries.lock().unwrap(), [false, true, false]);
+    }
 
     #[test]
     fn write_target_that_disappeared_is_unavailable() {
