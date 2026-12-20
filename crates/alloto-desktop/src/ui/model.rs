@@ -687,6 +687,11 @@ impl UiSession {
                         ));
                     }
                 }
+                if self.state.status.install_detection == super::contract::InstallDetection::Partial
+                {
+                    lines.push(copy.clients_partial_title().to_owned());
+                    lines.push(copy.clients_partial_guidance().to_owned());
+                }
                 lines.push(copy.selection_summary(
                     self.selected_target_count(),
                     self.installed_clients().len(),
