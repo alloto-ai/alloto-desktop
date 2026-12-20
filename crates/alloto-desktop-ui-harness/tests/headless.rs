@@ -23,7 +23,7 @@ use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
 use ui::copy::{Language, LanguageSetting};
-use ui::credentials::{KEY_MASK, KeyEntryStatus, SyntheticCredentials};
+use ui::credentials::{KEY_MASK, KeyEditError, KeyEntryStatus, SyntheticCredentials};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, Screen, UiSession};
 use ui::{AllotoApp, ErrorCode};
@@ -69,6 +69,25 @@ fn type_text(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, text: &str) 
     let handle: gpui::AnyWindowHandle = (*window).into();
     let mut visual = gpui::VisualTestContext::from_window(handle, cx);
     visual.simulate_input(text);
+}
+
+fn type_shifted(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, key: &str, text: &str) {
+    let keystroke = gpui::Keystroke {
+        modifiers: gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+        key: key.to_owned(),
+        key_char: Some(text.to_owned()),
+    };
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    visual.simulate_event(gpui::KeyUpEvent { keystroke });
 }
 
 #[cfg(target_os = "macos")]
@@ -1191,7 +1210,7 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
         .read_with(cx, |app, _| {
             assert_eq!(
                 app.session().key_entry_status(),
-                Some(&KeyEntryStatus::Loaded)
+                Some(&KeyEntryStatus::Saved)
             );
             assert_eq!(api.calls(), ["store"]);
             assert!(api.stored_matches("sk-test-1234"));
@@ -1202,6 +1221,97 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
                     .iter()
                     .any(|line| line.contains("sk-test-1234"))
             );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_accepts_shift_input_and_save_button_space_never_edits(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    type_text(cx, &window, "ab");
+    type_shifted(cx, &window, "c", "C");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().masked_key().as_deref(), Some(KEY_MASK));
+            assert!(app.session().key_entry_has_draft());
+        })
+        .expect("window update/read");
+
+    keystrokes(cx, &window, "tab");
+    let save = window
+        .read_with(cx, |app, _| app.focus_handle_for("btn-save-key"))
+        .expect("window update/read")
+        .expect("save control has a focus handle");
+    assert_eq!(focused(cx, &window), Some(save));
+    press(cx, &window, "space");
+    cx.background_executor.run_until_parked();
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saved)
+            );
+            assert!(
+                api.stored_matches("abC"),
+                "Shift input must be accepted and Space on Save must not edit"
+            );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("first-key")
+                .expect("first draft");
+            app.enter_saving_state_for_test(cx);
+            assert!(app.session().key_entry_is_saving());
+            assert!(!app.session().key_entry_accepts_edits());
+            assert_eq!(
+                app.session_mut().paste_key_text("other-key"),
+                Err(KeyEditError::Busy)
+            );
+            app.session_mut().backspace_key();
+            app.session_mut().clear_key_draft();
+            assert!(
+                app.session().key_entry_has_draft(),
+                "an in-flight save cannot clear the draft"
+            );
+            assert!(app.session_mut().begin_key_save().is_none());
+            cx.notify();
+        })
+        .expect("window update");
+
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Saving)
+            );
+            assert!(
+                app.session()
+                    .text_snapshot()
+                    .iter()
+                    .any(|line| line.contains("关闭窗口不会取消已经开始的写入"))
+            );
+            assert!(api.calls().is_empty(), "no synthetic store call was made");
         })
         .expect("window update/read");
 }
@@ -1276,6 +1386,49 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
             assert!(!snapshot.iter().any(|line| line.contains("line-two")));
         })
         .expect("window update/read");
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().clear_key_draft();
+            cx.notify();
+        })
+        .expect("window update");
+    let mut multi = gpui::ClipboardItem::new_string("first-entry".to_owned());
+    multi
+        .entries
+        .push(gpui::ClipboardEntry::String(gpui::ClipboardString::new(
+            "second-entry".to_owned(),
+        )));
+    cx.write_to_clipboard(multi);
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(
+                !app.session().key_entry_has_draft(),
+                "multi-entry clipboards must be rejected whole"
+            );
+            let snapshot = app.session().text_snapshot();
+            assert!(!snapshot.iter().any(|line| line.contains("first-entry")));
+            assert!(!snapshot.iter().any(|line| line.contains("second-entry")));
+        })
+        .expect("window update/read");
+
+    cx.write_to_clipboard(gpui::ClipboardItem {
+        entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+            Default::default(),
+        ))],
+    });
+    keystrokes(cx, &window, paste);
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(
+                !app.session().key_entry_has_draft(),
+                "a file clipboard must not become key text"
+            );
+        })
+        .expect("window update/read");
 }
 
 #[gpui::test]
@@ -1332,7 +1485,12 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
             assert!(
                 snapshot
                     .iter()
-                    .any(|line| line.contains("保存失败，未保存"))
+                    .any(|line| line.contains("保存失败，保存结果未确认"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
             );
             assert!(
                 !snapshot

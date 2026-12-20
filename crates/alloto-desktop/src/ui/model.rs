@@ -12,8 +12,8 @@ use super::contract::{
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
-    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK, KeyEntry,
-    KeyEntryStatus,
+    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
+    KeyEditError, KeyEntry, KeyEntryStatus,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -285,6 +285,14 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_pending)
     }
 
+    pub fn key_entry_accepts_edits(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::accepts_edits)
+    }
+
+    pub fn key_entry_is_saving(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
+    }
+
     pub fn key_entry_mask(&self) -> Option<&'static str> {
         self.key_entry.as_ref().and_then(KeyEntry::mask)
     }
@@ -301,10 +309,10 @@ impl UiSession {
         }
     }
 
-    pub fn paste_key_text(&mut self, text: &str) -> Result<(), alloto_credentials::KeyIssue> {
+    pub fn paste_key_text(&mut self, text: &str) -> Result<(), KeyEditError> {
         match &mut self.key_entry {
             Some(entry) => entry.paste_text(text),
-            None => Err(alloto_credentials::KeyIssue::Empty),
+            None => Err(KeyEditError::Invalid(alloto_credentials::KeyIssue::Empty)),
         }
     }
 
@@ -740,6 +748,7 @@ impl UiSession {
                     lines.push(copy.key_entry_status_text(
                         self.key_entry_status().unwrap_or(&KeyEntryStatus::Idle),
                         self.key_entry_has_draft(),
+                        self.key_entry_has_active(),
                         availability,
                     ));
                     if self.key_entry_mask().is_some() {

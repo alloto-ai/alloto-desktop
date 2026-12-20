@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding,
-    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, TimedTransformation,
-    Transformation, Window, WindowAppearance, actions, canvas, div, point, px, size, svg,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardEntry,
+    ClipboardItem, Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight,
+    KeyBinding, KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription,
+    TimedTransformation, Transformation, Window, WindowAppearance, actions, canvas, div, point, px,
+    size, svg,
 };
 
 use super::assets;
@@ -345,7 +346,13 @@ impl AllotoApp {
 
     /// Run one explicit credential request on the background executor and
     /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
-    /// requests, and a stale generation is ignored when it arrives.
+    /// requests, and a stale read result is ignored when it arrives.
+    ///
+    /// The background task is intentionally detached and never aborted when the
+    /// view or window closes. If the app exits before the task is first polled,
+    /// no write starts; once the store call has started, it is never cancelled
+    /// and can finish. Reopening the window and loading shows the actual stored
+    /// result. The UI never claims that closing cancelled a write.
     fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
         let task = cx.background_spawn(async move { job.execute().await });
         cx.spawn(async move |this, cx| {
@@ -373,12 +380,17 @@ impl AllotoApp {
     }
 
     /// Reading the clipboard only happens from this explicit action or the
-    /// explicit paste shortcut. Launch, render, and load never read it.
+    /// explicit paste shortcut. Launch, render, and load never read it. Only one
+    /// string entry is accepted; files, images, and multi-entry clipboards are
+    /// rejected instead of being concatenated.
     fn paste_key_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.session.key_entry_accepts_edits() {
+            return;
+        }
         if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
+            && let Some(text) = single_clipboard_text(&item)
         {
-            let _ = self.session.paste_key_text(&text);
+            let _ = self.session.paste_key_text(text);
         }
         cx.notify();
     }
@@ -386,20 +398,32 @@ impl AllotoApp {
     fn on_key_entry_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.session.key_entry_enabled() {
+        if !self.session.key_entry_enabled() || !self.session.key_entry_accepts_edits() {
             return;
         }
+        let Some(field) = self.focus_handles.borrow().get("key-input-field").cloned() else {
+            return;
+        };
+        if !field.is_focused(window) {
+            // Key events bubble from the nested Save/Load/Paste controls. Only
+            // the field itself may edit the secret, so Space on Save never
+            // appends a space.
+            return;
+        }
+
         let key = event.keystroke.key.as_str();
-        if event.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
             self.paste_key_from_clipboard(cx);
             return;
         }
-        // Copy, cut, reveal, and select-all are intentionally not implemented
-        // for the secret.
-        if event.keystroke.modifiers.modified() {
+        // Printable Shift input is allowed. Command/Control, Alt, and Function
+        // combinations are not; copy, cut, reveal, and select-all are
+        // intentionally unavailable for the secret.
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
             return;
         }
         match key {
@@ -425,6 +449,14 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
         self.start_key_save(cx);
+    }
+
+    /// Put the state machine into the real in-flight save state without calling
+    /// a backend. Used only to inspect the Saving UI deterministically.
+    #[cfg(test)]
+    pub fn enter_saving_state_for_test(&mut self, cx: &mut Context<Self>) {
+        let _ = self.session.begin_key_save();
+        cx.notify();
     }
 
     #[cfg(test)]
@@ -743,7 +775,9 @@ impl AllotoApp {
             .cloned()
             .unwrap_or(KeyEntryStatus::Idle);
         let key_pending = self.session.key_entry_is_pending();
+        let key_accepts_edits = self.session.key_entry_accepts_edits();
         let can_save = key_entry
+            && key_accepts_edits
             && self.session.key_entry_has_draft()
             && !key_pending
             && availability != CredentialAvailability::Unavailable;
@@ -759,6 +793,7 @@ impl AllotoApp {
             let text = copy.key_entry_status_text(
                 &key_status,
                 self.session.key_entry_has_draft(),
+                self.session.key_entry_has_active(),
                 availability,
             );
             match &key_status {
@@ -768,7 +803,7 @@ impl AllotoApp {
                     text,
                     theme.muted,
                 ),
-                KeyEntryStatus::Loaded => (
+                KeyEntryStatus::Loaded | KeyEntryStatus::Saved => (
                     theme.success,
                     Some(assets::ICON_CHECK_CIRCLE),
                     text,
@@ -1064,7 +1099,7 @@ impl AllotoApp {
                     .child(helper),
             );
 
-        if key_entry && self.session.key_entry_can_input() {
+        if key_entry && key_accepts_edits {
             let mut actions = div()
                 .flex()
                 .flex_wrap()
@@ -3230,6 +3265,13 @@ fn settings_row(
         )
         .when_some(trailing, |this, trailing| this.child(trailing))
         .into_any_element()
+}
+
+fn single_clipboard_text(item: &ClipboardItem) -> Option<&str> {
+    match item.entries() {
+        [ClipboardEntry::String(value)] => Some(value.text.as_str()),
+        _ => None,
+    }
 }
 
 fn switch(

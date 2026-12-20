@@ -1557,14 +1557,59 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     );
     assert!(api.stored_matches("stored-secret-old"));
     let failed = session.text_snapshot();
-    assert!(failed.iter().any(|line| line.contains("保存失败，未保存")));
+    assert!(
+        failed
+            .iter()
+            .any(|line| line.contains("保存失败，保存结果未确认"))
+    );
+    assert!(
+        failed
+            .iter()
+            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
+    );
     for plaintext in ["stored-secret-old", "replacement-secret"] {
         assert!(!failed.iter().any(|line| line.contains(plaintext)));
     }
 
     assert!(apply_save(&mut session, &api, "replacement-secret"));
-    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert!(api.stored_matches("replacement-secret"));
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("遮罩后的重试草稿已清除"))
+    );
+}
+
+#[test]
+fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = key_entry_session(api.clone());
+    session.paste_key_text("first-secret").expect("first draft");
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(apply_save(&mut session, &api, "first-secret"));
+
+    assert!(!session.key_entry_has_active());
+    assert!(session.key_entry_has_draft());
+    assert!(!api.stored_is_some());
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("已保留遮罩后的重试输入"))
+    );
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("本次会话没有已载入的旧 Key"))
+    );
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("原来保存或载入的 Key 仍在使用"))
+    );
+    assert!(!snapshot.iter().any(|line| line.contains("first-secret")));
 }
 
 #[test]
@@ -1588,6 +1633,7 @@ fn windows_session_only_key_is_not_saved_and_asks_for_reentry() {
             .iter()
             .any(|line| line.contains("重启后需要重新输入"))
     );
+    assert!(snapshot.iter().any(|line| line.contains("输入草稿已清除")));
     assert!(
         snapshot
             .iter()

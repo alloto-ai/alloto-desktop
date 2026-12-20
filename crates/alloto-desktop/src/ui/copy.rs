@@ -439,6 +439,7 @@ impl Copy {
         self,
         status: &KeyEntryStatus,
         has_draft: bool,
+        has_active: bool,
         availability: CredentialAvailability,
     ) -> String {
         match status {
@@ -468,14 +469,20 @@ impl Copy {
                 .to_owned(),
             KeyEntryStatus::Saving => self
                 .text(
-                    "正在保存到系统凭据。若系统提示允许访问，请先完成。",
-                    "Saving to the system credential. If the system asks you to allow access, complete that first.",
+                    "正在保存到系统凭据。若系统提示允许访问，请先完成；关闭窗口不会取消已经开始的写入，重新打开后可载入实际结果。",
+                    "Saving to the system credential. If the system asks you to allow access, complete that first. Closing the window does not cancel a write that already started; reopen and load to see the actual result.",
                 )
                 .to_owned(),
             KeyEntryStatus::Loaded => self
                 .text(
                     "已授权读取已保存的 Key，本次运行可以使用。",
                     "The saved key was read with authorization and is available for this run.",
+                )
+                .to_owned(),
+            KeyEntryStatus::Saved => self
+                .text(
+                    "已保存到系统凭据，遮罩后的重试草稿已清除。",
+                    "Saved to the system credential; the masked retry draft was cleared.",
                 )
                 .to_owned(),
             KeyEntryStatus::Missing => self
@@ -516,30 +523,38 @@ impl Copy {
                     .text("Key 太长。", "The key is too long.")
                     .to_owned(),
             },
-            KeyEntryStatus::Unsaved(error) => match error {
-                CredentialError::AccessDenied => self
-                    .text(
-                        "保存失败，未保存：系统拒绝访问，或提示未获批准。已保留遮罩后的重试输入，原来保存的 Key 仍在使用。",
-                        "Save failed and nothing was saved: the system refused access, or its prompt was not approved. The masked retry input is kept and the previously saved key is still in use.",
+            KeyEntryStatus::Unsaved(error) => {
+                let reason = match error {
+                    CredentialError::AccessDenied => self.text(
+                        "保存失败，保存结果未确认：系统拒绝访问，或提示未获批准。",
+                        "Save failed and the result is unconfirmed: the system refused access, or its prompt was not approved. ",
+                    ),
+                    CredentialError::InteractionRequired => self.text(
+                        "保存失败，保存结果未确认：系统凭据已锁定。",
+                        "Save failed and the result is unconfirmed: the system store is locked. ",
+                    ),
+                    _ => self.text(
+                        "保存失败，保存结果未确认。",
+                        "Save failed and the result is unconfirmed. ",
+                    ),
+                };
+                let consequence = if has_active {
+                    self.text(
+                        "已保留遮罩后的重试输入，原来保存或载入的 Key 仍在使用。",
+                        "The masked retry input is kept and the previously saved or loaded key is still in use.",
                     )
-                    .to_owned(),
-                CredentialError::InteractionRequired => self
-                    .text(
-                        "保存失败，未保存：系统凭据已锁定。已保留遮罩后的重试输入，原来保存的 Key 仍在使用；解锁后再保存。",
-                        "Save failed and nothing was saved: the system store is locked. The masked retry input is kept and the previously saved key is still in use; unlock it and save again.",
+                } else {
+                    self.text(
+                        "已保留遮罩后的重试输入；本次会话没有已载入的旧 Key。",
+                        "The masked retry input is kept; this session has no previously loaded key.",
                     )
-                    .to_owned(),
-                _ => self
-                    .text(
-                        "保存失败，未保存。已保留遮罩后的重试输入，原来保存的 Key 仍在使用。",
-                        "Save failed and nothing was saved. The masked retry input is kept and the previously saved key is still in use.",
-                    )
-                    .to_owned(),
-            },
+                };
+                format!("{reason}{consequence}")
+            }
             KeyEntryStatus::SessionOnly => self
                 .text(
-                    "仅在本次运行中使用；重启后需要重新输入，未写入任何持久存储。",
-                    "Available for this run only. After a restart you must re-enter it; nothing was persisted.",
+                    "已转为本次运行使用，输入草稿已清除；重启后需要重新输入，未写入任何持久存储。",
+                    "Moved into this run and the input draft was cleared; after a restart you must re-enter it, and nothing was persisted.",
                 )
                 .to_owned(),
             KeyEntryStatus::Failed(_) => self

@@ -21,7 +21,9 @@ use std::thread::ThreadId;
 
 use zeroize::Zeroize;
 
-use alloto_credentials::{ApiKey, CredentialError, CredentialStore, KeyIssue, MAX_SECRET_BYTES};
+#[cfg(target_os = "macos")]
+use alloto_credentials::CredentialStore;
+use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES};
 
 /// The fixed mask drawn for any non-empty key. Its length never reveals the
 /// secret's length or any of its characters.
@@ -49,6 +51,9 @@ pub enum KeyEntryStatus {
     Saving,
     /// The stored key was read and this build is authorized to use it.
     Loaded,
+    /// The explicit save finished, the stored value is active, and the draft was
+    /// cleared.
+    Saved,
     /// The fixed Alloto item does not exist.
     Missing,
     /// The native service refused access, or the user did not approve a prompt.
@@ -70,9 +75,19 @@ pub enum KeyEntryStatus {
     Failed(CredentialError),
 }
 
+/// Why an attempted edit did not change the draft. No secret is included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEditError {
+    /// The candidate was empty, too long, or contained a control character.
+    Invalid(KeyIssue),
+    /// A save is in flight. Writing must finish before the draft can change, so
+    /// the UI cannot create overlapping or stale write results.
+    Busy,
+}
+
 /// Blocking credential operations. Production calls one reused
-/// [`CredentialStore`]; tests inject an in-memory fake so no native store,
-/// clipboard, network, or user home is touched.
+/// [`alloto_credentials::CredentialStore`]; tests inject an in-memory fake so
+/// no native store, clipboard, network, or user home is touched.
 pub trait CredentialApi: Send + Sync {
     fn availability(&self) -> CredentialAvailability;
     fn read(&self) -> Result<Option<ApiKey>, CredentialError>;
@@ -81,23 +96,30 @@ pub trait CredentialApi: Send + Sync {
 
 /// Production credentials. Construction is cheap and does not touch the native
 /// store: macOS creates and keeps one store on the first explicit operation.
+/// Each target compiles only its own backend; Windows has no native store path
+/// at all in this build.
 pub fn platform_credentials() -> Arc<dyn CredentialApi> {
-    if cfg!(target_os = "windows") {
-        return Arc::new(SessionOnlyCredentials);
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(SessionOnlyCredentials)
     }
-    if cfg!(target_os = "macos") {
-        return Arc::new(NativeCredentials::default());
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(NativeCredentials::default())
     }
-    Arc::new(UnavailableCredentials)
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Arc::new(UnavailableCredentials)
+    }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct NativeCredentials {
     store: std::sync::OnceLock<Result<CredentialStore, CredentialError>>,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 impl NativeCredentials {
     fn store(&self) -> Result<&CredentialStore, CredentialError> {
         match self.store.get_or_init(CredentialStore::native) {
@@ -107,7 +129,7 @@ impl NativeCredentials {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 impl CredentialApi for NativeCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::Persistent
@@ -125,8 +147,10 @@ impl CredentialApi for NativeCredentials {
     }
 }
 
+#[cfg(target_os = "windows")]
 struct SessionOnlyCredentials;
 
+#[cfg(target_os = "windows")]
 impl CredentialApi for SessionOnlyCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::SessionOnly
@@ -141,8 +165,10 @@ impl CredentialApi for SessionOnlyCredentials {
     }
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 struct UnavailableCredentials;
 
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl CredentialApi for UnavailableCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::Unavailable
@@ -215,7 +241,7 @@ impl Drop for SecretBuffer {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pending {
+enum InFlight {
     Load(u64),
     Save(u64),
 }
@@ -230,7 +256,7 @@ pub struct KeyEntry {
     active: Option<ApiKey>,
     status: KeyEntryStatus,
     generation: u64,
-    pending: Option<Pending>,
+    in_flight: Option<InFlight>,
 }
 
 impl KeyEntry {
@@ -247,7 +273,7 @@ impl KeyEntry {
                 KeyEntryStatus::Idle
             },
             generation: 0,
-            pending: None,
+            in_flight: None,
         }
     }
 
@@ -263,6 +289,17 @@ impl KeyEntry {
         self.availability != CredentialAvailability::Unavailable
     }
 
+    /// Editing is allowed during a read so the read can be made stale, but not
+    /// during a write: a started store call must finish before the draft can
+    /// change or another write can overlap it.
+    pub fn accepts_edits(&self) -> bool {
+        self.can_accept_input() && !self.is_saving()
+    }
+
+    pub fn is_saving(&self) -> bool {
+        matches!(self.in_flight, Some(InFlight::Save(_)))
+    }
+
     pub fn has_draft(&self) -> bool {
         !self.draft.is_empty()
     }
@@ -272,7 +309,7 @@ impl KeyEntry {
     }
 
     pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
+        self.in_flight.is_some()
     }
 
     /// The only rendering of a non-empty draft or active secret.
@@ -281,7 +318,9 @@ impl KeyEntry {
     }
 
     fn edit_started(&mut self) {
-        if self.pending.take().is_some() {
+        if matches!(self.in_flight, Some(InFlight::Load(_))) {
+            // The read continues, but its result must not overwrite the draft
+            // the user has since edited.
             self.generation = self.generation.wrapping_add(1);
         }
         if !matches!(self.status, KeyEntryStatus::Unsaved(_)) {
@@ -289,14 +328,21 @@ impl KeyEntry {
         }
     }
 
-    fn reject(&mut self, issue: KeyIssue) -> Result<(), KeyIssue> {
-        self.status = KeyEntryStatus::Invalid(issue);
-        Err(issue)
+    fn busy(&self) -> Result<(), KeyEditError> {
+        Err(KeyEditError::Busy)
     }
 
-    pub fn append_text(&mut self, text: &str) -> Result<(), KeyIssue> {
+    fn reject(&mut self, issue: KeyIssue) -> Result<(), KeyEditError> {
+        self.status = KeyEntryStatus::Invalid(issue);
+        Err(KeyEditError::Invalid(issue))
+    }
+
+    pub fn append_text(&mut self, text: &str) -> Result<(), KeyEditError> {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
+        }
+        if self.is_saving() {
+            return self.busy();
         }
         if text.chars().any(char::is_control) {
             return self.reject(KeyIssue::ControlCharacter);
@@ -312,26 +358,34 @@ impl KeyEntry {
         Ok(())
     }
 
-    pub fn backspace(&mut self) {
-        if !self.can_accept_input() || self.draft.value.is_empty() {
-            return;
+    pub fn backspace(&mut self) -> bool {
+        if !self.accepts_edits() || self.draft.value.is_empty() {
+            return false;
         }
         self.edit_started();
         self.draft.pop();
+        true
     }
 
-    pub fn clear_draft(&mut self) {
+    pub fn clear_draft(&mut self) -> bool {
+        if !self.accepts_edits() {
+            return false;
+        }
         self.edit_started();
         self.draft.clear();
+        true
     }
 
     /// Replace the draft with one explicit plain-text paste.
     ///
     /// A multi-line or control-bearing paste is rejected as a whole, never
     /// partially appended. The rejected text is not retained anywhere.
-    pub fn paste_text(&mut self, text: &str) -> Result<(), KeyIssue> {
+    pub fn paste_text(&mut self, text: &str) -> Result<(), KeyEditError> {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
+        }
+        if self.is_saving() {
+            return self.busy();
         }
         if text.trim().is_empty() {
             return self.reject(KeyIssue::Empty);
@@ -349,12 +403,12 @@ impl KeyEntry {
     }
 
     pub fn begin_load(&mut self) -> Option<CredentialJob> {
-        if !self.can_accept_input() || self.pending.is_some() || self.has_draft() {
+        if !self.can_accept_input() || self.in_flight.is_some() || self.has_draft() {
             return None;
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.pending = Some(Pending::Load(generation));
+        self.in_flight = Some(InFlight::Load(generation));
         self.status = KeyEntryStatus::Loading;
         Some(CredentialJob::Load {
             generation,
@@ -363,7 +417,7 @@ impl KeyEntry {
     }
 
     pub fn begin_save(&mut self) -> Option<CredentialJob> {
-        if !self.can_accept_input() || self.pending.is_some() || !self.has_draft() {
+        if !self.accepts_edits() || self.in_flight.is_some() || !self.has_draft() {
             return None;
         }
 
@@ -389,7 +443,7 @@ impl KeyEntry {
 
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.pending = Some(Pending::Save(generation));
+        self.in_flight = Some(InFlight::Save(generation));
         self.status = KeyEntryStatus::Saving;
         Some(CredentialJob::Save {
             generation,
@@ -401,11 +455,16 @@ impl KeyEntry {
     pub fn apply(&mut self, outcome: CredentialOutcome) -> bool {
         match outcome {
             CredentialOutcome::Load { generation, result } => {
-                if self.pending != Some(Pending::Load(generation)) || self.generation != generation
-                {
+                if self.in_flight != Some(InFlight::Load(generation)) {
                     return false;
                 }
-                self.pending = None;
+                self.in_flight = None;
+                if self.generation != generation {
+                    // The read completed but its result is stale because the
+                    // user edited the draft. Do not overwrite the draft.
+                    self.status = KeyEntryStatus::Idle;
+                    return false;
+                }
                 match result {
                     Ok(Some(key)) => {
                         self.active = Some(key);
@@ -430,11 +489,12 @@ impl KeyEntry {
                 true
             }
             CredentialOutcome::Save { generation, result } => {
-                if self.pending != Some(Pending::Save(generation)) || self.generation != generation
-                {
+                if self.in_flight != Some(InFlight::Save(generation)) {
                     return false;
                 }
-                self.pending = None;
+                // A write cannot be cancelled from the UI. Once it started, its
+                // result is always applied, even if the window is closing.
+                self.in_flight = None;
                 match result {
                     Ok(()) => {
                         // Keep the same secret that was sent, without asking
@@ -445,7 +505,7 @@ impl KeyEntry {
                             Ok(key) => {
                                 self.draft.clear();
                                 self.active = Some(key);
-                                self.status = KeyEntryStatus::Loaded;
+                                self.status = KeyEntryStatus::Saved;
                             }
                             Err(error) => {
                                 self.status = KeyEntryStatus::Failed(error);
@@ -656,6 +716,17 @@ mod tests {
     }
 
     #[test]
+    fn platform_credentials_follow_the_compiled_target_policy() {
+        let api = platform_credentials();
+        #[cfg(target_os = "macos")]
+        assert_eq!(api.availability(), CredentialAvailability::Persistent);
+        #[cfg(target_os = "windows")]
+        assert_eq!(api.availability(), CredentialAvailability::SessionOnly);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert_eq!(api.availability(), CredentialAvailability::Unavailable);
+    }
+
+    #[test]
     fn startup_and_idle_do_not_touch_the_store() {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
         let entry = KeyEntry::new(api.clone());
@@ -783,7 +854,7 @@ mod tests {
             generation,
             result: api.store(&key("replacement-key")),
         }));
-        assert_eq!(entry.status(), &KeyEntryStatus::Loaded);
+        assert_eq!(entry.status(), &KeyEntryStatus::Saved);
         assert!(!entry.has_draft());
         assert!(api.stored_matches("replacement-key"));
     }
@@ -798,6 +869,42 @@ mod tests {
         assert!(entry.has_active());
         assert!(!entry.has_draft());
         assert!(api.calls().is_empty(), "session-only must not persist");
+    }
+
+    #[test]
+    fn a_started_save_blocks_edits_until_the_backend_result_returns() {
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let mut entry = KeyEntry::new(api.clone());
+        entry.paste_text("first-key").expect("paste");
+        let job = entry.begin_save().expect("save starts");
+        let CredentialJob::Save { generation, .. } = job else {
+            panic!("expected a save job");
+        };
+
+        assert!(entry.is_saving());
+        assert!(!entry.accepts_edits());
+        assert_eq!(entry.append_text("x"), Err(KeyEditError::Busy));
+        assert_eq!(entry.paste_text("other-key"), Err(KeyEditError::Busy));
+        assert!(!entry.backspace());
+        assert!(!entry.clear_draft());
+        assert!(entry.begin_save().is_none(), "no overlapping save");
+        assert!(entry.begin_load().is_none(), "read must wait for the write");
+        assert!(entry.has_draft());
+        assert!(
+            api.calls().is_empty(),
+            "the fake store is only called by the test's explicit result"
+        );
+
+        // The UI cannot cancel the write. Applying its result always updates
+        // the active key and clears the draft.
+        assert!(entry.apply(CredentialOutcome::Save {
+            generation,
+            result: Ok(()),
+        }));
+        assert_eq!(entry.status(), &KeyEntryStatus::Saved);
+        assert!(!entry.has_draft());
+        assert!(entry.has_active());
+        assert!(entry.accepts_edits());
     }
 
     #[test]
@@ -827,7 +934,7 @@ mod tests {
         let mut entry = KeyEntry::new(api);
         assert_eq!(
             entry.paste_text("line-one\nline-two"),
-            Err(KeyIssue::ControlCharacter)
+            Err(KeyEditError::Invalid(KeyIssue::ControlCharacter))
         );
         assert!(!entry.has_draft(), "a rejected paste must append nothing");
         assert_eq!(
@@ -840,7 +947,10 @@ mod tests {
         assert_eq!(entry.mask(), Some(KEY_MASK));
 
         let oversized = "a".repeat(MAX_SECRET_BYTES + 1);
-        assert_eq!(entry.paste_text(&oversized), Err(KeyIssue::TooLong));
+        assert_eq!(
+            entry.paste_text(&oversized),
+            Err(KeyEditError::Invalid(KeyIssue::TooLong))
+        );
         assert!(
             entry.has_draft(),
             "a rejected oversized paste must not clear the previous draft"
