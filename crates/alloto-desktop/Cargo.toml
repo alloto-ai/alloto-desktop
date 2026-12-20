@@ -18,3 +18,6 @@ gpui_platform.workspace = true
 # Used only by the CI screenshot validator; png is already in Cargo.lock as a
 # transitive dependency of GPUI.
 png = "0.18.1"
+# The setup CLI prints the same schema-v1 report envelopes as the setup core;
+# serde_json is already in the workspace lockfile through that crate.
+serde_json = "1"
