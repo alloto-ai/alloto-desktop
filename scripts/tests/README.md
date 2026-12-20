@@ -91,6 +91,57 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
+## Toolchain preflight — Round 4 A first slice
+
+Workflow: `.github/workflows/d1-toolchain-preflight.yml`
+Check: `toolchain-preflight`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref and 64-character SHA; the
+action checks out that exact SHA and a post-check binds `HEAD` to it. The job
+uses a read-only token. It does not use a candidate, `#17`, `sudo`, new
+accounts, rustup, a dependency closure, publish, deploy, or the inert `#31`
+gate.
+
+The script downloads the official pinned Rust channel manifest and
+`rust-1.100.1-<host>.tar.xz` archive, verifies their exact hashes, and
+independently checks the channel's version/commit and archive URL/hash plus the
+archive's components and `rustc`/`cargo` bytes. It extracts only the reviewed
+components and installs them with the archive's official `install.sh` into a
+private synthetic temp prefix; no rustup remote or self-update path is used.
+
+Before any installed file is opened, the verifier walks the physical Darwin
+temp ancestry and the installed prefix with no-follow directory handles. It
+rejects links and special files throughout the prefix, including in installer
+bookkeeping. It then checks the component list and hashes every file in the
+reviewed `rustc`, `cargo` and `rust-std` manifests against the verified archive.
+The `bin`, top-level `lib` files and host `bin`/`lib` inventories must match;
+missing, changed or unexpected relevant files fail closed. Release, commit
+and host probes run only after that tree proof.
+
+An empty `CARGO_HOME` and target are created and a fixed dependency-free example
+is compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
+profile that denies all networking and writes outside the temp tree. A real
+loopback listener first accepts an unsandboxed same-user control, then the same
+connection is denied through the profile with `EPERM`/`EACCES` only, and the
+same still-live listener accepts a second unsandboxed control afterwards. A
+timeout or connection refusal is not accepted as denial. The report records the
+runner, 64-character `GITHUB_SHA`, channel/archive hashes, component tree
+hashes, network checks, build/run exit codes and the example marker.
+Prerequisites fail closed. The script prints bounded JSON directly to the job
+log; neither the script nor the workflow writes a report file.
+
+This slice does not prove the full Alloto dependency closure, process-tree
+cleanup, cancellation, accounts or a candidate. Run only the benign synthetic
+tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_toolchain_preflight.py' -v
+actionlint .github/workflows/d1-toolchain-preflight.yml
+```
+
 ## Verification
 
 Run only the hosted scaffold's synthetic tests on a real host:
