@@ -469,8 +469,8 @@ impl Copy {
                 .to_owned(),
             KeyEntryStatus::Saving => self
                 .text(
-                    "正在保存到系统凭据。若系统提示允许访问，请先完成；关闭窗口不会取消已经开始的写入，重新打开后可载入实际结果。",
-                    "Saving to the system credential. If the system asks you to allow access, complete that first. Closing the window does not cancel a write that already started; reopen and load to see the actual result.",
+                    "正在保存到系统凭据。若系统提示允许访问，请先完成。关闭窗口后，已经开始的保存可能仍会完成；如果退出应用前未确认结果，则保存结果未知。",
+                    "Saving to the system credential. If the system asks you to allow access, complete that first. A save already underway may finish after closing the window. If the app exits before confirming the save, the result is unknown.",
                 )
                 .to_owned(),
             KeyEntryStatus::Loaded => self

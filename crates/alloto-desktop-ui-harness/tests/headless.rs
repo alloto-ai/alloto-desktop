@@ -1305,12 +1305,10 @@ async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &m
                 app.session().key_entry_status(),
                 Some(&KeyEntryStatus::Saving)
             );
-            assert!(
-                app.session()
-                    .text_snapshot()
-                    .iter()
-                    .any(|line| line.contains("关闭窗口不会取消已经开始的写入"))
-            );
+            assert!(app.session().text_snapshot().iter().any(|line| {
+                line.contains("关闭窗口后，已经开始的保存可能仍会完成")
+                    && line.contains("退出应用前未确认结果，则保存结果未知")
+            }));
             assert!(api.calls().is_empty(), "no synthetic store call was made");
         })
         .expect("window update/read");
@@ -1322,7 +1320,11 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
 ) {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let session = ordinary_key_session(api.clone());
-    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    let window = cx.add_window(|_, _| {
+        let mut app = AllotoApp::new(session);
+        app.set_key_clipboard_metadata_for_test(Some((1, &["public.utf8-plain-text"])));
+        app
+    });
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
         "clipboard-secret-key".to_owned(),
     ));
@@ -1386,49 +1388,47 @@ async fn ordinary_key_paste_is_explicit_single_line_and_never_snapshots_plaintex
             assert!(!snapshot.iter().any(|line| line.contains("line-two")));
         })
         .expect("window update/read");
+}
 
-    window
-        .update(cx, |app, _window, cx| {
-            app.session_mut().clear_key_draft();
-            cx.notify();
-        })
-        .expect("window update");
-    let mut multi = gpui::ClipboardItem::new_string("first-entry".to_owned());
-    multi
-        .entries
-        .push(gpui::ClipboardEntry::String(gpui::ClipboardString::new(
-            "second-entry".to_owned(),
-        )));
-    cx.write_to_clipboard(multi);
-    keystrokes(cx, &window, paste);
+#[gpui::test]
+async fn ordinary_key_paste_does_not_trust_a_lossy_clipboard_projection(cx: &mut TestAppContext) {
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let session = ordinary_key_session(api.clone());
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(
-                !app.session().key_entry_has_draft(),
-                "multi-entry clipboards must be rejected whole"
-            );
-            let snapshot = app.session().text_snapshot();
-            assert!(!snapshot.iter().any(|line| line.contains("first-entry")));
-            assert!(!snapshot.iter().any(|line| line.contains("second-entry")));
-        })
-        .expect("window update/read");
 
-    cx.write_to_clipboard(gpui::ClipboardItem {
-        entries: vec![gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
-            Default::default(),
-        ))],
-    });
-    keystrokes(cx, &window, paste);
-    draw(&window, cx);
-    window
-        .read_with(cx, |app, _| {
-            assert!(
-                !app.session().key_entry_has_draft(),
-                "a file clipboard must not become key text"
-            );
-        })
-        .expect("window update/read");
+    #[cfg(target_os = "macos")]
+    let paste = "cmd-v";
+    #[cfg(not(target_os = "macos"))]
+    let paste = "ctrl-v";
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+
+    // GPUI can produce the same single text entry for each unsafe native shape.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("projected-text".into()));
+    let unsafe_shapes: [Option<(usize, &[&str])>; 5] = [
+        None,
+        Some((0, &[])),
+        Some((2, &["public.utf8-plain-text"])),
+        Some((1, &["public.utf8-plain-text", "public.file-url"])),
+        Some((1, &["public.utf8-plain-text", "public.png"])),
+    ];
+    for metadata in unsafe_shapes {
+        window
+            .update(cx, |app, _, _| {
+                app.set_key_clipboard_metadata_for_test(metadata)
+            })
+            .expect("window update");
+        keystrokes(cx, &window, paste);
+        window
+            .read_with(cx, |app, _| {
+                assert!(
+                    !app.session().key_entry_has_draft(),
+                    "accepted {metadata:?}"
+                );
+                assert!(api.calls().is_empty());
+            })
+            .expect("window read");
+    }
 }
 
 #[gpui::test]

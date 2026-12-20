@@ -333,6 +333,9 @@ impl KeyEntry {
     }
 
     fn reject(&mut self, issue: KeyIssue) -> Result<(), KeyEditError> {
+        // The newer validation error supersedes a pending load, even when
+        // the rejected input did not change the draft.
+        self.edit_started();
         self.status = KeyEntryStatus::Invalid(issue);
         Err(KeyEditError::Invalid(issue))
     }
@@ -460,9 +463,7 @@ impl KeyEntry {
                 }
                 self.in_flight = None;
                 if self.generation != generation {
-                    // The read completed but its result is stale because the
-                    // user edited the draft. Do not overwrite the draft.
-                    self.status = KeyEntryStatus::Idle;
+                    // Release only the pending slot; preserve newer UI state.
                     return false;
                 }
                 match result {
@@ -492,8 +493,7 @@ impl KeyEntry {
                 if self.in_flight != Some(InFlight::Save(generation)) {
                     return false;
                 }
-                // A write cannot be cancelled from the UI. Once it started, its
-                // result is always applied, even if the window is closing.
+                // Do not invalidate a save result for this live session.
                 self.in_flight = None;
                 match result {
                     Ok(()) => {
@@ -926,6 +926,32 @@ mod tests {
         }));
         assert_eq!(entry.status(), &KeyEntryStatus::Idle);
         assert!(entry.mask().is_some());
+    }
+
+    #[test]
+    fn stale_load_only_releases_pending_slot_after_a_new_validation_error() {
+        for draft in [None, Some("legitimate-draft")] {
+            let mut entry = KeyEntry::new(Arc::new(SyntheticCredentials::persistent(None)));
+            let Some(CredentialJob::Load { generation, .. }) = entry.begin_load() else {
+                panic!("expected a load job");
+            };
+            if let Some(text) = draft {
+                entry.paste_text(text).expect("valid draft");
+            }
+            let issue = KeyIssue::ControlCharacter;
+            assert_eq!(
+                entry.paste_text("one\ntwo"),
+                Err(KeyEditError::Invalid(issue))
+            );
+            assert!(!entry.apply(CredentialOutcome::Load {
+                generation,
+                result: Ok(Some(key("stored-test-key"))),
+            }));
+            assert!(!entry.is_pending());
+            assert_eq!(entry.status(), &KeyEntryStatus::Invalid(issue));
+            assert_eq!(entry.has_draft(), draft.is_some());
+            assert!(!entry.has_active());
+        }
     }
 
     #[test]

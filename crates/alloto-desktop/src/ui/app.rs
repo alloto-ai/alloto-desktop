@@ -12,12 +12,12 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardEntry,
-    ClipboardItem, Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight,
-    KeyBinding, KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription,
-    TimedTransformation, Transformation, Window, WindowAppearance, actions, canvas, div, point, px,
-    size, svg,
+    Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
+    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding,
+    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, TimedTransformation,
+    Transformation, Window, WindowAppearance, actions, canvas, div, point, px, size, svg,
 };
+use zeroize::Zeroizing;
 
 use super::assets;
 use super::contract::{
@@ -35,6 +35,8 @@ const FIELD_RADIUS: f32 = 16.0;
 const BUTTON_RADIUS: f32 = 10.0;
 const LOGO_RADIUS: f32 = 9.0;
 const SEGMENT_RADIUS: f32 = 10.0;
+// Without native metadata there is no safe Key paste, but typing still works.
+const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos"));
 
 // Motion timings from the approved motion table. They are only ever applied to
 // opacity, offset and (for SVG) scale, and all use the same ease-out curve.
@@ -115,6 +117,8 @@ pub struct AllotoApp {
     rendered_result_scopes: RefCell<Vec<String>>,
     #[cfg(test)]
     appearance_notifications: Cell<usize>,
+    #[cfg(test)]
+    key_clipboard_metadata: Option<(usize, &'static [&'static str])>,
 }
 
 impl AllotoApp {
@@ -136,6 +140,8 @@ impl AllotoApp {
             rendered_result_scopes: RefCell::new(Vec::new()),
             #[cfg(test)]
             appearance_notifications: Cell::new(0),
+            #[cfg(test)]
+            key_clipboard_metadata: None,
         }
     }
 
@@ -348,11 +354,8 @@ impl AllotoApp {
     /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
     /// requests, and a stale read result is ignored when it arrives.
     ///
-    /// The background task is intentionally detached and never aborted when the
-    /// view or window closes. If the app exits before the task is first polled,
-    /// no write starts; once the store call has started, it is never cancelled
-    /// and can finish. Reopening the window and loading shows the actual stored
-    /// result. The UI never claims that closing cancelled a write.
+    /// The detached task may finish after the window closes. Process exit can
+    /// leave the save unconfirmed.
     fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
         let task = cx.background_spawn(async move { job.execute().await });
         cx.spawn(async move |this, cx| {
@@ -380,15 +383,38 @@ impl AllotoApp {
     }
 
     /// Reading the clipboard only happens from this explicit action or the
-    /// explicit paste shortcut. Launch, render, and load never read it. Only one
-    /// string entry is accepted; files, images, and multi-entry clipboards are
-    /// rejected instead of being concatenated.
+    /// explicit paste shortcut. GPUI's converted clipboard item is not proof
+    /// of what was on the native clipboard.
     fn paste_key_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        if !self.session.key_entry_accepts_edits() {
+        if !KEY_PASTE_SUPPORTED || !self.session.key_entry_accepts_edits() {
             return;
         }
-        if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = single_clipboard_text(&item)
+
+        #[cfg(all(not(test), target_os = "macos"))]
+        let bytes = read_macos_key_clipboard();
+        #[cfg(all(not(test), not(target_os = "macos")))]
+        let bytes: Option<Zeroizing<Vec<u8>>> = None;
+        #[cfg(test)]
+        let bytes = self.key_clipboard_metadata.and_then(|(count, formats)| {
+            read_single_plain_item(
+                count,
+                formats
+                    .iter()
+                    .map(|format| *format == "public.utf8-plain-text"),
+                || {
+                    let item = cx.read_from_clipboard()?;
+                    let [gpui::ClipboardEntry::String(value)]: [_; 1] =
+                        item.entries.try_into().ok()?
+                    else {
+                        return None;
+                    };
+                    Some(Zeroizing::new(value.text.into_bytes()))
+                },
+            )
+        });
+
+        if let Some(bytes) = bytes
+            && let Ok(text) = std::str::from_utf8(&bytes)
         {
             let _ = self.session.paste_key_text(text);
         }
@@ -460,8 +486,11 @@ impl AllotoApp {
     }
 
     #[cfg(test)]
-    pub fn paste_key_from_clipboard_for_test(&mut self, cx: &mut Context<Self>) {
-        self.paste_key_from_clipboard(cx);
+    pub fn set_key_clipboard_metadata_for_test(
+        &mut self,
+        metadata: Option<(usize, &'static [&'static str])>,
+    ) {
+        self.key_clipboard_metadata = metadata;
     }
 
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -1120,8 +1149,8 @@ impl AllotoApp {
                     }),
                 ));
             }
-            actions = actions
-                .child(link_button(
+            if KEY_PASTE_SUPPORTED {
+                actions = actions.child(link_button(
                     "btn-paste-key".to_owned(),
                     self.focus_for("btn-paste-key", cx),
                     self.focus_probe("btn-paste-key"),
@@ -1132,20 +1161,21 @@ impl AllotoApp {
                     cx.listener(|this, _: &ClickEvent, _, cx| {
                         this.paste_key_from_clipboard(cx);
                     }),
-                ))
-                .child(link_button(
-                    "btn-clear-key".to_owned(),
-                    self.focus_for("btn-clear-key", cx),
-                    self.focus_probe("btn-clear-key"),
-                    ButtonLabel::Clear.text(copy.language),
-                    None,
-                    theme.muted,
-                    theme,
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.session.clear_key_draft();
-                        cx.notify();
-                    }),
                 ));
+            }
+            actions = actions.child(link_button(
+                "btn-clear-key".to_owned(),
+                self.focus_for("btn-clear-key", cx),
+                self.focus_probe("btn-clear-key"),
+                ButtonLabel::Clear.text(copy.language),
+                None,
+                theme.muted,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.clear_key_draft();
+                    cx.notify();
+                }),
+            ));
             content = content.child(actions);
         }
 
@@ -3267,11 +3297,48 @@ fn settings_row(
         .into_any_element()
 }
 
-fn single_clipboard_text(item: &ClipboardItem) -> Option<&str> {
-    match item.entries() {
-        [ClipboardEntry::String(value)] => Some(value.text.as_str()),
-        _ => None,
+#[cfg(any(test, target_os = "macos"))]
+fn read_single_plain_item(
+    item_count: usize,
+    mut is_plain_text: impl Iterator<Item = bool>,
+    read: impl FnOnce() -> Option<Zeroizing<Vec<u8>>>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if item_count != 1 || is_plain_text.next() != Some(true) || is_plain_text.next().is_some() {
+        return None;
     }
+    read()
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn read_macos_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
+    use objc2::{class, msg_send, rc::Retained};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    // SAFETY: This is AppKit's class getter. Accept nil as unavailable rather
+    // than asserting that a general pasteboard exists.
+    let pasteboard: Option<Retained<NSPasteboard>> =
+        unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    let pasteboard = pasteboard?;
+    let revision = pasteboard.changeCount();
+    let items = pasteboard.pasteboardItems()?;
+    let item = items.firstObject()?;
+    // Inspect every advertised format (including legacy flavors); the gate
+    // requires exactly one native item, not one GPUI entry.
+    let types = pasteboard.types()?;
+    // SAFETY: AppKit exports this immutable NSString constant.
+    let text_type = unsafe { NSPasteboardTypeString };
+    read_single_plain_item(
+        items.len(),
+        types.iter().map(|kind| &*kind == text_type),
+        || {
+            if pasteboard.changeCount() != revision {
+                return None;
+            }
+            // Read the inspected item, not the pasteboard's aggregate text.
+            let data = item.dataForType(text_type)?;
+            (pasteboard.changeCount() == revision).then(|| Zeroizing::new(data.to_vec()))
+        },
+    )
 }
 
 fn switch(
