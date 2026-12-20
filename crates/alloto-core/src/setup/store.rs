@@ -218,7 +218,11 @@ impl FileRecord {
     }
 
     fn baseline_matches(&self) -> Result<bool, Issue> {
-        match (self.backup_path(), self.backup_identity_value(), self.before()) {
+        match (
+            self.backup_path(),
+            self.backup_identity_value(),
+            self.before(),
+        ) {
             (Some(path), Some(identity), Some(hash)) => {
                 fsops::verify_identity_and_hash(&path, identity, hash)
             }
@@ -406,15 +410,17 @@ impl Store {
             if auth.as_ref() == Some(&path) {
                 let undo = record.operation == "undo";
                 let rollback = file.rollback_identity_value();
-                let had_official = !undo && record.opaque.iter().any(|opaque| opaque.path() == path);
+                let had_official =
+                    !undo && record.opaque.iter().any(|opaque| opaque.path() == path);
                 let valid_after = if undo || record.phase == "staged" {
                     file.after_identity.is_none()
                 } else {
                     file.after_identity().is_some_and(|after| {
-                        file.stage_identity_value() == Some(fsops::ObjectIdentity {
-                            device: after.device,
-                            inode: after.inode,
-                        })
+                        file.stage_identity_value()
+                            == Some(fsops::ObjectIdentity {
+                                device: after.device,
+                                inode: after.inode,
+                            })
                     })
                 };
                 if !valid_after
@@ -668,7 +674,10 @@ impl Store {
     }
 
     pub fn finish_undo(&self, undo: &Record) -> Result<(), Issue> {
+        let credential = credential_path_for(undo);
+        verify_undo_terminal(undo, credential.as_deref())?;
         self.archive_record(undo)?;
+        verify_undo_terminal(undo, credential.as_deref())?;
         self.journal_commit(&undo.mutation_id, &undo.target_key)
     }
 
@@ -866,6 +875,7 @@ impl Store {
                 }
                 let context = resolve(&record)?;
                 self.validate_record(&context, &record)?;
+                let credential = super::adapters::credential_path(&context);
                 // An archived active record proves undo completed, even if a client
                 // subsequently changed a file before we could append the commit line.
                 if record.operation == "undo"
@@ -875,6 +885,9 @@ impl Store {
                     if record.phase != "written" {
                         return Err(recovery());
                     }
+                    // Re-prove the official credential; a later client edit to
+                    // the configuration itself is still preserved.
+                    verify_official_restored(&record)?;
                     sync_record_parents(&record)?;
                     fsops::sync_directory(&self.targets_dir())?;
                     fsops::sync_directory(&self.history_dir())?;
@@ -888,11 +901,13 @@ impl Store {
                     if !active.is_applied() || record.phase != "written" {
                         return Err(recovery());
                     }
+                    // A saved configure record is not trusted alone: re-prove
+                    // every final file and retained official auth.
+                    verify_configure_terminal(&active, credential.as_deref())?;
                     sync_record_parents(&record)?;
                     fsops::sync_directory(&self.targets_dir())?;
                     return Ok(true);
                 }
-                let credential = super::adapters::credential_path(&context);
                 self.try_finalize(&record, credential.as_deref())
             })();
             match outcome {
@@ -941,35 +956,23 @@ impl Store {
         for file in &record.files {
             all_after &= file_matches_after(record, file, credential)?;
         }
-        if all_after
-            && (record.operation == "undo"
-                || record.opaque.iter().all(|opaque| {
-                    opaque.identity().is_some_and(|expected| {
-                        matches!(
-                            fsops::identity_matches(&opaque.backup_path(), expected),
-                            Ok(true)
-                        )
-                    })
-                }))
-        {
-            for file in &record.files {
-                if file.existed && !file.baseline_matches()? {
-                    return Err(Issue::new(
-                        ErrorCode::RecoveryRequired,
-                        "The immutable baseline does not match its recorded identity and hash.",
-                    )
-                    .at_path(file.path.clone()));
-                }
-            }
+        if all_after {
+            // The client files are already at the terminal state. From here on
+            // any failure leaves the record pending: rolling back would
+            // discard committed bytes or a later user edit.
             sync_record_parents(record)?;
             if record.operation == "configure" {
+                verify_configure_terminal(record, credential)?;
                 let mut applied = record.clone();
                 applied.status = "applied".to_owned();
                 applied.phase = "applied".to_owned();
                 self.save_record(&applied)?;
+                verify_configure_terminal(&applied, credential)?;
             } else {
                 restore_official_auth(record)?;
+                verify_undo_terminal(record, credential)?;
                 self.archive_record(record)?;
+                verify_undo_terminal(record, credential)?;
             }
             return Ok(true);
         }
@@ -1066,6 +1069,103 @@ fn file_matches_after(
     Err(recovery())
 }
 
+fn credential_path_for(record: &Record) -> Option<PathBuf> {
+    record
+        .files
+        .iter()
+        .find(|file| file.credential)
+        .map(FileRecord::path)
+}
+
+/// Final proof before reporting configure success, or before saving an applied
+/// record during recovery. Every file must still match its recorded after
+/// state with its immutable baseline intact, and every official credential must
+/// still have its retained backup with the recorded identity.
+fn verify_configure_terminal(record: &Record, credential: Option<&Path>) -> Result<(), Issue> {
+    for file in &record.files {
+        if !file_matches_after(record, file, credential)? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The configured file does not match its recorded final state.",
+            )
+            .at_path(file.path.clone()));
+        }
+        if file.existed && !file.baseline_matches()? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The immutable baseline does not match its recorded identity and hash.",
+            )
+            .at_path(file.path.clone()));
+        }
+    }
+    for opaque in &record.opaque {
+        let identity = opaque.identity().ok_or_else(recovery)?;
+        if !fsops::identity_matches(&opaque.backup_path(), identity)? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The retained official credential is not present with its recorded identity.",
+            )
+            .at_path(opaque.backup.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// Re-prove a saved configure record's final files and retained official auth.
+/// Used by the executor after `save_record` and before it reports success.
+pub(crate) fn verify_applied_record(
+    record: &Record,
+    credential: Option<&Path>,
+) -> Result<(), Issue> {
+    verify_configure_terminal(record, credential)
+}
+
+/// Final proof before reporting undo success, or before archiving an undo
+/// record during recovery. Restored files and baselines must match, and the
+/// official credential must be back at its live name with the backup name gone
+/// (or the live name absent when the transaction had no original credential).
+fn verify_undo_terminal(record: &Record, credential: Option<&Path>) -> Result<(), Issue> {
+    for file in &record.files {
+        if !file_matches_after(record, file, credential)? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The restored file does not match its recorded final state.",
+            )
+            .at_path(file.path.clone()));
+        }
+        if file.existed && !file.baseline_matches()? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The immutable baseline does not match its recorded identity and hash.",
+            )
+            .at_path(file.path.clone()));
+        }
+    }
+    verify_official_restored(record)
+}
+
+/// The terminal official-credential state after an undo or a configure
+/// rollback. A recorded original must be present with its recorded identity and
+/// its backup name must be gone. With no recorded original, the live credential
+/// must be absent.
+fn verify_official_restored(record: &Record) -> Result<(), Issue> {
+    for opaque in &record.opaque {
+        let identity = opaque.identity().ok_or_else(recovery)?;
+        fsops::verify_opaque_restored(
+            &opaque.path(),
+            &opaque.backup_path(),
+            identity,
+            &opaque.parents,
+        )?;
+    }
+    if record.opaque.is_empty()
+        && let Some(file) = record.files.iter().find(|file| file.credential)
+    {
+        fsops::verify_opaque_absent(&file.path(), &file.parents)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn rollback_record(record: &Record, credential: Option<&Path>) -> Result<(), Issue> {
     let mut first_error = None;
     // A config conflict or I/O error must not strand an independently proven auth move.
@@ -1151,11 +1251,20 @@ fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, I
     if !fsops::verify_identity_and_hash(&forward, identity, hash)? {
         return Err(unknown_rollback(file));
     }
-    fsops::move_verified(&forward, &file.path(), identity, hash)?;
+    fsops::move_verified(&forward, &file.path(), identity, hash, &file.parents)?;
+    // Re-prove the restored name after the move; finding the expected sibling
+    // is not itself proof that the live path now names the same object.
+    if !fsops::verify_identity_and_hash(&file.path(), identity, hash)? {
+        return Err(unknown_rollback(file));
+    }
     Ok(true)
 }
 
-fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) -> Result<(), Issue> {
+fn rollback_file(
+    record: &Record,
+    file: &FileRecord,
+    credential: Option<&Path>,
+) -> Result<(), Issue> {
     fsops::verify_parent_chain(&file.parents)?;
     cleanup_stage(file)?;
     if is_credential_for(file, credential) {
@@ -1179,10 +1288,28 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
                 &file.path(),
                 &record.rollback_displaced_path(file),
                 after_identity,
+                &file.parents,
             )?;
         }
         if let Some(rollback_identity) = file.rollback_identity_value() {
             if fsops::identity_matches(&file.path(), rollback_identity)? {
+                let Some(backup) = file.rollback_backup_path() else {
+                    return Err(Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        "The credential rollback state has no backup name.",
+                    )
+                    .at_path(file.path.clone()));
+                };
+                if backup
+                    .try_exists()
+                    .map_err(|error| Issue::io(&backup, &error))?
+                {
+                    return Err(Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        "The credential rollback backup still exists after the restore.",
+                    )
+                    .at_path(backup.display().to_string()));
+                }
                 return Ok(());
             }
             if file.path().exists() {
@@ -1195,7 +1322,7 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
             let Some(backup) = file.rollback_backup_path() else {
                 return Err(Issue::code(ErrorCode::RecoveryRequired));
             };
-            fsops::restore_opaque(&file.path(), &backup, rollback_identity)?;
+            fsops::restore_opaque(&file.path(), &backup, rollback_identity, &file.parents)?;
         } else if !current_matches_after && file.path().exists() {
             let official = record
                 .opaque
@@ -1244,6 +1371,9 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
         ) {
             // The durable restore stage was already published.
             cleanup_restore_stage(file);
+            if !fsops::verify_identity_and_hash(&path, restore_identity, restore_hash)? {
+                return Err(unknown_rollback(file));
+            }
             return Ok(());
         }
         if matches!(
@@ -1255,6 +1385,10 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
             // The mutation never published its output; the pre-transaction
             // source is still in place.
             cleanup_restore_stage(file);
+            let identity = file.before_identity_value().ok_or_else(recovery)?;
+            if !fsops::verify_identity_and_hash(&path, identity, restore_hash)? {
+                return Err(unknown_rollback(file));
+            }
             return Ok(());
         }
     }
@@ -1266,6 +1400,7 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
                 &record.rollback_displaced_path(file),
                 source_identity,
                 source_hash,
+                &file.parents,
             )?;
             if restore_forward_sibling(record, file)? {
                 cleanup_restore_stage(file);
@@ -1300,6 +1435,11 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
 
     if !file.rollback_existed {
         cleanup_restore_stage(file);
+        // The source was moved to the reverse sibling; prove the live name is
+        // still absent before reporting the rollback complete.
+        if fsops::read_verified(&path)?.is_some() {
+            return Err(unknown_rollback(file));
+        }
         return Ok(());
     }
     let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
@@ -1322,12 +1462,19 @@ fn rollback_file(record: &Record, file: &FileRecord, credential: Option<&Path>) 
         .mode
         .unwrap_or(if file.private { 0o600 } else { 0o644 });
     let mut stage = fsops::open_stage(
-        &stage_path, restore_identity, &file.parents, file.private, mode,
+        &stage_path,
+        restore_identity,
+        &file.parents,
+        file.private,
+        mode,
     )?;
     // Keep the stage for the next recovery if publishing is interrupted.
     stage.disarm();
     fsops::fill_staged(&mut stage, &bytes)?;
     fsops::commit_staged(&stage, &path)?;
+    if !fsops::verify_identity_and_hash(&path, restore_identity, restore_hash)? {
+        return Err(unknown_rollback(file));
+    }
     Ok(())
 }
 
@@ -1341,7 +1488,6 @@ fn unknown_rollback(file: &FileRecord) -> Issue {
 
 pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
     for opaque in &record.opaque {
-        fsops::verify_parent_chain(&opaque.parents)?;
         let identity = opaque.identity().ok_or_else(recovery)?;
         let backup_exists = opaque
             .backup_path()
@@ -1353,10 +1499,22 @@ pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
             .map_err(|error| Issue::io(&opaque.path(), &error))?;
         match (backup_exists, target_exists) {
             (true, false) => {
-                fsops::restore_opaque(&opaque.path(), &opaque.backup_path(), identity)?;
+                fsops::restore_opaque(
+                    &opaque.path(),
+                    &opaque.backup_path(),
+                    identity,
+                    &opaque.parents,
+                )?;
             }
-            (false, true) if fsops::identity_matches(&opaque.path(), identity)? => {
-                fsops::sync_parent_chain(&opaque.parents)?;
+            (false, true) => {
+                // Re-proved by the pinned-parent terminal check below instead
+                // of trusting this path-only existence match.
+                fsops::verify_opaque_restored(
+                    &opaque.path(),
+                    &opaque.backup_path(),
+                    identity,
+                    &opaque.parents,
+                )?;
             }
             _ => {
                 return Err(Issue::new(
@@ -1367,7 +1525,7 @@ pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
             }
         }
     }
-    Ok(())
+    verify_official_restored(record)
 }
 
 #[derive(Default)]
@@ -1475,13 +1633,6 @@ mod tests {
             file.rollback_backup = Some(rollback.display().to_string());
             file.rollback_backup_identity =
                 Some(fsops::object_identity(&rollback).unwrap().to_json());
-            file.before_identity = Some(
-                fsops::ObjectIdentity {
-                    device: 15,
-                    inode: 16,
-                }
-                .to_json(),
-            );
             file.parents = fsops::capture_parent_chain(&path).unwrap();
             file.restore_stage_path = Some(
                 path.with_file_name(".alloto-restore-test")
@@ -1496,8 +1647,10 @@ mod tests {
                 .to_json(),
             );
             store.journal_begin(&undo).unwrap();
-            fs::create_dir(path.parent().unwrap()).unwrap();
             fs::write(&path, b"alloto config").unwrap();
+            // Capture the real inode the forward sibling will name. A fake
+            // identity here would make the completed undo unrecognizable.
+            undo.files[0].before_identity = Some(fsops::object_identity(&path).unwrap().to_json());
             fsops::preserve_owned(
                 &path,
                 &undo.displaced_path(&undo.files[0]),
@@ -1771,7 +1924,10 @@ mod validation_tests {
     fn record_rejects_inconsistent_status_and_phase() {
         let temp = test_tempdir();
         let context = test_context(
-            "claude-code", temp.path(), &temp.path().join("state"), Platform::MacOs,
+            "claude-code",
+            temp.path(),
+            &temp.path().join("state"),
+            Platform::MacOs,
         );
         let store = Store::for_context(&context);
         let path = super::super::adapters::potential_paths(&context)[0].clone();
@@ -1794,7 +1950,10 @@ mod validation_tests {
     fn configure_distinguishes_an_absent_baseline_from_an_existing_source() {
         let temp = test_tempdir();
         let context = test_context(
-            "claude-code", temp.path(), &temp.path().join("state"), Platform::MacOs,
+            "claude-code",
+            temp.path(),
+            &temp.path().join("state"),
+            Platform::MacOs,
         );
         let store = Store::for_context(&context);
         let path = super::super::adapters::potential_paths(&context)[0].clone();
@@ -1814,10 +1973,18 @@ mod validation_tests {
     #[test]
     fn finalizing_auth_with_missing_proof_is_recovery_only() {
         let path = Path::new("/synthetic-unopened/auth.json");
-        let record = Record { operation: "configure".into(), ..Default::default() };
-        let file = FileRecord { path: path.display().to_string(), ..Default::default() };
+        let record = Record {
+            operation: "configure".into(),
+            ..Default::default()
+        };
+        let file = FileRecord {
+            path: path.display().to_string(),
+            ..Default::default()
+        };
         assert_eq!(
-            file_matches_after(&record, &file, Some(path)).unwrap_err().code,
+            file_matches_after(&record, &file, Some(path))
+                .unwrap_err()
+                .code,
             ErrorCode::RecoveryRequired
         );
     }
@@ -2122,5 +2289,115 @@ mod validation_tests {
         assert_eq!(fs::read(&path).unwrap(), b"before");
         assert_eq!(fsops::object_identity(&path).unwrap(), restore_identity);
         assert_eq!(fs::read(&reverse).unwrap(), b"after");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_configure_is_reproved_before_success() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::set_permissions(home.join(".claude"), fs::Permissions::from_mode(0o700)).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let path = home.join(".claude/settings.json");
+        std::fs::write(&path, b"alloto").unwrap();
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".into(),
+            scope: "native".into(),
+            mutation_id: "m-applied".into(),
+            undo_of: None,
+            operation: "configure".into(),
+            status: "applied".into(),
+            phase: "applied".into(),
+            created_at: 0,
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: false,
+                after_hash: Some(hash_of(b"alloto")),
+                credential: false,
+                source_absent: true,
+                stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                parents: fsops::capture_parent_chain(&path).unwrap(),
+                ..Default::default()
+            }],
+            opaque: Vec::new(),
+        };
+        verify_applied_record(&record, None).unwrap();
+
+        // Finding a saved record is not proof; a later edit must be detected.
+        std::fs::write(&path, b"later user edit").unwrap();
+        assert_eq!(
+            verify_applied_record(&record, None).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn undo_terminal_auth_proof_requires_the_recorded_object_and_no_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::set_permissions(home.join(".codex"), fs::Permissions::from_mode(0o700)).unwrap();
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let live = super::super::adapters::credential_path(&context).unwrap();
+        std::fs::write(&live, b"official").unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = fsops::identity(&live).unwrap();
+        let chain = fsops::capture_parent_chain(&live).unwrap();
+        let backup = live.with_file_name(".alloto-opaque-test-auth.json");
+        let mut record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "codex".into(),
+            scope: "native".into(),
+            mutation_id: "m-undo-terminal".into(),
+            undo_of: Some("m-configure".into()),
+            operation: "undo".into(),
+            status: "pending".into(),
+            phase: "written".into(),
+            created_at: 0,
+            files: Vec::new(),
+            opaque: vec![OpaqueRecord {
+                path: live.display().to_string(),
+                backup: backup.display().to_string(),
+                identity: identity.to_json(),
+                restored: false,
+                parents: chain.clone(),
+            }],
+        };
+        verify_official_restored(&record).unwrap();
+
+        // A retained backup still present is not terminal.
+        std::fs::write(&backup, b"official").unwrap();
+        std::fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_official_restored(&record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        std::fs::remove_file(&backup).unwrap();
+
+        // With no recorded original, the live credential must be absent.
+        record.opaque.clear();
+        record.files.push(FileRecord {
+            path: live.display().to_string(),
+            credential: true,
+            parents: chain,
+            ..Default::default()
+        });
+        assert_eq!(
+            verify_official_restored(&record).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+        std::fs::remove_file(&live).unwrap();
+        verify_official_restored(&record).unwrap();
     }
 }

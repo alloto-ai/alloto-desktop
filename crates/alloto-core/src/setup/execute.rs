@@ -649,6 +649,14 @@ fn execute_plan_locked(
             applied.status = "applied".to_owned();
             applied.phase = "applied".to_owned();
             store.save_record(&applied)?;
+            // A saved record is not treated as success until the final files
+            // and retained official auth are re-proved. Any failure here leaves
+            // the record applied and the journal pending; it is never rolled
+            // back over committed bytes.
+            super::store::verify_applied_record(
+                &applied,
+                adapters::credential_path(context).as_deref(),
+            )?;
             for file in &applied.files {
                 if let (Some(path), Some(identity)) = (
                     file.restore_stage_path_path(),
@@ -688,12 +696,12 @@ fn commit_transaction(
         if existing_opaque.contains(&item.path()) {
             continue;
         }
-        fsops::verify_parent_chain(&item.parents)?;
         fsops::retain_opaque(
             &item.path(),
             &item.backup_path(),
             item.identity()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?,
+            &item.parents,
         )?;
     }
     for (index, write) in plan.writes.iter().enumerate() {
@@ -704,7 +712,12 @@ fn commit_transaction(
                 let Some(rollback_path) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::retain_opaque(&write.path, &rollback_path, rollback_identity)?;
+                fsops::retain_opaque(
+                    &write.path,
+                    &rollback_path,
+                    rollback_identity,
+                    &file.parents,
+                )?;
             }
             let staged_file = staged[index]
                 .as_ref()
@@ -724,6 +737,9 @@ fn commit_transaction(
             let staged_file = staged[index]
                 .as_ref()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+            if staged_file.parent_chain() != file.parents.as_slice() {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
             fsops::write_atomic_prepared(
                 &StagedWrite {
                     path: write.path.clone(),
@@ -772,7 +788,9 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                 Err(issue) => return Report::failed("undo", issue),
             };
             let mut rows = Vec::new();
+            let mut reported = std::collections::HashSet::new();
             for record in records {
+                reported.insert(record.target_key.clone());
                 if let Some(issue) = blocked.get(&record.target_key) {
                     rows.push(record_error_row(&record, issue.clone()));
                     continue;
@@ -799,6 +817,15 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                     continue;
                 }
                 rows.push(undo_record_locked(&record, &context, &store));
+            }
+            // Recovery-only failures belong to a pending journal entry with no
+            // active target record. They must still be reported instead of
+            // making `undo --all` look clean because nothing was configured.
+            for (target_key, issue) in blocked {
+                if reported.contains(&target_key) {
+                    continue;
+                }
+                rows.push(recovery_only_row(&target_key, issue));
             }
             Report::with_results("undo", rows)
         }
@@ -882,6 +909,21 @@ fn record_error_row(record: &Record, issue: Issue) -> Row {
     let client = ClientId::parse(&record.client_id)
         .unwrap_or_else(|_| ClientId::parse("claude-code").expect("registry id"));
     let scope = match record.scope.strip_prefix("wsl:") {
+        Some(distro) => Scope::Wsl {
+            distro: distro.to_owned(),
+        },
+        None => Scope::Native,
+    };
+    Row::new(&client, &scope, RowState::Error).with_error(issue)
+}
+
+/// A row for a recovery-only journal failure whose target has no active record.
+/// The key is the `client@scope` form used by `TargetContext::key`.
+fn recovery_only_row(target_key: &str, issue: Issue) -> Row {
+    let (client_id, scope) = target_key.split_once('@').unwrap_or((target_key, "native"));
+    let client = ClientId::parse(client_id)
+        .unwrap_or_else(|_| ClientId::parse("claude-code").expect("registry id"));
+    let scope = match scope.strip_prefix("wsl:") {
         Some(distro) => Scope::Wsl {
             distro: distro.to_owned(),
         },
@@ -1214,13 +1256,15 @@ fn commit_undo_transaction(
                 let Some(rollback) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::verify_parent_chain(&file.parents)?;
-                fsops::retain_opaque(&file.path(), &rollback, identity)?;
+                fsops::retain_opaque(&file.path(), &rollback, identity, &file.parents)?;
             }
             Restore::Bytes(bytes) => {
                 let Some(staged_file) = staged[index].as_ref() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
+                if staged_file.parent_chain() != file.parents.as_slice() {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                }
                 fsops::write_atomic_prepared(
                     &StagedWrite {
                         path: file.path(),
@@ -1244,6 +1288,7 @@ fn commit_undo_transaction(
                     &undo_record.displaced_path(file),
                     expected,
                     file.before_identity_value(),
+                    &file.parents,
                 )?;
             }
         }
@@ -2095,6 +2140,25 @@ mod tests {
             report.results[1].error.as_ref().map(|issue| issue.code),
             Some(ErrorCode::UnsupportedReplace)
         );
+    }
+
+    #[test]
+    fn recovery_only_failures_keep_their_client_and_scope() {
+        let row = recovery_only_row(
+            "codex@wsl:Ubuntu-22.04",
+            Issue::code(ErrorCode::RecoveryRequired),
+        );
+        assert_eq!(row.client_id, "codex");
+        assert_eq!(row.scope, "wsl:Ubuntu-22.04");
+        assert_eq!(row.state, RowState::Error);
+        assert_eq!(
+            row.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::RecoveryRequired)
+        );
+
+        // A malformed key still produces one redacted row rather than a panic.
+        let row = recovery_only_row("not-a-key", Issue::code(ErrorCode::RecoveryRequired));
+        assert_eq!(row.state, RowState::Error);
     }
 
     #[test]

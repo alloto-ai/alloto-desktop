@@ -751,7 +751,11 @@ pub fn fill_staged_identity_only(staged: &mut StagedFile, bytes: &[u8]) -> Resul
     fill_staged_with_proof(staged, bytes, true)
 }
 
-fn fill_staged_with_proof(staged: &mut StagedFile, bytes: &[u8], opaque: bool) -> Result<(), Issue> {
+fn fill_staged_with_proof(
+    staged: &mut StagedFile,
+    bytes: &[u8],
+    opaque: bool,
+) -> Result<(), Issue> {
     let metadata = staged
         .file
         .metadata()
@@ -991,7 +995,9 @@ struct PinnedParent {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PinnedParent {
     fn open_checked(chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
-        let last = chain.last().ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+        let last = chain
+            .last()
+            .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
         let parent = Self::open(Path::new(&last.path))?;
         if parent.chain != chain {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
@@ -1127,6 +1133,62 @@ impl PinnedParent {
         Ok(File::from(fd))
     }
 
+    /// Open an existing file for metadata and ACL inspection without reading
+    /// any bytes. The descriptor is relative to this pinned directory; on
+    /// macOS `O_EVTONLY` also avoids requiring read permission.
+    fn open_pinned_file(&self, name: &std::ffi::OsStr) -> std::io::Result<File> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        #[cfg(target_os = "linux")]
+        let flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+        let fd = unsafe { libc::openat(self.dir.as_raw_fd(), name.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Read a file relative to this pinned directory and retain the exact
+    /// descriptor whose identity and bytes were captured. A swapped path
+    /// component cannot redirect this read.
+    fn read_captured(&self, name: &std::ffi::OsStr) -> Result<Option<CapturedRead>, Issue> {
+        use rustix::fs::{Mode, OFlags};
+        let path = self.path.join(name);
+        let fd = match rustix::fs::openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(error) if error == rustix::io::Errno::NOENT => return Ok(None),
+            Err(error) => return Err(io_issue(&path, error)),
+        };
+        let mut file = File::from(fd);
+        let metadata = file.metadata().map_err(|error| Issue::io(&path, &error))?;
+        if !metadata.is_file() || super::paths::is_link(&metadata) || !single_link(&file, &metadata)
+        {
+            return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
+        }
+        let identity = identity_platform(&path, &metadata)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| Issue::io(&path, &error))?;
+        Ok(Some(CapturedRead {
+            file: Arc::new(file),
+            bytes,
+            identity: ObjectIdentity {
+                device: identity.device,
+                inode: identity.inode,
+            },
+        }))
+    }
+
     fn set_mode(&self, file: &File, mode: u32) -> std::io::Result<()> {
         use rustix::fs::Mode;
         rustix::fs::fchmod(file, Mode::from_bits_truncate(mode as u16))
@@ -1143,6 +1205,28 @@ impl PinnedParent {
                 Ok(Some(ObjectIdentity {
                     device: stat.st_dev as u64,
                     inode: stat.st_ino,
+                }))
+            }
+            Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
+            Err(error) => Err(io_issue(&self.path.join(name), error)),
+        }
+    }
+
+    /// Metadata-only identity of a file in this pinned directory. No bytes are
+    /// read; rename preserves the inode, size and modification time.
+    fn file_identity(&self, name: &std::ffi::OsStr) -> Result<Option<FileIdentity>, Issue> {
+        use rustix::fs::{AtFlags, FileType};
+        match rustix::fs::statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => {
+                if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                    return Err(Issue::code(ErrorCode::UnsafePath));
+                }
+                let modified = stat.st_mtime as i128 * 1_000_000_000 + stat.st_mtime_nsec as i128;
+                Ok(Some(FileIdentity {
+                    device: stat.st_dev as u64,
+                    inode: stat.st_ino,
+                    size: stat.st_size as u64,
+                    modified_nanos: u128::try_from(modified).unwrap_or(0),
                 }))
             }
             Err(error) if error == rustix::io::Errno::NOENT => Ok(None),
@@ -1199,6 +1283,10 @@ impl PinnedParent {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 impl PinnedParent {
+    fn open_checked(_chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
     fn sync(&self) -> Result<(), Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1234,6 +1322,14 @@ impl PinnedParent {
     }
 
     fn object_identity(&self, _name: &std::ffi::OsStr) -> Result<Option<ObjectIdentity>, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn file_identity(&self, _name: &std::ffi::OsStr) -> Result<Option<FileIdentity>, Issue> {
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+
+    fn read_captured(&self, _name: &std::ffi::OsStr) -> Result<Option<CapturedRead>, Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
 
@@ -1327,55 +1423,57 @@ pub fn ensure_retention_eligible(path: &Path) -> Result<(), Issue> {
     // Use one fixed, redacted refusal for every unsafe path, ownership, mode or
     // ACL rather than echoing a more specific diagnostic.
     check_path(path).map_err(|_| retention_refused(path))?;
-    let parent = path.parent().ok_or_else(|| retention_refused(path))?;
+    let parent_path = path.parent().ok_or_else(|| retention_refused(path))?;
+    let name = path.file_name().ok_or_else(|| retention_refused(path))?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let parent = PinnedParent::open(parent_path).map_err(|_| retention_refused(path))?;
+        verify_retention_eligible_in(&parent, name)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (parent_path, name);
+        Err(retention_refused(path))
+    }
+}
+
+/// The same retention proof, but through a parent descriptor the caller will
+/// keep using for the move. No path component is re-resolved between the
+/// eligibility check and the rename.
+fn verify_retention_eligible_in(
+    parent: &PinnedParent,
+    name: &std::ffi::OsStr,
+) -> Result<(), Issue> {
+    let path = parent.path().join(name);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::fd::AsRawFd;
 
-        let file = open_pinned(path, false).map_err(|_| retention_refused(path))?;
-        let directory = open_pinned(parent, true).map_err(|_| retention_refused(path))?;
-        let file_metadata = file.metadata().map_err(|_| retention_refused(path))?;
-        let directory_metadata = directory.metadata().map_err(|_| retention_refused(path))?;
+        let file = parent
+            .open_pinned_file(name)
+            .map_err(|_| retention_refused(&path))?;
+        let file_metadata = file.metadata().map_err(|_| retention_refused(&path))?;
+        let directory = rustix::fs::fstat(&parent.dir).map_err(|_| retention_refused(&path))?;
         let euid = unsafe { libc::geteuid() } as u32;
+        let directory_private = rustix::fs::FileType::from_raw_mode(directory.st_mode)
+            == rustix::fs::FileType::Directory
+            && directory.st_uid == euid
+            && directory.st_mode & 0o077 == 0;
         if !file_metadata.is_file()
-            || !directory_metadata.is_dir()
             || !private_metadata(&file_metadata, euid)
-            || !private_metadata(&directory_metadata, euid)
+            || !directory_private
             || !native_acl_is_clear(file.as_raw_fd())
-            || !native_acl_is_clear(directory.as_raw_fd())
+            || !native_acl_is_clear(parent.dir.as_raw_fd())
         {
-            return Err(retention_refused(path));
+            return Err(retention_refused(&path));
         }
         Ok(())
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = parent;
-        Err(retention_refused(path))
+        let _ = (parent, name);
+        Err(retention_refused(&path))
     }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn open_pinned(path: &Path, directory: bool) -> std::io::Result<File> {
-    use std::os::fd::FromRawFd;
-    use std::os::unix::ffi::OsStrExt;
-
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    #[cfg(target_os = "macos")]
-    // O_EVTONLY pins the inode for metadata/ACL inspection without requiring
-    // read permission and without reading any bytes.
-    let mut flags = libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    #[cfg(target_os = "linux")]
-    let mut flags = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
-    if directory {
-        flags |= libc::O_DIRECTORY;
-    }
-    let fd = unsafe { libc::open(name.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 #[cfg(target_os = "macos")]
@@ -1455,40 +1553,10 @@ fn verify_private_stage(path: &Path, file: &File, metadata: &fs::Metadata) -> Re
     Err(retention_refused(path))
 }
 
-/// Place staged bytes without overwriting a concurrent save at the live path.
-///
-/// `displaced` is the transaction's reserved sibling for the old file.
-/// `None` for the expected hash requires the target to remain absent.
-fn verify_retained_source(write: &StagedWrite, staged: &StagedFile) -> Result<(), Issue> {
-    let Some(source) = &write.source_file else {
-        return verify_source(write, &write.path);
-    };
-    let (identity, hash) = hash_descriptor(source, &write.path)?;
-    if Some(hash) != write.expected
-        || write
-            .expected_identity
-            .is_some_and(|expected| identity != expected)
-    {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The retained source descriptor identity or bytes changed; nothing was changed.",
-        )
-        .at_path(write.path.display().to_string()));
-    }
-    let name = write
-        .path
-        .file_name()
-        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    if staged.parent.object_identity(name)? != Some(identity) {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The source path no longer names the retained source object; nothing was changed.",
-        )
-        .at_path(write.path.display().to_string()));
-    }
-    Ok(())
-}
-
+/// Preflight for the test-only [`write_atomic`] helper. Production journaled
+/// writes re-check the retained descriptor through the pinned parent inside
+/// [`displace_verified`].
+#[cfg(test)]
 fn verify_source(write: &StagedWrite, path: &Path) -> Result<(), Issue> {
     match read_verified(path)? {
         Some((identity, hash))
@@ -1528,14 +1596,19 @@ pub fn write_atomic(write: &StagedWrite, displaced: &Path) -> Result<(), Issue> 
 
 /// Place an already journaled stage without overwriting a concurrent save at
 /// the live path. The captured source object identity, not only its hash, is
-/// checked before and after the displacement.
+/// checked before and after the displacement. Precheck, the no-clobber rename,
+/// the postcheck, any move back and every fsync all use the same pinned parent
+/// descriptor carried by the stage.
 pub fn write_atomic_prepared(
     write: &StagedWrite,
     staged: &StagedFile,
     displaced: &Path,
 ) -> Result<(), Issue> {
     let path = &write.path;
-    if staged.parent.path() != path.parent().unwrap_or_else(|| Path::new("")) {
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if staged.parent.path() != parent_path {
         return Err(discard_staged(
             staged,
             Issue::new(
@@ -1545,27 +1618,19 @@ pub fn write_atomic_prepared(
             .at_path(path.display().to_string()),
         ));
     }
-    if let Err(issue) = verify_retained_source(write, staged) {
-        return Err(discard_staged(staged, issue));
-    }
-    // Check before publishing so a refusal cannot leave a secret-bearing temp
-    // file in the client directory. Every displaced config is validated,
-    // whether or not Alloto's replacement bytes are marked private.
-    if write.expected.is_some()
-        && let Err(issue) = ensure_retention_eligible(path)
-    {
-        return Err(discard_staged(staged, issue));
-    }
-
+    // The pinned-parent precheck inside `displace_verified` compares the
+    // captured identity and bytes before the retention proof, the rename, the
+    // postcheck, any move back and the fsync. All of them use this same stage
+    // parent descriptor.
     let result = (|| {
         if let Some(expected) = write.expected {
             displace_verified(
+                &staged.parent,
                 path,
                 displaced,
                 expected,
                 write.expected_identity,
                 write.source_file.as_deref(),
-                Some(&staged.parent),
             )?;
         }
         // No-replace also protects a new file created after the displacement.
@@ -1584,35 +1649,76 @@ pub fn write_atomic_prepared(
 
 #[cfg(test)]
 pub fn preserve_owned(path: &Path, displaced: &Path, expected: ContentHash) -> Result<(), Issue> {
-    preserve_owned_verified(path, displaced, expected, None)
+    let chain = capture_parent_chain(path)?;
+    preserve_owned_verified(path, displaced, expected, None, &chain)
 }
 
 /// Move exactly the captured object to a sibling. The source identity and hash
-/// are read from one descriptor before the move, and the moved object is
-/// verified again after the no-replace rename.
+/// are read from one retained descriptor before the move; the no-clobber
+/// rename, postcheck, move back and fsync use one pinned parent descriptor.
 pub fn move_verified(
     from: &Path,
     to: &Path,
     expected_identity: ObjectIdentity,
     expected_hash: ContentHash,
+    chain: &[DirectoryIdentity],
 ) -> Result<(), Issue> {
-    let Some((_, identity, hash)) = read_verified_bytes(from)? else {
+    let parent_path = from
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if to.parent() != Some(parent_path) {
+        return Err(Issue::code(ErrorCode::UnsafePath).at_path(to.display().to_string()));
+    }
+    let parent = PinnedParent::open_checked(chain)?;
+    if parent.path() != parent_path {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    }
+    let from_name = from
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = to
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let Some(captured) = parent.read_captured(from_name)? else {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The file disappeared before it could be moved.",
         )
         .at_path(from.display().to_string()));
     };
-    if identity != expected_identity || hash != expected_hash {
+    let captured_hash = hash_bytes(&captured.bytes);
+    if captured.identity != expected_identity || captured_hash != expected_hash {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The file identity or bytes changed before the move; it was left in place.",
         )
         .at_path(from.display().to_string()));
     }
-    archive_noclobber(from, to)?;
-    if !verify_identity_and_hash(to, expected_identity, expected_hash)? {
-        let restored = archive_noclobber(to, from).is_ok();
+    if parent.object_identity(from_name)? != Some(expected_identity) {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The source path no longer names the captured object; it was left in place.",
+        )
+        .at_path(from.display().to_string()));
+    }
+    if parent.object_identity(to_name)?.is_some() {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The destination already exists; nothing was moved.",
+        )
+        .at_path(to.display().to_string()));
+    }
+    parent.rename_noclobber_to(from_name, &parent, to_name)?;
+    let (moved_identity, moved_hash) = hash_descriptor(&captured.file, to)?;
+    let name_matches = parent.object_identity(to_name)? == Some(expected_identity);
+    if moved_identity != expected_identity || moved_hash != expected_hash || !name_matches {
+        let restored = parent.object_identity(from_name)?.is_none()
+            && parent
+                .rename_noclobber_to(to_name, &parent, from_name)
+                .is_ok();
+        if restored {
+            let _ = parent.sync();
+        }
         return Err(if restored {
             Issue::new(
                 ErrorCode::Conflict,
@@ -1627,7 +1733,7 @@ pub fn move_verified(
             .at_path(to.display().to_string())
         });
     }
-    Ok(())
+    parent.sync()
 }
 
 pub fn preserve_owned_verified(
@@ -1635,45 +1741,66 @@ pub fn preserve_owned_verified(
     displaced: &Path,
     expected: ContentHash,
     expected_identity: Option<ObjectIdentity>,
+    chain: &[DirectoryIdentity],
 ) -> Result<(), Issue> {
-    let Some((identity, hash)) = read_verified(path)? else {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The file disappeared after Alloto wrote it; nothing was moved.",
-        )
-        .at_path(path.display().to_string()));
-    };
-    if hash != expected || expected_identity.is_some_and(|expected| identity != expected) {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "The file changed after Alloto wrote it; nothing was moved.",
-        )
-        .at_path(path.display().to_string()));
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if displaced.parent() != Some(parent_path) {
+        return Err(Issue::code(ErrorCode::UnsafePath).at_path(displaced.display().to_string()));
     }
-    ensure_retention_eligible(path)?;
-    displace_verified(path, displaced, expected, expected_identity, None, None)
+    let parent = PinnedParent::open_checked(chain)?;
+    if parent.path() != parent_path {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    }
+    displace_verified(&parent, path, displaced, expected, expected_identity, None)
 }
 
+/// Displace one file beside itself using a single pinned parent descriptor.
+/// The retained source descriptor (or one captured here) is read before and
+/// after the rename, so a competing save is never overwritten; a failed
+/// postcheck moves the same inode back through the same descriptor.
 fn displace_verified(
+    parent: &PinnedParent,
     path: &Path,
     displaced: &Path,
     expected: ContentHash,
     expected_identity: Option<ObjectIdentity>,
     source_file: Option<&File>,
-    parent: Option<&PinnedParent>,
 ) -> Result<(), Issue> {
-    let (captured_identity, captured_hash) = if let Some(file) = source_file {
-        hash_descriptor(file, path)?
-    } else {
-        let Some(captured) = read_verified(path)? else {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "The file disappeared after Alloto captured it; nothing was moved.",
-            )
-            .at_path(path.display().to_string()));
-        };
-        captured
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if parent.path() != parent_path || displaced.parent() != Some(parent_path) {
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "The displaced name is not beside its pinned source directory.",
+        )
+        .at_path(displaced.display().to_string()));
+    }
+    let from_name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = displaced
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+
+    let owned;
+    let captured_file: &File = match source_file {
+        Some(file) => file,
+        None => {
+            let Some(captured) = parent.read_captured(from_name)? else {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "The file disappeared after Alloto captured it; nothing was moved.",
+                )
+                .at_path(path.display().to_string()));
+            };
+            owned = captured;
+            owned.file.as_ref()
+        }
     };
+    let (captured_identity, captured_hash) = hash_descriptor(captured_file, path)?;
     if captured_hash != expected
         || expected_identity.is_some_and(|expected| captured_identity != expected)
     {
@@ -1685,42 +1812,34 @@ fn displace_verified(
         )
         .at_path(path.display().to_string()));
     }
-    if let Some(parent) = parent {
-        let name = path
-            .file_name()
-            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-        if parent.object_identity(name)? != Some(captured_identity) {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "The source path no longer names the retained source object; nothing was moved.",
-            )
-            .at_path(path.display().to_string()));
-        }
-    }
-    archive_noclobber(path, displaced)?;
-    let verified = if let Some(file) = source_file {
-        let (identity, hash) = hash_descriptor(file, displaced)?;
-        let displaced_parent = displaced
-            .parent()
-            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-        let displaced_name = displaced
-            .file_name()
-            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-        identity == captured_identity
-            && hash == captured_hash
-            && PinnedParent::open(displaced_parent)?.object_identity(displaced_name)?
-                == Some(captured_identity)
-    } else {
-        matches!(
-            read_verified(displaced),
-            Ok(Some((identity, hash)))
-                if identity == captured_identity && hash == captured_hash
+    if parent.object_identity(from_name)? != Some(captured_identity) {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The source path no longer names the retained source object; nothing was moved.",
         )
-    };
-    if !verified {
+        .at_path(path.display().to_string()));
+    }
+    verify_retention_eligible_in(parent, from_name)?;
+    if parent.object_identity(to_name)?.is_some() {
+        return Err(Issue::new(
+            ErrorCode::Conflict,
+            "The displaced name already exists; nothing was moved.",
+        )
+        .at_path(displaced.display().to_string()));
+    }
+    parent.rename_noclobber_to(from_name, parent, to_name)?;
+    let (moved_identity, moved_hash) = hash_descriptor(captured_file, displaced)?;
+    let name_matches = parent.object_identity(to_name)? == Some(captured_identity);
+    if moved_identity != captured_identity || moved_hash != captured_hash || !name_matches {
         // An external save landed after preflight. Put exactly those bytes
         // back when the name is still free; never overwrite anything.
-        let restored = archive_noclobber(displaced, path).is_ok();
+        let restored = parent.object_identity(from_name)?.is_none()
+            && parent
+                .rename_noclobber_to(to_name, parent, from_name)
+                .is_ok();
+        if restored {
+            let _ = parent.sync();
+        }
         return Err(if restored {
             Issue::new(
                 ErrorCode::Conflict,
@@ -1735,7 +1854,7 @@ fn displace_verified(
             .at_path(displaced.display().to_string())
         });
     }
-    Ok(())
+    parent.sync()
 }
 
 /// Only for internal state, under the global setup lock. Unlike client files,
@@ -1886,77 +2005,267 @@ pub(crate) fn ensure_private_dirs(path: &Path) -> Result<(), Issue> {
     }
 }
 
-/// Move an existing opaque credential file out of the way. The file is never
-/// opened, parsed, hashed, or copied. The backup name is unique and must not
-/// already exist; the move stays on the same filesystem.
-pub fn move_opaque(source: &Path, backup: &Path, expected: FileIdentity) -> Result<(), Issue> {
+/// Move a credential file to a retained sibling only when its file and
+/// directory are provably private. The retention proof and the move share the
+/// same pinned parent descriptor.
+pub fn retain_opaque(
+    source: &Path,
+    backup: &Path,
+    expected: FileIdentity,
+    chain: &[DirectoryIdentity],
+) -> Result<(), Issue> {
+    move_opaque_impl(
+        source,
+        backup,
+        expected,
+        true,
+        "The opaque credential backup already exists.",
+        chain,
+    )
+}
+
+/// Restore an opaque credential file without overwriting anything. The target
+/// must still be absent and the backup must still have the recorded identity.
+pub fn restore_opaque(
+    target: &Path,
+    backup: &Path,
+    expected: FileIdentity,
+    chain: &[DirectoryIdentity],
+) -> Result<(), Issue> {
+    move_opaque_impl(
+        backup,
+        target,
+        expected,
+        false,
+        "A new credential file exists; the old one was not restored.",
+        chain,
+    )
+    .map_err(|mut issue| {
+        issue.message = format!(
+            "The opaque credential file could not be restored safely: {}",
+            issue.message
+        );
+        issue
+    })
+}
+
+fn move_opaque_impl(
+    source: &Path,
+    backup: &Path,
+    expected: FileIdentity,
+    check_retention: bool,
+    destination_exists: &str,
+    chain: &[DirectoryIdentity],
+) -> Result<(), Issue> {
+    check_path(source)?;
     check_path(backup)?;
-    if !identity_matches(source, expected)? || source.parent() != backup.parent() {
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if backup.parent() != Some(parent_path) {
         return Err(Issue::new(
             ErrorCode::Conflict,
             "The opaque credential changed before the move.",
         )
         .at_path(source.display().to_string()));
     }
-    rename_noclobber(source, backup).map_err(|mut issue| {
-        issue.message = format!(
-            "The opaque credential file could not be moved safely: {}",
-            issue.message
-        );
-        issue
-    })?;
-    if !matches!(identity_matches(backup, expected), Ok(true)) {
-        // Put it back if the move changed identity; this should be
-        // impossible on the same filesystem, so fail closed without touching
-        // bytes.
-        let _ = rename_noclobber(backup, source);
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "The opaque credential file identity changed during the move.",
-        )
-        .at_path(source.display().to_string()));
+    let from_name = source
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let to_name = backup
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let parent = PinnedParent::open_checked(chain)?;
+        if parent.path() != parent_path {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        if check_retention {
+            verify_retention_eligible_in(&parent, from_name)?;
+        }
+        if parent.file_identity(from_name)? != Some(expected) {
+            return Err(Issue::new(
+                ErrorCode::Conflict,
+                "The opaque credential changed before the move.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        if parent.file_identity(to_name)?.is_some() {
+            return Err(Issue::new(ErrorCode::Conflict, destination_exists)
+                .at_path(backup.display().to_string()));
+        }
+        parent
+            .rename_noclobber_to(from_name, &parent, to_name)
+            .map_err(|mut issue| {
+                issue.message = format!(
+                    "The opaque credential file could not be moved safely: {}",
+                    issue.message
+                );
+                issue
+            })?;
+        if parent.file_identity(to_name)? != Some(expected) {
+            // Put it back only when the source name is still free; otherwise
+            // fail closed and leave both copies named.
+            let restored = parent.object_identity(from_name)?.is_none()
+                && parent
+                    .rename_noclobber_to(to_name, &parent, from_name)
+                    .is_ok();
+            if restored {
+                let _ = parent.sync();
+            }
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The opaque credential file identity changed during the move.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        parent.sync()
     }
-    if let Some(parent) = source.parent() {
-        sync_parent(parent)?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (from_name, to_name, destination_exists, chain);
+        if check_retention {
+            ensure_retention_eligible(source)?;
+        }
+        if !identity_matches(source, expected)? {
+            return Err(Issue::new(
+                ErrorCode::Conflict,
+                "The opaque credential changed before the move.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        rename_noclobber(source, backup).map_err(|mut issue| {
+            issue.message = format!(
+                "The opaque credential file could not be moved safely: {}",
+                issue.message
+            );
+            issue
+        })?;
+        if !matches!(identity_matches(backup, expected), Ok(true)) {
+            let _ = rename_noclobber(backup, source);
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The opaque credential file identity changed during the move.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        if let Some(parent) = source.parent() {
+            sync_parent(parent)?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Move a credential file to a retained sibling only when that sibling can be
-/// proven private. Restoring a previously retained file uses [`move_opaque`]
-/// directly: the retention decision was already made.
-pub fn retain_opaque(source: &Path, backup: &Path, expected: FileIdentity) -> Result<(), Issue> {
-    ensure_retention_eligible(source)?;
-    move_opaque(source, backup, expected)
+/// Terminal undo proof for one official credential: the live path names the
+/// recorded object and the retained backup name is gone. One pinned parent; no
+/// bytes are read.
+pub fn verify_opaque_restored(
+    source: &Path,
+    backup: &Path,
+    expected: FileIdentity,
+    chain: &[DirectoryIdentity],
+) -> Result<(), Issue> {
+    check_path(source)?;
+    check_path(backup)?;
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    if backup.parent() != Some(parent_path) {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let parent = PinnedParent::open_checked(chain)?;
+        if parent.path() != parent_path {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        let source_name = source
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let backup_name = backup
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        if parent.file_identity(source_name)? != Some(expected) {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The official credential is not present with its recorded identity.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        if parent.file_identity(backup_name)?.is_some() {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The official credential backup still exists after the restore.",
+            )
+            .at_path(backup.display().to_string()));
+        }
+        parent.sync()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = chain;
+        if !identity_matches(source, expected)? {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The official credential is not present with its recorded identity.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        if backup
+            .try_exists()
+            .map_err(|error| Issue::io(backup, &error))?
+        {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The official credential backup still exists after the restore.",
+            )
+            .at_path(backup.display().to_string()));
+        }
+        Ok(())
+    }
 }
 
-/// Restore an opaque credential file without overwriting anything. The target
-/// must still be absent and the backup must still have the recorded identity.
-pub fn restore_opaque(target: &Path, backup: &Path, expected: FileIdentity) -> Result<(), Issue> {
-    check_path(target)?;
-    if target.exists() {
-        return Err(Issue::new(
-            ErrorCode::Conflict,
-            "A new credential file exists; the old one was not restored.",
-        )
-        .at_path(target.display().to_string()));
+/// Terminal proof that a transaction with no original official credential left
+/// none at `source`. One pinned parent; no bytes are read.
+pub fn verify_opaque_absent(source: &Path, chain: &[DirectoryIdentity]) -> Result<(), Issue> {
+    check_path(source)?;
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let parent = PinnedParent::open_checked(chain)?;
+        if parent.path() != parent_path {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        let name = source
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        if parent.file_identity(name)?.is_some() {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "A credential file exists where there was no original.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        parent.sync()
     }
-    let current = identity(backup)?;
-    if current != expected {
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "The opaque credential backup no longer matches its recorded identity.",
-        )
-        .at_path(backup.display().to_string()));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = chain;
+        if source
+            .try_exists()
+            .map_err(|error| Issue::io(source, &error))?
+        {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "A credential file exists where there was no original.",
+            )
+            .at_path(source.display().to_string()));
+        }
+        Ok(())
     }
-    move_opaque(backup, target, expected).map_err(|mut issue| {
-        issue.message = format!(
-            "The opaque credential file could not be restored safely: {}",
-            issue.message
-        );
-        issue
-    })?;
-    Ok(())
 }
 
 pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
@@ -2001,6 +2310,7 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
 /// descriptors and the move is `renameat`-relative, so a swapped parent path
 /// cannot redirect it.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
     let from_parent = from
         .parent()
@@ -2555,12 +2865,173 @@ mod tests {
         std::fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         let identity = identity(&path).unwrap();
         let retained = dir.path().join(".alloto-opaque-test-auth.json");
+        let chain = capture_parent_chain(&path).unwrap();
 
-        let error = retain_opaque(&path, &retained, identity).unwrap_err();
+        let error = retain_opaque(&path, &retained, identity, &chain).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
         assert_eq!(error.message, RETENTION_UNPROVEN);
         assert!(path.exists());
         assert!(!retained.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_later_edit_between_capture_and_displacement_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let target = dir.path().join("settings.json");
+        std::fs::write(&target, b"before").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = object_identity(&target).unwrap();
+        let staged = stage_bytes(&target, b"alloto", true).unwrap();
+
+        // The editor saves to the same inode after the adapter captured it.
+        std::fs::write(&target, b"user edit").unwrap();
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(b"before")),
+            expected_identity: Some(identity),
+            source_file: None,
+        };
+        let displaced = dir.path().join(".alloto-displaced-test");
+        let error = write_atomic_prepared(&write, &staged, &displaced).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(std::fs::read(&target).unwrap(), b"user edit");
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn displacement_uses_the_recorded_parent_after_its_path_is_swapped() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        std::fs::create_dir(&live).unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = live.join("settings.json");
+        std::fs::write(&target, b"previous").unwrap();
+        std::fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected_identity = object_identity(&target).unwrap();
+        let staged = stage_bytes(&target, b"alloto", true).unwrap();
+
+        // Swap the directory name under the recorded path. The stage still
+        // names the original directory descriptor.
+        let moved = dir.path().join("client-moved");
+        std::fs::rename(&live, &moved).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy = live.join("settings.json");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        std::fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let write = StagedWrite {
+            path: target.clone(),
+            bytes: b"alloto".to_vec(),
+            private: true,
+            expected: Some(hash_bytes(b"previous")),
+            expected_identity: Some(expected_identity),
+            source_file: None,
+        };
+        let displaced = live.join(".alloto-displaced-test");
+        write_atomic_prepared(&write, &staged, &displaced).unwrap();
+
+        assert_eq!(
+            std::fs::read(moved.join("settings.json")).unwrap(),
+            b"alloto"
+        );
+        assert_eq!(
+            std::fs::read(moved.join(".alloto-displaced-test")).unwrap(),
+            b"previous"
+        );
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+        assert!(!live.join(".alloto-displaced-test").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opaque_move_refuses_a_swapped_recorded_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        std::fs::create_dir(&live).unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        let auth = live.join("auth.json");
+        std::fs::write(&auth, b"secret").unwrap();
+        std::fs::set_permissions(&auth, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = identity(&auth).unwrap();
+        let chain = capture_parent_chain(&auth).unwrap();
+
+        let moved = dir.path().join("client-moved");
+        std::fs::rename(&live, &moved).unwrap();
+        std::fs::create_dir(&live).unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        let decoy = live.join("auth.json");
+        std::fs::write(&decoy, b"decoy").unwrap();
+        std::fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let backup = live.join(".alloto-opaque-test-auth.json");
+        let error = retain_opaque(&decoy, &backup, expected, &chain).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert_eq!(std::fs::read(moved.join("auth.json")).unwrap(), b"secret");
+        assert!(!moved.join(".alloto-opaque-test-auth.json").exists());
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"decoy");
+        assert!(!backup.exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opaque_restore_moves_by_identity_without_reading_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let backup = dir.path().join(".alloto-opaque-test-auth.json");
+        std::fs::write(&backup, b"secret").unwrap();
+        std::fs::set_permissions(&backup, fs::Permissions::from_mode(0o000)).unwrap();
+        let expected = identity(&backup).unwrap();
+        let chain = capture_parent_chain(&backup).unwrap();
+        let target = dir.path().join("auth.json");
+
+        restore_opaque(&target, &backup, expected, &chain).unwrap();
+        assert_eq!(identity(&target).unwrap(), expected);
+        assert!(!backup.exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn opaque_terminal_proof_requires_live_identity_and_no_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("auth.json");
+        std::fs::write(&live, b"official").unwrap();
+        std::fs::set_permissions(&live, fs::Permissions::from_mode(0o600)).unwrap();
+        let expected = identity(&live).unwrap();
+        let chain = capture_parent_chain(&live).unwrap();
+        let backup = dir.path().join(".alloto-opaque-test-auth.json");
+
+        verify_opaque_restored(&live, &backup, expected, &chain).unwrap();
+        assert_eq!(
+            verify_opaque_absent(&live, &chain).unwrap_err().code,
+            ErrorCode::RecoveryRequired
+        );
+
+        std::fs::write(&backup, b"official").unwrap();
+        std::fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            verify_opaque_restored(&live, &backup, expected, &chain)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+
+        std::fs::remove_file(&live).unwrap();
+        verify_opaque_absent(&live, &chain).unwrap();
+        assert_eq!(
+            verify_opaque_restored(&live, &backup, expected, &chain)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
     }
 
     #[cfg(not(unix))]
