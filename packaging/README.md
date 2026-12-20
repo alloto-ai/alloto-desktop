@@ -170,18 +170,22 @@ summary 只写说明。
 写正式 workflow 前演练上面的第一版 D3 顺序。它只接受 `mode = "rehearsal"` 的计划，
 并检查：
 
-- 只接受 `v<稳定 SemVer>` 的 tag 触发；tag、运行版本、四个产物和 `latest.json`
-  的版本必须一致；
+- 只接受 `v<稳定 SemVer>` 的 tag 触发；SemVer 只允许 ASCII 数字，tag 必须精确等于
+  `v` 加运行版本，且四个产物和 `latest.json` 的版本也必须一致；
 - `environment: release` 的审批必须发生在任何上传之前；
-- 同一并发组必须串行（`cancel_in_progress = false`），上一次运行未结束不能开始下一次；
-- 四个平台产物（macOS arm64/x64、Windows x64/arm64）全部上传后才允许发布
-  `latest.json`，且之后不能再上传产物；
+- 同一并发组必须串行（`cancel_in_progress = false`）；活动运行期间到达的新 tag
+  只是排队，不取消当前运行，必须在当前运行结束后才开始。提前开始或启动已撤回
+  （yank）的排队 tag 都会被拒绝；
+- 每个平台目标必须记录一个独立的、以 `v<version>/` 开头的上传路径；四个平台产物
+  （macOS arm64/x64、Windows x64/arm64）全部上传后才允许发布 `latest.json`，清单
+  必须逐字重复这些路径，且发布后不能再上传产物；
 - 拒绝过期版本、乱序或重复的 `latest.json`、缺少产物或清单不完整；
 - 拒绝 `mode = "live"`、非 tag 触发，以及结束前没有完成或没有发布 `latest.json` 的运行。
 
 计划是只读 JSON：`mode` 为 `rehearsal`，`concurrency` 声明不取消的并发组，`events`
-按顺序列出 `run-start`、`approval`、四个 `artifact-upload`、`publish-latest` 和
-`run-complete`。
+按顺序列出 `run-start`、`approval`、四个带版本化 `path` 的 `artifact-upload`、
+`publish-latest` 和 `run-complete`；活动运行期间的新 tag 用 `tag-arrival` 排队，
+用 `tag-yank` 演练撤回。
 
 ```sh
 python3 scripts/release/rehearse-release.py --plan /path/to/rehearsal-plan.json

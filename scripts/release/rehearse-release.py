@@ -6,7 +6,10 @@ of release events and checks the order the first D3 release process must follow:
 
 * a tag-only run whose tag and release version agree;
 * approval in the release environment before any upload;
-* one release at a time (serialized, never cancelled);
+* one release at a time (serialized, never cancelled); a tag that arrives while a
+  run is active waits in the queue and starts only after the active run finishes;
+* one distinct versioned upload path per artifact target, repeated exactly by
+  ``latest.json``;
 * the four platform artifacts uploaded before ``latest.json``;
 * a final ``latest.json`` that lists the same four artifacts.
 
@@ -31,9 +34,17 @@ from typing import Any, Mapping
 
 TARGETS = ("macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64")
 TARGET_PARTS = tuple(tuple(target.split("-", 1)) for target in TARGETS)
-STABLE_VERSION = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-TAG_VERSION = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
-EVENT_KINDS = ("run-start", "approval", "artifact-upload", "publish-latest", "run-complete")
+STABLE_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+TAG_VERSION = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+EVENT_KINDS = (
+    "run-start",
+    "tag-arrival",
+    "tag-yank",
+    "approval",
+    "artifact-upload",
+    "publish-latest",
+    "run-complete",
+)
 
 
 class RehearsalError(ValueError):
@@ -57,14 +68,14 @@ def version_parts(value: Any, code: str, label: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in match.groups())
 
 
-def relative_artifact_path(value: Any, version: str) -> None:
-    if value is None:
-        return
+def relative_artifact_path(value: Any, version: str, code: str = "artifact_path") -> str:
     if not isinstance(value, str) or not value:
-        refuse("artifact_path", "artifact path must be a non-empty string when present")
+        refuse(code, "artifact path must be a non-empty string")
     prefix = f"v{version}/"
-    if value.startswith("/") or ".." in value.split("/") or not value.startswith(prefix):
-        refuse("artifact_path", f"artifact path must stay under {prefix}")
+    components = value.split("/")
+    if value.startswith("/") or ".." in components or "" in components or not value.startswith(prefix):
+        refuse(code, f"artifact path must be one non-empty versioned path under {prefix}")
+    return value
 
 
 def artifact_key(item: Any) -> str:
@@ -88,9 +99,7 @@ def read_concurrency(plan: Mapping[str, Any]) -> None:
         refuse("concurrency_invalid", "release runs must queue; cancel-in-progress must be false")
 
 
-def start_run(event: Mapping[str, Any], active: Any, published: tuple[int, int, int] | None) -> dict[str, Any]:
-    if active is not None:
-        refuse("release_overlap", "a release run started before the previous run completed")
+def validate_tag_run(event: Mapping[str, Any], published: tuple[int, int, int] | None) -> dict[str, Any]:
     if event.get("trigger") != "tag":
         refuse("trigger_not_tag", "the rehearsal only accepts a tag-triggered release run")
     tag = event.get("tag")
@@ -100,9 +109,9 @@ def start_run(event: Mapping[str, Any], active: Any, published: tuple[int, int, 
     if not tag_match:
         refuse("tag_invalid", f"the release tag must be v<stable-semver>, got {tag!r}")
     version = event.get("version")
+    if not isinstance(version, str) or tag[1:] != version:
+        refuse("version_mismatch", f"tag {tag!r} must be exactly v + the run version")
     parts = version_parts(version, "version_mismatch", "run version")
-    if tuple(int(part) for part in tag_match.groups()) != parts:
-        refuse("version_mismatch", f"tag {tag!r} does not match run version {version!r}")
     if published is not None and parts <= published:
         refuse("obsolete_release", f"release {version!r} is not newer than the last published version")
     run_id = event.get("run")
@@ -119,6 +128,77 @@ def start_run(event: Mapping[str, Any], active: Any, published: tuple[int, int, 
     }
 
 
+def start_run(
+    event: Mapping[str, Any],
+    active: dict[str, Any] | None,
+    published: tuple[int, int, int] | None,
+    queue: list[dict[str, Any]],
+    started_ids: set[str],
+    queued_ids: set[str],
+    yanked_ids: set[str],
+) -> dict[str, Any]:
+    if active is not None:
+        refuse("release_overlap", "a release run started before the previous run completed")
+    started = validate_tag_run(event, published)
+    if started["id"] in yanked_ids:
+        refuse("run_yanked", "a yanked queued tag cannot start")
+    if started["id"] in started_ids:
+        refuse("run_invalid", f"release run id {started['id']!r} is reused")
+    if queue:
+        head = queue[0]
+        if started["id"] != head["id"] or started["version"] != head["version"]:
+            refuse("queue_order", "the queued tag must start before any other tag")
+        queue.pop(0)
+        queued_ids.discard(started["id"])
+    started_ids.add(started["id"])
+    return started
+
+
+def queue_tag(
+    event: Mapping[str, Any],
+    active: dict[str, Any] | None,
+    published: tuple[int, int, int] | None,
+    queue: list[dict[str, Any]],
+    started_ids: set[str],
+    queued_ids: set[str],
+    yanked_ids: set[str],
+) -> None:
+    if active is None:
+        refuse("queue_inactive", "a tag can queue only while another release run is active")
+    queued = validate_tag_run(event, published)
+    if queued["parts"] <= active["parts"]:
+        refuse("obsolete_release", "queued tag is not newer than the active release")
+    if queued["id"] in yanked_ids:
+        refuse("run_yanked", "a yanked queued tag cannot queue again")
+    if queued["id"] in started_ids or queued["id"] in queued_ids:
+        refuse("run_invalid", f"release run id {queued['id']!r} is reused")
+    if queue and queued["parts"] <= queue[-1]["parts"]:
+        refuse("queue_order", "queued tags must be in ascending version order")
+    queue.append(queued)
+    queued_ids.add(queued["id"])
+
+
+def yank_tag(
+    event: Mapping[str, Any],
+    active: dict[str, Any] | None,
+    queue: list[dict[str, Any]],
+    queued_ids: set[str],
+    yanked_ids: set[str],
+) -> None:
+    run_id = event.get("run")
+    if not isinstance(run_id, str) or not run_id:
+        refuse("run_invalid", "each yanked tag needs a non-empty run id")
+    if active is not None and run_id == active["id"]:
+        refuse("yank_active", "the active release run cannot be yanked without cancellation")
+    for index, queued in enumerate(queue):
+        if queued["id"] == run_id:
+            queue.pop(index)
+            queued_ids.discard(run_id)
+            yanked_ids.add(run_id)
+            return
+    refuse("yank_unknown", f"queued tag {run_id!r} was not found")
+
+
 def check_upload(event: Mapping[str, Any], active: Mapping[str, Any]) -> None:
     if not active["approved"]:
         refuse("approval_missing", "the release environment must approve before artifact upload")
@@ -129,10 +209,12 @@ def check_upload(event: Mapping[str, Any], active: Mapping[str, Any]) -> None:
         refuse("artifact_target", f"artifact target must be one of {TARGETS}, got {target!r}")
     if event.get("version") != active["version"]:
         refuse("artifact_version_mismatch", "artifact version must equal the release tag version")
-    relative_artifact_path(event.get("path"), active["version"])
     if target in active["artifacts"]:
         refuse("artifact_duplicate", f"artifact target {target!r} was uploaded twice")
-    active["artifacts"][target] = event.get("path")
+    path = relative_artifact_path(event.get("path"), active["version"])
+    if path in active["artifacts"].values():
+        refuse("artifact_path_duplicate", f"artifact path {path!r} was recorded for another target")
+    active["artifacts"][target] = path
 
 
 def check_manifest(event: Mapping[str, Any], active: Mapping[str, Any]) -> None:
@@ -151,6 +233,7 @@ def check_manifest(event: Mapping[str, Any], active: Mapping[str, Any]) -> None:
     if not isinstance(items, list) or len(items) != len(TARGETS):
         refuse("manifest_incomplete", f"latest.json must list exactly {len(TARGETS)} artifacts")
     seen: set[str] = set()
+    manifest_paths: dict[str, str] = {}
     for item in items:
         key = artifact_key(item)
         if key in seen:
@@ -158,12 +241,19 @@ def check_manifest(event: Mapping[str, Any], active: Mapping[str, Any]) -> None:
         seen.add(key)
         if item.get("version") != active["version"]:
             refuse("manifest_incomplete", "every manifest artifact version must equal the tag version")
-        relative_artifact_path(item.get("path"), active["version"])
+        path = item.get("path")
+        if not isinstance(path, str) or not path:
+            refuse("manifest_path_mismatch", f"manifest artifact {key} is missing its recorded path")
+        relative_artifact_path(path, active["version"], "manifest_path_mismatch")
+        manifest_paths[key] = path
     if seen != set(TARGETS):
         refuse("manifest_incomplete", f"latest.json must list exactly {TARGETS}")
     if set(active["artifacts"]) != set(TARGETS):
         missing = sorted(set(TARGETS) - set(active["artifacts"]))
         refuse("latest_before_artifacts", f"latest.json cannot publish before these artifacts: {missing}")
+    for key, path in manifest_paths.items():
+        if path != active["artifacts"][key]:
+            refuse("manifest_path_mismatch", f"manifest artifact {key} path does not match the uploaded path")
     active["latest"] = True
 
 
@@ -179,7 +269,10 @@ def rehearse(plan: Any) -> dict[str, Any]:
     published: tuple[int, int, int] | None = None
     runs: list[dict[str, Any]] = []
     published_versions: list[str] = []
-    run_ids: set[str] = set()
+    queue: list[dict[str, Any]] = []
+    started_ids: set[str] = set()
+    queued_ids: set[str] = set()
+    yanked_ids: set[str] = set()
 
     for index, event in enumerate(events):
         if not isinstance(event, Mapping):
@@ -189,11 +282,13 @@ def rehearse(plan: Any) -> dict[str, Any]:
             refuse("event_unknown", f"event {index} has an unknown kind: {kind!r}")
 
         if kind == "run-start":
-            started = start_run(event, active, published)
-            if started["id"] in run_ids:
-                refuse("run_invalid", f"release run id {started['id']!r} is reused")
-            run_ids.add(started["id"])
-            active = started
+            active = start_run(event, active, published, queue, started_ids, queued_ids, yanked_ids)
+            continue
+        if kind == "tag-arrival":
+            queue_tag(event, active, published, queue, started_ids, queued_ids, yanked_ids)
+            continue
+        if kind == "tag-yank":
+            yank_tag(event, active, queue, queued_ids, yanked_ids)
             continue
 
         if active is None:
@@ -228,12 +323,15 @@ def rehearse(plan: Any) -> dict[str, Any]:
                     "tag": active["tag"],
                     "version": active["version"],
                     "artifacts": sorted(active["artifacts"]),
+                    "paths": {target: active["artifacts"][target] for target in sorted(active["artifacts"])},
                 }
             )
             active = None
 
     if active is not None:
         refuse("run_incomplete", "the rehearsal ended before the release run completed")
+    if queue:
+        refuse("queue_pending", "a queued tag never started")
     if not runs:
         refuse("events_empty", "the rehearsal produced no completed release run")
     return {

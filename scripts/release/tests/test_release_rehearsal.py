@@ -50,8 +50,15 @@ def releases(*, version: str = "0.3.0", targets=TARGETS, run: str = "run-1", tag
         {"kind": "approval", "run": run, "environment": "release", "approved": True},
     ]
     for target in targets:
+        os_name, arch = target.split("-", 1)
         events.append(
-            {"kind": "artifact-upload", "run": run, "target": target, "version": version}
+            {
+                "kind": "artifact-upload",
+                "run": run,
+                "target": target,
+                "version": version,
+                "path": f"v{version}/{os_name}/{arch}/file-{version}",
+            }
         )
     events.append(
         {
@@ -86,6 +93,10 @@ class CompleteReleaseTests(unittest.TestCase):
         self.assertEqual(summary["mode"], "rehearsal")
         self.assertEqual([run["tag"] for run in summary["runs"]], ["v0.3.0"])
         self.assertEqual(sorted(summary["runs"][0]["artifacts"]), sorted(TARGETS))
+        recorded = summary["runs"][0]["paths"]
+        self.assertEqual(sorted(recorded), sorted(TARGETS))
+        self.assertEqual(len(set(recorded.values())), len(TARGETS))
+        self.assertTrue(all(path.startswith("v0.3.0/") for path in recorded.values()))
         self.assertEqual(summary["published"], ["0.3.0"])
 
     def test_two_serial_releases_are_accepted(self):
@@ -108,11 +119,16 @@ class RehearsalOnlyTests(unittest.TestCase):
         self.assertEqual(code_for(candidate), "trigger_not_tag")
 
     def test_tag_must_be_v_prefixed_stable_semver(self):
-        for tag in ("0.3.0", "v0.3.0-rc.1", "v0.3", "release-v0.3.0"):
+        for tag in ("0.3.0", "V0.3.0", "v0.3.0-rc.1", "v0.3", "release-v0.3.0", "vv0.3.0", "v٠.3.0", "v０.3.0"):
             with self.subTest(tag=tag):
                 candidate = plan()
                 candidate["events"][0]["tag"] = tag
                 self.assertEqual(code_for(candidate), "tag_invalid")
+
+    def test_semver_digits_must_be_ascii(self):
+        candidate = plan()
+        candidate["events"][0]["version"] = "٠.3.0"
+        self.assertEqual(code_for(candidate), "version_mismatch")
 
     def test_same_tag_version_must_match_the_run_version(self):
         candidate = plan()
@@ -169,6 +185,50 @@ class SerializedReleaseTests(unittest.TestCase):
         candidate["events"].insert(2, second)
         self.assertEqual(code_for(candidate), "release_overlap")
 
+    def test_tag_arriving_during_an_active_run_queues_and_starts_after_completion(self):
+        events = releases(version="0.3.0", run="run-1")
+        events.insert(
+            -1, {"kind": "tag-arrival", "run": "run-2", "trigger": "tag", "tag": "v0.4.0", "version": "0.4.0"}
+        )
+        events.extend(releases(version="0.4.0", run="run-2"))
+
+        summary = REHEARSAL_MODULE.rehearse(plan(*events))
+
+        self.assertEqual(summary["published"], ["0.3.0", "0.4.0"])
+        self.assertEqual([run["id"] for run in summary["runs"]], ["run-1", "run-2"])
+
+    def test_queued_tag_cannot_start_before_the_active_run_completes(self):
+        events = releases(version="0.3.0", run="run-1")
+        events.insert(
+            -1, {"kind": "tag-arrival", "run": "run-2", "trigger": "tag", "tag": "v0.4.0", "version": "0.4.0"}
+        )
+        events.insert(-1, releases(version="0.4.0", run="run-2")[0])
+        self.assertEqual(code_for(plan(*events)), "release_overlap")
+
+    def test_yanked_queued_tag_cannot_start_later(self):
+        events = releases(version="0.3.0", run="run-1")
+        events.insert(
+            -1, {"kind": "tag-arrival", "run": "run-2", "trigger": "tag", "tag": "v0.4.0", "version": "0.4.0"}
+        )
+        events.insert(-1, {"kind": "tag-yank", "run": "run-2"})
+        events.extend(releases(version="0.4.0", run="run-2"))
+        self.assertEqual(code_for(plan(*events)), "run_yanked")
+
+    def test_a_different_run_cannot_jump_the_queued_tag(self):
+        events = releases(version="0.3.0", run="run-1")
+        events.insert(
+            -1, {"kind": "tag-arrival", "run": "run-2", "trigger": "tag", "tag": "v0.4.0", "version": "0.4.0"}
+        )
+        events.extend(releases(version="0.5.0", run="run-3"))
+        self.assertEqual(code_for(plan(*events)), "queue_order")
+
+    def test_queued_tag_must_still_start_before_the_rehearsal_ends(self):
+        events = releases(version="0.3.0", run="run-1")
+        events.insert(
+            -1, {"kind": "tag-arrival", "run": "run-2", "trigger": "tag", "tag": "v0.4.0", "version": "0.4.0"}
+        )
+        self.assertEqual(code_for(plan(*events)), "queue_pending")
+
     def test_obsolete_release_after_a_newer_publish_is_refused(self):
         events = releases(version="0.3.0", run="run-1")
         events.append(releases(version="0.2.0", run="run-2")[0])
@@ -201,6 +261,36 @@ class ArtifactOrderTests(unittest.TestCase):
         candidate = plan()
         candidate["events"][2]["target"] = "linux-x86_64"
         self.assertEqual(code_for(candidate), "artifact_target")
+
+    def test_artifact_upload_requires_a_versioned_path(self):
+        candidate = plan()
+        del candidate["events"][2]["path"]
+        self.assertEqual(code_for(candidate), "artifact_path")
+
+        candidate = plan()
+        candidate["events"][2]["path"] = "v0.2.0/macos/aarch64/file-0.2.0"
+        self.assertEqual(code_for(candidate), "artifact_path")
+
+    def test_each_artifact_upload_path_must_be_distinct(self):
+        candidate = plan()
+        candidate["events"][3]["path"] = candidate["events"][2]["path"]
+        self.assertEqual(code_for(candidate), "artifact_path_duplicate")
+
+    def test_manifest_path_must_match_the_recorded_upload(self):
+        candidate = plan()
+        candidate["events"][-2]["manifest"]["artifacts"][0]["path"] = "v0.3.0/macos/aarch64/other"
+        self.assertEqual(code_for(candidate), "manifest_path_mismatch")
+
+    def test_manifest_path_must_be_present(self):
+        candidate = plan()
+        del candidate["events"][-2]["manifest"]["artifacts"][0]["path"]
+        self.assertEqual(code_for(candidate), "manifest_path_mismatch")
+
+    def test_manifest_paths_must_be_distinct(self):
+        candidate = plan()
+        first, second = candidate["events"][-2]["manifest"]["artifacts"][:2]
+        second["path"] = first["path"]
+        self.assertEqual(code_for(candidate), "manifest_path_mismatch")
 
     def test_artifact_after_latest_is_refused(self):
         candidate = plan()
