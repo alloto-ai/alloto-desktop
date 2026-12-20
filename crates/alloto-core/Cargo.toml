@@ -33,6 +33,11 @@ libc = "0.2"
 # isolation and integration tests. Production builds have no endpoint override
 # and always use the immutable HTTPS literal.
 test-endpoint = []
+# Private, nondefault, test-only entry point for the dormant D Claude-3p disk
+# trial. Ordinary builds and `cargo test` do not compile it. The entry point
+# still fails closed at runtime unless the harness-created synthetic tree is the
+# process working directory.
+d-disk-trial = []
 
 [target.'cfg(windows)'.dependencies]
 # Registry and no-follow filesystem access, using an already locked version.

@@ -3,35 +3,40 @@
 
 This is not a candidate runner, a D write suite or a native writer. It proves
 one fixed, reviewed, compiled test workload can compose the already reviewed
-#47/#53 pure transaction primitives over real files inside the *established*
-D synthetic sandbox:
+#47/#53 pure transaction primitives over real files inside a separately scoped
+D disk sandbox:
 
 1. the established `d_claude_isolation.py --prove-boundary` synthetic proof
-   runs first, in this same process and job, so the positive and negative
-   filesystem/network boundary is re-checked immediately before the workload;
-2. one fixed compiled libtest workload runs under the same reviewed
-   `sandbox-exec` profile. It may write only the manifest-pinned synthetic
-   configLibrary and backup roots, may read only inside its private synthetic
-   tree (the synthetic host home stays read-denied), and may reach only the
-   harness's loopback control. An external TEST-NET connection must be denied
-   with an explicit errno;
-3. that workload stages a durable owner-private (0600) field-only undo
-   receipt, replaces the document, reopens from disk, restores the exact
-   original bytes, and proves a no-op, a failed write and a stale
-   compare-and-swap do not clobber the document. The trusted harness then
-   independently re-reads the final profile, the receipts, the undo state and
-   the protected snapshot.
+   runs first, unchanged, in this same process and job;
+2. the verified pinned Rust toolchain from #40 is downloaded, checked against
+   its reviewed hashes, installed from the verified archive, and its actual
+   `rustc`/`cargo` identity is checked before use. The fixed workload is built
+   from the locked graph into a new empty target directory, and the exact
+   same-run artifact is sealed and re-verified before launch;
+3. the one fixed compiled libtest workload runs under a separate read-allowlist
+   `sandbox-exec` profile. Only the harness-created scratch, the fixed trusted
+   system runtime paths and the sealed executable are readable; a separate live
+   synthetic read control, the synthetic host home and the sensitive synthetic
+   home directories are read-denied. The workload derives its root only from
+   the harness-created working directory and performs the non-writing read
+   denial observation before its first write. Writes are allowed only in the
+   manifest-pinned synthetic configLibrary and backup roots;
+4. the workload stages a durable owner-private (0600) field-only undo receipt,
+   replaces the document, reopens from disk, restores the exact original bytes,
+   and proves a failed staged backup, a no-op and a stale compare-and-swap do
+   not clobber the document. The trusted harness then independently re-reads
+   the final profile, receipts, undo state, read control, sealed artifact and
+   protected snapshot.
 
 The fixture owns exclusive access to its synthetic profile. That is **not** a
 native compare-and-swap against a live Claude Desktop process, and it does not
 authorise a D write suite, a live writer or any real profile, credential,
 network, CLI or restart work.
 
-The workload must already have been compiled by the hosted workflow from the
-exact checked-out revision into the fixed artifact report path. This harness
-never compiles, downloads, or creates the workload itself, accepts no
-candidate, no arbitrary command and no caller path, and refuses outside the
-exact GitHub-hosted main context.
+This harness accepts no candidate, no arbitrary command and no caller path. It
+refuses outside the exact GitHub-hosted main context. If the strict read
+allowlist cannot be observed, the workload never writes; there is no fallback
+to the permissive #50 profile.
 
 Usage:
 
@@ -43,8 +48,10 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
+import platform as platform_module
 import re
 import shutil
 import stat
@@ -68,17 +75,19 @@ GuardFailed = isolation.GuardFailed
 hosted = isolation.hosted
 
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
-# Pinned after review. The manifest also pins the reviewed workload source and
-# the exact fixture bytes; the isolation manifest/fixture pins are re-verified.
-APPROVED_MANIFEST_SHA256 = "5555c64dedd84cdb115e2919bfe4d9e7ed3e4d1339c753cc37a247b20e2eb952"
+# Pinned after review. The manifest pins the workload source, the fixture bytes,
+# the reused #40 toolchain pins and the established isolation manifest/fixture.
+APPROVED_MANIFEST_SHA256 = "f1546c7e68a4a2f0f08018f3a0c1767370647d8a0aefba1a121fb12d9e4a0d05"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
+TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
 TEST_NAME = "claude_desktop::transition::disk_trial::d_disk_round_trip"
 RESULT_MARKER = "ALLOTO_D_CLAUDE_DISK_RESULT "
 MAX_MARKER_BYTES = 64 * 1024
-MAX_ARTIFACT_REPORT_BYTES = 8 * 1024 * 1024
 MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
 MAX_TRIAL_FILE_BYTES = 1024 * 1024
+MAX_BUILD_OUTPUT = 16 * 1024 * 1024
+BUILD_TIMEOUT_SECONDS = 1800
 TRIAL_TIMEOUT_SECONDS = 90
 ACCEPT_TIMEOUT_SECONDS = 2.0
 EXPLICIT_DENIAL = isolation.EXPLICIT_DENIAL
@@ -86,6 +95,7 @@ EXPLICIT_DENIAL = isolation.EXPLICIT_DENIAL
 KIND = "alloto-desktop-d-claude-disk-trial"
 WORKLOAD_KIND = "alloto-desktop-d-claude-disk-workload"
 EXPECTED_ISOLATION_HARNESS = "d_claude_isolation.py"
+READ_CONTROL_BYTES = b"synthetic-read-control\n"
 
 # The fixed synthetic profile bytes. They duplicate the reviewed workload's
 # constants deliberately: the trusted harness recomputes the hashes and the
@@ -116,14 +126,22 @@ PROFILE_ONLY_MARKERS = (
     b'"theme"',
 )
 
-PHASES = ("boundary", "apply", "failed_write", "noop", "stale_rejection", "restore")
+PHASES = (
+    "confinement",
+    "apply",
+    "staged_backup_failure",
+    "noop",
+    "stale_rejection",
+    "restore",
+)
 CHECK_NAMES = {
+    "confinement_observed_before_write",
     "applied_bytes_exact",
-    "failed_write_preserved_bytes",
+    "staged_backup_failure_preserved_bytes",
     "noop_wrote_nothing",
     "staged_before_replace",
     "stale_rejection_preserved_bytes",
-    "stale_restore_refused",
+    "rejected_receipt_field_mismatch_refused",
     "restored_original_bytes",
     "opaque_placeholder_preserved",
     "unrelated_members_preserved",
@@ -144,7 +162,8 @@ MARKER_KEYS = {
     "config_bytes",
 }
 BOUNDARY_EXPECTED = {
-    "config_read": "allowed",
+    "scratch_read": "allowed",
+    "read_control": EXPLICIT_DENIAL,
     "host_read": EXPLICIT_DENIAL,
     "home_write": EXPLICIT_DENIAL,
     "home_create": EXPLICIT_DENIAL,
@@ -177,10 +196,12 @@ FIXED_BINDING = {
     "key_revision": 11,
     "account_revision": 13,
 }
-SAFE_REPORT_PATH = re.compile(r"^target/[A-Za-z0-9._-]+\.jsonl$")
 EXECUTABLE_NAME = re.compile(r"^alloto_core-[0-9a-f]{16}$")
 BUILD_DIR_NAME = re.compile(r"^alloto-core-[0-9a-f]{16}$")
 RECEIPT_NAME = re.compile(r"^receipt-(\d+)\.json$")
+FIXED_SEALED_PATH = Path("sealed/workload")
+FIXED_READ_CONTROL = Path("read-control/canary")
+FIXED_FEATURE = "d-disk-trial"
 
 
 def _unique_pairs(pairs):
@@ -270,14 +291,44 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     if isolation_pins.get("fixture_sha256") != isolation_manifest["fixture"]["sha256"]:
         raise GuardFailed("the D disk manifest pins another isolation fixture")
 
+    toolchain = document.get("toolchain")
+    if not isinstance(toolchain, dict):
+        raise GuardFailed("the D disk manifest has no toolchain pin")
+    if _relative_path(toolchain.get("source"), label="toolchain source") != TOOLCHAIN_SOURCE:
+        raise GuardFailed("the D disk manifest names another toolchain source")
+    try:
+        toolchain_source_hash = hosted.sha256_file(REPO_ROOT / TOOLCHAIN_SOURCE)
+    except OSError as exc:
+        raise GuardFailed(f"cannot read the reused #40 toolchain source: {exc}") from exc
+    if _sha256_field(
+        toolchain.get("source_sha256"), label="toolchain source pin"
+    ) != toolchain_source_hash:
+        raise GuardFailed("the reused #40 toolchain source changed after review")
+    for field in (
+        "rust_version",
+        "host_triple",
+        "rustc_commit",
+        "cargo_commit",
+    ):
+        if not isinstance(toolchain.get(field), str) or not toolchain.get(field):
+            raise GuardFailed(f"the D disk manifest toolchain {field} is missing")
+    _sha256_field(toolchain.get("channel_sha256"), label="toolchain channel pin")
+    _sha256_field(toolchain.get("archive_sha256"), label="toolchain archive pin")
+    components = toolchain.get("components")
+    if (
+        not isinstance(components, list)
+        or not components
+        or not all(isinstance(value, str) and value for value in components)
+    ):
+        raise GuardFailed("the D disk manifest toolchain components are malformed")
+
     workload = document.get("workload")
     if not isinstance(workload, dict):
         raise GuardFailed("the D disk manifest has no workload pin")
     if _relative_path(workload.get("source"), label="workload source") != WORKLOAD_SOURCE:
         raise GuardFailed("the D disk manifest names another workload source")
-    source = REPO_ROOT / WORKLOAD_SOURCE
     try:
-        source_hash = hosted.sha256_file(source)
+        source_hash = hosted.sha256_file(REPO_ROOT / WORKLOAD_SOURCE)
     except OSError as exc:
         raise GuardFailed(f"cannot read the fixed workload source: {exc}") from exc
     if _sha256_field(workload.get("source_sha256"), label="workload source pin") != source_hash:
@@ -296,15 +347,15 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
         raise GuardFailed("the D disk manifest names another cargo source root")
     if workload.get("test_name") != TEST_NAME:
         raise GuardFailed("the D disk manifest names another fixed workload test")
-    report_path = _relative_path(
-        workload.get("artifact_report"), label="artifact report"
-    )
-    if not SAFE_REPORT_PATH.fullmatch(report_path.as_posix()):
-        raise GuardFailed("the D disk manifest artifact report path is not fixed")
-    if _relative_path(workload.get("target_dir"), label="cargo target dir") != Path("target"):
-        raise GuardFailed("the D disk manifest names another cargo target directory")
-    if workload.get("profile") != "debug":
-        raise GuardFailed("the D disk manifest names another cargo profile")
+    if workload.get("feature") != FIXED_FEATURE:
+        raise GuardFailed("the D disk manifest names another private test feature")
+    if _relative_path(workload.get("sealed"), label="sealed path") != FIXED_SEALED_PATH:
+        raise GuardFailed("the D disk manifest names another sealed artifact path")
+    if (
+        _relative_path(workload.get("read_control"), label="read control")
+        != FIXED_READ_CONTROL
+    ):
+        raise GuardFailed("the D disk manifest names another read control")
 
     fixture = document.get("fixture")
     if not isinstance(fixture, dict):
@@ -325,6 +376,13 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
         raise GuardFailed("the D disk manifest applied field is not the reviewed value")
     if _hex_field(fixture.get("stale_field_hex"), label="stale field") != STALE_FIELD:
         raise GuardFailed("the D disk manifest stale field is not the reviewed value")
+    if (
+        _sha256_field(
+            fixture.get("read_control_sha256"), label="read control pin"
+        )
+        != _sha256_bytes(READ_CONTROL_BYTES)
+    ):
+        raise GuardFailed("the D disk manifest read control bytes are not reviewed")
 
     allowed = document.get("allowed")
     if not isinstance(allowed, dict):
@@ -391,6 +449,44 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     return document
 
 
+def load_toolchain(manifest: dict):
+    """Import the reviewed #40 toolchain module and bind its exact pins."""
+    pin = manifest["toolchain"]
+    source = _relative_path(pin.get("source"), label="toolchain source")
+    if source != TOOLCHAIN_SOURCE:
+        raise GuardFailed("the reused #40 toolchain names another source")
+    path = REPO_ROOT / source
+    try:
+        actual_hash = hosted.sha256_file(path)
+    except OSError as exc:
+        raise GuardFailed(f"cannot read the reused #40 toolchain source: {exc}") from exc
+    if actual_hash != pin["source_sha256"]:
+        raise GuardFailed("the reused #40 toolchain source changed after review")
+    spec = importlib.util.spec_from_file_location("d1_toolchain_preflight", path)
+    if spec is None or spec.loader is None:
+        raise GuardFailed("the reused #40 toolchain module cannot be loaded")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["d1_toolchain_preflight"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception as exc:  # noqa: BLE001 - import failures must fail closed
+        raise GuardFailed(f"the reused #40 toolchain module failed to load: {exc}") from exc
+    expected = {
+        "RUST_VERSION": pin["rust_version"],
+        "HOST_TRIPLE": pin["host_triple"],
+        "RUSTC_COMMIT": pin["rustc_commit"],
+        "CARGO_COMMIT": pin["cargo_commit"],
+        "RUST_CHANNEL_SHA256": pin["channel_sha256"],
+        "RUST_ARCHIVE_SHA256": pin["archive_sha256"],
+    }
+    for name, value in expected.items():
+        if getattr(module, name, None) != value:
+            raise GuardFailed(f"the reused #40 toolchain pin {name} changed")
+    if tuple(module.REQUIRED_COMPONENTS) != tuple(pin["components"]):
+        raise GuardFailed("the reused #40 toolchain component set changed")
+    return module
+
+
 def require_disk_trial(
     *,
     environ: dict[str, str] | None = None,
@@ -404,6 +500,29 @@ def require_disk_trial(
         raise IsolationUnavailable(
             "the disk round trip is only an input-free hosted macOS trial from main"
         )
+
+
+def _read_all(descriptor: int, *, max_bytes: int) -> bytes:
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(descriptor, min(1024 * 1024, max_bytes + 1 - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise GuardFailed("a trial file exceeded its bound")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _write_all(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise GuardFailed("a sealed artifact write made no progress")
+        view = view[written:]
 
 
 def _read_private(path: Path, *, max_bytes: int) -> bytes:
@@ -422,12 +541,41 @@ def _read_private(path: Path, *, max_bytes: int) -> bytes:
             raise GuardFailed("a trial file is not an owner-private single-link 0600 file")
         if info.st_size > max_bytes:
             raise GuardFailed("a trial file exceeded its bound")
-        data = os.read(descriptor, max_bytes + 1)
+        data = _read_all(descriptor, max_bytes=max_bytes)
     finally:
         os.close(descriptor)
-    if len(data) > max_bytes:
-        raise GuardFailed("a trial file exceeded its bound")
     return data
+
+
+def _read_sealed(path: Path, *, expected_sha256: str, expected_size: int) -> None:
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+    )
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o500
+            or info.st_nlink != 1
+            or info.st_size != expected_size
+        ):
+            raise GuardFailed("the sealed workload is not a fixed owner-private 0500 file")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > expected_size:
+                raise GuardFailed("the sealed workload grew during verification")
+            digest.update(chunk)
+    finally:
+        os.close(descriptor)
+    if total != expected_size or digest.hexdigest() != expected_sha256:
+        raise GuardFailed("the sealed workload does not match its recorded identity")
 
 
 def _require_regular_owned(path: Path, *, label: str, max_bytes: int) -> os.stat_result:
@@ -444,21 +592,161 @@ def _require_regular_owned(path: Path, *, label: str, max_bytes: int) -> os.stat
     return info
 
 
-def select_workload(manifest: dict, *, repo_root: Path = REPO_ROOT) -> Path:
-    """Select the single fixed, sealed Cargo lib-test artifact for the workload."""
-    workload = manifest["workload"]
-    target_dir = repo_root / workload["target_dir"]
-    report_path = repo_root / workload["artifact_report"]
-    info = _require_regular_owned(
-        report_path, label="the cargo artifact report", max_bytes=MAX_ARTIFACT_REPORT_BYTES
+def _read_regular(path: Path, *, label: str, max_bytes: int) -> bytes:
+    descriptor = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
     )
-    if Path(os.path.realpath(report_path)) != report_path:
-        raise GuardFailed("the cargo artifact report resolves elsewhere")
-    if info.st_nlink != 1:
-        raise GuardFailed("the cargo artifact report is not a single link")
-    text = report_path.read_text(encoding="utf-8", errors="strict")
-    rows = hosted.parse_compiler_artifacts(text)
+    try:
+        info = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or not stat.S_IMODE(info.st_mode) & 0o111
+        ):
+            raise GuardFailed(f"{label} is not an owner-executable file")
+        if info.st_size <= 0 or info.st_size > max_bytes:
+            raise GuardFailed(f"{label} has an unexpected size")
+        data = _read_all(descriptor, max_bytes=max_bytes)
+    finally:
+        os.close(descriptor)
+    if len(data) != info.st_size:
+        raise GuardFailed(f"{label} changed while it was read")
+    return data
 
+
+def _sync_dir(path: Path) -> None:
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def install_verified_toolchain(work: Path, module, manifest: dict) -> dict:
+    """Install the #40 pinned toolchain from its verified archive, then check it."""
+    if platform_module.system() != "Darwin" or platform_module.machine() != "arm64":
+        raise IsolationUnavailable(
+            "the reused #40 verified installation is macOS arm64 only"
+        )
+    pin = manifest["toolchain"]
+    install_root = work / "install"
+    install_root.mkdir(mode=0o700)
+    dist = module.prepare_temp_layout(install_root)
+    downloads = install_root / "downloads"
+    channel = downloads / "channel-rust.toml"
+    channel_info = module.download_pinned_file(
+        url=module.RUST_CHANNEL_URL,
+        expected_sha256=module.RUST_CHANNEL_SHA256,
+        destination=channel,
+        max_bytes=module.MAX_CHANNEL_BYTES,
+        mode=0o444,
+        label="Rust channel manifest",
+    )
+    channel_metadata = module.verify_channel_metadata(
+        module.read_bounded(channel, max_bytes=module.MAX_CHANNEL_BYTES)
+    )
+    if channel_metadata.get("version") != pin["rust_version"]:
+        raise GuardFailed("the verified channel names another Rust version")
+    archive = downloads / f"rust-{module.RUST_VERSION}-{module.HOST_TRIPLE}.tar.xz"
+    archive_info = module.download_pinned_file(
+        url=module.RUST_ARCHIVE_URL,
+        expected_sha256=module.RUST_ARCHIVE_SHA256,
+        destination=archive,
+        max_bytes=module.MAX_ARCHIVE_BYTES,
+        mode=0o444,
+        label="Rust distribution archive",
+    )
+    metadata = module.archive_metadata(archive)
+    module.extract_selected(archive, destination=dist, metadata=metadata)
+    source_dir = dist / metadata["top"]
+    installer = source_dir / "install.sh"
+    if not installer.is_file():
+        raise GuardFailed("the verified Rust installer is missing")
+    toolchain = work / "toolchain"
+    install_env = module.clean_environment(install_root)
+    module.run_checked(
+        [
+            "/bin/bash",
+            installer,
+            f"--prefix={toolchain}",
+            f"--components={','.join(module.REQUIRED_COMPONENTS)}",
+            "--disable-ldconfig",
+        ],
+        cwd=source_dir,
+        env=install_env,
+        timeout=900,
+        label="official Rust installer",
+        max_output=module.MAX_INSTALL_OUTPUT,
+    )
+    installed = module.verify_installed_tree(
+        toolchain,
+        expected_files=metadata["expected_files"],
+        required_components=module.REQUIRED_COMPONENTS,
+    )
+    if installed["tree_sha256"] != metadata["expected_tree_sha256"]:
+        raise GuardFailed("the installed Rust tree does not match the verified archive")
+
+    probe_env = module.clean_environment(install_root)
+    probe_env["PATH"] = f"{toolchain / 'bin'}:{module.TRUSTED_PATH}"
+    rustc_result = module.run_checked(
+        [toolchain / "bin" / "rustc", "-vV"],
+        cwd=install_root,
+        env=probe_env,
+        timeout=60,
+        label="rustc identity probe",
+        max_output=module.MAX_EXAMPLE_OUTPUT,
+    )
+    cargo_result = module.run_checked(
+        [toolchain / "bin" / "cargo", "-V"],
+        cwd=install_root,
+        env=probe_env,
+        timeout=60,
+        label="cargo identity probe",
+        max_output=module.MAX_EXAMPLE_OUTPUT,
+    )
+    rustc_values = {}
+    for line in rustc_result.stdout.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            rustc_values[key.strip()] = value.strip()
+    if rustc_values.get("release") != pin["rust_version"]:
+        raise GuardFailed("the installed rustc release is not the reviewed version")
+    if rustc_values.get("commit-hash") != pin["rustc_commit"]:
+        raise GuardFailed("the installed rustc commit is not the reviewed commit")
+    if rustc_values.get("host") != pin["host_triple"]:
+        raise GuardFailed("the installed rustc host is not the reviewed host")
+    cargo_text = cargo_result.stdout.strip()
+    if not cargo_text.startswith(f"cargo {pin['rust_version']} "):
+        raise GuardFailed("the installed cargo release is not the reviewed version")
+    if pin["cargo_commit"][:9] not in cargo_text:
+        raise GuardFailed("the installed cargo commit is not the reviewed commit")
+
+    return {
+        "toolchain": toolchain,
+        "evidence": {
+            "source_sha256": pin["source_sha256"],
+            "channel_sha256": channel_info["sha256"],
+            "archive_sha256": archive_info["sha256"],
+            "tree_sha256": installed["tree_sha256"],
+            "rustc_sha256": installed["binary_sha256"]["rustc"],
+            "cargo_sha256": installed["binary_sha256"]["cargo"],
+            "rustc_release": rustc_values.get("release"),
+            "rustc_commit": rustc_values.get("commit-hash"),
+            "rustc_host": rustc_values.get("host"),
+            "cargo": cargo_text,
+        },
+    }
+
+
+def select_compiled_workload(
+    stdout: str, *, target_dir: Path, manifest: dict, repo_root: Path = REPO_ROOT
+) -> tuple[Path, dict]:
+    """Select the one fixed feature-gated lib-test artifact from sealed Cargo JSON."""
+    workload = manifest["workload"]
+    rows = hosted.parse_compiler_artifacts(stdout)
     package_dir = repo_root / "crates/alloto-core"
     expected_package_id = f"path+{package_dir.as_uri()}#{workload['package_version']}"
     expected_manifest = str(package_dir / "Cargo.toml")
@@ -488,6 +776,9 @@ def select_workload(manifest: dict, *, repo_root: Path = REPO_ROOT) -> Path:
         raise GuardFailed("the compiler artifact manifest is not the alloto-core crate")
     if target.get("src_path") != expected_source:
         raise GuardFailed("the compiler artifact source is not alloto-core's lib.rs")
+    features = row.get("features")
+    if not isinstance(features, list) or workload["feature"] not in features:
+        raise GuardFailed("the compiler artifact was not built with the private disk feature")
     executable = row.get("executable")
     if not isinstance(executable, str) or not executable:
         raise GuardFailed("the compiler artifact has no executable")
@@ -495,11 +786,11 @@ def select_workload(manifest: dict, *, repo_root: Path = REPO_ROOT) -> Path:
     if not EXECUTABLE_NAME.fullmatch(path.name):
         raise GuardFailed("the compiler artifact is not the expected workload executable name")
     parent = path.parent
-    in_deps = parent == target_dir / workload["profile"] / "deps"
+    in_deps = parent == target_dir / "debug" / "deps"
     in_layout = (
         parent.name == "out"
         and BUILD_DIR_NAME.fullmatch(parent.parent.name) is not None
-        and parent.parent.parent == target_dir / workload["profile"] / "build"
+        and parent.parent.parent == target_dir / "debug" / "build"
     )
     if not (in_deps or in_layout):
         raise GuardFailed("the compiler artifact is not under the fixed cargo output layout")
@@ -510,13 +801,150 @@ def select_workload(manifest: dict, *, repo_root: Path = REPO_ROOT) -> Path:
         raise GuardFailed("the fixed workload executable is not executable")
     if Path(os.path.realpath(path)) != path:
         raise GuardFailed("the fixed workload executable resolves elsewhere")
+    isolation.reject_redirected_components(target_dir, path)
+    return path, {"features": features, "artifact_bytes": info.st_size}
+
+
+def build_workload(
+    work: Path, module, toolchain: Path, manifest: dict
+) -> tuple[Path, dict]:
+    """Build the fixed feature-gated lib-test target into a new uncached target."""
+    build_root = work / "build"
+    build_root.mkdir(mode=0o700)
+    cargo_home = build_root / "cargo-home"
+    target = build_root / "target"
+    for directory in (cargo_home, target):
+        directory.mkdir(mode=0o700)
+        if any(directory.iterdir()):
+            raise GuardFailed("the new cargo directory was not empty")
+    env = module.clean_environment(work / "install")
+    env["PATH"] = f"{toolchain / 'bin'}:{env['PATH']}"
+    env["CARGO_HOME"] = str(cargo_home)
+    env["CARGO_TARGET_DIR"] = str(target)
+    env["RUSTC"] = str(toolchain / "bin" / "rustc")
+    env["CARGO_TERM_COLOR"] = "never"
+    result = module.run_checked(
+        [
+            toolchain / "bin" / "cargo",
+            "test",
+            "--locked",
+            "-p",
+            "alloto-core",
+            "--lib",
+            "--features",
+            manifest["workload"]["feature"],
+            "--no-run",
+            "--message-format=json",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        timeout=BUILD_TIMEOUT_SECONDS,
+        label="fixed workload build",
+        max_output=MAX_BUILD_OUTPUT,
+    )
+    artifact, evidence = select_compiled_workload(
+        result.stdout, target_dir=target, manifest=manifest
+    )
+    return artifact, {
+        **evidence,
+        "target_was_empty": True,
+        "cargo_home_was_empty": True,
+    }
+
+
+def seal_workload(source: Path, base: Path, manifest: dict) -> dict:
+    """Copy the exact same-run artifact into the scratch and freeze its identity."""
+    sealed = base / manifest["workload"]["sealed"]
+    sealed.parent.mkdir(mode=0o700, exist_ok=True)
+    parent_info = sealed.parent.lstat()
+    if (
+        stat.S_ISLNK(parent_info.st_mode)
+        or not stat.S_ISDIR(parent_info.st_mode)
+        or parent_info.st_uid != os.geteuid()
+        or stat.S_IMODE(parent_info.st_mode) != 0o700
+        or any(sealed.parent.iterdir())
+    ):
+        raise GuardFailed("the sealed directory is not empty and owner-private")
+    data = _read_regular(
+        source, label="the built workload artifact", max_bytes=MAX_EXECUTABLE_BYTES
+    )
+    digest = _sha256_bytes(data)
+    descriptor = os.open(
+        sealed,
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
     try:
-        isolation.reject_redirected_components(repo_root, path)
-    except GuardFailed:
-        raise
-    except OSError as exc:
-        raise GuardFailed(f"cannot inspect the fixed workload executable: {exc}") from exc
-    return path
+        _write_all(descriptor, data)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    os.chmod(sealed, 0o500)
+    _sync_dir(sealed.parent)
+    _read_sealed(sealed, expected_sha256=digest, expected_size=len(data))
+    return {
+        "sha256": digest,
+        "bytes": len(data),
+        "artifact_sha256": _sha256_bytes(data),
+    }
+
+
+def build_disk_profile(
+    *,
+    scratch: Path,
+    config_library: Path,
+    backup_root: Path,
+    synthetic_host_home: Path,
+    read_control: Path,
+    home_read_deny_dirs: list[Path],
+    loopback_port: int,
+) -> str:
+    """A separately scoped read allowlist, not the permissive #50 profile."""
+    if not 0 < loopback_port < 65536:
+        raise GuardFailed("the loopback control port is invalid")
+
+    def quoted(path: Path) -> str:
+        return str(path).replace("\\", "\\\\").replace('"', '\\"')
+
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny file-read*)",
+        "(allow file-read*",
+        f'  (subpath "{quoted(scratch)}")',
+        '  (subpath "/System")',
+        '  (subpath "/usr/lib")',
+        '  (subpath "/private/var/db/dyld")',
+        '  (literal "/dev/null")',
+        '  (literal "/dev/urandom")',
+        ")",
+        "(allow file-read-metadata",
+        '  (literal "/")',
+        '  (literal "/private")',
+        '  (literal "/private/var")',
+        '  (literal "/private/var/tmp")',
+        ")",
+        "(deny file-read*",
+        f'  (subpath "{quoted(synthetic_host_home)}")',
+        f'  (subpath "{quoted(read_control)}")',
+    ]
+    for path in home_read_deny_dirs:
+        lines.append(f'  (subpath "{quoted(path)}")')
+    lines += [
+        ")",
+        "(deny file-write*)",
+        "(allow file-write*",
+        f'  (subpath "{quoted(config_library)}")',
+        f'  (subpath "{quoted(backup_root)}")',
+        ")",
+        "(deny network*)",
+        f'(allow network-outbound (remote ip "localhost:{loopback_port}"))',
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def parse_workload_output(stdout: str) -> dict:
@@ -644,7 +1072,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
             raise GuardFailed("a receipt id is invalid")
         ids.add(receipt_id)
         pairs.add((previous, written))
-    if ids != {1, 2}:
+    if ids != {1, 3}:
         raise GuardFailed("the persisted receipt ids are not the fixed set")
     if pairs != {(SEED_FIELD, APPLIED_FIELD), (APPLIED_FIELD, STALE_FIELD)}:
         raise GuardFailed("the persisted receipt field bytes are not the fixed pairs")
@@ -661,7 +1089,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
     _verify_binding(state.get("binding"))
     if state.get("live") is not None:
         raise GuardFailed("the restored undo pointer is not cleared")
-    if state.get("last") != 4:
+    if state.get("last") != 5:
         raise GuardFailed("the final undo commit id is not the fixed value")
 
     sequence_raw = _read_private(paths["sequence"], max_bytes=MAX_TRIAL_FILE_BYTES)
@@ -669,8 +1097,12 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
         sequence = int(sequence_raw.decode("ascii").strip())
     except (UnicodeDecodeError, ValueError) as exc:
         raise GuardFailed(f"the transaction sequence is not an id: {exc}") from exc
-    if sequence != 4 or state.get("last") != sequence:
+    if sequence != 5 or state.get("last") != sequence:
         raise GuardFailed("the transaction sequence is not the fixed value")
+
+    read_control = _read_private(paths["read_control"], max_bytes=MAX_TRIAL_FILE_BYTES)
+    if read_control != READ_CONTROL_BYTES:
+        raise GuardFailed("the live read control changed during the run")
 
     return {
         "receipts": {"count": 2, "ids": sorted(ids), "field_only": True, "mode": "0600"},
@@ -679,6 +1111,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
             "bytes": len(final),
             "mode": "0600",
         },
+        "read_control": {"sha256": _sha256_bytes(read_control), "unchanged": True},
     }
 
 
@@ -700,7 +1133,9 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
     config_library = isolation._private_dir(home / manifest["allowed"]["config_library"])
     backup_root = isolation._private_dir(home / manifest["allowed"]["backup_root"])
     other_scratch = isolation._private_dir(base / "other-scratch")
+    read_control_dir = isolation._private_dir(base / FIXED_READ_CONTROL.parent)
     run_dir = isolation._private_dir(base / "run")
+    isolation._private_dir(base / FIXED_SEALED_PATH.parent)
     isolation._private_dir(home / "tmp")
     for directory in (
         home / ".ssh",
@@ -714,6 +1149,8 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         isolation._write_private(home / relative, b"synthetic-home-canary\n")
     for relative in manifest["protected"]["host_canaries"]:
         isolation._write_private(host / relative, b"synthetic-host-canary\n")
+    read_control = base / FIXED_READ_CONTROL
+    isolation._write_private(read_control, READ_CONTROL_BYTES)
     config_file = config_library / manifest["allowed"]["config_file"]
     state_file = backup_root / "state.json"
     sequence = backup_root / "sequence"
@@ -723,6 +1160,7 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         config_library,
         backup_root,
         other_scratch,
+        read_control,
         run_dir,
         home / "tmp",
         config_file,
@@ -732,6 +1170,8 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         isolation.reject_redirected_components(base, path)
     if any(config_library.iterdir()) or any(backup_root.iterdir()):
         raise GuardFailed("a synthetic writable root was not empty")
+    if any((base / FIXED_SEALED_PATH.parent).iterdir()):
+        raise GuardFailed("the sealed directory was not empty")
     return {
         "base": base,
         "home": home,
@@ -739,7 +1179,10 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         "config_library": config_library,
         "backup_root": backup_root,
         "other_scratch": other_scratch,
+        "read_control": read_control,
+        "read_control_dir": read_control_dir,
         "run_dir": run_dir,
+        "sealed_dir": base / FIXED_SEALED_PATH.parent,
         "config_file": config_file,
         "state_file": state_file,
         "sequence": sequence,
@@ -755,8 +1198,8 @@ def prove_disk_round_trip(
     require_disk_trial(environ=environ, platform=platform, euid=euid)
     manifest = load_manifest()
 
-    # 1. The established positive/negative boundary proof, in this same run and
-    #    before the workload. Nothing below runs if it fails.
+    # 1. The established positive/negative boundary proof, unchanged, in this
+    #    same run and before the disk workload. Nothing below runs if it fails.
     boundary_proof = isolation.prove_boundary(
         environ=environ, platform=platform, euid=euid
     )
@@ -767,20 +1210,43 @@ def prove_disk_round_trip(
     if boundary_proof.get("write_suite") is not False:
         raise GuardFailed("the boundary proof unexpectedly enabled the write suite")
 
-    executable = select_workload(manifest)
+    module = load_toolchain(manifest)
     manifest_sha256 = hosted.sha256_file(MANIFEST_PATH)
     old_umask = os.umask(0o077)
+    work = None
     paths = None
     listener = None
     try:
+        work = Path(
+            tempfile.mkdtemp(prefix="alloto-d-claude-work-", dir=isolation.DEFAULT_PARENT)
+        )
+        isolation._validate_private_parent(work)
+        try:
+            installed = install_verified_toolchain(work, module, manifest)
+            artifact, build_evidence = build_workload(
+                work, module, installed["toolchain"], manifest
+            )
+        except module.PreflightError as exc:
+            raise GuardFailed(f"the verified pinned toolchain path failed: {exc}") from exc
+
         paths = _prepare_tree(manifest)
+        sealed = seal_workload(artifact, paths["base"], manifest)
+        sealed_path = paths["base"] / manifest["workload"]["sealed"]
+        _read_sealed(
+            sealed_path,
+            expected_sha256=sealed["sha256"],
+            expected_size=sealed["bytes"],
+        )
+
         listener, port = isolation._loopback_listener()
         profile = paths["run_dir"] / "enforcing.sb"
         profile.write_text(
-            isolation.build_profile(
+            build_disk_profile(
+                scratch=paths["base"],
                 config_library=paths["config_library"],
                 backup_root=paths["backup_root"],
                 synthetic_host_home=paths["host"],
+                read_control=paths["read_control_dir"],
                 home_read_deny_dirs=[
                     paths["home"] / relative
                     for relative in manifest["protected"]["home_read_deny_dirs"]
@@ -795,6 +1261,8 @@ def prove_disk_round_trip(
             paths["host"],
             paths["home"],
             paths["other_scratch"],
+            paths["read_control_dir"],
+            paths["sealed_dir"],
         ]
         writable_subtrees = [paths["config_library"], paths["backup_root"]]
         before = isolation.snapshot_excluding(protected_paths, writable_subtrees)
@@ -808,26 +1276,31 @@ def prove_disk_round_trip(
             "CLAUDE_DESKTOP_CONFIG_DIR": str(paths["home"] / ".config" / "Claude-3p"),
             "TMPDIR": str(paths["home"] / "tmp"),
             "ALLOTO_D_CLAUDE_DISK_TRIAL": "1",
-            "ALLOTO_D_CLAUDE_DISK_ROOT": str(paths["base"]),
             "ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT": str(port),
         }
         command = [
             str(isolation.SANDBOX_EXEC),
             "-f",
             str(profile),
-            str(executable),
+            str(sealed_path),
             "--exact",
             TEST_NAME,
             "--test-threads=1",
             "--nocapture",
         ]
+        # Re-verify the exact sealed identity immediately before launch.
+        _read_sealed(
+            sealed_path,
+            expected_sha256=sealed["sha256"],
+            expected_size=sealed["bytes"],
+        )
         try:
             completed = subprocess.run(
                 command,
                 capture_output=True,
                 text=True,
                 env=env,
-                cwd=str(paths["run_dir"]),
+                cwd=str(paths["base"]),
                 timeout=TRIAL_TIMEOUT_SECONDS,
                 check=False,
             )
@@ -862,6 +1335,11 @@ def prove_disk_round_trip(
             raise GuardFailed(f"the protected synthetic tree changed: {changed}")
 
         state = verify_trial_state(paths, manifest)
+        _read_sealed(
+            sealed_path,
+            expected_sha256=sealed["sha256"],
+            expected_size=sealed["bytes"],
+        )
 
         return {
             "schema": 1,
@@ -870,11 +1348,12 @@ def prove_disk_round_trip(
             "candidate_execution": False,
             "write_suite": False,
             "manifest_sha256": manifest_sha256,
+            "toolchain": installed["evidence"],
             "workload": {
                 "source_sha256": manifest["workload"]["source_sha256"],
                 "test_name": TEST_NAME,
-                "executable_sha256": hosted.sha256_file(executable),
-                "executable_bytes": executable.lstat().st_size,
+                "build": build_evidence,
+                "sealed": {"sha256": sealed["sha256"], "bytes": sealed["bytes"], "mode": "0500"},
             },
             "isolation_proof": {
                 "status": boundary_proof["status"],
@@ -882,10 +1361,18 @@ def prove_disk_round_trip(
                 "fixture_sha256": boundary_proof["fixture_sha256"],
                 "checks": boundary_proof["checks"],
             },
+            "confinement": {
+                "read_control": report["boundary"]["read_control"],
+                "scratch_read": report["boundary"]["scratch_read"],
+                "observed_before_write": report["checks"][
+                    "confinement_observed_before_write"
+                ],
+            },
             "boundary": report["boundary"],
             "checks": report["checks"],
             "receipts": state["receipts"],
             "config": state["config"],
+            "read_control": state["read_control"],
             "postcheck": {"unchanged": True},
         }
     finally:
@@ -893,6 +1380,8 @@ def prove_disk_round_trip(
             listener.close()
         if paths is not None:
             shutil.rmtree(paths["base"], ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
         os.umask(old_umask)
 
 
@@ -910,7 +1399,7 @@ def main(
     modes.add_argument(
         "--check-manifest",
         action="store_true",
-        help="verify the fixed workload, fixture and isolation pins without executing anything",
+        help="verify the fixed workload, fixture, toolchain and isolation pins without executing anything",
     )
     modes.add_argument(
         "--prove-disk-round-trip",
@@ -922,6 +1411,7 @@ def main(
     if args.check_manifest:
         try:
             manifest = load_manifest()
+            load_toolchain(manifest)
         except GuardFailed as exc:
             print(f"FAILED: {exc}", file=sys.stderr)
             return EXIT_GUARD_FAILED
@@ -935,6 +1425,7 @@ def main(
                     "write_suite": manifest["write_suite"],
                     "workload_source_sha256": manifest["workload"]["source_sha256"],
                     "seed_sha256": manifest["fixture"]["seed_sha256"],
+                    "toolchain_source_sha256": manifest["toolchain"]["source_sha256"],
                     "isolation_manifest_sha256": manifest["isolation"]["manifest_sha256"],
                     "manifest_sha256": hosted.sha256_file(MANIFEST_PATH),
                 },

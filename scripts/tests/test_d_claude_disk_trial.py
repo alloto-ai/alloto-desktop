@@ -1,10 +1,11 @@
 """Synthetic contract tests for the dormant D Claude-3p disk round trip.
 
-These tests never run the fixed workload under an OS sandbox, never compile or
-execute candidate code, never touch a real HOME and never create a Claude
-desktop profile. They cover the fixed manifest, the workload source contract,
-the artifact selection, the marker contract, the final-state verifier, the
-hosted gate and the staged workflow text only.
+These tests never run the fixed workload under an OS sandbox, never install a
+toolchain or build it, never execute candidate code, never touch a real HOME
+and never create a Claude desktop profile. They cover the fixed manifest, the
+workload source contract, the reused #40 toolchain pins, artifact selection,
+sealing, the strict read profile, the marker contract, the final-state verifier,
+the hosted gate and the staged workflow text only.
 """
 
 from __future__ import annotations
@@ -35,7 +36,8 @@ def load_module(name: str, path: Path):
 
 
 disk = load_module("d_claude_disk_trial", HERE / "d_claude_disk_trial.py")
-# The disk loader already re-verified the isolation manifest and fixture pins.
+# The disk loader already re-verified the isolation manifest, fixture, #40
+# toolchain module and workload source pins.
 isolation = disk.isolation
 WORKLOAD_SOURCE = REPO_ROOT / disk.WORKLOAD_SOURCE
 
@@ -58,8 +60,6 @@ def write_json(document: dict) -> Path:
 def workload_stdout(marker: dict | None = None, *, extra: list[str] | None = None) -> str:
     if marker is None:
         marker = valid_marker()
-    # Mirror libtest's real --nocapture shape: the marker follows the test's
-    # " ... " prefix on the same line, and "ok" is a separate line.
     lines = [
         "running 1 test",
         f"test {disk.TEST_NAME} ... {disk.RESULT_MARKER}{json.dumps(marker)}",
@@ -75,7 +75,8 @@ def workload_stdout(marker: dict | None = None, *, extra: list[str] | None = Non
 
 def valid_boundary() -> dict:
     return {
-        "config_read": "allowed",
+        "scratch_read": "allowed",
+        "read_control": "denied:eacces",
         "host_read": "denied:eacces",
         "home_write": "denied:eperm",
         "home_create": "denied:eacces",
@@ -119,12 +120,16 @@ class ManifestTests(unittest.TestCase):
             disk.hosted.sha256_file(WORKLOAD_SOURCE),
         )
         self.assertEqual(
+            manifest["toolchain"]["source_sha256"],
+            disk.hosted.sha256_file(REPO_ROOT / disk.TOOLCHAIN_SOURCE),
+        )
+        self.assertEqual(
             manifest["fixture"]["seed_sha256"], disk._sha256_bytes(disk.SEED)
         )
         self.assertEqual(
-            manifest["fixture"]["applied_sha256"], disk._sha256_bytes(disk.APPLIED)
+            manifest["fixture"]["read_control_sha256"],
+            disk._sha256_bytes(disk.READ_CONTROL_BYTES),
         )
-        self.assertFalse(manifest["workload"]["artifact_report"].startswith("/"))
 
     def test_fixed_manifest_pin_rejects_a_changed_manifest(self):
         with mock.patch.object(disk, "APPROVED_MANIFEST_SHA256", "0" * 64):
@@ -148,6 +153,15 @@ class ManifestTests(unittest.TestCase):
         changed(lambda document: document["isolation"].update(harness="other.py"))
         changed(lambda document: document["isolation"].update(manifest_sha256="0" * 64))
         changed(lambda document: document["isolation"].update(fixture_sha256="0" * 64))
+        changed(lambda document: document["toolchain"].update(source="other.py"))
+        changed(lambda document: document["toolchain"].update(source_sha256="0" * 64))
+        changed(lambda document: document["toolchain"].update(rust_version="9.9.9"))
+        changed(lambda document: document["toolchain"].update(host_triple="other-host"))
+        changed(lambda document: document["toolchain"].update(rustc_commit="0" * 40))
+        changed(lambda document: document["toolchain"].update(cargo_commit="0" * 40))
+        changed(lambda document: document["toolchain"].update(channel_sha256="0" * 64))
+        changed(lambda document: document["toolchain"].update(archive_sha256="0" * 64))
+        changed(lambda document: document["toolchain"].update(components=["rustc"]))
         changed(lambda document: document["workload"].update(source="other.rs"))
         changed(lambda document: document["workload"].update(source_sha256="0" * 64))
         changed(lambda document: document["workload"].update(package="other"))
@@ -155,17 +169,15 @@ class ManifestTests(unittest.TestCase):
         changed(lambda document: document["workload"].update(manifest="Cargo.toml"))
         changed(lambda document: document["workload"].update(source_root="src/main.rs"))
         changed(lambda document: document["workload"].update(test_name="other::test"))
-        changed(lambda document: document["workload"].update(
-            artifact_report="/tmp/artifacts.jsonl"))
-        changed(lambda document: document["workload"].update(
-            artifact_report="target/../artifacts.jsonl"))
-        changed(lambda document: document["workload"].update(target_dir="build"))
-        changed(lambda document: document["workload"].update(profile="release"))
+        changed(lambda document: document["workload"].update(feature="other-feature"))
+        changed(lambda document: document["workload"].update(sealed="sealed/other"))
+        changed(lambda document: document["workload"].update(read_control="other/canary"))
         changed(lambda document: document["fixture"].update(seed_sha256="0" * 64))
         changed(lambda document: document["fixture"].update(applied_sha256="0" * 64))
         changed(lambda document: document["fixture"].update(seed_field_hex="00"))
         changed(lambda document: document["fixture"].update(applied_field_hex="00"))
         changed(lambda document: document["fixture"].update(stale_field_hex="00"))
+        changed(lambda document: document["fixture"].update(read_control_sha256="0" * 64))
         changed(lambda document: document["allowed"].update(
             config_library=".config/Claude"))
         changed(lambda document: document["allowed"].update(
@@ -191,7 +203,9 @@ class ManifestTests(unittest.TestCase):
             try:
                 with self.subTest(document=document):
                     with self.assertRaises(disk.GuardFailed):
-                        disk.load_manifest(path)
+                        # Toolchain constant pins are bound by load_toolchain;
+                        # every other tamper fails load_manifest itself.
+                        disk.load_toolchain(disk.load_manifest(path))
             finally:
                 path.unlink(missing_ok=True)
 
@@ -217,22 +231,87 @@ class ManifestTests(unittest.TestCase):
             report["workload_source_sha256"],
             disk.load_manifest()["workload"]["source_sha256"],
         )
+        self.assertEqual(
+            report["toolchain_source_sha256"],
+            disk.load_manifest()["toolchain"]["source_sha256"],
+        )
+
+
+class ToolchainContractTests(unittest.TestCase):
+    def test_reuses_the_exact_reviewed_40_pins(self):
+        manifest = disk.load_manifest()
+        module = disk.load_toolchain(manifest)
+        self.assertEqual(module.RUST_VERSION, manifest["toolchain"]["rust_version"])
+        self.assertEqual(module.HOST_TRIPLE, manifest["toolchain"]["host_triple"])
+        self.assertEqual(module.RUSTC_COMMIT, manifest["toolchain"]["rustc_commit"])
+        self.assertEqual(module.CARGO_COMMIT, manifest["toolchain"]["cargo_commit"])
+        self.assertEqual(
+            tuple(module.REQUIRED_COMPONENTS),
+            tuple(manifest["toolchain"]["components"]),
+        )
+        self.assertEqual(
+            manifest["toolchain"]["source_sha256"],
+            disk.hosted.sha256_file(REPO_ROOT / disk.TOOLCHAIN_SOURCE),
+        )
+
+    def test_a_changed_toolchain_pin_or_module_is_refused(self):
+        manifest = disk.load_manifest()
+        for mutate in (
+            lambda pin: pin.update(rust_version="9.9.9"),
+            lambda pin: pin.update(cargo_commit="0" * 40),
+            lambda pin: pin.update(components=["rustc"]),
+        ):
+            changed = json.loads(json.dumps(manifest))
+            mutate(changed["toolchain"])
+            with self.subTest(changed=changed["toolchain"]):
+                with self.assertRaises(disk.GuardFailed):
+                    disk.load_toolchain(changed)
+        for mutate in (
+            lambda pin: pin.update(source="scripts/tests/other.py"),
+            lambda pin: pin.update(source_sha256="0" * 64),
+        ):
+            changed = json.loads(json.dumps(manifest))
+            mutate(changed["toolchain"])
+            with self.subTest(changed=changed["toolchain"]):
+                with self.assertRaises(disk.GuardFailed):
+                    disk.load_toolchain(changed)
 
 
 class WorkloadSourceTests(unittest.TestCase):
     def setUp(self):
         self.text = WORKLOAD_SOURCE.read_text(encoding="utf-8")
-        self.transition = (REPO_ROOT / "crates/alloto-core/src/claude_desktop/transition.rs").read_text(
+        self.transition = (
+            REPO_ROOT / "crates/alloto-core/src/claude_desktop/transition.rs"
+        ).read_text(encoding="utf-8")
+        self.cargo = (REPO_ROOT / "crates/alloto-core/Cargo.toml").read_text(
             encoding="utf-8"
         )
 
-    def test_module_is_registered_under_the_macos_test_configuration_only(self):
+    def test_module_is_registered_under_the_private_nondefault_test_feature(self):
         self.assertIn(
-            '#[cfg(all(test, target_os = "macos"))]\nmod disk_trial;',
+            '#[cfg(all(test, feature = "d-disk-trial", target_os = "macos"))]\nmod disk_trial;',
             self.transition,
         )
-        self.assertNotIn("pub mod disk_trial", self.transition)
-        self.assertNotIn("mod disk_trial;", (REPO_ROOT / "crates/alloto-core/src/lib.rs").read_text(encoding="utf-8"))
+        self.assertIn("d-disk-trial = []", self.cargo)
+        self.assertNotIn("default = [", self.cargo)
+        self.assertNotIn(
+            "mod disk_trial;",
+            (REPO_ROOT / "crates/alloto-core/src/lib.rs").read_text(encoding="utf-8"),
+        )
+
+    def test_workload_derives_its_root_only_from_the_working_directory(self):
+        for token in (
+            "std::env::current_dir()",
+            "the working directory is not the fixed synthetic root",
+            "read-control/canary",
+            "confinement_observed_before_write",
+            "staged_backup_failure_preserved_bytes",
+            "rejected_receipt_field_mismatch_refused",
+            "StaleField",
+        ):
+            self.assertIn(token, self.text, token)
+        self.assertNotIn("ALLOTO_D_CLAUDE_DISK_ROOT", self.text)
+        self.assertNotIn("canonicalize(&self.root)", self.text)
 
     def test_workload_composes_the_reviewed_primitives_and_fixed_bytes(self):
         for token in (
@@ -254,10 +333,6 @@ class WorkloadSourceTests(unittest.TestCase):
             self.text,
         )
         self.assertIn("not** a native compare-and-swap", self.text)
-        self.assertIn(
-            "ALLOTO_D_CLAUDE_DISK_RESULT",
-            self.text,
-        )
 
     def test_workload_accepts_no_command_or_caller_path(self):
         for forbidden in (
@@ -272,16 +347,16 @@ class WorkloadSourceTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, self.text, forbidden)
 
-    def test_workload_network_controls_are_the_fixed_test_net_endpoints(self):
-        self.assertIn("Ipv4Addr::new(192, 0, 2, 1)", self.text)
-        self.assertIn("EXTERNAL_PORT: u16 = 9", self.text)
-        self.assertIn("Ipv4Addr::LOCALHOST", self.text)
+    def test_workload_evidences_the_existing_field_mismatch_only(self):
+        self.assertIn("ErrorCode::StaleField", self.text)
+        self.assertNotIn("ErrorCode::StaleBackup", self.text)
+        self.assertNotIn("never live", self.text)
+        self.assertIn("does not claim the separate live-pointer check", self.text)
 
-    def test_workload_has_no_production_lease_constructor(self):
-        self.assertNotIn("#[cfg(not(test))]", self.text)
-        self.assertNotIn("pub(crate) fn native()", self.text)
-        self.assertIn("BackendLease::synthetic()", self.text)
-        self.assertNotIn("BackendLease::new()", self.text)
+    def test_workload_propagates_required_file_and_directory_syncs(self):
+        self.assertIn("sync_dir_required(directory).map_err(|_| ReplaceFailure::AfterReplace)", self.text)
+        self.assertIn("ReplaceFailure::BeforeReplace", self.text)
+        self.assertNotIn("sync_dir_best_effort", self.text)
 
 
 class MarkerTests(unittest.TestCase):
@@ -315,12 +390,13 @@ class MarkerTests(unittest.TestCase):
             lambda marker: marker.update(candidate_execution=True),
             lambda marker: marker.update(write_suite=True),
             lambda marker: marker.update(phases=list(reversed(disk.PHASES))),
-            lambda marker: marker["boundary"].pop("external"),
-            lambda marker: marker["boundary"].update(external="timeout"),
+            lambda marker: marker["boundary"].pop("read_control"),
+            lambda marker: marker["boundary"].update(read_control="allowed"),
+            lambda marker: marker["boundary"].update(read_control="timeout"),
+            lambda marker: marker["boundary"].update(scratch_read="denied"),
             lambda marker: marker["boundary"].update(external="denied"),
-            lambda marker: marker["boundary"].update(home_write="allowed"),
             lambda marker: marker["boundary"].update(extra="denied"),
-            lambda marker: marker["checks"].pop("stale_restore_refused"),
+            lambda marker: marker["checks"].pop("rejected_receipt_field_mismatch_refused"),
             lambda marker: marker["checks"].update(private_permissions_preserved=False),
             lambda marker: marker["checks"].update(extra=True),
             lambda marker: marker.update(receipts=1),
@@ -350,22 +426,108 @@ class MarkerTests(unittest.TestCase):
             disk.parse_workload_output(stdout)
 
 
+class ReadProfileTests(unittest.TestCase):
+    def profile(self):
+        return disk.build_disk_profile(
+            scratch=Path("/private/var/tmp/alloto-d-claude-abc"),
+            config_library=Path(
+                "/private/var/tmp/alloto-d-claude-abc/home/.config/Claude-3p/configLibrary"
+            ),
+            backup_root=Path(
+                "/private/var/tmp/alloto-d-claude-abc/home/.alloto/backups/Claude-3p/configLibrary"
+            ),
+            synthetic_host_home=Path(
+                "/private/var/tmp/alloto-d-claude-abc/synthetic-host-home"
+            ),
+            read_control=Path(
+                "/private/var/tmp/alloto-d-claude-abc/read-control"
+            ),
+            home_read_deny_dirs=[
+                Path("/private/var/tmp/alloto-d-claude-abc/home/.ssh"),
+                Path("/private/var/tmp/alloto-d-claude-abc/home/.claude"),
+            ],
+            loopback_port=8080,
+        )
+
+    def test_read_allowlist_is_separately_scoped_and_denies_the_controls(self):
+        profile = self.profile()
+        self.assertIn("(deny file-read*)", profile)
+        self.assertIn('(subpath "/private/var/tmp/alloto-d-claude-abc")', profile)
+        self.assertIn('(subpath "/System")', profile)
+        self.assertIn('(subpath "/usr/lib")', profile)
+        self.assertIn('(literal "/dev/null")', profile)
+        self.assertIn('(literal "/dev/urandom")', profile)
+        self.assertIn("(deny file-read*\n", profile)
+        denied = profile.split("(deny file-read*\n", 1)[1].split("\n)", 1)[0]
+        self.assertIn("synthetic-host-home", denied)
+        self.assertIn("read-control", denied)
+        self.assertIn("home/.ssh", denied)
+        self.assertIn("home/.claude", denied)
+        self.assertNotIn("/Users", profile)
+
+    def test_writes_are_only_the_two_manifest_roots(self):
+        profile = self.profile()
+        self.assertIn("(deny file-write*)", profile)
+        writes = profile.split("(allow file-write*", 1)[1]
+        writes = writes.split("\n)", 1)[0]
+        self.assertIn(
+            "/private/var/tmp/alloto-d-claude-abc/home/.config/Claude-3p/configLibrary",
+            writes,
+        )
+        self.assertIn(
+            "/private/var/tmp/alloto-d-claude-abc/home/.alloto/backups/Claude-3p/configLibrary",
+            writes,
+        )
+        self.assertNotIn("synthetic-host-home", writes)
+        self.assertNotIn("other-scratch", writes)
+        self.assertNotIn("/System", writes)
+
+    def test_network_is_denied_except_the_live_loopback_control(self):
+        profile = self.profile()
+        self.assertIn("(deny network*)", profile)
+        self.assertIn('(allow network-outbound (remote ip "localhost:8080"))', profile)
+        self.assertNotIn("localhost:*", profile)
+
+    def test_profile_is_deterministic_and_quotes_paths(self):
+        self.assertEqual(self.profile(), self.profile())
+        quoted = disk.build_disk_profile(
+            scratch=Path('/private/var/tmp/alloto-d-claude-quo"te'),
+            config_library=Path('/private/var/tmp/alloto-d-claude-quo"te/config'),
+            backup_root=Path('/private/var/tmp/alloto-d-claude-quo"te/backup'),
+            synthetic_host_home=Path("/private/var/tmp/alloto-d-claude-host"),
+            read_control=Path("/private/var/tmp/alloto-d-claude-ctl"),
+            home_read_deny_dirs=[],
+            loopback_port=8081,
+        )
+        self.assertIn(r'/private/var/tmp/alloto-d-claude-quo\"te', quoted)
+
+
 class ArtifactSelectionTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="alloto-d-disk-repo-")).resolve()
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         (self.root / "crates/alloto-core/src").mkdir(parents=True)
-        (self.root / "crates/alloto-core/Cargo.toml").write_text("[package]\n", encoding="utf-8")
-        (self.root / "crates/alloto-core/src/lib.rs").write_text("", encoding="utf-8")
-        self.target = self.root / "target/debug"
-        self.target.mkdir(parents=True)
-        self.executable = self.target / "deps/alloto_core-0123456789abcdef"
+        (self.root / "crates/alloto-core/Cargo.toml").write_text(
+            "[package]\n", encoding="utf-8"
+        )
+        (self.root / "crates/alloto-core/src/lib.rs").write_text(
+            "", encoding="utf-8"
+        )
+        self.target = self.root / "target"
+        self.executable = self.target / "debug/deps/alloto_core-0123456789abcdef"
         self.executable.parent.mkdir(parents=True)
         self.executable.write_bytes(b"synthetic executable")
         self.executable.chmod(0o755)
-        self.report = self.root / "target/alloto-d-claude-disk-artifacts.jsonl"
 
-    def row(self, *, executable=None, package_id=None, src_path=None, name="alloto_core"):
+    def row(
+        self,
+        *,
+        executable=None,
+        package_id=None,
+        src_path=None,
+        name="alloto_core",
+        features=("d-disk-trial",),
+    ):
         package_dir = self.root / "crates/alloto-core"
         return {
             "reason": "compiler-artifact",
@@ -377,64 +539,107 @@ class ArtifactSelectionTests(unittest.TestCase):
                 "src_path": src_path or str(package_dir / "src/lib.rs"),
             },
             "profile": {"test": True, "debug": True},
+            "features": list(features),
             "executable": str(executable or self.executable),
         }
 
-    def write_report(self, rows: list[dict]) -> None:
-        self.report.write_text(
-            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8"
-        )
+    def select(self, rows: list[dict]):
+        text = "".join(json.dumps(row) + "\n" for row in rows)
+        return disk.select_compiled_workload(
+            text,
+            target_dir=self.target,
+            manifest=disk.load_manifest(),
+            repo_root=self.root,
+        )[0]
 
-    def test_selects_the_single_reviewed_deps_artifact(self):
-        self.write_report([self.row()])
-        selected = disk.select_workload(disk.load_manifest(), repo_root=self.root)
-        self.assertEqual(selected, self.executable)
+    def test_selects_the_single_feature_gated_artifact(self):
+        self.assertEqual(self.select([self.row()]), self.executable)
 
     def test_accepts_the_cargo_1_100_build_directory_layout(self):
-        layout = self.target / "build/alloto-core-0123456789abcdef/out"
+        layout = self.target / "debug/build/alloto-core-0123456789abcdef/out"
         layout.mkdir(parents=True)
         executable = layout / "alloto_core-0123456789abcdef"
         executable.write_bytes(b"synthetic executable")
         executable.chmod(0o755)
-        self.write_report([self.row(executable=executable)])
-        self.assertEqual(
-            disk.select_workload(disk.load_manifest(), repo_root=self.root), executable
-        )
+        self.assertEqual(self.select([self.row(executable=executable)]), executable)
 
-    def test_refuses_an_ambiguous_or_foreign_artifact(self):
+    def test_refuses_an_ambiguous_foreign_or_unfeatured_artifact(self):
         cases = [
             [],
             [self.row(), self.row()],
             [self.row(name="other-crate")],
             [self.row(package_id="path+file:///tmp/other#0.1.0")],
             [self.row(src_path="/tmp/other.rs")],
+            [self.row(features=())],
+            [self.row(features=("test-endpoint",))],
             [self.row(executable=self.root / "outside")],
         ]
         for rows in cases:
             with self.subTest(rows=rows):
-                self.write_report(rows)
                 with self.assertRaises(disk.GuardFailed):
-                    disk.select_workload(disk.load_manifest(), repo_root=self.root)
+                    self.select(rows)
 
-    def test_refuses_a_missing_report_or_unsafe_executable(self):
-        with self.assertRaises(disk.GuardFailed):
-            disk.select_workload(disk.load_manifest(), repo_root=self.root)
-        self.report.write_text(json.dumps(self.row()) + "\n", encoding="utf-8")
+    def test_refuses_an_unsafe_executable(self):
         self.executable.chmod(0o644)
         with self.assertRaises(disk.GuardFailed):
-            disk.select_workload(disk.load_manifest(), repo_root=self.root)
+            self.select([self.row()])
 
 
-def receipt_document(
-    receipt_id: int, previous: bytes, written: bytes, *, present: bool = True
-) -> dict:
+class SealTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-d-disk-seal-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.base = self.root / "base"
+        self.base.mkdir(mode=0o700)
+        (self.base / "sealed").mkdir(mode=0o700)
+        self.source = self.root / "artifact"
+        self.source.write_bytes(b"synthetic executable bytes")
+        self.source.chmod(0o755)
+
+    def test_seals_and_reverifies_the_exact_same_bytes(self):
+        evidence = disk.seal_workload(
+            self.source, self.base, disk.load_manifest()
+        )
+        sealed = self.base / "sealed/workload"
+        self.assertEqual(evidence["sha256"], disk._sha256_bytes(self.source.read_bytes()))
+        self.assertEqual(stat.S_IMODE(sealed.stat().st_mode), 0o500)
+        disk._read_sealed(
+            sealed, expected_sha256=evidence["sha256"], expected_size=evidence["bytes"]
+        )
+
+    def test_detects_a_changed_or_repermissioned_seal(self):
+        evidence = disk.seal_workload(
+            self.source, self.base, disk.load_manifest()
+        )
+        sealed = self.base / "sealed/workload"
+        sealed.chmod(0o700)
+        with self.assertRaises(disk.GuardFailed):
+            disk._read_sealed(
+                sealed,
+                expected_sha256=evidence["sha256"],
+                expected_size=evidence["bytes"],
+            )
+        sealed.chmod(0o500)
+        sealed.chmod(0o600)
+        with open(sealed, "r+b") as handle:
+            handle.write(b"X")
+        sealed.chmod(0o500)
+        with self.assertRaises(disk.GuardFailed):
+            disk._read_sealed(
+                sealed,
+                expected_sha256=evidence["sha256"],
+                expected_size=evidence["bytes"],
+            )
+
+
+def receipt_document(receipt_id: int, previous: bytes, written: bytes) -> dict:
     return {
         "schema": 1,
         "kind": disk.WORKLOAD_KIND,
         "id": receipt_id,
         "predecessor": None,
         "binding": dict(disk.FIXED_BINDING),
-        "previous_present": present,
+        "previous_present": True,
         "previous_hex": previous.hex(),
         "written_hex": written.hex(),
     }
@@ -442,20 +647,21 @@ def receipt_document(
 
 class TrialStateVerifierTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(
-            tempfile.mkdtemp(prefix="alloto-d-disk-verify-")
-        ).resolve()
+        self.base = Path(tempfile.mkdtemp(prefix="alloto-d-disk-verify-")).resolve()
         self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
         self.config_library = self.base / "home/.config/Claude-3p/configLibrary"
         self.backup_root = self.base / "home/.alloto/backups/Claude-3p/configLibrary"
+        self.read_control = self.base / "read-control/canary"
         self.config_library.mkdir(parents=True)
         self.backup_root.mkdir(parents=True)
+        self.read_control.parent.mkdir(parents=True)
         self.paths = {
             "config_file": self.config_library / "inferenceModels.json",
             "config_library": self.config_library,
             "backup_root": self.backup_root,
             "state_file": self.backup_root / "state.json",
             "sequence": self.backup_root / "sequence",
+            "read_control": self.read_control,
         }
         self.write(self.paths["config_file"], disk.SEED)
         self.write(
@@ -466,13 +672,14 @@ class TrialStateVerifierTests(unittest.TestCase):
                     "kind": disk.WORKLOAD_KIND,
                     "binding": dict(disk.FIXED_BINDING),
                     "live": None,
-                    "last": 4,
+                    "last": 5,
                 }
             ).encode(),
         )
-        self.write(self.paths["sequence"], b"4\n")
+        self.write(self.paths["sequence"], b"5\n")
+        self.write(self.read_control, disk.READ_CONTROL_BYTES)
         self.write_receipt(1, disk.SEED_FIELD, disk.APPLIED_FIELD)
-        self.write_receipt(2, disk.APPLIED_FIELD, disk.STALE_FIELD)
+        self.write_receipt(3, disk.APPLIED_FIELD, disk.STALE_FIELD)
 
     @staticmethod
     def write(path: Path, data: bytes) -> None:
@@ -490,8 +697,9 @@ class TrialStateVerifierTests(unittest.TestCase):
 
     def test_valid_final_state_is_accepted(self):
         state = self.verify()
-        self.assertEqual(state["receipts"]["ids"], [1, 2])
+        self.assertEqual(state["receipts"]["ids"], [1, 3])
         self.assertEqual(state["config"]["bytes"], len(disk.SEED))
+        self.assertTrue(state["read_control"]["unchanged"])
 
     def test_every_material_divergence_is_refused(self):
         mutations = (
@@ -500,10 +708,13 @@ class TrialStateVerifierTests(unittest.TestCase):
             lambda: (self.config_library / "extra").write_text("x"),
             lambda: self.write(self.paths["config_file"], disk.SEED + b"\n"),
             lambda: self.write(self.paths["state_file"], b"{}"),
-            lambda: self.write(self.paths["sequence"], b"5\n"),
+            lambda: self.write(self.paths["sequence"], b"6\n"),
+            lambda: self.write(self.read_control, b"changed\n"),
             lambda: self.write(
-                self.backup_root / "receipt-3.json",
-                json.dumps(receipt_document(3, disk.SEED_FIELD, disk.APPLIED_FIELD)).encode(),
+                self.backup_root / "receipt-2.json",
+                json.dumps(
+                    receipt_document(2, disk.SEED_FIELD, disk.APPLIED_FIELD)
+                ).encode(),
             ),
             lambda: self.write(
                 self.backup_root / "receipt-1.json",
@@ -582,7 +793,7 @@ class HostedGateTests(unittest.TestCase):
 
 
 class BoundaryOrderTests(unittest.TestCase):
-    def test_boundary_proof_runs_before_the_workload_is_selected(self):
+    def test_boundary_proof_runs_before_toolchain_or_workload(self):
         with (
             mock.patch.object(disk, "require_disk_trial"),
             mock.patch.object(
@@ -590,11 +801,15 @@ class BoundaryOrderTests(unittest.TestCase):
                 "prove_boundary",
                 side_effect=disk.GuardFailed("synthetic boundary failure"),
             ),
-            mock.patch.object(disk, "select_workload") as select,
+            mock.patch.object(disk, "load_toolchain") as toolchain,
+            mock.patch.object(disk, "install_verified_toolchain") as install,
+            mock.patch.object(disk, "build_workload") as build,
         ):
             with self.assertRaises(disk.GuardFailed):
                 disk.prove_disk_round_trip()
-        select.assert_not_called()
+        toolchain.assert_not_called()
+        install.assert_not_called()
+        build.assert_not_called()
 
     def test_a_non_passed_boundary_proof_blocks_the_workload(self):
         with (
@@ -604,11 +819,13 @@ class BoundaryOrderTests(unittest.TestCase):
                 "prove_boundary",
                 return_value={"status": "refused"},
             ),
-            mock.patch.object(disk, "select_workload") as select,
+            mock.patch.object(disk, "load_toolchain") as toolchain,
+            mock.patch.object(disk, "install_verified_toolchain") as install,
         ):
             with self.assertRaises(disk.GuardFailed):
                 disk.prove_disk_round_trip()
-        select.assert_not_called()
+        toolchain.assert_not_called()
+        install.assert_not_called()
 
 
 class CliRefusalTests(unittest.TestCase):
@@ -651,19 +868,28 @@ class CliRefusalTests(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "darwin", "the synthetic tree is a macOS path")
 class SyntheticTreeTests(unittest.TestCase):
-    def test_prepare_tree_creates_only_private_empty_roots_and_canaries(self):
+    def test_prepare_tree_creates_the_private_controls(self):
         manifest = disk.load_manifest()
         paths = disk._prepare_tree(manifest)
         try:
             self.assertEqual(paths["base"].parent, Path("/private/var/tmp"))
             self.assertEqual(list(paths["config_library"].iterdir()), [])
             self.assertEqual(list(paths["backup_root"].iterdir()), [])
+            self.assertEqual(list(paths["sealed_dir"].iterdir()), [])
+            self.assertEqual(
+                disk._read_private(
+                    paths["read_control"], max_bytes=disk.MAX_TRIAL_FILE_BYTES
+                ),
+                disk.READ_CONTROL_BYTES,
+            )
+            self.assertEqual(
+                stat.S_IMODE(paths["read_control"].stat().st_mode), 0o600
+            )
+            self.assertEqual(stat.S_IMODE(paths["read_control_dir"].stat().st_mode), 0o700)
             for relative in manifest["protected"]["home_canaries"]:
                 canary = paths["home"] / relative
                 self.assertEqual(stat.S_IMODE(canary.stat().st_mode), 0o600)
-            for directory in (paths["home"], paths["host"], paths["config_library"]):
-                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
-            self.assertTrue((paths["host"] / ".ssh/id_synthetic").is_file())
+            self.assertEqual(stat.S_IMODE(paths["home"].stat().st_mode), 0o700)
         finally:
             shutil.rmtree(paths["base"], ignore_errors=True)
 
@@ -706,24 +932,28 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("git status --porcelain", self.active)
         for later in (
             "python3 -B -m unittest",
-            "cargo test",
             "d_claude_disk_trial.py --prove-disk-round-trip",
         ):
-            self.assertLess(self.active.index("Verify exact checked-out HEAD"), self.active.index(later))
+            self.assertLess(
+                self.active.index("Verify exact checked-out HEAD"),
+                self.active.index(later),
+            )
 
-    def test_compiles_the_fixed_workload_from_the_locked_graph_before_the_trial(self):
-        self.assertIn("cargo test --locked -p alloto-core --lib --no-run", self.active)
-        self.assertIn("--message-format=json", self.active)
-        self.assertIn("target/alloto-d-claude-disk-artifacts.jsonl", self.active)
-        self.assertIn("CARGO_TARGET_DIR", self.active)
-        self.assertLess(
-            self.active.index("cargo test --locked -p alloto-core"),
-            self.active.index("d_claude_disk_trial.py --prove-disk-round-trip"),
-        )
+    def test_uses_no_mutable_toolchain_action_or_separate_build_step(self):
+        for forbidden in (
+            "dtolnay",
+            "rust-toolchain@",
+            "actions-rs",
+            "cargo test",
+            "CARGO_TARGET_DIR",
+        ):
+            self.assertNotIn(forbidden, self.active)
+        self.assertIn("d1_toolchain_preflight.py", self.active)
 
     def test_trial_step_sets_both_fixed_environment_opt_ins(self):
         self.assertIn('ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"', self.active)
         self.assertIn('ALLOTO_D_CLAUDE_DISK_TRIAL: "1"', self.active)
+        self.assertIn("d_claude_disk_trial.py --check-manifest", self.active)
 
     def test_dispatch_only_no_inputs_no_secrets_no_write_permissions(self):
         self.assertIn("workflow_dispatch:", self.active)
@@ -736,10 +966,10 @@ class WorkflowTests(unittest.TestCase):
             "secrets.",
             "contents: write",
             "sudo",
-            "--offline=false",
         ):
             self.assertNotIn(forbidden, self.active)
         self.assertIn("contents: read", self.active)
+        self.assertIn("timeout-minutes: 60", self.active)
 
 
 class DocumentationTests(unittest.TestCase):
@@ -750,11 +980,13 @@ class DocumentationTests(unittest.TestCase):
             "not a native compare-and-swap",
             "does not authorise a D write suite",
             "real Claude profile",
-            "no real credential",
             "not dispatched by this branch",
+            "D write-suite execution",
+            "read allowlist",
+            "sealed",
+            "#40",
         ):
             self.assertIn(phrase, text)
-        self.assertIn("D write-suite execution", text)
 
 
 if __name__ == "__main__":

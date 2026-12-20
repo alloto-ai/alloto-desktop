@@ -1,14 +1,14 @@
 # Input-free, main-only trial for the dormant D Claude-3p real-disk round trip.
 #
-# It first runs the established synthetic boundary proof, then one fixed
-# compiled libtest workload under the same reviewed sandbox profile. There is no
-# candidate input, no arbitrary command, no caller path, no real profile, no
-# credential, no sudo, no account provisioning, no D write suite and no
-# external service for the confined workload. The compile step uses the
-# repository's pinned toolchain and locked dependency graph, and runs outside
-# the confinement. The scripts refuse unless this exact GitHub-hosted main
-# context is present. This workflow is staged for review and is not dispatched
-# by this branch.
+# It first runs the established synthetic boundary proof, then installs the
+# reviewed #40 pinned Rust toolchain from its verified archive, builds the fixed
+# workload from the locked graph into a new empty target, seals the exact
+# artifact, and runs it under a separate read-allowlist sandbox profile. There
+# is no mutable toolchain action, no candidate input, no arbitrary command, no
+# caller path, no real profile, no credential, no sudo, no account provisioning,
+# no D write suite and no external service for the confined workload. The
+# scripts refuse unless this exact GitHub-hosted main context is present. This
+# workflow is staged for review and is not dispatched by this branch.
 name: d-claude-disk-trial
 
 on:
@@ -21,11 +21,6 @@ concurrency:
   group: d-claude-disk-trial-main
   cancel-in-progress: false
 
-env:
-  CARGO_TERM_COLOR: always
-  # The fixed artifact report path is relative to this directory.
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
-
 jobs:
   disk-round-trip:
     name: D Claude-3p real-disk round trip (main only)
@@ -34,7 +29,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       github.repository == 'alloto-ai/alloto-desktop'
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Trust guard before checkout
         shell: bash
@@ -73,33 +68,10 @@ jobs:
             -p 'test_d_claude_isolation.py' -v
           python3 -B -m unittest discover -s scripts/tests \
             -p 'test_d_claude_disk_trial.py' -v
+          python3 -B -m unittest discover -s scripts/tests \
+            -p 'test_d1_toolchain_preflight.py' -v
 
-      - name: Read the pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup the pinned Rust toolchain
-        # The repository's existing CI toolchain step. The build below is the
-        # only networked step; the confined workload has no external network.
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Compile the fixed workload from the locked graph
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$CARGO_TARGET_DIR"
-          cargo test --locked -p alloto-core --lib --no-run \
-            --message-format=json > target/alloto-d-claude-disk-artifacts.jsonl
-          test -s target/alloto-d-claude-disk-artifacts.jsonl
-
-      - name: Prove the boundary, then the real-disk round trip
+      - name: Prove the boundary, install #40 pins, build, seal and round trip
         shell: bash
         env:
           ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"

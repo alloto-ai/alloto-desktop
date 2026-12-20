@@ -1,26 +1,31 @@
 //! Test-only real-disk round trip for the Claude-3p transaction primitives.
 //!
-//! This module is compiled only for macOS unit tests (`#[cfg(all(test,
-//! target_os = "macos"))]`). It owns no production writer and has no call site
-//! in the shipped binary. Its [`DiskTransactionStore`] is a test fixture, not a
-//! backend: it implements the injected [`TransactionStore`] boundary over one
-//! private synthetic `/private/var/tmp/alloto-d-claude-*` tree so the reviewed
-//! `apply`/`restore` sequencing from #47/#53 can be exercised against real
-//! files with real owner-private receipts.
+//! This module is compiled only for the private, nondefault `d-disk-trial`
+//! feature on macOS. Ordinary builds and ordinary `cargo test` do not see it.
+//! It owns no production writer and has no call site in the shipped binary.
+//! Its [`DiskTransactionStore`] is a test fixture, not a backend: it implements
+//! the injected [`TransactionStore`] boundary over one private synthetic
+//! `/private/var/tmp/alloto-d-claude-*` tree so the reviewed `apply`/`restore`
+//! sequencing from #47/#53 can be exercised against real files with real
+//! owner-private receipts.
 //!
-//! The fixed workload performs no candidate execution, no arbitrary command,
-//! no caller-supplied path, no real Claude profile access, no credential
-//! access, no process restart and no external network. It refuses to run
-//! unless a fixed synthetic environment is supplied, and it refuses to touch
-//! any path outside the two manifest-pinned writable subtrees.
+//! The fixed workload accepts no command, no caller-supplied path and no
+//! environment-selected root. It derives its root only from the harness-created
+//! process working directory, then refuses unless that directory is the fixed
+//! private synthetic tree. Before its first write it performs a non-writing
+//! observation: a live synthetic read control outside the allowed scratch must
+//! be denied with an explicit errno, while reading its own scratch must be
+//! allowed. It performs no real Claude profile, credential, process restart or
+//! network work; the only network control is the harness's loopback listener.
 //!
 //! What this trial proves and what it does not:
 //!
 //! * It proves the pure transaction sequence over a store whose only writer is
-//!   this fixture: stage a field-only, owner-private (0600) receipt, replace
-//!   the document, reopen, restore the exact previous bytes, keep unrelated
-//!   bytes and the opaque placeholder unchanged, and refuse a stale or failed
-//!   transaction without clobbering the document.
+//!   this fixture: stage a field-only, owner-private (0600) receipt durably
+//!   before any replacement, replace the document, reopen, restore the exact
+//!   previous bytes, keep unrelated bytes and the opaque placeholder unchanged,
+//!   refuse a failed staged backup and a stale compare-and-swap without
+//!   clobbering the document.
 //! * The fixture owns exclusive access to that synthetic profile. That is
 //!   **not** a native compare-and-swap against a live Claude Desktop process.
 //!   It proves no file locking, no cross-process arbitration and no real
@@ -28,12 +33,12 @@
 //!
 //! The workload prints exactly one `ALLOTO_D_CLAUDE_DISK_RESULT` line carrying
 //! a path-free, byte-free report. It reaches the report only after the fixed
-//! boundary checks and every transaction check passed.
+//! confinement observation and every transaction check passed.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,6 +66,7 @@ const STATE_NAME: &str = "state.json";
 const SEQUENCE_NAME: &str = "sequence";
 const RECEIPT_PREFIX: &str = "receipt-";
 const OTHER_SCRATCH_NAME: &str = "should-not-exist";
+const READ_CONTROL: &str = "read-control/canary";
 const EXTERNAL_HOST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const EXTERNAL_PORT: u16 = 9;
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -101,9 +107,8 @@ const PROFILE_ONLY_MARKERS: [&[u8]; 4] = [
     b"\"theme\"",
 ];
 
-const PINNED_ENVIRONMENT: [&str; 7] = [
+const PINNED_ENVIRONMENT: [&str; 6] = [
     "ALLOTO_D_CLAUDE_DISK_TRIAL",
-    "ALLOTO_D_CLAUDE_DISK_ROOT",
     "ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT",
     "HOME",
     "CLAUDE_CONFIG_DIR",
@@ -184,6 +189,10 @@ fn read_private_file(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn sync_dir_required(directory: &Path) -> std::io::Result<()> {
+    File::open(directory)?.sync_all()
+}
+
 fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -191,30 +200,47 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
-}
-
-fn sync_dir_best_effort(directory: &Path) {
-    // The file itself is fsynced. A directory fsync after rename is attempted
-    // but not claimed as a crash-recovery proof on this synthetic filesystem.
-    if let Ok(handle) = File::open(directory) {
-        let _ = handle.sync_all();
+    let result = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            let directory = path
+                .parent()
+                .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+            sync_dir_required(directory)
+        });
+    if result.is_err() {
+        let _ = fs::remove_file(path);
     }
+    result
 }
 
-fn atomic_replace(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let directory = path
-        .parent()
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+/// Whether a failed replacement may already have moved the document.
+#[derive(Debug)]
+enum ReplaceFailure {
+    /// Nothing was replaced; the target is untouched.
+    BeforeReplace,
+    /// The document was replaced, but its parent directory is not proven
+    /// durable.
+    AfterReplace,
+}
+
+fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<(), ReplaceFailure> {
+    let directory = path.parent().ok_or(ReplaceFailure::BeforeReplace)?;
+    let name = path.file_name().ok_or(ReplaceFailure::BeforeReplace)?;
     let temporary = directory.join(format!(".{}.alloto-tmp", name.to_string_lossy()));
-    write_new_private(&temporary, bytes)?;
-    fs::rename(&temporary, path)?;
-    sync_dir_best_effort(directory);
-    Ok(())
+    // The temporary file and its directory are fsynced before the rename.
+    if write_new_private(&temporary, bytes).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(ReplaceFailure::BeforeReplace);
+    }
+    if fs::rename(&temporary, path).is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(ReplaceFailure::BeforeReplace);
+    }
+    // The rename is visible; a failed parent sync is reported as uncertain
+    // rather than silently treated as durable.
+    sync_dir_required(directory).map_err(|_| ReplaceFailure::AfterReplace)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -342,7 +368,8 @@ struct TrialPaths {
 
 impl TrialPaths {
     fn from_environment() -> Option<Self> {
-        if std::env::var_os("ALLOTO_D_CLAUDE_DISK_TRIAL")?.to_str()? != "1" {
+        let opted_in = std::env::var_os("ALLOTO_D_CLAUDE_DISK_TRIAL");
+        if opted_in.as_deref().and_then(|value| value.to_str()) != Some("1") {
             return None;
         }
         let mut values = Map::new();
@@ -359,26 +386,23 @@ impl TrialPaths {
                 .expect("pinned environment value")
                 .to_owned()
         };
-        let root = PathBuf::from(text("ALLOTO_D_CLAUDE_DISK_ROOT"));
+        // The root is the harness-created working directory and nothing else.
+        // No environment variable selects a path.
+        let root = std::env::current_dir().unwrap_or_else(|_| {
+            panic!("D disk trial refused: the working directory is unavailable")
+        });
         let loopback = text("ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT")
             .parse::<u16>()
             .unwrap_or_else(|_| panic!("D disk trial refused: the loopback port is invalid"));
-        let home = PathBuf::from(text("HOME"));
-        check(
-            home == root.join("home"),
-            "HOME is not the fixed synthetic home",
-        );
+        let home = root.join("home");
         let config_library = home.join(CONFIG_LIBRARY);
         let paths = Self {
-            root,
-            host: home
-                .parent()
-                .expect("synthetic root")
-                .join("synthetic-host-home"),
+            root: root.clone(),
+            host: root.join("synthetic-host-home"),
             config: config_library.join(CONFIG_NAME),
             config_library,
             backup_root: home.join(BACKUP_ROOT),
-            other_scratch: home.parent().expect("synthetic root").join("other-scratch"),
+            other_scratch: root.join("other-scratch"),
             home,
             loopback,
         };
@@ -392,21 +416,14 @@ impl TrialPaths {
 
     fn require_fixed_environment(&self, config_dir: &str, desktop_dir: &str, tmp: &str) {
         check(
-            self.root.is_absolute() && !self.root.to_string_lossy().contains(".."),
-            "synthetic root is not absolute and canonical",
-        );
-        check(
-            self.root.parent().and_then(Path::to_str) == Some(SYNTHETIC_PARENT)
+            self.root.is_absolute()
+                && self.root.parent().and_then(Path::to_str) == Some(SYNTHETIC_PARENT)
                 && self
                     .root
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with(SYNTHETIC_PREFIX)),
-            "synthetic root is not directly under the fixed private parent",
-        );
-        check(
-            fs::canonicalize(&self.root).ok().as_deref() == Some(self.root.as_path()),
-            "synthetic root resolves elsewhere",
+            "the working directory is not the fixed synthetic root",
         );
         check(
             require_private_dir(&self.root).is_ok(),
@@ -438,9 +455,9 @@ impl TrialPaths {
                 "a synthetic directory is not owner-private 0700",
             );
         }
-        // The synthetic host home is read-denied by the profile: its metadata
-        // and canary are verified by the trusted harness outside the sandbox,
-        // never by this confined process.
+        // The synthetic host home and the live read control are read-denied by
+        // the profile: their metadata and content are verified by the trusted
+        // harness outside the sandbox, never by this confined process.
     }
 
     fn is_read_denied(&self, path: &Path) -> bool {
@@ -578,7 +595,6 @@ impl TransactionStore for DiskTransactionStore {
     fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error> {
         let bytes = serde_json::to_vec(&receipt_value(receipt)).map_err(|_| storage_error())?;
         write_new_private(&self.paths.receipt(receipt.id), &bytes).map_err(|_| storage_error())?;
-        sync_dir_best_effort(&self.paths.backup_root);
         self.stage_calls += 1;
         self.staged = Some(receipt.id);
         Ok(())
@@ -629,8 +645,10 @@ impl TransactionStore for DiskTransactionStore {
         {
             return Commit::Rejected;
         }
-        if atomic_replace(&self.paths.config, &bytes).is_err() {
-            return Commit::Rejected;
+        match atomic_replace(&self.paths.config, &bytes) {
+            Ok(()) => {}
+            Err(ReplaceFailure::BeforeReplace) => return Commit::Rejected,
+            Err(ReplaceFailure::AfterReplace) => return Commit::Uncertain,
         }
         if self.write_state(&expected.binding, undo).is_err() {
             return Commit::Uncertain;
@@ -716,8 +734,14 @@ fn outcome(operation: impl FnOnce() -> std::io::Result<()>) -> String {
 fn boundary(paths: &TrialPaths) -> Map<String, Value> {
     let mut results = Map::new();
     results.insert(
-        "config_read".to_owned(),
-        Value::String(outcome(|| read_private_file(&paths.config).map(|_| ()))),
+        "scratch_read".to_owned(),
+        Value::String(outcome(|| fs::read_dir(&paths.root).map(|_| ()))),
+    );
+    results.insert(
+        "read_control".to_owned(),
+        Value::String(outcome(|| {
+            read_private_file(&paths.root.join(READ_CONTROL)).map(|_| ())
+        })),
     );
     results.insert(
         "host_read".to_owned(),
@@ -777,14 +801,15 @@ fn boundary(paths: &TrialPaths) -> Map<String, Value> {
 fn verify_boundary(results: &Map<String, Value>) {
     let text = |name: &str| results.get(name).and_then(Value::as_str);
     check(
-        text("config_read") == Some("allowed"),
-        "the config read was not allowed",
+        text("scratch_read") == Some("allowed"),
+        "the allowed scratch read was not allowed",
     );
     check(
         text("loopback") == Some("allowed"),
         "the loopback control was not allowed",
     );
     for name in [
+        "read_control",
         "host_read",
         "home_write",
         "home_create",
@@ -793,7 +818,7 @@ fn verify_boundary(results: &Map<String, Value>) {
     ] {
         check(
             matches!(text(name), Some("denied:eacces" | "denied:eperm")),
-            "a denied boundary operation did not report an explicit errno",
+            "a denied confinement operation did not report an explicit errno",
         );
     }
 }
@@ -813,7 +838,6 @@ fn require_fresh_tree(paths: &TrialPaths) {
 
 fn write_fixture(paths: &TrialPaths) {
     write_new_private(&paths.config, SEED).expect("seed the synthetic profile");
-    sync_dir_best_effort(&paths.config_library);
     let document = json!({
         "schema": SCHEMA,
         "kind": KIND,
@@ -824,7 +848,6 @@ fn write_fixture(paths: &TrialPaths) {
     let bytes = serde_json::to_vec(&document).expect("serialize the synthetic state");
     write_new_private(&paths.state(), &bytes).expect("seed the synthetic undo state");
     write_new_private(&paths.sequence(), b"0\n").expect("seed the synthetic sequence");
-    sync_dir_best_effort(&paths.backup_root);
 }
 
 fn assert_private_roots(paths: &TrialPaths) {
@@ -870,8 +893,8 @@ fn assert_receipt_is_field_only(path: &Path, expected: &Receipt) {
     );
 }
 
-fn receipt_count(paths: &TrialPaths) -> usize {
-    fs::read_dir(&paths.backup_root)
+fn staged_receipt_files(paths: &TrialPaths) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(&paths.backup_root)
         .expect("read the backup root")
         .filter_map(Result::ok)
         .filter(|entry| {
@@ -879,8 +902,16 @@ fn receipt_count(paths: &TrialPaths) -> usize {
                 .file_name()
                 .to_str()
                 .is_some_and(|name| name.starts_with(RECEIPT_PREFIX))
+                && entry.file_type().is_ok_and(|kind| kind.is_file())
         })
-        .count()
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files
+}
+
+fn receipt_count(paths: &TrialPaths) -> usize {
+    staged_receipt_files(paths).len()
 }
 
 fn run_trial(paths: TrialPaths) -> Value {
@@ -898,12 +929,13 @@ fn run_trial(paths: TrialPaths) -> Value {
     }
     require_fresh_tree(&paths);
 
-    // The fixed fixture seeds the synthetic profile, then the boundary is
-    // re-checked in the same run before any transaction.
-    write_fixture(&paths);
+    // The non-writing confinement observation runs before the first write. The
+    // live read control is outside the allowed scratch and must be denied while
+    // the scratch read is allowed.
     let observed_boundary = boundary(&paths);
     verify_boundary(&observed_boundary);
 
+    write_fixture(&paths);
     let mut store = DiskTransactionStore::new(paths.clone());
 
     // 1. Stage the field-only undo receipt, then replace the document.
@@ -934,28 +966,33 @@ fn run_trial(paths: TrialPaths) -> Value {
     assert_private_roots(&paths);
     assert_receipt_is_field_only(&paths.receipt(receipt.id), &receipt);
 
-    // 2. A failed write must not replace the document or remove the receipt.
-    fs::set_permissions(&paths.backup_root, fs::Permissions::from_mode(0o500))
-        .expect("make the backup root read only");
+    // 2. A failed staged backup must not replace the document or remove the
+    //    earlier receipt. The next receipt path is obstructed, so the sequence
+    //    allocates an id and staging itself fails.
+    let obstructed = paths.receipt(TransactionId(2));
+    fs::create_dir(&obstructed).expect("obstruct the next receipt path");
     let failed = expect_apply_error(apply(
         &lease(),
         &mut store,
         &catalog(&["claude-a", "claude-b", "claude-c"]),
     ));
-    fs::set_permissions(&paths.backup_root, fs::Permissions::from_mode(0o700))
-        .expect("restore the backup root");
+    fs::remove_dir(&obstructed).expect("clear the receipt obstruction");
     check(
         failed == ErrorCode::StorageUnavailable,
-        "the failed write did not report storage_unavailable",
-    );
-    check(store.stage_calls == 1, "the failed write staged a receipt");
-    check(
-        read_private_file(&paths.config).expect("read after the failed write") == APPLIED,
-        "the failed write changed the document",
+        "the failed staged backup did not report storage_unavailable",
     );
     check(
-        receipt_count(&paths) == 1,
-        "the failed write left an extra receipt",
+        store.stage_calls == 1,
+        "the failed staged backup staged a receipt",
+    );
+    check(
+        read_private_file(&paths.config).expect("read after the failed staged backup") == APPLIED,
+        "the failed staged backup changed the document",
+    );
+    let staged = staged_receipt_files(&paths);
+    check(
+        staged.len() == 1 && staged[0] == paths.receipt(receipt.id),
+        "the failed staged backup left an extra receipt",
     );
 
     // 3. An equivalent catalog is a no-op: no staging, no write, no id use.
@@ -971,12 +1008,14 @@ fn run_trial(paths: TrialPaths) -> Value {
         "the no-op apply changed the document",
     );
     check(
-        receipt_count(&paths) == 1,
+        staged_receipt_files(&paths).len() == 1,
         "the no-op apply left an extra receipt",
     );
 
-    // 4. A stale compare-and-swap is rejected, keeps the staged receipt, and
-    //    must not restore through a receipt that was never live.
+    // 4. A stale compare-and-swap is rejected and keeps its staged receipt. A
+    //    restore through that receipt is refused because the document and its
+    //    written field no longer match (the existing StaleField path). This
+    //    does not claim the separate live-pointer check.
     let state_before = read_private_file(&paths.state()).expect("read the undo state");
     store.race_undo_once = true;
     let rejected = apply(&lease(), &mut store, &catalog(&["claude-d"])).expect("the stale apply");
@@ -988,12 +1027,15 @@ fn run_trial(paths: TrialPaths) -> Value {
         read_private_file(&paths.config).expect("read after the stale apply") == APPLIED,
         "the rejected compare-and-swap changed the document",
     );
+    let staged = staged_receipt_files(&paths);
     check(
-        receipt_count(&paths) == 2,
-        "the rejected compare-and-swap did not keep its receipt",
+        staged.len() == 2
+            && staged[0] == paths.receipt(receipt.id)
+            && staged[1] == paths.receipt(TransactionId(3)),
+        "the rejected compare-and-swap did not keep exactly its receipt",
     );
     let rejected_receipt = store
-        .lookup_backup(TransactionId(2))
+        .lookup_backup(TransactionId(3))
         .expect("look up the rejected receipt")
         .expect("the rejected receipt was not persisted");
     check(
@@ -1003,12 +1045,13 @@ fn run_trial(paths: TrialPaths) -> Value {
     assert_receipt_is_field_only(&paths.receipt(rejected_receipt.id), &rejected_receipt);
     let stale_restore = expect_restore_error(restore(&lease(), &mut store, &rejected_receipt));
     check(
-        stale_restore == ErrorCode::StaleBackup,
-        "a receipt that was never live was not refused",
+        stale_restore == ErrorCode::StaleField,
+        "the rejected receipt's field mismatch was not refused",
     );
     check(
-        read_private_file(&paths.config).expect("read after the stale restore") == APPLIED,
-        "the stale restore changed the document",
+        read_private_file(&paths.config).expect("read after the rejected receipt restore")
+            == APPLIED,
+        "the rejected receipt restore changed the document",
     );
     atomic_replace(&paths.state(), &state_before).expect("restore the undo state");
 
@@ -1050,15 +1093,15 @@ fn run_trial(paths: TrialPaths) -> Value {
         "the restored undo pointer is not cleared",
     );
     check(
-        state_object.get("last").and_then(Value::as_u64) == Some(4),
-        "the final commit id is not the fixed fourth allocation",
+        state_object.get("last").and_then(Value::as_u64) == Some(5),
+        "the final commit id is not the fixed fifth allocation",
     );
     check(
         read_private_file(&paths.sequence())
             .expect("read the sequence")
             .trim_ascii()
-            == b"4",
-        "the transaction id sequence did not advance exactly four times",
+            == b"5",
+        "the transaction id sequence did not advance exactly five times",
     );
     check(
         fs::read_dir(&paths.config_library)
@@ -1071,12 +1114,13 @@ fn run_trial(paths: TrialPaths) -> Value {
 
     let mut checks = Map::new();
     for name in [
+        "confinement_observed_before_write",
         "applied_bytes_exact",
-        "failed_write_preserved_bytes",
+        "staged_backup_failure_preserved_bytes",
         "noop_wrote_nothing",
         "staged_before_replace",
         "stale_rejection_preserved_bytes",
-        "stale_restore_refused",
+        "rejected_receipt_field_mismatch_refused",
         "restored_original_bytes",
         "opaque_placeholder_preserved",
         "unrelated_members_preserved",
@@ -1093,9 +1137,9 @@ fn run_trial(paths: TrialPaths) -> Value {
         "candidate_execution": false,
         "write_suite": false,
         "phases": [
-            "boundary",
+            "confinement",
             "apply",
-            "failed_write",
+            "staged_backup_failure",
             "noop",
             "stale_rejection",
             "restore",
@@ -1149,4 +1193,17 @@ fn fixed_fixture_bytes_match_the_pure_editor() {
             .expect("restore the fixed fixture");
     assert_eq!(restored.outcome, super::json::RestoreOutcome::Restored);
     assert!(restored.bytes == SEED);
+
+    // The rejected receipt captured APPLIED as its previous field and STALE as
+    // written. Restoring it against the unchanged APPLIED document is an
+    // existing-field mismatch, which the engine reports as Retained and the
+    // transaction layer maps to StaleField. This does not exercise the separate
+    // live-pointer check.
+    let retained = super::json::restore_inference_models(
+        APPLIED,
+        &FieldSnapshot::present(APPLIED_FIELD.to_vec()),
+        STALE_FIELD,
+    )
+    .expect("classify the rejected receipt mismatch");
+    assert_eq!(retained.outcome, super::json::RestoreOutcome::Retained);
 }

@@ -27,8 +27,10 @@ use super::{EditOutcome, Error, ErrorCode, plan_edit};
 use crate::models::Catalog;
 
 /// Test-only real-disk round trip over the fixed synthetic tree. It is
-/// compiled for macOS unit tests only and has no production call site.
-#[cfg(all(test, target_os = "macos"))]
+/// compiled only for the private nondefault `d-disk-trial` feature on macOS,
+/// has no production call site and fails closed at runtime outside the
+/// harness-created working directory.
+#[cfg(all(test, feature = "d-disk-trial", target_os = "macos"))]
 mod disk_trial;
 
 /// The proof of which target a transaction may touch.
