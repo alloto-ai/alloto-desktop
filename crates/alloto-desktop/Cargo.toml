@@ -13,8 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 alloto-core.workspace = true
+alloto-credentials = { path = "../alloto-credentials" }
 gpui.workspace = true
 gpui_platform.workspace = true
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 # Used only by the CI screenshot validator; png is already in Cargo.lock as a
 # transitive dependency of GPUI.
 png = "0.18.1"

@@ -6,8 +6,10 @@
 //! installed list, backup, sync time, update state, or write result. The preview
 //! example and the tests keep using the explicit fake in [`super::mock`].
 //!
-//! Nothing here reads client configuration, opens a credential store, reaches
-//! the network, or writes to disk.
+//! Nothing in this core reads client configuration, opens a credential store,
+//! reaches the network, or writes to disk. The ordinary session separately
+//! attaches the explicit Key lifecycle in [`super::credentials`]; that module
+//! touches the platform store only after a user reads or saves the key.
 
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 
@@ -176,16 +178,19 @@ impl CoreApi for OrdinaryCore {
 /// Build the session the ordinary window starts on.
 pub fn ordinary_session() -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::new()), language)
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 /// Same as [`ordinary_session_with_language`] with an injected detection result.
 pub fn ordinary_session_with_detection(detection: Detection, language: Language) -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
 #[cfg(test)]

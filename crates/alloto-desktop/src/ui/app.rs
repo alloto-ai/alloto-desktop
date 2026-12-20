@@ -1,8 +1,9 @@
 //! GPUI view for the desktop client.
 //!
-//! Presentation only: the view reads the pure [`UiSession`] state machine and
-//! never persists a key, opens the keychain, performs network I/O, writes a
-//! client configuration, or starts an application.
+//! Presentation only. The ordinary Key screen delegates explicit credential
+//! reads and saves to `UiSession`'s credential lifecycle on the background
+//! executor. The view itself does not perform network I/O, write client
+//! configuration, or start an application, and no other screen persists a key.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -12,9 +13,9 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding, Pixels,
-    ScrollHandle, SharedString, Subscription, TimedTransformation, Transformation, Window,
-    WindowAppearance, actions, canvas, div, point, px, size, svg,
+    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding,
+    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, TimedTransformation,
+    Transformation, Window, WindowAppearance, actions, canvas, div, point, px, size, svg,
 };
 
 use super::assets;
@@ -23,6 +24,7 @@ use super::contract::{
     TargetOutcome,
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
+use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
 use super::model::{KeyState, STEPS_BASE_URL, Screen, UiSession};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
@@ -341,6 +343,95 @@ impl AllotoApp {
         });
     }
 
+    /// Run one explicit credential request on the background executor and
+    /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
+    /// requests, and a stale generation is ignored when it arrives.
+    fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { job.execute().await });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_key_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_key_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_key_load() {
+            self.run_key_job(job, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_key_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_key_save() {
+            self.run_key_job(job, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reading the clipboard only happens from this explicit action or the
+    /// explicit paste shortcut. Launch, render, and load never read it.
+    fn paste_key_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            let _ = self.session.paste_key_text(&text);
+        }
+        cx.notify();
+    }
+
+    fn on_key_entry_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session.key_entry_enabled() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
+            self.paste_key_from_clipboard(cx);
+            return;
+        }
+        // Copy, cut, reveal, and select-all are intentionally not implemented
+        // for the secret.
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        match key {
+            "backspace" => {
+                self.session.backspace_key();
+                cx.notify();
+            }
+            "enter" => self.start_key_save(cx),
+            _ => {
+                if let Some(text) = event.keystroke.key_char.as_deref() {
+                    self.session.append_key_text(text);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn start_key_load_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_load(cx);
+    }
+
+    #[cfg(test)]
+    pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_save(cx);
+    }
+
+    #[cfg(test)]
+    pub fn paste_key_from_clipboard_for_test(&mut self, cx: &mut Context<Self>) {
+        self.paste_key_from_clipboard(cx);
+    }
+
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_next(cx);
         self.reveal_focused(window, cx);
@@ -641,6 +732,21 @@ impl AllotoApp {
         let input_focus = self.focus_for("key-input-field", cx);
         let focused = input_focus.is_focused(window);
         let can_validate = self.session.capabilities().demo_token;
+        let key_entry = self.session.key_entry_enabled();
+        let availability = self
+            .session
+            .key_entry_availability()
+            .unwrap_or(CredentialAvailability::Unavailable);
+        let key_status = self
+            .session
+            .key_entry_status()
+            .cloned()
+            .unwrap_or(KeyEntryStatus::Idle);
+        let key_pending = self.session.key_entry_is_pending();
+        let can_save = key_entry
+            && self.session.key_entry_has_draft()
+            && !key_pending
+            && availability != CredentialAvailability::Unavailable;
 
         // A click sets a view-local pending flag and paints one loading frame
         // before the synchronous demo dispatch runs, so the spinner is real
@@ -649,7 +755,48 @@ impl AllotoApp {
         let validating = can_validate
             && (self.active_validation_attempt.is_some()
                 || state.key_state == KeyState::Validating);
-        let (border, trailing, helper, helper_tone) = if validating {
+        let (border, trailing, helper, helper_tone) = if key_entry {
+            let text = copy.key_entry_status_text(
+                &key_status,
+                self.session.key_entry_has_draft(),
+                availability,
+            );
+            match &key_status {
+                KeyEntryStatus::Loading | KeyEntryStatus::Saving => (
+                    theme.input_line,
+                    Some(assets::ICON_SPINNER),
+                    text,
+                    theme.muted,
+                ),
+                KeyEntryStatus::Loaded => (
+                    theme.success,
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    text,
+                    theme.success,
+                ),
+                KeyEntryStatus::Denied
+                | KeyEntryStatus::Unsaved(_)
+                | KeyEntryStatus::Failed(_)
+                | KeyEntryStatus::Invalid(_) => (
+                    theme.danger,
+                    Some(assets::ICON_X_CIRCLE),
+                    text,
+                    theme.danger,
+                ),
+                KeyEntryStatus::Locked => {
+                    (theme.warn, Some(assets::ICON_WARNING), text, theme.warn)
+                }
+                KeyEntryStatus::SessionOnly => {
+                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
+                }
+                KeyEntryStatus::Unavailable => {
+                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
+                }
+                KeyEntryStatus::Idle | KeyEntryStatus::Missing => {
+                    (theme.input_line, None, text, theme.muted)
+                }
+            }
+        } else if validating {
             (
                 theme.input_line,
                 Some(assets::ICON_SPINNER),
@@ -719,12 +866,13 @@ impl AllotoApp {
                 }
             }
         };
-        let focusable_field = can_validate
-            && (validating
-                || matches!(
-                    state.key_state,
-                    KeyState::Missing | KeyState::Ready | KeyState::Validating
-                ));
+        let focusable_field = (key_entry && self.session.key_entry_can_input())
+            || (can_validate
+                && (validating
+                    || matches!(
+                        state.key_state,
+                        KeyState::Missing | KeyState::Ready | KeyState::Validating
+                    )));
         let border = if focused && focusable_field {
             theme.accent
         } else {
@@ -762,7 +910,7 @@ impl AllotoApp {
             .border_color(color(border))
             .cursor_text()
             .track_focus(&input_focus)
-            .tab_stop(can_validate)
+            .tab_stop(focusable_field)
             .focus_visible({
                 let ring = focus_ring(theme);
                 move |style| style.shadow(ring.clone())
@@ -770,10 +918,13 @@ impl AllotoApp {
             .on_click({
                 let handle = input_focus.clone();
                 move |_: &ClickEvent, window, cx| {
-                    if can_validate {
+                    if focusable_field {
                         handle.focus(window, cx);
                     }
                 }
+            })
+            .when(key_entry, |this| {
+                this.on_key_down(cx.listener(Self::on_key_entry_key_down))
             })
             .child(self.focus_probe("key-input-field"))
             .child(icon(assets::ICON_KEY, 18.0, theme.muted))
@@ -794,7 +945,52 @@ impl AllotoApp {
                 })
             });
 
-        if validating {
+        if key_entry {
+            if key_pending {
+                field = field.child(loading_button(
+                    copy.text("处理中…", "Working…").to_owned(),
+                    theme,
+                ));
+            } else if can_save {
+                let label = if availability == CredentialAvailability::SessionOnly {
+                    ButtonLabel::UseSessionKey
+                } else {
+                    ButtonLabel::SaveKey
+                };
+                field = field.child(primary_button(
+                    "btn-save-key".to_owned(),
+                    self.focus_for("btn-save-key", cx),
+                    self.focus_probe("btn-save-key"),
+                    label.text(copy.language),
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_key_save(cx);
+                    }),
+                ));
+            } else {
+                let label = if availability == CredentialAvailability::SessionOnly {
+                    ButtonLabel::UseSessionKey
+                } else {
+                    ButtonLabel::SaveKey
+                };
+                field = field.child(disabled_button(
+                    "btn-save-key-disabled",
+                    label.text(copy.language),
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    theme,
+                ));
+            }
+            // Model fetch and configuration are still deferred, so Continue
+            // remains visibly unavailable even though the key itself can be
+            // entered and saved.
+            field = field.child(disabled_button(
+                "btn-continue-unavailable",
+                ButtonLabel::Continue.text(copy.language),
+                Some(assets::ICON_ARROW_RIGHT),
+                theme,
+            ));
+        } else if validating {
             field = field.child(loading_button(
                 ButtonLabel::Validating.text(copy.language),
                 theme,
@@ -845,7 +1041,13 @@ impl AllotoApp {
             field.into_any_element()
         };
 
-        div()
+        let storage_note = if key_entry {
+            copy.key_entry_storage_note(availability)
+        } else {
+            copy.key_storage_note()
+        };
+
+        let mut content = div()
             .id("screen-key")
             .flex()
             .flex_col()
@@ -860,7 +1062,59 @@ impl AllotoApp {
                     .px(px(4.))
                     .min_h(px(36.))
                     .child(helper),
-            )
+            );
+
+        if key_entry && self.session.key_entry_can_input() {
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .px(px(4.));
+            if availability == CredentialAvailability::Persistent {
+                actions = actions.child(link_button(
+                    "btn-load-key".to_owned(),
+                    self.focus_for("btn-load-key", cx),
+                    self.focus_probe("btn-load-key"),
+                    ButtonLabel::LoadSavedKey.text(copy.language),
+                    Some(assets::ICON_REFRESH),
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_key_load(cx);
+                    }),
+                ));
+            }
+            actions = actions
+                .child(link_button(
+                    "btn-paste-key".to_owned(),
+                    self.focus_for("btn-paste-key", cx),
+                    self.focus_probe("btn-paste-key"),
+                    ButtonLabel::PasteKey.text(copy.language),
+                    None,
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.paste_key_from_clipboard(cx);
+                    }),
+                ))
+                .child(link_button(
+                    "btn-clear-key".to_owned(),
+                    self.focus_for("btn-clear-key", cx),
+                    self.focus_probe("btn-clear-key"),
+                    ButtonLabel::Clear.text(copy.language),
+                    None,
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.session.clear_key_draft();
+                        cx.notify();
+                    }),
+                ));
+            content = content.child(actions);
+        }
+
+        content
             .child(
                 div()
                     .flex()
@@ -870,7 +1124,7 @@ impl AllotoApp {
                     .text_size(px(13.))
                     .text_color(color(theme.muted))
                     .child(icon(assets::ICON_LOCK, 15.0, theme.muted))
-                    .child(copy.key_storage_note()),
+                    .child(storage_note),
             )
             .into_any_element()
     }
@@ -894,6 +1148,8 @@ impl AllotoApp {
                 theme,
                 if self.session.capabilities().demo_token {
                     copy.no_key_guidance()
+                } else if self.session.key_entry_enabled() {
+                    copy.key_entry_missing_guidance()
                 } else {
                     copy.key_unavailable_guidance()
                 },
@@ -1387,6 +1643,8 @@ impl AllotoApp {
                         .text_color(color(theme.warn))
                         .child(if self.session.capabilities().demo_token {
                             copy.no_key_guidance()
+                        } else if self.session.key_entry_enabled() {
+                            copy.key_entry_missing_guidance()
                         } else {
                             copy.key_unavailable_guidance()
                         }),
@@ -1771,6 +2029,8 @@ impl AllotoApp {
                     theme,
                     if self.session.capabilities().demo_token {
                         copy.steps_no_key()
+                    } else if self.session.key_entry_enabled() {
+                        copy.key_entry_missing_guidance()
                     } else {
                         copy.key_unavailable_guidance()
                     },
