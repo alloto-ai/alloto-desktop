@@ -1,9 +1,10 @@
-# alloto-credentials
+# `alloto_credentials`
 
-Native storage for **one** value: the Alloto API key. The crate is a normal
-member of the repository workspace after D1; it owns only the macOS Keychain
-and Windows Credential Manager access, not the GPUI app, client configuration,
-packaging, or network validation.
+Native storage for **one** value: the Alloto API key. The crate owns only the
+macOS Keychain access; persistent Windows storage is disabled by default
+because a Credential Manager generic credential is per-user, not app-isolated.
+It does not own the GPUI app, client configuration, packaging, or network
+validation.
 
 ## What is implemented
 
@@ -11,20 +12,18 @@ packaging, or network validation.
   - macOS: the pinned user-domain default file **Keychain** (generic
     password), service `ai.alloto.desktop`, account `api-key`; local only,
     non-synchronized, no Data Protection entitlement assumption;
-  - Windows: Credential Manager **generic credential**, target
-    `ai.alloto.desktop/api-key`, user name `api-key`, persisted for the local
-    machine.
-- `CredentialStore::native()` pins the macOS file keychain once. All queries
-  use that exact `SecKeychain` via `kSecMatchSearchList`, never the default
-  search list. Resolution failure fails closed.
+  - Windows: the fixed Credential Manager generic target
+    `ai.alloto.desktop/api-key` remains defined for a future app-bound
+    implementation, but persistent storage is disabled by default.
+- `CredentialStore::native()` pins the macOS file keychain once and records its
+  path. All queries use that exact `SecKeychain` via `kSecMatchSearchList`,
+  never the default search list. Resolution failure fails closed.
 - A small synchronous API: `read`, `store`, `remove`, and `status` on
   `CredentialStore`.
-- **First save works.** `store` creates the fixed item on the first call and
-  replaces it on later calls. On macOS creation passes the pinned keychain via
-  `kSecUseKeychain`. A duplicate returns the update path through the same
-  explicit keychain. A successful write is confirmed with an attributes-only
-  query against that same keychain; an unconfirmed write returns
-  `CredentialError::WriteNotConfirmed` instead of a false success.
+- **macOS first save works.** `store` creates the fixed item on the first call
+  and replaces it on later calls. Creation passes the pinned keychain via
+  `kSecUseKeychain` and uses the **default Keychain access object**, which
+  trusts the current application. There is no "allow any application" ACL.
 - Typed, secret-free outcomes: `ReadOutcome::{Found, Missing}`,
   `RemoveOutcome::{Removed, Missing}`, `CredentialStatus::{Present, Missing}`,
   and `CredentialError`.
@@ -32,46 +31,54 @@ packaging, or network validation.
   no `Display`, and zeroization on drop. `ReadOutcome`'s `Debug` is redacted
   too.
 - macOS `status` is an attributes-only query against the same explicit
-  keychain; it does not request or decrypt the secret. Windows reads and
-  immediately scrubs/frees the fixed blob without parsing or exposing it.
+  keychain; it does not request or decrypt the secret.
 - A per-instance mutex serializes backend calls.
-- On targets without a native Alloto store, construction fails closed with
-  `CredentialError::Unavailable`. The crate still compiles so workspace-wide
-  checks can cover it. There is no file, environment-variable, argument, or
-  in-memory fallback.
+- On Windows and on targets without a native Alloto store, construction fails
+  closed with `CredentialError::Unavailable`. The crate still compiles so
+  workspace-wide checks can cover it. There is no file, environment-variable,
+  argument, or in-memory fallback.
 
-The native libraries are the maintained `security-framework` crate (Apple
-Security.framework) and `windows-sys` (Credential Manager
-`CredWriteW`/`CredReadW`/`CredDeleteW`).
-
-### macOS location and ACL choice
+## macOS location, ACL, and fallback handling
 
 The app is currently unsigned and targets macOS 12.0. The Data Protection
 Keychain requires code-signing entitlements, so this backend deliberately uses
 the user-domain default **file keychain** instead. `CredentialStore::native()`
-resolves it once with `SecKeychain::default_for_domain(User)`; if that fails,
-the store is not created. Every query uses that same `SecKeychain` and the
-exact Alloto service/account.
+resolves it once with `SecKeychain::default_for_domain(User)` and records its
+path. Every query uses that same `SecKeychain` and the exact Alloto
+service/account.
 
-The first-save item is created with an access object whose **decryption ACL
-has no application list and does not require the passphrase**. This is the same
-policy as `security add-generic-password -A`, built from Apple's
-`create_access` in `SecurityTool/macOS/access_utils.c`. An unsigned app has no
-stable code identity across builds; the default ACL is bound to the creating
-binary, so it would ask for permission (or fail closed when prompts are
-disabled) after every upgrade. The value is still encrypted by the Keychain
-and is readable only in the logged-in user's session. The trade-off is explicit:
-any application running as that user can read the item without a prompt. The
-alternative — a build-specific ACL — would break the "read again after upgrade"
-requirement for an unsigned app. There is no plaintext fallback.
+The item is created with the default Keychain access object. The current build
+can read and replace it, but a different build is denied or needs
+reauthorization. This is intentional:
 
-macOS `SecItemAdd` and `SecKeychainAddGenericPassword` fall back to the current
-default keychain only when the explicit keychain handle is no longer available.
-The post-write presence check turns that into `WriteNotConfirmed` instead of a
-silent write to another keychain.
+- the crate does **not** create an ACL that allows any application;
+- it does **not** claim that a replaced or upgraded app can silently read the
+  old item;
+- after an update the user may need to authorize the item again or re-enter the
+  key;
+- a failed replace leaves the previous value unchanged.
+
+Before every create, the recorded keychain path is compared with the current
+user default and the keychain file is confirmed present. A mismatch or missing
+file fails closed without writing. Apple's legacy add path can fall back to the
+current default keychain only when the explicit keychain handle is no longer
+available; if a create still cannot be confirmed in the pinned keychain, the
+fixed item is removed from the current default before the error is returned. A
+successful create is confirmed with an attributes-only query. No success is
+reported for an unconfirmed write, and there is no plaintext fallback.
+
+## Windows: disabled by default
+
+A Windows Credential Manager generic credential is scoped to the logged-in
+user, not to an application. Until Alloto has a packaged/signed app identity
+with app-bound protection, `CredentialStore::native()` returns
+`CredentialError::Unavailable` on Windows and does not read, write, or delete a
+credential. The fixed-target backend code is kept for a future explicit opt-in
+once an app identity exists; it is not reachable by default.
 
 ## Deliberately absent
 
+- No "allow any application" Keychain ACL.
 - No file, environment-variable, CLI-argument, or alternate-store fallback. A
   failed save is reported; it never writes plaintext.
 - No network request and no server-side key validation.
@@ -86,15 +93,15 @@ silent write to another keychain.
 ```rust
 use alloto_credentials::{ApiKey, CredentialStore, ReadOutcome};
 
-let store = CredentialStore::native()?;
+let store = CredentialStore::native()?; // Windows: Unavailable by default
 let key = ApiKey::parse(user_input)?;
-store.store(&key)?; // first save creates, later calls replace
+store.store(&key)?; // macOS first save creates; later calls replace
 
 match store.read()? {
     ReadOutcome::Found(key) => {
         // Pass `key.expose()` only to the one request that needs it.
     }
-    ReadOutcome::Missing => { /* first run */ }
+    ReadOutcome::Missing => { /* first run, or no authorized item */ }
 }
 
 let _ = store.status()?;   // Present / Missing, without returning the key
@@ -102,17 +109,17 @@ let _ = store.remove()?;   // Removed / Missing
 ```
 
 `ApiKey::parse` rejects empty/whitespace-only values, control characters, and
-values over 2560 bytes (the Windows generic-credential blob limit). It does
-**not** trim or rewrite a valid key.
+values over 2560 bytes. It does **not** trim or rewrite a valid key.
 
 ## Blocking and GPUI integration
 
-All methods are blocking and may wait for an OS unlock prompt. The D1/GPUI
+All methods are blocking and may wait for an OS unlock prompt. The desktop
 adapter must:
 
 1. Resolve `CredentialStore::native()?` once and keep it as one
    `Arc<CredentialStore>` for the process. Construction can fail closed on
-   macOS if the user-domain default file keychain is unavailable.
+   macOS if the keychain is unavailable, and on Windows it always fails closed
+   until an app identity exists.
 2. Call it from a background task (`cx.background_executor()` or equivalent),
    never from a GPUI render/update closure, and deliver the typed result back
    to the foreground through a channel.
@@ -121,42 +128,33 @@ adapter must:
    implementation, or another thread holding the gate safe. Do not re-enter a
    store call while one is in flight.
 4. Treat `InteractionRequired` as "ask the user to unlock and retry later".
-   `AccessDenied` is a refusal or a cancelled prompt. Never fall back to a
-   file, environment variable, or another store.
-5. Map the outcomes into the UI `RowState`/`ErrorCode` without adding the key
-   or the stored bytes to reports. The UI's `ApiKey` and this crate's `ApiKey`
-   are distinct on purpose; expose the secret only at the HTTP call site.
+   Treat `AccessDenied` as a refusal or cancelled prompt; after an app update it
+   can mean the user must reauthorize the item or re-enter the key. On Windows,
+   `Unavailable` from `native()` means persistent storage is intentionally
+   disabled. Never fall back to a file, environment variable, or another store.
+5. Map outcomes into the UI without adding the key or the stored bytes to
+   reports. The UI's `ApiKey` and this crate's `ApiKey` are distinct on purpose;
+   expose the secret only at the HTTP call site.
 
-Suggested wiring:
-
-```text
-startup status task -> CredentialStatus
-user enters key       -> ApiKey::parse -> store -> fetch_models
-configure/undo        -> read or remove as configured
-```
-
-Do not read the key from CLI arguments, stdin, the environment, or a file in
-this backend. The CLI may accept a key from its existing `--key-stdin` flow, but
-the credential backend only receives an already-validated `ApiKey`.
-
-## Workspace and checks
+## Workspace checks
 
 The crate is in the root workspace:
 
 ```sh
 cargo test --locked -p alloto-credentials
-cargo clippy --locked -p alloto-credentials --all-targets -- -D warnings
+cargo clippy --locked -p alloto-credentials --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 ```
 
 The normal macOS/Windows desktop CI covers the inert unit tests through
 `cargo nextest --workspace`. The dedicated `credentials-native` workflow covers
-the native tests and the upgrade proof.
+the native tests and the app-bound cross-build denial check.
 
 ## Native tests (disposable environment only)
 
-The native tests write the fixed Alloto identity. They refuse to run unless
-`ALLOTO_NATIVE_CREDENTIAL_TEST=1` is set and either:
+The native tests write the fixed Alloto identity only in a disposable
+environment. They refuse to run unless `ALLOTO_NATIVE_CREDENTIAL_TEST=1` is set
+and either:
 
 - `GITHUB_ACTIONS=true` with `RUNNER_ENVIRONMENT=github-hosted`, or
 - `ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1` inside a disposable macOS VM.
@@ -166,44 +164,50 @@ the user default, disables interaction, removes the item at the start, and
 restores/deletes the temporary keychain on drop. It checks:
 
 1. missing status/read/remove;
-2. first create;
+2. first create with the default app-bound access object;
 3. replace;
-4. reopening the store;
+4. reopening the store in the same build;
 5. a locked keychain returns a typed failure for read and replace, not a
    prompt or a plaintext fallback;
 6. the failed replace still reads the previous value after unlock;
 7. delete and missing-again.
 
-The Windows test does the same lifecycle on the fixed Credential Manager target
-(no locked/denial case; Credential Manager has no equivalent prompt).
-
-The upgrade proof builds the current crate and a read-only fixture pinned from
-commit `380a224` (the pre-first-create build):
+The cross-build check builds the current crate and a read-only fixture pinned
+from commit `380a224`:
 
 ```sh
 ALLOTO_NATIVE_CREDENTIAL_TEST=1 \
 ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1 \
-bash scripts/tests/credentials-native-upgrade.sh
+bash scripts/tests/credentials-native-cross-build.sh
 ```
 
-It creates the item with the current build, reads it with the pinned old build,
-reads it again with the current build, and removes it. The output lists the
-upgrade result separately:
+It creates the item with the current build, expects the pinned old build to be
+**denied**, reads the item again with the current build, and removes it:
 
 ```text
 new_build_first_save=STORED MATCH
-legacy_380a224_read=MATCH
+other_build_read=DENIED
 new_build_reopen_read=MATCH
 new_build_status=PRESENT
 new_build_remove=REMOVED
+cross_build_reauthorization_required=true
 result=passed
 ```
 
-On GitHub-hosted macOS the script builds from source. In a Tart guest without a
-Rust toolchain or network, build the three binaries on the matching host
-architecture and pass them via `ALLOTO_CREDENTIAL_PROBE_BIN` and
-`ALLOTO_CREDENTIAL_LEGACY_BIN`; the script then skips its `cargo build` calls.
-No key is printed: the helper reads only synthetic input and compares it.
+If the pinned build can read the item, the test fails: that would mean the
+item is not app-bound. The test does not claim a seamless upgrade.
 
-Do not run these tests on a developer machine, and do not trigger the workflow
-from a local worktree.
+The script gets executable paths from `cargo build --message-format=json`
+instead of guessing a target directory, so it works when hosted CI sets
+`CARGO_TARGET_DIR`. The pinned fixture is built with its own
+`CARGO_TARGET_DIR` under its directory.
+
+The Windows test checks that `CredentialStore::native()` returns
+`CredentialError::Unavailable` and does not touch Credential Manager.
+
+Do not run these tests on a developer machine. For a disposable Tart guest
+without a Rust toolchain or network, build the test binary and the two helper
+binaries on the matching host architecture and pass the helpers via
+`ALLOTO_CREDENTIAL_PROBE_BIN` and `ALLOTO_CREDENTIAL_PINNED_READER_BIN`; the
+script then skips its builds. No key is printed: the helpers read only
+synthetic input and compare it.

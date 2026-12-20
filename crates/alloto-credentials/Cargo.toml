@@ -11,7 +11,7 @@ description = "Alloto-only macOS Keychain and Windows Credential Manager storage
 # checks cover it on every desktop image.
 
 [features]
-# Build the macOS-only process helper used by the upgrade proof. The normal
+# Build the macOS-only process helper used by the cross-build check. The normal
 # library and tests do not need it, and skipping it on Windows/Linux keeps
 # `cargo clippy --all-targets` cross-platform.
 macos-test-helper = []

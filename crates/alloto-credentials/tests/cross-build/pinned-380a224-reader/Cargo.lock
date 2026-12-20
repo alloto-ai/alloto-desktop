@@ -3,7 +3,7 @@
 version = 4
 
 [[package]]
-name = "alloto-credentials-legacy-reader"
+name = "alloto-credentials-pinned-380a224-reader"
 version = "0.0.0"
 dependencies = [
  "core-foundation",

@@ -1,9 +1,9 @@
 [package]
-name = "alloto-credentials-legacy-reader"
+name = "alloto-credentials-pinned-380a224-reader"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "Pinned read-only snapshot of the pre-first-create Alloto credential build"
+description = "Pinned 380a224 reader used to prove app-bound cross-build denial"
 
 # Standalone test fixture. It deliberately has its own workspace so the
 # repository root lockfile and workspace checks do not include this old build.

@@ -13,6 +13,11 @@
 //! The temporary keychain has a test-only password and is removed afterwards.
 //! User interaction is disabled for the whole test so a missing keychain or a
 //! locked item returns a typed error instead of a prompt.
+//!
+//! This test uses one build and therefore checks the authorized same-build
+//! lifecycle. A different build must be denied by the default app-bound access
+//! object; that is checked by
+//! `scripts/tests/credentials-native-cross-build.sh`.
 
 #![cfg(target_os = "macos")]
 
@@ -25,7 +30,8 @@ use std::process::Command;
 use security_framework::os::macos::keychain::{KeychainUserInteractionLock, SecKeychain};
 
 use alloto_credentials::{
-    ApiKey, CredentialError, CredentialStatus, CredentialStore, ReadOutcome, RemoveOutcome,
+    ACCOUNT, ApiKey, CredentialError, CredentialStatus, CredentialStore, ReadOutcome,
+    RemoveOutcome, SERVICE,
 };
 
 const TEST_PASSWORD: &str = "alloto-test-only-keychain";
@@ -59,8 +65,8 @@ fn run_security(args: &[&str]) -> String {
         .expect("run /usr/bin/security");
     assert!(
         output.status.success(),
-        "/usr/bin/security {:?} failed with {:?}: {}",
-        args,
+        "/usr/bin/security {} failed with {:?}: {}",
+        args.first().copied().unwrap_or(""),
         output.status.code(),
         String::from_utf8_lossy(&output.stderr)
     );
@@ -136,6 +142,18 @@ impl DisposableKeychain {
             &self.path.to_string_lossy(),
         ]);
     }
+
+    fn create_other_keychain(&self) -> PathBuf {
+        let path = self.dir.join("other.keychain-db");
+        let text = path.to_string_lossy();
+        run_security(&["create-keychain", "-p", TEST_PASSWORD, &text]);
+        run_security(&["unlock-keychain", "-p", TEST_PASSWORD, &text]);
+        path
+    }
+
+    fn set_default(&self, path: &Path) {
+        run_security(&["default-keychain", "-s", &path.to_string_lossy()]);
+    }
 }
 
 impl Drop for DisposableKeychain {
@@ -165,9 +183,28 @@ fn key(value: &str) -> ApiKey {
     ApiKey::parse(value).expect("synthetic test key")
 }
 
-fn found_key(outcome: ReadOutcome) -> String {
+fn item_exists_in_keychain(path: &Path) -> bool {
+    let output = Command::new("/usr/bin/security")
+        .args([
+            "find-generic-password",
+            "-s",
+            SERVICE,
+            "-a",
+            ACCOUNT,
+            &path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run /usr/bin/security find-generic-password");
+    match output.status.code() {
+        Some(0) => true,
+        Some(44) => false,
+        code => panic!("unexpected security find status: {code:?}"),
+    }
+}
+
+fn assert_found(outcome: ReadOutcome, expected: &str) {
     match outcome {
-        ReadOutcome::Found(key) => key.expose().to_owned(),
+        ReadOutcome::Found(key) => assert!(key.expose() == expected, "stored key did not match"),
         ReadOutcome::Missing => panic!("expected the fixed Alloto item to exist"),
     }
 }
@@ -195,24 +232,49 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert!(matches!(store.read(), Ok(ReadOutcome::Missing)));
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Missing);
 
-    // First create.
+    // A changed default must not redirect the write. The pinned store may
+    // still write to its selected keychain, or fail closed if it notices the
+    // change; either way the other keychain must stay untouched.
+    let other_path = fixture.create_other_keychain();
+    fixture.set_default(&other_path);
+    let result = store.store(&first);
+    let other_present = item_exists_in_keychain(&other_path);
+    let pinned_present = store.status().expect("status") == CredentialStatus::Present;
+    assert!(
+        !other_present,
+        "a create must not fall back to the other keychain"
+    );
+    match result {
+        Ok(()) => assert!(
+            pinned_present,
+            "a successful create must be in the pinned keychain"
+        ),
+        Err(CredentialError::Unavailable | CredentialError::WriteNotConfirmed) => assert!(
+            !pinned_present,
+            "a failed create must not leave the key in the pinned keychain"
+        ),
+        Err(error) => panic!("unexpected create error: {error:?}"),
+    }
+    fixture.set_default(fixture.path());
+    let _ = store.remove();
+    run_security(&["delete-keychain", &other_path.to_string_lossy()]);
+    assert_eq!(store.status().expect("status"), CredentialStatus::Missing);
+
+    // First create with the default app-bound access object.
     store.store(&first).expect("first store creates the item");
     assert_eq!(store.status().expect("status"), CredentialStatus::Present);
-    assert_eq!(found_key(store.read().expect("read")), FIRST_KEY);
+    assert_found(store.read().expect("read"), FIRST_KEY);
 
     // Replace.
     store
         .store(&second)
         .expect("second store replaces the item");
-    assert_eq!(found_key(store.read().expect("read")), SECOND_KEY);
+    assert_found(store.read().expect("read"), SECOND_KEY);
 
     // Reopen the store, as a restarted process would.
     drop(store);
     let store = CredentialStore::native().expect("reopen the disposable keychain");
-    assert_eq!(
-        found_key(store.read().expect("read after reopen")),
-        SECOND_KEY
-    );
+    assert_found(store.read().expect("read after reopen"), SECOND_KEY);
 
     // A locked keychain with interaction disabled is a typed failure, not a
     // prompt or a plaintext fallback.
@@ -241,10 +303,7 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert!(!format!("{write_error:?}").contains(THIRD_KEY));
 
     fixture.unlock();
-    assert_eq!(
-        found_key(store.read().expect("read after unlock")),
-        SECOND_KEY
-    );
+    assert_found(store.read().expect("read after unlock"), SECOND_KEY);
 
     // Delete.
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Removed);

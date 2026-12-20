@@ -6,7 +6,7 @@
 //! | Platform | Native store | Identity |
 //! | --- | --- | --- |
 //! | macOS | pinned user-domain default file Keychain | service [`SERVICE`], account [`ACCOUNT`] |
-//! | Windows | Credential Manager generic credential | target `ai.alloto.desktop/api-key` |
+//! | Windows | disabled by default; the generic target is per-user, not app-isolated | target `ai.alloto.desktop/api-key` |
 //!
 //! There is no file, environment-variable, CLI-argument, or alternate-store
 //! fallback. On other targets construction fails closed with
@@ -15,12 +15,29 @@
 //! or writes user/client configuration.
 //!
 //! On macOS the user-domain default file keychain is resolved once during
-//! [`CredentialStore::native`]. Queries pass that exact `SecKeychain` via
-//! `kSecMatchSearchList` and creation passes it via `kSecUseKeychain`; they do
-//! not use the default keychain search list or the Data Protection keychain.
-//! A missing keychain fails closed. [`CredentialStore::store`] creates the
-//! fixed item on first use, replaces it afterwards, and confirms that the item
-//! is present in the pinned keychain after every write.
+//! [`CredentialStore::native`], and its path is recorded. Queries pass that
+//! exact `SecKeychain` via `kSecMatchSearchList` and creation passes it via
+//! `kSecUseKeychain`; they do not use the default keychain search list or the
+//! Data Protection keychain. A missing keychain fails closed.
+//!
+//! The macOS item is created with the default Keychain access object, which
+//! trusts the current application. The same build can read and replace the
+//! key, but a different build is denied or requires reauthorization. This
+//! crate does not create an "allow any application" ACL and does not claim a
+//! seamless cross-build upgrade: after an app update the user may need to
+//! authorize the item again or re-enter the key. A failed replace leaves the
+//! previous value unchanged.
+//!
+//! Before every macOS create, the recorded keychain path is compared with the
+//! current user default and the keychain file is confirmed present. A mismatch
+//! or missing file fails closed without writing. If a create still cannot be
+//! confirmed in the pinned keychain, the fixed item is removed from the current
+//! default before the error is returned. There is no plaintext fallback.
+//!
+//! Windows Credential Manager generic credentials are scoped to the logged-in
+//! user, not to an application. Until Alloto has a packaged/signed app identity
+//! with app-bound protection, [`CredentialStore::native`] fails closed on
+//! Windows and does not persist a key.
 //!
 //! # Blocking and GPUI integration
 //!
@@ -39,7 +56,12 @@
 //!    flight. That is the reentrancy rule; the gate does not make nested calls
 //!    on the same thread safe.
 //! 4. Treat [`CredentialError::InteractionRequired`] as "ask the user to unlock
-//!    and retry later", not as a reason to read a file or fall back.
+//!    and retry later", not as a reason to read a file or fall back. Treat
+//!    [`CredentialError::AccessDenied`] as a refusal or cancelled prompt; on a
+//!    different app build it can mean the user must reauthorize or re-enter the
+//!    key. On Windows, [`CredentialError::Unavailable`] from
+//!    [`CredentialStore::native`] means persistent storage is intentionally
+//!    disabled.
 //!
 //! # Secret handling
 //!
@@ -52,9 +74,9 @@
 
 #![warn(missing_docs)]
 // The only native calls outside the safe wrapper crates are the Windows
-// Credential Manager bindings and the macOS access-object call that creates the
-// fixed item with an "any application" ACL. Both live in modules that opt in
-// explicitly with `#![allow(unsafe_code)]`; the rest of the crate stays safe.
+// Credential Manager bindings and the macOS keychain-path query used to detect
+// a changed default store. Both live in modules that opt in explicitly with
+// `#![allow(unsafe_code)]`; the rest of the crate stays safe.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -97,10 +119,10 @@ pub struct CredentialStore {
 impl CredentialStore {
     /// Create the store for the current platform.
     ///
-    /// On macOS this resolves the user-domain default file keychain once and
-    /// fails closed if it is unavailable. It does not read, store, or delete a
-    /// key. On Windows construction is inert. On any other target it fails
-    /// closed with [`CredentialError::Unavailable`].
+    /// On macOS this resolves the user-domain default file keychain once,
+    /// records its path, and fails closed if it is unavailable. It does not
+    /// read, store, or delete a key. On Windows and on any other target it
+    /// fails closed with [`CredentialError::Unavailable`].
     pub fn native() -> Result<Self, CredentialError> {
         Ok(Self {
             backend: Box::new(platform::NativeBackend::new()?),
@@ -120,11 +142,17 @@ impl CredentialStore {
     ///
     /// On macOS the first call creates generic-password item
     /// `ai.alloto.desktop` / `api-key` in the pinned user-domain default file
-    /// keychain; later calls replace that item. If the operating system cannot
-    /// create or update the item, the call returns a typed error and never
-    /// writes a file, an environment variable, or another store. A successful
-    /// write is confirmed against the same pinned keychain; an unconfirmed
-    /// write returns [`CredentialError::WriteNotConfirmed`].
+    /// keychain with the default app-bound access object; later calls replace
+    /// that item. A different app build may be denied or require
+    /// reauthorization; the caller must then ask the user to allow access or
+    /// re-enter the key.
+    ///
+    /// If the operating system cannot create or update the item, the call
+    /// returns a typed error and never writes a file, an environment variable,
+    /// or another store. A successful create is confirmed against the same
+    /// pinned keychain; an unconfirmed create removes the fixed item from the
+    /// current default before returning the error. A failed replace leaves the
+    /// previous value unchanged.
     ///
     /// This does not validate the key against a server and does not write any
     /// user or client configuration.
@@ -143,9 +171,10 @@ impl CredentialStore {
 
     /// Check whether the fixed Alloto key exists without returning it.
     ///
-    /// On macOS this uses an attributes-only Keychain query. Windows
-    /// Credential Manager has no metadata-only call, so the fixed blob is read
-    /// into the OS buffer and immediately freed without parsing or exposing it.
+    /// On macOS this uses an attributes-only Keychain query. On Windows the
+    /// persistent backend is disabled by default; if a future build enables it,
+    /// the fixed blob is read into the OS buffer and immediately freed without
+    /// parsing or exposing it.
     pub fn status(&self) -> Result<CredentialStatus, CredentialError> {
         let _gate = self.lock();
         self.backend.status()
@@ -299,7 +328,12 @@ mod tests {
         assert_eq!(store.status().expect("status"), CredentialStatus::Present);
 
         match store.read().expect("read") {
-            ReadOutcome::Found(found) => assert_eq!(found.expose(), api_key.expose()),
+            ReadOutcome::Found(found) => {
+                assert!(
+                    found.expose() == api_key.expose(),
+                    "stored key did not match"
+                )
+            }
             ReadOutcome::Missing => panic!("stored key was not found"),
         }
 
@@ -331,7 +365,12 @@ mod tests {
         assert_eq!(store.status().expect("status"), CredentialStatus::Present);
 
         match store.read().expect("read") {
-            ReadOutcome::Found(found) => assert_eq!(found.expose(), first.expose()),
+            ReadOutcome::Found(found) => {
+                assert!(
+                    found.expose() == first.expose(),
+                    "failed replace changed the key"
+                )
+            }
             ReadOutcome::Missing => panic!("failed replace removed the previous key"),
         }
     }

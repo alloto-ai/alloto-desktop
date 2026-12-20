@@ -1,10 +1,16 @@
-//! Windows Credential Manager backend.
+//! Windows Credential Manager backend (disabled by default).
 //!
-//! This module uses one fixed generic-credential target. `CredReadW` is called
-//! for that target only; this module never calls `CredEnumerateW` and never
-//! reads another application's credential. Any credential blob returned by
-//! `CredReadW` is scrubbed with `zeroize` when its pointer and length are
-//! bounded and valid, then freed.
+//! A Windows generic credential is scoped to the logged-in user, not to an
+//! application. Without a packaged/signed Alloto identity there is no
+//! app-bound protection to prove, so persistent storage is disabled by
+//! default: [`NativeBackend::new`] fails closed and
+//! [`crate::CredentialStore::native`] returns
+//! [`CredentialError::Unavailable`]. The fixed-target code is kept for a
+//! future explicit opt-in once an app identity exists; it is not reachable by
+//! default. If enabled, `CredReadW` is called for that target only; this module
+//! never calls `CredEnumerateW` and never reads another application's
+//! credential. Any credential blob returned by `CredReadW` is scrubbed with
+//! `zeroize` when its pointer and length are bounded and valid, then freed.
 
 #![allow(unsafe_code)]
 
@@ -30,7 +36,9 @@ pub(crate) struct NativeBackend;
 
 impl NativeBackend {
     pub(crate) fn new() -> Result<Self, CredentialError> {
-        Ok(Self)
+        // Per-user generic credentials are not app-isolated. Do not persist a
+        // key until Alloto has an app identity that can be proven to protect it.
+        Err(CredentialError::Unavailable)
     }
 }
 

@@ -1,14 +1,17 @@
 //! Read-only snapshot of the Alloto credential build at `380a224`.
 //!
-//! That build could only replace an existing macOS Keychain item; its `read`
-//! path is the compatibility surface an upgraded installation must preserve.
-//! This fixture is intentionally limited to reading the fixed item and
-//! comparing it with a key supplied on standard input. It never stores,
-//! deletes, prints a key, enumerates keychains, or falls back to a file.
+//! The current build creates the fixed macOS Keychain item with the default
+//! app-bound access object. This pinned old build is a different binary, so it
+//! must be denied (or require reauthorization) rather than reading the item.
+//! The test is deliberately about denial, not upgrade compatibility.
 //!
 //! Provenance: `crates/alloto-credentials/src/{backend,secret,platform/macos}.rs`
 //! at commit `380a224`, reduced to the read path. The service/account identity
 //! and pinned user-domain default file keychain are unchanged.
+//!
+//! With `ALLOTO_EXPECT_DENIED=1` an `AccessDenied` or `InteractionRequired`
+//! result prints `DENIED` and exits 0. A successful read prints
+//! `UNEXPECTEDLY_ALLOWED` and exits 12, which fails the cross-build test.
 
 use std::env;
 use std::io::Read;
@@ -43,11 +46,11 @@ enum CredentialError {
     Platform { code: i64 },
 }
 
-struct LegacyReader {
+struct PinnedReader {
     keychain: SecKeychain,
 }
 
-impl LegacyReader {
+impl PinnedReader {
     fn new() -> Result<Self, CredentialError> {
         SecKeychain::default_for_domain(SecPreferencesDomain::User)
             .map(|keychain| Self { keychain })
@@ -167,6 +170,7 @@ fn run() -> ExitCode {
     if !authorized() {
         return ExitCode::from(2);
     }
+    let expect_denied = env::var("ALLOTO_EXPECT_DENIED").as_deref() == Ok("1");
     let _interaction = match SecKeychain::disable_user_interaction() {
         Ok(lock) => lock,
         Err(error) => {
@@ -174,11 +178,11 @@ fn run() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let reader = match LegacyReader::new() {
+    let reader = match PinnedReader::new() {
         Ok(reader) => reader,
         Err(error) => {
             eprintln!(
-                "could not open the legacy credential store: {}",
+                "could not open the pinned credential store: {}",
                 describe(&error)
             );
             return ExitCode::FAILURE;
@@ -186,9 +190,28 @@ fn run() -> ExitCode {
     };
     let mut expected = read_expected();
     let result = match reader.read() {
-        Ok(Some(stored)) => {
+        Err(error @ (CredentialError::AccessDenied | CredentialError::InteractionRequired))
+            if expect_denied =>
+        {
+            println!("DENIED");
+            let _ = error;
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("read failed: {}", describe(&error));
+            ExitCode::FAILURE
+        }
+        Ok(Some(mut stored)) if expect_denied => {
+            stored.zeroize();
+            println!("UNEXPECTEDLY_ALLOWED");
+            ExitCode::from(12)
+        }
+        Ok(None) if expect_denied => {
+            println!("MISSING");
+            ExitCode::from(10)
+        }
+        Ok(Some(mut stored)) => {
             let matches = stored == expected;
-            let mut stored = stored;
             stored.zeroize();
             if matches {
                 println!("MATCH");
@@ -201,10 +224,6 @@ fn run() -> ExitCode {
         Ok(None) => {
             println!("MISSING");
             ExitCode::from(10)
-        }
-        Err(error) => {
-            eprintln!("read failed: {}", describe(&error));
-            ExitCode::FAILURE
         }
     };
     expected.zeroize();
