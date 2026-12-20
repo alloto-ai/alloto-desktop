@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
-import shutil
-import stat
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -374,15 +374,130 @@ class LaunchTests(unittest.TestCase):
                     self.validate(environ={key: value})
 
 
+class TlsTests(unittest.TestCase):
+    overrides = {
+        "SSL_CERT_FILE": "/nonexistent/ca.pem",
+        "SSL_CERT_DIR": "/nonexistent/certs",
+        "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
+    }
+
+    def test_fixed_tls_context_ignores_override_env_before_creation(self):
+        seen: dict[str, str | None] = {}
+        real_create = ssl.create_default_context
+
+        def create(*args, **kwargs):
+            seen.update(
+                {
+                    name: os.environ.get(name)
+                    for name in intake.TLS_ENVIRONMENT_OVERRIDES
+                }
+            )
+            return real_create(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.overrides, clear=False):
+            with mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=create
+            ):
+                context = intake.fixed_tls_context()
+            self.assertEqual(
+                {name: os.environ.get(name) for name in self.overrides},
+                self.overrides,
+            )
+        self.assertEqual(
+            seen,
+            {name: None for name in intake.TLS_ENVIRONMENT_OVERRIDES},
+        )
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(getattr(context, "keylog_filename", None))
+
+    def test_fixed_tls_context_fails_closed_without_weakening(self):
+        for error in (ssl.SSLError("boom"), OSError("boom"), ValueError("boom")):
+            with (
+                self.subTest(error=type(error).__name__),
+                mock.patch.object(
+                    intake.ssl, "create_default_context", side_effect=error
+                ),
+                self.assertRaisesRegex(intake.PreflightError, "refusing"),
+            ):
+                intake.fixed_tls_context()
+
+        real_create = ssl.create_default_context
+
+        def no_verify():
+            context = real_create()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            return context
+
+        with (
+            mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=no_verify
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "certificate verification"),
+        ):
+            intake.fixed_tls_context()
+
+        def no_hostname():
+            context = real_create()
+            context.check_hostname = False
+            return context
+
+        with (
+            mock.patch.object(
+                intake.ssl, "create_default_context", side_effect=no_hostname
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "hostname verification"),
+        ):
+            intake.fixed_tls_context()
+
+    def test_downloader_uses_the_fixed_https_handler(self):
+        with mock.patch.dict(os.environ, self.overrides, clear=False):
+            opener = intake.build_downloader()
+        fixed = [
+            handler
+            for handler in opener.handlers
+            if isinstance(handler, intake.FixedHTTPSHandler)
+        ]
+        self.assertEqual(len(fixed), 1)
+        self.assertIsInstance(fixed[0], urllib.request.HTTPSHandler)
+        self.assertFalse(
+            any(
+                type(handler) is urllib.request.HTTPSHandler
+                for handler in opener.handlers
+            )
+        )
+        context = fixed[0]._context
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(getattr(context, "keylog_filename", None))
+
+
 class DownloadTests(unittest.TestCase):
     payload = b"synthetic registry archive\n"
 
-    def response(self, url: str, *, location: str | None = None, status: int = 200):
+    def response(
+        self,
+        url: str,
+        *,
+        location: str | None = None,
+        status: int = 200,
+        content_length=None,
+        payload: bytes | None = None,
+    ):
         headers = Message()
         if location is not None:
             headers["Location"] = location
+        if content_length is not None:
+            if isinstance(content_length, (list, tuple)):
+                for value in content_length:
+                    headers.add_header("Content-Length", str(value))
+            else:
+                headers["Content-Length"] = str(content_length)
         result = addinfourl(
-            io.BytesIO(self.payload),
+            io.BytesIO(self.payload if payload is None else payload),
             headers,
             url,
             status if location is None else 302,
@@ -390,25 +505,32 @@ class DownloadTests(unittest.TestCase):
         result.msg = "Found" if location is not None else "OK"
         return result
 
-    def empty_response(self, url: str):
-        result = addinfourl(io.BytesIO(b""), Message(), url, 200)
+    def broken_response(self, url: str, error: Exception):
+        class BrokenFile:
+            def __init__(self):
+                self.closed = False
+
+            def read(self, *args):
+                raise error
+
+            def close(self):
+                self.closed = True
+
+        result = addinfourl(BrokenFile(), Message(), url, 200)
         result.msg = "OK"
         return result
 
-    def artifact(self, *, checksum: str | None = None, max_bytes: int | None = None):
+    def artifact(self, *, checksum: str | None = None):
         entry = synthetic_entry(0)
-        return (
-            {
-                "name": entry["name"],
-                "version": entry["version"],
-                "checksum": sha256_bytes(self.payload) if checksum is None else checksum,
-                "url": intake.artifact_url(entry),
-            },
-            max_bytes,
-        )
+        return {
+            "name": entry["name"],
+            "version": entry["version"],
+            "checksum": sha256_bytes(self.payload) if checksum is None else checksum,
+            "url": intake.artifact_url(entry),
+        }
 
     def test_unapproved_origin_is_rejected_before_transport(self):
-        artifact, _ = self.artifact()
+        artifact = self.artifact()
         for url in (
             "http://static.crates.io/crates/crate-000/crate-000-1.0.0.crate",
             "https://unapproved.invalid/crates/crate-000/crate-000-1.0.0.crate",
@@ -416,7 +538,6 @@ class DownloadTests(unittest.TestCase):
         ):
             with (
                 self.subTest(url=url),
-                tempfile.TemporaryDirectory() as raw,
                 mock.patch.object(
                     urllib.request.AbstractHTTPHandler,
                     "do_open",
@@ -428,13 +549,12 @@ class DownloadTests(unittest.TestCase):
                 mutated["url"] = url
                 intake.download_registry_artifact(
                     artifact=mutated,
-                    destination=Path(raw) / "crate.crate",
                     opener=intake.build_downloader(),
                     max_bytes=1024,
                 )
 
     def test_redirect_is_not_followed(self):
-        artifact, _ = self.artifact()
+        artifact = self.artifact()
         opened: list[str] = []
 
         def transport(_, request, **kwargs):
@@ -443,116 +563,172 @@ class DownloadTests(unittest.TestCase):
                 request.full_url, location="https://unapproved.invalid/archive"
             )
 
-        with tempfile.TemporaryDirectory() as raw:
-            destination = Path(raw) / "crate.crate"
-            with (
-                mock.patch.object(
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler, "do_open", side_effect=transport
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "download"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact,
+                opener=intake.build_downloader(),
+                max_bytes=1024,
+            )
+        self.assertEqual(opened, [artifact["url"]])
+
+    def test_checksum_bytes_empty_status_and_response_url_bounds(self):
+        for checksum, limit, error in (
+            (sha256_bytes(self.payload), len(self.payload), None),
+            ("0" * 64, len(self.payload), "checksum"),
+            (sha256_bytes(self.payload), len(self.payload) - 1, "exceeded"),
+        ):
+            with self.subTest(error=error):
+                artifact = self.artifact(checksum=checksum)
+                with mock.patch.object(
                     urllib.request.AbstractHTTPHandler,
                     "do_open",
-                    side_effect=transport,
-                ),
-                self.assertRaisesRegex(intake.PreflightError, "download"),
-            ):
-                intake.download_registry_artifact(
-                    artifact=artifact,
-                    destination=destination,
-                    opener=intake.build_downloader(),
-                    max_bytes=1024,
-                )
-            self.assertEqual(opened, [artifact["url"]])
-            self.assertFalse(destination.exists())
-
-    def test_checksum_bytes_empty_and_status_bounds(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            for checksum, limit, error in (
-                (sha256_bytes(self.payload), len(self.payload), None),
-                ("0" * 64, len(self.payload), "checksum"),
-                (sha256_bytes(self.payload), len(self.payload) - 1, "exceeded"),
-            ):
-                with self.subTest(error=error):
-                    artifact, _ = self.artifact(checksum=checksum)
-                    destination = root / f"{error or 'ok'}.crate"
-                    with mock.patch.object(
-                        urllib.request.AbstractHTTPHandler,
-                        "do_open",
-                        side_effect=lambda _, request, **kwargs: self.response(
-                            request.full_url
-                        ),
-                    ):
-                        if error:
-                            with self.assertRaisesRegex(intake.PreflightError, error):
-                                intake.download_registry_artifact(
-                                    artifact=artifact,
-                                    destination=destination,
-                                    opener=intake.build_downloader(),
-                                    max_bytes=limit,
-                                )
-                        else:
-                            info = intake.download_registry_artifact(
+                    side_effect=lambda _, request, **kwargs: self.response(
+                        request.full_url
+                    ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(intake.PreflightError, error):
+                            intake.download_registry_artifact(
                                 artifact=artifact,
-                                destination=destination,
                                 opener=intake.build_downloader(),
                                 max_bytes=limit,
                             )
-                            self.assertEqual(destination.read_bytes(), self.payload)
-                            self.assertEqual(info["sha256"], checksum)
-                            self.assertEqual(
-                                stat.S_IMODE(destination.stat().st_mode), 0o400
-                            )
-                            destination.unlink()
+                    else:
+                        info = intake.download_registry_artifact(
+                            artifact=artifact,
+                            opener=intake.build_downloader(),
+                            max_bytes=limit,
+                        )
+                        self.assertEqual(info["sha256"], checksum)
+                        self.assertEqual(info["bytes"], len(self.payload))
+                        self.assertEqual(info["url"], artifact["url"])
+        artifact = self.artifact()
+        empty = dict(artifact)
+        empty["checksum"] = sha256_bytes(b"")
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, payload=b""
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "empty"),
+        ):
+            intake.download_registry_artifact(
+                artifact=empty, opener=intake.build_downloader(), max_bytes=1024
+            )
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    "https://static.crates.io/crates/other/other-1.0.0.crate"
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "response URL"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact, opener=intake.build_downloader(), max_bytes=1024
+            )
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, status=206
+                ),
+            ),
+            self.assertRaisesRegex(intake.PreflightError, "status"),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact, opener=intake.build_downloader(), max_bytes=1024
+            )
 
-    def test_empty_payload_and_wrong_response_url_are_rejected(self):
-        artifact, _ = self.artifact()
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
-            empty = dict(artifact)
-            empty["checksum"] = sha256_bytes(b"")
-            with (
-                mock.patch.object(
-                    urllib.request.AbstractHTTPHandler,
-                    "do_open",
-                    side_effect=lambda _, request, **kwargs: self.empty_response(
-                        request.full_url
-                    ),
-                ),
-                self.assertRaisesRegex(intake.PreflightError, "empty"),
-            ):
-                intake.download_registry_artifact(
-                    artifact=empty,
-                    destination=root / "empty.crate",
-                    opener=intake.build_downloader(),
-                    max_bytes=1024,
-                )
-            with (
-                mock.patch.object(
+    def test_content_length_shortfall_and_framing_errors_fail_bounded(self):
+        artifact = self.artifact()
+        matching = len(self.payload)
+        for content_length, error in (
+            (matching, None),
+            (matching + 5, "truncated"),
+            ("not-a-number", "invalid Content-Length"),
+            ([str(matching), str(matching)], "multiple Content-Length"),
+        ):
+            with self.subTest(content_length=content_length):
+                with mock.patch.object(
                     urllib.request.AbstractHTTPHandler,
                     "do_open",
                     side_effect=lambda _, request, **kwargs: self.response(
-                        "https://static.crates.io/crates/other/other-1.0.0.crate"
+                        request.full_url, content_length=content_length
                     ),
+                ):
+                    if error:
+                        with self.assertRaisesRegex(
+                            intake.PreflightError,
+                            f"{error}.*crate-000 1\\.0\\.0",
+                        ):
+                            intake.download_registry_artifact(
+                                artifact=artifact,
+                                opener=intake.build_downloader(),
+                                max_bytes=1024,
+                            )
+                    else:
+                        info = intake.download_registry_artifact(
+                            artifact=artifact,
+                            opener=intake.build_downloader(),
+                            max_bytes=1024,
+                        )
+                        self.assertEqual(info["bytes"], matching)
+        with (
+            mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url, content_length=2048
                 ),
-                self.assertRaisesRegex(intake.PreflightError, "response URL"),
-            ):
-                intake.download_registry_artifact(
-                    artifact=artifact,
-                    destination=root / "wrong-url.crate",
-                    opener=intake.build_downloader(),
-                    max_bytes=1024,
-                )
+            ),
+            self.assertRaisesRegex(
+                intake.PreflightError,
+                "exceeded its byte bound.*crate-000 1\\.0\\.0",
+            ),
+        ):
+            intake.download_registry_artifact(
+                artifact=artifact,
+                opener=intake.build_downloader(),
+                max_bytes=1024,
+            )
+        for error, expected in (
+            (
+                http.client.IncompleteRead(b"partial", matching),
+                "HTTP framing error.*crate-000 1\\.0\\.0.*IncompleteRead",
+            ),
+            (
+                http.client.BadStatusLine("bad"),
+                "HTTP framing error.*crate-000 1\\.0\\.0.*BadStatusLine",
+            ),
+            (
+                ConnectionResetError(54, "reset"),
+                "could not download registry archive.*crate-000 1\\.0\\.0.*ConnectionResetError",
+            ),
+        ):
             with (
+                self.subTest(error=type(error).__name__),
                 mock.patch.object(
                     urllib.request.AbstractHTTPHandler,
                     "do_open",
-                    side_effect=lambda _, request, **kwargs: self.response(
-                        request.full_url, status=206
+                    side_effect=lambda _, request, error=error, **kwargs: self.broken_response(
+                        request.full_url, error
                     ),
                 ),
-                self.assertRaisesRegex(intake.PreflightError, "status"),
+                self.assertRaisesRegex(intake.PreflightError, expected),
             ):
                 intake.download_registry_artifact(
                     artifact=artifact,
-                    destination=root / "status.crate",
                     opener=intake.build_downloader(),
                     max_bytes=1024,
                 )
@@ -564,6 +740,9 @@ class DownloadTests(unittest.TestCase):
                 "HTTP_PROXY": "http://proxy.invalid:8080",
                 "HTTPS_PROXY": "http://proxy.invalid:8080",
                 "ALL_PROXY": "http://proxy.invalid:8080",
+                "SSL_CERT_FILE": "/nonexistent/ca.pem",
+                "SSL_CERT_DIR": "/nonexistent/certs",
+                "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
             },
         ):
             opener = intake.build_downloader()
@@ -585,7 +764,7 @@ class DownloadTests(unittest.TestCase):
             )
 
     def test_request_carries_only_the_fixed_user_agent(self):
-        artifact, _ = self.artifact()
+        artifact = self.artifact()
         seen: dict[str, str] = {}
         seen_urls: list[str] = []
 
@@ -597,13 +776,15 @@ class DownloadTests(unittest.TestCase):
             return self.response(request.full_url)
 
         with (
-            tempfile.TemporaryDirectory() as raw,
             mock.patch.dict(
                 os.environ,
                 {
                     "HTTP_PROXY": "http://proxy.invalid:8080",
                     "HTTPS_PROXY": "http://proxy.invalid:8080",
                     "ALL_PROXY": "http://proxy.invalid:8080",
+                    "SSL_CERT_FILE": "/nonexistent/ca.pem",
+                    "SSL_CERT_DIR": "/nonexistent/certs",
+                    "SSLKEYLOGFILE": "/nonexistent/keylog.txt",
                 },
             ),
             mock.patch.object(
@@ -612,7 +793,6 @@ class DownloadTests(unittest.TestCase):
         ):
             intake.download_registry_artifact(
                 artifact=artifact,
-                destination=Path(raw) / "crate.crate",
                 opener=intake.build_downloader(),
                 max_bytes=1024,
             )
@@ -625,37 +805,12 @@ class DownloadTests(unittest.TestCase):
         )
 
 
-class ScratchTests(unittest.TestCase):
-    def test_private_directory_check_rejects_modes_and_links(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw) / "scratch"
-            root.mkdir(mode=0o700)
-            os.chmod(root, 0o700)
-            self.assertEqual(intake.verify_private_dir(root)["mode"], 0o700)
-            os.chmod(root, 0o755)
-            with self.assertRaises(intake.PreflightError):
-                intake.verify_private_dir(root)
-            os.chmod(root, 0o700)
-            link = Path(raw) / "link"
-            link.symlink_to(root)
-            with self.assertRaises(intake.PreflightError):
-                intake.verify_private_dir(link)
-
-
 class RunIntakeTests(unittest.TestCase):
-    def test_run_intake_verifies_discards_and_cleans_without_network(self):
-        created: list[Path] = []
+    def test_run_intake_hashes_in_memory_without_network_or_cleanup(self):
         downloaded: list[str] = []
 
-        def scratch():
-            path = Path(tempfile.mkdtemp())
-            created.append(path)
-            os.chmod(path, 0o700)
-            return path
-
-        def fake_download(*, artifact, destination, opener, max_bytes):
+        def fake_download(*, artifact, opener, max_bytes):
             downloaded.append(artifact["name"])
-            destination.write_bytes(b"x")
             return {
                 "name": artifact["name"],
                 "version": artifact["version"],
@@ -666,37 +821,33 @@ class RunIntakeTests(unittest.TestCase):
 
         report = intake.new_report()
         with (
-            mock.patch.object(intake, "make_scratch", side_effect=scratch),
             mock.patch.object(intake, "build_downloader", return_value=object()),
             mock.patch.object(
                 intake, "download_registry_artifact", side_effect=fake_download
             ),
             mock.patch.object(urllib.request, "build_opener") as opener,
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch("shutil.rmtree") as rmtree,
         ):
             intake.run_intake(report)
         opener.assert_not_called()
+        mkdtemp.assert_not_called()
+        rmtree.assert_not_called()
         self.assertEqual(report["status"], "passed")
         self.assertEqual(report["stage"], "complete")
+        self.assertEqual(report["failure"], {})
         self.assertEqual(report["registry"]["count"], 638)
         self.assertEqual(report["registry"]["bytes"], 6380)
         self.assertFalse(report["registry"]["retained"])
         self.assertEqual(len(downloaded), 638)
         self.assertTrue(report["checks"]["checksums_verified"])
-        self.assertTrue(report["checks"]["archives_discarded"])
-        self.assertEqual(len(created), 1)
-        self.assertFalse(created[0].exists())
+        self.assertTrue(report["checks"]["archives_hashed_in_memory"])
+        self.assertFalse(report["checks"].get("archives_discarded", False))
 
-    def test_run_intake_fails_closed_on_total_bound_and_cleans_scratch(self):
-        created: list[Path] = []
+    def test_run_intake_fails_closed_on_total_bound_with_current_identity(self):
+        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
 
-        def scratch():
-            path = Path(tempfile.mkdtemp())
-            created.append(path)
-            os.chmod(path, 0o700)
-            return path
-
-        def fake_download(*, artifact, destination, opener, max_bytes):
-            destination.write_bytes(b"x")
+        def fake_download(*, artifact, opener, max_bytes):
             return {
                 "name": artifact["name"],
                 "version": artifact["version"],
@@ -707,18 +858,76 @@ class RunIntakeTests(unittest.TestCase):
 
         report = intake.new_report()
         with (
-            mock.patch.object(intake, "make_scratch", side_effect=scratch),
             mock.patch.object(intake, "build_downloader", return_value=object()),
             mock.patch.object(
                 intake, "download_registry_artifact", side_effect=fake_download
             ),
             mock.patch.object(intake, "MAX_TOTAL_BYTES", 10),
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
+            mock.patch("shutil.rmtree") as rmtree,
         ):
             with self.assertRaisesRegex(intake.PreflightError, "total byte bound"):
                 intake.run_intake(report)
+        mkdtemp.assert_not_called()
+        rmtree.assert_not_called()
         self.assertEqual(report["registry"]["verified"], 1)
-        self.assertEqual(len(created), 1)
-        self.assertFalse(created[0].exists())
+        self.assertEqual(
+            report["registry"]["current"]["name"], planned[1]["name"]
+        )
+        self.assertEqual(
+            report["registry"]["current"]["version"], planned[1]["version"]
+        )
+
+    def test_main_reports_framing_failure_with_identity_and_verified_count(self):
+        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        calls = {"count": 0}
+
+        def fake_download(*, artifact, opener, max_bytes):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                return {
+                    "name": artifact["name"],
+                    "version": artifact["version"],
+                    "url": artifact["url"],
+                    "sha256": artifact["checksum"],
+                    "bytes": 10,
+                }
+            raise http.client.IncompleteRead(b"partial", 100)
+
+        out = io.StringIO()
+        with (
+            mock.patch("sys.stdout", out),
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+            mock.patch.object(urllib.request, "build_opener") as opener,
+        ):
+            code = intake.main(
+                [],
+                system="Darwin",
+                machine="arm64",
+                euid=501,
+                environ=dict(GUARD_ENVIRON),
+            )
+        opener.assert_not_called()
+        self.assertEqual(code, intake.EXIT_FAILED)
+        text = out.getvalue()
+        self.assertNotIn("Traceback", text)
+        document = json.loads(text)
+        self.assertEqual(document["status"], "failed")
+        self.assertEqual(document["stage"], "download")
+        self.assertIsNotNone(document["finished_at"])
+        self.assertEqual(document["failure"]["error"], "IncompleteRead")
+        self.assertEqual(
+            document["failure"]["artifact"],
+            {"name": planned[1]["name"], "version": planned[1]["version"]},
+        )
+        self.assertEqual(document["failure"]["verified"], 1)
+        self.assertEqual(document["failure"]["count"], 638)
+        self.assertIn(planned[1]["name"], document["reason"])
+        self.assertIn(planned[1]["version"], document["reason"])
+        self.assertIn("verified 1 of 638", document["reason"])
 
 
 class RefusalTests(unittest.TestCase):
@@ -726,7 +935,7 @@ class RefusalTests(unittest.TestCase):
         out = io.StringIO()
         with (
             mock.patch("sys.stdout", out),
-            mock.patch.object(intake.tempfile, "mkdtemp") as mkdtemp,
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
             mock.patch.object(urllib.request, "build_opener") as download,
             mock.patch.object(
                 intake.inventory, "derive_reviewed_ledger"
@@ -748,7 +957,7 @@ class RefusalTests(unittest.TestCase):
         out = io.StringIO()
         with (
             mock.patch("sys.stdout", out),
-            mock.patch.object(intake.tempfile, "mkdtemp") as mkdtemp,
+            mock.patch("tempfile.mkdtemp") as mkdtemp,
             mock.patch.object(urllib.request, "build_opener") as download,
             mock.patch.object(
                 intake.inventory, "derive_reviewed_ledger"
@@ -774,6 +983,7 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(report["workflow"], "d1-registry-intake.yml")
         self.assertEqual(report["check"], "registry-intake")
         self.assertEqual(report["status"], "running")
+        self.assertEqual(report["failure"], {})
         for fragment in (
             "638",
             "18 Git",
@@ -785,6 +995,15 @@ class RefusalTests(unittest.TestCase):
             "redirects",
             "proxy",
             "SHA-256",
+            "hashed in memory",
+            "no cleanup step",
+            "Content-Length",
+            "socket-operation timeout",
+            "45-minute",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "SSLKEYLOGFILE",
+            "no weaker fallback",
         ):
             self.assertTrue(
                 any(fragment in item for item in report["limits"]), fragment
@@ -859,6 +1078,12 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertIn('[[ "$SHA" =~ ^[0-9a-f]{64}$ ]]', run_block)
         self.assertIn("WORKFLOW_REF: ${{ github.workflow_ref }}", self.active)
+        self.assertIn("RUNNER_ENVIRONMENT: ${{ runner.environment }}", self.active)
+        self.assertIn("RUNNER_OS: ${{ runner.os }}", self.active)
+        self.assertIn("RUNNER_ARCH: ${{ runner.arch }}", self.active)
+        self.assertIn('[[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]', run_block)
+        self.assertIn('[[ "$RUNNER_OS" == "macOS" ]]', run_block)
+        self.assertIn('[[ "$RUNNER_ARCH" == "ARM64" ]]', run_block)
         self.assertIn("ref: ${{ github.sha }}", self.active)
         self.assertIn("name: Bind ", self.active)
         self.assertIn('[[ "$(git rev-parse HEAD)" == "$SHA" ]]', self.active)
@@ -892,6 +1117,14 @@ class WorkflowTests(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, self.active)
 
+    def test_workflow_uses_isolated_python_for_tests_and_intake(self):
+        self.assertEqual(
+            self.active.count("/usr/bin/python3 -I -B -S"), 3
+        )
+        self.assertNotIn("python3 -B ", self.active)
+        self.assertNotIn("python3 -B -m", self.active)
+        self.assertNotIn("python3 -B scripts", self.active)
+
     def test_workflow_runs_synthetic_tests_and_intake_with_stdout_unchanged(self):
         tests_step = self.active.split(
             "name: Verify reviewed pins and synthetic tests", 1
@@ -900,7 +1133,8 @@ class WorkflowTests(unittest.TestCase):
             "\n      - name:", 1
         )[0]
         self.assertIn(
-            "python3 -B -m unittest discover -s scripts/tests", tests_commands
+            "/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests",
+            tests_commands,
         )
         self.assertIn("test_d1_registry_intake.py", tests_commands)
         self.assertIn("test_d1_dependency_inputs.py", tests_commands)
@@ -908,6 +1142,10 @@ class WorkflowTests(unittest.TestCase):
             "name: Verify the 638 immutable registry archives", 1
         )[1]
         commands = step.split("run: |", 1)[1]
+        self.assertIn(
+            "exec /usr/bin/python3 -I -B -S scripts/tests/d1_registry_intake.py",
+            commands,
+        )
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             stub = root / "scripts/tests/d1_registry_intake.py"
@@ -944,6 +1182,16 @@ class ScriptBoundaryTests(unittest.TestCase):
             "--url",
             "ThreadPool",
             "actions/cache",
+            "tempfile",
+            "shutil",
+            "rmtree",
+            "mkdtemp",
+            "destination",
+            "unlink",
+            "chmod",
+            "TEMP_PARENT",
+            "open(\"xb\"",
+            "archives_discarded",
         ):
             self.assertNotIn(forbidden, self.text)
         for required in (
@@ -952,12 +1200,27 @@ class ScriptBoundaryTests(unittest.TestCase):
             "require_approved_artifact_url",
             "ProxyHandler({})",
             "NoRedirect",
+            "FixedHTTPSHandler",
+            "fixed_tls_context",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "SSLKEYLOGFILE",
+            "TLSv1_2",
+            "CERT_REQUIRED",
+            "keylog_filename",
             "MAX_ARCHIVE_BYTES",
             "MAX_TOTAL_BYTES",
+            "REQUEST_TIMEOUT",
+            "Content-Length",
+            "length mismatch",
+            "HTTP framing error",
+            "in memory",
+            "socket-operation timeout",
             "checksum mismatch",
             "REVIEWED_COUNTS",
             "INVENTORY_MODULE_SHA256",
             "require(not argv",
+            "report[\"failure\"]",
         ):
             self.assertIn(required, self.text)
 

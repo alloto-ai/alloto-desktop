@@ -247,11 +247,15 @@ Check: `registry-intake`
 This is a separate, input-free `workflow_dispatch` job for the exact
 `alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
 exact shell guard runs before the pinned trusted checkout action and checks
-the manual event, repository, ref, workflow ref and 64-character SHA; the
-action checks out that exact SHA and a post-check binds `HEAD` to it. The job
-uses a read-only token. It does not use a candidate, `#17`, `#31`, `#36`,
-`sudo`, new accounts, a build, a cache, publish, deploy, or client/user
-configuration.
+the manual event, repository, ref, workflow ref and 64-character SHA plus the
+trusted `github-hosted`/`macOS`/`ARM64` runner markers; the action checks out
+that exact SHA and a post-check binds `HEAD` to it. The Python launch check
+repeats the same context and runner checks. Both the synthetic tests and the
+intake use the approved isolated interpreter invocation
+`/usr/bin/python3 -I -B -S`, so ambient Python startup hooks, user site and
+`PYTHON*` overrides are ignored. The job uses a read-only token. It does not
+use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, a build, a cache,
+publish, deploy, or client/user configuration.
 
 The script verifies the `#42` module bytes before import/exec and requires the
 exact reviewed `5c2d40d` lock and ledger pins. It filters the ledger to the 638
@@ -261,17 +265,28 @@ ledger name and version; there is no URL, path, flag or environment override.
 Any non-approved source, unsafe identity character, non-HTTPS URL, userinfo,
 port, query, fragment, percent escape or uppercase URL fails before transport.
 
-For every archive the downloader uses an empty proxy handler and the standard
+For every archive the downloader uses an empty proxy handler and an
 unauthenticated opener with no auth, cookie or netrc handler, sends only one
 fixed User-Agent, refuses redirects before following them, requires status 200
-and the exact response URL, and streams into a private `0700` scratch file. It
-bounds each archive to 64 MiB, the total to 2 GiB and each request to 60
-seconds, verifies the pinned Cargo.lock SHA-256, makes the file read-only and
-then discards it. Nothing is retained for a later build; the bounded JSON
-report goes directly to the job log and no report file is written. TLS uses the
-runner's system trust store: integrity rests on the pinned SHA-256 metadata,
-not certificate pinning. The redirect/proxy rule is an application-level
-policy, not OS per-host egress control.
+and the exact response URL, and hashes capped response chunks directly in
+memory. No archive file is ever persisted and there is no cleanup step that
+could hide retention. The fixed TLS context removes `SSL_CERT_FILE`,
+`SSL_CERT_DIR` and `SSLKEYLOGFILE` before context creation and restores them
+afterwards, requires certificate and hostname verification and TLS 1.2 as the
+minimum version, checks that key logging is disabled, and fails closed without
+any weaker fallback. Integrity rests on the pinned Cargo.lock SHA-256 metadata,
+not certificate pinning.
+
+The downloader bounds each archive to 64 MiB and the total to 2 GiB. It also
+checks any declared `Content-Length`, so a silent short read or an invalid or
+repeated length header fails, and catches HTTP framing/truncation errors such
+as `IncompleteRead`. These failures produce a bounded JSON failure report with
+the current package identity, verified count and a finished timestamp; they
+never produce a traceback or a stale `running` status. The 60-second request
+timeout is a per-socket-operation timeout, not a wall-clock deadline; the
+workflow's 45-minute job timeout bounds the whole run. The bounded report goes
+directly to the job log and no report file is written. The redirect/proxy rule
+is an application-level policy, not OS per-host egress control.
 
 When manually dispatched, this slice is limited to showing that the 638
 immutable registry archives are available at their fixed crates.io URLs and
@@ -283,8 +298,8 @@ branch; it must be merged and manually dispatched from `main`. Run only the
 benign synthetic tests and actionlint on a host:
 
 ```sh
-python3 -B -m unittest discover -s scripts/tests -p 'test_d1_registry_intake.py' -v
-python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_registry_intake.py' -v
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
 actionlint .github/workflows/d1-registry-intake.yml
 ```
 

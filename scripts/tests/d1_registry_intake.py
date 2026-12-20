@@ -16,28 +16,38 @@ For every registry package the script:
 * requires the exact HTTPS origin, an empty query/fragment, no userinfo and no
   percent escapes, and refuses redirects before following them;
 * uses only an empty proxy handler and the standard unauthenticated opener (no
-  proxy, netrc, auth or cookie handler) with one fixed User-Agent header;
-* streams the response into a private scratch file, bounds each archive and
-  the total bytes, verifies the pinned Cargo.lock SHA-256 and discards the
-  archive; nothing is retained for a later build.
+  proxy, netrc, auth or cookie handler) with one fixed User-Agent header and a
+  fixed TLS context that ignores trust-store/key-log environment overrides
+  before context creation (certificate and hostname verification are required,
+  TLS 1.2 is the floor, and there is no weaker fallback);
+* hashes capped response chunks directly in memory, checks any declared
+  Content-Length so silent short reads fail, bounds each archive and the total
+  bytes, verifies the pinned Cargo.lock SHA-256, and never persists an archive
+  or runs cleanup; nothing is retained for a later build.
+
+The 60-second timeout is a per-socket-operation timeout, not a wall-clock
+deadline; the hosted workflow's 45-minute job timeout bounds total runtime.
+HTTP framing/truncation failures are reported as bounded JSON failures with
+the current package identity and verified count, never as a traceback or a
+stale running marker.
 
 The CLI takes no arguments, only prints a bounded JSON report and refuses
 unless it runs in the exact official ``workflow_dispatch`` context on the
-GitHub-hosted ``macos-15`` runner.  It never reads a candidate manifest,
-executes a shell, invokes Cargo/Git or uses user configuration.
+GitHub-hosted ``macos-15`` runner with ``github-hosted``/``macOS``/``ARM64``
+markers.  It never reads a candidate manifest, executes a shell, invokes
+Cargo/Git or uses user configuration.
 """
 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import platform as platform_module
 import re
-import shutil
-import stat
+import ssl
 import sys
-import tempfile
 import types
 import urllib.parse
 import urllib.request
@@ -76,14 +86,21 @@ REGISTRY_DOWNLOAD_ORIGIN = "https://static.crates.io"
 REGISTRY_DOWNLOAD_PREFIX = f"{REGISTRY_DOWNLOAD_ORIGIN}/crates/"
 USER_AGENT = "alloto-registry-intake/1"
 
-# Byte/time bounds.  The total budget is far above the expected closure size
-# but keeps a hostile or accidental response from growing without limit.
+# Byte bounds and socket-operation timeout.  The total budget is far above the
+# expected closure size but keeps a hostile or accidental response from
+# growing without limit.  REQUEST_TIMEOUT is passed to the socket as a per-read
+# timeout; it is not a wall-clock deadline.  The workflow's 45-minute job
+# timeout bounds the whole trial.
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 REQUEST_TIMEOUT = 60
 MAX_REPORT_BYTES = 256 * 1024
+MAX_FAILURE_MESSAGE = 1024
 
-TEMP_PARENT = Path("/private/var/tmp")
+# Environment overrides that could redirect trust anchors or enable TLS key
+# logging.  They are removed before the fixed TLS context is created and then
+# restored; they never influence the context.
+TLS_ENVIRONMENT_OVERRIDES = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
 
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _SEMVER_ID = r"[0-9A-Za-z-]+"
@@ -347,11 +364,66 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # Let urllib fail the response, before it opens a new URL.
 
 
+class FixedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS handler whose context comes only from the fixed TLS factory."""
+
+    def __init__(self):
+        super().__init__(context=fixed_tls_context())
+
+
+def fixed_tls_context() -> ssl.SSLContext:
+    """Create a verified TLS context that ignores ambient trust/keylog env.
+
+    ``SSL_CERT_FILE``, ``SSL_CERT_DIR`` and ``SSLKEYLOGFILE`` are removed
+    before the standard context is constructed and restored afterwards, so an
+    environment override cannot redirect trust anchors or enable key logging.
+    There is no fallback that disables certificate or hostname verification.
+    """
+    saved = {
+        name: os.environ.pop(name)
+        for name in TLS_ENVIRONMENT_OVERRIDES
+        if name in os.environ
+    }
+    try:
+        try:
+            context = ssl.create_default_context()
+        except (ssl.SSLError, OSError, ValueError) as exc:
+            raise PreflightError(
+                "fixed TLS context could not be created; refusing to continue"
+            ) from exc
+        try:
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+        except (ssl.SSLError, OSError, ValueError) as exc:
+            raise PreflightError(
+                "fixed TLS context cannot require TLS 1.2; refusing to continue"
+            ) from exc
+    finally:
+        os.environ.update(saved)
+    require(
+        context.verify_mode == ssl.CERT_REQUIRED,
+        "fixed TLS context does not require certificate verification",
+    )
+    require(
+        context.check_hostname is True,
+        "fixed TLS context does not require hostname verification",
+    )
+    require(
+        context.minimum_version >= ssl.TLSVersion.TLSv1_2,
+        "fixed TLS context weakened its minimum protocol version",
+    )
+    require(
+        getattr(context, "keylog_filename", None) is None,
+        "fixed TLS context enabled TLS key logging",
+    )
+    return context
+
+
 def build_downloader() -> urllib.request.OpenerDirector:
     """Build a proxy-free, credential-free, redirect-refusing HTTPS opener."""
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirect(),
+        FixedHTTPSHandler(),
     )
     # An empty ProxyHandler makes build_opener skip the default env-proxy
     # handler.  Python may not register the empty instance itself because it
@@ -376,87 +448,102 @@ def build_downloader() -> urllib.request.OpenerDirector:
         not any(isinstance(handler, forbidden) for handler in opener.handlers),
         "download opener has an ambient credential handler",
     )
-    return opener
-
-
-def verify_private_dir(path: Path) -> dict:
-    info = os.lstat(path)
-    require(stat.S_ISDIR(info.st_mode), "scratch path is not a directory")
-    require(not stat.S_ISLNK(info.st_mode), "scratch path is a link")
-    require(info.st_uid == os.geteuid(), "scratch directory has an unexpected owner")
-    require(info.st_mode & 0o077 == 0, "scratch directory is not private")
-    return {
-        "mode": stat.S_IMODE(info.st_mode),
-        "uid": info.st_uid,
-        "gid": info.st_gid,
-    }
-
-
-def make_scratch() -> Path:
-    require(TEMP_PARENT.is_dir(), "trusted temp parent is missing")
-    require(not TEMP_PARENT.is_symlink(), "trusted temp parent is a link")
-    path = Path(
-        tempfile.mkdtemp(prefix="alloto-registry-intake-", dir=str(TEMP_PARENT))
+    https_handlers = [
+        handler
+        for handler in opener.handlers
+        if isinstance(handler, FixedHTTPSHandler)
+    ]
+    require(
+        len(https_handlers) == 1,
+        "download opener does not have exactly one fixed HTTPS handler",
     )
-    verify_private_dir(path)
-    os.chmod(path, 0o700)
-    return path
+    context = https_handlers[0]._context
+    require(
+        context is not None
+        and context.verify_mode == ssl.CERT_REQUIRED
+        and context.check_hostname is True
+        and context.minimum_version >= ssl.TLSVersion.TLSv1_2
+        and getattr(context, "keylog_filename", None) is None,
+        "download opener TLS policy changed",
+    )
+    return opener
 
 
 def download_registry_artifact(
     *,
     artifact: dict,
-    destination: Path,
     opener: urllib.request.OpenerDirector,
     max_bytes: int,
 ) -> dict:
-    """Download one derived artifact, enforce bounds, and verify its SHA-256."""
+    """Download one derived artifact in memory, bound, and verify its SHA-256."""
     checked = validate_artifact(artifact)
     url = checked["url"]
     expected = checked["checksum"]
+    identity = f"{checked['name']} {checked['version']}"
     require(
         isinstance(max_bytes, int) and max_bytes > 0,
         "archive byte bound is invalid",
     )
-    require(
-        not os.path.lexists(destination),
-        "registry archive destination already exists",
-    )
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     digest = hashlib.sha256()
     total = 0
+    declared: int | None = None
     try:
         with opener.open(request, timeout=REQUEST_TIMEOUT) as response:
             require(
                 response.status == 200,
-                "unexpected status downloading registry archive",
+                f"unexpected status downloading registry archive: {identity}",
             )
             require(
                 response.geturl() == url,
-                "registry archive response URL changed",
+                f"registry archive response URL changed: {identity}",
             )
-            with destination.open("xb") as handle:
-                for chunk in iter(lambda: response.read(64 * 1024), b""):
-                    total += len(chunk)
-                    require(
-                        total <= max_bytes,
-                        "registry archive exceeded its byte bound",
-                    )
-                    digest.update(chunk)
-                    handle.write(chunk)
+            length_values = response.headers.get_all("Content-Length") or []
+            require(
+                len(length_values) <= 1,
+                f"registry archive has multiple Content-Length headers: {identity}",
+            )
+            if length_values:
+                raw_length = length_values[0].strip()
+                require(
+                    len(raw_length) <= 20
+                    and re.fullmatch(r"[0-9]+", raw_length) is not None,
+                    f"registry archive has an invalid Content-Length: {identity}",
+                )
+                declared = int(raw_length)
+                require(
+                    declared <= max_bytes,
+                    f"registry archive exceeded its byte bound: {identity}",
+                )
+            for chunk in iter(lambda: response.read(64 * 1024), b""):
+                total += len(chunk)
+                require(
+                    total <= max_bytes,
+                    f"registry archive exceeded its byte bound: {identity}",
+                )
+                digest.update(chunk)
+    except http.client.HTTPException as exc:
+        raise PreflightError(
+            "HTTP framing error downloading registry archive: "
+            f"{identity} ({type(exc).__name__})"
+        ) from exc
     except OSError as exc:
         raise PreflightError(
             "could not download registry archive: "
-            f"{checked['name']} {checked['version']}"
+            f"{identity} ({type(exc).__name__})"
         ) from exc
-    require(total > 0, "registry archive was empty")
+    if declared is not None:
+        require(
+            total == declared,
+            "registry archive length mismatch (truncated): "
+            f"{identity} expected {declared} bytes, received {total}",
+        )
+    require(total > 0, f"registry archive was empty: {identity}")
     actual = digest.hexdigest()
     require(
         actual == expected,
-        "registry archive checksum mismatch: "
-        f"{checked['name']} {checked['version']}",
+        f"registry archive checksum mismatch: {identity}",
     )
-    os.chmod(destination, 0o400)
     return {
         "name": checked["name"],
         "version": checked["version"],
@@ -531,6 +618,7 @@ def new_report() -> dict:
         "baseline": {},
         "plan": {},
         "registry": {},
+        "failure": {},
         "checks": {},
         "limits": [
             "registry archives only: 638 crates.io crates; the 18 Git-pinned "
@@ -539,12 +627,18 @@ def new_report() -> dict:
             "no candidate, #17, #31 or #36 execution, build, cache, accounts, "
             "sudo, lifecycle, cancellation, publish or deploy",
             "no client config, credentials, real user paths or application execution",
-            "archives are hash-verified and discarded; nothing is retained for a "
-            "later offline build",
+            "response chunks are hashed in memory; no archive is persisted and "
+            "there is no cleanup step, so nothing is retained for a later build",
             "the fixed-origin downloader rejects redirects and disables proxy, "
             "auth, cookie and netrc handling; no OS per-host egress rule is claimed",
-            "TLS uses the runner's system trust store; integrity rests on the "
-            "pinned Cargo.lock SHA-256 metadata, not certificate pinning",
+            "any Content-Length shortfall and HTTP framing/truncation error fails "
+            "closed with the current package identity and verified count",
+            "the 60-second request timeout is a socket-operation timeout, not a "
+            "wall-clock deadline; the workflow's 45-minute job timeout bounds runtime",
+            "the fixed TLS context ignores SSL_CERT_FILE, SSL_CERT_DIR and "
+            "SSLKEYLOGFILE before creation, requires certificate/hostname "
+            "verification and TLS >= 1.2 with no weaker fallback; integrity rests "
+            "on the pinned Cargo.lock SHA-256 metadata, not certificate pinning",
         ],
     }
 
@@ -600,68 +694,64 @@ def run_intake(report: dict) -> None:
     report["checks"]["registry_count"] = True
     report["checks"]["urls_derived"] = True
 
-    temp = None
+    report["stage"] = "download"
     total_bytes = 0
     verified = 0
-    try:
-        report["stage"] = "download"
-        temp = make_scratch()
-        downloads = temp / "downloads"
-        downloads.mkdir(mode=0o700)
-        opener = build_downloader()
-        for artifact in artifacts:
-            remaining = MAX_TOTAL_BYTES - total_bytes
-            require(remaining > 0, "registry intake exceeded its total byte bound")
-            destination = downloads / (
-                f"{artifact['name']}-{artifact['version']}.crate"
-            )
-            info = download_registry_artifact(
-                artifact=artifact,
-                destination=destination,
-                opener=opener,
-                max_bytes=min(MAX_ARCHIVE_BYTES, remaining),
-            )
-            total_bytes += info["bytes"]
-            verified += 1
-            destination.unlink()
-            report["registry"] = {
-                "origin": REGISTRY_DOWNLOAD_ORIGIN,
-                "count": len(artifacts),
-                "verified": verified,
-                "bytes": total_bytes,
-                "retained": False,
-            }
-        require(
-            verified == len(artifacts) == REVIEWED_COUNTS["registry"],
-            "registry intake did not verify the reviewed count",
-        )
-        require(
-            total_bytes <= MAX_TOTAL_BYTES,
-            "registry intake exceeded its total byte bound",
-        )
-        report["registry"] = {
-            "origin": REGISTRY_DOWNLOAD_ORIGIN,
-            "count": verified,
-            "bytes": total_bytes,
-            "set_sha256": plan_digest,
-            "retained": False,
+    report["registry"] = {
+        "origin": REGISTRY_DOWNLOAD_ORIGIN,
+        "count": len(artifacts),
+        "verified": verified,
+        "bytes": total_bytes,
+        "retained": False,
+    }
+    opener = build_downloader()
+    for artifact in artifacts:
+        report["registry"]["current"] = {
+            "name": artifact["name"],
+            "version": artifact["version"],
+            "url": artifact["url"],
         }
-        report["checks"]["approved_https_origin"] = True
-        report["checks"]["redirects_refused"] = True
-        report["checks"]["checksums_verified"] = True
-        report["checks"]["download_bounds"] = True
-        report["checks"]["archives_discarded"] = True
-        report["stage"] = "complete"
-        report["status"] = "passed"
-        report["reason"] = (
-            "all 638 crates.io registry archives named by the reviewed #42 ledger "
-            "were fetched from the fixed HTTPS origin without redirects, proxy, "
-            "ambient credentials or candidate input, matched their pinned Cargo.lock "
-            "SHA-256 inside the byte bounds, and were discarded"
+        remaining = MAX_TOTAL_BYTES - total_bytes
+        require(remaining > 0, "registry intake exceeded its total byte bound")
+        info = download_registry_artifact(
+            artifact=artifact,
+            opener=opener,
+            max_bytes=min(MAX_ARCHIVE_BYTES, remaining),
         )
-    finally:
-        if temp is not None:
-            shutil.rmtree(temp, ignore_errors=True)
+        total_bytes += info["bytes"]
+        verified += 1
+        report["registry"]["verified"] = verified
+        report["registry"]["bytes"] = total_bytes
+    require(
+        verified == len(artifacts) == REVIEWED_COUNTS["registry"],
+        "registry intake did not verify the reviewed count",
+    )
+    require(
+        total_bytes <= MAX_TOTAL_BYTES,
+        "registry intake exceeded its total byte bound",
+    )
+    report["registry"] = {
+        "origin": REGISTRY_DOWNLOAD_ORIGIN,
+        "count": verified,
+        "bytes": total_bytes,
+        "set_sha256": plan_digest,
+        "retained": False,
+    }
+    report["checks"]["approved_https_origin"] = True
+    report["checks"]["redirects_refused"] = True
+    report["checks"]["fixed_tls_context"] = True
+    report["checks"]["checksums_verified"] = True
+    report["checks"]["download_bounds"] = True
+    report["checks"]["archives_hashed_in_memory"] = True
+    report["stage"] = "complete"
+    report["status"] = "passed"
+    report["reason"] = (
+        "all 638 crates.io registry archives named by the reviewed #42 ledger "
+        "were fetched from the fixed HTTPS origin without redirects, proxy, "
+        "ambient credentials or candidate input, matched their pinned Cargo.lock "
+        "SHA-256 inside the byte bounds, and were hashed in memory without "
+        "persisting any archive"
+    )
 
 
 def main(
@@ -688,14 +778,37 @@ def main(
         report["checks"]["launch"] = True
         run_intake(report)
         exit_code = EXIT_OK
-    except (
-        PreflightError,
-        OSError,
-        ValueError,
-        inventory.LedgerRejected,
-    ) as exc:
+    except Exception as exc:  # Fail closed as a bounded report, never a traceback.
         report["status"] = "failed"
-        report["reason"] = f"{type(exc).__name__}: {exc}"
+        message = f"{type(exc).__name__}: {exc}"[:MAX_FAILURE_MESSAGE]
+        registry = report.get("registry")
+        current = None
+        verified = 0
+        count = REVIEWED_COUNTS["registry"]
+        if isinstance(registry, dict):
+            candidate = registry.get("current")
+            if isinstance(candidate, dict):
+                current = {
+                    "name": candidate.get("name"),
+                    "version": candidate.get("version"),
+                }
+            verified = registry.get("verified", 0)
+            count = registry.get("count", count)
+        report["failure"] = {
+            "error": type(exc).__name__,
+            "message": message,
+            "artifact": current,
+            "verified": verified,
+            "count": count,
+        }
+        prefix = message[: MAX_FAILURE_MESSAGE // 2]
+        detail = prefix
+        if current is not None:
+            detail = (
+                f"{prefix} [artifact {current['name']} {current['version']}; "
+                f"verified {verified} of {count}]"
+            )
+        report["reason"] = detail[:MAX_FAILURE_MESSAGE]
         exit_code = EXIT_FAILED
     finally:
         finish(report)
