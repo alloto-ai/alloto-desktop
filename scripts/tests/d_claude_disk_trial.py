@@ -76,7 +76,7 @@ hosted = isolation.hosted
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
 # Pinned after review. The manifest pins the workload source, the fixture bytes,
 # the reused #40 toolchain pins and the established isolation manifest/fixture.
-APPROVED_MANIFEST_SHA256 = "1d6068b6b56416418953b1e50f41f98d9b5ac41365708c33ccd49c4e448f877a"
+APPROVED_MANIFEST_SHA256 = "979aeba2e69409fb321704653216433e7363c2c5e85523570dc3c5bba19449b3"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
 TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
@@ -112,12 +112,12 @@ APPLIED = b"""{
   "inferenceGatewayApiKey": "opaque-placeholder-not-a-credential",
   "inferenceProvider": "gateway",
   "theme": "dark",
-  "inferenceModels": ["claude-a","claude-b"],
+  "inferenceModels": [{"behavesAs":"claude-official","name":"claude-a"},"claude-b"],
   "keepTail": true
 }
 """
-APPLIED_FIELD = b'["claude-a","claude-b"]'
-STALE_FIELD = b'["claude-d"]'
+APPLIED_FIELD = b'[{"behavesAs":"claude-official","name":"claude-a"},"claude-b"]'
+STALE_FIELD = b'[{"behavesAs":"claude-official","name":"claude-d"}]'
 PROFILE_ONLY_MARKERS = (
     b"opaque-placeholder-not-a-credential",
     b"inferenceProvider",
@@ -132,6 +132,9 @@ PHASES = (
     "noop",
     "stale_rejection",
     "restore",
+    "unannotated_noop",
+    "reapply_annotated",
+    "unannotated_restore",
 )
 CHECK_NAMES = {
     "confinement_observed_before_write",
@@ -148,6 +151,9 @@ CHECK_NAMES = {
     "private_permissions_preserved",
     "receipt_field_only",
     "reopened_from_disk",
+    "unannotated_without_receipt_noop",
+    "annotated_reapply_bytes_exact",
+    "unannotated_restore_bytes_exact",
 }
 MARKER_KEYS = {
     "schema",
@@ -1004,8 +1010,8 @@ def parse_workload_output(stdout: str) -> dict:
         raise GuardFailed("the workload checks are not the fixed contract")
     if not all(value is True for value in checks.values()):
         raise GuardFailed("a fixed workload check did not pass")
-    if report.get("receipts") != 2:
-        raise GuardFailed("the workload did not persist exactly two receipts")
+    if report.get("receipts") != 3:
+        raise GuardFailed("the workload did not persist exactly three receipts")
     if report.get("config_bytes") != len(SEED):
         raise GuardFailed("the restored profile length is not the fixed fixture length")
     return report
@@ -1049,8 +1055,8 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
             raise GuardFailed("a backup entry is not owner-private 0600")
     if names != sorted(["sequence", "state.json"] + [entry.name for entry in receipts]):
         raise GuardFailed("the backup root entries are not the fixed set")
-    if len(receipts) != 2:
-        raise GuardFailed("the backup root does not contain exactly two receipts")
+    if len(receipts) != 3:
+        raise GuardFailed("the backup root does not contain exactly three receipts")
 
     pairs = set()
     ids = set()
@@ -1083,7 +1089,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
             raise GuardFailed("a receipt id is invalid")
         ids.add(receipt_id)
         pairs.add((previous, written))
-    if ids != {1, 3}:
+    if ids != {1, 3, 6}:
         raise GuardFailed("the persisted receipt ids are not the fixed set")
     if pairs != {(SEED_FIELD, APPLIED_FIELD), (APPLIED_FIELD, STALE_FIELD)}:
         raise GuardFailed("the persisted receipt field bytes are not the fixed pairs")
@@ -1100,7 +1106,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
     _verify_binding(state.get("binding"))
     if state.get("live") is not None:
         raise GuardFailed("the restored undo pointer is not cleared")
-    if state.get("last") != 5:
+    if state.get("last") != 7:
         raise GuardFailed("the final undo commit id is not the fixed value")
 
     sequence_raw = _read_private(paths["sequence"], max_bytes=MAX_TRIAL_FILE_BYTES)
@@ -1108,13 +1114,13 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
         sequence = int(sequence_raw.decode("ascii").strip())
     except (UnicodeDecodeError, ValueError) as exc:
         raise GuardFailed(f"the transaction sequence is not an id: {exc}") from exc
-    if sequence != 5 or state.get("last") != sequence:
+    if sequence != 7 or state.get("last") != sequence:
         raise GuardFailed("the transaction sequence is not the fixed value")
 
     read_control = verify_live_read_control(paths)
 
     return {
-        "receipts": {"count": 2, "ids": sorted(ids), "field_only": True, "mode": "0600"},
+        "receipts": {"count": 3, "ids": sorted(ids), "field_only": True, "mode": "0600"},
         "config": {
             "sha256": _sha256_bytes(final),
             "bytes": len(final),

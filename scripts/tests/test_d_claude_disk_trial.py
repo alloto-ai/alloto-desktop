@@ -96,7 +96,7 @@ def valid_marker() -> dict:
         "phases": list(disk.PHASES),
         "boundary": valid_boundary(),
         "checks": {name: True for name in sorted(disk.CHECK_NAMES)},
-        "receipts": 2,
+        "receipts": 3,
         "config_bytes": len(disk.SEED),
     }
 
@@ -307,6 +307,8 @@ class WorkloadSourceTests(unittest.TestCase):
             "confinement_observed_before_write",
             "staged_backup_failure_preserved_bytes",
             "rejected_receipt_field_mismatch_refused",
+            "unannotated_without_receipt_noop",
+            "unannotated_restore_bytes_exact",
             "StaleField",
         ):
             self.assertIn(token, self.text, token)
@@ -321,6 +323,10 @@ class WorkloadSourceTests(unittest.TestCase):
             "apply(",
             "restore(",
             "restore_inference_models",
+            "RowMetadata",
+            "new_with_metadata",
+            "claude-official",
+            "unannotated_catalog",
             "opaque-placeholder-not-a-credential",
             ".alloto-tmp",
             "0o600",
@@ -328,6 +334,13 @@ class WorkloadSourceTests(unittest.TestCase):
             "fixture",
         ):
             self.assertIn(token, self.text, token)
+        for fixture_bytes in (
+            disk.APPLIED,
+            disk.APPLIED_FIELD,
+            disk.STALE_FIELD,
+            disk.SEED_FIELD,
+        ):
+            self.assertIn(fixture_bytes.decode(), self.text)
         self.assertIn(
             "fixture owns exclusive access to that synthetic profile",
             self.text,
@@ -363,7 +376,7 @@ class MarkerTests(unittest.TestCase):
     def test_valid_marker_and_libtest_footer_are_accepted(self):
         report = disk.parse_workload_output(workload_stdout())
         self.assertEqual(report["status"], "passed")
-        self.assertEqual(report["receipts"], 2)
+        self.assertEqual(report["receipts"], 3)
 
     def test_marker_must_appear_exactly_once(self):
         marker = valid_marker()
@@ -693,14 +706,15 @@ class TrialStateVerifierTests(unittest.TestCase):
                     "kind": disk.WORKLOAD_KIND,
                     "binding": dict(disk.FIXED_BINDING),
                     "live": None,
-                    "last": 5,
+                    "last": 7,
                 }
             ).encode(),
         )
-        self.write(self.paths["sequence"], b"5\n")
+        self.write(self.paths["sequence"], b"7\n")
         self.write(self.read_control, disk.READ_CONTROL_BYTES)
         self.write_receipt(1, disk.SEED_FIELD, disk.APPLIED_FIELD)
         self.write_receipt(3, disk.APPLIED_FIELD, disk.STALE_FIELD)
+        self.write_receipt(6, disk.SEED_FIELD, disk.APPLIED_FIELD)
 
     @staticmethod
     def write(path: Path, data: bytes) -> None:
@@ -718,7 +732,7 @@ class TrialStateVerifierTests(unittest.TestCase):
 
     def test_valid_final_state_is_accepted(self):
         state = self.verify()
-        self.assertEqual(state["receipts"]["ids"], [1, 3])
+        self.assertEqual(state["receipts"]["ids"], [1, 3, 6])
         self.assertEqual(state["config"]["bytes"], len(disk.SEED))
         self.assertTrue(state["read_control"]["unchanged"])
 
@@ -759,6 +773,7 @@ class TrialStateVerifierTests(unittest.TestCase):
                 self.backup_root / "receipt-1.json",
                 b'{"opaque-placeholder-not-a-credential":true}',
             ),
+            lambda: (self.backup_root / "receipt-6.json").unlink(),
             lambda: (self.backup_root / "unexpected").write_text("x"),
         )
         for index, mutate in enumerate(mutations):

@@ -48,7 +48,7 @@ use super::{
     ApplyOutcome, BackendLease, Commit, Error, ErrorCode, FieldSnapshot, Receipt, RestoreOutcome,
     Target, TargetBinding, TransactionId, TransactionStore, UndoState, apply, restore,
 };
-use crate::models::{ApiKey, Catalog, Endpoint, Model};
+use crate::models::{ApiKey, Catalog, Endpoint, Model, RowMetadata};
 
 /// The single stdout marker the trusted Python harness parses.
 pub(super) const RESULT_MARKER: &str = "ALLOTO_D_CLAUDE_DISK_RESULT ";
@@ -90,13 +90,15 @@ const SEED: &[u8] = br#"{
 }
 "#;
 const SEED_FIELD: &[u8] = br#"[ "claude-previous-model" ]"#;
-const APPLIED_FIELD: &[u8] = br#"["claude-a","claude-b"]"#;
-const STALE_FIELD: &[u8] = br#"["claude-d"]"#;
+/// A positive write needs one explicit, valid, eligible `behaves_as`
+/// annotation, so the first row publishes as an annotated object.
+const APPLIED_FIELD: &[u8] = br#"[{"behavesAs":"claude-official","name":"claude-a"},"claude-b"]"#;
+const STALE_FIELD: &[u8] = br#"[{"behavesAs":"claude-official","name":"claude-d"}]"#;
 const APPLIED: &[u8] = br#"{
   "inferenceGatewayApiKey": "opaque-placeholder-not-a-credential",
   "inferenceProvider": "gateway",
   "theme": "dark",
-  "inferenceModels": ["claude-a","claude-b"],
+  "inferenceModels": [{"behavesAs":"claude-official","name":"claude-a"},"claude-b"],
   "keepTail": true
 }
 "#;
@@ -712,17 +714,30 @@ fn lease() -> BackendLease {
 }
 
 fn catalog(ids: &[&str]) -> Catalog {
+    catalog_with_annotation(ids, true)
+}
+
+/// A successful catalog with eligible Claude rows but no explicit eligible
+/// `behaves_as`. It is deliberately unannotated: the transaction layer must
+/// never write this list, and may only restore a proven app-owned field.
+fn unannotated_catalog(ids: &[&str]) -> Catalog {
+    catalog_with_annotation(ids, false)
+}
+
+fn catalog_with_annotation(ids: &[&str], annotated: bool) -> Catalog {
     let key = ApiKey::parse("sk-synthetic-disk-trial").expect("fixed synthetic key");
-    Catalog::new(
-        ids.iter()
-            .map(|id| Model {
-                id: (*id).to_owned(),
-                name: None,
-            })
-            .collect(),
-        Endpoint::production(),
-        &key,
-    )
+    let models = ids
+        .iter()
+        .map(|id| Model {
+            id: (*id).to_owned(),
+            name: None,
+        })
+        .collect();
+    let mut metadata = vec![RowMetadata::default(); ids.len()];
+    if annotated && let Some(first) = metadata.first_mut() {
+        first.behaves_as = Some("claude-official".to_owned());
+    }
+    Catalog::new_with_metadata(models, metadata, Endpoint::production(), &key)
 }
 
 fn applied(outcome: ApplyOutcome) -> Receipt {
@@ -1135,6 +1150,115 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
     for receipt_file in [&receipt, &rejected_receipt] {
         assert_receipt_is_field_only(&paths.receipt(receipt_file.id), receipt_file);
     }
+
+    // 6. The explicit restore left no live receipt. An unannotated successful
+    //    catalog without a proven app-owned field is an unchanged no-op: no
+    //    stage, no write, no id and no restart signal.
+    let noop_sequence = read_private_file(&paths.sequence()).expect("read the sequence");
+    let noop = apply(
+        &lease(),
+        &mut reopened,
+        &unannotated_catalog(&["claude-a", "claude-b"]),
+    )
+    .expect("the unannotated no-op apply");
+    check(
+        matches!(noop, ApplyOutcome::NoChange),
+        "an unannotated catalog without a live receipt was not a no-op",
+    );
+    check(
+        !noop.should_write() && !noop.should_restart(),
+        "the unannotated no-op signalled a write or a restart",
+    );
+    check(
+        reopened.stage_calls == 0,
+        "the unannotated no-op staged a receipt",
+    );
+    check(
+        read_private_file(&paths.config).expect("read after the unannotated no-op") == SEED,
+        "the unannotated no-op changed the document",
+    );
+    check(
+        read_private_file(&paths.sequence()).expect("read the sequence after the no-op")
+            == noop_sequence,
+        "the unannotated no-op allocated a transaction id",
+    );
+    check(
+        staged_receipt_files(paths).len() == 2,
+        "the unannotated no-op left an extra receipt",
+    );
+
+    // 7. Unannotated -> annotated: the same explicit annotation re-applies from
+    //    the restored user bytes, staging exactly one field-only receipt.
+    let reapplied = applied(
+        apply(&lease(), &mut reopened, &catalog(&["claude-a", "claude-b"]))
+            .expect("the annotated reapply"),
+    );
+    check(
+        reapplied.id == TransactionId(6),
+        "the annotated reapply did not take the fixed sixth allocation",
+    );
+    check(
+        reopened.stage_calls == 1,
+        "the annotated reapply did not stage exactly one receipt",
+    );
+    check(
+        reapplied.previous.present && reapplied.previous.bytes == SEED_FIELD,
+        "the annotated reapply captured a different previous field",
+    );
+    check(
+        reapplied.written == APPLIED_FIELD,
+        "the annotated reapply captured a different written value",
+    );
+    check(
+        read_private_file(&paths.config).expect("read after the annotated reapply") == APPLIED,
+        "the annotated reapply was not byte exact",
+    );
+    assert_receipt_is_field_only(&paths.receipt(reapplied.id), &reapplied);
+
+    // 8. Annotated -> unannotated: the exact current bytes, binding, live
+    //    committed receipt and complete ancestry prove the field was
+    //    app-owned, so one restore compare-and-swap returns the exact prior
+    //    user bytes without staging another receipt.
+    let restored_again = apply(
+        &lease(),
+        &mut reopened,
+        &unannotated_catalog(&["claude-a", "claude-b"]),
+    )
+    .expect("the unannotated restore");
+    check(
+        matches!(restored_again, ApplyOutcome::Restored),
+        "the proven app-owned field was not restored",
+    );
+    check(
+        restored_again.should_write() && restored_again.should_restart(),
+        "the proven restore did not signal its actual field change",
+    );
+    check(
+        reopened.stage_calls == 1,
+        "the proven restore staged a receipt",
+    );
+    let final_bytes = read_private_file(&paths.config).expect("read the final restored profile");
+    check(
+        final_bytes == SEED,
+        "the proven restore did not return the exact prior user bytes",
+    );
+    check(
+        windows_contains(&final_bytes, b"opaque-placeholder-not-a-credential"),
+        "the proven restore lost the opaque placeholder",
+    );
+    for unrelated in [
+        &b"\"inferenceProvider\": \"gateway\""[..],
+        &b"\"theme\": \"dark\""[..],
+        &b"\"keepTail\": true"[..],
+    ] {
+        check(
+            windows_contains(&final_bytes, unrelated),
+            "the proven restore lost an unrelated member",
+        );
+    }
+    assert_private_roots(paths);
+    assert_receipt_is_field_only(&paths.receipt(reapplied.id), &reapplied);
+
     let state_bytes = read_private_file(&paths.state()).expect("read the final undo state");
     let state_value: Value = serde_json::from_slice(&state_bytes).expect("parse the final state");
     let state_object = strict_object(&state_value, &STATE_KEYS).expect("fixed state keys");
@@ -1143,15 +1267,15 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
         "the restored undo pointer is not cleared",
     );
     check(
-        state_object.get("last").and_then(Value::as_u64) == Some(5),
-        "the final commit id is not the fixed fifth allocation",
+        state_object.get("last").and_then(Value::as_u64) == Some(7),
+        "the final commit id is not the fixed seventh allocation",
     );
     check(
         read_private_file(&paths.sequence())
             .expect("read the sequence")
             .trim_ascii()
-            == b"5",
-        "the transaction id sequence did not advance exactly five times",
+            == b"7",
+        "the transaction id sequence did not advance exactly seven times",
     );
     check(
         fs::read_dir(&paths.config_library)
@@ -1178,6 +1302,9 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
         "private_permissions_preserved",
         "receipt_field_only",
         "reopened_from_disk",
+        "unannotated_without_receipt_noop",
+        "annotated_reapply_bytes_exact",
+        "unannotated_restore_bytes_exact",
     ] {
         checks.insert(name.to_owned(), Value::Bool(true));
     }
@@ -1194,6 +1321,9 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
             "noop",
             "stale_rejection",
             "restore",
+            "unannotated_noop",
+            "reapply_annotated",
+            "unannotated_restore",
         ],
         "boundary": observed_boundary,
         "checks": checks,
@@ -1292,9 +1422,11 @@ fn fixed_fixture_bytes_match_the_pure_editor() {
     // Deterministic, no disk and no environment: it pins the constants the
     // hosted workload uses to the reviewed #47/#53 pure bytes.
     let catalog = catalog(&["claude-a", "claude-b"]);
-    let edited = match super::plan_edit(SEED, &catalog).expect("plan the fixed edit") {
-        super::EditOutcome::Replaced(edited) => edited,
-        super::EditOutcome::NoChange => panic!("the fixed fixture is unexpectedly a no-op"),
+    let edited = match super::plan_edit_detailed(SEED, &catalog).expect("plan the fixed edit") {
+        super::PlannedEdit::Replaced(edited) => edited,
+        super::PlannedEdit::NoChange | super::PlannedEdit::Unannotated => {
+            panic!("the fixed fixture is unexpectedly a no-op")
+        }
     };
     assert!(edited.bytes == APPLIED);
     assert!(edited.previous.present);
@@ -1306,6 +1438,13 @@ fn fixed_fixture_bytes_match_the_pure_editor() {
             .expect("restore the fixed fixture");
     assert_eq!(restored.outcome, super::json::RestoreOutcome::Restored);
     assert!(restored.bytes == SEED);
+
+    // The same eligible rows without an explicit eligible annotation are
+    // unannotated: the fixture must never plan a write for them.
+    let unannotated =
+        super::plan_edit_detailed(SEED, &unannotated_catalog(&["claude-a", "claude-b"]))
+            .expect("plan the unannotated fixed fixture");
+    assert!(matches!(unannotated, super::PlannedEdit::Unannotated));
 
     // The rejected receipt captured APPLIED as its previous field and STALE as
     // written. Restoring it against the unchanged APPLIED document is an

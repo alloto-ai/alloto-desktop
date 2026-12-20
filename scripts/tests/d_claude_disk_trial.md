@@ -64,8 +64,11 @@ argument cannot replace any of them.
 
 It composes only the already reviewed #47/#53 pure primitives
 (`plan_edit`/`restore_inference_models` and the `apply`/`restore` transaction
-sequencing) through one test-only `TransactionStore` over real files. It
-performs:
+sequencing) through one test-only `TransactionStore` over real files. Positive
+write fixtures carry one explicit, valid, eligible `behaves_as` because an
+annotated catalog is the only write instruction; an unannotated successful
+catalog never writes the list and may only restore a proven app-owned field.
+It performs:
 
 1. a durable staging of a field-only, owner-private (`0600`) undo receipt
    (file and parent directory fsynced) before any replacement, then a
@@ -84,7 +87,16 @@ performs:
    check, which this path does not reach;
 5. a reopen from disk and a restore of the exact original bytes, preserving the
    opaque placeholder, every unrelated member, key order/whitespace and the
-   owner-private `0600` permissions.
+   owner-private `0600` permissions;
+6. an unannotated catalog with no live receipt: an unchanged no-op with no
+   stage, write, id allocation or restart signal;
+7. unannotated -> annotated: the positive fixture carries an explicit, valid,
+   eligible `behaves_as`, so the same eligible rows re-apply as an annotated
+   object and a plain string, staging exactly one field-only receipt;
+8. annotated -> unannotated: the exact current bytes, binding, live committed
+   receipt and complete ancestry prove the field was app-owned, so one restore
+   compare-and-swap returns the exact prior user bytes without staging another
+   receipt, preserving every unowned member.
 
 Every replacement propagates its file and parent-directory sync failures: a
 failure before the rename is a rejection, and a failed parent sync after the
@@ -161,3 +173,18 @@ native writer or real Claude desktop profile is reachable from this harness.
   and `actionlint 1.7.12` on the dormant workflow succeeded.
 - No sandbox or hosted run: the exact runtime allowlist's compatibility with the
   hosted image and the live OS open denial remain unverified.
+
+### Fixture compatibility follow-up (base #56 `2195fff` + local #59 `cac4999`)
+
+- Positive write fixtures now carry one explicit, valid, eligible `behaves_as`;
+  the annotated object/plain-string fixture bytes, the stale field, the final
+  receipt set (`1, 3, 6`) and the final commit/sequence (`7`) are re-pinned.
+- Steps 6-8 add the unannotated no-op (no write or restart), unannotated ->
+  annotated re-apply, and proven annotated -> unannotated prior-user-bytes
+  restore. No engine, production writer, workflow, sandbox, permission, fixed
+  root or runtime guard changed.
+- Local checks: 47 disk contract tests, 53 unchanged isolation tests, 56
+  default `claude_desktop::` Rust tests, the three non-disk `disk_trial` tests
+  with `--skip d_disk_round_trip`, `cargo fmt --check`, feature clippy and
+  `--check-manifest` passed. The real-disk workload itself, the sandbox,
+  toolchain install and hosted run were not executed.

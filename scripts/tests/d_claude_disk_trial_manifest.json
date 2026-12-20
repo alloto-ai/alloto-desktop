@@ -26,7 +26,7 @@
   },
   "workload": {
     "source": "crates/alloto-core/src/claude_desktop/transition/disk_trial.rs",
-    "source_sha256": "8553452ff76463bae22fbd6343a5872a3ca42ca953d494fe461c6f22fbbc26aa",
+    "source_sha256": "7746b630740a9b393f3f32f9cc853a79a5cc15956232e8c536780d13f2a76a15",
     "package": "alloto-core",
     "package_version": "0.1.0",
     "manifest": "crates/alloto-core/Cargo.toml",
@@ -38,10 +38,10 @@
   },
   "fixture": {
     "seed_sha256": "69f6783c2470e0a955677a52c4803fd5b7e080dbcf31c1ebf87f3581052ccca6",
-    "applied_sha256": "5e123fa1509d28cf065432cc78638fb774e456203089b273d35900508b3c4623",
+    "applied_sha256": "d2a92b105ccd010c0908dff8e70ee58244c799282cbb91c5eae082e32dd09ecc",
     "seed_field_hex": "5b2022636c617564652d70726576696f75732d6d6f64656c22205d",
-    "applied_field_hex": "5b22636c617564652d61222c22636c617564652d62225d",
-    "stale_field_hex": "5b22636c617564652d64225d",
+    "applied_field_hex": "5b7b22626568617665734173223a22636c617564652d6f6666696369616c222c226e616d65223a22636c617564652d61227d2c22636c617564652d62225d",
+    "stale_field_hex": "5b7b22626568617665734173223a22636c617564652d6f6666696369616c222c226e616d65223a22636c617564652d64227d5d",
     "read_control_sha256": "c5c799287849863c1f6f0ff76ffb9b7d039ded3e6162a6fb0c62feecbc9bb7d1"
   },
   "allowed": {
