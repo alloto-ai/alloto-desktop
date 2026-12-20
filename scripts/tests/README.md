@@ -100,31 +100,45 @@ Do not enable the workflow or helper until a separate review verifies both:
 builds or accepts a candidate commit. The complete Alloto dependency closure
 remains unproved.
 
-The preflight prepares a fresh `CARGO_HOME`/`RUSTUP_HOME` with no cache action,
-installs the pinned `1.100.1` toolchain through rustup, and verifies the exact
-Rust, Cargo, rustup and host identities. A reviewed minimal fixture builds with
-one fixed crates.io package (`cfg-if 1.0.0`, published checksum
-`baf1de43…40fd`) and one deterministic local Git commit
-(`df71bbd1…8257`), whose source and tree hashes are pinned independently. After
-the lockfile and fetched archive are checked, the manifest, lockfile, source
-and local Git objects are frozen and the build/test runs with `--locked
---offline` under a sandbox that denies all networking and every file write
-outside the disposable tree.
+The preflight prepares a fresh `CARGO_HOME` and a separate build-owned
+`RUSTUP_HOME`; the root-owned rustup launcher lives in a third, separate
+directory. With no cache action, it verifies the pinned rustup installer, the
+official `channel-rust-1.100.1.toml` hash, and the exact host
+`rust-1.100.1-aarch64-apple-darwin.tar.xz` distribution hash before
+installing. The installed `rustc`/`cargo` bytes are compared with the verified
+archive, and every version probe runs as the synthetic build identity in a
+synthetic working directory, never as root.
+
+A reviewed minimal fixture builds with one fixed crates.io package
+(`cfg-if 1.0.0`, published checksum `baf1de43…40fd`) and one deterministic
+local Git commit (`df71bbd1…8257`), whose source and tree hashes are pinned
+independently. The reviewed `Cargo.lock.in` is rendered, validated and made
+immutable before any fetch; its bytes are re-read after fetch and again before
+the offline compile. The frozen manifest, lockfile, source and local Git
+objects then build/test with `--locked --offline` under a sandbox that denies
+all networking and every file write outside the disposable tree.
 
 A loopback listener is started by the trusted parent. A control process
 connects successfully without the sandbox, then the same connection is denied
-with the sandboxed profile. A probe also requires writes to the synthetic
-scratch to succeed, while a deliberately world-writable control inside the
-protected tree is still denied for reads, writes and fresh creation. The
-protected manifest bytes are snapshotted before and after. This is a real
-reachable control, not an assumption that networking is broken.
+with the sandboxed profile. A separate synthetic directory outside the sandbox
+writable tree is world-writable: the same throwaway UID writes it successfully
+without the sandbox, while the sandboxed probe is denied both overwrite and
+fresh creation, and its bytes are checked unchanged. A probe also requires
+writes to the synthetic scratch to succeed, while a deliberately world-writable
+control inside the protected tree is still denied for reads, writes and fresh
+creation. The protected manifest bytes are snapshotted before and after. These
+are real reachable controls, not assumptions that networking or UNIX
+permissions are broken.
 
 The trusted root parent observes PIDs by UID with `/bin/ps`, outside the
-sandbox. Normal, non-zero, timeout and bounded-output-overflow cases each leave
-a synthetic child process behind; the parent terminates the whole session and
-requires both throwaway UIDs to become idle before continuing. The protected
-manifest is snapshotted before and after. Both throwaway accounts are deleted
-and verified absent by name and UID.
+sandbox. Before every teardown it records the parent PID, process group,
+identity UID, and every live child PID/UID/process group/state. Normal,
+non-zero, timeout and bounded-output-overflow cases each leave a synthetic
+child process behind; the parent terminates the whole session and requires both
+throwaway UIDs to become idle before continuing. The protected manifest is
+snapshotted before and after. Both throwaway accounts are deleted and verified
+absent by name and UID. The synthetic base and outside directories are removed
+even when account setup fails before either identity is created.
 
 Limits recorded in the report:
 

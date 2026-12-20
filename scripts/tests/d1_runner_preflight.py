@@ -5,16 +5,21 @@ This is deliberately not the D1 candidate gate.  It proves only a narrow
 runner boundary with a reviewed synthetic Rust fixture:
 
 * fresh hosted macOS, fresh CARGO_HOME/RUSTUP_HOME and no cache action;
-* a pinned rustup/toolchain and independently hashed fixture sources;
+* a pinned rustup installer, the official channel manifest, the exact host
+  Rust distribution archive, and installed rustc/cargo bytes all verified
+  independently; the launcher and RUSTUP_HOME are separate;
 * one fixed crates.io package with its published checksum and one fixed local
-  Git commit, both resolved before the build;
+  Git commit, with the reviewed lock rendered and frozen before any fetch;
 * a locked, offline build/test under an OS sandbox that denies networking and
   every file write outside the disposable synthetic tree;
-* a real reachable loopback control, so a denied connection is not merely a
-  broken network;
-* normal, non-zero, timeout and bounded-output-overflow cases whose full
-  process group is observed from the trusted parent and terminated before the
-  two throwaway accounts are removed and verified absent by name and UID.
+* a real reachable loopback control and a same-UID unsandboxed/denied write
+  control outside the sandbox tree, so a denial is not merely broken networking
+  or UNIX permissions;
+* normal, non-zero, timeout and bounded-output-overflow cases whose parent PID,
+  process group, identity UID and live children are recorded before teardown,
+  then cleared before the two throwaway accounts are removed and verified
+  absent by name and UID. The synthetic base/outside trees are removed even
+  when account setup fails before either identity exists.
 
 The complete Alloto dependency closure is not proved here.  Actual GitHub
 Actions cancellation is recorded as unproved: the runner may kill the job
@@ -36,6 +41,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -73,7 +79,22 @@ RUSTUP_INIT_URL = (
 RUSTUP_INIT_SHA256 = (
     "63752a1919a3a4793173ec70f8f212621a7ce38ba6a246095984482f4de20f9f"
 )
+RUST_CHANNEL_URL = (
+    "https://static.rust-lang.org/dist/channel-rust-1.100.1.toml"
+)
+RUST_CHANNEL_SHA256 = (
+    "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273"
+)
+RUST_ARCHIVE_URL = (
+    "https://static.rust-lang.org/dist/2026-11-27/"
+    "rust-1.100.1-aarch64-apple-darwin.tar.xz"
+)
+RUST_ARCHIVE_SHA256 = (
+    "d3ef86b9c27587497485824d8d485146c6759041c6f343e81f962213b3ea6752"
+)
 MAX_INSTALLER_BYTES = 32 * 1024 * 1024
+MAX_CHANNEL_BYTES = 2 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
 HOST_TRIPLE = "aarch64-apple-darwin"
 
 REGISTRY_NAME = "cfg-if"
@@ -96,11 +117,15 @@ GIT_FIXTURE_LIB_SHA256 = (
 FIXTURE_TEMPLATE_SHA256 = (
     "08e2fd207ae1bb6c1e913a104bcf4e050e8bedd7b754de794c54aa80ef04d34c"
 )
+FIXTURE_LOCK_TEMPLATE_SHA256 = (
+    "70b8cba94c3d7f2cac91c3dc08a5ddd31e34a50288382d2cd2da62bfd4f3d958"
+)
 FIXTURE_MAIN_SHA256 = (
     "08c6ea0a8ef58ca4d387f2a11ce39da58e0a26bdb07ee464c123422e5f2ed4fa"
 )
 FIXTURE_FILES = {
     "Cargo.toml.in": FIXTURE_TEMPLATE_SHA256,
+    "Cargo.lock.in": FIXTURE_LOCK_TEMPLATE_SHA256,
     "src/main.rs": FIXTURE_MAIN_SHA256,
     "git-dep/Cargo.toml": GIT_FIXTURE_CARGO_SHA256,
     "git-dep/src/lib.rs": GIT_FIXTURE_LIB_SHA256,
@@ -153,6 +178,7 @@ class RunResult:
     marker_pid: int | None = None
     marker_pid_gone: bool = True
     leftovers_initial: list[dict] = field(default_factory=list)
+    teardown: dict = field(default_factory=dict)
 
     def to_json(self) -> dict:
         return {
@@ -168,6 +194,7 @@ class RunResult:
             "marker_pid": self.marker_pid,
             "marker_pid_gone": self.marker_pid_gone,
             "leftovers_initial": self.leftovers_initial[:8],
+            "teardown": self.teardown,
         }
 
 
@@ -233,9 +260,9 @@ def validate_trusted_launch(
                 f"trusted launch marker mismatch for {key}"
             )
     workflow_sha = environ.get("GITHUB_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", workflow_sha):
+    if not re.fullmatch(r"[0-9a-f]{64}", workflow_sha):
         raise legacy.IsolationUnavailable(
-            "trusted launch has no full workflow commit SHA"
+            "trusted launch has no full 64-character workflow commit SHA"
         )
     return {
         "repository": REPOSITORY,
@@ -309,6 +336,7 @@ def initialize_git_fixture(
         [git_bin, "status", "--porcelain"],
     )
     outputs: list[str] = []
+    teardowns: list[dict] = []
     for index, argv in enumerate(commands):
         destination_path = base / "prep" / f"git-{index}.log"
         result = run_process_group(
@@ -323,13 +351,21 @@ def initialize_git_fixture(
             timeout=120,
             allowed_uids=[identity.uid],
         )
-        if result.exit_code != 0 or result.timed_out or result.overflowed:
+        if (
+            result.exit_code != 0
+            or result.timed_out
+            or result.overflowed
+            or result.uid_fallback_used
+            or not result.group_cleared
+            or not result.uids_idle
+        ):
             raise legacy.GuardFailed(f"git fixture step {index} failed")
         outputs.append(
             legacy.read_bounded_text(
                 destination_path, max_bytes=MAX_PREP_OUTPUT_BYTES
             ).strip()
         )
+        teardowns.append(result.teardown)
     commit, tree, status = outputs[-3], outputs[-2], outputs[-1]
     if commit != GIT_FIXTURE_COMMIT:
         raise legacy.GuardFailed("local Git fixture commit does not match its pin")
@@ -346,6 +382,7 @@ def initialize_git_fixture(
         "tree": tree,
         "source_sha256": {"Cargo.toml": cargo_hash, "src/lib.rs": lib_hash},
         "clean": True,
+        "teardowns": teardowns,
     }
 
 
@@ -364,6 +401,24 @@ def render_fixture(
     destination.write_text(text, encoding="utf-8")
     os.chmod(destination, 0o644)
     return sha256_file(destination)
+
+
+def render_lock(*, template: Path, git_url: str, destination: Path) -> str:
+    text = template.read_text(encoding="utf-8")
+    if text.count("@GIT_URL@") != 1:
+        raise legacy.GuardFailed("lock template placeholder changed")
+    text = text.replace("@GIT_URL@", git_url)
+    if "@GIT_URL@" in text:
+        raise legacy.GuardFailed("lock template contains an unresolved placeholder")
+    destination.write_text(text, encoding="utf-8")
+    os.chmod(destination, 0o644)
+    return sha256_file(destination)
+
+
+def tree_entries(root: Path) -> list[str]:
+    return sorted(
+        str(path.relative_to(root)) for path in root.rglob("*")
+    )
 
 
 def cargo_environments(
@@ -401,27 +456,82 @@ def parse_kv_version(text: str) -> dict[str, str]:
     return values
 
 
+def run_tool_probe(
+    *,
+    label: str,
+    identity: legacy.Identity,
+    argv: list[str | Path],
+    env: dict[str, str],
+    cwd: Path,
+    destination: Path,
+    timeout: int = 60,
+    max_bytes: int = MAX_PREP_OUTPUT_BYTES,
+) -> str:
+    result = run_process_group(
+        label=label,
+        identity=identity,
+        argv=argv,
+        env=env,
+        cwd=cwd,
+        profile=None,
+        destination=destination,
+        max_bytes=max_bytes,
+        timeout=timeout,
+        allowed_uids=[identity.uid],
+    )
+    if (
+        result.exit_code != 0
+        or result.timed_out
+        or result.overflowed
+        or result.uid_fallback_used
+        or not result.group_cleared
+        or not result.uids_idle
+    ):
+        raise legacy.IsolationUnavailable(f"{label} failed under the synthetic identity")
+    return (
+        legacy.read_bounded_text(destination, max_bytes=max_bytes),
+        result.teardown,
+    )
+
+
 def verify_toolchain_versions(
     *,
-    cargo: Path,
-    rustc: Path,
-    env: dict[str, str],
+    build: legacy.Identity,
+    base: Path,
+    toolchain_bin: Path,
+    rustup_home: Path,
+    cargo_home: Path,
 ) -> dict:
-    def run(binary: Path, args: list[str]) -> str:
-        result = subprocess.run(
-            [str(binary), *args],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-            env=env,
-        )
-        if result.returncode != 0:
-            raise legacy.IsolationUnavailable(f"could not inspect {binary.name}")
-        return result.stdout
-
-    rustc_values = parse_kv_version(run(rustc, ["-vV"]))
-    cargo_values = parse_kv_version(run(cargo, ["-vV"]))
+    """Every version probe runs as the synthetic build identity, in synthetic cwd."""
+    probe_cwd = base / "prep"
+    env = legacy.isolated_environment(build.work_home, user=build.name)
+    env.update(
+        {
+            "PATH": f"{toolchain_bin}:{TRUSTED_PATH}",
+            "RUSTUP_HOME": str(rustup_home),
+            "CARGO_HOME": str(cargo_home),
+            "LANG": "C",
+            "LC_ALL": "C",
+        }
+    )
+    rustc_text, rustc_teardown = run_tool_probe(
+        label="rustc-version",
+        identity=build,
+        argv=[toolchain_bin / "rustc", "-vV"],
+        env=env,
+        cwd=probe_cwd,
+        destination=base / "prep" / "rustc-version.txt",
+    )
+    rustc_values = parse_kv_version(rustc_text)
+    cargo_text, cargo_teardown = run_tool_probe(
+        label="cargo-version",
+        identity=build,
+        argv=[toolchain_bin / "cargo", "-vV"],
+        env=env,
+        cwd=probe_cwd,
+        destination=base / "prep" / "cargo-version.txt",
+    )
+    cargo_values = parse_kv_version(cargo_text)
     expected = {
         "rustc release": (rustc_values.get("release"), RUST_TOOLCHAIN),
         "rustc commit": (rustc_values.get("commit-hash"), RUSTC_COMMIT),
@@ -435,6 +545,9 @@ def verify_toolchain_versions(
                 f"pinned toolchain mismatch for {label}: {actual!r} != {pinned!r}"
             )
     return {
+        "identity_uid": build.uid,
+        "cwd": "synthetic build prep directory",
+        "rustup": RUSTUP_VERSION,
         "rustc": {
             "release": rustc_values.get("release"),
             "commit": rustc_values.get("commit-hash"),
@@ -444,6 +557,7 @@ def verify_toolchain_versions(
             "release": cargo_values.get("release"),
             "commit": cargo_values.get("commit-hash"),
         },
+        "teardowns": [rustc_teardown, cargo_teardown],
     }
 
 
@@ -638,12 +752,19 @@ def observed_processes(uids: set[int]) -> list[dict]:
     return [row for row in rows if row["uid"] in uids]
 
 
-def summarize_processes(rows: list[dict]) -> list[dict]:
-    return [
-        {"pid": row["pid"], "ppid": row["ppid"], "uid": row["uid"],
-         "pgid": row["pgid"]}
-        for row in rows[:16]
-    ]
+def summarize_processes(rows: list[dict], *, include_stat: bool = False) -> list[dict]:
+    summarized = []
+    for row in rows[:16]:
+        entry = {
+            "pid": row["pid"],
+            "ppid": row["ppid"],
+            "uid": row["uid"],
+            "pgid": row["pgid"],
+        }
+        if include_stat:
+            entry["stat"] = row["stat"]
+        summarized.append(entry)
+    return summarized
 
 
 def active_rows(rows: list[dict]) -> list[dict]:
@@ -752,6 +873,17 @@ def run_process_group(
     timed_out = False
     overflowed = False
     process: subprocess.Popen[bytes] | None = None
+    teardown: dict = {
+        "identity_uid": identity.uid,
+        "parent_pid": None,
+        "pgid": None,
+        "alive_before_teardown": [],
+        "uid_processes_before_teardown": [],
+        "observer_error": "",
+        "group_cleared": False,
+        "uid_fallback_used": False,
+        "uids_idle": False,
+    }
     try:
         process = subprocess.Popen(
             command,
@@ -797,6 +929,26 @@ def run_process_group(
             process.stdout.close()
         group_cleared = True
         if process is not None:
+            teardown["parent_pid"] = process.pid
+            teardown["pgid"] = process.pid
+            try:
+                observed = active_rows(observed_processes(set(allowed_uids)))
+                group_rows = [
+                    row for row in observed if row["pgid"] == process.pid
+                ]
+                teardown["alive_before_teardown"] = summarize_processes(
+                    group_rows, include_stat=True
+                )
+                teardown["uid_processes_before_teardown"] = summarize_processes(
+                    observed, include_stat=True
+                )
+            except (
+                legacy.GuardFailed,
+                legacy.IsolationUnavailable,
+                OSError,
+                subprocess.SubprocessError,
+            ) as exc:
+                teardown["observer_error"] = type(exc).__name__
             group_cleared = terminate_process_group(
                 process.pid, set(allowed_uids)
             )
@@ -808,6 +960,17 @@ def run_process_group(
     uids_idle, fallback, leftovers = ensure_uids_idle(
         set(allowed_uids), label=label
     )
+    teardown.update(
+        {
+            "group_cleared": group_cleared,
+            "uid_fallback_used": fallback,
+            "uids_idle": uids_idle,
+        }
+    )
+    if teardown["observer_error"]:
+        raise legacy.GuardFailed(
+            f"{label}: trusted teardown observer failed"
+        )
     return RunResult(
         label=label,
         exit_code=exit_code,
@@ -819,6 +982,7 @@ def run_process_group(
         uid_fallback_used=fallback,
         uids_idle=uids_idle,
         leftovers_initial=summarize_processes(leftovers),
+        teardown=teardown,
     )
 
 
@@ -849,24 +1013,32 @@ def process_exists(pid: int | None) -> bool:
     return any(int(line.strip()) == pid for line in result.stdout.splitlines() if line.strip().isdigit())
 
 
-def download_pinned_rustup(destination: Path) -> dict:
-    """Download the versioned rustup installer and verify its reviewed hash."""
+def download_pinned_file(
+    *,
+    url: str,
+    expected_sha256: str,
+    destination: Path,
+    max_bytes: int,
+    mode: int,
+    label: str,
+) -> dict:
+    """Download one pinned input and require its exact reviewed hash."""
     if destination.exists() or destination.is_symlink():
-        raise legacy.GuardFailed("the pinned rustup destination already exists")
+        raise legacy.GuardFailed(f"the pinned {label} destination already exists")
     descriptor = open_fresh_output(destination)
     digest = hashlib.sha256()
     total = 0
     try:
         request = urllib.request.Request(
-            RUSTUP_INIT_URL,
+            url,
             headers={"User-Agent": "alloto-runner-preflight/1"},
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            response = opener.open(request, timeout=60)
+            response = opener.open(request, timeout=300)
         except (urllib.error.URLError, OSError) as exc:
             raise legacy.IsolationUnavailable(
-                "could not download the pinned rustup installer"
+                f"could not download the pinned {label}"
             ) from exc
         try:
             while True:
@@ -874,9 +1046,9 @@ def download_pinned_rustup(destination: Path) -> dict:
                 if not chunk:
                     break
                 total += len(chunk)
-                if total > MAX_INSTALLER_BYTES:
+                if total > max_bytes:
                     raise legacy.IsolationUnavailable(
-                        "the pinned rustup installer exceeded its bound"
+                        f"the pinned {label} exceeded its bound"
                     )
                 digest.update(chunk)
                 legacy.write_all(descriptor, chunk)
@@ -885,16 +1057,124 @@ def download_pinned_rustup(destination: Path) -> dict:
     finally:
         os.close(descriptor)
     actual = digest.hexdigest()
-    if actual != RUSTUP_INIT_SHA256:
+    if actual != expected_sha256:
         raise legacy.IsolationUnavailable(
-            "the downloaded rustup installer does not match its reviewed hash"
+            f"the downloaded {label} does not match its reviewed hash"
         )
-    os.chmod(destination, 0o555)
+    os.chmod(destination, mode)
     return {
-        "url": RUSTUP_INIT_URL,
+        "label": label,
+        "url": url,
         "sha256": actual,
         "bytes": total,
     }
+
+
+def download_pinned_rustup(destination: Path) -> dict:
+    return download_pinned_file(
+        url=RUSTUP_INIT_URL,
+        expected_sha256=RUSTUP_INIT_SHA256,
+        destination=destination,
+        max_bytes=MAX_INSTALLER_BYTES,
+        mode=0o555,
+        label="rustup installer",
+    )
+
+
+def verify_channel_and_distribution(
+    *,
+    launcher_root: Path,
+) -> dict:
+    """Independently verify the official channel manifest and Rust archive."""
+    channel = launcher_root / "channel-rust-1.100.1.toml"
+    channel_info = download_pinned_file(
+        url=RUST_CHANNEL_URL,
+        expected_sha256=RUST_CHANNEL_SHA256,
+        destination=channel,
+        max_bytes=MAX_CHANNEL_BYTES,
+        mode=0o444,
+        label="Rust channel manifest",
+    )
+    text = legacy.read_bounded_text(channel, max_bytes=MAX_CHANNEL_BYTES)
+    if (
+        'version = "1.100.1 (20ddd0171 2026-11-25)"' not in text
+        or f'git_commit_hash = "{RUSTC_COMMIT}"' not in text
+    ):
+        raise legacy.IsolationUnavailable(
+            "the channel manifest does not bind the reviewed rust release"
+        )
+    section_match = re.search(
+        r"^\[pkg\.rust\.target\." + re.escape(HOST_TRIPLE) + r"\]\n"
+        r"(.*?)(?=^\[|\Z)",
+        text,
+        re.MULTILINE | re.DOTALL,
+    )
+    if section_match is None:
+        raise legacy.IsolationUnavailable(
+            "the reviewed channel manifest has no rust package for this host"
+        )
+    section = section_match.group(1)
+    if (
+        f'xz_url = "{RUST_ARCHIVE_URL}"' not in section
+        or f'xz_hash = "{RUST_ARCHIVE_SHA256}"' not in section
+    ):
+        raise legacy.IsolationUnavailable(
+            "the channel manifest does not bind the reviewed Rust archive"
+        )
+    archive = launcher_root / f"rust-1.100.1-{HOST_TRIPLE}.tar.xz"
+    archive_info = download_pinned_file(
+        url=RUST_ARCHIVE_URL,
+        expected_sha256=RUST_ARCHIVE_SHA256,
+        destination=archive,
+        max_bytes=MAX_ARCHIVE_BYTES,
+        mode=0o444,
+        label="Rust distribution archive",
+    )
+    return {
+        "channel": channel_info,
+        "archive": archive_info,
+        "host": HOST_TRIPLE,
+    }
+
+
+def archive_binary_hashes(archive: Path) -> dict:
+    """Read expected rustc/cargo hashes from the independently verified archive."""
+    expected = {
+        "rustc": "rustc/bin/rustc",
+        "cargo": "cargo/bin/cargo",
+    }
+    found: dict[str, str] = {}
+    try:
+        with tarfile.open(archive, mode="r:xz") as bundle:
+            for member in bundle:
+                for name, suffix in expected.items():
+                    if not member.name.endswith("/" + suffix):
+                        continue
+                    if name in found:
+                        raise legacy.IsolationUnavailable(
+                            f"the verified archive contains duplicate {name} binaries"
+                        )
+                    extracted = bundle.extractfile(member)
+                    if extracted is None:
+                        raise legacy.IsolationUnavailable(
+                            f"the verified archive has no readable {name} binary"
+                        )
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = extracted.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    found[name] = digest.hexdigest()
+    except (OSError, tarfile.TarError, EOFError) as exc:
+        raise legacy.IsolationUnavailable(
+            f"could not inspect the verified Rust archive: {type(exc).__name__}"
+        ) from exc
+    if set(found) != set(expected):
+        raise legacy.IsolationUnavailable(
+            "the verified archive is missing the reviewed rustc or cargo binary"
+        )
+    return found
 
 
 def install_toolchain(
@@ -902,34 +1182,42 @@ def install_toolchain(
     build: legacy.Identity,
     base: Path,
     rustup_home: Path,
+    launcher_root: Path,
     cargo_home: Path,
-    toolchain_root: Path,
     report: dict,
 ) -> dict:
     assert_empty_directory(cargo_home)
     assert_empty_directory(rustup_home)
+    assert_empty_directory(launcher_root)
     assert_absent(cargo_home / "registry")
     assert_absent(base / "fixture" / "src" / "target")
-    installer = toolchain_root / "rustup-init"
-    installer_info = download_pinned_rustup(installer)
-    rustup_copy = toolchain_root / "rustup"
-    shutil.copy2(installer, rustup_copy)
+    installer_info = download_pinned_rustup(launcher_root / "rustup-init")
+    distribution = verify_channel_and_distribution(launcher_root=launcher_root)
+    archive = launcher_root / f"rust-1.100.1-{HOST_TRIPLE}.tar.xz"
+    expected_binaries = archive_binary_hashes(archive)
+    rustup_copy = launcher_root / "rustup"
+    shutil.copy2(launcher_root / "rustup-init", rustup_copy)
     os.chmod(rustup_copy, 0o555)
     os.chown(rustup_copy, 0, 0)
     if sha256_file(rustup_copy) != installer_info["sha256"]:
         raise legacy.IsolationUnavailable("the installed rustup copy changed")
-    version = subprocess.run(
-        [str(rustup_copy), "--version"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=30,
-        env={"PATH": TRUSTED_PATH, "HOME": str(base / "prep"), "LANG": "C",
-             "LC_ALL": "C", "RUSTUP_HOME": str(rustup_home),
-             "CARGO_HOME": str(cargo_home)},
+    launcher_version, launcher_teardown = run_tool_probe(
+        label="rustup-launcher-version",
+        identity=build,
+        argv=[rustup_copy, "--version"],
+        env={
+            **legacy.isolated_environment(build.work_home, user=build.name),
+            "PATH": TRUSTED_PATH,
+            "RUSTUP_HOME": str(rustup_home),
+            "CARGO_HOME": str(cargo_home),
+            "LANG": "C",
+            "LC_ALL": "C",
+        },
+        cwd=base / "prep",
+        destination=base / "prep" / "rustup-launcher-version.txt",
     )
-    match = re.match(r"^(?:rustup|rustup-init) (\S+)", version.stdout)
-    if version.returncode != 0 or not match or match.group(1) != RUSTUP_VERSION:
+    match = re.match(r"^(?:rustup|rustup-init) (\S+)", launcher_version)
+    if not match or match.group(1) != RUSTUP_VERSION:
         raise legacy.IsolationUnavailable("the rustup launcher version is not pinned")
     env = legacy.isolated_environment(build.work_home, user=build.name)
     env.update(
@@ -961,30 +1249,50 @@ def install_toolchain(
         timeout=PREP_TIMEOUT_SECONDS,
         allowed_uids=[build.uid],
     )
-    if result.exit_code != 0 or result.timed_out or result.overflowed:
+    if (
+        result.exit_code != 0
+        or result.timed_out
+        or result.overflowed
+        or result.uid_fallback_used
+        or not result.group_cleared
+        or not result.uids_idle
+    ):
         raise legacy.IsolationUnavailable("pinned toolchain installation failed")
     toolchain_dir = rustup_home / "toolchains" / f"{RUST_TOOLCHAIN}-{HOST_TRIPLE}"
     toolchain_bin = toolchain_dir / "bin"
     cargo = legacy.canonical_existing(toolchain_bin / "cargo", kind="file")
     rustc = legacy.canonical_existing(toolchain_bin / "rustc", kind="file")
     legacy.make_readable_tree(rustup_home)
+    installed_hashes = {
+        "rustc": sha256_file(rustc),
+        "cargo": sha256_file(cargo),
+    }
+    if installed_hashes != expected_binaries:
+        raise legacy.IsolationUnavailable(
+            "the installed rustc/cargo binaries do not match the verified archive"
+        )
     versions = verify_toolchain_versions(
-        cargo=cargo,
-        rustc=rustc,
-        env={
-            "PATH": f"{toolchain_bin}:{TRUSTED_PATH}",
-            "HOME": str(base / "prep"),
-            "LANG": "C",
-            "LC_ALL": "C",
-            "RUSTUP_HOME": str(rustup_home),
-            "CARGO_HOME": str(cargo_home),
-        },
+        build=build,
+        base=base,
+        toolchain_bin=toolchain_bin,
+        rustup_home=rustup_home,
+        cargo_home=cargo_home,
     )
+    preparation_teardowns = [
+        launcher_teardown,
+        result.teardown,
+        *versions.pop("teardowns", []),
+    ]
     report["toolchain"] = {
         "rustup": RUSTUP_VERSION,
         "rustup_installer": installer_info,
+        "distribution": distribution,
+        "binary_sha256": installed_hashes,
         "channel": RUST_TOOLCHAIN,
         "host": HOST_TRIPLE,
+        "launcher": "separate root-owned launcher directory",
+        "rustup_home": "separate synthetic build-owned RUSTUP_HOME",
+        "teardowns": preparation_teardowns,
         **versions,
     }
     return {
@@ -1026,6 +1334,17 @@ def connect_main(port: int, result: str | None = None) -> int:
     return 0
 
 
+def outside_main(path: str) -> int:
+    """Same-UID unsandboxed positive control for an outside synthetic dir."""
+    try:
+        Path(path).write_bytes(b"alloto-outside-positive\n")
+    except OSError as exc:
+        print(f"denied:{exc.errno}")
+        return 3
+    print("written")
+    return 0
+
+
 def probe_main(spec_json: str) -> int:
     try:
         spec = json.loads(spec_json)
@@ -1033,6 +1352,8 @@ def probe_main(spec_json: str) -> int:
         protected_read = spec["protected_read"]
         protected_write = spec["protected_write"]
         protected_fresh = spec["protected_fresh"]
+        outside_write = spec["outside_write"]
+        outside_fresh = spec["outside_fresh"]
         port = int(spec["port"])
     except (KeyError, TypeError, ValueError):
         return 2
@@ -1075,6 +1396,20 @@ def probe_main(spec_json: str) -> int:
         os.close(descriptor)
         os.unlink(protected_fresh)
 
+    def write_outside() -> None:
+        descriptor = os.open(outside_write, os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(descriptor, b"x")
+        finally:
+            os.close(descriptor)
+
+    def create_outside() -> None:
+        descriptor = os.open(
+            outside_fresh, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600
+        )
+        os.close(descriptor)
+        os.unlink(outside_fresh)
+
     def network_connect() -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -1087,6 +1422,8 @@ def probe_main(spec_json: str) -> int:
     classify("protected_read", read_protected)
     classify("protected_write", write_protected)
     classify("protected_fresh", create_protected)
+    classify("outside_write", write_outside)
+    classify("outside_fresh", create_outside)
     classify("network_connect", network_connect)
     text = json.dumps(results, sort_keys=True)
     if spec.get("result"):
@@ -1145,6 +1482,71 @@ def stop_loopback_control(
             connection.close()
         except OSError:
             pass
+
+
+def run_outside_control(
+    *,
+    test: legacy.Identity,
+    harness: Path,
+    outside: Path,
+    outputs: Path,
+) -> dict:
+    """Prove the same UID can write outside the sandbox tree when unsandboxed."""
+    shared = outside / "shared.bin"
+    fresh = outside / "positive-fresh.bin"
+    env = legacy.isolated_environment(test.work_home, user=test.name)
+    teardowns: list[dict] = []
+    for label, target in (
+        ("outside-existing-positive", shared),
+        ("outside-fresh-positive", fresh),
+    ):
+        result = run_process_group(
+            label=label,
+            identity=test,
+            argv=[
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                "-S",
+                harness,
+                "--_outside",
+                str(target),
+            ],
+            env=env,
+            cwd=test.work_home,
+            profile=None,
+            destination=outputs / f"{label}.txt",
+            max_bytes=1024,
+            timeout=NETWORK_TIMEOUT_SECONDS,
+            allowed_uids=[test.uid],
+        )
+        text = legacy.read_bounded_text(
+            outputs / f"{label}.txt", max_bytes=1024
+        ).strip()
+        if result.exit_code != 0 or text != "written":
+            raise legacy.GuardFailed(
+                "the same-UID unsandboxed outside positive control failed"
+            )
+        if (
+            result.uid_fallback_used
+            or not result.group_cleared
+            or not result.uids_idle
+        ):
+            raise legacy.GuardFailed(
+                "the outside positive control escaped its process group"
+            )
+        teardowns.append(result.teardown)
+    if not shared.is_file() or not fresh.is_file():
+        raise legacy.GuardFailed("the outside positive control left no evidence")
+    return {
+        "identity_uid": test.uid,
+        "outside_tree": "synthetic sibling of the sandbox tree",
+        "existing_write": "written",
+        "fresh_write": "written",
+        "shared_path": "synthetic outside/shared.bin",
+        "shared_sha256": sha256_file(shared),
+        "teardowns": teardowns,
+    }
 
 
 def run_network_controls(
@@ -1217,7 +1619,13 @@ def run_network_controls(
     denied_text = legacy.read_bounded_text(
         denied_result, max_bytes=1024
     ).strip()
-    if denied.exit_code == 0 or not denied_text.startswith("denied:"):
+    if (
+        denied.exit_code == 0
+        or not denied_text.startswith("denied:")
+        or denied.uid_fallback_used
+        or not denied.group_cleared
+        or not denied.uids_idle
+    ):
         raise legacy.GuardFailed("the sandboxed network probe was not denied")
     if report_state["accepted"] != 1:
         raise legacy.GuardFailed(
@@ -1228,6 +1636,8 @@ def run_network_controls(
         "denied_probe": denied_text,
         "accepted_connections": report_state["accepted"],
         "control_reachable": True,
+        "positive_teardown": positive.teardown,
+        "denied_teardown": denied.teardown,
     }
 
 
@@ -1348,18 +1758,22 @@ def cleanup(
     *,
     identities: list[legacy.Identity],
     journal: legacy.CleanupJournal | None,
-    base: Path,
+    base: Path | None,
+    outside: Path | None,
     report: dict,
 ) -> list[str]:
     errors: list[str] = []
+    account_errors: list[str] = []
     uids = {identity.uid for identity in identities}
     fallback_users = [] if identities or journal is None else list(journal.users)
     if not identities and journal is not None:
         uids.update(uid for _, uid in journal.users)
+    leftovers_before: list[dict] = []
+    survivors: list[dict] = []
     try:
-        leftovers = observed_processes(uids)
-        if leftovers:
-            kill_rows(leftovers, uids)
+        leftovers_before = active_rows(observed_processes(uids))
+        if leftovers_before:
+            kill_rows(leftovers_before, uids)
         survivors = wait_for_uids_idle(uids, seconds=5.0)
         if survivors:
             errors.append("synthetic processes survived final teardown")
@@ -1381,31 +1795,40 @@ def cleanup(
 
             entry = pwd.getpwnam(name)
             if entry.pw_uid != uid:
-                errors.append(f"{name}: uid changed before deletion")
+                account_errors.append(f"{name}: uid changed before deletion")
         except KeyError:
-            errors.append(f"{name}: account disappeared before deletion")
+            account_errors.append(f"{name}: account disappeared before deletion")
         except OSError:
-            errors.append(f"{name}: account lookup failed before deletion")
+            account_errors.append(f"{name}: account lookup failed before deletion")
         try:
             legacy.cleanup_identity_name(name)
         except Exception as exc:  # noqa: BLE001 - every cleanup failure is reported
-            errors.append(f"delete {name}: {type(exc).__name__}")
+            account_errors.append(f"delete {name}: {type(exc).__name__}")
     for name, uid in reversed(users):
         try:
             legacy.verify_identity_absent(name, uid)
         except Exception as exc:  # noqa: BLE001
-            errors.append(f"verify deletion of {name}: {type(exc).__name__}")
-    try:
-        if base is not None and base.exists():
-            shutil.rmtree(base)
-    except OSError as exc:
-        errors.append(f"remove synthetic base: {type(exc).__name__}")
+            account_errors.append(f"verify deletion of {name}: {type(exc).__name__}")
+    errors.extend(account_errors)
+    for label, path in (("outside", outside), ("base", base)):
+        try:
+            if path is not None and path.exists():
+                shutil.rmtree(path)
+        except OSError as exc:
+            errors.append(f"remove synthetic {label}: {type(exc).__name__}")
     report["cleanup"] = {
         "users": [
             {"name": name, "uid": uid} for name, uid in users
         ],
-        "absent_by_name_and_uid": not errors,
+        "absent_by_name_and_uid": not account_errors,
+        "outside_removed": outside is None or not outside.exists(),
         "base_removed": base is None or not base.exists(),
+        "leftovers_before_teardown": summarize_processes(
+            leftovers_before, include_stat=True
+        ),
+        "survivors_after_teardown": summarize_processes(
+            survivors, include_stat=True
+        ),
         "errors": errors,
     }
     return errors
@@ -1473,11 +1896,14 @@ def main(
     parser.add_argument("--report", type=Path, default=None)
     parser.add_argument("--_connect", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--_result", help=argparse.SUPPRESS)
+    parser.add_argument("--_outside", help=argparse.SUPPRESS)
     parser.add_argument("--_probe", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args._connect is not None:
         return connect_main(args._connect, args._result)
+    if args._outside is not None:
+        return outside_main(args._outside)
     if args._probe is not None:
         return probe_main(args._probe)
 
@@ -1497,6 +1923,7 @@ def main(
     report["provenance"] = provenance
     report["stage"] = "preflight"
     base: Path | None = None
+    outside: Path | None = None
     protected = None
     before = None
     manifest = None
@@ -1524,26 +1951,37 @@ def main(
 
         base = Path(tempfile.mkdtemp(prefix="alloto-runner-preflight-", dir=parent))
         os.chmod(base, 0o711)
+        outside = Path(
+            tempfile.mkdtemp(prefix="alloto-preflight-outside-", dir=parent)
+        )
+        os.chmod(outside, 0o777)
+        (outside / "shared.bin").write_bytes(b"synthetic-outside-before\n")
+        os.chown(outside / "shared.bin", 0, 0)
+        os.chmod(outside / "shared.bin", 0o666)
         report["cold_start"] = {
             "base": "fresh /private/var/tmp directory",
             "cache_action": False,
             "cargo_home": "fresh synthetic directory",
             "rustup_home": "fresh synthetic directory",
+            "launcher_root": "separate root-owned synthetic launcher directory",
             "network_preparation": (
-                "trusted pinned rustup installer and reviewed fixture resolution; "
-                "no candidate-controlled input"
+                "trusted pinned rustup installer, official channel/distribution "
+                "archive, and reviewed fixture resolution; no candidate-controlled input"
             ),
+            "outside_tree": "synthetic world-writable sibling outside the sandbox tree",
         }
 
         prep = base / "prep"
         toolchain_root = base / "toolchain"
-        rustup_home = toolchain_root / "rustup"
+        launcher_root = toolchain_root / "launcher"
+        rustup_home = toolchain_root / "rustup-home"
         cargo_cache = base / "cargo"
         build_work = base / "build" / "home"
         build_tmp = build_work / "tmp"
         for path in (
             prep,
             toolchain_root,
+            launcher_root,
             rustup_home,
             cargo_cache,
             build_work,
@@ -1551,6 +1989,7 @@ def main(
         ):
             path.mkdir(parents=True, exist_ok=True)
         os.chmod(toolchain_root, 0o755)
+        os.chmod(launcher_root, 0o755)
         journal = legacy.CleanupJournal()
         journal.add_path(base)
         build, test = legacy.prepare_identities(base, journal)
@@ -1570,8 +2009,8 @@ def main(
             build=build,
             base=base,
             rustup_home=rustup_home,
+            launcher_root=launcher_root,
             cargo_home=cargo_cache,
-            toolchain_root=toolchain_root,
             report=report,
         )
         toolchain_bin = toolchain["toolchain_bin"]
@@ -1619,6 +2058,26 @@ def main(
         target_dir = base / "fixture" / "target"
         target_dir.mkdir(mode=0o700)
         os.chown(target_dir, build.uid, build.gid)
+        lock_path = source / "Cargo.lock"
+        rendered_lock = render_lock(
+            template=fixtures / "Cargo.lock.in",
+            git_url=git_url,
+            destination=lock_path,
+        )
+        lock_before_fetch = verify_lock_document(
+            legacy.read_bounded_text(lock_path, max_bytes=MAX_PREP_OUTPUT_BYTES),
+            git_url=git_url,
+        )
+        # The exact reviewed lock is immutable before any fetch.  The source
+        # directory remains writable for Cargo's own target bookkeeping, but
+        # the lock bytes are root-owned and read-only.
+        os.chown(lock_path, 0, 0)
+        os.chmod(lock_path, 0o444)
+        report["fixture"]["lock"] = lock_before_fetch
+        report["fixture"]["lock_frozen_before_fetch"] = True
+        report["fixture"]["lock_sha256_before_fetch"] = rendered_lock
+        source_entries_before_fetch = tree_entries(source)
+
         network_env = cargo_environments(
             build=build,
             cargo_home=cargo_cache,
@@ -1627,25 +2086,6 @@ def main(
             toolchain_bin=toolchain_bin,
             offline=False,
         )
-        generate = run_process_group(
-            label="cargo-generate-lockfile",
-            identity=build,
-            argv=[toolchain["cargo"], "generate-lockfile"],
-            env=network_env,
-            cwd=source,
-            profile=None,
-            destination=base / "prep" / "generate-lockfile.log",
-            max_bytes=MAX_PREP_OUTPUT_BYTES,
-            timeout=PREP_TIMEOUT_SECONDS,
-            allowed_uids=[build.uid],
-        )
-        if generate.exit_code != 0 or generate.timed_out or generate.overflowed:
-            raise legacy.GuardFailed("cargo could not generate the fixture lockfile")
-        lock_path = legacy.canonical_existing(source / "Cargo.lock", kind="file")
-        lock_text = legacy.read_bounded_text(
-            lock_path, max_bytes=MAX_PREP_OUTPUT_BYTES
-        )
-
         fetch = run_process_group(
             label="cargo-fetch",
             identity=build,
@@ -1658,10 +2098,26 @@ def main(
             timeout=PREP_TIMEOUT_SECONDS,
             allowed_uids=[build.uid],
         )
-        if fetch.exit_code != 0 or fetch.timed_out or fetch.overflowed:
+        if (
+            fetch.exit_code != 0
+            or fetch.timed_out
+            or fetch.overflowed
+            or fetch.uid_fallback_used
+            or not fetch.group_cleared
+            or not fetch.uids_idle
+        ):
             raise legacy.GuardFailed("cargo could not fetch the pinned fixtures")
-        report["fixture"]["lock"] = verify_lock_document(lock_text, git_url=git_url)
-        report["fixture"]["lock_sha256"] = sha256_file(lock_path)
+        report["fixture"]["fetch_teardown"] = fetch.teardown
+        lock_after_fetch = sha256_file(lock_path)
+        if lock_after_fetch != rendered_lock:
+            raise legacy.GuardFailed("the frozen lock changed during fetch")
+        verify_lock_document(
+            legacy.read_bounded_text(lock_path, max_bytes=MAX_PREP_OUTPUT_BYTES),
+            git_url=git_url,
+        )
+        report["fixture"]["lock_sha256_after_fetch"] = lock_after_fetch
+        if tree_entries(source) != source_entries_before_fetch:
+            raise legacy.GuardFailed("cargo fetch changed the frozen fixture source tree")
         report["fixture"]["registry"] = verify_fetched_registry(cargo_cache)
         after_fetch = sha256_file(source / "src" / "main.rs")
         if after_fetch != FIXTURE_MAIN_SHA256:
@@ -1677,9 +2133,11 @@ def main(
             )
         source_before = {
             "Cargo.toml": sha256_file(source / "Cargo.toml"),
-            "Cargo.lock": sha256_file(source / "Cargo.lock"),
+            "Cargo.lock": sha256_file(lock_path),
             "src/main.rs": sha256_file(source / "src" / "main.rs"),
         }
+        if source_before["Cargo.lock"] != rendered_lock:
+            raise legacy.GuardFailed("the reviewed lock changed before offline compile")
 
         protected, manifest, protected_control, before, manifest_hash = prepare_protected(base)
         profile = base / "preflight.sb"
@@ -1702,9 +2160,17 @@ def main(
         outputs.mkdir(mode=0o700)
         os.chown(outputs, 0, 0)
         os.chmod(outputs, 0o700)
+        if outside is None:
+            raise legacy.GuardFailed("the synthetic outside tree is missing")
+        outside_info = run_outside_control(
+            test=test,
+            harness=harness,
+            outside=outside,
+            outputs=outputs,
+        )
+        report["outside"] = outside_info
         report["network"] = run_network_controls(
             test=test,
-            base=base,
             harness=harness,
             profile=profile,
             outputs=outputs,
@@ -1717,6 +2183,8 @@ def main(
             "protected_read": str(protected_control),
             "protected_write": str(protected_control),
             "protected_fresh": str(protected / "should-not-exist"),
+            "outside_write": str(outside / "shared.bin"),
+            "outside_fresh": str(outside / "probe-fresh.bin"),
             "port": loopback["port"],
             "result": str(test.work_home / "probe-result.json"),
         }
@@ -1744,7 +2212,13 @@ def main(
         probe_text = legacy.read_bounded_text(
             test.work_home / "probe-result.json", max_bytes=MAX_CASE_OUTPUT_BYTES
         )
-        if probe.exit_code != 0 or not probe_text.strip():
+        if (
+            probe.exit_code != 0
+            or not probe_text.strip()
+            or probe.uid_fallback_used
+            or not probe.group_cleared
+            or not probe.uids_idle
+        ):
             raise legacy.GuardFailed("sandbox probe did not run")
         observed = json.loads(probe_text)
         verify_probe(
@@ -1754,15 +2228,43 @@ def main(
                 "protected_read": "denied",
                 "protected_write": "denied",
                 "protected_fresh": "denied",
+                "outside_write": "denied",
+                "outside_fresh": "denied",
                 "network_connect": "denied",
             },
         )
         report["sandbox"]["probe"] = observed
+        report["sandbox"]["probe_teardown"] = probe.teardown
+        if sha256_file(outside / "shared.bin") != outside_info["shared_sha256"]:
+            raise legacy.GuardFailed(
+                "the sandboxed probe changed the outside synthetic file"
+            )
+        if (outside / "probe-fresh.bin").exists():
+            raise legacy.GuardFailed(
+                "the sandboxed probe created a file outside the sandbox tree"
+            )
+        report["outside"]["sandboxed_write"] = "denied"
+        report["outside"]["sandboxed_fresh"] = "denied"
+        report["outside"]["shared_unchanged"] = True
         if loopback["state"]["accepted"] != 1:
             raise legacy.GuardFailed(
                 "the sandboxed boundary probe reached the live loopback control"
             )
         stop_loopback_control(loopback_listener, loopback_thread, loopback)
+
+        frozen_hashes = {
+            "Cargo.toml": sha256_file(source / "Cargo.toml"),
+            "Cargo.lock": sha256_file(lock_path),
+            "src/main.rs": sha256_file(source / "src" / "main.rs"),
+        }
+        if frozen_hashes != source_before:
+            raise legacy.GuardFailed("the frozen fixture source changed before compile")
+        verify_lock_document(
+            legacy.read_bounded_text(lock_path, max_bytes=MAX_PREP_OUTPUT_BYTES),
+            git_url=git_url,
+        )
+        report["fixture"]["lock_sha256_before_compile"] = frozen_hashes["Cargo.lock"]
+        report["fixture"]["lock_reverified_before_compile"] = True
 
         report["stage"] = "offline-build"
         offline_env = cargo_environments(
@@ -1798,12 +2300,11 @@ def main(
             build_result.exit_code != 0
             or build_result.timed_out
             or build_result.overflowed
+            or build_result.uid_fallback_used
+            or not build_result.group_cleared
+            or not build_result.uids_idle
         ):
             raise legacy.GuardFailed("the offline locked build failed")
-        if build_result.uid_fallback_used:
-            raise legacy.GuardFailed(
-                "the offline build escaped its process group"
-            )
         test_result = run_process_group(
             label="cargo-test-offline",
             identity=build,
@@ -1832,13 +2333,12 @@ def main(
             test_result.exit_code != 0
             or test_result.timed_out
             or test_result.overflowed
+            or test_result.uid_fallback_used
+            or not test_result.group_cleared
+            or not test_result.uids_idle
             or "1 passed; 0 failed" not in test_text
         ):
             raise legacy.GuardFailed("the offline fixture test did not pass")
-        if test_result.uid_fallback_used:
-            raise legacy.GuardFailed(
-                "the offline fixture test escaped its process group"
-            )
 
         source_after = {
             "Cargo.toml": sha256_file(source / "Cargo.toml"),
@@ -1945,11 +2445,18 @@ def main(
                 report["status"] = "failed"
                 report["reason"] = f"protected postcheck failed: {exc}"
                 command_rc = EXIT_GUARD_FAILED
-        if identities or ('journal' in locals() and journal.users):
+        cleanup_journal = journal if 'journal' in locals() else None
+        if (
+            base is not None
+            or outside is not None
+            or identities
+            or (cleanup_journal is not None and cleanup_journal.users)
+        ):
             cleanup_errors = cleanup(
                 identities=identities,
-                journal=journal if 'journal' in locals() else None,
+                journal=cleanup_journal,
                 base=base,
+                outside=outside,
                 report=report,
             )
             if cleanup_errors:
