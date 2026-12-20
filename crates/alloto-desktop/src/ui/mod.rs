@@ -6,7 +6,9 @@
 //! data lives only in `mock.rs`, which is used by the explicitly marked preview
 //! example and the tests.
 //!
-//! Nothing in this module persists an API key, opens the OS keychain, performs
+//! The ordinary Key screen can explicitly save or load the Alloto key through
+//! the platform credential module (`credentials`), on the background executor
+//! and only after a user action. No other screen persists a key, performs
 //! network I/O, writes a user configuration, or starts a client application.
 
 // The preview example intentionally exposes the whole slice while exercising
@@ -17,6 +19,7 @@ pub mod app;
 pub mod assets;
 pub mod contract;
 pub mod copy;
+pub mod credentials;
 pub mod mock;
 pub mod model;
 pub mod ordinary;

@@ -1,8 +1,9 @@
 //! GPUI view for the desktop client.
 //!
-//! Presentation only: the view reads the pure [`UiSession`] state machine and
-//! never persists a key, opens the keychain, performs network I/O, writes a
-//! client configuration, or starts an application.
+//! Presentation only. The ordinary Key screen delegates explicit credential
+//! reads and saves to `UiSession`'s credential lifecycle on the background
+//! executor. The view itself does not perform network I/O, write client
+//! configuration, or start an application, and no other screen persists a key.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -12,10 +13,11 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, Bounds, BoxShadow, ClickEvent, ClipboardItem,
-    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding, Pixels,
-    ScrollHandle, SharedString, Subscription, TimedTransformation, Transformation, Window,
-    WindowAppearance, actions, canvas, div, point, px, size, svg,
+    Context, Div, ElementId, FocusHandle, Font, FontFallbacks, FontWeight, KeyBinding,
+    KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, TimedTransformation,
+    Transformation, Window, WindowAppearance, actions, canvas, div, point, px, size, svg,
 };
+use zeroize::Zeroizing;
 
 use super::assets;
 use super::contract::{
@@ -23,6 +25,7 @@ use super::contract::{
     TargetOutcome,
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
+use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
 use super::model::{KeyState, STEPS_BASE_URL, Screen, UiSession};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
@@ -32,6 +35,8 @@ const FIELD_RADIUS: f32 = 16.0;
 const BUTTON_RADIUS: f32 = 10.0;
 const LOGO_RADIUS: f32 = 9.0;
 const SEGMENT_RADIUS: f32 = 10.0;
+// Without native metadata there is no safe Key paste, but typing still works.
+const KEY_PASTE_SUPPORTED: bool = cfg!(any(test, target_os = "macos"));
 
 // Motion timings from the approved motion table. They are only ever applied to
 // opacity, offset and (for SVG) scale, and all use the same ease-out curve.
@@ -112,6 +117,8 @@ pub struct AllotoApp {
     rendered_result_scopes: RefCell<Vec<String>>,
     #[cfg(test)]
     appearance_notifications: Cell<usize>,
+    #[cfg(test)]
+    key_clipboard_metadata: Option<(usize, &'static [&'static str])>,
 }
 
 impl AllotoApp {
@@ -133,6 +140,8 @@ impl AllotoApp {
             rendered_result_scopes: RefCell::new(Vec::new()),
             #[cfg(test)]
             appearance_notifications: Cell::new(0),
+            #[cfg(test)]
+            key_clipboard_metadata: None,
         }
     }
 
@@ -339,6 +348,149 @@ impl AllotoApp {
                 cx.notify();
             }
         });
+    }
+
+    /// Run one explicit credential request on the background executor and
+    /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
+    /// requests, and a stale read result is ignored when it arrives.
+    ///
+    /// The detached task may finish after the window closes. Process exit can
+    /// leave the save unconfirmed.
+    fn run_key_job(&mut self, job: CredentialJob, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { job.execute().await });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_key_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_key_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_key_load() {
+            self.run_key_job(job, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_key_save(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_key_save() {
+            self.run_key_job(job, cx);
+        }
+        cx.notify();
+    }
+
+    /// Reading the clipboard only happens from this explicit action or the
+    /// explicit paste shortcut. GPUI's converted clipboard item is not proof
+    /// of what was on the native clipboard.
+    fn paste_key_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !KEY_PASTE_SUPPORTED || !self.session.key_entry_accepts_edits() {
+            return;
+        }
+
+        #[cfg(all(not(test), target_os = "macos"))]
+        let bytes = read_macos_key_clipboard();
+        #[cfg(all(not(test), not(target_os = "macos")))]
+        let bytes: Option<Zeroizing<Vec<u8>>> = None;
+        #[cfg(test)]
+        let bytes = self.key_clipboard_metadata.and_then(|(count, formats)| {
+            read_single_plain_item(
+                count,
+                formats
+                    .iter()
+                    .map(|format| *format == "public.utf8-plain-text"),
+                || {
+                    let item = cx.read_from_clipboard()?;
+                    let [gpui::ClipboardEntry::String(value)]: [_; 1] =
+                        item.entries.try_into().ok()?
+                    else {
+                        return None;
+                    };
+                    Some(Zeroizing::new(value.text.into_bytes()))
+                },
+            )
+        });
+
+        if let Some(bytes) = bytes
+            && let Ok(text) = std::str::from_utf8(&bytes)
+        {
+            let _ = self.session.paste_key_text(text);
+        }
+        cx.notify();
+    }
+
+    fn on_key_entry_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.session.key_entry_enabled() || !self.session.key_entry_accepts_edits() {
+            return;
+        }
+        let Some(field) = self.focus_handles.borrow().get("key-input-field").cloned() else {
+            return;
+        };
+        if !field.is_focused(window) {
+            // Key events bubble from the nested Save/Load/Paste controls. Only
+            // the field itself may edit the secret, so Space on Save never
+            // appends a space.
+            return;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.secondary(cx) && key.eq_ignore_ascii_case("v") {
+            self.paste_key_from_clipboard(cx);
+            return;
+        }
+        // Printable Shift input is allowed. Command/Control, Alt, and Function
+        // combinations are not; copy, cut, reveal, and select-all are
+        // intentionally unavailable for the secret.
+        if modifiers.control || modifiers.alt || modifiers.platform || modifiers.function {
+            return;
+        }
+        match key {
+            "backspace" => {
+                self.session.backspace_key();
+                cx.notify();
+            }
+            "enter" => self.start_key_save(cx),
+            _ => {
+                if let Some(text) = event.keystroke.key_char.as_deref() {
+                    self.session.append_key_text(text);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn start_key_load_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_load(cx);
+    }
+
+    #[cfg(test)]
+    pub fn start_key_save_for_test(&mut self, cx: &mut Context<Self>) {
+        self.start_key_save(cx);
+    }
+
+    /// Put the state machine into the real in-flight save state without calling
+    /// a backend. Used only to inspect the Saving UI deterministically.
+    #[cfg(test)]
+    pub fn enter_saving_state_for_test(&mut self, cx: &mut Context<Self>) {
+        let _ = self.session.begin_key_save();
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub fn set_key_clipboard_metadata_for_test(
+        &mut self,
+        metadata: Option<(usize, &'static [&'static str])>,
+    ) {
+        self.key_clipboard_metadata = metadata;
     }
 
     fn on_focus_next(&mut self, _: &FocusNext, window: &mut Window, cx: &mut Context<Self>) {
@@ -641,6 +793,23 @@ impl AllotoApp {
         let input_focus = self.focus_for("key-input-field", cx);
         let focused = input_focus.is_focused(window);
         let can_validate = self.session.capabilities().demo_token;
+        let key_entry = self.session.key_entry_enabled();
+        let availability = self
+            .session
+            .key_entry_availability()
+            .unwrap_or(CredentialAvailability::Unavailable);
+        let key_status = self
+            .session
+            .key_entry_status()
+            .cloned()
+            .unwrap_or(KeyEntryStatus::Idle);
+        let key_pending = self.session.key_entry_is_pending();
+        let key_accepts_edits = self.session.key_entry_accepts_edits();
+        let can_save = key_entry
+            && key_accepts_edits
+            && self.session.key_entry_has_draft()
+            && !key_pending
+            && availability != CredentialAvailability::Unavailable;
 
         // A click sets a view-local pending flag and paints one loading frame
         // before the synchronous demo dispatch runs, so the spinner is real
@@ -649,7 +818,49 @@ impl AllotoApp {
         let validating = can_validate
             && (self.active_validation_attempt.is_some()
                 || state.key_state == KeyState::Validating);
-        let (border, trailing, helper, helper_tone) = if validating {
+        let (border, trailing, helper, helper_tone) = if key_entry {
+            let text = copy.key_entry_status_text(
+                &key_status,
+                self.session.key_entry_has_draft(),
+                self.session.key_entry_has_active(),
+                availability,
+            );
+            match &key_status {
+                KeyEntryStatus::Loading | KeyEntryStatus::Saving => (
+                    theme.input_line,
+                    Some(assets::ICON_SPINNER),
+                    text,
+                    theme.muted,
+                ),
+                KeyEntryStatus::Loaded | KeyEntryStatus::Saved => (
+                    theme.success,
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    text,
+                    theme.success,
+                ),
+                KeyEntryStatus::Denied
+                | KeyEntryStatus::Unsaved(_)
+                | KeyEntryStatus::Failed(_)
+                | KeyEntryStatus::Invalid(_) => (
+                    theme.danger,
+                    Some(assets::ICON_X_CIRCLE),
+                    text,
+                    theme.danger,
+                ),
+                KeyEntryStatus::Locked => {
+                    (theme.warn, Some(assets::ICON_WARNING), text, theme.warn)
+                }
+                KeyEntryStatus::SessionOnly => {
+                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
+                }
+                KeyEntryStatus::Unavailable => {
+                    (theme.input_line, Some(assets::ICON_INFO), text, theme.muted)
+                }
+                KeyEntryStatus::Idle | KeyEntryStatus::Missing => {
+                    (theme.input_line, None, text, theme.muted)
+                }
+            }
+        } else if validating {
             (
                 theme.input_line,
                 Some(assets::ICON_SPINNER),
@@ -719,12 +930,13 @@ impl AllotoApp {
                 }
             }
         };
-        let focusable_field = can_validate
-            && (validating
-                || matches!(
-                    state.key_state,
-                    KeyState::Missing | KeyState::Ready | KeyState::Validating
-                ));
+        let focusable_field = (key_entry && self.session.key_entry_can_input())
+            || (can_validate
+                && (validating
+                    || matches!(
+                        state.key_state,
+                        KeyState::Missing | KeyState::Ready | KeyState::Validating
+                    )));
         let border = if focused && focusable_field {
             theme.accent
         } else {
@@ -762,7 +974,7 @@ impl AllotoApp {
             .border_color(color(border))
             .cursor_text()
             .track_focus(&input_focus)
-            .tab_stop(can_validate)
+            .tab_stop(focusable_field)
             .focus_visible({
                 let ring = focus_ring(theme);
                 move |style| style.shadow(ring.clone())
@@ -770,10 +982,13 @@ impl AllotoApp {
             .on_click({
                 let handle = input_focus.clone();
                 move |_: &ClickEvent, window, cx| {
-                    if can_validate {
+                    if focusable_field {
                         handle.focus(window, cx);
                     }
                 }
+            })
+            .when(key_entry, |this| {
+                this.on_key_down(cx.listener(Self::on_key_entry_key_down))
             })
             .child(self.focus_probe("key-input-field"))
             .child(icon(assets::ICON_KEY, 18.0, theme.muted))
@@ -794,7 +1009,52 @@ impl AllotoApp {
                 })
             });
 
-        if validating {
+        if key_entry {
+            if key_pending {
+                field = field.child(loading_button(
+                    copy.text("处理中…", "Working…").to_owned(),
+                    theme,
+                ));
+            } else if can_save {
+                let label = if availability == CredentialAvailability::SessionOnly {
+                    ButtonLabel::UseSessionKey
+                } else {
+                    ButtonLabel::SaveKey
+                };
+                field = field.child(primary_button(
+                    "btn-save-key".to_owned(),
+                    self.focus_for("btn-save-key", cx),
+                    self.focus_probe("btn-save-key"),
+                    label.text(copy.language),
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_key_save(cx);
+                    }),
+                ));
+            } else {
+                let label = if availability == CredentialAvailability::SessionOnly {
+                    ButtonLabel::UseSessionKey
+                } else {
+                    ButtonLabel::SaveKey
+                };
+                field = field.child(disabled_button(
+                    "btn-save-key-disabled",
+                    label.text(copy.language),
+                    Some(assets::ICON_CHECK_CIRCLE),
+                    theme,
+                ));
+            }
+            // Model fetch and configuration are still deferred, so Continue
+            // remains visibly unavailable even though the key itself can be
+            // entered and saved.
+            field = field.child(disabled_button(
+                "btn-continue-unavailable",
+                ButtonLabel::Continue.text(copy.language),
+                Some(assets::ICON_ARROW_RIGHT),
+                theme,
+            ));
+        } else if validating {
             field = field.child(loading_button(
                 ButtonLabel::Validating.text(copy.language),
                 theme,
@@ -845,7 +1105,13 @@ impl AllotoApp {
             field.into_any_element()
         };
 
-        div()
+        let storage_note = if key_entry {
+            copy.key_entry_storage_note(availability)
+        } else {
+            copy.key_storage_note()
+        };
+
+        let mut content = div()
             .id("screen-key")
             .flex()
             .flex_col()
@@ -860,7 +1126,60 @@ impl AllotoApp {
                     .px(px(4.))
                     .min_h(px(36.))
                     .child(helper),
-            )
+            );
+
+        if key_entry && key_accepts_edits {
+            let mut actions = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(12.))
+                .px(px(4.));
+            if availability == CredentialAvailability::Persistent {
+                actions = actions.child(link_button(
+                    "btn-load-key".to_owned(),
+                    self.focus_for("btn-load-key", cx),
+                    self.focus_probe("btn-load-key"),
+                    ButtonLabel::LoadSavedKey.text(copy.language),
+                    Some(assets::ICON_REFRESH),
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_key_load(cx);
+                    }),
+                ));
+            }
+            if KEY_PASTE_SUPPORTED {
+                actions = actions.child(link_button(
+                    "btn-paste-key".to_owned(),
+                    self.focus_for("btn-paste-key", cx),
+                    self.focus_probe("btn-paste-key"),
+                    ButtonLabel::PasteKey.text(copy.language),
+                    None,
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.paste_key_from_clipboard(cx);
+                    }),
+                ));
+            }
+            actions = actions.child(link_button(
+                "btn-clear-key".to_owned(),
+                self.focus_for("btn-clear-key", cx),
+                self.focus_probe("btn-clear-key"),
+                ButtonLabel::Clear.text(copy.language),
+                None,
+                theme.muted,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.clear_key_draft();
+                    cx.notify();
+                }),
+            ));
+            content = content.child(actions);
+        }
+
+        content
             .child(
                 div()
                     .flex()
@@ -870,7 +1189,7 @@ impl AllotoApp {
                     .text_size(px(13.))
                     .text_color(color(theme.muted))
                     .child(icon(assets::ICON_LOCK, 15.0, theme.muted))
-                    .child(copy.key_storage_note()),
+                    .child(storage_note),
             )
             .into_any_element()
     }
@@ -894,6 +1213,8 @@ impl AllotoApp {
                 theme,
                 if self.session.capabilities().demo_token {
                     copy.no_key_guidance()
+                } else if self.session.key_entry_enabled() {
+                    copy.key_entry_missing_guidance()
                 } else {
                     copy.key_unavailable_guidance()
                 },
@@ -1387,6 +1708,8 @@ impl AllotoApp {
                         .text_color(color(theme.warn))
                         .child(if self.session.capabilities().demo_token {
                             copy.no_key_guidance()
+                        } else if self.session.key_entry_enabled() {
+                            copy.key_entry_missing_guidance()
                         } else {
                             copy.key_unavailable_guidance()
                         }),
@@ -1771,6 +2094,8 @@ impl AllotoApp {
                     theme,
                     if self.session.capabilities().demo_token {
                         copy.steps_no_key()
+                    } else if self.session.key_entry_enabled() {
+                        copy.key_entry_missing_guidance()
                     } else {
                         copy.key_unavailable_guidance()
                     },
@@ -2970,6 +3295,50 @@ fn settings_row(
         )
         .when_some(trailing, |this, trailing| this.child(trailing))
         .into_any_element()
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn read_single_plain_item(
+    item_count: usize,
+    mut is_plain_text: impl Iterator<Item = bool>,
+    read: impl FnOnce() -> Option<Zeroizing<Vec<u8>>>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if item_count != 1 || is_plain_text.next() != Some(true) || is_plain_text.next().is_some() {
+        return None;
+    }
+    read()
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+fn read_macos_key_clipboard() -> Option<Zeroizing<Vec<u8>>> {
+    use objc2::{class, msg_send, rc::Retained};
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+
+    // SAFETY: This is AppKit's class getter. Accept nil as unavailable rather
+    // than asserting that a general pasteboard exists.
+    let pasteboard: Option<Retained<NSPasteboard>> =
+        unsafe { msg_send![class!(NSPasteboard), generalPasteboard] };
+    let pasteboard = pasteboard?;
+    let revision = pasteboard.changeCount();
+    let items = pasteboard.pasteboardItems()?;
+    let item = items.firstObject()?;
+    // Inspect every advertised format (including legacy flavors); the gate
+    // requires exactly one native item, not one GPUI entry.
+    let types = pasteboard.types()?;
+    // SAFETY: AppKit exports this immutable NSString constant.
+    let text_type = unsafe { NSPasteboardTypeString };
+    read_single_plain_item(
+        items.len(),
+        types.iter().map(|kind| &*kind == text_type),
+        || {
+            if pasteboard.changeCount() != revision {
+                return None;
+            }
+            // Read the inspected item, not the pasteboard's aggregate text.
+            let data = item.dataForType(text_type)?;
+            (pasteboard.changeCount() == revision).then(|| Zeroizing::new(data.to_vec()))
+        },
+    )
 }
 
 fn switch(
