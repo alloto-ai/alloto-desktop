@@ -42,9 +42,11 @@ step verifies `git rev-parse HEAD` before any repository code runs. Before any
 confinement, the harness resolves the confined fixture interpreter from the
 fixed Command Line Tools `Python3.framework` root: it walks every component from
 `/` without following links, requires root ownership and no group or world write
-through the binary, then verifies Apple's pinned designated requirement
-`identifier "com.apple.python3" and anchor apple` with `/usr/bin/codesign`
-before any execution. Only after that identity check does it run the
+through the binary, and queries the macOS extended ACL on a metadata-only
+descriptor for each component. Any extended ACL or unreadable or ambiguous ACL
+status refuses the path. Only then does `/usr/bin/codesign` verify Apple's
+pinned designated requirement `identifier "com.apple.python3" and anchor apple`
+before any interpreter execution. Only after that identity check does it run the
 compatibility probe. It never uses PATH, a PYTHON* override or Apple's
 `/usr/bin/python3` developer shim, whose `xcrun_db` cache write the enforcing
 policy correctly denies. The Xcode layout is not accepted because

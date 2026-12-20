@@ -28,6 +28,8 @@ macOS workflow on refs/heads/main. No arguments can change that.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 import shutil
@@ -310,12 +312,57 @@ def approved_interpreter_candidates() -> list[Path]:
     ]
 
 
+def _require_no_extended_acl(path: Path, expected: os.stat_result) -> None:
+    """Refuse any extended ACL or an inconclusive macOS metadata read."""
+    try:
+        if sys.platform != "darwin":
+            raise OSError("macOS ACL inspection is unavailable")
+        # RTLD_FIRST limits lookup to this already loaded system image and its re-exports.
+        rtld_first = 0x100  # Darwin <dlfcn.h>
+        library = ctypes.CDLL(
+            "/usr/lib/libSystem.B.dylib",
+            mode=os.RTLD_NOLOAD | rtld_first,
+            use_errno=True,
+        )
+        get_acl = library.acl_get_fd_np
+        get_acl.argtypes = [ctypes.c_int, ctypes.c_int]
+        get_acl.restype = ctypes.c_void_p
+        free_acl = library.acl_free
+        free_acl.argtypes = [ctypes.c_void_p]
+        free_acl.restype = ctypes.c_int
+
+        fd = os.open(path, os.O_EVTONLY | os.O_NOFOLLOW)
+        try:
+            ctypes.set_errno(0)
+            acl = get_acl(fd, 0x100)  # Darwin ACL_TYPE_EXTENDED
+            if acl is not None:
+                free_acl(acl)
+                raise IsolationUnavailable(
+                    f"an approved interpreter component has an extended ACL: {path}"
+                )
+            error = ctypes.get_errno()
+            # ENOENT on a valid descriptor means no extended ACL, not a missing path.
+            if error != errno.ENOENT:
+                raise OSError(f"acl_get_fd_np returned no result (errno {error})")
+            actual = os.fstat(fd)
+            if (
+                not os.path.samestat(expected, actual)
+                or not actual.st_nlink
+                or (actual.st_uid, actual.st_mode) != (expected.st_uid, expected.st_mode)
+            ):
+                raise OSError("component metadata changed during inspection")
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError) as exc:
+        raise IsolationUnavailable(f"cannot verify ACL status for {path}: {exc}") from exc
+
+
 def _require_trusted_components(path: Path, *, executable: bool) -> None:
     """Walk every fixed component with lstat and follow no links.
 
-    The whole path from / through the binary must stay on root-owned
-    directories that no group or other account can write. A link anywhere is
-    refused rather than resolved; these fixed layouts do not need one.
+    Every component from / through the binary must be root-owned, not
+    group/world writable, and free of extended ACLs. A link anywhere is refused
+    rather than resolved; this fixed layout does not need one.
     """
     if not path.is_absolute() or ".." in path.parts or "." in path.parts[1:]:
         raise IsolationUnavailable("the approved interpreter path is not fixed")
@@ -360,6 +407,7 @@ def _require_trusted_components(path: Path, *, executable: bool) -> None:
             raise IsolationUnavailable(
                 "the approved interpreter is not executable"
             )
+        _require_no_extended_acl(current, info)
 
 
 def _verify_interpreter_identity(path: Path) -> None:
@@ -442,9 +490,9 @@ def resolve_direct_interpreter() -> Path:
 
     Nothing here reads PATH, an env override or a caller-supplied path. Each
     fixed candidate is walked without following links, must be root-owned and
-    not group/world writable from / through the binary, must satisfy Apple's
-    pinned designated requirement, and only then is executed for the
-    compatibility probe. Failure is reported instead of falling back to the
+    neither group/world writable nor ACL-bearing from / through the binary.
+    Only after it satisfies Apple's pinned designated requirement is it run for
+    the compatibility probe. Failure is reported instead of falling back to the
     developer shim or any ambient executable.
     """
     for candidate in approved_interpreter_candidates():

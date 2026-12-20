@@ -9,6 +9,7 @@ with temporary synthetic paths only.
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import importlib.util
 import io
@@ -413,7 +414,10 @@ class InterpreterTests(unittest.TestCase):
                 return self._stat(stat.S_IFREG | 0o755)
             return self._stat(stat.S_IFDIR | 0o755)
 
-        with mock.patch.object(isolation.os, "lstat", side_effect=fake_lstat):
+        with (
+            mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(isolation, "_require_no_extended_acl"),
+        ):
             isolation._require_trusted_components(path, executable=True)
 
     def test_trusted_walk_refuses_a_link_without_following_it(self):
@@ -427,7 +431,10 @@ class InterpreterTests(unittest.TestCase):
                 return self._stat(stat.S_IFREG | 0o755)
             return self._stat(stat.S_IFDIR | 0o755)
 
-        with mock.patch.object(isolation.os, "lstat", side_effect=fake_lstat):
+        with (
+            mock.patch.object(os, "lstat", side_effect=fake_lstat),
+            mock.patch.object(isolation, "_require_no_extended_acl"),
+        ):
             with self.assertRaisesRegex(isolation.IsolationUnavailable, "link"):
                 isolation._require_trusted_components(path, executable=True)
 
@@ -450,7 +457,10 @@ class InterpreterTests(unittest.TestCase):
                         stat.S_IFDIR | ancestor_mode, uid=ancestor_uid
                     )
 
-                with mock.patch.object(isolation.os, "lstat", side_effect=fake_lstat):
+                with (
+                    mock.patch.object(os, "lstat", side_effect=fake_lstat),
+                    mock.patch.object(isolation, "_require_no_extended_acl"),
+                ):
                     with self.assertRaises(isolation.IsolationUnavailable):
                         isolation._require_trusted_components(path, executable=True)
 
@@ -475,6 +485,55 @@ class InterpreterTests(unittest.TestCase):
         verify.assert_not_called()
         probe.assert_not_called()
         run.assert_not_called()
+
+    def test_resolver_refuses_acl_or_unreadable_acl_before_any_subprocess(self):
+        components = [*reversed(DIRECT_INTERPRETER.parents), DIRECT_INTERPRETER]
+        for component, result, error, message in (
+            (Path("/"), 1, 0, "extended ACL"),
+            (Path("/Library/Developer"), 1, 0, "extended ACL"),
+            (DIRECT_INTERPRETER, 1, 0, "extended ACL"),
+            (Path("/Library/Developer"), None, errno.EACCES, "ACL status"),
+            (Path("/"), None, errno.EOPNOTSUPP, "ACL status"),
+            (DIRECT_INTERPRETER, None, 0, "ACL status"),
+        ):
+            with self.subTest(component=component, result=result, error=error):
+                def fake_lstat(path):
+                    kind = stat.S_IFREG if path == DIRECT_INTERPRETER else stat.S_IFDIR
+                    return self._stat(kind | 0o755)
+
+                def get_acl(fd, _acl_type):
+                    if components[fd] == component:
+                        ctypes.set_errno(error)
+                        return result
+                    ctypes.set_errno(errno.ENOENT)
+                    return None
+
+                library = mock.Mock()
+                library.acl_get_fd_np.side_effect = get_acl
+                with (
+                    mock.patch.object(ctypes, "CDLL", return_value=library),
+                    mock.patch.object(sys, "platform", "darwin"),
+                    mock.patch.object(os, "RTLD_NOLOAD", 0x10, create=True),
+                    mock.patch.object(os, "O_EVTONLY", 0x8000, create=True),
+                    mock.patch.object(os, "O_NOFOLLOW", 0x100, create=True),
+                    mock.patch.object(os, "lstat", side_effect=fake_lstat),
+                    mock.patch.object(
+                        os, "open", side_effect=lambda path, flags: components.index(path)
+                    ),
+                    mock.patch.object(
+                        os, "fstat", side_effect=lambda fd: fake_lstat(components[fd])
+                    ),
+                    mock.patch.object(os, "close"),
+                    mock.patch.object(isolation.subprocess, "run") as run,
+                ):
+                    with self.assertRaisesRegex(isolation.IsolationUnavailable, message):
+                        isolation.resolve_direct_interpreter()
+                run.assert_not_called()
+                checked = range(components.index(component) + 1)
+                self.assertEqual(
+                    library.acl_get_fd_np.call_args_list,
+                    [mock.call(fd, 0x100) for fd in checked],  # Darwin ACL_TYPE_EXTENDED
+                )
 
     def test_resolver_verifies_identity_before_the_compatibility_probe(self):
         order = []
