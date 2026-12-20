@@ -1,0 +1,21 @@
+[package]
+name = "alloto-credentials-pinned-62b4cb2-writer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Pinned 62b4cb2 writer used to prove the forward noninteractive-read direction"
+
+# Standalone test fixture. It deliberately has its own workspace so the
+# repository root lockfile and workspace checks do not include this old build.
+[workspace]
+
+[dependencies]
+core-foundation = "0.10"
+core-foundation-sys = "0.8"
+security-framework = { version = "3.7.0", default-features = false, features = [
+    "macos-12",
+] }
+security-framework-sys = { version = "2.17.0", default-features = false, features = [
+    "macos-12",
+] }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
