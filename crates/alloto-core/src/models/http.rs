@@ -1,0 +1,607 @@
+//! The single model-list request.
+//!
+//! Exactly one `GET /v1/models` is made per call. Redirects are disabled and
+//! only a 2xx response is accepted. TLS is verified by the bundled roots,
+//! ambient proxies are ignored, and production always uses the immutable
+//! HTTPS literal.
+//!
+//! Hyper parses HTTP/1.1 with tracing compiled out. The input limit sits
+//! between the socket (or TLS stream) and the parser, so it counts response
+//! bytes before HTTP decoding or buffering and includes all framing.
+
+use std::collections::HashSet;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::client::conn::http1;
+use hyper::header::{ACCEPT, AUTHORIZATION, CONNECTION, HOST, HeaderValue};
+use hyper::{Request, Uri};
+use hyper_util::rt::TokioIo;
+use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf, Take};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, crypto::ring, pki_types::ServerName};
+use zeroize::{Zeroize, Zeroizing};
+
+use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Separate limits on the response head and chunked trailers.
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+
+/// Total HTTP input per connection (after TLS decryption, before HTTP parsing).
+const MAX_HTTP_INPUT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum response data, excluding HTTP framing.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Fetch the model list for `key` from the fixed production endpoint.
+pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
+    fetch_models_at_endpoint(key, &Endpoint::production())
+}
+
+/// Fetch from an explicit endpoint. Only compiled for this crate's tests and
+/// the explicit `test-endpoint` feature; the only non-production endpoint
+/// that can be built is the literal nonzero loopback address.
+#[cfg(any(test, feature = "test-endpoint"))]
+pub fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
+    fetch_models_at_endpoint(key, endpoint)
+}
+
+fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
+    fetch_with_input_limit(key, endpoint, MAX_HTTP_INPUT_BYTES)
+}
+
+fn fetch_with_input_limit(key: &ApiKey, endpoint: &Endpoint, limit: u64) -> Result<Catalog, Issue> {
+    // Keep this blocking API callable even from within an existing Tokio runtime.
+    let body = if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || request_body(key, endpoint, limit))
+                .map_err(|_| unreachable())?
+                .join()
+                .map_err(|_| unreachable())?
+        })?
+    } else {
+        request_body(key, endpoint, limit)?
+    };
+    let parsed = parse_models(std::str::from_utf8(&body).map_err(|_| read_failed())?);
+    drop(body); // The raw response may itself contain the submitted key.
+    let models = reject_key_echo(parsed?, key)?;
+    if models.is_empty() {
+        return Err(Issue::code(ErrorCode::NoModels));
+    }
+    Ok(Catalog::new(models, endpoint.clone(), key))
+}
+
+fn request_body(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+        .map_err(|_| unreachable())?;
+    let result = runtime.block_on(async {
+        tokio::time::timeout(REQUEST_TIMEOUT, connect_and_request(key, endpoint, limit))
+            .await
+            .map_err(|_| unreachable())?
+    });
+    // DNS may still be in the OS resolver after the deadline. Don't wait for it.
+    runtime.shutdown_background();
+    result
+}
+
+async fn connect_and_request(
+    key: &ApiKey,
+    endpoint: &Endpoint,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let uri: Uri = endpoint.models_url().parse().map_err(|_| unreachable())?;
+    let authority = uri.authority().ok_or_else(unreachable)?;
+    // Direct dialing: no proxy discovery, pool, redirect or HTTP retry layer.
+    let socket = TcpStream::connect((authority.host(), authority.port_u16().unwrap_or(443)))
+        .await
+        .map_err(|_| unreachable())?;
+    let bearer = Zeroizing::new(format!("Bearer {}", key.expose()));
+    let mut authorization = HeaderValue::from_str(&bearer).map_err(|_| unreachable())?;
+    authorization.set_sensitive(true);
+    let request = Request::get(uri.path())
+        .header(HOST, authority.as_str())
+        .header(AUTHORIZATION, authorization)
+        .header(ACCEPT, "application/json")
+        .header(CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|_| unreachable())?;
+
+    if !endpoint.is_https() {
+        #[cfg(any(test, feature = "test-endpoint"))]
+        return send_request(socket, request, limit).await;
+        #[cfg(not(any(test, feature = "test-endpoint")))]
+        return Err(unreachable());
+    }
+
+    #[allow(
+        deprecated,
+        reason = "Keep the existing Rustls ring provider without a process-wide default"
+    )]
+    let provider = ring::default_provider();
+    let tls = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|_| unreachable())?
+        .with_root_certificates(RootCertStore::from_iter(
+            webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+        ))
+        .with_no_client_auth();
+    let server = ServerName::try_from(authority.host().to_owned()).map_err(|_| unreachable())?;
+    let stream = TlsConnector::from(Arc::new(tls))
+        .connect(server, socket)
+        .await
+        .map_err(|_| unreachable())?;
+    send_request(stream, request, limit).await
+}
+
+/// Tokio enforces the byte limit; turn exhaustion into a read error instead
+/// of EOF so even a close-delimited response cannot be silently truncated.
+struct BoundedInput<R>(Take<R>);
+
+impl<R: AsyncRead + Unpin> AsyncRead for BoundedInput<R> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.0.limit() == 0 && buf.remaining() != 0 {
+            return Poll::Ready(Err(io::Error::other("HTTP input limit reached")));
+        }
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+async fn send_request<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    stream: T,
+    request: Request<Empty<Bytes>>,
+    limit: u64,
+) -> Result<Zeroizing<Vec<u8>>, Issue> {
+    let (read, write) = tokio::io::split(stream);
+    let io = TokioIo::new(tokio::io::join(BoundedInput(read.take(limit)), write));
+    let (mut sender, connection) = http1::Builder::new()
+        .max_header_size(MAX_RESPONSE_HEADER_BYTES)
+        .handshake(io)
+        .await
+        .map_err(|_| unreachable())?;
+    tokio::spawn(connection);
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|_| unreachable())?;
+    if !response.status().is_success() {
+        return Err(status_issue(response.status().as_u16()));
+    }
+
+    let mut body = response.into_body();
+    // Read through the final frame (including trailers) before accepting any JSON.
+    let mut bytes = Zeroizing::new(Vec::new());
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.map_err(|_| read_failed())?.into_data() {
+            if data.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(payload_too_large());
+            }
+            bytes.extend_from_slice(&data);
+        }
+    }
+    Ok(bytes)
+}
+
+fn status_issue(status: u16) -> Issue {
+    if status == 401 || status == 403 {
+        return Issue::new(
+            ErrorCode::InvalidKey,
+            "The model list rejected this API key.",
+        );
+    }
+    if (300..400).contains(&status) {
+        return Issue::new(
+            ErrorCode::Network,
+            "The model list endpoint returned a redirect.",
+        );
+    }
+    Issue::new(
+        ErrorCode::Network,
+        format!("The model list endpoint answered HTTP {status}."),
+    )
+}
+
+fn unreachable() -> Issue {
+    Issue::new(
+        ErrorCode::Network,
+        "The model list endpoint could not be reached.",
+    )
+}
+
+fn payload_too_large() -> Issue {
+    Issue::new(ErrorCode::Network, "The model list response is too large.")
+}
+
+fn read_failed() -> Issue {
+    Issue::new(
+        ErrorCode::Network,
+        "The model list response could not be read.",
+    )
+}
+
+/// A model id or display name is free-form server data. It must never carry
+/// the exact submitted key into the UI, a report, or a generated client
+/// configuration. The comparison is against the live key only; the error
+/// deliberately contains no response text.
+fn reject_key_echo(mut models: Vec<Model>, key: &ApiKey) -> Result<Vec<Model>, Issue> {
+    let secret = key.expose();
+    let echoed = models.iter().any(|model| {
+        model.id.contains(secret)
+            || model
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains(secret))
+    });
+    if echoed {
+        for model in &mut models {
+            model.id.zeroize();
+            if let Some(name) = model.name.as_mut() {
+                name.zeroize();
+            }
+        }
+        return Err(Issue::new(
+            ErrorCode::Network,
+            "The model list response contained credential material.",
+        ));
+    }
+    Ok(models)
+}
+
+fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
+    let value: Value = serde_json::from_str(body).map_err(|_| {
+        Issue::new(
+            ErrorCode::Network,
+            "The model list response is not valid JSON.",
+        )
+    })?;
+    let list = value
+        .get("data")
+        .or_else(|| value.get("models"))
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array())
+        .ok_or_else(|| {
+            Issue::new(
+                ErrorCode::Network,
+                "The model list response has no model array.",
+            )
+        })?;
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut models = Vec::new();
+    for item in list {
+        let (id, name) = if let Some(id) = item.as_str() {
+            (id.to_owned(), None)
+        } else {
+            let Some(id) = item.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("display_name").and_then(Value::as_str))
+                .map(str::to_owned);
+            (id.to_owned(), name)
+        };
+        let id = id.trim();
+        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+            continue;
+        }
+        let id = id.to_owned();
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        models.push(Model {
+            id,
+            name: name.filter(|name| !name.trim().is_empty()),
+        });
+    }
+    Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_openai_and_plain_shapes() {
+        let openai = parse_models(r#"{"data":[{"id":"a","name":"A"},{"id":"b"}]}"#).unwrap();
+        assert_eq!(openai.len(), 2);
+        let plain = parse_models(r#"["a","b"]"#).unwrap();
+        assert_eq!(plain[0].id, "a");
+    }
+
+    #[test]
+    fn deduplicates_and_skips_unsafe_model_ids() {
+        let models = parse_models(
+            r#"{"data":[{"id":"a"},{"id":"a"},{"id":" "},{"id":"x\ny"},{"name":"no id"},{"id":"ok","name":"  "}]}"#,
+        )
+        .unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "a");
+        assert_eq!(models[1].id, "ok");
+        assert_eq!(models[1].name, None);
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread::JoinHandle;
+    use std::time::{Duration as StdDuration, Instant};
+
+    /// How long to wait for an additional request after the first response.
+    const QUIET_WINDOW: StdDuration = StdDuration::from_millis(100);
+
+    fn response_with_body(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn chunked_response(body: &[u8]) -> Vec<u8> {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nTrailer: X-Model-Count\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        response.extend_from_slice(body);
+        response.extend_from_slice(b"\r\n0\r\nX-Model-Count: 1\r\n\r\n");
+        response
+    }
+
+    /// Serve exactly the given bytes for every request and count connections.
+    /// The fixture verifies the request shape, so a second request would fail
+    /// the count assertion instead of silently passing.
+    fn serve(response: Vec<u8>) -> (u16, Arc<AtomicUsize>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, 0);
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let handle = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            // The first request must arrive promptly; after a response, only
+            // a short quiet window remains to catch a duplicate request.
+            let mut deadline = Instant::now() + StdDuration::from_secs(2);
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        // macOS may inherit nonblocking from the listener.
+                        stream.set_nonblocking(false).unwrap();
+                        stream.set_read_timeout(Some(QUIET_WINDOW)).ok();
+                        let mut request = [0u8; 4096];
+                        let size = stream.read(&mut request).unwrap_or(0);
+                        let text = String::from_utf8_lossy(&request[..size]);
+                        assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
+                        let lower = text.to_ascii_lowercase();
+                        assert!(lower.contains("authorization: bearer sk-test"), "{text}");
+                        // A client that stops at the payload cap closes early.
+                        stream.write_all(&response).ok();
+                        stream.flush().ok();
+                        deadline = Instant::now() + QUIET_WINDOW;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(StdDuration::from_millis(1));
+                    }
+                    Err(error) => panic!("accept failed: {error}"),
+                }
+            }
+        });
+        (port, count, handle)
+    }
+
+    fn fetch(port: u16) -> Result<Catalog, Issue> {
+        let key = ApiKey::parse("sk-test").unwrap();
+        fetch_models_at(&key, &Endpoint::test_loopback(port).unwrap())
+    }
+
+    #[test]
+    fn makes_exactly_one_get_and_hides_the_key() {
+        let (port, count, handle) = serve(response_with_body(br#"{"data":[{"id":"m1"}]}"#));
+        let catalog = fetch(port).unwrap();
+        handle.join().unwrap();
+        assert_eq!(catalog.models()[0].id, "m1");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert!(!format!("{catalog:?}").contains("sk-test"));
+    }
+
+    #[test]
+    fn maps_401_to_invalid_key() {
+        let (port, _, handle) = serve(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::InvalidKey);
+        assert!(!error.message.contains("sk-test"));
+        assert!(!error.message.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn server_errors_use_a_fixed_message_without_the_endpoint() {
+        let (port, _, handle) = serve(
+            b"HTTP/1.1 500 Internal Server Error\r\nX-Echo: sk-test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(error.message, "The model list endpoint answered HTTP 500.");
+        assert!(!error.message.contains("127.0.0.1"));
+        assert!(!error.message.contains("sk-test"));
+        assert!(!error.message.contains("X-Echo"));
+    }
+
+    #[test]
+    fn refuses_redirects() {
+        let (port, _, handle) = serve(
+            b"HTTP/1.1 302 Found\r\nLocation: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        );
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list endpoint returned a redirect."
+        );
+        assert!(!error.message.contains("example.com"));
+    }
+
+    #[test]
+    fn transport_failures_are_fixed_and_redacted() {
+        // A port that was just released refuses connections.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let error = fetch(port).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list endpoint could not be reached."
+        );
+        assert!(!error.message.contains("127.0.0.1"));
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn a_closed_connection_mid_response_is_fixed_and_redacted() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                // Close without writing any response bytes.
+            }
+        });
+        let error = fetch(port).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list endpoint could not be reached."
+        );
+        assert!(!error.message.contains("sk-test"));
+    }
+
+    #[test]
+    fn rejects_a_payload_over_the_cap_without_keeping_it() {
+        let mut body = Vec::with_capacity(MAX_RESPONSE_BYTES + 1);
+        body.resize(MAX_RESPONSE_BYTES + 1, b'a');
+        let (port, _, handle) = serve(response_with_body(&body));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(error.message, "The model list response is too large.");
+        assert!(!error.message.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn an_empty_model_list_is_no_models() {
+        let (port, _, handle) = serve(response_with_body(br#"{"data":[]}"#));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::NoModels);
+    }
+
+    #[test]
+    fn decodes_a_chunked_response_with_library_framing() {
+        let response = chunked_response(br#"{"data":[{"id":"m1"}]}"#);
+        let limit = response.len() as u64;
+        let (port, _, handle) = serve(response);
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = fetch_with_input_limit(&key, &endpoint, limit).unwrap();
+        handle.join().unwrap();
+        assert_eq!(catalog.models()[0].id, "m1");
+    }
+
+    #[test]
+    fn total_input_budget_includes_the_end_of_trailers() {
+        let response = chunked_response(br#"{"data":[{"id":"m1"}]}"#);
+        let limit = response.len() as u64 - 1;
+        let (port, count, handle) = serve(response);
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let result = fetch_with_input_limit(&key, &endpoint, limit);
+        handle.join().unwrap();
+        let error = result.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(error.message, "The model list response could not be read.");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn exhausted_input_budget_is_not_a_connection_close() {
+        let response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n[\"m1\"]";
+        let (port, _, handle) = serve(response.to_vec());
+        let endpoint = Endpoint::test_loopback(port).unwrap();
+        let key = ApiKey::parse("sk-test").unwrap();
+        let result = fetch_with_input_limit(&key, &endpoint, response.len() as u64);
+        handle.join().unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            Issue::new(
+                ErrorCode::Network,
+                "The model list response could not be read."
+            )
+        );
+    }
+
+    #[test]
+    fn rejects_a_model_id_that_echoes_the_key() {
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"sk-test-model"},{"id":"m2"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
+        assert!(!error.message.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn rejects_a_model_name_that_echoes_the_key() {
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"m1","name":"sk-test display"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
+    }
+}
