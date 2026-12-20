@@ -3,11 +3,12 @@
 //! This is the integration trial the desktop app's update entry point will
 //! rely on. It joins the pieces that until now were only tested separately:
 //!
-//! * the local `alloto-update-sign` helper mints an ephemeral test key, signs
-//!   the exact synthetic artifact bytes, and signs the catalog payload built
-//!   from those bytes. The key exists only in a temporary directory and is
-//!   never compiled into the binary; this build still reports updates as
-//!   unavailable because it ships no production key;
+//! * the standard Ed25519 library the packaging tool uses mints an ephemeral
+//!   test key in process and signs the exact synthetic artifact bytes and
+//!   the catalog payload built from those bytes. The seed lives only in this
+//!   process's memory, in the tool's envelope format, and is never compiled
+//!   into the binary; this build still reports updates as unavailable because
+//!   it ships no production key;
 //! * two loopback TLS origins serve the fixed `dl.alloto.ai` catalog and
 //!   artifact paths, plus a `github.com` fallback that answers 404;
 //! * the production [`ReqwestTransport`] is the only client, through the
@@ -23,18 +24,17 @@
 //! * invalid, missing, tampered, and offline results stay distinct and never
 //!   become an installable handoff.
 //!
-//! No installer runs, no release is activated, and no production or test key
-//! is requested over the network. The module exists only on macOS because the
-//! signing helper's private-key operations are macOS-only.
+//! No installer runs, no release is activated, no subprocess runs, and no
+//! production or test key is requested over the network. The module is
+//! macOS-only because it signs with the crate's macOS-only OS CSPRNG
+//! dependency; the packaging helper's own key handling is covered by its
+//! separate integration tests.
 
 use std::{
     collections::BTreeMap,
-    env,
-    ffi::OsStr,
-    fs, io,
+    env, fs, io,
     net::{SocketAddr, TcpListener, TcpStream},
-    path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,16 +44,18 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use ed25519_dalek::{Signer as _, SigningKey};
+use rand_core::{OsRng, RngCore as _};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use semver::Version;
 
 use super::{CertMaterial, READ_TIMEOUT, Response, parse_head, read_head, write_response};
 use crate::{
-    Arch, Artifact, CATALOG_SCHEMA, CatalogPayload, CatalogStateStore, CheckError, CheckOutcome,
-    CheckStatus, DownloadError, Error as VerifyError, HandoffOutcome, MACOS_MINIMUM, Os,
-    PRODUCTION_UPDATE_PUBLIC_KEY, Release, ReleaseSources, ReqwestTransport, Sha256Digest, Target,
-    TransportConfig, UpdateKey, VerifiedUpdate, check_and_download_update_persisted,
-    check_update_persisted, verify_catalog,
+    Arch, Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, CatalogStateStore,
+    CheckError, CheckOutcome, CheckStatus, DownloadError, ENVELOPE_SCHEMA, Error as VerifyError,
+    HandoffOutcome, MACOS_MINIMUM, Os, PRODUCTION_UPDATE_PUBLIC_KEY, Release, ReleaseSources,
+    ReqwestTransport, Sha256Digest, Target, TransportConfig, UpdateKey, VerifiedUpdate,
+    check_and_download_update_persisted, check_update_persisted, verify_catalog,
 };
 
 const TRIAL_RELEASE: &str = "0.2.0";
@@ -270,7 +272,8 @@ fn handle(
 }
 
 /// The signed material, loopback origins, and durable-state location for one
-/// trial. The private seed lives only in `dir` and is removed on drop.
+/// trial. The ephemeral signing key lives only in this process and is dropped
+/// with the trial.
 struct SignedTrial {
     dir: TrialDir,
     material: CertMaterial,
@@ -292,33 +295,24 @@ impl SignedTrial {
     fn new() -> Self {
         let dir = TrialDir::new();
 
-        let key_path = dir.join("release.key");
-        let public_key = keygen(&key_path);
+        let signing_key = ephemeral_signing_key();
+        let public_key = STANDARD.encode(signing_key.verifying_key().to_bytes());
         let key = UpdateKey::from_base64(&public_key)
-            .expect("the signing helper printed a valid Ed25519 public key");
+            .expect("the ephemeral trial key is a valid Ed25519 public key");
 
         let artifact = b"signed alloto loopback trial artifact bytes".to_vec();
-        let artifact_file = dir.join(ARTIFACT_FILE);
-        fs::write(&artifact_file, &artifact).expect("write the trial artifact");
-        let signature_path = dir.join("Alloto-0.2.0.dmg.sig");
-        let signature = sign_artifact(&key_path, &artifact_file, &signature_path);
+        let signature = sign_artifact(&signing_key, &artifact);
 
         let envelope = sign_catalog(
-            &key_path,
-            &dir,
-            "latest.json",
+            &signing_key,
             &catalog_payload(2, TRIAL_RELEASE, ARTIFACT_FILE, &artifact, &signature),
         );
         let stale_envelope = sign_catalog(
-            &key_path,
-            &dir,
-            "stale.json",
+            &signing_key,
             &catalog_payload(1, TRIAL_RELEASE, ARTIFACT_FILE, &artifact, &signature),
         );
         let conflict_envelope = sign_catalog(
-            &key_path,
-            &dir,
-            "conflict.json",
+            &signing_key,
             &catalog_payload(2, "0.2.1", "Alloto-0.2.1.dmg", &artifact, &signature),
         );
         let tampered_envelope = tamper_catalog_signature(&envelope);
@@ -521,115 +515,46 @@ fn catalog_payload(
     }
 }
 
-fn signing_binary() -> PathBuf {
-    let name = format!("alloto-update-sign{}", std::env::consts::EXE_SUFFIX);
-    if let Some(path) = env::var_os("CARGO_BIN_EXE_alloto-update-sign") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return path;
-        }
-    }
-
-    let executable = env::current_exe().expect("current test executable");
-    for ancestor in executable.ancestors().skip(1) {
-        let candidate = ancestor.join(&name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-
-    let candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target/debug")
-        .join(&name);
-    assert!(
-        candidate.is_file(),
-        "the local signing helper is not built at {}; run `cargo test --locked \
-         --manifest-path crates/alloto-updater/Cargo.toml` (not `--lib`) so the \
-         binary target is built",
-        candidate.display()
-    );
-    candidate
+/// Mint an ephemeral Ed25519 signing key with the OS CSPRNG.
+///
+/// The packaging tool generates the same kind of seed and signs with the same
+/// standard library; this trial only needs the signing half, so no private
+/// seed is written to disk, printed, or compiled in.
+fn ephemeral_signing_key() -> SigningKey {
+    let mut seed = [0_u8; 32];
+    OsRng.fill_bytes(&mut seed);
+    let key = SigningKey::from_bytes(&seed);
+    seed.fill(0);
+    key
 }
 
-fn run_signer(label: &str, args: &[&OsStr]) -> Output {
-    // The install-trial second-handle test holds an advisory directory lock;
-    // `fork` duplicates it into the child until `exec`. Serialize test-only
-    // forks with that test so a transiently inherited lock cannot look like a
-    // live second handle. See `install_trial::FORK_SENSITIVE_TEST_LOCK`.
-    let _fork_guard = crate::install_trial::FORK_SENSITIVE_TEST_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let output = Command::new(signing_binary())
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap_or_else(|error| panic!("could not run the signing helper for {label}: {error}"));
-    assert!(
-        output.status.success(),
-        "{label} failed with {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
+/// The raw detached artifact signature in the tool's standard-base64 form.
+fn sign_artifact(key: &SigningKey, artifact: &[u8]) -> String {
+    STANDARD.encode(key.sign(artifact).to_bytes())
 }
 
-fn keygen(key: &Path) -> String {
-    let output = run_signer(
-        "keygen",
-        &[
-            OsStr::new("keygen"),
-            OsStr::new("--private-key-out"),
-            key.as_os_str(),
-        ],
-    );
-    String::from_utf8(output.stdout)
-        .expect("the public key is UTF-8")
-        .trim()
-        .to_owned()
-}
+/// Sign the exact payload bytes into the tool's JSON envelope format.
+///
+/// The signed message is [`CATALOG_SIGNING_CONTEXT`] followed by the payload
+/// bytes, and the envelope carries those exact bytes, so the verifier sees
+/// what a package owner would publish.
+fn sign_catalog(key: &SigningKey, payload: &CatalogPayload) -> Vec<u8> {
+    let payload_bytes =
+        serde_json::to_vec_pretty(payload).expect("serialize the trial catalog payload");
+    let mut message = Vec::with_capacity(CATALOG_SIGNING_CONTEXT.len() + payload_bytes.len());
+    message.extend_from_slice(CATALOG_SIGNING_CONTEXT);
+    message.extend_from_slice(&payload_bytes);
+    let signature = key.sign(&message).to_bytes();
 
-fn sign_artifact(key: &Path, artifact: &Path, signature: &Path) -> String {
-    run_signer(
-        "sign-artifact",
-        &[
-            OsStr::new("sign-artifact"),
-            OsStr::new("--key"),
-            key.as_os_str(),
-            OsStr::new("--artifact"),
-            artifact.as_os_str(),
-            OsStr::new("--out"),
-            signature.as_os_str(),
-        ],
-    );
-    fs::read_to_string(signature)
-        .expect("read the detached artifact signature")
-        .trim()
-        .to_owned()
-}
-
-fn sign_catalog(key: &Path, dir: &TrialDir, name: &str, payload: &CatalogPayload) -> Vec<u8> {
-    let payload_path = dir.join(&format!("{name}.payload.json"));
-    fs::write(
-        &payload_path,
-        serde_json::to_vec_pretty(payload).expect("serialize the trial catalog payload"),
-    )
-    .expect("write the trial catalog payload");
-
-    let envelope_path = dir.join(name);
-    run_signer(
-        "sign-catalog",
-        &[
-            OsStr::new("sign-catalog"),
-            OsStr::new("--key"),
-            key.as_os_str(),
-            OsStr::new("--payload"),
-            payload_path.as_os_str(),
-            OsStr::new("--out"),
-            envelope_path.as_os_str(),
-        ],
-    );
-    fs::read(&envelope_path).expect("read the signed trial envelope")
+    let envelope = serde_json::json!({
+        "schema": ENVELOPE_SCHEMA,
+        "payload": STANDARD.encode(&payload_bytes),
+        "signature": STANDARD.encode(signature),
+    });
+    let mut envelope_bytes =
+        serde_json::to_vec_pretty(&envelope).expect("serialize the signed trial envelope");
+    envelope_bytes.push(b'\n');
+    envelope_bytes
 }
 
 fn tamper_catalog_signature(envelope: &[u8]) -> Vec<u8> {
@@ -653,8 +578,8 @@ fn manual_check_records_replay_state_and_only_the_confirmed_download_verifies() 
     let target = trial.target();
     let store = trial.store();
 
-    // The ephemeral trial key is minted at runtime in the temporary directory;
-    // it is never compiled in as the build's production key.
+    // The ephemeral trial key is minted at runtime in this process; it is never
+    // compiled in as the build's production key.
     assert_ne!(
         PRODUCTION_UPDATE_PUBLIC_KEY,
         Some(trial.public_key.as_str())

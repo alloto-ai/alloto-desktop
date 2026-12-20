@@ -494,9 +494,9 @@ Coverage includes:
   and a generated-key envelope plus artifact signature that the verifier
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
   inert fixture signatures from the inert test seed;
-- a signed loopback trial (macOS, where the CLI's private-key operations are
-  supported): the CLI mints a temporary owner-only test key and signs the
-  synthetic artifact and catalog, two loopback TLS origins serve the fixed
+- a signed loopback trial (macOS): an ephemeral test key is minted in process
+  and the standard Ed25519 library signs the inert artifact and catalog in the
+  packaging tool's envelope format, two loopback TLS origins serve the fixed
   `dl.alloto.ai` and GitHub fallback paths, and the production transport runs
   through the test-only fixture root and a loopback DNS map. It proves the
   manual check records the accepted manifest without requesting an artifact,

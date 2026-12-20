@@ -267,18 +267,6 @@ pub struct InstallTrial {
     _lock: fs::File,
 }
 
-/// Serializes lib unit tests that fork child processes with the second-handle
-/// test below.
-///
-/// Advisory file locks are duplicated by `fork`: a child between `fork` and
-/// `exec` still holds this trial's directory lock, so a concurrent reopen in
-/// the parent can observe a transient `Locked` even though the handle was
-/// dropped. The signed loopback trial spawns the local signing helper, so both
-/// tests take this test-only guard. Runtime lock behavior is unchanged and
-/// this static is never compiled into a production build.
-#[cfg(all(test, unix))]
-pub(crate) static FORK_SENSITIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 impl InstallTrial {
     /// Create a new, empty trial root.
     pub fn create(root: &Path) -> Result<Self, TrialError> {
@@ -838,11 +826,6 @@ mod tests {
 
     #[test]
     fn a_visible_clear_after_failed_sync_never_authorizes_payload_deletion() {
-        // A concurrent fork between `fork` and `exec` duplicates the trial
-        // directory lock; serialize with the signer-spawning trial.
-        let _fork_guard = super::FORK_SENSITIVE_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let parent = std::env::temp_dir().canonicalize().unwrap();
         let path = parent.join(format!(
             "alloto-discard-fault-{}-{}",
