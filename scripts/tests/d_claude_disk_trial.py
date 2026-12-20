@@ -15,11 +15,10 @@ D disk sandbox:
    same-run artifact is sealed and re-verified before launch;
 3. the one fixed compiled libtest workload runs under a separate read-allowlist
    `sandbox-exec` profile. Only the harness-created scratch, the fixed trusted
-   system runtime paths and the sealed executable are readable; a separate live
-   synthetic read control, the synthetic host home and the sensitive synthetic
-   home directories are read-denied. The workload derives its root only from
-   the harness-created working directory and performs the non-writing read
-   denial observation before its first write. Writes are allowed only in the
+   runtime files are readable. A live synthetic sibling control is outside all
+   read allows and has no special deny. The workload derives its root only from
+   the harness-created working directory and requires an OS open denial before
+   any create attempt or connection. Writes are allowed only in the
    manifest-pinned synthetic configLibrary and backup roots;
 4. the workload stages a durable owner-private (0600) field-only undo receipt,
    replaces the document, reopens from disk, restores the exact original bytes,
@@ -77,7 +76,7 @@ hosted = isolation.hosted
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
 # Pinned after review. The manifest pins the workload source, the fixture bytes,
 # the reused #40 toolchain pins and the established isolation manifest/fixture.
-APPROVED_MANIFEST_SHA256 = "f1546c7e68a4a2f0f08018f3a0c1767370647d8a0aefba1a121fb12d9e4a0d05"
+APPROVED_MANIFEST_SHA256 = "1d6068b6b56416418953b1e50f41f98d9b5ac41365708c33ccd49c4e448f877a"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
 TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
@@ -141,6 +140,7 @@ CHECK_NAMES = {
     "noop_wrote_nothing",
     "staged_before_replace",
     "stale_rejection_preserved_bytes",
+    "stale_undo_token_change_verified",
     "rejected_receipt_field_mismatch_refused",
     "restored_original_bytes",
     "opaque_placeholder_preserved",
@@ -201,6 +201,7 @@ BUILD_DIR_NAME = re.compile(r"^alloto-core-[0-9a-f]{16}$")
 RECEIPT_NAME = re.compile(r"^receipt-(\d+)\.json$")
 FIXED_SEALED_PATH = Path("sealed/workload")
 FIXED_READ_CONTROL = Path("read-control/canary")
+FIXED_SCRATCH_NAME = "scratch"
 FIXED_FEATURE = "d-disk-trial"
 
 
@@ -906,6 +907,17 @@ def build_disk_profile(
     """A separately scoped read allowlist, not the permissive #50 profile."""
     if not 0 < loopback_port < 65536:
         raise GuardFailed("the loopback control port is invalid")
+    if (
+        scratch.name != FIXED_SCRATCH_NAME
+        or scratch.parent.parent != isolation.DEFAULT_PARENT
+        or not scratch.parent.name.startswith("alloto-d-claude-")
+        or read_control != scratch.parent / FIXED_READ_CONTROL
+        or any(
+            read_control.is_relative_to(path)
+            for path in (synthetic_host_home, *home_read_deny_dirs)
+        )
+    ):
+        raise GuardFailed("the live read control is not outside the scratch read allowlist")
 
     def quoted(path: Path) -> str:
         return str(path).replace("\\", "\\\\").replace('"', '\\"')
@@ -916,21 +928,20 @@ def build_disk_profile(
         "(deny file-read*)",
         "(allow file-read*",
         f'  (subpath "{quoted(scratch)}")',
-        '  (subpath "/System")',
-        '  (subpath "/usr/lib")',
-        '  (subpath "/private/var/db/dyld")',
-        '  (literal "/dev/null")',
-        '  (literal "/dev/urandom")',
+        # Fixed Mach-O loader and linked install names; no cache or framework tree.
+        '  (literal "/usr/lib/dyld")',
+        '  (literal "/usr/lib/libSystem.B.dylib")',
+        '  (literal "/usr/lib/libiconv.2.dylib")',
         ")",
         "(allow file-read-metadata",
         '  (literal "/")',
         '  (literal "/private")',
         '  (literal "/private/var")',
         '  (literal "/private/var/tmp")',
+        f'  (literal "{quoted(scratch.parent)}")',
         ")",
         "(deny file-read*",
         f'  (subpath "{quoted(synthetic_host_home)}")',
-        f'  (subpath "{quoted(read_control)}")',
     ]
     for path in home_read_deny_dirs:
         lines.append(f'  (subpath "{quoted(path)}")')
@@ -1100,9 +1111,7 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
     if sequence != 5 or state.get("last") != sequence:
         raise GuardFailed("the transaction sequence is not the fixed value")
 
-    read_control = _read_private(paths["read_control"], max_bytes=MAX_TRIAL_FILE_BYTES)
-    if read_control != READ_CONTROL_BYTES:
-        raise GuardFailed("the live read control changed during the run")
+    read_control = verify_live_read_control(paths)
 
     return {
         "receipts": {"count": 2, "ids": sorted(ids), "field_only": True, "mode": "0600"},
@@ -1113,6 +1122,16 @@ def verify_trial_state(paths: dict, manifest: dict) -> dict:
         },
         "read_control": {"sha256": _sha256_bytes(read_control), "unchanged": True},
     }
+
+
+def verify_live_read_control(paths: dict) -> bytes:
+    """Unsandboxed, verify that the exact control path can actually be read."""
+    path = paths["read_control"]
+    isolation.reject_redirected_components(paths["base"], path)
+    data = _read_private(path, max_bytes=MAX_TRIAL_FILE_BYTES)
+    if data != READ_CONTROL_BYTES:
+        raise GuardFailed("the live read control does not contain the fixed synthetic bytes")
+    return data
 
 
 def _prepare_tree(manifest: dict) -> dict:
@@ -1128,14 +1147,15 @@ def _prepare_tree(manifest: dict) -> dict:
 
 def _populate_tree(base: Path, manifest: dict) -> dict:
     isolation._validate_private_parent(base)
-    home = isolation._private_dir(base / "home")
-    host = isolation._private_dir(base / manifest["protected"]["synthetic_host_home"])
+    scratch = isolation._private_dir(base / FIXED_SCRATCH_NAME)
+    home = isolation._private_dir(scratch / "home")
+    host = isolation._private_dir(scratch / manifest["protected"]["synthetic_host_home"])
     config_library = isolation._private_dir(home / manifest["allowed"]["config_library"])
     backup_root = isolation._private_dir(home / manifest["allowed"]["backup_root"])
-    other_scratch = isolation._private_dir(base / "other-scratch")
+    other_scratch = isolation._private_dir(scratch / "other-scratch")
     read_control_dir = isolation._private_dir(base / FIXED_READ_CONTROL.parent)
     run_dir = isolation._private_dir(base / "run")
-    isolation._private_dir(base / FIXED_SEALED_PATH.parent)
+    sealed_dir = isolation._private_dir(scratch / FIXED_SEALED_PATH.parent)
     isolation._private_dir(home / "tmp")
     for directory in (
         home / ".ssh",
@@ -1155,6 +1175,7 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
     state_file = backup_root / "state.json"
     sequence = backup_root / "sequence"
     for path in (
+        scratch,
         home,
         host,
         config_library,
@@ -1170,10 +1191,11 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         isolation.reject_redirected_components(base, path)
     if any(config_library.iterdir()) or any(backup_root.iterdir()):
         raise GuardFailed("a synthetic writable root was not empty")
-    if any((base / FIXED_SEALED_PATH.parent).iterdir()):
+    if any(sealed_dir.iterdir()):
         raise GuardFailed("the sealed directory was not empty")
     return {
         "base": base,
+        "scratch": scratch,
         "home": home,
         "host": host,
         "config_library": config_library,
@@ -1182,7 +1204,7 @@ def _populate_tree(base: Path, manifest: dict) -> dict:
         "read_control": read_control,
         "read_control_dir": read_control_dir,
         "run_dir": run_dir,
-        "sealed_dir": base / FIXED_SEALED_PATH.parent,
+        "sealed_dir": sealed_dir,
         "config_file": config_file,
         "state_file": state_file,
         "sequence": sequence,
@@ -1230,8 +1252,8 @@ def prove_disk_round_trip(
             raise GuardFailed(f"the verified pinned toolchain path failed: {exc}") from exc
 
         paths = _prepare_tree(manifest)
-        sealed = seal_workload(artifact, paths["base"], manifest)
-        sealed_path = paths["base"] / manifest["workload"]["sealed"]
+        sealed = seal_workload(artifact, paths["scratch"], manifest)
+        sealed_path = paths["scratch"] / manifest["workload"]["sealed"]
         _read_sealed(
             sealed_path,
             expected_sha256=sealed["sha256"],
@@ -1242,11 +1264,11 @@ def prove_disk_round_trip(
         profile = paths["run_dir"] / "enforcing.sb"
         profile.write_text(
             build_disk_profile(
-                scratch=paths["base"],
+                scratch=paths["scratch"],
                 config_library=paths["config_library"],
                 backup_root=paths["backup_root"],
                 synthetic_host_home=paths["host"],
-                read_control=paths["read_control_dir"],
+                read_control=paths["read_control"],
                 home_read_deny_dirs=[
                     paths["home"] / relative
                     for relative in manifest["protected"]["home_read_deny_dirs"]
@@ -1288,6 +1310,7 @@ def prove_disk_round_trip(
             "--test-threads=1",
             "--nocapture",
         ]
+        verify_live_read_control(paths)
         # Re-verify the exact sealed identity immediately before launch.
         _read_sealed(
             sealed_path,
@@ -1300,7 +1323,7 @@ def prove_disk_round_trip(
                 capture_output=True,
                 text=True,
                 env=env,
-                cwd=str(paths["base"]),
+                cwd=str(paths["scratch"]),
                 timeout=TRIAL_TIMEOUT_SECONDS,
                 check=False,
             )

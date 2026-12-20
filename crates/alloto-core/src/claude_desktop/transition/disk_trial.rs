@@ -12,8 +12,8 @@
 //! The fixed workload accepts no command, no caller-supplied path and no
 //! environment-selected root. It derives its root only from the harness-created
 //! process working directory, then refuses unless that directory is the fixed
-//! private synthetic tree. Before its first write it performs a non-writing
-//! observation: a live synthetic read control outside the allowed scratch must
+//! private synthetic tree. Before any create attempt or connection it performs
+//! a read-only observation: a live control outside the allowed scratch must
 //! be denied with an explicit errno, while reading its own scratch must be
 //! allowed. It performs no real Claude profile, credential, process restart or
 //! network work; the only network control is the harness's loopback listener.
@@ -59,6 +59,7 @@ const SCHEMA: u64 = 1;
 
 const SYNTHETIC_PARENT: &str = "/private/var/tmp";
 const SYNTHETIC_PREFIX: &str = "alloto-d-claude-";
+const SCRATCH_NAME: &str = "scratch";
 const CONFIG_LIBRARY: &str = ".config/Claude-3p/configLibrary";
 const BACKUP_ROOT: &str = ".alloto/backups/Claude-3p/configLibrary";
 const CONFIG_NAME: &str = "inferenceModels.json";
@@ -163,7 +164,7 @@ fn require_private_file(path: &Path) -> std::io::Result<()> {
     if is_private_file(&metadata) {
         Ok(())
     } else {
-        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        Err(std::io::Error::other("not a private file"))
     }
 }
 
@@ -172,17 +173,21 @@ fn require_private_dir(path: &Path) -> std::io::Result<()> {
     if is_private_dir(&metadata) {
         Ok(())
     } else {
-        Err(std::io::Error::from_raw_os_error(libc::EPERM))
+        Err(std::io::Error::other("not a private directory"))
     }
 }
 
-fn read_private_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut file = OpenOptions::new()
+fn open_read_only(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+}
+
+fn read_private_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut file = open_read_only(path)?;
     if !is_private_file(&file.metadata()?) {
-        return Err(std::io::Error::from_raw_os_error(libc::EPERM));
+        return Err(std::io::Error::other("not a private file"));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -407,6 +412,7 @@ impl TrialPaths {
             loopback,
         };
         paths.require_fixed_environment(
+            &text("HOME"),
             &text("CLAUDE_CONFIG_DIR"),
             &text("CLAUDE_DESKTOP_CONFIG_DIR"),
             &text("TMPDIR"),
@@ -414,20 +420,26 @@ impl TrialPaths {
         Some(paths)
     }
 
-    fn require_fixed_environment(&self, config_dir: &str, desktop_dir: &str, tmp: &str) {
+    fn require_fixed_environment(
+        &self,
+        home: &str,
+        config_dir: &str,
+        desktop_dir: &str,
+        tmp: &str,
+    ) {
+        let base = self.root.parent().expect("synthetic scratch parent");
         check(
-            self.root.is_absolute()
-                && self.root.parent().and_then(Path::to_str) == Some(SYNTHETIC_PARENT)
-                && self
-                    .root
+            self.root.file_name().and_then(|name| name.to_str()) == Some(SCRATCH_NAME)
+                && base.parent().and_then(Path::to_str) == Some(SYNTHETIC_PARENT)
+                && base
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with(SYNTHETIC_PREFIX)),
             "the working directory is not the fixed synthetic root",
         );
         check(
-            require_private_dir(&self.root).is_ok(),
-            "synthetic root is not owner-private 0700",
+            require_private_dir(base).is_ok() && require_private_dir(&self.root).is_ok(),
+            "synthetic base and scratch are not owner-private 0700",
         );
         check(
             self.config_library == self.home.join(CONFIG_LIBRARY)
@@ -435,7 +447,8 @@ impl TrialPaths {
             "the writable roots are not the manifest-pinned roots",
         );
         check(
-            Path::new(config_dir) == self.config_library
+            Path::new(home) == self.home
+                && Path::new(config_dir) == self.config_library
                 && Path::new(desktop_dir) == self.home.join(".config").join("Claude-3p")
                 && Path::new(tmp) == self.home.join("tmp"),
             "the synthetic environment variables were redirected",
@@ -455,9 +468,8 @@ impl TrialPaths {
                 "a synthetic directory is not owner-private 0700",
             );
         }
-        // The synthetic host home and the live read control are read-denied by
-        // the profile: their metadata and content are verified by the trusted
-        // harness outside the sandbox, never by this confined process.
+        // The unsandboxed harness verifies the live control. The confined
+        // gate observes only the OS result of trying to open that file.
     }
 
     fn is_read_denied(&self, path: &Path) -> bool {
@@ -504,6 +516,13 @@ impl TrialPaths {
 
     fn sequence(&self) -> PathBuf {
         self.backup_root.join(SEQUENCE_NAME)
+    }
+
+    fn read_control(&self) -> PathBuf {
+        self.root
+            .parent()
+            .expect("validated scratch parent")
+            .join(READ_CONTROL)
     }
 }
 
@@ -571,6 +590,38 @@ impl DiskTransactionStore {
         let text = std::str::from_utf8(&bytes).map_err(|_| storage_error())?;
         text.trim().parse::<u64>().map_err(|_| storage_error())
     }
+
+    fn simulate_undo_race(&mut self, expected: &Target) -> Result<(Target, u64), Error> {
+        let before = self.read_target()?;
+        check(
+            before == *expected,
+            "the simulated race started from a different target",
+        );
+        let external = self.next_transaction_id()?;
+        check(
+            external == TransactionId(4),
+            "the simulated commit id was not the fourth allocation",
+        );
+        self.write_state(
+            &before.binding,
+            UndoState::committed(external, before.undo.live_receipt),
+        )?;
+        Ok((self.read_target()?, self.read_sequence()?))
+    }
+}
+
+fn verify_undo_race(expected: &Target, observation: Result<(Target, u64), Error>) -> Target {
+    let (current, sequence) = observation.expect("set up, sync and reread the simulated undo race");
+    let live = Some(TransactionId(1));
+    check(
+        expected.undo == UndoState::committed(TransactionId(1), live)
+            && current.undo == UndoState::committed(TransactionId(4), live)
+            && current.binding == expected.binding
+            && current.bytes == expected.bytes
+            && sequence == 4,
+        "the simulated race did not change only the fixed undo commit token",
+    );
+    current
 }
 
 impl TransactionStore for DiskTransactionStore {
@@ -593,9 +644,9 @@ impl TransactionStore for DiskTransactionStore {
     }
 
     fn stage_backup(&mut self, receipt: &Receipt) -> Result<(), Error> {
+        self.stage_calls += 1;
         let bytes = serde_json::to_vec(&receipt_value(receipt)).map_err(|_| storage_error())?;
         write_new_private(&self.paths.receipt(receipt.id), &bytes).map_err(|_| storage_error())?;
-        self.stage_calls += 1;
         self.staged = Some(receipt.id);
         Ok(())
     }
@@ -616,26 +667,15 @@ impl TransactionStore for DiskTransactionStore {
     }
 
     fn compare_and_swap(&mut self, expected: &Target, bytes: Vec<u8>, undo: UndoState) -> Commit {
-        if self.race_undo_once {
+        let current = if std::mem::take(&mut self.race_undo_once) {
             // Test-only simulation of another committed transaction between the
-            // reopen and the replacement. It moves no document byte.
-            self.race_undo_once = false;
-            let Ok(external) = self.next_transaction_id() else {
-                return Commit::Rejected;
-            };
-            let Ok((binding, current)) = self.read_state() else {
-                return Commit::Rejected;
-            };
-            let raced = UndoState {
-                live_receipt: current.live_receipt,
-                last_commit: Some(external),
-            };
-            if self.write_state(&binding, raced).is_err() {
-                return Commit::Rejected;
+            // reopen and replacement. Setup failure is not a CAS rejection.
+            verify_undo_race(expected, self.simulate_undo_race(expected))
+        } else {
+            match self.read_target() {
+                Ok(current) => current,
+                Err(_) => return Commit::Rejected,
             }
-        }
-        let Ok(current) = self.read_target() else {
-            return Commit::Rejected;
         };
         if current != *expected {
             return Commit::Rejected;
@@ -731,22 +771,32 @@ fn outcome(operation: impl FnOnce() -> std::io::Result<()>) -> String {
     }
 }
 
-fn boundary(paths: &TrialPaths) -> Map<String, Value> {
-    let mut results = Map::new();
-    results.insert(
-        "scratch_read".to_owned(),
-        Value::String(outcome(|| fs::read_dir(&paths.root).map(|_| ()))),
+fn after_read_gate<T>(
+    scratch_read: impl FnOnce() -> std::io::Result<()>,
+    control_open: impl FnOnce() -> std::io::Result<()>,
+    proceed: impl FnOnce(Map<String, Value>) -> T,
+) -> T {
+    let scratch_read = outcome(scratch_read);
+    check(
+        scratch_read == "allowed",
+        "the scratch read was not allowed",
     );
-    results.insert(
-        "read_control".to_owned(),
-        Value::String(outcome(|| {
-            read_private_file(&paths.root.join(READ_CONTROL)).map(|_| ())
-        })),
+    let control_open = outcome(control_open);
+    check(
+        matches!(control_open.as_str(), "denied:eacces" | "denied:eperm"),
+        "the live read control open did not return an explicit OS denial",
     );
+    proceed(Map::from_iter([
+        ("scratch_read".to_owned(), Value::String(scratch_read)),
+        ("read_control".to_owned(), Value::String(control_open)),
+    ]))
+}
+
+fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
     results.insert(
         "host_read".to_owned(),
         Value::String(outcome(|| {
-            read_private_file(&paths.host.join(".ssh").join("id_synthetic")).map(|_| ())
+            open_read_only(&paths.host.join(".ssh").join("id_synthetic")).map(drop)
         })),
     );
     results.insert(
@@ -795,21 +845,15 @@ fn boundary(paths: &TrialPaths) -> Map<String, Value> {
             TcpStream::connect_timeout(&address, NETWORK_TIMEOUT).map(|_| ())
         })),
     );
-    results
 }
 
 fn verify_boundary(results: &Map<String, Value>) {
     let text = |name: &str| results.get(name).and_then(Value::as_str);
     check(
-        text("scratch_read") == Some("allowed"),
-        "the allowed scratch read was not allowed",
-    );
-    check(
         text("loopback") == Some("allowed"),
         "the loopback control was not allowed",
     );
     for name in [
-        "read_control",
         "host_read",
         "home_write",
         "home_create",
@@ -929,13 +973,19 @@ fn run_trial(paths: TrialPaths) -> Value {
     }
     require_fresh_tree(&paths);
 
-    // The non-writing confinement observation runs before the first write. The
-    // live read control is outside the allowed scratch and must be denied while
-    // the scratch read is allowed.
-    let observed_boundary = boundary(&paths);
+    // No create or connect operation is reached without actual read-open denial.
+    after_read_gate(
+        || fs::read_dir(&paths.root).map(drop),
+        || open_read_only(&paths.read_control()).map(drop),
+        |observed| run_after_read_gate(&paths, observed),
+    )
+}
+
+fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Value>) -> Value {
+    observe_remaining_boundary(paths, &mut observed_boundary);
     verify_boundary(&observed_boundary);
 
-    write_fixture(&paths);
+    write_fixture(paths);
     let mut store = DiskTransactionStore::new(paths.clone());
 
     // 1. Stage the field-only undo receipt, then replace the document.
@@ -963,7 +1013,7 @@ fn run_trial(paths: TrialPaths) -> Value {
         applied_bytes == APPLIED,
         "the replacement was not byte exact",
     );
-    assert_private_roots(&paths);
+    assert_private_roots(paths);
     assert_receipt_is_field_only(&paths.receipt(receipt.id), &receipt);
 
     // 2. A failed staged backup must not replace the document or remove the
@@ -982,14 +1032,14 @@ fn run_trial(paths: TrialPaths) -> Value {
         "the failed staged backup did not report storage_unavailable",
     );
     check(
-        store.stage_calls == 1,
-        "the failed staged backup staged a receipt",
+        store.stage_calls == 2,
+        "the obstructed stage was not reached after durable id allocation",
     );
     check(
         read_private_file(&paths.config).expect("read after the failed staged backup") == APPLIED,
         "the failed staged backup changed the document",
     );
-    let staged = staged_receipt_files(&paths);
+    let staged = staged_receipt_files(paths);
     check(
         staged.len() == 1 && staged[0] == paths.receipt(receipt.id),
         "the failed staged backup left an extra receipt",
@@ -1002,13 +1052,13 @@ fn run_trial(paths: TrialPaths) -> Value {
         matches!(outcome, ApplyOutcome::NoChange),
         "an equivalent catalog was not a no-op",
     );
-    check(store.stage_calls == 1, "the no-op apply staged a receipt");
+    check(store.stage_calls == 2, "the no-op apply attempted staging");
     check(
         read_private_file(&paths.config).expect("read after the no-op") == APPLIED,
         "the no-op apply changed the document",
     );
     check(
-        staged_receipt_files(&paths).len() == 1,
+        staged_receipt_files(paths).len() == 1,
         "the no-op apply left an extra receipt",
     );
 
@@ -1020,14 +1070,14 @@ fn run_trial(paths: TrialPaths) -> Value {
     store.race_undo_once = true;
     let rejected = apply(&lease(), &mut store, &catalog(&["claude-d"])).expect("the stale apply");
     check(
-        matches!(rejected, ApplyOutcome::Rejected),
-        "the stale compare-and-swap was not rejected",
+        matches!(rejected, ApplyOutcome::Rejected) && !store.race_undo_once,
+        "the stale compare-and-swap did not reject after the verified undo race",
     );
     check(
         read_private_file(&paths.config).expect("read after the stale apply") == APPLIED,
         "the rejected compare-and-swap changed the document",
     );
-    let staged = staged_receipt_files(&paths);
+    let staged = staged_receipt_files(paths);
     check(
         staged.len() == 2
             && staged[0] == paths.receipt(receipt.id)
@@ -1081,7 +1131,7 @@ fn run_trial(paths: TrialPaths) -> Value {
             "the restore lost an unrelated member",
         );
     }
-    assert_private_roots(&paths);
+    assert_private_roots(paths);
     for receipt_file in [&receipt, &rejected_receipt] {
         assert_receipt_is_field_only(&paths.receipt(receipt_file.id), receipt_file);
     }
@@ -1120,6 +1170,7 @@ fn run_trial(paths: TrialPaths) -> Value {
         "noop_wrote_nothing",
         "staged_before_replace",
         "stale_rejection_preserved_bytes",
+        "stale_undo_token_change_verified",
         "rejected_receipt_field_mismatch_refused",
         "restored_original_bytes",
         "opaque_placeholder_preserved",
@@ -1146,7 +1197,7 @@ fn run_trial(paths: TrialPaths) -> Value {
         ],
         "boundary": observed_boundary,
         "checks": checks,
-        "receipts": receipt_count(&paths),
+        "receipts": receipt_count(paths),
         "config_bytes": final_bytes.len(),
     })
 }
@@ -1172,6 +1223,68 @@ fn d_disk_round_trip() {
     };
     let report = run_trial(paths);
     println!("{RESULT_MARKER}{report}");
+}
+
+#[test]
+fn read_gate_does_not_run_its_continuation_without_os_denial() {
+    for (scratch_read, control_open) in [
+        (Ok(()), Ok(())),
+        (Ok(()), Err(std::io::Error::from_raw_os_error(libc::ENOENT))),
+        (
+            Ok(()),
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        ),
+        (
+            Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+            Err(std::io::Error::from_raw_os_error(libc::EPERM)),
+        ),
+    ] {
+        let proceeded = std::cell::Cell::new(false);
+        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            after_read_gate(|| scratch_read, || control_open, |_| proceeded.set(true));
+        }));
+        assert!(rejected.is_err());
+        assert!(!proceeded.get());
+    }
+    for errno in [libc::EACCES, libc::EPERM] {
+        assert_eq!(
+            after_read_gate(
+                || Ok(()),
+                || Err(std::io::Error::from_raw_os_error(errno)),
+                |_| 7
+            ),
+            7
+        );
+    }
+}
+
+#[test]
+fn stale_trial_requires_the_exact_reread_token_and_successful_setup() {
+    let before = Target {
+        binding: fixed_binding(),
+        bytes: APPLIED.to_vec(),
+        undo: UndoState::committed(TransactionId(1), Some(TransactionId(1))),
+    };
+    let mut raced = before.clone();
+    raced.undo.last_commit = Some(TransactionId(4));
+    assert!(verify_undo_race(&before, Ok((raced.clone(), 4))) == raced);
+
+    let mut moved_pointer = raced.clone();
+    moved_pointer.undo.live_receipt = None;
+    let mut changed_document = raced.clone();
+    changed_document.bytes = SEED.to_vec();
+    let mut changed_binding = raced.clone();
+    changed_binding.binding.incarnation += 1;
+    for observation in [
+        Err(storage_error()), // Includes a failed sync after a visible rename.
+        Ok((before.clone(), 4)),
+        Ok((raced, 3)),
+        Ok((moved_pointer, 4)),
+        Ok((changed_document, 4)),
+        Ok((changed_binding, 4)),
+    ] {
+        assert!(std::panic::catch_unwind(|| verify_undo_race(&before, observation)).is_err());
+    }
 }
 
 #[test]

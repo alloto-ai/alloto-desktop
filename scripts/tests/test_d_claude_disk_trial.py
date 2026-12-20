@@ -397,6 +397,7 @@ class MarkerTests(unittest.TestCase):
             lambda marker: marker["boundary"].update(external="denied"),
             lambda marker: marker["boundary"].update(extra="denied"),
             lambda marker: marker["checks"].pop("rejected_receipt_field_mismatch_refused"),
+            lambda marker: marker["checks"].pop("stale_undo_token_change_verified"),
             lambda marker: marker["checks"].update(private_permissions_preserved=False),
             lambda marker: marker["checks"].update(extra=True),
             lambda marker: marker.update(receipts=1),
@@ -428,42 +429,59 @@ class MarkerTests(unittest.TestCase):
 
 class ReadProfileTests(unittest.TestCase):
     def profile(self):
+        base = Path("/private/var/tmp/alloto-d-claude-abc")
+        scratch = base / "scratch"
         return disk.build_disk_profile(
-            scratch=Path("/private/var/tmp/alloto-d-claude-abc"),
-            config_library=Path(
-                "/private/var/tmp/alloto-d-claude-abc/home/.config/Claude-3p/configLibrary"
-            ),
-            backup_root=Path(
-                "/private/var/tmp/alloto-d-claude-abc/home/.alloto/backups/Claude-3p/configLibrary"
-            ),
-            synthetic_host_home=Path(
-                "/private/var/tmp/alloto-d-claude-abc/synthetic-host-home"
-            ),
-            read_control=Path(
-                "/private/var/tmp/alloto-d-claude-abc/read-control"
-            ),
+            scratch=scratch,
+            config_library=scratch / "home/.config/Claude-3p/configLibrary",
+            backup_root=scratch / "home/.alloto/backups/Claude-3p/configLibrary",
+            synthetic_host_home=scratch / "synthetic-host-home",
+            read_control=base / "read-control/canary",
             home_read_deny_dirs=[
-                Path("/private/var/tmp/alloto-d-claude-abc/home/.ssh"),
-                Path("/private/var/tmp/alloto-d-claude-abc/home/.claude"),
+                scratch / "home/.ssh",
+                scratch / "home/.claude",
             ],
             loopback_port=8080,
         )
 
-    def test_read_allowlist_is_separately_scoped_and_denies_the_controls(self):
+    def test_read_allowlist_has_only_scratch_and_exact_runtime_files(self):
         profile = self.profile()
         self.assertIn("(deny file-read*)", profile)
-        self.assertIn('(subpath "/private/var/tmp/alloto-d-claude-abc")', profile)
-        self.assertIn('(subpath "/System")', profile)
-        self.assertIn('(subpath "/usr/lib")', profile)
-        self.assertIn('(literal "/dev/null")', profile)
-        self.assertIn('(literal "/dev/urandom")', profile)
+        reads = profile.split("(allow file-read*\n", 1)[1].split("\n)", 1)[0]
+        self.assertEqual(set(reads.splitlines()), {
+            '  (subpath "/private/var/tmp/alloto-d-claude-abc/scratch")',
+            '  (literal "/usr/lib/dyld")',
+            '  (literal "/usr/lib/libSystem.B.dylib")',
+            '  (literal "/usr/lib/libiconv.2.dylib")',
+        })
         self.assertIn("(deny file-read*\n", profile)
         denied = profile.split("(deny file-read*\n", 1)[1].split("\n)", 1)[0]
         self.assertIn("synthetic-host-home", denied)
-        self.assertIn("read-control", denied)
+        self.assertNotIn("read-control", profile)
         self.assertIn("home/.ssh", denied)
         self.assertIn("home/.claude", denied)
         self.assertNotIn("/Users", profile)
+        metadata = profile.split("(allow file-read-metadata\n", 1)[1].split("\n)", 1)[0]
+        self.assertEqual(set(metadata.splitlines()), {
+            '  (literal "/")',
+            '  (literal "/private")',
+            '  (literal "/private/var")',
+            '  (literal "/private/var/tmp")',
+            '  (literal "/private/var/tmp/alloto-d-claude-abc")',
+        })
+
+    def test_profile_refuses_a_read_control_inside_scratch(self):
+        scratch = Path("/private/var/tmp/alloto-d-claude-abc/scratch")
+        with self.assertRaises(disk.GuardFailed):
+            disk.build_disk_profile(
+                scratch=scratch,
+                config_library=scratch / "config",
+                backup_root=scratch / "backup",
+                synthetic_host_home=scratch / "host",
+                read_control=scratch / "read-control/canary",
+                home_read_deny_dirs=[],
+                loopback_port=8080,
+            )
 
     def test_writes_are_only_the_two_manifest_roots(self):
         profile = self.profile()
@@ -471,11 +489,11 @@ class ReadProfileTests(unittest.TestCase):
         writes = profile.split("(allow file-write*", 1)[1]
         writes = writes.split("\n)", 1)[0]
         self.assertIn(
-            "/private/var/tmp/alloto-d-claude-abc/home/.config/Claude-3p/configLibrary",
+            "/private/var/tmp/alloto-d-claude-abc/scratch/home/.config/Claude-3p/configLibrary",
             writes,
         )
         self.assertIn(
-            "/private/var/tmp/alloto-d-claude-abc/home/.alloto/backups/Claude-3p/configLibrary",
+            "/private/var/tmp/alloto-d-claude-abc/scratch/home/.alloto/backups/Claude-3p/configLibrary",
             writes,
         )
         self.assertNotIn("synthetic-host-home", writes)
@@ -490,12 +508,14 @@ class ReadProfileTests(unittest.TestCase):
 
     def test_profile_is_deterministic_and_quotes_paths(self):
         self.assertEqual(self.profile(), self.profile())
+        base = Path('/private/var/tmp/alloto-d-claude-quo"te')
+        scratch = base / "scratch"
         quoted = disk.build_disk_profile(
-            scratch=Path('/private/var/tmp/alloto-d-claude-quo"te'),
-            config_library=Path('/private/var/tmp/alloto-d-claude-quo"te/config'),
-            backup_root=Path('/private/var/tmp/alloto-d-claude-quo"te/backup'),
-            synthetic_host_home=Path("/private/var/tmp/alloto-d-claude-host"),
-            read_control=Path("/private/var/tmp/alloto-d-claude-ctl"),
+            scratch=scratch,
+            config_library=scratch / "config",
+            backup_root=scratch / "backup",
+            synthetic_host_home=scratch / "synthetic-host-home",
+            read_control=base / "read-control/canary",
             home_read_deny_dirs=[],
             loopback_port=8081,
         )
@@ -656,6 +676,7 @@ class TrialStateVerifierTests(unittest.TestCase):
         self.backup_root.mkdir(parents=True)
         self.read_control.parent.mkdir(parents=True)
         self.paths = {
+            "base": self.base,
             "config_file": self.config_library / "inferenceModels.json",
             "config_library": self.config_library,
             "backup_root": self.backup_root,
@@ -873,15 +894,11 @@ class SyntheticTreeTests(unittest.TestCase):
         paths = disk._prepare_tree(manifest)
         try:
             self.assertEqual(paths["base"].parent, Path("/private/var/tmp"))
+            self.assertFalse(paths["read_control"].is_relative_to(paths["scratch"]))
+            self.assertEqual(disk.verify_live_read_control(paths), disk.READ_CONTROL_BYTES)
             self.assertEqual(list(paths["config_library"].iterdir()), [])
             self.assertEqual(list(paths["backup_root"].iterdir()), [])
             self.assertEqual(list(paths["sealed_dir"].iterdir()), [])
-            self.assertEqual(
-                disk._read_private(
-                    paths["read_control"], max_bytes=disk.MAX_TRIAL_FILE_BYTES
-                ),
-                disk.READ_CONTROL_BYTES,
-            )
             self.assertEqual(
                 stat.S_IMODE(paths["read_control"].stat().st_mode), 0o600
             )
@@ -892,6 +909,21 @@ class SyntheticTreeTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(paths["home"].stat().st_mode), 0o700)
         finally:
             shutil.rmtree(paths["base"], ignore_errors=True)
+
+    def test_unsandboxed_control_must_be_live_private_and_exact(self):
+        paths = disk._prepare_tree(disk.load_manifest())
+        self.addCleanup(shutil.rmtree, paths["base"], ignore_errors=True)
+        control = paths["read_control"]
+        control.chmod(0o644)
+        with self.assertRaises(disk.GuardFailed):
+            disk.verify_live_read_control(paths)
+        control.chmod(0o600)
+        control.write_bytes(b"wrong synthetic bytes\n")
+        with self.assertRaises(disk.GuardFailed):
+            disk.verify_live_read_control(paths)
+        control.unlink()
+        with self.assertRaises(FileNotFoundError):
+            disk.verify_live_read_control(paths)
 
 
 class WorkflowTests(unittest.TestCase):

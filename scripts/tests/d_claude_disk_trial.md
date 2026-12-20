@@ -37,25 +37,28 @@ argument cannot replace any of them.
    sealed copy is re-read and re-hashed immediately before launch. The sealed
    path is what runs.
 4. The one fixed compiled libtest workload runs under a separately scoped
-   `sandbox-exec` profile. Unlike the permissive #50 profile, this profile has a
-   **read allowlist**: only the harness-created scratch, the fixed trusted
-   system runtime paths (`/System`, `/usr/lib`, the dyld cache, `/dev/null`,
-   `/dev/urandom`, temp ancestors as metadata only) and the sealed executable
-   are readable. A separate live synthetic read control, the synthetic host
-   home and the fixed sensitive synthetic home directories are explicitly
-   read-denied. Writes are allowed only in the manifest-pinned synthetic
-   `Claude-3p/configLibrary` and backup roots. External network is denied; only
-   the harness's live loopback control is allowed. No real host user path is
-   named by the profile or the workload.
+    `sandbox-exec` profile. Unlike the permissive #50 profile, this profile has a
+    **read allowlist**: the harness-created `scratch/` subtree (including the
+    sealed executable), its ancestors as metadata only, and exactly three
+    runtime file paths: `/usr/lib/dyld`, `/usr/lib/libSystem.B.dylib`, and
+    `/usr/lib/libiconv.2.dylib`. No system directory or cache tree is allowed.
+    The synthetic host home and sensitive synthetic home directories remain
+    explicitly read-denied. The live `read-control/canary` is a sibling of
+    `scratch/`, has no special deny, and relies on the default read denial.
+    The unsandboxed harness opens it just before launch and verifies its exact
+    bytes, owner, mode and single-link identity. Writes are allowed only in the
+    manifest-pinned synthetic `Claude-3p/configLibrary` and backup roots.
+    External network is denied; only the harness's live loopback control is
+    allowed. No real host user path is named by the profile or the workload.
 5. The workload derives its root only from the harness-created working
    directory. It refuses unless that directory is the fixed private synthetic
    tree, and it verifies the fixed environment strings match those derived
-   paths rather than using them as path sources. Before its first write it
-   performs a non-writing confinement observation: reading its own scratch must
-   be allowed, and reading the separate live read control must fail with an
-   explicit `EACCES`/`EPERM`. A timeout, refusal or allowed read is not
-   accepted. There is no fallback to the permissive profile; if the observation
-   does not prove the strict confinement, the workload stops before writing.
+    paths rather than using them as path sources. Before any create attempt or
+    connection the workload must observe an allowed scratch read and an actual
+    `EACCES`/`EPERM` from a read-only `open` of the live control. An allowed
+    open, missing file, or local validation failure is not a denial. If the
+    runtime cannot load or this gate fails, the workload never reaches its
+    create or connection probes; there is no broader fallback.
 
 ## What the workload proves
 
@@ -71,8 +74,11 @@ performs:
    replace the document or remove the earlier receipt;
 3. an equivalent-catalog no-op that must not stage, write or allocate an id;
 4. a stale compare-and-swap (a simulated concurrent commit moves the undo
-   token) that must be rejected without moving a document byte and keep its
-   staged receipt. A restore through that receipt is refused by the existing
+    token) that must be rejected without moving a document byte and keep its
+    staged receipt. To count, setup and its required syncs must succeed, and the
+    reread target must have changed only the undo commit token from `1` to `4`,
+    with live receipt `1` and sequence `4`. A restore through the rejected
+    receipt is refused by the existing
    `StaleField` mismatch path because the document no longer equals the receipt's
    written field. The evidence does **not** claim the separate live-pointer
    check, which this path does not reach;
@@ -130,19 +136,28 @@ exact GitHub-hosted main context.
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d_claude_disk_trial.py' -v
 python3 -B scripts/tests/d_claude_disk_trial.py --check-manifest
-cargo test --locked -p alloto-core --lib
-cargo test --locked -p alloto-core --lib --features d-disk-trial \
-  claude_desktop::transition::disk_trial
+cargo test --offline --locked -p alloto-core --lib claude_desktop::
+cargo test --offline --locked -p alloto-core --lib --features d-disk-trial \
+  claude_desktop::transition::disk_trial -- --skip d_disk_round_trip
+actionlint .github/workflows/d-claude-disk-trial.yml
 ```
 
-These commands never run the sandbox, never install or execute the toolchain,
-never build the hosted workload and never create a real profile. Ordinary
-`cargo test` does not compile the disk entry point because it is behind the
-private nondefault `d-disk-trial` test feature. With the feature, the disk test
-prints `status: skipped-local` unless the exact harness-created working
-directory is present, so it changes no file. The deterministic fixture-byte
-test does run: it pins the fixed seed/applied bytes and the existing `StaleField`
-mismatch classification to the reviewed pure editor.
+These commands never run the sandbox, never install the hosted toolchain,
+never build the sealed hosted artifact and never create a real profile. The
+default feature set does not compile the disk entry point. The feature-enabled
+command compiles it but excludes its execution; only the pure fixture-byte,
+read-gate and stale-race checks run.
 
 **This does not authorise D write-suite execution.** No write suite, candidate,
 native writer or real Claude desktop profile is reachable from this harness.
+
+### Local re-review record (#56, base `fa6cd7b`)
+
+- `test_d_claude_disk_trial.py`: 47 passed; `test_d_claude_isolation.py`: 53 passed;
+  `test_d1_toolchain_preflight.py`: 25 passed (existing Python tar extraction
+  deprecation warning).
+- The two Rust commands above: 41 and 3 passed respectively; the real-disk entry
+  point was not run. Manifest check, `rustfmt --check` on the changed Rust file,
+  and `actionlint 1.7.12` on the dormant workflow succeeded.
+- No sandbox or hosted run: the exact runtime allowlist's compatibility with the
+  hosted image and the live OS open denial remain unverified.
