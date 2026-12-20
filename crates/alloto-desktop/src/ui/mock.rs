@@ -366,11 +366,20 @@ impl CoreApi for FakeCore {
 
     fn sync_models(&mut self) -> Result<Option<String>, Issue> {
         self.stats.borrow_mut().sync_calls += 1;
+        if self.scenario == Scenario::NoNetwork {
+            // The fixed offline scenario has no service to answer it, so the
+            // preview must fail the request rather than invent a sync time.
+            return Err(Issue::new(ErrorCode::Network).with_detail("simulated offline scenario"));
+        }
         Ok(Some("2026-12-19 10:20".to_owned()))
     }
 
     fn check_update(&mut self) -> Result<Option<String>, Issue> {
         self.stats.borrow_mut().update_calls += 1;
+        if self.scenario == Scenario::NoNetwork {
+            // Offline is a failed check, never "up to date".
+            return Err(Issue::new(ErrorCode::Network).with_detail("simulated offline scenario"));
+        }
         Ok(None)
     }
 
@@ -435,12 +444,10 @@ impl CoreApi for FakeCore {
 /// Build a session already positioned on a screen for the preview example.
 pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSetting) -> UiSession {
     let core = FakeCore::new(scenario);
-    let mut session = UiSession::new(Box::new(core), detect_system_language())
-        // The preview is the explicit demo, so its switches use an in-memory
-        // synthetic store. The ordinary launch never does.
-        .with_preferences(std::sync::Arc::new(
-            super::preferences::SyntheticPreferences::default(),
-        ));
+    // No preferences store is attached: an in-memory synthetic value would
+    // look saved and survive only until the process exits. The preview keeps
+    // both switches off and disabled, exactly like the unwired launch.
+    let mut session = UiSession::new(Box::new(core), detect_system_language());
     session.set_language_setting(setting);
     session.mark_preview(scenario == Scenario::NoNetwork);
 

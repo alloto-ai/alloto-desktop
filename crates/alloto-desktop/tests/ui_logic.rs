@@ -1132,15 +1132,38 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             .is_some_and(|notice| notice.contains("偏好没有保存"))
     );
 
-    // A failed load leaves both switches off instead of guessing.
+    // A failed load leaves both switches off and blocks saves, so the values
+    // still on disk cannot be replaced by the blank defaults this run saw.
     let unreadable = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
         sync_new_models: true,
         auto_update: true,
     }));
     unreadable.fail_next_load();
-    let unread = make_session(unreadable);
+    let mut unread = make_session(unreadable.clone());
+    assert!(
+        !unread.sync_toggle_available(),
+        "a failed read disables the switch"
+    );
+    assert!(!unread.auto_update_toggle_available());
     assert!(!unread.sync_new_models_on());
     assert!(!unread.auto_update_on());
+    unread.toggle_sync_new_models();
+    unread.toggle_auto_update();
+    assert_eq!(
+        unreadable.calls(),
+        vec!["load"],
+        "a failed read must not be followed by a save"
+    );
+    assert_eq!(
+        unreadable.current(),
+        SettingsPreferences {
+            sync_new_models: true,
+            auto_update: true,
+        },
+        "the values still stored on disk must be untouched"
+    );
+    assert!(!unread.state.settings.sync_new_models);
+    assert!(!unread.state.settings.auto_update);
 
     // Without a store a switch cannot be enabled at all, even though the core
     // could perform the underlying action.
@@ -1158,6 +1181,52 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             .as_deref()
             .is_some_and(|notice| notice.contains("不能保存设置偏好"))
     );
+}
+
+#[test]
+fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
+    let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let core = FakeCore::with_stats(Scenario::NoNetwork, stats.clone());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.mark_preview(true);
+    session.set_screen(Screen::Settings);
+
+    // The offline scenario has no service, so a sync is a real failure and no
+    // synchronization time is invented.
+    session.sync_models_now();
+    assert_eq!(stats.borrow().sync_calls, 1);
+    assert!(session.state.settings.last_sync.is_none());
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("同步失败"))
+    );
+
+    // An offline update check is a network failure, never "up to date".
+    session.check_for_updates();
+    assert_eq!(stats.borrow().update_calls, 1);
+    assert!(matches!(
+        session.state.settings.update,
+        UpdateState::Failed(ref issue) if issue.code == ErrorCode::Network
+    ));
+    assert_ne!(session.state.settings.update, UpdateState::UpToDate);
+}
+
+#[test]
+fn preview_switches_are_disabled_so_synthetic_values_never_look_saved() {
+    let mut session = preview_session(Scenario::Full, Screen::Settings, LanguageSetting::Chinese);
+    assert!(!session.sync_toggle_available());
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.sync_new_models_on());
+    assert!(!session.auto_update_on());
+
+    session.toggle_sync_new_models();
+    session.toggle_auto_update();
+    assert!(!session.state.settings.sync_new_models);
+    assert!(!session.state.settings.auto_update);
 }
 
 #[test]

@@ -190,6 +190,10 @@ pub struct UiSession {
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
     preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
+    /// True only after a durable read succeeded. A failed read keeps the store
+    /// attached but leaves every switch non-interactive, so a blank default can
+    /// never be written over the values that are still on disk.
+    preferences_loaded: bool,
     core: Box<dyn CoreApi>,
 }
 
@@ -223,6 +227,7 @@ impl UiSession {
             manual: None,
             key_entry: None,
             preferences: None,
+            preferences_loaded: false,
             core,
         }
     }
@@ -238,17 +243,20 @@ impl UiSession {
     ///
     /// Without a store the two settings switches stay off and disabled: an
     /// in-memory value must never look like a saved preference. A load failure
-    /// also leaves both switches off, because an unknown stored value cannot be
-    /// shown as enabled.
+    /// also leaves both switches off and non-interactive, because an unknown
+    /// stored value cannot be shown as enabled and must never be overwritten by
+    /// a blank default.
     pub fn with_preferences(mut self, api: std::sync::Arc<dyn PreferenceApi>) -> Self {
         match api.load() {
             Ok(saved) => {
                 self.state.settings.sync_new_models = saved.sync_new_models;
                 self.state.settings.auto_update = saved.auto_update;
+                self.preferences_loaded = true;
             }
             Err(_) => {
-                // An unreadable store cannot be shown as enabled; keep both off
-                // and say the saved preference was not read.
+                // An unreadable store cannot be shown as enabled; keep both off.
+                // The store stays attached but unloaded, so no save is allowed
+                // until a later read succeeds.
                 self.state.settings.notice =
                     Some(self.copy().settings_preferences_failed().to_owned());
             }
@@ -892,14 +900,17 @@ impl UiSession {
         }
     }
 
-    /// Whether the automatic-sync switch can be changed and persisted.
+    /// Whether the automatic-sync switch can be changed and persisted. A store
+    /// whose saved values could not be read does not qualify: saving over it
+    /// would replace values this run never saw.
     pub fn sync_toggle_available(&self) -> bool {
-        self.capabilities().sync_models && self.preferences.is_some()
+        self.capabilities().sync_models && self.preferences_loaded
     }
 
-    /// Whether the automatic-update switch can be changed and persisted.
+    /// Whether the automatic-update switch can be changed and persisted. A
+    /// store whose saved values could not be read does not qualify.
     pub fn auto_update_toggle_available(&self) -> bool {
-        self.capabilities().check_updates && self.preferences.is_some()
+        self.capabilities().check_updates && self.preferences_loaded
     }
 
     pub fn preferences_available(&self) -> bool {
@@ -960,6 +971,11 @@ impl UiSession {
     /// Persist the exact two-switch state. A failed write leaves both switches
     /// at their previous values and says so.
     fn save_preferences(&mut self, preferences: SettingsPreferences) -> bool {
+        if !self.preferences_loaded {
+            self.state.settings.notice =
+                Some(self.copy().settings_preferences_unavailable().to_owned());
+            return false;
+        }
         let Some(api) = self.preferences.as_ref() else {
             self.state.settings.notice =
                 Some(self.copy().settings_preferences_unavailable().to_owned());
