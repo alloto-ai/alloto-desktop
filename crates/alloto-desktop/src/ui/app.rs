@@ -2131,7 +2131,10 @@ impl AllotoApp {
             theme.accent_text,
             theme,
             cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.session.set_screen(Screen::Key);
+                // Asking to change the key withdraws the old pair immediately.
+                // Cancelling or leaving the key screen must not make the old
+                // values copyable again.
+                this.session.change_key();
                 cx.notify();
             }),
         );

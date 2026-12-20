@@ -19,10 +19,53 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
+use ui::contract::{ApiKey, Catalog, CoreApi, Issue, Report, Selection, Target};
 use ui::copy::{Language, LanguageSetting};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
-use ui::model::{KeyState, Screen, UiSession};
-use ui::{AllotoApp, ErrorCode};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
+use ui::{AllotoApp, Capabilities, ErrorCode};
+
+/// A test core with a service address. It delegates the rest to the fixed
+/// preview fixture; ordinary launches never use it.
+struct ServiceCore {
+    inner: FakeCore,
+    base_url: &'static str,
+}
+
+impl ServiceCore {
+    fn new(base_url: &'static str) -> Self {
+        Self {
+            inner: FakeCore::new(Scenario::Full),
+            base_url,
+        }
+    }
+}
+
+impl CoreApi for ServiceCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn manual_base_url(&self) -> Option<String> {
+        Some(self.base_url.to_owned())
+    }
+}
 
 fn keystrokes(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, keys: &str) {
     let handle: gpui::AnyWindowHandle = (*window).into();
@@ -217,6 +260,80 @@ async fn network_error_renders_chinese_guidance(cx: &mut TestAppContext) {
             assert!(snapshot.iter().any(|line| line == "离线演示场景"));
             assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
             assert!(!snapshot.iter().any(|line| line.contains("Retry")));
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
+    cx: &mut TestAppContext,
+) {
+    let mut session = UiSession::new(
+        Box::new(ServiceCore::new("http://127.0.0.1:9443/v1")),
+        Language::Chinese,
+    );
+    session.set_test_key_input("sk-harness-key");
+    session.submit_key().expect("the service core validates");
+    session.set_screen(Screen::Steps);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    let activate = |cx: &mut TestAppContext, id| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    // The real button handler writes through the platform seam, which the GPUI
+    // test app backs with an in-memory clipboard.
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:9443/v1")
+    );
+
+    // Change Key withdraws the pair before any replacement is validated.
+    activate(cx, "nav-settings");
+    activate(cx, "btn-change-key");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(!app.session().has_key());
+            assert!(app.session().state.key_input.is_empty());
+            assert_eq!(
+                app.session().manual_config(),
+                Err(ManualCopyUnavailable::NoKey)
+            );
+        })
+        .expect("window update/read");
+
+    // Leaving the key screen without validating is the cancel path. The old
+    // button is gone, and pressing its stale handle writes nothing.
+    activate(cx, "nav-steps");
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:9443/v1"),
+        "cancelling Change Key must not copy the withdrawn values again"
+    );
+    window
+        .read_with(cx, |app, _| {
+            for field in ManualField::ALL {
+                assert_eq!(
+                    app.session()
+                        .copy_manual_value(field, |_| panic!("withdrawn values must not write")),
+                    Err(ManualCopyUnavailable::NoKey)
+                );
+            }
         })
         .expect("window update/read");
 }
@@ -961,12 +1078,7 @@ async fn empty_selection_disables_configure_and_shows_next_step(cx: &mut TestApp
 // one shared result count.
 // ---------------------------------------------------------------------------
 
-fn resize(
-    cx: &TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-    width: f32,
-    height: f32,
-) {
+fn resize(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, width: f32, height: f32) {
     let handle: gpui::AnyWindowHandle = (*window).into();
     {
         let visual = gpui::VisualTestContext::from_window(handle, cx);
@@ -977,17 +1089,15 @@ fn resize(
 
 /// Let every page/row/checkbox animation finish before asserting layout.
 fn settle(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
-    cx.dispatcher.advance_clock(std::time::Duration::from_millis(600));
+    cx.dispatcher
+        .advance_clock(std::time::Duration::from_millis(600));
     next_frame(cx, window);
     draw(window, cx);
     draw(window, cx);
 }
 
 #[cfg(target_os = "macos")]
-fn viewport(
-    cx: &mut TestAppContext,
-    window: &WindowHandle<AllotoApp>,
-) -> gpui::Size<gpui::Pixels> {
+fn viewport(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> gpui::Size<gpui::Pixels> {
     let handle: gpui::AnyWindowHandle = (*window).into();
     cx.update_window(handle, |_, window, _| window.viewport_size())
         .expect("window open")
@@ -1077,10 +1187,7 @@ async fn ordinary_launch_draws_real_state_and_disables_unwired_actions(cx: &mut 
             assert!(app.session().state.status.outcomes.is_empty());
             assert!(app.session().state.status.backups.is_empty());
             assert!(app.session().state.settings.last_sync.is_none());
-            assert_eq!(
-                app.session().state.settings.update,
-                ui::UpdateState::Idle
-            );
+            assert_eq!(app.session().state.settings.update, ui::UpdateState::Idle);
             assert!(
                 !app.is_focus_mounted("btn-demo-token"),
                 "the demo token action must not exist on the ordinary launch"
@@ -1136,8 +1243,16 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
             assert!(!app.is_focus_mounted("toggle-sync-models"));
             assert!(!app.is_focus_mounted("toggle-auto-update"));
             let snapshot = app.session().text_snapshot();
-            assert!(snapshot.iter().any(|line| line.contains("还没有接通模型同步")));
-            assert!(snapshot.iter().any(|line| line.contains("还没有接通更新检查")));
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通模型同步"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line.contains("还没有接通更新检查"))
+            );
             let up_to_date = app
                 .session()
                 .copy()
@@ -1312,9 +1427,13 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
                 (11, 8, 0, 2, 1)
             );
             assert_eq!(
-                app.session().text_snapshot().iter().filter(|line| {
-                    line.as_str() == app.session().copy().results_summary(&stats)
-                }).count(),
+                app.session()
+                    .text_snapshot()
+                    .iter()
+                    .filter(|line| {
+                        line.as_str() == app.session().copy().results_summary(&stats)
+                    })
+                    .count(),
                 1,
                 "the rendered summary and the snapshot must be one string"
             );
@@ -1327,13 +1446,8 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
 /// and long step text must wrap instead of overflowing.
 #[cfg(target_os = "macos")]
 #[gpui::test]
-async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(
-    cx: &mut TestAppContext,
-) {
-    for appearance in [
-        gpui::WindowAppearance::Light,
-        gpui::WindowAppearance::Dark,
-    ] {
+async fn steps_scroll_end_shows_all_three_controls_and_wraps_long_text(cx: &mut TestAppContext) {
+    for appearance in [gpui::WindowAppearance::Light, gpui::WindowAppearance::Dark] {
         cx.update(|cx| cx.set_window_appearance(Some(appearance)));
         for setting in [LanguageSetting::Chinese, LanguageSetting::English] {
             for (width, height) in [(1080., 700.), (900., 480.), (760., 480.)] {

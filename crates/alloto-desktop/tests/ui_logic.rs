@@ -35,16 +35,18 @@ fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
 /// wired setup adapter. Ordinary and preview cores never return one.
 struct WiredCore {
     inner: FakeCore,
-    base_url: Option<String>,
+    base_url: Rc<RefCell<Option<String>>>,
     network: Rc<Cell<NetworkState>>,
+    fail_fetch: Rc<Cell<bool>>,
 }
 
 impl WiredCore {
     fn new(scenario: Scenario, base_url: Option<&str>) -> Self {
         Self {
             inner: FakeCore::new(scenario),
-            base_url: base_url.map(str::to_owned),
+            base_url: Rc::new(RefCell::new(base_url.map(str::to_owned))),
             network: Rc::new(Cell::new(NetworkState::Online)),
+            fail_fetch: Rc::new(Cell::new(false)),
         }
     }
 }
@@ -57,6 +59,11 @@ impl CoreApi for WiredCore {
     }
 
     fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+        if self.fail_fetch.replace(false) {
+            return Err(
+                Issue::new(ErrorCode::Network).with_detail("simulated revalidation failure")
+            );
+        }
         self.inner.fetch_models(key)
     }
 
@@ -73,7 +80,7 @@ impl CoreApi for WiredCore {
     }
 
     fn manual_base_url(&self) -> Option<String> {
-        self.base_url.clone()
+        self.base_url.borrow().clone()
     }
 }
 
@@ -937,6 +944,7 @@ fn screen_transitions_and_settings_language_work() {
 #[test]
 fn manual_copy_writes_only_the_current_wired_values() {
     let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let base_url = core.base_url.clone();
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     session.set_test_key_input("sk-emulator-key");
     session.submit_key().expect("wired core validates");
@@ -961,6 +969,17 @@ fn manual_copy_writes_only_the_current_wired_values() {
         ]
     );
     assert_eq!(clipboard.entries, copied);
+
+    // The address is bound to the validation that produced it. A core that
+    // changes its address afterwards cannot lend a new URL to the old key.
+    base_url.replace(Some("http://127.0.0.1:9555/v1".to_owned()));
+    let mut rebound = ClipboardStandIn::default();
+    let copied_url = session
+        .copy_manual_value(ManualField::BaseUrl, |value| rebound.write(value))
+        .expect("the validated address still copies");
+    assert_eq!(copied_url, "http://127.0.0.1:9443/v1");
+    assert_eq!(rebound.entries, vec!["http://127.0.0.1:9443/v1"]);
+
     let snapshot = session.text_snapshot();
     assert!(
         snapshot
@@ -1001,10 +1020,25 @@ fn demo_steps_never_expose_a_copyable_service_value() {
 #[test]
 fn switching_or_invalidating_a_key_drops_manual_values() {
     let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let fail_fetch = core.fail_fetch.clone();
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
     session.set_test_key_input("sk-emulator-key");
     session.submit_key().expect("wired core validates");
     assert!(session.manual_config().is_ok());
+
+    // Revalidating the same key still withdraws the prior pair first. A failed
+    // attempt must not leave the old key, address, or model copyable.
+    session.set_test_key_input("sk-emulator-key");
+    fail_fetch.set(true);
+    let issue = session
+        .submit_key()
+        .expect_err("the repeated validation fails");
+    assert_eq!(issue.code, ErrorCode::Network);
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoKey),
+        "a failed same-key validation must not keep the old pair"
+    );
 
     session.set_test_key_input("invalid");
     let issue = session
@@ -1040,25 +1074,59 @@ fn switching_or_invalidating_a_key_drops_manual_values() {
         Err(ManualCopyUnavailable::NoCatalog)
     );
 
+    // A later catalog cannot lend its replacement model to the validated key.
     session.set_test_catalog(Some(Catalog {
         models: vec![Model {
             id: "replacement-model".to_owned(),
             display_name: "Replacement".to_owned(),
         }],
     }));
-    let copied = session
-        .copy_manual_value(ManualField::Model, |value| clipboard.write(value))
-        .expect("the replacement model is current");
-    assert_eq!(copied, "replacement-model");
+    assert_eq!(
+        session.copy_manual_value(ManualField::Model, |value| clipboard.write(value)),
+        Err(ManualCopyUnavailable::NoCatalog)
+    );
     assert_eq!(
         clipboard.entries,
-        vec!["sk-other-key", "replacement-model"],
-        "only the current account's values were ever copied"
+        vec!["sk-other-key"],
+        "only values from the successful validation were ever copied"
     );
 }
 
 #[test]
-fn offline_and_unwired_connections_cannot_copy_stale_values() {
+fn change_key_withdraws_copyable_values_even_when_cancelled() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core validates");
+    assert!(session.manual_config().is_ok());
+
+    session.change_key();
+    assert_eq!(session.state.screen, Screen::Key);
+    assert_eq!(session.state.key_state, KeyState::Missing);
+    assert!(session.state.key_input.is_empty());
+    assert!(!session.has_key());
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoKey),
+        "Change Key must withdraw the old pair before any replacement validates"
+    );
+
+    // Cancelling by leaving the key screen changes nothing: no old value comes
+    // back and nothing reaches the clipboard.
+    session.back_to_clients();
+    session.set_screen(Screen::Steps);
+    let mut clipboard = ClipboardStandIn::default();
+    for field in ManualField::ALL {
+        assert_eq!(
+            session.copy_manual_value(field, |value| clipboard.write(value)),
+            Err(ManualCopyUnavailable::NoKey)
+        );
+    }
+    assert!(clipboard.entries.is_empty());
+}
+
+#[test]
+fn offline_unknown_and_unwired_connections_cannot_copy_stale_values() {
     let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
     let network = core.network.clone();
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
@@ -1073,6 +1141,37 @@ fn offline_and_unwired_connections_cannot_copy_stale_values() {
         Err(ManualCopyUnavailable::Offline)
     );
     assert!(clipboard.entries.is_empty());
+
+    // Coming back online does not restore evidence withdrawn while offline.
+    network.set(NetworkState::Online);
+    session.refresh_status();
+    assert_eq!(
+        session.copy_manual_value(ManualField::Key, |value| clipboard.write(value)),
+        Err(ManualCopyUnavailable::Offline),
+        "an offline withdrawal stays withdrawn until the key is validated again"
+    );
+    assert!(clipboard.entries.is_empty());
+
+    // Unknown is not online proof either, and validating while unknown cannot
+    // become copyable just because a later report says online.
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    core.network.set(NetworkState::Unknown);
+    let network = core.network.clone();
+    let mut unknown = UiSession::new(Box::new(core), Language::Chinese);
+    unknown.set_test_key_input("sk-emulator-key");
+    unknown.submit_key().expect("the fetch itself succeeds");
+    assert_eq!(
+        unknown.manual_config(),
+        Err(ManualCopyUnavailable::Offline),
+        "a successful fetch with an unknown network is not online proof"
+    );
+    network.set(NetworkState::Online);
+    unknown.refresh_status();
+    assert_eq!(
+        unknown.manual_config(),
+        Err(ManualCopyUnavailable::Offline),
+        "going online later must not restore the unknown-network validation"
+    );
 
     let (unwired, _) = session_with_key(Scenario::Full);
     assert_eq!(

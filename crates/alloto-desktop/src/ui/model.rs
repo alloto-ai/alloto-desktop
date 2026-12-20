@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope,
-    Selection, Target,
+    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, NetworkState, Report,
+    Scope, Selection, Target,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 
@@ -125,6 +125,21 @@ impl ManualConfig {
     }
 }
 
+/// The values and online proof captured by one successful key validation.
+///
+/// A catalog is bound to the key that produced it, and manual setup may only
+/// copy all three values together. Keeping the exact validation result here
+/// means a later status refresh, catalog sync, or core change cannot mix a new
+/// address or model with an old key. Losing online proof is permanent for this
+/// evidence: the user must validate again instead of restoring a stale pair.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ManualEvidence {
+    base_url: Option<String>,
+    key: String,
+    model: Option<String>,
+    online: bool,
+}
+
 /// Why the manual setup screen cannot offer real values to copy. Every reason
 /// has its own explanation in [`Copy::manual_copy_unavailable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,6 +182,7 @@ pub struct UiState {
 pub struct UiSession {
     pub state: UiState,
     key: Option<ApiKey>,
+    manual: Option<ManualEvidence>,
     core: Box<dyn CoreApi>,
 }
 
@@ -197,6 +213,7 @@ impl UiSession {
         Self {
             state,
             key: None,
+            manual: None,
             core,
         }
     }
@@ -242,10 +259,27 @@ impl UiSession {
     }
 
     /// Test-only seam for a catalog that changes after validation, such as a
-    /// model being withdrawn by a later sync.
+    /// model being withdrawn by a later sync. Copying is bound to the model
+    /// captured at validation, so a changed catalog stops qualifying instead
+    /// of lending its replacement model to the old key.
     #[cfg(test)]
     pub fn set_test_catalog(&mut self, catalog: Option<Catalog>) {
         self.state.catalog = catalog;
+    }
+
+    /// Withdraw every copyable value and return to key entry.
+    ///
+    /// The old key and catalog stop being evidence the moment the user asks to
+    /// change the key. Cancelling or navigating away does not restore them;
+    /// only a new successful validation does.
+    pub fn change_key(&mut self) {
+        self.key = None;
+        self.state.catalog = None;
+        self.manual = None;
+        self.state.key_input.clear();
+        self.state.key_state = KeyState::Missing;
+        self.state.screen = Screen::Key;
+        self.state.notice = None;
     }
 
     pub fn use_demo_token(&mut self) -> Result<(), Issue> {
@@ -300,17 +334,28 @@ impl UiSession {
         self.key.is_some()
     }
 
-    /// The real values manual-client setup may offer. The address must come
-    /// from a wired core, the key must have produced the current catalog, a
-    /// model must exist, and the latest report must not be offline. A demo
-    /// window never qualifies, even when its fake core has a catalog.
+    /// The real values manual-client setup may offer. All three values come
+    /// from one successful validation: the address the core exposed then, the
+    /// key that produced the catalog, and the model that catalog first named.
+    /// The current catalog must still contain that model, and the online proof
+    /// captured by that validation must still hold. A demo window never
+    /// qualifies, even when its fake core has a catalog.
     pub fn manual_config(&self) -> Result<ManualConfig, ManualCopyUnavailable> {
         if self.state.simulated {
             return Err(ManualCopyUnavailable::DemoData);
         }
+        let Some(evidence) = self.manual.as_ref() else {
+            return Err(ManualCopyUnavailable::NoKey);
+        };
         let Some(key) = self.key.as_ref() else {
             return Err(ManualCopyUnavailable::NoKey);
         };
+        if evidence.key != key.expose() {
+            return Err(ManualCopyUnavailable::NoKey);
+        }
+        if !evidence.online || self.state.status.network != NetworkState::Online {
+            return Err(ManualCopyUnavailable::Offline);
+        }
         let Some(model) = self
             .state
             .catalog
@@ -319,18 +364,18 @@ impl UiSession {
         else {
             return Err(ManualCopyUnavailable::NoCatalog);
         };
-        if self.state.status.network == super::contract::NetworkState::Offline {
-            return Err(ManualCopyUnavailable::Offline);
+        if evidence.model.as_deref() != Some(model) {
+            return Err(ManualCopyUnavailable::NoCatalog);
         }
-        let Some(base_url) = self
-            .core
-            .manual_base_url()
+        let Some(base_url) = evidence
+            .base_url
+            .as_ref()
             .filter(|url| !url.trim().is_empty())
         else {
             return Err(ManualCopyUnavailable::NotWired);
         };
         Ok(ManualConfig {
-            base_url,
+            base_url: base_url.clone(),
             key: key.expose().to_owned(),
             model: model.to_owned(),
         })
@@ -364,17 +409,27 @@ impl UiSession {
         }
 
         let candidate = ApiKey::new(trimmed);
-        // A different key invalidates the old key and its catalog immediately.
-        // If validation fails, the manual steps must not keep showing the
-        // previous account's values.
-        if self.key.as_ref().is_none_or(|key| key != &candidate) {
-            self.key = None;
-            self.state.catalog = None;
-        }
+        // Every validation attempt withdraws the old pair before asking the
+        // core, including a repeated attempt with the same key. If validation
+        // fails, the manual steps must not keep showing the previous account's
+        // values.
+        self.key = None;
+        self.state.catalog = None;
+        self.manual = None;
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
             Ok(catalog) => {
+                let evidence = ManualEvidence {
+                    base_url: self
+                        .core
+                        .manual_base_url()
+                        .filter(|url| !url.trim().is_empty()),
+                    key: candidate.expose().to_owned(),
+                    model: catalog.first_model_id().map(str::to_owned),
+                    online: self.state.status.network == NetworkState::Online,
+                };
                 self.state.catalog = Some(catalog);
+                self.manual = Some(evidence);
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
                 self.key = Some(candidate);
@@ -387,6 +442,17 @@ impl UiSession {
                 self.state.key_state = KeyState::Invalid(issue.clone());
                 Err(issue)
             }
+        }
+    }
+
+    /// A non-online report permanently withdraws this validation's copyable
+    /// evidence. A later online report cannot restore it: copying requires a
+    /// fresh successful validation.
+    fn observe_network(&mut self, network: NetworkState) {
+        if network != NetworkState::Online
+            && let Some(evidence) = self.manual.as_mut()
+        {
+            evidence.online = false;
         }
     }
 
@@ -522,6 +588,7 @@ impl UiSession {
         let mut report = self.core.configure(key, catalog, &targets);
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
+        self.observe_network(report.network);
         self.state.results = Some(report);
         self.state.screen = Screen::Results;
         self.state.notice = None;
@@ -545,6 +612,7 @@ impl UiSession {
         };
         let mut report = self.core.configure(key, catalog, &[target]);
         report.dedupe_outcomes();
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
@@ -571,6 +639,7 @@ impl UiSession {
             return;
         }
         let report = self.core.undo(Selection::new([target.clone()]));
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         let undone = report
             .outcome_for(&target)
@@ -608,6 +677,7 @@ impl UiSession {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
@@ -622,7 +692,9 @@ impl UiSession {
 
     pub fn refresh_status(&mut self) {
         let previous = self.state.selected.clone();
-        self.state.status = self.core.status();
+        let status = self.core.status();
+        self.observe_network(status.network);
+        self.state.status = status;
         let available: BTreeSet<Target> = self
             .state
             .status
