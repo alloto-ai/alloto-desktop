@@ -184,7 +184,7 @@ pub(crate) enum RestoreOutcome {
     /// The field was already absent. No write or prior restore is inferred.
     AlreadyAbsent,
     /// The restore may have landed. Its opaque handle can resolve either case.
-    Uncertain(RestoreRecovery),
+    Uncertain(Box<RestoreRecovery>),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -356,13 +356,13 @@ pub(crate) fn restore<S: TransactionStore + ?Sized>(
             match store.compare_and_swap(&target, restored.bytes, after) {
                 Commit::Committed => Ok(RestoreOutcome::Restored),
                 Commit::Rejected => Err(Error::new(ErrorCode::CommitRejected)),
-                Commit::Uncertain => {
-                    Ok(RestoreOutcome::Uncertain(RestoreRecovery(PendingChange {
+                Commit::Uncertain => Ok(RestoreOutcome::Uncertain(Box::new(RestoreRecovery(
+                    PendingChange {
                         receipt: receipt.clone(),
                         before: target.undo,
                         after,
-                    })))
-                }
+                    },
+                )))),
             }
         }
     }
