@@ -494,6 +494,16 @@ Coverage includes:
   and a generated-key envelope plus artifact signature that the verifier
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
   inert fixture signatures from the inert test seed;
+- a signed loopback trial (macOS, where the CLI's private-key operations are
+  supported): the CLI mints a temporary owner-only test key and signs the
+  synthetic artifact and catalog, two loopback TLS origins serve the fixed
+  `dl.alloto.ai` and GitHub fallback paths, and the production transport runs
+  through the test-only fixture root and a loopback DNS map. It proves the
+  manual check records the accepted manifest without requesting an artifact,
+  the record survives a reopened store, only the confirmed download fetches and
+  delivers the artifact to `VerifiedUpdate`, an exact replay is idempotent, and
+  current, stale, conflicting, missing, tampered, and offline results stay
+  distinct without lowering the accepted manifest or requesting a downgrade;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
   same-generation retry re-writing the record (proved with a read-only directory
   so a skipped write would fail the test), older generation rejected and never
