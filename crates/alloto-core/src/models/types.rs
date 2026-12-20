@@ -120,6 +120,14 @@ impl fmt::Debug for ApiKey {
 }
 
 /// One model from `GET /v1/models`.
+///
+/// The two public fields are deliberately unchanged: the pure Desktop profile
+/// editor builds `Model { id, name }` literals and must keep compiling against
+/// the same transport type. The gateway's optional transport metadata is
+/// retained on the [`Catalog`] instead, parallel to the models it describes.
+/// `name` keeps the preexisting generic display selection (`name`, then
+/// `display_name`); the exact `display_name` is tracked separately for the
+/// Claude Desktop label override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Model {
     pub id: String,
@@ -127,26 +135,87 @@ pub struct Model {
     pub name: Option<String>,
 }
 
+/// Optional transport-only metadata for one catalog row.
+///
+/// This is private to the crate: the pure profile editor keeps building
+/// two-field [`Model`] values, and the inference mapping reads the exact
+/// display name from here rather than from [`Model::name`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RowMetadata {
+    /// The raw gateway `behaves_as` annotation, if any.
+    pub(crate) behaves_as: Option<String>,
+    /// The exact gateway `display_name` field, if any. Unlike [`Model::name`],
+    /// this is never populated from the generic `name` field.
+    pub(crate) display_name: Option<String>,
+}
+
 /// The validated model list. Construction is private so a caller cannot
 /// fabricate a catalog for a different key or endpoint.
 #[derive(Clone)]
 pub struct Catalog {
     models: Vec<Model>,
+    /// Optional gateway metadata for each model, in the same order as `models`.
+    metadata: Vec<RowMetadata>,
     endpoint: Endpoint,
     binding: [u8; 32],
 }
 
 impl Catalog {
+    /// Build a catalog with no transport annotations. The pure profile editor
+    /// and its tests keep constructing catalogs this way.
     pub(crate) fn new(models: Vec<Model>, endpoint: Endpoint, key: &ApiKey) -> Self {
+        let metadata = vec![RowMetadata::default(); models.len()];
         Self {
             models,
+            metadata,
             endpoint,
             binding: key.binding(),
         }
     }
 
+    /// Build a catalog that also carries the gateway's optional transport
+    /// metadata. `metadata` is aligned one-to-one with `models`.
+    pub(crate) fn new_with_metadata(
+        models: Vec<Model>,
+        metadata: Vec<RowMetadata>,
+        endpoint: Endpoint,
+        key: &ApiKey,
+    ) -> Self {
+        debug_assert_eq!(models.len(), metadata.len());
+        let mut catalog = Self::new(models, endpoint, key);
+        catalog.metadata = metadata;
+        catalog
+    }
+
     pub fn models(&self) -> &[Model] {
         &self.models
+    }
+
+    /// The optional gateway metadata aligned with each model in [`Self::models`].
+    pub(crate) fn metadata(&self) -> &[RowMetadata] {
+        &self.metadata
+    }
+
+    #[cfg(test)]
+    fn row_metadata(&self, id: &str) -> Option<&RowMetadata> {
+        self.models
+            .iter()
+            .position(|model| model.id == id)
+            .and_then(|index| self.metadata.get(index))
+    }
+
+    /// The gateway `behaves_as` annotation for one model id, when present.
+    #[cfg(test)]
+    pub(crate) fn behaves_as(&self, id: &str) -> Option<&str> {
+        self.row_metadata(id)
+            .and_then(|metadata| metadata.behaves_as.as_deref())
+    }
+
+    /// The exact gateway `display_name` for one model id, when present.
+    #[cfg(test)]
+    pub(crate) fn display_name(&self, id: &str) -> Option<&str> {
+        self.row_metadata(id)
+            .and_then(|metadata| metadata.display_name.as_deref())
     }
 
     pub fn is_empty(&self) -> bool {
