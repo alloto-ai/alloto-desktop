@@ -12,6 +12,26 @@ use semver::Version;
 
 use crate::{CheckOutcome, Error, UpdateKey, UpdatePlan, verify_artifact};
 
+/// The result of turning a completed check into a handoff.
+///
+/// This keeps the transport's distinction between "nothing newer", "nothing
+/// compatible", and "artifact missing" intact, instead of collapsing all of
+/// them into "no update". Only [`Self::Verified`] carries bytes that may reach
+/// an installer.
+#[derive(Debug)]
+pub enum HandoffOutcome {
+    /// The verified catalog has no release newer than the installed version.
+    UpToDate,
+    /// Newer releases exist, but none has a compatible artifact for this host.
+    NoCompatibleRelease,
+    /// A newer compatible release was selected, but both trusted hosts returned
+    /// 404 for its artifact. The plan is carried for reporting only; it is not
+    /// an installable handoff.
+    ArtifactUnavailable { plan: UpdatePlan },
+    /// The bytes passed verification for this exact plan.
+    Verified(VerifiedUpdate),
+}
+
 /// Artifact bytes that passed size, digest, and signature verification for one
 /// immutable update plan.
 #[derive(Clone, Debug)]
@@ -34,12 +54,23 @@ impl VerifiedUpdate {
 
     /// Convert a completed check into a handoff.
     ///
-    /// `NoUpdate` yields `None`; `ArtifactReady` is verified again with `key`.
-    pub fn from_outcome(outcome: CheckOutcome, key: &UpdateKey) -> Result<Option<Self>, Error> {
-        match outcome {
-            CheckOutcome::NoUpdate => Ok(None),
-            CheckOutcome::ArtifactReady { plan, bytes } => Self::new(*plan, bytes, key).map(Some),
-        }
+    /// Every non-installable outcome stays distinct:
+    /// [`CheckOutcome::UpToDate`] and [`CheckOutcome::NoCompatibleRelease`] map
+    /// to their [`HandoffOutcome`] counterparts, and
+    /// [`CheckOutcome::ArtifactUnavailable`] keeps the selected plan so the
+    /// caller can report the missing release. [`CheckOutcome::ArtifactReady`]
+    /// is verified again with `key` before it becomes [`HandoffOutcome::Verified`].
+    pub fn from_outcome(outcome: CheckOutcome, key: &UpdateKey) -> Result<HandoffOutcome, Error> {
+        Ok(match outcome {
+            CheckOutcome::UpToDate => HandoffOutcome::UpToDate,
+            CheckOutcome::NoCompatibleRelease => HandoffOutcome::NoCompatibleRelease,
+            CheckOutcome::ArtifactUnavailable { plan } => {
+                HandoffOutcome::ArtifactUnavailable { plan: *plan }
+            }
+            CheckOutcome::ArtifactReady { plan, bytes } => {
+                HandoffOutcome::Verified(Self::new(*plan, bytes, key)?)
+            }
+        })
     }
 
     pub fn plan(&self) -> &UpdatePlan {
