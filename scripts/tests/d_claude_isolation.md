@@ -40,11 +40,17 @@ event, repository, main ref, workflow ref and full lowercase 64-hex SHA; the
 pinned checkout action checks out the exact SHA and a following
 step verifies `git rev-parse HEAD` before any repository code runs. Before any
 confinement, the harness resolves the confined fixture interpreter from the
-fixed, root-owned CommandLineTools or Xcode `Python3.framework` roots and
-validates that exact path outside the sandbox; it never uses PATH, a PYTHON*
-override or Apple's `/usr/bin/python3` developer shim, whose `xcrun_db` cache
-write the enforcing policy correctly denies. If no approved direct interpreter
-is available the trial reports that instead of falling back. The script refuses
+fixed Command Line Tools `Python3.framework` root: it walks every component from
+`/` without following links, requires root ownership and no group or world write
+through the binary, then verifies Apple's pinned designated requirement
+`identifier "com.apple.python3" and anchor apple` with `/usr/bin/codesign`
+before any execution. Only after that identity check does it run the
+compatibility probe. It never uses PATH, a PYTHON* override or Apple's
+`/usr/bin/python3` developer shim, whose `xcrun_db` cache write the enforcing
+policy correctly denies. The Xcode layout is not accepted because
+`/Applications` is group-writable, and a link anywhere in the approved path is
+refused rather than resolved. If no approved direct interpreter passes these
+checks the trial reports that instead of falling back. The script refuses
 `--prove-boundary` outside that exact GitHub-hosted main context, so do not run
 a native proof on a developer Mac. The workflow is staged for review and is not
 dispatched by this branch.

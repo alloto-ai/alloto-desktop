@@ -54,19 +54,26 @@ FIXTURE_PATH = HERE / "d_claude_fixture.py"
 APPROVED_MANIFEST_SHA256 = "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984"
 DEFAULT_PARENT = Path("/private/var/tmp")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+CODESIGN_EXEC = Path("/usr/bin/codesign")
 # The confined fixture must not be launched through Apple's /usr/bin/python3
 # developer shim: it writes an xcrun_db cache outside the synthetic tree, which
-# the enforcing policy denies. These fixed framework roots are the only places
-# a direct, root-owned interpreter may come from; PATH, PYTHON* variables and
-# any other ambient executable are never consulted.
+# the enforcing policy denies. This is the only fixed framework root whose path
+# stays root-owned and not group/world writable from / through the binary. The
+# hosted macOS image installs the Command Line Tools (install-xcode-clt.sh), and
+# its Python3.framework ships the 3.9 interpreter. The Xcode layout is refused:
+# /Applications is group-writable by admin, so it cannot satisfy the same
+# requirement. PATH, PYTHON* variables and any other ambient executable are
+# never consulted.
 APPROVED_INTERPRETER_ROOTS = (
     Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework"),
-    Path(
-        "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/"
-        "Python3.framework"
-    ),
 )
 APPROVED_INTERPRETER_VERSION = "3.9"
+# Apple's own designated requirement, read from the approved framework
+# interpreter with `codesign -d --requirements -`. It binds the binary to
+# Apple's anchor and the com.apple.python3 identifier; a path, filename, magic
+# or sys.executable value is never accepted as identity on its own.
+APPROVED_INTERPRETER_REQUIREMENT = 'identifier "com.apple.python3" and anchor apple'
+INTERPRETER_IDENTITY_TIMEOUT_SECONDS = 15
 INTERPRETER_PROBE_TIMEOUT_SECONDS = 15
 MAX_FIXTURE_OUTPUT_BYTES = 64 * 1024
 EXPECTED_KIND = "alloto-desktop-d-claude-config"
@@ -292,30 +299,108 @@ def verify_outcomes(observed: dict[str, str], expected: dict[str, str]) -> None:
 
 
 def approved_interpreter_candidates() -> list[Path]:
-    """Return direct interpreter paths under the fixed approved framework roots."""
-    candidates: list[Path] = []
-    for root in APPROVED_INTERPRETER_ROOTS:
+    """Return literal direct interpreter paths under the fixed approved roots."""
+    return [
+        root
+        / "Versions"
+        / APPROVED_INTERPRETER_VERSION
+        / "bin"
+        / f"python{APPROVED_INTERPRETER_VERSION}"
+        for root in APPROVED_INTERPRETER_ROOTS
+    ]
+
+
+def _require_trusted_components(path: Path, *, executable: bool) -> None:
+    """Walk every fixed component with lstat and follow no links.
+
+    The whole path from / through the binary must stay on root-owned
+    directories that no group or other account can write. A link anywhere is
+    refused rather than resolved; these fixed layouts do not need one.
+    """
+    if not path.is_absolute() or ".." in path.parts or "." in path.parts[1:]:
+        raise IsolationUnavailable("the approved interpreter path is not fixed")
+    parts = path.parts
+    current = Path(parts[0])
+    for index, part in enumerate(parts):
+        if index:
+            current = current / part
         try:
-            framework = root.resolve(strict=True)
-        except OSError:
-            continue
-        candidates.append(
-            framework
-            / "Versions"
-            / APPROVED_INTERPRETER_VERSION
-            / "bin"
-            / f"python{APPROVED_INTERPRETER_VERSION}"
+            info = os.lstat(current)
+        except FileNotFoundError:
+            raise
+        except OSError as exc:
+            raise IsolationUnavailable(
+                f"cannot inspect an approved interpreter component: {exc}"
+            ) from exc
+        last = index == len(parts) - 1
+        if stat.S_ISLNK(info.st_mode):
+            raise IsolationUnavailable(
+                f"an approved interpreter component is a link: {current}"
+            )
+        if last and executable:
+            if not stat.S_ISREG(info.st_mode):
+                raise IsolationUnavailable(
+                    "the approved interpreter is not a regular file"
+                )
+        elif not stat.S_ISDIR(info.st_mode):
+            raise IsolationUnavailable(
+                f"an approved interpreter ancestor is not a directory: {current}"
+            )
+        if info.st_uid != 0:
+            raise IsolationUnavailable(
+                f"an approved interpreter component is not root-owned: {current}"
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o022:
+            raise IsolationUnavailable(
+                "an approved interpreter component is group or world writable: "
+                f"{current}"
+            )
+        if last and executable and not mode & 0o111:
+            raise IsolationUnavailable(
+                "the approved interpreter is not executable"
+            )
+
+
+def _verify_interpreter_identity(path: Path) -> None:
+    """Verify the pinned Apple designated requirement before any execution."""
+    try:
+        result = subprocess.run(
+            [
+                str(CODESIGN_EXEC),
+                "--verify",
+                "--strict=all",
+                "--all-architectures",
+                f"-R={APPROVED_INTERPRETER_REQUIREMENT}",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            cwd="/",
+            timeout=INTERPRETER_IDENTITY_TIMEOUT_SECONDS,
+            check=False,
         )
-    return candidates
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IsolationUnavailable(
+            f"the approved Python identity check cannot run: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        detail = result.stderr.strip()[:200]
+        raise IsolationUnavailable(
+            "the approved direct Python interpreter does not carry the pinned "
+            f"Apple identity: {detail}"
+        )
 
 
 def _probe_direct_interpreter(path: Path) -> None:
-    """Run the candidate outside confinement and reject any shim or wrapper.
+    """Compatibility check after identity verification; never trust its output.
 
     Apple's /usr/bin/python3 trampoline reports a different sys.executable and
     creates an xcrun cache; a real framework interpreter reports exactly the
     path it was invoked as. The probe uses a fixed environment so no ambient
-    PYTHON* or PATH setting can change which binary runs.
+    PYTHON* or PATH setting can change which binary runs. It runs only after
+    the path and code signature have been validated.
     """
     try:
         result = subprocess.run(
@@ -352,44 +437,22 @@ def _probe_direct_interpreter(path: Path) -> None:
         )
 
 
-def _approved_root_for(path: Path) -> Path | None:
-    for root in APPROVED_INTERPRETER_ROOTS:
-        try:
-            resolved_root = root.resolve(strict=True)
-        except OSError:
-            continue
-        if path.is_relative_to(resolved_root):
-            return resolved_root
-    return None
-
-
 def resolve_direct_interpreter() -> Path:
     """Resolve and validate one direct interpreter before any confinement.
 
-    Nothing here reads PATH, an env override or a caller-supplied path. A
-    candidate must be inside an approved framework root, a regular, root-owned,
-    non-shared-writable executable, and must identify itself exactly when probed
-    outside the sandbox. Failure is reported instead of falling back to the
+    Nothing here reads PATH, an env override or a caller-supplied path. Each
+    fixed candidate is walked without following links, must be root-owned and
+    not group/world writable from / through the binary, must satisfy Apple's
+    pinned designated requirement, and only then is executed for the
+    compatibility probe. Failure is reported instead of falling back to the
     developer shim or any ambient executable.
     """
     for candidate in approved_interpreter_candidates():
-        if _approved_root_for(candidate) is None:
-            continue
         try:
-            info = os.lstat(candidate)
+            _require_trusted_components(candidate, executable=True)
         except FileNotFoundError:
             continue
-        except OSError as exc:
-            raise IsolationUnavailable(
-                f"cannot inspect the approved direct Python interpreter: {exc}"
-            ) from exc
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != 0
-            or stat.S_IMODE(info.st_mode) & 0o022
-            or not stat.S_IMODE(info.st_mode) & 0o111
-        ):
-            continue
+        _verify_interpreter_identity(candidate)
         _probe_direct_interpreter(candidate)
         return candidate
     raise IsolationUnavailable(
