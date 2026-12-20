@@ -34,7 +34,8 @@ fn serve(response: Vec<u8>) -> (u16, JoinHandle<usize>) {
                     let size = stream.read(&mut request).unwrap_or(0);
                     let text = String::from_utf8_lossy(&request[..size]);
                     assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
-                    assert!(text.contains("Authorization: Bearer sk-test"), "{text}");
+                    let lower = text.to_ascii_lowercase();
+                    assert!(lower.contains("authorization: bearer sk-test"), "{text}");
                     stream.write_all(&response).ok();
                     stream.flush().ok();
                     deadline = Instant::now() + QUIET_WINDOW;

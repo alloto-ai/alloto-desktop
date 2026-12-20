@@ -1,20 +1,30 @@
 //! The single model-list request.
 //!
 //! Exactly one `GET /v1/models` is made per call. Redirects are disabled and
-//! only a 2xx response is accepted: ureq 2.12 returns a 3xx response as
-//! `Ok` when `redirects(0)` is set, so the status must be checked explicitly.
-//! TLS is verified by the bundled roots, environment proxies are ignored, and
-//! production always uses the immutable HTTPS literal.
+//! only a 2xx response is accepted. TLS is verified by the bundled roots,
+//! ambient proxies are ignored, and production always uses the immutable
+//! HTTPS literal.
+//!
+//! HTTP/1.1 framing is parsed and bounded by `ureq` 3 / `ureq-proto`, not by
+//! this module: the response-header budget is 64 KiB, chunk-size lines and
+//! chunked framing are bounded by the library, and the decoded body is read
+//! with an explicit 1 MiB limit. A body cap alone does not bound headers or
+//! chunk framing.
 
-use std::io::Read;
+use std::collections::HashSet;
 use std::time::Duration;
 
 use serde_json::Value;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bound the status line and all response headers. This is also the library's
+/// documented default; setting it explicitly keeps the budget part of this
+/// module's contract.
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 
 /// A model list is a few kilobytes. Anything larger is rejected without
 /// keeping the bytes, so a misbehaving endpoint cannot exhaust memory.
@@ -34,47 +44,48 @@ pub fn fetch_models_at(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Iss
 }
 
 fn fetch_models_at_endpoint(key: &ApiKey, endpoint: &Endpoint) -> Result<Catalog, Issue> {
-    let mut builder = ureq::AgentBuilder::new()
-        .redirects(0)
-        .try_proxy_from_env(false)
-        .timeout(REQUEST_TIMEOUT);
-    if endpoint.is_https() {
-        builder = builder.https_only(true);
-    }
-    let agent = builder.build();
+    // Every request gets a fresh agent. The explicit `Proxy::None` disables
+    // ureq's environment proxy lookup; redirects and automatic status errors
+    // are also off so this function classifies every response itself.
+    let config = ureq::Agent::config_builder()
+        .https_only(endpoint.is_https())
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .timeout_global(Some(REQUEST_TIMEOUT))
+        .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
 
     // The header value necessarily contains the key. Keep our copy in a
     // zeroizing buffer so it is cleared when this function returns.
     let authorization = Zeroizing::new(format!("Bearer {}", key.expose()));
-    let response = agent
+    let mut response = match agent
         .get(&endpoint.models_url())
-        .set("Authorization", authorization.as_str())
-        .set("Accept", "application/json")
-        .call();
-
-    let response = match response {
+        .header("Authorization", authorization.as_str())
+        .header("Accept", "application/json")
+        .call()
+    {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
-            drop(response);
-            return Err(status_issue(status));
-        }
-        Err(ureq::Error::Transport(_)) => {
-            // Never include the transport text: it can carry the endpoint,
-            // proxy details, or other host configuration.
-            return Err(unreachable());
-        }
+        Err(ureq::Error::StatusCode(status)) => return Err(status_issue(status)),
+        // Never include the transport text: it can carry the endpoint, proxy
+        // details, or other host configuration.
+        Err(_) => return Err(unreachable()),
     };
 
-    // ureq reports 4xx/5xx as `Error::Status`, but with redirects disabled a
-    // 3xx response is returned as `Ok`. Insist on 2xx here as well.
-    let status = response.status();
+    // Status errors are disabled above and redirects are not followed, so a
+    // 3xx response arrives here as an ordinary response. Insist on 2xx.
+    let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        drop(response);
         return Err(status_issue(status));
     }
 
-    let body = read_body(response)?;
-    let models = parse_models(&body)?;
+    let mut body = read_body(response.body_mut())?;
+    let parsed = parse_models(&body);
+    // The raw response may itself contain the submitted key.
+    body.zeroize();
+    let models = parsed?;
+    let models = reject_key_echo(models, key)?;
     if models.is_empty() {
         return Err(Issue::code(ErrorCode::NoModels));
     }
@@ -107,26 +118,28 @@ fn unreachable() -> Issue {
     )
 }
 
-fn read_body(response: ureq::Response) -> Result<String, Issue> {
+fn read_body(body: &mut ureq::Body) -> Result<String, Issue> {
     // Response bytes and transport text may mention the endpoint, a proxy, or
-    // an upstream header value. Reports get a fixed message instead.
-    let limit = MAX_RESPONSE_BYTES as u64 + 1;
-    let mut bytes = Vec::new();
-    if response
-        .into_reader()
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .is_err()
+    // an upstream header value. Reports get a fixed message instead. The
+    // limit is one byte over the accepted maximum so an exactly full response
+    // is still accepted.
+    let bytes = match body
+        .with_config()
+        .limit(MAX_RESPONSE_BYTES as u64 + 1)
+        .read_to_vec()
     {
-        return Err(read_failed());
-    }
+        Ok(bytes) => bytes,
+        Err(ureq::Error::BodyExceedsLimit(_)) => return Err(payload_too_large()),
+        Err(_) => return Err(read_failed()),
+    };
     if bytes.len() > MAX_RESPONSE_BYTES {
-        return Err(Issue::new(
-            ErrorCode::Network,
-            "The model list response is too large.",
-        ));
+        return Err(payload_too_large());
     }
     String::from_utf8(bytes).map_err(|_| read_failed())
+}
+
+fn payload_too_large() -> Issue {
+    Issue::new(ErrorCode::Network, "The model list response is too large.")
 }
 
 fn read_failed() -> Issue {
@@ -134,6 +147,34 @@ fn read_failed() -> Issue {
         ErrorCode::Network,
         "The model list response could not be read.",
     )
+}
+
+/// A model id or display name is free-form server data. It must never carry
+/// the exact submitted key into the UI, a report, or a generated client
+/// configuration. The comparison is against the live key only; the error
+/// deliberately contains no response text.
+fn reject_key_echo(mut models: Vec<Model>, key: &ApiKey) -> Result<Vec<Model>, Issue> {
+    let secret = key.expose();
+    let echoed = models.iter().any(|model| {
+        model.id.contains(secret)
+            || model
+                .name
+                .as_deref()
+                .is_some_and(|name| name.contains(secret))
+    });
+    if echoed {
+        for model in &mut models {
+            model.id.zeroize();
+            if let Some(name) = model.name.as_mut() {
+                name.zeroize();
+            }
+        }
+        return Err(Issue::new(
+            ErrorCode::Network,
+            "The model list response contained credential material.",
+        ));
+    }
+    Ok(models)
 }
 
 fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
@@ -155,6 +196,7 @@ fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
             )
         })?;
 
+    let mut seen: HashSet<String> = HashSet::new();
     let mut models = Vec::new();
     for item in list {
         let (id, name) = if let Some(id) = item.as_str() {
@@ -174,11 +216,12 @@ fn parse_models(body: &str) -> Result<Vec<Model>, Issue> {
         if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
             continue;
         }
-        if models.iter().any(|model: &Model| model.id == id) {
+        let id = id.to_owned();
+        if !seen.insert(id.clone()) {
             continue;
         }
         models.push(Model {
-            id: id.to_owned(),
+            id,
             name: name.filter(|name| !name.trim().is_empty()),
         });
     }
@@ -233,6 +276,14 @@ mod loopback_tests {
         response
     }
 
+    fn chunked_response(body: &[u8]) -> Vec<u8> {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(format!("{:x}\r\n", body.len()).as_bytes());
+        response.extend_from_slice(body);
+        response.extend_from_slice(b"\r\n0\r\n\r\n");
+        response
+    }
+
     /// Serve exactly the given bytes for every request and count connections.
     /// The fixture verifies the request shape, so a second request would fail
     /// the count assertion instead of silently passing.
@@ -258,7 +309,8 @@ mod loopback_tests {
                         let size = stream.read(&mut request).unwrap_or(0);
                         let text = String::from_utf8_lossy(&request[..size]);
                         assert!(text.starts_with("GET /v1/models HTTP/1.1"), "{text}");
-                        assert!(text.contains("Authorization: Bearer sk-test"), "{text}");
+                        let lower = text.to_ascii_lowercase();
+                        assert!(lower.contains("authorization: bearer sk-test"), "{text}");
                         // A client that stops at the payload cap closes early.
                         stream.write_all(&response).ok();
                         stream.flush().ok();
@@ -317,7 +369,7 @@ mod loopback_tests {
     }
 
     #[test]
-    fn refuses_redirects_even_though_ureq_returns_them_as_ok() {
+    fn refuses_redirects() {
         let (port, _, handle) = serve(
             b"HTTP/1.1 302 Found\r\nLocation: https://example.com\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 .to_vec(),
@@ -386,5 +438,44 @@ mod loopback_tests {
         let error = fetch(port).unwrap_err();
         handle.join().unwrap();
         assert_eq!(error.code, ErrorCode::NoModels);
+    }
+
+    #[test]
+    fn decodes_a_chunked_response_with_library_framing() {
+        let (port, _, handle) = serve(chunked_response(br#"{"data":[{"id":"m1"}]}"#));
+        let catalog = fetch(port).unwrap();
+        handle.join().unwrap();
+        assert_eq!(catalog.models()[0].id, "m1");
+    }
+
+    #[test]
+    fn rejects_a_model_id_that_echoes_the_key() {
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"sk-test-model"},{"id":"m2"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
+        assert!(!error.message.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn rejects_a_model_name_that_echoes_the_key() {
+        let (port, _, handle) = serve(response_with_body(
+            br#"{"data":[{"id":"m1","name":"sk-test display"}]}"#,
+        ));
+        let error = fetch(port).unwrap_err();
+        handle.join().unwrap();
+        assert_eq!(error.code, ErrorCode::Network);
+        assert_eq!(
+            error.message,
+            "The model list response contained credential material."
+        );
+        assert!(!error.message.contains("sk-test"));
     }
 }
