@@ -4,8 +4,10 @@
 //! scaffold share. D1 adds a read-only install inventory and the JSON `status`
 //! report. Configuration writing is intentionally still absent. The
 //! `models` module provides the read-only model-list transport that setup and
-//! the window will share.
+//! the window will share. The private `claude_desktop` module prepares the
+//! pure byte-preserving Claude Desktop profile edit without an active writer.
 
+mod claude_desktop;
 mod clients;
 pub mod install;
 pub mod models;
