@@ -1,4 +1,4 @@
-# Client verification (slice 1)
+# Client verification (slice 2: manual matrix and intake)
 
 This directory holds the manual, hosted-only observation harness for the
 thirteen clients in `crates/alloto-core/src/clients.rs`. It is deliberately
@@ -10,12 +10,13 @@ outside the required CI gate:
 - it requests only `contents: read`, uses only GitHub-hosted runners, and reads
   no secret.
 
-## What the first slice observes
+## What this slice observes
 
-Slice 1 is **metadata/fixture only until an active isolation proof exists**.
-It does not execute any client binary, including `--version`; it does not
-install any package or desktop app; it does not launch a GUI; it does not open
-a config, auth file, keychain item, or credential.
+Collection is still **metadata/fixture only** (no isolation proof exists for
+executing or installing a client). It does not execute any client binary,
+including `--version`; it does not install any package or desktop app; it does
+not launch a GUI; it does not open a config, auth file, keychain item, or
+credential.
 
 1. PATH command presence (boolean), by fixed command name.
 2. Fixed canonical macOS `.app` presence, Windows app-glob presence, and
@@ -33,10 +34,108 @@ a config, auth file, keychain item, or credential.
    `unknown` with no count, not zero. `provisioned` is always `unknown`; no
    distribution names are reported, and WSL2 is never verified.
 7. Exactly two known output files: `report.md` and `observations.json`.
+8. A per-client, per-system, per-scope **manual checklist** with six items:
+   `version`, `config_path`, `config_read`, `restart`,
+   `session_visibility_after_switch_back`, and `gateway_request`. Windows CLI
+   clients also get a `wsl` scope row. Every item is `pending_manual` with a
+   fixed reason unless a human observation pack supplies a manual report
+   (below). A `reported` value is a human assertion, never a machine
+   observation. `gateway_request` always stays pending here: a real
+   `/v1/models` call or chat needs a valid key and is owned by D4/D7b.
 
 Official install, client execution, version, runtime gateway, account-switch,
-signed-thinking, keychain, and WSL2 checks are explicitly **deferred** in the
-report.
+signed-thinking, keychain, and WSL2 checks remain **deferred** in the report.
+
+## Manual observation pack (optional)
+
+A human who has a real install can record results in a JSON pack committed to
+the repository (for example under
+`scripts/client-verification/observations/`), then pass its repo-relative path
+to the manual dispatch. The verifier validates the pack before use and still
+executes nothing itself.
+
+Every reported value is a **manual report**. Evidence is a fixed, check-scoped
+id, never a file name: the verifier never opens, reads, or uploads an
+attachment. Keep evidence attachments and private versions out of the repository
+and workflow. Confirm redaction with `redaction_attested`; that is a human claim,
+and the schema cannot prove redaction happened or that a version is public.
+
+```json
+{
+  "schema_version": 1,
+  "observations": [
+    {
+      "client_id": "claude-code",
+      "platform": "macos",
+      "scope": "native",
+      "checked_by": "manual",
+      "redaction_attested": true,
+      "version": "1.2.3",
+      "version_source": "about_dialog",
+      "version_evidence": "about-dialog",
+      "path_declared": "~/.claude/settings.json",
+      "path_matches_declared": true,
+      "path_evidence": "path-listing",
+      "config_read": true,
+      "read_evidence": "config-effect",
+      "restart_needed": false,
+      "restart_mode": "none",
+      "restart_evidence": "no-restart-observed",
+      "session_visible_after_switch_back": true,
+      "session_evidence": "session-list"
+    }
+  ]
+}
+```
+
+The complete evidence vocabulary (there is no free-form value):
+
+| item | allowed ids | note |
+| --- | --- | --- |
+| `version` | `about-dialog`, `cli-version`, `package-metadata` | must match `version_source` |
+| `config_path` | `path-listing` | declared template only |
+| `config_read` | `config-effect`, `config-log` | |
+| `restart` | `restart-prompt`, `no-restart-observed` | must match `restart_needed` |
+| `session_visibility_after_switch_back` | `session-list` | |
+
+Rules enforced by `verify.py` (malformed JSON or any violation exits `2` with a
+fixed code):
+
+- `schema_version` must be `1`; unknown top-level or per-entry keys are refused;
+- `client_id` must be a string and then must exist; a list, object, number, or
+  boolean exits `2` as `observations_client_id_invalid`;
+- `platform` is `macos` or `windows`; `scope` is `native` or `wsl`; `wsl` is
+  accepted only for a Windows CLI client;
+- `checked_by` must be `manual`;
+- every reported field needs its own evidence id; evidence without a reported
+  field is refused;
+- `redaction_attested: true` is required as soon as any field is reported;
+- `version` must be a manually entered, known public release in the numeric
+  `MAJOR.MINOR.PATCH` shape (one to six ASCII digits per component, no leading
+  zeros, prerelease suffixes, or `+` build metadata). If the actual version is
+  private or uses an unsupported format, leave the version and its source and
+  evidence fields out rather than rewriting it. A reported version must be
+  paired with `version_source` in
+  `about_dialog|cli_output|package_manager`; its evidence id must match that
+  source (an About-dialog id can never back another check);
+- `path_declared` must be one of that client's candidates for the scope, and
+  must be paired with a boolean `path_matches_declared`: native macOS uses the
+  `~/...` candidates, native Windows uses the `%...%` candidates, and a `wsl`
+  row must use `windows.wsl_config_candidates` (Linux home, for example
+  `~/.codex/config.toml`) and never a native `%USERPROFILE%` template. The real
+  absolute path is intentionally not stored here — it belongs to the outer
+  report, outside this workflow;
+- `restart_needed` must agree with `restart_mode`
+  (`none|reload|quit_reopen|reopen`) and with `restart_evidence`;
+- entries for the other platform are ignored and counted, so one pack can be
+  reused on both dispatches;
+- outside fixture mode, the pack path must resolve inside the repository.
+
+Without a pack, every manual item is pending. With a pack, only the supplied
+items become `reported`; the aggregate is `partially_reported` and never
+`reported` while `gateway_request` is pending. The report lists each pending
+reason per client, system, and scope, and surfaces the fixed evidence id next
+to each manual report.
 
 ## Output and sanitization
 
@@ -48,9 +147,18 @@ never include:
   raw error text;
 - config contents, credentials, or keychain data.
 
+A manual pack contributes only a numeric public release version, a manifest-declared
+path template plus a match boolean, booleans for read/restart/session, and
+fixed evidence ids. It cannot carry an absolute path, an attachment, or a
+credential.
+
 The workflow uploads exactly the two known files and only after the collection
-step succeeded and both files passed an existence/non-empty check. There is no
-directory-wide upload and no `always()` upload.
+step succeeded, both files passed an existence/non-empty check, and
+`validate_output.py` accepted the emitted structure (manual rows under
+`clients[*].manual_verification`, not at the top level) and checked that the
+Markdown matches the validated JSON. The validator alone appends the report to
+the GitHub job summary after these checks; rejected versions are not echoed.
+There is no directory-wide upload and no `always()` upload.
 
 ## Safety guard
 
@@ -97,6 +205,25 @@ simplest reproducible ref. The report artifact is named
 `client-verification-<image>-<run id>` and contains only `report.md` and
 `observations.json`.
 
+To attach a validated human observation pack, dispatch the ref that contains it
+and set `observations_path` to its repo-relative path:
+
+```sh
+gh workflow run client-verification.yml \
+  --repo alloto-ai/alloto-desktop \
+  --ref main \
+  -f image=macos-15 \
+  -f probe_wsl=false \
+  -f observations_path=scripts/client-verification/observations/macos-native.json
+```
+
+Leave `observations_path` empty for the metadata-only checklist run. An invalid
+pack fails the collection step with a fixed error code and uploads nothing.
+Before upload, `scripts/client-verification/validate_output.py` checks the
+actual emitted structure on both platforms, including `slice: 2`, every
+`clients[*].manual_verification.rows`, manual-report/evidence consistency, and
+summary counts.
+
 ## Local static and synthetic checks
 
 Run only these; they do not touch real client state:
@@ -104,8 +231,20 @@ Run only these; they do not touch real client state:
 ```sh
 python3 -m unittest discover -s scripts/client-verification/tests -v
 actionlint .github/workflows/client-verification.yml
-python3 -m py_compile scripts/client-verification/verify.py
+python3 -m py_compile scripts/client-verification/verify.py scripts/client-verification/validate_output.py
 ```
+
+The suite includes validation tests for the observation pack (per-check
+evidence ids, redaction attestation, undeclared client paths, WSL-scoped vs
+native paths, bad version tokens, restart flag/mode/evidence mismatch, WSL
+scope rules, duplicates, malformed `client_id` types, and repo confinement). It
+also runs `validate_output.py` against real emitted macOS and Windows fixture
+artifacts and tampers with them to prove the validator reads
+`clients[*].manual_verification.rows`, rejects top-level rows, a missing client
+matrix, a Windows template on a WSL row, a summary mismatch, and an invalid
+version. It also verifies that only validated reports reach the job summary.
+No test writes an observation pack into the repository; fixture-mode tests use
+a temporary root.
 
 A synthetic collection can be produced from a temporary fixture root:
 
@@ -121,16 +260,22 @@ python3 scripts/client-verification/verify.py \
   --allow-local-fixture \
   --platform macos \
   --no-probe-wsl
+python3 scripts/client-verification/validate_output.py --out "$tmp/out"
 ```
 
 The fake `claude` script must not be executed; the test suite asserts that a
 sentinel file it would create is absent.
 
-## Deliberate gaps for later slices
+## Deliberate gaps after slice 2
+
+Slice 2 adds the checklist and a validated intake, not any real observation.
+Still open:
 
 - Real config **format** produced by each client after a non-login first run.
 - Official CLI/desktop install, executable version, and runtime gateway checks.
-- Real `/v1/models` and request shapes (needs a valid key; not this task).
+  Version and path match require a human pack; this workflow never executes a
+  client.
+- Real `/v1/models` and request shapes (needs a valid key; owned by D4/D7b).
 - Desktop GUI observations: Claude 桌面端 third-party mode and restart prompt,
   Cursor settings-page wording, Cherry Studio deep-link confirmation, WorkBuddy
   edition/model-picker reload.
@@ -143,6 +288,9 @@ sentinel file it would create is absent.
   disabled); not part of this slice.
 - WSL2 provisioning and client installation inside a distribution. This slice
   only counts distributions and never claims WSL2 is verified.
+- No observation pack is committed here. Results from a future manual run are
+  written to the outer `reports/` directory by the coordinator; the existing
+  `reports/Alloto-桌面端逐家核对-2026-12-19.md` is kept as the slice-1 record.
 
 ## Provenance
 

@@ -22,9 +22,24 @@
 #     a count only for usable list output and always reports `provisioned: unknown`.
 #     It never verifies WSL2 or touches a distro.
 #
+# Slice 2 keeps the same metadata/fixture collection and adds a per-client,
+# per-system, per-scope manual checklist. Every version, real-path, config-read,
+# restart, session-visibility and gateway item stays `pending_manual` with a
+# fixed reason unless a human supplies a validated observation pack. A reported
+# item is a human manual report with a fixed evidence id; no attachment is read
+# or uploaded, and redaction is only a human attestation. WSL rows use Linux
+# home templates from the manifest, never native Windows paths. This workflow
+# still executes no client, installs nothing, reads no real config, and sends no
+# client traffic.
+#
+# Its remaining manual-only scope:
+#   * public release version typed by a human (never a private build version);
+#   * real config path match, config read, restart, and session visibility;
+#   * real /v1/models or chat requests (owned by D4/D7b).
+#
 # It uses no secrets, requests `contents: read`, never uses pull_request_target,
 # takes no paid action, and uploads exactly two known report files. Upload runs
-# only after the collection step succeeded and both files are known to exist.
+# only after both files are validated. Only the validator publishes the job summary.
 
 name: client-verification
 
@@ -49,6 +64,11 @@ on:
         required: false
         type: boolean
         default: true
+      observations_path:
+        description: Optional repo-relative JSON pack of human manual reports (validated; no attachments).
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -75,12 +95,19 @@ jobs:
         shell: bash
         env:
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
+          ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}
           PYTHONUNBUFFERED: "1"
         run: |
           set -euo pipefail
-          python3 scripts/client-verification/verify.py \
-            --out client-verification-output \
+          verifyArgs=(
+            scripts/client-verification/verify.py
+            --out client-verification-output
             --platform macos
+          )
+          if [ -n "${ALLOTO_VERIFY_OBSERVATIONS:-}" ]; then
+            verifyArgs+=(--observations "$ALLOTO_VERIFY_OBSERVATIONS")
+          fi
+          python3 "${verifyArgs[@]}"
 
       - name: Run metadata-only verification (Windows)
         if: runner.os == 'Windows'
@@ -88,6 +115,7 @@ jobs:
         env:
           ALLOTO_VERIFY_IMAGE: ${{ inputs.image }}
           ALLOTO_VERIFY_PROBE_WSL: ${{ inputs.probe_wsl }}
+          ALLOTO_VERIFY_OBSERVATIONS: ${{ inputs.observations_path }}
           PYTHONUNBUFFERED: "1"
         run: |
           $ErrorActionPreference = 'Stop'
@@ -108,6 +136,9 @@ jobs:
           } else {
             $verifyArgs += '--no-probe-wsl'
           }
+          if (-not [string]::IsNullOrWhiteSpace($env:ALLOTO_VERIFY_OBSERVATIONS)) {
+            $verifyArgs += @('--observations', $env:ALLOTO_VERIFY_OBSERVATIONS)
+          }
 
           & $python @verifyArgs
           if ($LASTEXITCODE -ne 0) { throw "verify.py exited with $LASTEXITCODE" }
@@ -119,6 +150,8 @@ jobs:
           set -euo pipefail
           test -s client-verification-output/report.md
           test -s client-verification-output/observations.json
+          python3 scripts/client-verification/validate_output.py \
+            --out client-verification-output
 
       - name: Assert both report files exist (Windows)
         if: runner.os == 'Windows'
@@ -134,6 +167,14 @@ jobs:
               throw "empty report file: $name"
             }
           }
+          $python = $null
+          foreach ($name in @('python', 'python3')) {
+            $cmd = Get-Command $name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { $python = $cmd.Source; break }
+          }
+          if ($null -eq $python) { throw 'Python 3 is required to validate the artifact' }
+          & $python scripts/client-verification/validate_output.py --out client-verification-output
+          if ($LASTEXITCODE -ne 0) { throw "validate_output.py exited with $LASTEXITCODE" }
 
       - name: Upload the two known report files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
