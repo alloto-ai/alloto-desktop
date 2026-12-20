@@ -118,7 +118,7 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             let Some(identity) = file.after_identity() else {
                 return RecordState::Recovery;
             };
-            match fsops::identity_matches(&file.path(), identity) {
+            match fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity) {
                 Ok(true) => {}
                 Ok(false) => return RecordState::Conflict,
                 Err(_) => return RecordState::Recovery,
@@ -126,7 +126,7 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             continue;
         }
         if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
-            match fsops::verify_identity_and_hash(&file.path(), identity, hash) {
+            match fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash) {
                 Ok(true) => {}
                 Ok(false) => return RecordState::Conflict,
                 Err(_) => return RecordState::Recovery,
@@ -136,12 +136,13 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
         return RecordState::Recovery;
     }
     for opaque in &record.opaque {
-        if !opaque.identity().is_some_and(|identity| {
-            matches!(
-                fsops::identity_matches(&opaque.backup_path(), identity),
-                Ok(true)
-            )
-        }) {
+        let Some(identity) = opaque.identity() else {
+            return RecordState::Recovery;
+        };
+        if !matches!(
+            fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity,),
+            Ok(true)
+        ) {
             return RecordState::Recovery;
         }
     }
@@ -377,7 +378,7 @@ fn execute_plan_locked(
                         )
                         .at_path(write.path.display().to_string()));
                     };
-                    if !fsops::identity_matches(&write.path, previous)? {
+                    if !fsops::verify_pinned_opaque_file(&write.path, &file.parents, previous)? {
                         return Err(Issue::new(
                             ErrorCode::Conflict,
                             "The credential file changed after Alloto wrote it.",
@@ -669,10 +670,14 @@ fn execute_plan_locked(
             Ok(applied)
         }
         Err(issue) => {
-            let rollback = super::store::rollback_record(
-                &record,
-                adapters::credential_path(context).as_deref(),
-            );
+            let credential = adapters::credential_path(context);
+            // If the non-credential client files are already committed, an
+            // auth/official-credential failure must leave the journal pending
+            // instead of rolling committed bytes back.
+            if super::store::client_files_terminal(&record, credential.as_deref())? {
+                return Err(issue);
+            }
+            let rollback = super::store::rollback_record(&record, credential.as_deref());
             match rollback {
                 Ok(()) => {
                     let _ = store.journal_abort(&mutation_id, &context.key());
@@ -690,8 +695,9 @@ fn commit_transaction(
     staged: &[Option<fsops::StagedFile>],
     existing_opaque: &HashSet<PathBuf>,
 ) -> Result<(), Issue> {
-    // Move official auth aside first (first-time configure only). The pinned
-    // parent chain recorded with the move is re-walked before touching it.
+    // Move official auth aside first (first-time configure only). The recorded
+    // parent chain is opened once and used for the retention proof, rename,
+    // postcheck, move-back and fsync.
     for item in &record.opaque {
         if existing_opaque.contains(&item.path()) {
             continue;
@@ -726,7 +732,7 @@ fn commit_transaction(
             let identity = file
                 .after_identity()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
-            if !fsops::identity_matches(&write.path, identity)? {
+            if !fsops::verify_pinned_opaque_file(&write.path, &file.parents, identity)? {
                 return Err(Issue::new(
                     ErrorCode::RecoveryRequired,
                     "The staged credential did not keep its identity.",
@@ -1017,12 +1023,10 @@ fn undo_record_inner(
         row
     };
     for opaque in &record.opaque {
-        if !fsops::identity_matches(
-            &opaque.backup_path(),
-            opaque
-                .identity()
-                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?,
-        )? {
+        let Some(identity) = opaque.identity() else {
+            return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
+        };
+        if !fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity)? {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         }
     }
@@ -1036,7 +1040,7 @@ fn undo_record_inner(
             let identity = file
                 .after_identity()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
-            if !fsops::identity_matches(&file.path(), identity)? {
+            if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
                 return Ok(conflict_row(None));
             }
             files.push(FileRecord {
@@ -1234,6 +1238,12 @@ fn undo_record_inner(
             Ok(Row::new(&client, &scope, RowState::NotConfigured))
         }
         Err(issue) => {
+            // The official-auth restore runs after every client file. If those
+            // files are already terminal, an auth proof failure must leave the
+            // journal pending instead of rolling committed bytes back.
+            if super::store::client_files_terminal(&undo_record, credential.as_deref())? {
+                return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
+            }
             super::store::rollback_record(&undo_record, credential.as_deref())?;
             store.journal_abort(&mutation_id, &record.target_key)?;
             Ok(Row::new(&client, &scope, RowState::Error).with_error(issue))
