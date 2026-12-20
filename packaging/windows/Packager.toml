@@ -24,6 +24,12 @@ outDir = "out"
 binariesDir = "bin"
 formats = ["nsis"]
 
+# `currentUser` -> the pinned cargo-packager 0.11.8 NSIS template sets the
+# effective install directory to %LOCALAPPDATA%\<productName> and still offers a
+# directory page, so a user can pick another location. Keep private app data
+# outside that installer-owned directory; the verified cleanup range and the
+# recommendation are recorded in scripts/release/upgrade/README.md and checked by
+# scripts/release/upgrade/check-install-layout.py.
 [nsis]
 installMode = "currentUser"
 compression = "lzma"
