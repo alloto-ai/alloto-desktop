@@ -1,0 +1,12 @@
+# Reviewed dependency-input fixture Cargo configuration.
+#
+# This file is one of the frozen fixture inputs.  The later trusted fetch step
+# is explicit and the build step is locked and offline, so no source
+# replacement, alternate registry, or Git-fetch override belongs here.  A
+# change to these bytes must be reviewed and re-pinned before it is accepted.
+[net]
+retry = 0
+git-fetch-with-cli = false
+
+[term]
+color = "never"
