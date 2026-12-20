@@ -282,6 +282,21 @@ class FixtureHarness(unittest.TestCase):
             timeout=120,
         )
 
+    def _run_validator(
+        self, out: Path, summary: Path | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.pop("GITHUB_STEP_SUMMARY", None)
+        if summary is not None:
+            env["GITHUB_STEP_SUMMARY"] = str(summary)
+        return subprocess.run(
+            [sys.executable, str(VERIFY_DIR / "validate_output.py"), "--out", str(out)],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=60,
+        )
+
 
 class FixtureRunTests(FixtureHarness):
     def test_client_binary_is_never_executed_and_outputs_are_sanitized(self) -> None:
@@ -299,8 +314,7 @@ class FixtureRunTests(FixtureHarness):
             )
             report = (out / "report.md").read_text(encoding="utf-8")
             observations = (out / "observations.json").read_text(encoding="utf-8")
-            summary = (root / "summary.md").read_text(encoding="utf-8")
-            combined = report + observations + summary + completed.stdout + completed.stderr
+            combined = report + observations + completed.stdout + completed.stderr
 
             for forbidden in (
                 str(root),
@@ -737,11 +751,19 @@ class ObservationValidationTests(unittest.TestCase):
             ),
         )
 
-    def test_version_must_be_bounded_and_never_a_path(self) -> None:
+    def test_version_must_be_a_bounded_numeric_release(self) -> None:
         for version in (
             "",
             "v1.2.3",
+            "1.2",
+            "01.2.3",
+            "1.2.3.4",
+            "1.2.3-rc.1",
+            "1.2.3-internal-label",
+            "1.2.3+private-build-marker",
+            "1.2345678.3",
             "1.2.3 relative-or-absolute",
+            "1.2.3\n",
             "1.2.3\nrm",
             "1.2" + "3" * 80,
         ):
@@ -907,7 +929,7 @@ class ObservationEndToEndTests(FixtureHarness):
             claude = by_id["claude-code"]["manual_verification"]["rows"][0]
             self.assertEqual(claude["status"], "partially_reported")
             self.assertEqual(claude["assertion"], "manual_report")
-            self.assertEqual(claude["items"]["version"]["value"], "1.2.3-test")
+            self.assertEqual(claude["items"]["version"]["value"], "1.2.3")
             self.assertEqual(claude["items"]["version"]["evidence"], "cli-version")
             self.assertEqual(claude["items"]["config_read"]["read"], True)
             self.assertEqual(
@@ -933,9 +955,14 @@ class ObservationEndToEndTests(FixtureHarness):
             self.assertEqual(codex["status"], "pending_manual")
 
             report = (out / "report.md").read_text(encoding="utf-8")
-            summary = (root / "summary.md").read_text(encoding="utf-8")
+            summary_path = root / "summary.md"
+            self.assertFalse(summary_path.exists(), "collection must not publish a summary")
+            validated = self._run_validator(out, summary_path)
+            self.assertEqual(validated.returncode, 0, validated.stderr)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertEqual(summary, report + "\n")
             combined = report + summary + completed.stdout + completed.stderr
-            self.assertIn("`1.2.3-test`", report)
+            self.assertIn("`1.2.3`（人工报告，证据 `cli-version`）", report)
             self.assertIn("match=true", report)
             self.assertIn("已读取", report)
             self.assertIn("无需重启", report)
@@ -948,6 +975,22 @@ class ObservationEndToEndTests(FixtureHarness):
             self.assertNotIn("about-dialog", report)
             for forbidden in (str(root), "bob-secret-user", "SENTINEL_CONFIG_CONTENT"):
                 self.assertNotIn(forbidden, combined)
+
+    def test_private_version_is_rejected_without_echoing_or_writing_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            pack_path = root / "pack.json"
+            pack_path.write_text(
+                json.dumps(_pack([_report_entry(version="1.2.3+private-build-marker")])),
+                encoding="utf-8",
+            )
+            out = root / "out"
+            completed = self._run_fixture(root, out, ("--observations", str(pack_path)))
+            self.assertEqual(completed.returncode, 2)
+            self.assertTrue(completed.stderr == "error: observations_version_invalid\n")
+            self.assertTrue(not completed.stdout)
+            self.assertEqual(list(out.iterdir()), [])
+            self.assertFalse((root / "summary.md").exists())
 
     def test_invalid_pack_fails_before_writing_outputs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -1039,19 +1082,6 @@ class ObservationEndToEndTests(FixtureHarness):
 
 
 class EmittedOutputValidationTests(FixtureHarness):
-    def _run_validator(self, out: Path) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [
-                sys.executable,
-                str(VERIFY_DIR / "validate_output.py"),
-                "--out",
-                str(out),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-
     def _emit(self, root: Path, platform: str) -> Path:
         self._make_fixture(root)
         out = root / "out"
@@ -1156,6 +1186,40 @@ class EmittedOutputValidationTests(FixtureHarness):
         self.assertEqual(completed.returncode, 2)
         self.assertIn("manual_item_evidence_invalid", completed.stderr)
 
+    def test_validator_rejects_private_version_without_echoing_or_publishing_it(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            pack_path = root / "pack.json"
+            pack_path.write_text(json.dumps(_pack([_report_entry()])), encoding="utf-8")
+            out = root / "out"
+            collected = self._run_fixture(root, out, ("--observations", str(pack_path)))
+            self.assertEqual(collected.returncode, 0, collected.stderr)
+            self._tamper(
+                out,
+                lambda doc: doc["clients"][0]["manual_verification"]["rows"][0][
+                    "items"
+                ]["version"].update({"value": "1.2.3+private-build-marker"}),
+            )
+            summary = root / "validator-summary.md"
+            completed = self._run_validator(out, summary)
+            self.assertEqual(completed.returncode, 2)
+            self.assertTrue(completed.stderr == "error: manual_version_invalid\n")
+            self.assertTrue(not completed.stdout)
+            self.assertFalse(summary.exists())
+
+    def test_validator_does_not_publish_a_report_that_differs_from_validated_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            out = self._emit(root, "macos")
+            with (out / "report.md").open("a", encoding="utf-8") as handle:
+                handle.write("1.2.3+private-build-marker\n")
+            summary = root / "validator-summary.md"
+            completed = self._run_validator(out, summary)
+            self.assertEqual(completed.returncode, 2)
+            self.assertTrue(completed.stderr == "error: report_document_mismatch\n")
+            self.assertTrue(not completed.stdout)
+            self.assertFalse(summary.exists())
+
     def test_validator_rejects_a_summary_mismatch_and_blank_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_name:
             out = self._emit(Path(tmp_name), "macos")
@@ -1195,7 +1259,7 @@ def _entry(**overrides) -> dict:
 def _report_entry(**overrides) -> dict:
     entry = _entry(
         redaction_attested=True,
-        version="1.2.3-test",
+        version="1.2.3",
         version_source="cli_output",
         version_evidence="cli-version",
         path_declared="~/.claude/settings.json",

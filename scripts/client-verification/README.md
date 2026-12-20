@@ -56,9 +56,9 @@ executes nothing itself.
 
 Every reported value is a **manual report**. Evidence is a fixed, check-scoped
 id, never a file name: the verifier never opens, reads, or uploads an
-attachment. Redact screenshots or logs before committing a pack and confirm it
-with `redaction_attested`; that is a human claim, and the schema cannot prove
-redaction happened.
+attachment. Keep evidence attachments and private versions out of the repository
+and workflow. Confirm redaction with `redaction_attested`; that is a human claim,
+and the schema cannot prove redaction happened or that a version is public.
 
 ```json
 {
@@ -110,8 +110,12 @@ fixed code):
 - every reported field needs its own evidence id; evidence without a reported
   field is refused;
 - `redaction_attested: true` is required as soon as any field is reported;
-- `version` is a bounded version-like token (no spaces, slashes, or newlines)
-  and must be paired with `version_source` in
+- `version` must be a manually entered, known public release in the numeric
+  `MAJOR.MINOR.PATCH` shape (one to six ASCII digits per component, no leading
+  zeros, prerelease suffixes, or `+` build metadata). If the actual version is
+  private or uses an unsupported format, leave the version and its source and
+  evidence fields out rather than rewriting it. A reported version must be
+  paired with `version_source` in
   `about_dialog|cli_output|package_manager`; its evidence id must match that
   source (an About-dialog id can never back another check);
 - `path_declared` must be one of that client's candidates for the scope, and
@@ -143,7 +147,7 @@ never include:
   raw error text;
 - config contents, credentials, or keychain data.
 
-A manual pack contributes only a bounded version token, a manifest-declared
+A manual pack contributes only a numeric public release version, a manifest-declared
 path template plus a match boolean, booleans for read/restart/session, and
 fixed evidence ids. It cannot carry an absolute path, an attachment, or a
 credential.
@@ -151,8 +155,10 @@ credential.
 The workflow uploads exactly the two known files and only after the collection
 step succeeded, both files passed an existence/non-empty check, and
 `validate_output.py` accepted the emitted structure (manual rows under
-`clients[*].manual_verification`, not at the top level). There is no
-directory-wide upload and no `always()` upload.
+`clients[*].manual_verification`, not at the top level) and checked that the
+Markdown matches the validated JSON. The validator alone appends the report to
+the GitHub job summary after these checks; rejected versions are not echoed.
+There is no directory-wide upload and no `always()` upload.
 
 ## Safety guard
 
@@ -235,9 +241,10 @@ scope rules, duplicates, malformed `client_id` types, and repo confinement). It
 also runs `validate_output.py` against real emitted macOS and Windows fixture
 artifacts and tampers with them to prove the validator reads
 `clients[*].manual_verification.rows`, rejects top-level rows, a missing client
-matrix, a Windows template on a WSL row, and a summary mismatch. No test writes
-an observation pack into the repository; fixture-mode tests use a temporary
-root.
+matrix, a Windows template on a WSL row, a summary mismatch, and an invalid
+version. It also verifies that only validated reports reach the job summary.
+No test writes an observation pack into the repository; fixture-mode tests use
+a temporary root.
 
 A synthetic collection can be produced from a temporary fixture root:
 

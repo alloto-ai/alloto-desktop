@@ -7,13 +7,16 @@ emitted structure: the manual matrix lives under ``clients[*].manual_verificatio
 nothing.
 
 This script reads only ``report.md`` and ``observations.json`` in ``--out``. It
-does not execute a client, read a config, or open any evidence attachment.
+appends the report to ``GITHUB_STEP_SUMMARY`` only after both files pass
+validation. It does not execute a client, read a config, or open any evidence
+attachment.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -70,7 +73,7 @@ def _validate_item(item_name: str, item: Any) -> str:
             "manual_version_source_invalid",
         )
         _require(
-            verify.VERSION_RE.match(item["value"]) is not None,
+            verify.PUBLIC_RELEASE_VERSION_RE.fullmatch(item["value"]) is not None,
             "manual_version_invalid",
         )
         _require(
@@ -258,7 +261,9 @@ def validate_document(doc: Any) -> tuple[int, int, int]:
     return len(clients), row_count, reported
 
 
-def validate_output(out_dir: Path) -> tuple[int, int, int]:
+def validate_output(
+    out_dir: Path, *, summary_path: str | None = None
+) -> tuple[int, int, int]:
     report_path = out_dir / "report.md"
     json_path = out_dir / "observations.json"
     try:
@@ -272,7 +277,15 @@ def validate_output(out_dir: Path) -> tuple[int, int, int]:
         doc = json.loads(raw)
     except json.JSONDecodeError as exc:
         raise ValidationError("observations_invalid_json") from exc
-    return validate_document(doc)
+    counts = validate_document(doc)
+    _require(report == verify.render_markdown(doc), "report_document_mismatch")
+    if summary_path:
+        try:
+            with Path(summary_path).open("a", encoding="utf-8") as handle:
+                handle.write(report + "\n")
+        except OSError as exc:
+            raise ValidationError("summary_write_failed") from exc
+    return counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -284,7 +297,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
     try:
-        clients, rows, reported = validate_output(Path(args.out))
+        clients, rows, reported = validate_output(
+            Path(args.out), summary_path=os.environ.get("GITHUB_STEP_SUMMARY")
+        )
     except ValidationError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

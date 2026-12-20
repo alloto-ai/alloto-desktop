@@ -33,13 +33,13 @@
 # client traffic.
 #
 # Its remaining manual-only scope:
-#   * version from a client's About dialog or CLI output (typed by a human);
+#   * public release version typed by a human (never a private build version);
 #   * real config path match, config read, restart, and session visibility;
 #   * real /v1/models or chat requests (owned by D4/D7b).
 #
 # It uses no secrets, requests `contents: read`, never uses pull_request_target,
 # takes no paid action, and uploads exactly two known report files. Upload runs
-# only after the collection step succeeded and both files are known to exist.
+# only after both files are validated. Only the validator publishes the job summary.
 
 name: client-verification
 

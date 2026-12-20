@@ -110,7 +110,7 @@ EVIDENCE_FIELDS = {
     "session_visibility_after_switch_back": "session_evidence",
 }
 RESTART_MODES = ("none", "reload", "quit_reopen", "reopen")
-VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.+_-]{0,63}$")
+PUBLIC_RELEASE_VERSION_RE = re.compile(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}")
 OBSERVATION_ENTRY_KEYS = frozenset(
     {
         "client_id",
@@ -589,7 +589,8 @@ def _validate_observation(
     if ("version" in entry) != ("version_source" in entry):
         raise VerificationError("observations_version_source_invalid")
     if "version" in entry:
-        if not isinstance(entry["version"], str) or not VERSION_RE.match(entry["version"]):
+        version = entry["version"]
+        if not isinstance(version, str) or not PUBLIC_RELEASE_VERSION_RE.fullmatch(version):
             raise VerificationError("observations_version_invalid")
         if entry["version_source"] not in OBSERVATION_SOURCES:
             raise VerificationError("observations_version_source_invalid")
@@ -1122,7 +1123,7 @@ def collect(
             "That WSL2 is present or usable; WSL is a failed-safe list/count only and is never started.",
             "That an item in the manual matrix is a machine observation; a reported value is a human manual report tied to a fixed evidence id, not something this workflow verified.",
             "That the evidence ids correspond to redacted artifacts; no attachment is read or uploaded, and redaction is only a human attestation, not something the schema can guarantee.",
-            "That a real absolute client path, version, or session result is contained in this artifact; the matrix records declared templates and match booleans. Raw paths and any redacted artifacts belong to the outer report, outside this workflow.",
+            "That a public release version or session result was obtained by this workflow; both are manual reports. Real absolute paths, private versions, and any evidence artifacts stay outside this repository and workflow.",
         ],
     }
 
@@ -1446,14 +1447,6 @@ def write_outputs(ctx: RunContext, doc: dict[str, Any]) -> tuple[Path, Path]:
                 raise VerificationError("output_missing")
         except OSError as exc:
             raise VerificationError("output_missing") from exc
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        try:
-            with open(summary_path, "a", encoding="utf-8") as handle:
-                handle.write(report)
-                handle.write("\n")
-        except OSError as exc:
-            raise VerificationError("summary_write_failed") from exc
     return markdown_path, json_path
 
 
