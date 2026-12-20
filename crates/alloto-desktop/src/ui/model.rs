@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope,
-    Selection, Target,
+    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, KeyValidation,
+    NetworkState, Report, Scope, Selection, Target, ValidatedEndpoint,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
@@ -88,6 +88,76 @@ impl Default for SettingsState {
     }
 }
 
+/// One value the manual Cursor/Cline steps can copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualField {
+    BaseUrl,
+    Key,
+    Model,
+}
+
+impl ManualField {
+    pub const ALL: [Self; 3] = [Self::BaseUrl, Self::Key, Self::Model];
+}
+
+/// The three values copied from the manual setup screen. They are only built
+/// from the key and catalog that produced the current validated connection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManualConfig {
+    base_url: String,
+    key: String,
+    model: String,
+}
+
+impl std::fmt::Debug for ManualConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualConfig")
+            .field("base_url", &self.base_url)
+            .field("key", &"••••")
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl ManualConfig {
+    pub fn value(&self, field: ManualField) -> &str {
+        match field {
+            ManualField::BaseUrl => &self.base_url,
+            ManualField::Key => &self.key,
+            ManualField::Model => &self.model,
+        }
+    }
+}
+
+/// The values and online proof captured by one successful key validation.
+///
+/// A catalog is bound to the key that produced it, and manual setup may only
+/// copy all three values together. Keeping the exact validation result here
+/// means a later status refresh, catalog sync, or core change cannot mix a new
+/// address or model with an old key. Losing online proof is permanent for this
+/// evidence: the user must validate again instead of restoring a stale pair.
+struct ManualEvidence {
+    endpoint: Option<ValidatedEndpoint>,
+    key: ApiKey,
+    model: Option<String>,
+}
+
+/// Why the manual setup screen cannot offer real values to copy. Every reason
+/// has its own explanation in [`Copy::manual_copy_unavailable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualCopyUnavailable {
+    /// The visible window is the explicit demo and must not look usable.
+    DemoData,
+    /// No key has been validated in this run.
+    NoKey,
+    /// The validated key has no catalog, or the catalog has no model.
+    NoCatalog,
+    /// The validation did not prove the service was online, or later lost proof.
+    Offline,
+    /// This build has no real service address wired, so no value is real.
+    NotWired,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     pub screen: Screen,
@@ -114,6 +184,7 @@ pub struct UiState {
 pub struct UiSession {
     pub state: UiState,
     key: Option<ApiKey>,
+    manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
     core: Box<dyn CoreApi>,
 }
@@ -145,6 +216,7 @@ impl UiSession {
         Self {
             state,
             key: None,
+            manual: None,
             key_entry: None,
             core,
         }
@@ -197,6 +269,30 @@ impl UiSession {
         };
     }
 
+    /// Test-only seam for a catalog that changes after validation, such as a
+    /// model being withdrawn by a later sync. Copying is bound to the model
+    /// captured at validation, so a changed catalog stops qualifying instead
+    /// of lending its replacement model to the old key.
+    #[cfg(test)]
+    pub fn set_test_catalog(&mut self, catalog: Option<Catalog>) {
+        self.state.catalog = catalog;
+    }
+
+    /// Withdraw every copyable value and return to key entry.
+    ///
+    /// The old key and catalog stop being evidence the moment the user asks to
+    /// change the key. Cancelling or navigating away does not restore them;
+    /// only a new successful validation does.
+    pub fn change_key(&mut self) {
+        self.key = None;
+        self.state.catalog = None;
+        self.manual = None;
+        self.state.key_input.clear();
+        self.state.key_state = KeyState::Missing;
+        self.state.screen = Screen::Key;
+        self.state.notice = None;
+    }
+
     pub fn use_demo_token(&mut self) -> Result<(), Issue> {
         if !self.capabilities().demo_token {
             // The ordinary launch never takes this path. Returning an error
@@ -245,6 +341,71 @@ impl UiSession {
             return Some(mask.to_owned());
         }
         self.key.as_ref().map(ApiKey::masked)
+    }
+
+    /// Whether a key has been validated in this run.
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The real values manual-client setup may offer. All three values come
+    /// from one successful validation: the address the request used, the
+    /// key that produced the catalog, and the model that catalog first named.
+    /// The current catalog must still contain that model, and the online proof
+    /// captured by that validation must still hold. A demo window never
+    /// qualifies, even when its fake core has a catalog.
+    pub fn manual_config(&self) -> Result<ManualConfig, ManualCopyUnavailable> {
+        if self.state.simulated {
+            return Err(ManualCopyUnavailable::DemoData);
+        }
+        let Some(evidence) = self.manual.as_ref() else {
+            return Err(ManualCopyUnavailable::NoKey);
+        };
+        let Some(key) = self.key.as_ref() else {
+            return Err(ManualCopyUnavailable::NoKey);
+        };
+        if &evidence.key != key {
+            return Err(ManualCopyUnavailable::NoKey);
+        }
+        let Some(model) = self
+            .state
+            .catalog
+            .as_ref()
+            .and_then(Catalog::first_model_id)
+        else {
+            return Err(ManualCopyUnavailable::NoCatalog);
+        };
+        if evidence.model.as_deref() != Some(model) {
+            return Err(ManualCopyUnavailable::NoCatalog);
+        }
+        let Some(endpoint) = evidence
+            .endpoint
+            .as_ref()
+            .filter(|endpoint| !endpoint.base_url.trim().is_empty())
+        else {
+            return Err(ManualCopyUnavailable::NotWired);
+        };
+        if endpoint.network != NetworkState::Online {
+            return Err(ManualCopyUnavailable::Offline);
+        }
+        Ok(ManualConfig {
+            base_url: endpoint.base_url.clone(),
+            key: key.expose().to_owned(),
+            model: model.to_owned(),
+        })
+    }
+
+    /// Resolve one manual value and hand the exact clipboard text to the
+    /// caller's sink. A disabled action writes nothing.
+    pub fn copy_manual_value(
+        &self,
+        field: ManualField,
+        mut write: impl FnMut(&str),
+    ) -> Result<String, ManualCopyUnavailable> {
+        let config = self.manual_config()?;
+        let value = config.value(field).to_owned();
+        write(&value);
+        Ok(value)
     }
 
     /// The raw key is only exposed to the copy button on the manual-steps
@@ -353,9 +514,21 @@ impl UiSession {
         }
 
         let candidate = ApiKey::new(trimmed);
+        // Every validation attempt withdraws the old pair before asking the
+        // core, including a repeated attempt with the same key. If validation
+        // fails, the manual steps must not keep showing the previous account's
+        // values.
+        self.key = None;
+        self.state.catalog = None;
+        self.manual = None;
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
-            Ok(catalog) => {
+            Ok(KeyValidation { catalog, endpoint }) => {
+                self.manual = Some(ManualEvidence {
+                    endpoint,
+                    key: candidate.clone(),
+                    model: catalog.first_model_id().map(str::to_owned),
+                });
                 self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
@@ -369,6 +542,17 @@ impl UiSession {
                 self.state.key_state = KeyState::Invalid(issue.clone());
                 Err(issue)
             }
+        }
+    }
+
+    /// A non-online report permanently withdraws this validation's copyable
+    /// evidence. A later online report cannot restore it: copying requires a
+    /// fresh successful validation.
+    fn observe_network(&mut self, network: NetworkState) {
+        if network != NetworkState::Online
+            && let Some(endpoint) = self.manual.as_mut().and_then(|e| e.endpoint.as_mut())
+        {
+            endpoint.network = network;
         }
     }
 
@@ -504,6 +688,7 @@ impl UiSession {
         let mut report = self.core.configure(key, catalog, &targets);
         // One row per client + scope keeps the summary and the detail equal.
         report.dedupe_outcomes();
+        self.observe_network(report.network);
         self.state.results = Some(report);
         self.state.screen = Screen::Results;
         self.state.notice = None;
@@ -527,6 +712,7 @@ impl UiSession {
         };
         let mut report = self.core.configure(key, catalog, &[target]);
         report.dedupe_outcomes();
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
@@ -553,6 +739,7 @@ impl UiSession {
             return;
         }
         let report = self.core.undo(Selection::new([target.clone()]));
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         let undone = report
             .outcome_for(&target)
@@ -590,6 +777,7 @@ impl UiSession {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
+        self.observe_network(report.network);
         let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
@@ -604,7 +792,9 @@ impl UiSession {
 
     pub fn refresh_status(&mut self) {
         let previous = self.state.selected.clone();
-        self.state.status = self.core.status();
+        let status = self.core.status();
+        self.observe_network(status.network);
+        self.state.status = status;
         let available: BTreeSet<Target> = self
             .state
             .status
@@ -862,34 +1052,41 @@ impl UiSession {
             }
             Screen::Steps => {
                 lines.push(copy.steps_intro().to_owned());
-                if self.key.is_none() {
-                    if self.key_entry_enabled() {
-                        lines.push(if self.masked_key().is_none() {
-                            copy.key_entry_missing_guidance().to_owned()
-                        } else {
-                            copy.key_entry_steps_deferred().to_owned()
-                        });
-                    } else {
-                        lines.push(if capabilities.demo_token {
-                            copy.steps_no_key().to_owned()
-                        } else {
-                            copy.key_unavailable_guidance().to_owned()
-                        });
+                match self.manual_config() {
+                    Ok(config) => {
+                        lines.push(format!(
+                            "{}: {}",
+                            copy.base_url_label(),
+                            config.value(ManualField::BaseUrl)
+                        ));
+                        lines.push(format!(
+                            "{}: {}",
+                            copy.model_label(),
+                            config.value(ManualField::Model)
+                        ));
                     }
-                } else {
-                    lines.push(format!(
-                        "{}: {}",
-                        copy.base_url_label(),
-                        super::model::STEPS_BASE_URL
-                    ));
-                    if let Some(model) = self
-                        .state
-                        .catalog
-                        .as_ref()
-                        .and_then(|catalog| catalog.first_model_id())
-                    {
-                        lines.push(format!("{}: {model}", copy.model_label()));
+                    Err(reason) => {
+                        let unavailable = copy.manual_copy_unavailable(reason);
+                        lines.push(unavailable.title);
+                        lines.push(unavailable.guidance);
+                        if self.key.is_none() {
+                            if self.key_entry_enabled() {
+                                lines.push(if self.masked_key().is_none() {
+                                    copy.key_entry_missing_guidance().to_owned()
+                                } else {
+                                    copy.key_entry_steps_deferred().to_owned()
+                                });
+                            } else {
+                                lines.push(if capabilities.demo_token {
+                                    copy.steps_no_key().to_owned()
+                                } else {
+                                    copy.key_unavailable_guidance().to_owned()
+                                });
+                            }
+                        }
                     }
+                }
+                if self.key.is_some() {
                     lines.extend(copy.cursor_steps().into_iter().map(str::to_owned));
                     lines.extend(copy.cline_steps().into_iter().map(str::to_owned));
                 }
@@ -942,8 +1139,6 @@ impl UiSession {
         lines
     }
 }
-
-pub const STEPS_BASE_URL: &str = "https://api.example.invalid/v1";
 
 /// Scopes a result row can show, flattened and de-duplicated for rendering.
 pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {

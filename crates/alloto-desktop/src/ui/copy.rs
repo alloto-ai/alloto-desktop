@@ -23,7 +23,7 @@ use alloto_credentials::{CredentialError, KeyIssue};
 
 use super::contract::{ClientId, ConfigureMethod, ErrorCode, Issue, Scope};
 use super::credentials::{CredentialAvailability, KeyEntryStatus};
-use super::model::Screen;
+use super::model::{ManualCopyUnavailable, Screen};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Language {
@@ -940,9 +940,84 @@ impl Copy {
 
     pub fn steps_intro(self) -> &'static str {
         self.text(
-            "Cursor 和 Cline 不会自动写入；照着三步填入你自己的 Alloto 服务值（上方数值仅作示例）。",
-            "Alloto does not write Cursor or Cline; follow the three steps with your own Alloto service values (the values above are examples).",
+            "Cursor 和 Cline 不会自动写入；照着三步填入上面的 Alloto 服务值。",
+            "Alloto does not write Cursor or Cline; follow the three steps with the Alloto service values above.",
         )
+    }
+
+    /// What the manual screen says instead of offering a value it cannot
+    /// prove. Each reason has a concrete next step and none renders a
+    /// placeholder address or token as real configuration.
+    pub fn manual_copy_unavailable(self, reason: ManualCopyUnavailable) -> ErrorText {
+        match reason {
+            ManualCopyUnavailable::DemoData => ErrorText {
+                title: self
+                    .text(
+                        "演示数据不能作为可用配置",
+                        "Demo data is not a usable configuration",
+                    )
+                    .to_owned(),
+                guidance: self
+                    .text(
+                        "当前窗口使用演示数据。请从普通启动验证 Key 并读取模型后，再复制真实值。",
+                        "This window uses demo data. Start the normal app, validate a key, and load models before copying real values.",
+                    )
+                    .to_owned(),
+                original: None,
+            },
+            ManualCopyUnavailable::NoKey => ErrorText {
+                title: self.text("还没有可复制的 Key", "No key to copy yet").to_owned(),
+                guidance: self
+                    .text(
+                        "先回到连接页获取并验证 Key，再查看步骤。",
+                        "Return to the connect screen to get and validate a key, then view the steps.",
+                    )
+                    .to_owned(),
+                original: None,
+            },
+            ManualCopyUnavailable::NoCatalog => ErrorText {
+                title: self
+                    .text("还没有可用模型", "No usable models yet")
+                    .to_owned(),
+                guidance: self
+                    .text(
+                        "先返回连接页验证 Key，成功读取模型后再复制。",
+                        "Return to the connect screen, validate the key, and load models before copying.",
+                    )
+                    .to_owned(),
+                original: None,
+            },
+            ManualCopyUnavailable::Offline => ErrorText {
+                title: self
+                    .text(
+                        "当前离线，无法确认配置可用",
+                        "Offline; the configuration cannot be confirmed",
+                    )
+                    .to_owned(),
+                guidance: self
+                    .text(
+                        "恢复网络并重新验证 Key 后再复制。",
+                        "Restore the network and validate the key again before copying.",
+                    )
+                    .to_owned(),
+                original: None,
+            },
+            ManualCopyUnavailable::NotWired => ErrorText {
+                title: self
+                    .text(
+                        "还没有接通真实服务地址",
+                        "No real service address is wired yet",
+                    )
+                    .to_owned(),
+                guidance: self
+                    .text(
+                        "当前版本没有可用的复制能力；请改用可以自动配置的客户端，或等待接入真实服务地址的版本。",
+                        "This build has no copy capability. Use a client that can be configured automatically, or wait for a build that wires the real service address.",
+                    )
+                    .to_owned(),
+                original: None,
+            },
+        }
     }
 
     pub fn steps_no_key(self) -> &'static str {

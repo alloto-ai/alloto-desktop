@@ -22,11 +22,58 @@ use alloto_core::install::Detection;
 use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
+use ui::contract::{
+    ApiKey, Catalog, CoreApi, Issue, KeyValidation, NetworkState, Report, Selection, Target,
+    ValidatedEndpoint,
+};
 use ui::copy::{Language, LanguageSetting};
 use ui::credentials::{KEY_MASK, KeyEditError, KeyEntryStatus, SyntheticCredentials};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
-use ui::model::{KeyState, Screen, UiSession};
-use ui::{AllotoApp, ErrorCode};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
+use ui::{AllotoApp, Capabilities, ErrorCode};
+
+/// A test core with a service address. It delegates the rest to the fixed
+/// preview fixture; ordinary launches never use it.
+struct ServiceCore {
+    inner: FakeCore,
+    base_url: &'static str,
+}
+
+impl ServiceCore {
+    fn new(base_url: &'static str) -> Self {
+        Self {
+            inner: FakeCore::new(Scenario::Full),
+            base_url,
+        }
+    }
+}
+
+impl CoreApi for ServiceCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let mut validation = self.inner.fetch_models(key)?;
+        validation.endpoint = Some(ValidatedEndpoint {
+            base_url: self.base_url.to_owned(),
+            network: NetworkState::Online,
+        });
+        Ok(validation)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
 
 fn keystrokes(cx: &TestAppContext, window: &WindowHandle<AllotoApp>, keys: &str) {
     let handle: gpui::AnyWindowHandle = (*window).into();
@@ -257,6 +304,83 @@ async fn network_error_renders_chinese_guidance(cx: &mut TestAppContext) {
             assert!(snapshot.iter().any(|line| line == "离线演示场景"));
             assert!(snapshot.iter().any(|line| line.contains("--scenario full")));
             assert!(!snapshot.iter().any(|line| line.contains("Retry")));
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
+async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
+    cx: &mut TestAppContext,
+) {
+    let mut session = UiSession::new(
+        Box::new(ServiceCore::new("http://127.0.0.1:9443/v1")),
+        Language::Chinese,
+    );
+    session.set_test_key_input("sk-harness-key");
+    session.submit_key().expect("the service core validates");
+    session.set_screen(Screen::Steps);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    let activate = |cx: &mut TestAppContext, id| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    // The real button handler writes through the platform seam, which the GPUI
+    // test app backs with an in-memory clipboard.
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("http://127.0.0.1:9443/v1")
+    );
+
+    let sentinel = "clipboard sentinel before Change Key";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+
+    // Change Key withdraws the pair before any replacement is validated.
+    activate(cx, "nav-settings");
+    activate(cx, "btn-change-key");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Key);
+            assert!(!app.session().has_key());
+            assert!(app.session().state.key_input.is_empty());
+            assert_eq!(
+                app.session().manual_config(),
+                Err(ManualCopyUnavailable::NoKey)
+            );
+        })
+        .expect("window update/read");
+
+    // Leaving the key screen without validating is the cancel path. The old
+    // button is gone, and pressing its stale handle writes nothing.
+    activate(cx, "nav-steps");
+    activate(cx, "btn-copy-base-url");
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(sentinel),
+        "cancelling Change Key must not copy the withdrawn values again"
+    );
+    window
+        .read_with(cx, |app, _| {
+            for field in ManualField::ALL {
+                assert_eq!(
+                    app.session()
+                        .copy_manual_value(field, |_| panic!("withdrawn values must not write")),
+                    Err(ManualCopyUnavailable::NoKey)
+                );
+            }
         })
         .expect("window update/read");
 }

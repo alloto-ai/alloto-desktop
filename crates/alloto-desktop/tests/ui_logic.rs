@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use alloto_core::install::{
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
-    Issue, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection, Target,
-    TargetOutcome,
+    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope,
+    Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::credentials::{
@@ -23,7 +23,7 @@ use ui::credentials::{
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
-use ui::model::{KeyState, STEPS_BASE_URL, Screen, UiSession};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -34,6 +34,76 @@ fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
         .submit_key()
         .expect("full and partial-failure scenarios validate");
     (session, stats)
+}
+
+/// A simulated adapter with independent validation and status evidence.
+struct WiredCore {
+    inner: FakeCore,
+    base_url: Rc<RefCell<Option<String>>>,
+    status_network: Rc<Cell<NetworkState>>,
+    validation_network: NetworkState,
+    fail_fetch: Rc<Cell<bool>>,
+}
+
+impl WiredCore {
+    fn new(scenario: Scenario, base_url: Option<&str>) -> Self {
+        Self {
+            inner: FakeCore::new(scenario),
+            base_url: Rc::new(RefCell::new(base_url.map(str::to_owned))),
+            status_network: Rc::new(Cell::new(NetworkState::Online)),
+            validation_network: NetworkState::Online,
+            fail_fetch: Rc::new(Cell::new(false)),
+        }
+    }
+}
+
+impl CoreApi for WiredCore {
+    fn status(&self) -> Report {
+        let mut report = self.inner.status();
+        report.network = self.status_network.get();
+        report
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        if self.fail_fetch.replace(false) {
+            return Err(
+                Issue::new(ErrorCode::Network).with_detail("simulated revalidation failure")
+            );
+        }
+        let mut validation = self.inner.fetch_models(key)?;
+        validation.endpoint = self
+            .base_url
+            .borrow()
+            .clone()
+            .map(|base_url| ValidatedEndpoint {
+                base_url,
+                network: self.validation_network,
+            });
+        Ok(validation)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+#[derive(Default)]
+struct ClipboardStandIn {
+    entries: Vec<String>,
+}
+
+impl ClipboardStandIn {
+    fn write(&mut self, value: &str) {
+        self.entries.push(value.to_owned());
+    }
 }
 
 #[test]
@@ -279,6 +349,15 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.settings_about_heading(),
     ] {
         strings.push(value.to_owned());
+    }
+    for reason in [
+        ManualCopyUnavailable::DemoData,
+        ManualCopyUnavailable::NoKey,
+        ManualCopyUnavailable::NoCatalog,
+        ManualCopyUnavailable::Offline,
+        ManualCopyUnavailable::NotWired,
+    ] {
+        strings.push(copy.manual_copy_unavailable(reason).combined());
     }
     strings.push(copy.uninstalled_summary(7));
     strings.push(copy.uninstalled_disclosure(7));
@@ -839,7 +918,12 @@ fn screen_transitions_and_settings_language_work() {
     session.set_screen(Screen::Steps);
     assert_eq!(session.state.screen, Screen::Steps);
     let steps = session.text_snapshot();
-    assert!(steps.iter().any(|line| line.contains("Base URL")));
+    assert!(
+        steps
+            .iter()
+            .any(|line| line.contains("还没有接通真实服务地址"))
+    );
+    assert!(!steps.iter().any(|line| line.starts_with("Base URL:")));
     assert!(steps.iter().any(|line| line.contains("Cursor")));
     assert!(steps.iter().any(|line| line.contains("Cline")));
 
@@ -869,6 +953,264 @@ fn screen_transitions_and_settings_language_work() {
 }
 
 #[test]
+fn manual_copy_writes_the_validated_values_without_cached_online_status() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    core.status_network.set(NetworkState::Unknown);
+    let base_url = core.base_url.clone();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    assert_eq!(session.state.status.network, NetworkState::Unknown);
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core validates");
+    session.set_screen(Screen::Steps);
+
+    let mut clipboard = ClipboardStandIn::default();
+    let mut copied = Vec::new();
+    for field in ManualField::ALL {
+        copied.push(
+            session
+                .copy_manual_value(field, |value| clipboard.write(value))
+                .expect("wired values copy"),
+        );
+    }
+
+    assert_eq!(
+        copied,
+        vec![
+            "http://127.0.0.1:9443/v1",
+            "sk-emulator-key",
+            "claude-sonnet-4-5"
+        ]
+    );
+    assert_eq!(clipboard.entries, copied);
+
+    // The address is bound to the validation that produced it. A core that
+    // changes its address afterwards cannot lend a new URL to the old key.
+    base_url.replace(Some("http://127.0.0.1:9555/v1".to_owned()));
+    let mut rebound = ClipboardStandIn::default();
+    let copied_url = session
+        .copy_manual_value(ManualField::BaseUrl, |value| rebound.write(value))
+        .expect("the validated address still copies");
+    assert_eq!(copied_url, "http://127.0.0.1:9443/v1");
+    assert_eq!(rebound.entries, vec!["http://127.0.0.1:9443/v1"]);
+
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line == "Base URL: http://127.0.0.1:9443/v1")
+    );
+    assert!(
+        !snapshot.iter().any(|line| line.contains("sk-emulator-key")),
+        "the full key must stay masked on screen"
+    );
+}
+
+#[test]
+fn demo_steps_never_expose_a_copyable_service_value() {
+    let session = preview_session(Scenario::Full, Screen::Steps, LanguageSetting::Chinese);
+    let mut clipboard = ClipboardStandIn::default();
+    for field in ManualField::ALL {
+        assert_eq!(
+            session.copy_manual_value(field, |value| clipboard.write(value)),
+            Err(ManualCopyUnavailable::DemoData)
+        );
+    }
+    assert!(clipboard.entries.is_empty());
+    let snapshot = session.text_snapshot();
+    assert!(
+        snapshot
+            .iter()
+            .any(|line| line.contains("演示数据不能作为可用配置"))
+    );
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("api.example.invalid"))
+    );
+    assert!(!snapshot.iter().any(|line| line.starts_with("Base URL:")));
+}
+
+#[test]
+fn switching_or_invalidating_a_key_drops_manual_values() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let fail_fetch = core.fail_fetch.clone();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core validates");
+    assert!(session.manual_config().is_ok());
+
+    // Revalidating the same key still withdraws the prior pair first. A failed
+    // attempt must not leave the old key, address, or model copyable.
+    session.set_test_key_input("sk-emulator-key");
+    fail_fetch.set(true);
+    let issue = session
+        .submit_key()
+        .expect_err("the repeated validation fails");
+    assert_eq!(issue.code, ErrorCode::Network);
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoKey),
+        "a failed same-key validation must not keep the old pair"
+    );
+
+    session.set_test_key_input("invalid");
+    let issue = session
+        .submit_key()
+        .expect_err("the second key is rejected");
+    assert_eq!(issue.code, ErrorCode::InvalidKey);
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoKey),
+        "a rejected switch must not keep the old account's values"
+    );
+    let mut clipboard = ClipboardStandIn::default();
+    assert_eq!(
+        session.copy_manual_value(ManualField::Key, |value| clipboard.write(value)),
+        Err(ManualCopyUnavailable::NoKey)
+    );
+    assert!(clipboard.entries.is_empty());
+
+    session.set_test_key_input("sk-emulator-key");
+    session
+        .submit_key()
+        .expect("the original key validates again");
+    session.set_test_key_input("sk-other-key");
+    session.submit_key().expect("the replacement key validates");
+    let copied_key = session
+        .copy_manual_value(ManualField::Key, |value| clipboard.write(value))
+        .expect("the current key copies");
+    assert_eq!(copied_key, "sk-other-key");
+
+    session.set_test_catalog(Some(Catalog { models: vec![] }));
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoCatalog)
+    );
+
+    // A later catalog cannot lend its replacement model to the validated key.
+    session.set_test_catalog(Some(Catalog {
+        models: vec![Model {
+            id: "replacement-model".to_owned(),
+            display_name: "Replacement".to_owned(),
+        }],
+    }));
+    assert_eq!(
+        session.copy_manual_value(ManualField::Model, |value| clipboard.write(value)),
+        Err(ManualCopyUnavailable::NoCatalog)
+    );
+    assert_eq!(
+        clipboard.entries,
+        vec!["sk-other-key"],
+        "only values from the successful validation were ever copied"
+    );
+}
+
+#[test]
+fn change_key_withdraws_copyable_values_even_when_cancelled() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-emulator-key");
+    session.submit_key().expect("wired core validates");
+    assert!(session.manual_config().is_ok());
+
+    session.change_key();
+    assert_eq!(session.state.screen, Screen::Key);
+    assert_eq!(session.state.key_state, KeyState::Missing);
+    assert!(session.state.key_input.is_empty());
+    assert!(!session.has_key());
+    assert_eq!(
+        session.manual_config(),
+        Err(ManualCopyUnavailable::NoKey),
+        "Change Key must withdraw the old pair before any replacement validates"
+    );
+
+    // Cancelling by leaving the key screen changes nothing: no old value comes
+    // back and nothing reaches the clipboard.
+    session.back_to_clients();
+    session.set_screen(Screen::Steps);
+    let mut clipboard = ClipboardStandIn::default();
+    for field in ManualField::ALL {
+        assert_eq!(
+            session.copy_manual_value(field, |value| clipboard.write(value)),
+            Err(ManualCopyUnavailable::NoKey)
+        );
+    }
+    assert!(clipboard.entries.is_empty());
+}
+
+#[test]
+fn non_online_reports_revoke_copy_until_revalidation() {
+    for non_online in [NetworkState::Offline, NetworkState::Unknown] {
+        let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+        let network = core.status_network.clone();
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("wired core validates");
+        assert!(session.manual_config().is_ok());
+
+        for report in [non_online, NetworkState::Online] {
+            network.set(report);
+            session.refresh_status();
+            assert_eq!(
+                session.copy_manual_value(ManualField::Key, |_| panic!("must not write")),
+                Err(ManualCopyUnavailable::Offline),
+                "report {report:?} must not restore proof lost to {non_online:?}"
+            );
+        }
+
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("wired core revalidates");
+        assert!(session.manual_config().is_ok());
+    }
+}
+
+#[test]
+fn online_status_cannot_supply_missing_request_proof() {
+    for non_online in [NetworkState::Offline, NetworkState::Unknown] {
+        let mut core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+        core.validation_network = non_online;
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        assert_eq!(session.state.status.network, NetworkState::Online);
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("a catalog is available");
+        for refresh in [false, true] {
+            if refresh {
+                session.refresh_status();
+            }
+            for field in ManualField::ALL {
+                assert_eq!(
+                    session.copy_manual_value(field, |_| panic!("must not write")),
+                    Err(ManualCopyUnavailable::Offline)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn manual_copy_fails_closed_without_a_validated_endpoint() {
+    let (unwired, _) = session_with_key(Scenario::Full);
+    assert_eq!(
+        unwired.manual_config(),
+        Err(ManualCopyUnavailable::NotWired),
+        "a core without a real address must disable copying"
+    );
+
+    let mut ordinary =
+        ui::ordinary::ordinary_session_with_detection(native_inventory(&[]), Language::Chinese);
+    ordinary.set_test_key_input("sk-emulator-key");
+    assert_eq!(ordinary.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(
+        ordinary.submit_key().expect_err("ordinary is unwired").code,
+        ErrorCode::UnsupportedReplace
+    );
+    assert_eq!(
+        ordinary.copy_manual_value(ManualField::Key, |_| panic!("ordinary must not write")),
+        Err(ManualCopyUnavailable::NoKey)
+    );
+}
+
+#[test]
 fn preview_is_fixed_to_the_demo_token_only() {
     let key_screen = preview_session(Scenario::Full, Screen::Key, LanguageSetting::Chinese);
     let key_text = key_screen.text_snapshot();
@@ -888,7 +1230,7 @@ fn preview_is_fixed_to_the_demo_token_only() {
     );
 
     let validated = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
-    assert_eq!(validated.key_for_copy(), Some(DEMO_TOKEN));
+    assert!(validated.has_key());
     assert!(DEMO_TOKEN.starts_with("alloto-demo-token-invalid"));
     assert!(DEMO_TOKEN.contains("invalid"));
     assert_eq!(
@@ -899,7 +1241,11 @@ fn preview_is_fixed_to_the_demo_token_only() {
             .map(|catalog| catalog.models.len()),
         Some(5)
     );
-    assert_eq!(STEPS_BASE_URL, "https://api.example.invalid/v1");
+    assert_eq!(
+        validated.manual_config(),
+        Err(ManualCopyUnavailable::DemoData),
+        "the demo must never offer its values as usable configuration"
+    );
 }
 
 #[test]
@@ -948,8 +1294,12 @@ fn manual_setup_copy_is_formal_and_points_at_third_party_terms() {
 
         let intro = copy.steps_intro().to_lowercase();
         assert!(
-            intro.contains("示例") || intro.contains("example"),
-            "shown values are not marked as examples: {intro}"
+            intro.contains("服务值") || intro.contains("service values"),
+            "manual steps do not name the service values: {intro}"
+        );
+        assert!(
+            !intro.contains("示例") && !intro.contains("example"),
+            "manual steps still call the values examples: {intro}"
         );
         let done = if copy.language.is_chinese() {
             "我填好了"
@@ -1912,7 +2262,7 @@ impl CoreApi for UndoReportsConfigured {
         self.inner.status()
     }
 
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.inner.fetch_models(key)
     }
 

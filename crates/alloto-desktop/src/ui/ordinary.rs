@@ -14,8 +14,8 @@
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, NetworkState,
-    Report, Scope, Selection, Target, configure_method,
+    ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, KeyValidation,
+    NetworkState, Report, Scope, Selection, Target, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -151,7 +151,7 @@ impl CoreApi for OrdinaryCore {
             .unwrap_or_else(status_report)
     }
 
-    fn fetch_models(&mut self, _key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
         Err(not_wired())
     }
 
