@@ -785,14 +785,25 @@ fn describe_observed(world: &World) -> String {
 #[cfg(target_os = "macos")]
 fn assert_direct_positive(world: &World) -> Result<(), String> {
     let records = world.records.lock().expect("records");
-    if !records.connects.is_empty() {
+    assert_direct_positive_records(&records)
+}
+
+/// The direct positive must reach the fixture origin without the proxy. Any
+/// CONNECT to the fixture hostname is proxy use even when the loopback proxy
+/// rejected it, and any established tunnel is proxy use. Rejected CONNECTs to
+/// unrelated hostnames are ambient runner traffic sharing the native system
+/// proxy and must not fail this phase.
+fn assert_direct_positive_records(records: &super::Records) -> Result<(), String> {
+    let authority = format!("{NATIVE_HOST}:443");
+    if records.connects.iter().any(|connect| {
+        connect.authority == authority || connect_established(connect.response_status)
+    }) {
         return Err(format!(
             "the direct positive /probe still used the proxy: {}",
-            describe_records(&records)
+            describe_records(records)
         ));
     }
-    require_origin(&records.origins, NATIVE_HOST, "/probe")?;
-    Ok(())
+    require_origin(&records.origins, NATIVE_HOST, "/probe")
 }
 
 fn describe_records(records: &super::Records) -> String {
@@ -4354,6 +4365,64 @@ mod parser_tests {
             let error = assert_bypassed_records(&records)
                 .expect_err("an established tunnel must fail the bypass phase");
             assert!(error.contains("established a CONNECT tunnel"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_ignores_rejected_unrelated_connects() {
+        let records = synthetic_records(
+            &[
+                ("ambient.invalid:443", Some(502)),
+                ("ambient.invalid:443", Some(407)),
+                ("ambient.invalid:443", None),
+            ],
+            &[(NATIVE_HOST, "/probe")],
+        );
+        assert_direct_positive_records(&records)
+            .expect("rejected ambient CONNECTs are not proxy use");
+        assert!(!describe_records(&records).contains("ambient.invalid"));
+    }
+
+    #[test]
+    fn direct_positive_evidence_rejects_any_fixture_hostname_attempt() {
+        for status in [Some(502), Some(407), None, Some(200)] {
+            let records = synthetic_records(
+                &[
+                    ("ambient.invalid:443", Some(502)),
+                    (FIXTURE_AUTHORITY, status),
+                ],
+                &[(NATIVE_HOST, "/probe")],
+            );
+            let error = assert_direct_positive_records(&records)
+                .expect_err("a fixture hostname CONNECT must fail the direct phase");
+            assert!(error.contains("still used the proxy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_rejects_every_established_tunnel() {
+        for status in [Some(200), Some(204), Some(299)] {
+            let records = synthetic_records(
+                &[("ambient.invalid:443", status)],
+                &[(NATIVE_HOST, "/probe")],
+            );
+            let error = assert_direct_positive_records(&records)
+                .expect_err("an established tunnel must fail the direct phase");
+            assert!(error.contains("still used the proxy"), "{error}");
+        }
+    }
+
+    #[test]
+    fn direct_positive_evidence_requires_the_exact_fixture_origin() {
+        for origins in [
+            vec![(NATIVE_HOST, "/desktop/latest.json")],
+            vec![("ambient.invalid", "/probe")],
+            vec![(NATIVE_HOST, "/probe?token=1")],
+        ] {
+            let records = synthetic_records(&[], &origins);
+            let error = assert_direct_positive_records(&records)
+                .expect_err("the exact fixture /probe origin is required");
+            assert!(error.contains("missing direct origin request"), "{error}");
         }
     }
 
