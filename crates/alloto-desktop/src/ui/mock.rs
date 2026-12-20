@@ -9,8 +9,8 @@ use std::rc::Rc;
 
 use super::contract::{
     ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
-    ErrorCode, InstallDetection, Issue, Model, NetworkState, OutcomeStatus, Report, Scope,
-    Selection, Target, TargetOutcome,
+    ErrorCode, InstallDetection, Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report,
+    Scope, Selection, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -230,7 +230,7 @@ impl CoreApi for FakeCore {
         self.status.clone()
     }
 
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.stats.borrow_mut().fetch_calls += 1;
         match self.scenario {
             Scenario::NoNetwork => {
@@ -243,7 +243,10 @@ impl CoreApi for FakeCore {
                 if value.is_empty() || value.eq_ignore_ascii_case("invalid") {
                     Err(Issue::new(ErrorCode::InvalidKey))
                 } else {
-                    Ok(self.catalog.clone())
+                    Ok(KeyValidation {
+                        catalog: self.catalog.clone(),
+                        endpoint: None,
+                    })
                 }
             }
         }

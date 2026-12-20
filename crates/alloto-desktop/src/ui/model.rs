@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, NetworkState, Report,
-    Scope, Selection, Target,
+    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, KeyValidation,
+    NetworkState, Report, Scope, Selection, Target, ValidatedEndpoint,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 
@@ -132,12 +132,10 @@ impl ManualConfig {
 /// means a later status refresh, catalog sync, or core change cannot mix a new
 /// address or model with an old key. Losing online proof is permanent for this
 /// evidence: the user must validate again instead of restoring a stale pair.
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct ManualEvidence {
-    base_url: Option<String>,
-    key: String,
+    endpoint: Option<ValidatedEndpoint>,
+    key: ApiKey,
     model: Option<String>,
-    online: bool,
 }
 
 /// Why the manual setup screen cannot offer real values to copy. Every reason
@@ -150,7 +148,7 @@ pub enum ManualCopyUnavailable {
     NoKey,
     /// The validated key has no catalog, or the catalog has no model.
     NoCatalog,
-    /// The last report says the connection is offline.
+    /// The validation did not prove the service was online, or later lost proof.
     Offline,
     /// This build has no real service address wired, so no value is real.
     NotWired,
@@ -335,7 +333,7 @@ impl UiSession {
     }
 
     /// The real values manual-client setup may offer. All three values come
-    /// from one successful validation: the address the core exposed then, the
+    /// from one successful validation: the address the request used, the
     /// key that produced the catalog, and the model that catalog first named.
     /// The current catalog must still contain that model, and the online proof
     /// captured by that validation must still hold. A demo window never
@@ -350,11 +348,8 @@ impl UiSession {
         let Some(key) = self.key.as_ref() else {
             return Err(ManualCopyUnavailable::NoKey);
         };
-        if evidence.key != key.expose() {
+        if &evidence.key != key {
             return Err(ManualCopyUnavailable::NoKey);
-        }
-        if !evidence.online || self.state.status.network != NetworkState::Online {
-            return Err(ManualCopyUnavailable::Offline);
         }
         let Some(model) = self
             .state
@@ -367,15 +362,18 @@ impl UiSession {
         if evidence.model.as_deref() != Some(model) {
             return Err(ManualCopyUnavailable::NoCatalog);
         }
-        let Some(base_url) = evidence
-            .base_url
+        let Some(endpoint) = evidence
+            .endpoint
             .as_ref()
-            .filter(|url| !url.trim().is_empty())
+            .filter(|endpoint| !endpoint.base_url.trim().is_empty())
         else {
             return Err(ManualCopyUnavailable::NotWired);
         };
+        if endpoint.network != NetworkState::Online {
+            return Err(ManualCopyUnavailable::Offline);
+        }
         Ok(ManualConfig {
-            base_url: base_url.clone(),
+            base_url: endpoint.base_url.clone(),
             key: key.expose().to_owned(),
             model: model.to_owned(),
         })
@@ -418,18 +416,13 @@ impl UiSession {
         self.manual = None;
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
-            Ok(catalog) => {
-                let evidence = ManualEvidence {
-                    base_url: self
-                        .core
-                        .manual_base_url()
-                        .filter(|url| !url.trim().is_empty()),
-                    key: candidate.expose().to_owned(),
+            Ok(KeyValidation { catalog, endpoint }) => {
+                self.manual = Some(ManualEvidence {
+                    endpoint,
+                    key: candidate.clone(),
                     model: catalog.first_model_id().map(str::to_owned),
-                    online: self.state.status.network == NetworkState::Online,
-                };
+                });
                 self.state.catalog = Some(catalog);
-                self.manual = Some(evidence);
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
                 self.key = Some(candidate);
@@ -450,9 +443,9 @@ impl UiSession {
     /// fresh successful validation.
     fn observe_network(&mut self, network: NetworkState) {
         if network != NetworkState::Online
-            && let Some(evidence) = self.manual.as_mut()
+            && let Some(endpoint) = self.manual.as_mut().and_then(|e| e.endpoint.as_mut())
         {
-            evidence.online = false;
+            endpoint.network = network;
         }
     }
 

@@ -11,8 +11,8 @@ use alloto_core::install::{
 };
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
-    Issue, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection, Target,
-    TargetOutcome,
+    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope,
+    Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::mock::{
@@ -31,12 +31,12 @@ fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     (session, stats)
 }
 
-/// A fake core with an explicit service address, standing in for a future
-/// wired setup adapter. Ordinary and preview cores never return one.
+/// A simulated adapter with independent validation and status evidence.
 struct WiredCore {
     inner: FakeCore,
     base_url: Rc<RefCell<Option<String>>>,
-    network: Rc<Cell<NetworkState>>,
+    status_network: Rc<Cell<NetworkState>>,
+    validation_network: NetworkState,
     fail_fetch: Rc<Cell<bool>>,
 }
 
@@ -45,7 +45,8 @@ impl WiredCore {
         Self {
             inner: FakeCore::new(scenario),
             base_url: Rc::new(RefCell::new(base_url.map(str::to_owned))),
-            network: Rc::new(Cell::new(NetworkState::Online)),
+            status_network: Rc::new(Cell::new(NetworkState::Online)),
+            validation_network: NetworkState::Online,
             fail_fetch: Rc::new(Cell::new(false)),
         }
     }
@@ -54,17 +55,26 @@ impl WiredCore {
 impl CoreApi for WiredCore {
     fn status(&self) -> Report {
         let mut report = self.inner.status();
-        report.network = self.network.get();
+        report.network = self.status_network.get();
         report
     }
 
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         if self.fail_fetch.replace(false) {
             return Err(
                 Issue::new(ErrorCode::Network).with_detail("simulated revalidation failure")
             );
         }
-        self.inner.fetch_models(key)
+        let mut validation = self.inner.fetch_models(key)?;
+        validation.endpoint = self
+            .base_url
+            .borrow()
+            .clone()
+            .map(|base_url| ValidatedEndpoint {
+                base_url,
+                network: self.validation_network,
+            });
+        Ok(validation)
     }
 
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
@@ -77,10 +87,6 @@ impl CoreApi for WiredCore {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
-    }
-
-    fn manual_base_url(&self) -> Option<String> {
-        self.base_url.borrow().clone()
     }
 }
 
@@ -942,10 +948,12 @@ fn screen_transitions_and_settings_language_work() {
 }
 
 #[test]
-fn manual_copy_writes_only_the_current_wired_values() {
+fn manual_copy_writes_the_validated_values_without_cached_online_status() {
     let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    core.status_network.set(NetworkState::Unknown);
     let base_url = core.base_url.clone();
     let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    assert_eq!(session.state.status.network, NetworkState::Unknown);
     session.set_test_key_input("sk-emulator-key");
     session.submit_key().expect("wired core validates");
     session.set_screen(Screen::Steps);
@@ -1126,58 +1134,74 @@ fn change_key_withdraws_copyable_values_even_when_cancelled() {
 }
 
 #[test]
-fn offline_unknown_and_unwired_connections_cannot_copy_stale_values() {
-    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
-    let network = core.network.clone();
-    let mut session = UiSession::new(Box::new(core), Language::Chinese);
-    session.set_test_key_input("sk-emulator-key");
-    session.submit_key().expect("wired core validates");
+fn non_online_reports_revoke_copy_until_revalidation() {
+    for non_online in [NetworkState::Offline, NetworkState::Unknown] {
+        let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+        let network = core.status_network.clone();
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("wired core validates");
+        assert!(session.manual_config().is_ok());
 
-    network.set(NetworkState::Offline);
-    session.refresh_status();
-    let mut clipboard = ClipboardStandIn::default();
-    assert_eq!(
-        session.copy_manual_value(ManualField::BaseUrl, |value| clipboard.write(value)),
-        Err(ManualCopyUnavailable::Offline)
-    );
-    assert!(clipboard.entries.is_empty());
+        for report in [non_online, NetworkState::Online] {
+            network.set(report);
+            session.refresh_status();
+            assert_eq!(
+                session.copy_manual_value(ManualField::Key, |_| panic!("must not write")),
+                Err(ManualCopyUnavailable::Offline),
+                "report {report:?} must not restore proof lost to {non_online:?}"
+            );
+        }
 
-    // Coming back online does not restore evidence withdrawn while offline.
-    network.set(NetworkState::Online);
-    session.refresh_status();
-    assert_eq!(
-        session.copy_manual_value(ManualField::Key, |value| clipboard.write(value)),
-        Err(ManualCopyUnavailable::Offline),
-        "an offline withdrawal stays withdrawn until the key is validated again"
-    );
-    assert!(clipboard.entries.is_empty());
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("wired core revalidates");
+        assert!(session.manual_config().is_ok());
+    }
+}
 
-    // Unknown is not online proof either, and validating while unknown cannot
-    // become copyable just because a later report says online.
-    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
-    core.network.set(NetworkState::Unknown);
-    let network = core.network.clone();
-    let mut unknown = UiSession::new(Box::new(core), Language::Chinese);
-    unknown.set_test_key_input("sk-emulator-key");
-    unknown.submit_key().expect("the fetch itself succeeds");
-    assert_eq!(
-        unknown.manual_config(),
-        Err(ManualCopyUnavailable::Offline),
-        "a successful fetch with an unknown network is not online proof"
-    );
-    network.set(NetworkState::Online);
-    unknown.refresh_status();
-    assert_eq!(
-        unknown.manual_config(),
-        Err(ManualCopyUnavailable::Offline),
-        "going online later must not restore the unknown-network validation"
-    );
+#[test]
+fn online_status_cannot_supply_missing_request_proof() {
+    for non_online in [NetworkState::Offline, NetworkState::Unknown] {
+        let mut core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+        core.validation_network = non_online;
+        let mut session = UiSession::new(Box::new(core), Language::Chinese);
+        assert_eq!(session.state.status.network, NetworkState::Online);
+        session.set_test_key_input("sk-emulator-key");
+        session.submit_key().expect("a catalog is available");
+        for refresh in [false, true] {
+            if refresh {
+                session.refresh_status();
+            }
+            for field in ManualField::ALL {
+                assert_eq!(
+                    session.copy_manual_value(field, |_| panic!("must not write")),
+                    Err(ManualCopyUnavailable::Offline)
+                );
+            }
+        }
+    }
+}
 
+#[test]
+fn manual_copy_fails_closed_without_a_validated_endpoint() {
     let (unwired, _) = session_with_key(Scenario::Full);
     assert_eq!(
         unwired.manual_config(),
         Err(ManualCopyUnavailable::NotWired),
         "a core without a real address must disable copying"
+    );
+
+    let mut ordinary =
+        ui::ordinary::ordinary_session_with_detection(native_inventory(&[]), Language::Chinese);
+    ordinary.set_test_key_input("sk-emulator-key");
+    assert_eq!(ordinary.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(
+        ordinary.submit_key().expect_err("ordinary is unwired").code,
+        ErrorCode::UnsupportedReplace
+    );
+    assert_eq!(
+        ordinary.copy_manual_value(ManualField::Key, |_| panic!("ordinary must not write")),
+        Err(ManualCopyUnavailable::NoKey)
     );
 }
 
@@ -1993,7 +2017,7 @@ impl CoreApi for UndoReportsConfigured {
         self.inner.status()
     }
 
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
         self.inner.fetch_models(key)
     }
 

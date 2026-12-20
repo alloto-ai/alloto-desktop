@@ -19,7 +19,10 @@ use std::rc::Rc;
 
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
-use ui::contract::{ApiKey, Catalog, CoreApi, Issue, Report, Selection, Target};
+use ui::contract::{
+    ApiKey, Catalog, CoreApi, Issue, KeyValidation, NetworkState, Report, Selection, Target,
+    ValidatedEndpoint,
+};
 use ui::copy::{Language, LanguageSetting};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
@@ -46,8 +49,13 @@ impl CoreApi for ServiceCore {
         self.inner.status()
     }
 
-    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
-        self.inner.fetch_models(key)
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        let mut validation = self.inner.fetch_models(key)?;
+        validation.endpoint = Some(ValidatedEndpoint {
+            base_url: self.base_url.to_owned(),
+            network: NetworkState::Online,
+        });
+        Ok(validation)
     }
 
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
@@ -60,10 +68,6 @@ impl CoreApi for ServiceCore {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
-    }
-
-    fn manual_base_url(&self) -> Option<String> {
-        Some(self.base_url.to_owned())
     }
 }
 
@@ -299,6 +303,9 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
         Some("http://127.0.0.1:9443/v1")
     );
 
+    let sentinel = "clipboard sentinel before Change Key";
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned()));
+
     // Change Key withdraws the pair before any replacement is validated.
     activate(cx, "nav-settings");
     activate(cx, "btn-change-key");
@@ -322,7 +329,7 @@ async fn copy_button_uses_the_test_clipboard_and_change_key_withdraws_values(
         cx.read_from_clipboard()
             .and_then(|item| item.text())
             .as_deref(),
-        Some("http://127.0.0.1:9443/v1"),
+        Some(sentinel),
         "cancelling Change Key must not copy the withdrawn values again"
     );
     window
