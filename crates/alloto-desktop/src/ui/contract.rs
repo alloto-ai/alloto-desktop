@@ -16,6 +16,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use alloto_core::CLIENTS;
 
@@ -358,6 +359,15 @@ pub struct ValidatedEndpoint {
     pub network: NetworkState,
 }
 
+/// A blocking key check that can be moved to a background executor.
+///
+/// The ordinary Key screen uses this so one explicit submit performs exactly
+/// one `GET /v1/models` off the UI thread. Implementations must not log,
+/// serialize, or otherwise expose the supplied key.
+pub trait KeyValidator: Send + Sync {
+    fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue>;
+}
+
 /// Whether the report could consult the supported install evidence sources.
 ///
 /// `installed: false` always means "no supported evidence", never a confirmed
@@ -597,6 +607,12 @@ pub trait CoreApi {
     /// What this core can actually do. Every core states it explicitly so a
     /// not-yet-wired build cannot inherit a demo success by accident.
     fn capabilities(&self) -> Capabilities;
+
+    /// The blocking model-list validator for the ordinary Key screen. A preview
+    /// or synchronous fake returns `None` and keeps using `fetch_models`.
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        None
+    }
 
     /// The last successful model sync, for the settings screen. The preview
     /// core supplies its fixed clock; a real adapter supplies the real time.
