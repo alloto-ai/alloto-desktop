@@ -5,8 +5,9 @@
 # packages with the existing guarded script, mounts the produced DMG read-only,
 # copies Alloto.app into a throwaway Applications root, and launches *that*
 # installed executable with the D0 probe flags. The run only passes when the
-# SHA-256 chain below holds, the probe marker is observed, and the D0 PNG
-# validator accepts the screenshot:
+# SHA-256 chain below holds, the probe marker is observed, exactly one on-screen
+# window is proven to belong to the launched PID, that exact window is captured
+# (never the desktop), and the D0 PNG validator accepts the image:
 #
 #   DMG bytes -> packaged app executable -> DMG-mounted executable
 #             -> installed executable -> the launched probe process
@@ -21,7 +22,9 @@
 #     secrets, no environment, no write token, no self-hosted or paid runner,
 #   * no installer upload, no GitHub Release, no R2/DNS/registry step, no
 #     publication of any kind; the only artifact is the already-validated
-#     sanitized screenshot (plus diagnostic probe logs on failure),
+#     screenshot of the single on-screen window owned by the launched PID
+#     (plus diagnostic probe logs on failure); a runner that cannot prove that
+#     owner/window fails closed and never uploads desktop content,
 #   * the package is unsigned and local; nothing is signed, notarized, or
 #     Gatekeeper/quarantine-tested,
 #   * no updater staging, promotion, activation, two-version native upgrade, or
@@ -147,8 +150,11 @@ jobs:
             --screenshot "$SMOKE_SCREENSHOT" \
             --github-summary "$GITHUB_STEP_SUMMARY"
 
-      # Publish only the exact PNG the validator already accepted. There is no
-      # `always()`: a failed smoke never uploads an unvalidated screenshot.
+      # Publish only the exact PNG the validator already accepted. The capture
+      # step already failed closed unless the window was proven to belong to
+      # the launched PID before and after capture, so no desktop image can be
+      # uploaded. There is no `always()`: a failed smoke never uploads an
+      # unvalidated screenshot.
       - name: Upload validated screenshot
         if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -179,7 +185,7 @@ jobs:
           {
             echo "### Installed package smoke capability record"
             echo ""
-            echo "- macOS 15 ARM64: DMG install, installed-executable launch, probe marker, and validated screenshot are attempted by this job."
+            echo "- macOS 15 ARM64: DMG install, installed-executable launch, probe marker, proven owned-window capture, and validated screenshot are attempted by this job."
             echo "- Windows: installation, launch, and screenshot were **not attempted** in this slice. The per-user NSIS installer writes %LOCALAPPDATA%, an HKCU uninstall entry, and a Start Menu shortcut, so it cannot be confined to this harness's isolated roots; extracting the setup executable is not an installation and is not claimed as one. Windows package bytes remain covered by desktop-packaging-prototype.yml."
             echo "- Not claimed on any platform: updater activation, two-version native upgrade, rollback, signing, notarization, installer publication, or a production request."
             echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."

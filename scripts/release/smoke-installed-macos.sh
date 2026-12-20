@@ -9,13 +9,17 @@
 #   DMG bytes -> packaged app executable -> DMG-mounted executable
 #             -> installed executable -> the process launched for the probe
 #
-# The job only succeeds after the probe marker is observed, the screenshot is
-# taken, and the D0 PNG validator accepts it. Evidence (digests, installed path,
-# marker, screenshot digest) goes to stdout and optionally to
-# GITHUB_STEP_SUMMARY.
+# The job only succeeds after the probe marker is observed, the probe window is
+# proven to be owned by the launched PID, that exact window is captured (never
+# the surrounding desktop), and the D0 PNG validator accepts the image.
+# Evidence (digests, installed path, window identity, screenshot digest) goes
+# to stdout and optionally to GITHUB_STEP_SUMMARY.
 #
 # Boundaries:
 #   * no build-tree app is launched; only the installed copy is,
+#   * only the on-screen window owned by the launched PID is captured; a runner
+#     that cannot prove exactly one such window fails closed, and full-desktop
+#     content is never uploaded,
 #   * no update is staged, promoted, activated, rolled back, or downloaded,
 #   * no signing, notarization, upload of installers, or publication happens,
 #   * no Windows installer is executed (see the workflow header for why), and
@@ -36,6 +40,7 @@ HDIUTIL=${HDIUTIL:-/usr/bin/hdiutil}
 DITTO=${DITTO:-/usr/bin/ditto}
 SCREENCAPTURE=${SCREENCAPTURE:-/usr/sbin/screencapture}
 XCRUN=${XCRUN:-xcrun}
+WINDOW_LOOKUP=${WINDOW_LOOKUP:-}
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
@@ -167,6 +172,45 @@ find_dmg() {
   printf '%s\n' "$dmg"
 }
 
+lookup_window() {
+  local repo_root=$1 pid=$2
+  if [ -n "$WINDOW_LOOKUP" ]; then
+    "$WINDOW_LOOKUP" "$pid"
+  else
+    "$XCRUN" swift "$repo_root/scripts/release/macos-window-id.swift" "$pid"
+  fi
+}
+
+# Prove the tracked process owns exactly one normal, on-screen window. The
+# helper filters by PID, and this shell check independently verifies the owner
+# PID and dimensions it reports, so a wrong-owner or ambiguous result fails
+# closed instead of capturing an unrelated window.
+prove_window() {
+  local repo_root=$1 pid=$2 line window_id owner width height extra
+  line=$(lookup_window "$repo_root" "$pid") || return 1
+  [ "$(printf '%s\n' "$line" | wc -l | tr -d ' ')" -eq 1 ] ||
+    { echo "FAIL: window lookup must print exactly one line" >&2; return 1; }
+  window_id=""
+  owner=""
+  width=""
+  height=""
+  extra=""
+  read -r window_id owner width height extra <<EOF
+$line
+EOF
+  [ -z "$extra" ] ||
+    { echo "FAIL: window lookup must print '<id> <owner> <width> <height>': '$line'" >&2; return 1; }
+  case "$window_id$owner$width$height" in
+    '' | *[!0-9]*) echo "FAIL: window lookup returned non-numeric fields: '$line'" >&2; return 1 ;;
+  esac
+  [ "$window_id" -gt 0 ] || { echo "FAIL: invalid window id: '$line'" >&2; return 1; }
+  [ "$width" -gt 0 ] && [ "$height" -gt 0 ] ||
+    { echo "FAIL: window has no positive capture bounds: '$line'" >&2; return 1; }
+  [ "$owner" -eq "$pid" ] ||
+    { echo "FAIL: window $window_id belongs to pid $owner, not the tracked pid $pid" >&2; return 1; }
+  printf '%s %s %s %s\n' "$window_id" "$owner" "$width" "$height"
+}
+
 cleanup() {
   if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
     kill "$APP_PID" 2>/dev/null || true
@@ -182,6 +226,7 @@ write_summary() {
   local summary=$1 target=$2 dmg=$3 dmg_bytes=$4 dmg_digest=$5 packaged_digest=$6
   local mounted_digest=$7 installed_path=$8 installed_digest=$9 root=${10}
   local marker_digest=${11} screenshot=${12} screenshot_bytes=${13} screenshot_digest=${14}
+  local window_line=${15}
   {
     echo "### Installed package smoke: $target"
     echo ""
@@ -195,6 +240,9 @@ write_summary() {
     echo "- installed app executable: \`$installed_path\`"
     echo "- installed executable sha256: \`$installed_digest\` (matched the DMG-mounted executable)"
     echo "- probe marker sha256: \`$marker_digest\` (frame_callback=observed; process alive at marker and screenshot)"
+    echo "- captured window: \`$window_line\` (window id, owner PID, width, height)"
+    echo "- capture scope: that owned window only via \`screencapture -l\`; no full-desktop capture"
+    echo "- window proof: the same PID-owned window was proven before and after capture; the process stayed alive"
     echo "- screenshot: \`$(basename "$screenshot")\`, $screenshot_bytes bytes, sha256 \`$screenshot_digest\`"
     echo "- screenshot validator: PASS (probe background and all three marker blocks)"
     echo "- installed-app minimum OS check: PASS (exactly macOS 12.0.0)"
@@ -380,9 +428,22 @@ main() {
   echo "Observed probe marker (installed process still running):"
   cat "$marker"
 
+  local window_line window_id
+  window_line=$(prove_window "$repo_root" "$APP_PID") ||
+    fail "could not prove the installed app owns exactly one on-screen window"
+  window_id=${window_line%% *}
+  echo "Proven window: $window_line (owner pid $APP_PID)"
+
   sleep 3
-  kill -0 "$APP_PID" 2>/dev/null || fail "installed app exited before the screenshot"
-  "$SCREENCAPTURE" -x "$screenshot_path" || fail "screencapture failed"
+  kill -0 "$APP_PID" 2>/dev/null || fail "installed app exited before the window capture"
+  "$SCREENCAPTURE" -x "-l$window_id" "$screenshot_path" ||
+    fail "screencapture failed for proven window $window_id"
+  kill -0 "$APP_PID" 2>/dev/null || fail "installed app exited after the window capture"
+  local captured_window_line
+  captured_window_line=$(prove_window "$repo_root" "$APP_PID") ||
+    fail "could not re-prove the window owner after capture"
+  [ "$captured_window_line" = "$window_line" ] ||
+    fail "the proven window changed identity or owner during capture; refusing the image"
   [ -s "$screenshot_path" ] || fail "screenshot is empty: $screenshot_path"
   "$validator_path" "$screenshot_path" || fail "screenshot did not pass the D0 PNG validator"
   local screenshot_bytes screenshot_digest marker_digest
@@ -402,7 +463,7 @@ main() {
   if [ -n "$summary" ]; then
     write_summary "$summary" "macos-15" "$dmg" "$dmg_bytes" "$dmg_digest" "$packaged_digest" \
       "$mounted_digest" "$installed_path" "$installed_digest" "$root" "$marker_digest" \
-      "$screenshot_path" "$screenshot_bytes" "$screenshot_digest"
+      "$screenshot_path" "$screenshot_bytes" "$screenshot_digest" "$window_line"
   fi
   echo "ok    launched only the installed copy, observed the D0 probe, and validated the screenshot"
   echo "      no updater activation, signing, installer execution, upload, or publication happened"

@@ -233,7 +233,13 @@ cat >"$work/fake-bin/screencapture" <<'FAKE_SCREENCAPTURE'
 #!/usr/bin/env bash
 set -euo pipefail
 [ "${1:-}" = "-x" ] || exit 1
-printf 'fake-png' >"$2"
+case "${2:-}" in
+  -l*) window=${2#-l} ;;
+  *) exit 1 ;;
+esac
+[ -n "$window" ] && [ -n "${3:-}" ] || exit 1
+printf '%s\n' "$2" >>"${FAKE_CAPTURE_LOG:?}"
+printf 'fake-png' >"$3"
 FAKE_SCREENCAPTURE
 cat >"$work/fake-bin/xcrun" <<'FAKE_XCRUN'
 #!/usr/bin/env bash
@@ -241,46 +247,82 @@ set -euo pipefail
 [ "${1:-}" = "lipo" ] && [ "${2:-}" = "-archs" ] || exit 1
 printf 'arm64\n'
 FAKE_XCRUN
+cat >"$work/fake-window-lookup" <<'FAKE_LOOKUP'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 %s 760 420\n' "$1"
+FAKE_LOOKUP
+cat >"$work/wrong-owner-lookup" <<'FAKE_WRONG_OWNER'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 64
+printf '4242 999 760 420\n'
+FAKE_WRONG_OWNER
+cat >"$work/failing-window-lookup" <<'FAKE_LOOKUP_FAILS'
+#!/usr/bin/env bash
+echo "no on-screen layer-0 window owned by pid $1" >&2
+exit 3
+FAKE_LOOKUP_FAILS
 cat >"$work/fake-validator" <<'FAKE_VALIDATOR'
 #!/usr/bin/env bash
 set -euo pipefail
 [ -f "$1" ] || exit 1
 echo "PASS: fixture probe window and marker row are visible"
 FAKE_VALIDATOR
-chmod +x "$work"/fake-bin/* "$work/fake-validator"
+chmod +x "$work"/fake-bin/* "$work/fake-window-lookup" "$work/wrong-owner-lookup" \
+  "$work/failing-window-lookup" "$work/fake-validator"
 
-env \
-  GITHUB_ACTIONS=true \
-  RUNNER_ENVIRONMENT=github-hosted \
-  RUNNER_OS=macOS \
-  RUNNER_TEMP="$work/temp" \
-  PATH="$work/fake-bin:$PATH" \
-  SHASUM=/usr/bin/shasum \
-  HDIUTIL="$work/fake-bin/hdiutil" \
-  DITTO="$work/fake-bin/ditto" \
-  SCREENCAPTURE="$work/fake-bin/screencapture" \
-  XCRUN="$work/fake-bin/xcrun" \
-  FAKE_DMG_APP="$fake_app" \
-  FAKE_LAUNCH_LOG="$work/launch.log" \
-  bash "$fake_scripts/smoke-installed-macos.sh" \
-  --validator "$work/fake-validator" \
-  --screenshot "$work/shot.png" \
-  --github-summary "$work/summary.md" >"$work/smoke-run.log" 2>&1 ||
-  { cat "$work/smoke-run.log" >&2; fail "fixture installed smoke did not complete"; }
+run_fixture_smoke() {
+  local lookup=$1 tag=$2
+  env \
+    GITHUB_ACTIONS=true \
+    RUNNER_ENVIRONMENT=github-hosted \
+    RUNNER_OS=macOS \
+    RUNNER_TEMP="$work/temp" \
+    PATH="$work/fake-bin:$PATH" \
+    SHASUM=/usr/bin/shasum \
+    HDIUTIL="$work/fake-bin/hdiutil" \
+    DITTO="$work/fake-bin/ditto" \
+    SCREENCAPTURE="$work/fake-bin/screencapture" \
+    XCRUN="$work/fake-bin/xcrun" \
+    WINDOW_LOOKUP="$lookup" \
+    FAKE_DMG_APP="$fake_app" \
+    FAKE_LAUNCH_LOG="$work/launch.log" \
+    FAKE_CAPTURE_LOG="$work/capture-$tag.log" \
+    bash "$fake_scripts/smoke-installed-macos.sh" \
+    --validator "$work/fake-validator" \
+    --screenshot "$work/shot-$tag.png" \
+    --github-summary "$work/summary-$tag.md"
+}
+
+if ! run_fixture_smoke "$work/fake-window-lookup" ok >"$work/smoke-run.log" 2>&1; then
+  cat "$work/smoke-run.log" >&2
+  fail "fixture installed smoke did not complete"
+fi
 
 grep -q 'ok    launched only the installed copy' "$work/smoke-run.log" ||
   fail "fixture installed smoke did not report success"
-grep -q 'frame_callback=observed' "$work/summary.md" || fail "summary did not record the probe marker"
-grep -q 'process alive at marker and screenshot' "$work/summary.md" ||
+grep -q 'Proven window: 4242 [0-9][0-9]* 760 420' "$work/smoke-run.log" ||
+  fail "fixture did not prove the PID-owned window before capture"
+grep -q '^-l4242$' "$work/capture-ok.log" ||
+  fail "fixture did not capture the proven window id only"
+grep -q 'frame_callback=observed' "$work/summary-ok.md" || fail "summary did not record the probe marker"
+grep -q 'process alive at marker and screenshot' "$work/summary-ok.md" ||
   fail "summary did not record the live probe process"
-grep -q 'Windows installation/launch remains unproven' "$work/summary.md" ||
+# shellcheck disable=SC2016 # literal markdown backticks
+grep -q 'captured window: `4242 [0-9][0-9]* 760 420`' "$work/summary-ok.md" ||
+  fail "summary did not record the owned window identity"
+grep -q 'no full-desktop capture' "$work/summary-ok.md" ||
+  fail "summary did not record the window-only capture scope"
+grep -q 'Windows installation/launch remains unproven' "$work/summary-ok.md" ||
   fail "summary did not record the Windows capability limit"
-grep -q 'no updater staging' "$work/summary.md" || fail "summary did not record the updater non-claim"
+grep -q 'no updater staging' "$work/summary-ok.md" || fail "summary did not record the updater non-claim"
 app_digest=$(digest_file "$fake_app")
-[ "$(grep -c "$app_digest" "$work/summary.md")" -eq 3 ] ||
+[ "$(grep -c "$app_digest" "$work/summary-ok.md")" -eq 3 ] ||
   fail "summary did not bind the packaged, mounted, and installed executable digests"
 dmg_digest=$(digest_file "$fake_repo/target/packager/macos-fixture/out/Alloto_0.1.0_aarch64.dmg")
-grep -q "$dmg_digest" "$work/summary.md" || fail "summary did not record the DMG digest"
+grep -q "$dmg_digest" "$work/summary-ok.md" || fail "summary did not record the DMG digest"
 grep -q 'Applications/Alloto.app/Contents/MacOS/alloto-desktop' "$work/launch.log" ||
   fail "the installed copy was not the launched path"
 if grep -q 'target/packager.*/build\|target/debug/alloto-desktop' "$work/launch.log"; then
@@ -289,7 +331,25 @@ fi
 ls "$work"/temp/alloto-installed-smoke-*/Applications/Alloto.app >/dev/null 2>&1 ||
   fail "the isolated installed app root was not retained"
 
-# 8. Static workflow contract: manual, read-only, macOS-only, no publication.
+# 8. A lookup that reports another owner, or cannot find a window, fails closed
+# before screencapture and never produces or uploads an image.
+if run_fixture_smoke "$work/wrong-owner-lookup" wrong-owner >"$work/wrong-owner.log" 2>&1; then
+  fail "the smoke accepted a window owned by a different pid"
+fi
+grep -q 'belongs to pid 999, not the tracked pid' "$work/wrong-owner.log" ||
+  fail "missing wrong-owner diagnostic"
+[ ! -e "$work/capture-wrong-owner.log" ] || fail "captured after a wrong-owner result"
+[ ! -e "$work/shot-wrong-owner.png" ] || fail "produced an image after a wrong-owner result"
+
+if run_fixture_smoke "$work/failing-window-lookup" lookup-fails >"$work/lookup-fails.log" 2>&1; then
+  fail "the smoke accepted a failed window lookup"
+fi
+grep -q 'could not prove the installed app owns exactly one on-screen window' "$work/lookup-fails.log" ||
+  fail "missing window-lookup failure diagnostic"
+[ ! -e "$work/capture-lookup-fails.log" ] || fail "captured after a failed window lookup"
+[ ! -e "$work/shot-lookup-fails.png" ] || fail "produced an image after a failed window lookup"
+
+# 9. Static workflow contract: manual, read-only, macOS-only, no publication.
 grep -qE '^on:$' "$workflow" || fail "workflow has no trigger block"
 grep -qE '^  workflow_dispatch:$' "$workflow" || fail "workflow is not workflow_dispatch"
 if grep -qE '^  (pull_request|pull_request_target|push|schedule):' "$workflow"; then
@@ -321,12 +381,29 @@ if grep -q 'desktop-installed-smoke' "$ci_workflow"; then
   fail "the required ci workflow references the manual installed smoke"
 fi
 
-# 9. Static script contract: installed copy only, isolated roots, no activation.
+# 10. Static script contract: installed copy only, isolated roots, owned-window
+# capture, no activation.
 grep -q 'attach -readonly -nobrowse' "$script" || fail "script does not mount the DMG read-only"
 grep -q 'CFFIXED_USER_HOME' "$script" || fail "script does not isolate CoreFoundation preferences"
 grep -q 'check-macos-minimum.sh' "$script" || fail "script does not reuse the D0 minimum check"
 grep -q 'installed_path' "$script" || fail "script does not launch the installed path"
 grep -q 'frame_callback=observed' "$script" || fail "script does not assert the probe marker"
+grep -q 'prove_window' "$script" || fail "script does not prove the window owner"
+grep -q 'WINDOW_LOOKUP' "$script" || fail "script does not expose the window lookup seam"
+# shellcheck disable=SC2016 # assert literal script text, not test-time expansion
+grep -qF '"-l$window_id"' "$script" || fail "script does not capture the proven window id"
+# shellcheck disable=SC2016
+if grep -qF '"$SCREENCAPTURE" -x "$screenshot_path"' "$script"; then
+  fail "script still performs a full-desktop capture"
+fi
+window_helper="$repo_root/scripts/release/macos-window-id.swift"
+[ -f "$window_helper" ] || fail "missing the macOS window lookup helper"
+grep -q 'kCGWindowOwnerPID' "$window_helper" || fail "window helper does not bind the owner PID"
+grep -q 'optionOnScreenOnly' "$window_helper" || fail "window helper does not require on-screen windows"
+grep -q 'layer == 0' "$window_helper" || fail "window helper does not require a normal window layer"
+if [ "$(uname -s)" = "Darwin" ] && command -v xcrun >/dev/null 2>&1; then
+  xcrun swiftc -typecheck "$window_helper" || fail "window helper does not type-check"
+fi
 if grep -q 'target/debug/alloto-desktop\|target/release/alloto-desktop' "$script"; then
   fail "script refers to a build-tree app binary"
 fi
