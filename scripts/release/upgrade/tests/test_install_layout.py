@@ -7,6 +7,7 @@ checker itself never installs, launches, or downloads anything.
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,6 +95,26 @@ class CommittedLayoutTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("%LOCALAPPDATA%", completed.stdout)
         self.assertIn(MODULE.RECOMMENDED_WINDOWS_DATA_ROOT, completed.stdout)
+
+    def test_cold_checker_does_not_write_bytecode_even_with_caching_enabled(self):
+        for args in (("--help",), ()):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for source in (CHECKER, SHARED_CHECKER, WINDOWS_CONFIG, REPO_ROOT / "Cargo.toml"):
+                    target = root / source.relative_to(REPO_ROOT)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, target)
+                before = set(root.rglob("*"))
+                # Ignore inherited PYTHONDONTWRITEBYTECODE and skip user site startup.
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-S", str(root / CHECKER.relative_to(REPO_ROOT)), *args],
+                    cwd=root,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+                self.assertEqual(set(root.rglob("*")) - before, set())
 
     def test_recommendation_is_outside_the_install_root(self):
         root = MODULE.install_root(committed_config())
@@ -220,6 +241,12 @@ class DataRootTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 1)
         self.assertIn("trailing dot or space", completed.stderr)
         self.assertNotIn("Traceback", completed.stderr)
+
+    def test_devices_with_superscript_digits_are_rejected(self):
+        for stem in ("COM¹", "Lpt².txt", "com³", "LPT¹", "COM²", "LPT³"):
+            with self.subTest(stem=stem), self.assertRaisesRegex(ValueError, "Windows device"):
+                self.check(rf"%LOCALAPPDATA%\AllotoData\{stem}\desktop")
+        self.assertEqual(self.check(r"%LOCALAPPDATA%\AllotoData\COM⁴"), [])
 
 
 class UpstreamContractTests(unittest.TestCase):

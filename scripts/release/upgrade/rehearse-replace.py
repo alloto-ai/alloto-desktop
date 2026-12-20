@@ -27,7 +27,7 @@ stage root; the root itself is always a fresh `mkdtemp` directory, owned by the
 current user, mode 0700, and inside a trusted system temporary directory. There
 is no option to point the rehearsal at an arbitrary output or staging path. The
 rehearsal is bounded: a fixed step list, no retries, no sleeps, no subprocesses,
-no downloads. Evidence JSON goes to stdout only.
+no downloads. Stdout contains only the evidence JSON; human status goes to stderr.
 
 This is a POSIX synthetic fixture: Windows-shaped names are simulated on a POSIX
 filesystem, and "0600/0700" are POSIX permission bits. It says nothing about
@@ -151,22 +151,24 @@ def trusted_temp_root() -> Path:
     as `/tmp` normally does. This keeps a fresh 0700 stage root from being
     created in a directory another user can replace.
     """
+    if os.name != "posix":
+        raise RehearsalError("the synthetic rehearsal requires a POSIX host")
     try:
-        root = Path(tempfile.gettempdir()).resolve(strict=True)
+        # gettempdir() writes a probe to an environment-selected directory.
+        root = Path("/tmp").resolve(strict=True)
     except OSError as exc:
         raise RehearsalError(f"cannot resolve the system temporary directory: {exc}") from exc
     if not root.is_dir():
         raise RehearsalError(f"system temporary directory is not a directory: {root}")
-    if os.name == "posix":
-        for directory in (root, *root.parents):
-            info = directory.stat()
-            if info.st_uid not in (0, os.geteuid()) or (
-                stat.S_IMODE(info.st_mode) & 0o022 and not info.st_mode & stat.S_ISVTX
-            ):
-                raise RehearsalError(
-                    f"temporary directory ancestor is not trusted "
-                    f"(must not allow replacement by other users): {directory}"
-                )
+    for directory in (root, *root.parents):
+        info = directory.stat()
+        if info.st_uid not in (0, os.geteuid()) or (
+            stat.S_IMODE(info.st_mode) & 0o022 and not info.st_mode & stat.S_ISVTX
+        ):
+            raise RehearsalError(
+                f"temporary directory ancestor is not trusted "
+                f"(must not allow replacement by other users): {directory}"
+            )
     return root
 
 
@@ -310,7 +312,7 @@ def unit_state(layout: Layout, staged: Path, v1_digest: str, v2_digest: str) -> 
     }
 
 
-def replace_unit(layout: Layout, staged: Path, fail_at: str) -> None:
+def swap_unit(layout: Layout, staged: Path, fail_at: str) -> Path:
     parent = layout.unit.parent
     backup = parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
     pending = parent / f"{staged.name}{NEW_SUFFIX}"
@@ -334,14 +336,7 @@ def replace_unit(layout: Layout, staged: Path, fail_at: str) -> None:
     fsync_dir(parent)
     if fail_at == "after-swap":
         raise InjectedFailure(fail_at)
-    observed = unit_digest(layout.unit)
-    expected = unit_digest(staged)
-    if observed != expected:
-        raise RehearsalError("replaced unit does not match the staged payload digest")
-    if fail_at == "after-verify":
-        raise InjectedFailure(fail_at)
-    remove_path(layout.stage, backup)
-    fsync_dir(parent)
+    return backup
 
 
 def rollback(layout: Layout, staged: Path) -> str:
@@ -382,49 +377,54 @@ def rehearse(layout_name: str, fail_at: str) -> tuple[dict[str, Any], Path]:
         staged_digest = unit_digest(staged)
         if staged_digest == v1_digest:
             raise RehearsalError("synthetic v2 payload must differ from v1")
-        if fail_at == "none":
-            replace_unit(layout, staged, "none")
+        verified_digest = None
+        try:
+            backup = swap_unit(layout, staged, fail_at)
             active = unit_digest(layout.unit)
             if active != staged_digest:
-                raise RehearsalError("upgrade did not activate the staged payload")
-            backup = layout.unit.parent / f"{layout.unit.name}{BACKUP_SUFFIX}"
-            if backup.exists():
-                raise RehearsalError("upgrade left the backup behind after success")
+                raise RehearsalError("replaced unit does not match the staged payload digest")
+            verified_digest = active
+            if fail_at == "after-verify":
+                raise InjectedFailure(fail_at)
+        except InjectedFailure as exc:
+            checkpoint = str(exc)
+            if checkpoint != fail_at:
+                raise RehearsalError(
+                    f"replacement reported checkpoint {checkpoint!r}, expected {fail_at!r}"
+                )
+            expected_digest = staged_digest if fail_at == "after-verify" else None
+            if verified_digest != expected_digest:
+                raise RehearsalError(f"interruption {fail_at} did not match verification state")
+            observed = unit_state(layout, staged, v1_digest, staged_digest)
+            expected = EXPECTED_INTERRUPTION_STATE[fail_at]
+            if observed != expected:
+                raise RehearsalError(f"interruption {fail_at} left {observed}, expected {expected}")
+            rollback_action = rollback(layout, staged)
+            after = unit_state(layout, staged, v1_digest, staged_digest)
+            expected_after = {"unit": "v1", "backup": "absent", "pending": "absent"}
+            if after != expected_after:
+                raise RehearsalError(f"rollback left {after}, expected {expected_after}")
+            witness = {
+                "checkpoint": checkpoint,
+                "verified_unit_sha256": verified_digest,
+                "observed_before_rollback": observed,
+                "rollback_action": rollback_action,
+                "observed_after_rollback": after,
+            }
+            rolled_back = True
+            if unit_digest(layout.unit) != v1_digest:
+                raise RehearsalError("rollback did not restore the exact v1 bytes")
         else:
-            try:
-                replace_unit(layout, staged, fail_at)
-            except InjectedFailure as exc:
-                checkpoint = str(exc)
-                if checkpoint != fail_at:
-                    raise RehearsalError(
-                        f"replacement reported checkpoint {checkpoint!r}, expected {fail_at!r}"
-                    )
-                observed = unit_state(layout, staged, v1_digest, staged_digest)
-                expected = EXPECTED_INTERRUPTION_STATE[fail_at]
-                if observed != expected:
-                    raise RehearsalError(
-                        f"interruption {fail_at} left {observed}, expected {expected}"
-                    )
-                rollback_action = rollback(layout, staged)
-                after = unit_state(layout, staged, v1_digest, staged_digest)
-                expected_after = {"unit": "v1", "backup": "absent", "pending": "absent"}
-                if after != expected_after:
-                    raise RehearsalError(
-                        f"rollback left {after}, expected {expected_after}"
-                    )
-                witness = {
-                    "checkpoint": checkpoint,
-                    "observed_before_rollback": observed,
-                    "rollback_action": rollback_action,
-                    "observed_after_rollback": after,
-                }
-                rolled_back = True
-            else:
+            if fail_at != "none":
                 raise RehearsalError(
                     f"replacement did not reach the requested interruption {fail_at}"
                 )
-            if unit_digest(layout.unit) != v1_digest:
-                raise RehearsalError("rollback did not restore the exact v1 bytes")
+            remove_path(layout.stage, backup)
+            fsync_dir(backup.parent)
+            if unit_digest(layout.unit) != staged_digest:
+                raise RehearsalError("upgrade did not activate the staged payload")
+            if backup.exists():
+                raise RehearsalError("upgrade left the backup behind after success")
         checks.append("install unit state matches the expected outcome")
         if data_snapshot(layout) != data_before:
             raise RehearsalError("private data changed during replacement or rollback")
@@ -490,14 +490,18 @@ def main(argv: list[str]) -> int:
     if not args.keep:
         try:
             remove_path(trusted_temp_root(), stage_root)
-            print(f"note  removed the synthetic stage root {stage_root}")
+            print(f"note  removed the synthetic stage root {stage_root}", file=sys.stderr)
         except OSError as exc:
-            print(f"note  kept the synthetic stage root {stage_root} (cleanup failed: {exc})")
+            print(
+                f"note  kept the synthetic stage root {stage_root} (cleanup failed: {exc})",
+                file=sys.stderr,
+            )
     else:
-        print(f"note  kept the synthetic stage root {stage_root}")
+        print(f"note  kept the synthetic stage root {stage_root}", file=sys.stderr)
     print(
         "ok    synthetic replacement rehearsal only; nothing was installed, launched, "
-        "signed, or downloaded"
+        "signed, or downloaded",
+        file=sys.stderr,
     )
     return 0
 

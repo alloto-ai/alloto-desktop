@@ -66,7 +66,8 @@ def load_shared_checker():
     if spec is None or spec.loader is None:
         raise RuntimeError(f"cannot load the shared packaging validator: {SHARED_CHECKER}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Execute the source without creating an import bytecode cache.
+    exec(compile(SHARED_CHECKER.read_bytes(), str(SHARED_CHECKER), "exec"), module.__dict__)
     return module
 
 
@@ -95,8 +96,7 @@ WINDOWS_RESERVED_NAMES = frozenset(
         "prn",
         "aux",
         "nul",
-        *(f"com{index}" for index in range(1, 10)),
-        *(f"lpt{index}" for index in range(1, 10)),
+        *(f"{device}{digit}" for device in ("com", "lpt") for digit in "123456789¹²³"),
     }
 )
 

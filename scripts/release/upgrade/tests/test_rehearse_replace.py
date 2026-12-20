@@ -6,10 +6,10 @@ not install the app, launch it, read the user profile, or use the network.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -58,7 +58,7 @@ def _record(event: str, args: tuple) -> None:
         if not writing:
             return
         paths.append(path)
-    elif event in {"os.mkdir", "os.rmdir", "os.remove"}:
+    elif event in {"os.chmod", "os.mkdir", "os.rmdir", "os.remove"}:
         paths.append(args[0])
     elif event in {"os.rename", "shutil.copyfile", "shutil.copytree"}:
         paths.extend(args[:2])
@@ -108,10 +108,6 @@ def installed_version(stage: Path, layout: str) -> str:
     raise AssertionError("unexpected synthetic bundle version")
 
 
-def evidence_from_stdout(text: str) -> dict:
-    return json.JSONDecoder().raw_decode(text.lstrip())[0]
-
-
 class RehearsalMatrixTests(unittest.TestCase):
     def run_rehearsal(self, layout: str, fail_at: str):
         evidence, root = MODULE.rehearse(layout, fail_at)
@@ -151,6 +147,10 @@ class RehearsalMatrixTests(unittest.TestCase):
                         )
                         self.assertEqual(witness["rollback_action"], action)
                         self.assertEqual(evidence["rollback_action"], action)
+                        if fail_at == "after-verify":
+                            self.assertRegex(witness["verified_unit_sha256"], r"^[0-9a-f]{64}$")
+                        else:
+                            self.assertIsNone(witness["verified_unit_sha256"])
                     for entry in evidence["data_files"]:
                         self.assertEqual(entry["mode"], "0600")
                         path = stage / "data" / entry["path"]
@@ -172,6 +172,11 @@ class RehearsalMatrixTests(unittest.TestCase):
 
     def test_after_verify_interruption_restores_previous_bytes(self):
         evidence, stage = self.run_rehearsal("windows-exe", "after-verify")
+        staged = stage / "payload" / "windows-exe" / "alloto-desktop.exe"
+        self.assertEqual(
+            evidence["failure_witness"]["verified_unit_sha256"],
+            hashlib.sha256(staged.read_bytes()).hexdigest(),
+        )
         self.assertEqual(evidence["final_installed"], "v1")
         self.assertIn(
             "install unit state matches the expected outcome", evidence["checks"]
@@ -179,12 +184,27 @@ class RehearsalMatrixTests(unittest.TestCase):
         uninstaller = stage / "install" / "Alloto" / "uninstall.exe"
         self.assertEqual(uninstaller.read_bytes(), b"uninstaller v1 marker\n")
 
+    def test_bad_installed_digest_does_not_reach_after_verify(self):
+        stage = MODULE.prepare_stage()
+        self.addCleanup(shutil.rmtree, stage, True)
+
+        def copy_corrupt_payload(_source, destination):
+            destination.write_bytes(b"corrupt synthetic payload")
+
+        with (
+            mock.patch.object(MODULE, "prepare_stage", return_value=stage),
+            mock.patch.object(shutil, "copyfile", side_effect=copy_corrupt_payload),
+        ):
+            with self.assertRaisesRegex(MODULE.RehearsalError, "does not match the staged payload"):
+                MODULE.rehearse("windows-exe", "after-verify")
+
 
 class StageSafetyTests(unittest.TestCase):
     def test_fresh_stage_is_private_and_inside_the_trusted_temp_root(self):
         stage = MODULE.prepare_stage()
         self.addCleanup(shutil.rmtree, stage, True)
         self.assertEqual(stage.name.startswith(MODULE.PREFIX), True)
+        self.assertEqual(stage.parent, Path("/tmp").resolve(strict=True))
         self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
         self.assertEqual(MODULE.validate_stage(stage), stage)
 
@@ -217,9 +237,8 @@ class StageSafetyTests(unittest.TestCase):
             stage = private_stage(Path(tmp))
             elsewhere = stage / "elsewhere"
             elsewhere.mkdir()
-            with mock.patch.object(MODULE.tempfile, "gettempdir", return_value=str(elsewhere)):
-                with self.assertRaises(MODULE.RehearsalError):
-                    MODULE.validate_stage(stage)
+            with self.assertRaises(MODULE.RehearsalError):
+                MODULE.validate_stage(stage, elsewhere)
 
     def test_user_home_stage_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -238,25 +257,27 @@ class StageSafetyTests(unittest.TestCase):
 class WriteIsolationTests(unittest.TestCase):
     """Positive isolation check: every write targets the private stage root."""
 
-    def setUp(self):
-        tempfile.gettempdir()
-        RECORDING["paths"].clear()
-        RECORDING["on"] = False
-
-    def tearDown(self):
-        RECORDING["on"] = False
-
-    def test_writes_stay_inside_the_stage(self):
-        for layout in MODULE.LAYOUTS:
-            with self.subTest(layout=layout):
-                stage = None
-                RECORDING["paths"].clear()
-                RECORDING["on"] = True
-                try:
-                    _, stage = MODULE.rehearse(layout, "after-swap")
-                finally:
-                    RECORDING["on"] = False
-                try:
+    def test_writes_stay_inside_the_stage_with_a_cold_tempdir_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            untrusted = Path(tmp).resolve()
+            untrusted.chmod(0o777)
+            self.assertEqual(stat.S_IMODE(untrusted.stat().st_mode), 0o777)
+            env = dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(untrusted))
+            for layout in MODULE.LAYOUTS:
+                with (
+                    self.subTest(layout=layout),
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(tempfile, "tempdir", None),
+                ):
+                    RECORDING["paths"].clear()
+                    RECORDING["on"] = True
+                    try:
+                        _, stage = MODULE.rehearse(layout, "after-swap")
+                    except MODULE.RehearsalError as exc:
+                        self.fail(f"rehearsal failed: {exc}; audited writes: {RECORDING['paths']}")
+                    finally:
+                        RECORDING["on"] = False
+                    self.addCleanup(shutil.rmtree, stage, True)
                     self.assertTrue(RECORDING["paths"], "no writes were recorded")
                     for path in RECORDING["paths"]:
                         resolved = path.resolve(strict=False)
@@ -264,9 +285,6 @@ class WriteIsolationTests(unittest.TestCase):
                             resolved == stage or stage in resolved.parents,
                             f"{resolved} is outside the rehearsal stage {stage}",
                         )
-                finally:
-                    if stage is not None:
-                        shutil.rmtree(stage, ignore_errors=True)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -286,15 +304,16 @@ class CommandLineTests(unittest.TestCase):
     def test_success_path_reports_v2_and_cleans_up(self):
         completed = self.run_cli("--layout", "macos-app")
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn('"final_installed": "v2"', completed.stdout)
-        self.assertIn("removed the synthetic stage root", completed.stdout)
-        self.assertIn("nothing was installed", completed.stdout)
-        self.assertEqual(completed.stderr, "")
+        evidence = json.loads(completed.stdout)
+        self.assertEqual(evidence["final_installed"], "v2")
+        self.assertFalse(Path(evidence["stage_root"]).exists())
+        self.assertIn("removed the synthetic stage root", completed.stderr)
+        self.assertIn("nothing was installed", completed.stderr)
 
     def test_interruption_witness_is_reported_on_stdout(self):
         completed = self.run_cli("--fail-at", "mid-swap")
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        evidence = evidence_from_stdout(completed.stdout)
+        evidence = json.loads(completed.stdout)
         self.assertEqual(evidence["final_installed"], "v1")
         self.assertTrue(evidence["rollback_performed"])
         self.assertEqual(evidence["injected_failure"], "mid-swap")
@@ -314,7 +333,7 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(
                     completed.returncode, 0, completed.stdout + completed.stderr
                 )
-                evidence = evidence_from_stdout(completed.stdout)
+                evidence = json.loads(completed.stdout)
                 self.assertEqual(
                     {entry["mode"] for entry in evidence["data_files"]}, {"0600"}
                 )
@@ -323,12 +342,6 @@ class CommandLineTests(unittest.TestCase):
         completed = self.run_cli("--fail-at", "panic")
         self.assertNotEqual(completed.returncode, 0)
         self.assertIn("invalid choice", completed.stderr)
-
-    def test_stage_inside_repository_is_not_required(self):
-        # The CLI's default stage is a fresh mkdtemp; it prints and removes it.
-        completed = self.run_cli("--layout", "windows-exe")
-        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        self.assertIn(str(Path(tempfile.gettempdir())), completed.stdout)
 
     def test_arbitrary_output_and_stage_paths_are_not_accepted(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -351,12 +364,12 @@ class CommandLineTests(unittest.TestCase):
     def test_keep_leaves_a_private_fresh_stage(self):
         completed = self.run_cli("--keep")
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
-        match = re.search(r"kept the synthetic stage root (.+)", completed.stdout)
-        self.assertIsNotNone(match)
-        stage = Path(match.group(1).strip())
+        stage = Path(json.loads(completed.stdout)["stage_root"])
+        self.assertEqual(stage.parent, Path("/tmp").resolve(strict=True))
+        self.assertTrue(stage.name.startswith(MODULE.PREFIX))
         self.addCleanup(shutil.rmtree, stage, True)
+        self.assertIn(f"kept the synthetic stage root {stage}", completed.stderr)
         self.assertEqual(stat.S_IMODE(stage.stat().st_mode), 0o700)
-        self.assertEqual(stage.name.startswith(MODULE.PREFIX), True)
 
 
 if __name__ == "__main__":

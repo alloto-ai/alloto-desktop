@@ -98,9 +98,9 @@ python3 scripts/release/upgrade/check-install-layout.py \
 
 ## 三、`rehearse-replace.py`
 
-在系统临时根下的**全新私有暂存目录**（每次 `mkdtemp`，0700、必须为空、必须在可信的
-临时根内）里演练；没有 `--stage-root` 或 `--json-out` 之类可指向任意路径的选项，证据
-JSON 只写到 stdout：
+在 POSIX 系统 `/tmp` 下的**全新私有暂存目录**里演练；先只读校验临时根及其祖先，再用
+`mkdtemp` 创建空的 0700 目录，不使用 `TMPDIR`、`TEMP` 或 `TMP`。没有 `--stage-root` 或
+`--json-out` 之类可指向任意路径的选项；stdout 只有证据 JSON，状态提示走 stderr：
 
 1. 假想「安装」v1，写入私有数据文件（显式 0600 并断言实际模式），记录摘要；
 2. 把 v2 载荷先暂存到安装目录旁的同卷位置（Windows 换可执行文件 / macOS 换整个
@@ -108,7 +108,8 @@ JSON 只写到 stdout：
 3. 可注入一种中断：`before-swap`、`mid-swap`、`after-swap`、`after-verify`。演练在中断
    点**观察并断言**当时的 `unit` / 备份 / 待替换单元状态（不是只捕获异常），再区分
    「只清理待替换单元」（`before-swap`，`cleanup-pending`）和「恢复备份」
-   （`restored-backup`）；
+   （`restored-backup`）。只有 `after-verify` 的 `verified_unit_sha256` 包含回退前已核验的
+   已安装单元摘要；`after-swap` 尚未执行该核验，因此为 `null`；
 4. 中断后回退：断言 v1 字节完全一致、数据文件字节和 0600 模式不变、没有残留
    `.alloto-old` / `.alloto-new`、暂存目录里没有符号链接；
 5. 成功路径断言 v2 生效、备份已删除、数据仍不变。
@@ -135,7 +136,8 @@ python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap > /tmp/i-
   词法隔离约束；
 - 两个平台形状 × 五种失败点的替换/回退矩阵（POSIX 合成）；中断点观察并断言
   `unit` / 备份 / 待替换单元状态，并区分清理与恢复；数据模式在 umask 022 和 077 下都保持
-  0600；审计钩子记录的所有写入（绝对路径）都在暂存根内；
+   0600；临时目录缓存未初始化且环境变量指向不可信目录时，审计钩子记录的所有写入
+   （绝对路径）仍都在暂存根内；
 - 全部新测试：`python3 -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
 
 **没有做、也不能从本机推断**：
