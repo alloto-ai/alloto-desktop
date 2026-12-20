@@ -2467,47 +2467,42 @@ impl AllotoApp {
             .session
             .masked_key()
             .unwrap_or_else(|| copy.text("未填写", "Not set").to_owned());
+        let sync_toggle_available = self.session.sync_toggle_available();
         let sync_trailing = if capabilities.sync_models {
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(link_button(
-                        "btn-sync-now".to_owned(),
-                        self.focus_for("btn-sync-now", cx),
-                        self.focus_probe("btn-sync-now"),
-                        ButtonLabel::SyncNow.text(copy.language),
-                        None,
-                        theme.muted,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.sync_models_now();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(switch(
-                        "toggle-sync-models".to_owned(),
-                        self.focus_for("toggle-sync-models", cx),
-                        self.focus_probe("toggle-sync-models"),
-                        state.settings.sync_new_models,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.toggle_sync_new_models();
-                            cx.notify();
-                        }),
-                    ))
-                    .into_any_element(),
-            )
-        } else {
-            Some(
-                switch_disabled(
-                    "toggle-sync-models-disabled",
-                    state.settings.sync_new_models,
+            let mut trailing = div().flex().items_center().gap(px(12.)).child(link_button(
+                "btn-sync-now".to_owned(),
+                self.focus_for("btn-sync-now", cx),
+                self.focus_probe("btn-sync-now"),
+                ButtonLabel::SyncNow.text(copy.language),
+                None,
+                theme.muted,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.sync_models_now();
+                    cx.notify();
+                }),
+            ));
+            // A switch is interactive only when a durable store can retain the
+            // choice. Without one it is painted off and disabled, never as an
+            // in-memory "enabled" preference.
+            trailing = if sync_toggle_available {
+                trailing.child(switch(
+                    "toggle-sync-models".to_owned(),
+                    self.focus_for("toggle-sync-models", cx),
+                    self.focus_probe("toggle-sync-models"),
+                    self.session.sync_new_models_on(),
                     theme,
-                )
-                .into_any_element(),
-            )
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.session.toggle_sync_new_models();
+                        cx.notify();
+                    }),
+                ))
+            } else {
+                trailing.child(switch_disabled("toggle-sync-models-disabled", false, theme))
+            };
+            Some(trailing.into_any_element())
+        } else {
+            Some(switch_disabled("toggle-sync-models-disabled", false, theme).into_any_element())
         };
         let sync_subtitle = if capabilities.sync_models {
             copy.settings_sync_last(state.settings.last_sync.as_deref())
@@ -2531,47 +2526,39 @@ impl AllotoApp {
                 sync_trailing,
             ));
 
+        let auto_update_toggle_available = self.session.auto_update_toggle_available();
         let update_trailing = if capabilities.check_updates {
-            Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(link_button(
-                        "btn-check-updates".to_owned(),
-                        self.focus_for("btn-check-updates", cx),
-                        self.focus_probe("btn-check-updates"),
-                        ButtonLabel::CheckForUpdates.text(copy.language),
-                        None,
-                        theme.muted,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.check_for_updates();
-                            cx.notify();
-                        }),
-                    ))
-                    .child(switch(
-                        "toggle-auto-update".to_owned(),
-                        self.focus_for("toggle-auto-update", cx),
-                        self.focus_probe("toggle-auto-update"),
-                        state.settings.auto_update,
-                        theme,
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            this.session.toggle_auto_update();
-                            cx.notify();
-                        }),
-                    ))
-                    .into_any_element(),
-            )
-        } else {
-            Some(
-                switch_disabled(
-                    "toggle-auto-update-disabled",
-                    state.settings.auto_update,
+            let mut trailing = div().flex().items_center().gap(px(12.)).child(link_button(
+                "btn-check-updates".to_owned(),
+                self.focus_for("btn-check-updates", cx),
+                self.focus_probe("btn-check-updates"),
+                ButtonLabel::CheckForUpdates.text(copy.language),
+                None,
+                theme.muted,
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.check_for_updates();
+                    cx.notify();
+                }),
+            ));
+            trailing = if auto_update_toggle_available {
+                trailing.child(switch(
+                    "toggle-auto-update".to_owned(),
+                    self.focus_for("toggle-auto-update", cx),
+                    self.focus_probe("toggle-auto-update"),
+                    self.session.auto_update_on(),
                     theme,
-                )
-                .into_any_element(),
-            )
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.session.toggle_auto_update();
+                        cx.notify();
+                    }),
+                ))
+            } else {
+                trailing.child(switch_disabled("toggle-auto-update-disabled", false, theme))
+            };
+            Some(trailing.into_any_element())
+        } else {
+            Some(switch_disabled("toggle-auto-update-disabled", false, theme).into_any_element())
         };
         let update_subtitle = if capabilities.check_updates {
             copy.update_state(&state.settings.update)
@@ -2732,6 +2719,16 @@ impl AllotoApp {
             .child(section_label(theme, copy.text("通用", "General")))
             .child(general);
 
+        if (capabilities.sync_models || capabilities.check_updates)
+            && !self.session.preferences_available()
+        {
+            content = content.child(guidance_panel(
+                theme,
+                copy.text("提示", "Notice"),
+                copy.settings_preferences_unavailable(),
+                theme.warn,
+            ));
+        }
         if let Some(notice) = &state.settings.notice {
             content = content.child(guidance_panel(
                 theme,

@@ -177,20 +177,36 @@ impl CoreApi for OrdinaryCore {
 
 /// Build the session the ordinary window starts on.
 pub fn ordinary_session() -> UiSession {
-    UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
-        .with_key_entry(super::credentials::platform_credentials())
+    attach_platform_preferences(
+        UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
+            .with_key_entry(super::credentials::platform_credentials()),
+    )
 }
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
-    UiSession::new(Box::new(OrdinaryCore::new()), language)
-        .with_key_entry(super::credentials::platform_credentials())
+    attach_platform_preferences(
+        UiSession::new(Box::new(OrdinaryCore::new()), language)
+            .with_key_entry(super::credentials::platform_credentials()),
+    )
 }
 
 /// Same as [`ordinary_session_with_language`] with an injected detection result.
 pub fn ordinary_session_with_detection(detection: Detection, language: Language) -> UiSession {
-    UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
-        .with_key_entry(super::credentials::platform_credentials())
+    attach_platform_preferences(
+        UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
+            .with_key_entry(super::credentials::platform_credentials()),
+    )
+}
+
+/// The ordinary launch has no durable preferences store yet, so the two
+/// settings switches stay off and disabled. This helper is the single wiring
+/// point for a real provider.
+fn attach_platform_preferences(session: UiSession) -> UiSession {
+    match super::preferences::platform_preferences() {
+        Some(api) => session.with_preferences(api),
+        None => session,
+    }
 }
 
 #[cfg(test)]
