@@ -4,7 +4,9 @@
 This is intentionally not the D1 candidate gate.  It proves only that a fixed,
 official Rust distribution archive can be downloaded, verified, installed from
 those reviewed bytes with the official installer, and used to compile and run a
-dependency-free example under native OS network denial.
+dependency-free example under native OS network denial.  Every installed
+component file is checked against the verified archive before the first
+execution, and the report is stdout-only for a checked private workflow output.
 
 Pins are carried from the reviewed #36 draft (a289f9a); no candidate commit,
 rustup remote, sudo, account creation, dependency closure, publish or deploy is
@@ -14,6 +16,7 @@ used.  See scripts/tests/README.md.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -270,9 +273,12 @@ def archive_metadata(archive: Path) -> dict:
         f"rust-std-{HOST_TRIPLE}",
     }
     selected_names: set[str] = set()
-    hashes: dict[str, str] = {}
-    components = ""
+    components_text = ""
     installer_version = ""
+    manifests: dict[str, str] = {}
+    component_hashes: dict[str, dict[str, str]] = {
+        component: {} for component in REQUIRED_COMPONENTS
+    }
     try:
         with tarfile.open(archive, mode="r:xz") as bundle:
             for member in bundle:
@@ -300,7 +306,7 @@ def archive_metadata(archive: Path) -> dict:
                 if member.name == f"{top}/components":
                     raw = bundle.extractfile(member)
                     require(raw is not None, "archive components file is unreadable")
-                    components = raw.read().decode("utf-8", "replace")
+                    components_text = raw.read().decode("utf-8", "replace")
                 if member.name == f"{top}/rust-installer-version":
                     raw = bundle.extractfile(member)
                     require(
@@ -308,40 +314,194 @@ def archive_metadata(archive: Path) -> dict:
                         "archive rust-installer-version is unreadable",
                     )
                     installer_version = raw.read().decode("utf-8", "replace").strip()
-                for key, suffix in (("rustc", "rustc/bin/rustc"), ("cargo", "cargo/bin/cargo")):
-                    if member.name == f"{top}/{suffix}":
+                for component in REQUIRED_COMPONENTS:
+                    prefix = f"{top}/{component}/"
+                    if not member.name.startswith(prefix) or not member.isfile():
+                        continue
+                    relative = member.name[len(prefix):]
+                    if relative == "manifest.in":
                         raw = bundle.extractfile(member)
-                        require(raw is not None, f"archive {key} is unreadable")
-                        digest = hashlib.sha256()
-                        while True:
-                            chunk = raw.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            digest.update(chunk)
-                        hashes[key] = digest.hexdigest()
+                        require(
+                            raw is not None,
+                            f"archive {component} manifest is unreadable",
+                        )
+                        manifests[component] = raw.read().decode(
+                            "utf-8", "replace"
+                        )
+                        continue
+                    raw = bundle.extractfile(member)
+                    require(raw is not None, f"archive {component} file is unreadable")
+                    digest = hashlib.sha256()
+                    while True:
+                        chunk = raw.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                    component_hashes[component][relative] = digest.hexdigest()
     except (OSError, tarfile.TarError, EOFError) as exc:
         raise PreflightError(
             f"could not inspect the verified archive: {type(exc).__name__}"
         ) from exc
-    component_set = set(components.split())
+
+    component_set = set(components_text.split())
     require(
         set(REQUIRED_COMPONENTS).issubset(component_set),
         "archive components do not include the reviewed rustc/cargo/std set",
     )
     require(installer_version != "", "archive installer version is empty")
-    require(set(hashes) == {"rustc", "cargo"}, "archive is missing rustc or cargo")
     require(
         f"{top}/install.sh" in selected_names,
         "archive official installer is missing",
     )
+
+    expected_files: dict[str, str] = {}
+    expected_components: dict[str, list[str]] = {}
+    for component in REQUIRED_COMPONENTS:
+        manifest = manifests.get(component, "")
+        require(manifest != "", f"archive {component} manifest is missing")
+        manifest_paths: list[str] = []
+        for line in manifest.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            require(
+                line.startswith("file:"),
+                f"archive {component} manifest has an unsupported directive",
+            )
+            relative = line[len("file:"):]
+            path = PurePosixPath(relative)
+            require(
+                relative != ""
+                and not path.is_absolute()
+                and ".." not in path.parts,
+                f"archive {component} manifest has an unsafe path",
+            )
+            require(
+                relative not in manifest_paths,
+                f"archive {component} manifest has a duplicate path",
+            )
+            manifest_paths.append(relative)
+        archive_paths = set(component_hashes[component])
+        require(
+            set(manifest_paths) == archive_paths,
+            f"archive {component} files do not match its manifest",
+        )
+        for relative in manifest_paths:
+            require(
+                relative not in expected_files,
+                "archive components collide on an installed path",
+            )
+            expected_files[relative] = component_hashes[component][relative]
+        expected_components[component] = sorted(manifest_paths)
+
+    for binary in ("bin/rustc", "bin/cargo"):
+        require(binary in expected_files, f"archive is missing {binary}")
     return {
         "top": top,
         "selected_names": selected_names,
         "components": sorted(component_set),
+        "required_components": list(REQUIRED_COMPONENTS),
+        "expected_components": expected_components,
         "installer_version": installer_version,
-        "binary_sha256": hashes,
+        "expected_files": expected_files,
+        "expected_file_count": len(expected_files),
+        "expected_tree_sha256": tree_sha256(expected_files),
+        "binary_sha256": {
+            "rustc": expected_files["bin/rustc"],
+            "cargo": expected_files["bin/cargo"],
+        },
     }
 
+
+def tree_sha256(files: dict[str, str]) -> str:
+    digest = hashlib.sha256()
+    for relative in sorted(files):
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(files[relative].encode("ascii"))
+        digest.update(b"\n")
+    return digest.hexdigest()
+
+
+def verify_installed_tree(
+    toolchain: Path,
+    *,
+    expected_files: dict[str, str],
+    required_components: tuple[str, ...],
+) -> dict:
+    installed: dict[str, str] = {}
+    for relative, expected in expected_files.items():
+        path = toolchain / relative
+        require(
+            not path.is_symlink() and path.is_file(),
+            f"installed component file is missing or linked: {relative}",
+        )
+        actual = sha256_file(path)
+        require(actual == expected, f"installed component file changed: {relative}")
+        installed[relative] = actual
+    tree = tree_sha256(installed)
+    require(
+        tree == tree_sha256(expected_files),
+        "installed component tree hash changed",
+    )
+
+    components_path = toolchain / "lib" / "rustlib" / "components"
+    require(components_path.is_file(), "installed component list is missing")
+    component_lines = [
+        line.strip()
+        for line in read_bounded(components_path, max_bytes=4096).splitlines()
+        if line.strip()
+    ]
+    require(
+        len(component_lines) == len(set(component_lines)),
+        "installed component list contains duplicates",
+    )
+    require(
+        set(component_lines) == set(required_components),
+        "installed component list differs from the reviewed set",
+    )
+
+    relevant_dirs = {
+        "bin": "children",
+        "lib": "files",
+        f"lib/rustlib/{HOST_TRIPLE}/bin": "children",
+        f"lib/rustlib/{HOST_TRIPLE}/lib": "children",
+    }
+    for relative_dir, mode in relevant_dirs.items():
+        base = toolchain / relative_dir
+        if mode == "files":
+            expected = {
+                relative for relative in expected_files
+                if PurePosixPath(relative).parent == PurePosixPath(relative_dir)
+            }
+        else:
+            expected = {
+                relative for relative in expected_files
+                if relative.startswith(relative_dir + "/")
+            }
+        actual: set[str] = set()
+        if base.exists():
+            require(
+                not base.is_symlink() and base.is_dir(),
+                f"{relative_dir} is not a directory",
+            )
+            candidates = base.iterdir() if mode == "files" else base.rglob("*")
+            for path in candidates:
+                if path.is_symlink():
+                    raise PreflightError(f"installed {relative_dir} contains a link")
+                if path.is_file():
+                    actual.add(str(path.relative_to(toolchain)))
+        require(actual == expected, f"unexpected installed files in {relative_dir}")
+
+    return {
+        "file_count": len(installed),
+        "tree_sha256": tree,
+        "component_list": component_lines,
+        "binary_sha256": {
+            "rustc": installed["bin/rustc"],
+            "cargo": installed["bin/cargo"],
+        },
+    }
 
 def extract_selected(archive: Path, *, destination: Path, metadata: dict) -> None:
     require(not destination.exists(), "extraction destination already exists")
@@ -359,6 +519,13 @@ def extract_selected(archive: Path, *, destination: Path, metadata: dict) -> Non
         raise PreflightError(
             f"could not extract the verified archive: {type(exc).__name__}"
         ) from exc
+
+
+def prepare_temp_layout(temp: Path) -> Path:
+    require(temp.is_dir(), "synthetic temp root is missing")
+    for name in ("home", "tmp", "downloads"):
+        (temp / name).mkdir(mode=0o700)
+    return temp / "dist"
 
 
 def clean_environment(temp: Path) -> dict[str, str]:
@@ -471,23 +638,30 @@ def stop_loopback(listener: socket.socket, thread: threading.Thread, control: di
             pass
 
 
-def connect_main(port: int, result: str | None) -> int:
+def permission_denial_errno(text: str) -> int | None:
+    match = re.fullmatch(r"denied:(\d+)", text.strip())
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if value in (errno.EPERM, errno.EACCES) else None
+
+
+def connect_main(port: int) -> int:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         sock.settimeout(1.0)
         sock.connect(("127.0.0.1", port))
+    except PermissionError as exc:
+        print(f"denied:{exc.errno}")
+        return 3
     except OSError as exc:
-        text = f"denied:{exc.errno}"
-        return_code = 3
+        print(f"error:{exc.errno}")
+        return 4
     else:
-        text = "connected"
-        return_code = 0
+        print("connected")
+        return 0
     finally:
         sock.close()
-    if result:
-        Path(result).write_text(text + "\n", encoding="utf-8")
-    print(text)
-    return return_code
 
 
 def network_controls(
@@ -499,10 +673,8 @@ def network_controls(
 ) -> None:
     listener, thread, control = start_loopback()
     try:
-        positive_result = temp / "network-positive-result.txt"
-        denied_result = temp / "network-denied-result.txt"
         env = clean_environment(temp)
-        positive = run_checked(
+        positive_before = run_checked(
             [
                 "/usr/bin/python3",
                 "-I",
@@ -511,8 +683,6 @@ def network_controls(
                 harness,
                 "--_connect",
                 str(control["port"]),
-                "--_result",
-                str(positive_result),
             ],
             cwd=temp,
             env=env,
@@ -520,17 +690,16 @@ def network_controls(
             label="loopback positive control",
             max_output=1024,
         )
-        positive_text = read_bounded(positive_result, max_bytes=1024).strip()
         require(
-            positive.returncode == 0 and positive_text == "connected",
+            positive_before.stdout.strip() == "connected",
             "the unsandboxed loopback positive control did not connect",
         )
         deadline = time.monotonic() + 2
         while control["state"]["accepted"] < 1 and time.monotonic() < deadline:
             time.sleep(0.02)
         require(
-            control["state"]["accepted"] >= 1,
-            "the loopback listener did not observe the positive control",
+            control["state"]["accepted"] == 1,
+            "the loopback listener did not observe exactly one positive control",
         )
         denied = run_process(
             [
@@ -544,33 +713,61 @@ def network_controls(
                 harness,
                 "--_connect",
                 str(control["port"]),
-                "--_result",
-                str(denied_result),
             ],
             cwd=temp,
             env=env,
             timeout=5,
         )
-        denied_text = read_bounded(denied_result, max_bytes=1024).strip()
+        denied_text = denied.stdout.strip()
+        denied_errno = permission_denial_errno(denied_text)
         require(
-            denied.returncode != 0 and denied_text.startswith("denied:"),
-            "the sandboxed loopback negative control was not denied",
+            denied.returncode == 3 and denied_errno is not None,
+            f"the sandboxed loopback negative control was not a permission denial: {denied_text!r}",
         )
         require(
             control["state"]["accepted"] == 1,
             "the sandboxed control unexpectedly reached the loopback listener",
         )
+        positive_after = run_checked(
+            [
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                "-S",
+                harness,
+                "--_connect",
+                str(control["port"]),
+            ],
+            cwd=temp,
+            env=env,
+            timeout=5,
+            label="loopback post-negative control",
+            max_output=1024,
+        )
+        require(
+            positive_after.stdout.strip() == "connected",
+            "the same listener was not reachable after the sandbox denial",
+        )
+        deadline = time.monotonic() + 2
+        while control["state"]["accepted"] < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        require(
+            control["state"]["accepted"] == 2,
+            "the same still-live listener did not observe the post-negative control",
+        )
         report["network"] = {
-            "positive": "connected",
+            "positive_before": "connected",
             "negative": denied_text,
+            "negative_errno": denied_errno,
+            "positive_after": "connected",
             "accepted_connections": control["state"]["accepted"],
-            "control_reachable": True,
+            "same_listener_live": True,
         }
         report["checks"]["network_positive"] = True
         report["checks"]["network_negative"] = True
+        report["checks"]["network_listener_live"] = True
     finally:
         stop_loopback(listener, thread, control)
-
 
 def verify_example(example: Path) -> dict:
     hashes: dict[str, str] = {}
@@ -590,14 +787,10 @@ def verify_example(example: Path) -> dict:
     return hashes
 
 
-def write_report(path: Path | None, report: dict) -> None:
+def write_report(report: dict) -> None:
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     require(len(text.encode("utf-8")) <= MAX_REPORT_BYTES, "report exceeded its bound")
-    print(text)
-    if path is not None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        os.chmod(path, 0o644)
+    print(text, end="")
 
 
 def new_report() -> dict:
@@ -640,9 +833,9 @@ def new_report() -> dict:
     }
 
 
-def finish(report: dict, path: Path | None) -> None:
+def finish(report: dict) -> None:
     report["finished_at"] = timestamp()
-    write_report(path, report)
+    write_report(report)
 
 
 def main(
@@ -656,13 +849,11 @@ def main(
     parser = argparse.ArgumentParser(
         description="Verify the pinned hosted Rust toolchain and offline example."
     )
-    parser.add_argument("--report", type=Path, default=None)
     parser.add_argument("--_connect", type=int, help=argparse.SUPPRESS)
-    parser.add_argument("--_result", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     if args._connect is not None:
-        return connect_main(args._connect, args._result)
+        return connect_main(args._connect)
 
     system = platform_module.system() if system is None else system
     machine = platform_module.machine() if machine is None else machine
@@ -682,8 +873,7 @@ def main(
         require(TEMP_PARENT.is_dir(), "the synthetic temp parent is missing")
         temp = Path(tempfile.mkdtemp(prefix="alloto-toolchain-preflight-", dir=TEMP_PARENT))
         os.chmod(temp, 0o700)
-        for name in ("home", "tmp", "downloads", "dist"):
-            (temp / name).mkdir(mode=0o700)
+        extract_root = prepare_temp_layout(temp)
         report["stage"] = "download"
         channel = temp / "downloads" / "channel-rust-1.100.1.toml"
         channel_info = download_pinned_file(
@@ -715,12 +905,14 @@ def main(
             **archive_info,
             "top": metadata["top"],
             "components": metadata["components"],
+            "required_components": metadata["required_components"],
             "installer_version": metadata["installer_version"],
+            "expected_file_count": metadata["expected_file_count"],
+            "expected_tree_sha256": metadata["expected_tree_sha256"],
             "expected_binary_sha256": metadata["binary_sha256"],
         }
 
         report["stage"] = "install"
-        extract_root = temp / "dist"
         extract_selected(archive, destination=extract_root, metadata=metadata)
         source_dir = extract_root / metadata["top"]
         installer = source_dir / "install.sh"
@@ -742,20 +934,22 @@ def main(
             max_output=MAX_INSTALL_OUTPUT,
         )
         report["checks"]["installer_exit"] = True
-        rustc = toolchain / "bin" / "rustc"
-        cargo = toolchain / "bin" / "cargo"
-        require(rustc.is_file(), "installed rustc is missing")
-        require(cargo.is_file(), "installed cargo is missing")
-        installed_hashes = {
-            "rustc": sha256_file(rustc),
-            "cargo": sha256_file(cargo),
-        }
-        require(
-            installed_hashes == metadata["binary_sha256"],
-            "installed rustc/cargo bytes do not match the verified archive",
+        installed = verify_installed_tree(
+            toolchain,
+            expected_files=metadata["expected_files"],
+            required_components=REQUIRED_COMPONENTS,
         )
+        report["checks"]["installed_component_files"] = True
+        report["checks"]["installed_component_list"] = True
         report["checks"]["installed_rustc_sha256"] = True
         report["checks"]["installed_cargo_sha256"] = True
+        installed_hashes = installed["binary_sha256"]
+        require(
+            installed["tree_sha256"] == metadata["expected_tree_sha256"],
+            "installed component tree does not match the verified archive",
+        )
+        rustc = toolchain / "bin" / "rustc"
+        cargo = toolchain / "bin" / "cargo"
 
         report["stage"] = "versions"
         version_env = clean_environment(temp)
@@ -912,6 +1106,9 @@ def main(
             "components": list(REQUIRED_COMPONENTS),
             "prefix": "private synthetic temp tree",
             "installer_exit": install_result.returncode,
+            "installed_file_count": installed["file_count"],
+            "installed_tree_sha256": installed["tree_sha256"],
+            "installed_component_list": installed["component_list"],
             "installed_binary_sha256": installed_hashes,
         }
         report["stage"] = "complete"
@@ -926,11 +1123,9 @@ def main(
         report["reason"] = f"{type(exc).__name__}: {exc}"
         exit_code = EXIT_FAILED
     finally:
-        if report["status"] == "failed" and "reason" not in report:
-            report["reason"] = "preflight failed"
         if temp is not None:
             shutil.rmtree(temp, ignore_errors=True)
-        finish(report, args.report)
+        finish(report)
     return exit_code
 
 

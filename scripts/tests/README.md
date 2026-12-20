@@ -97,10 +97,13 @@ Workflow: `.github/workflows/d1-toolchain-preflight.yml`
 Check: `toolchain-preflight`
 
 This is a separate, input-free `workflow_dispatch` job for the exact
-`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
-uses a read-only token and the pinned trusted checkout action. It does not use a
-candidate, `#17`, `sudo`, new accounts, rustup, a dependency closure, publish,
-deploy, or the inert `#31` gate.
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref and 64-character SHA; the
+action checks out that exact SHA and a post-check binds `HEAD` to it. The job
+uses a read-only token. It does not use a candidate, `#17`, `sudo`, new
+accounts, rustup, a dependency closure, publish, deploy, or the inert `#31`
+gate.
 
 The script downloads the official pinned Rust channel manifest and
 `rust-1.100.1-<host>.tar.xz` archive, verifies their exact hashes, and
@@ -109,14 +112,25 @@ archive's components and `rustc`/`cargo` bytes. It extracts only the reviewed
 components and installs them with the archive's official `install.sh` into a
 private synthetic temp prefix; no rustup remote or self-update path is used.
 
-Installed `rustc`/`cargo` bytes, release, commit and host are checked. An empty
-`CARGO_HOME` and target are created and a fixed dependency-free example is
-compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
+Before any installed binary is executed, every file in the reviewed `rustc`,
+`cargo` and `rust-std` component manifests is hashed and compared with the
+verified archive, including compiler libraries and rust-std. The installed
+component list, `bin`, top-level `lib` files and host `bin`/`lib` directories
+must match exactly; missing, changed or unexpected relevant files fail closed.
+Release, commit and host checks run only after that tree proof.
+
+An empty `CARGO_HOME` and target are created and a fixed dependency-free example
+is compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
 profile that denies all networking and writes outside the temp tree. A real
 loopback listener first accepts an unsandboxed same-user control, then the same
-connection is denied through the profile. The report records the runner,
-64-character `GITHUB_SHA`, channel/archive hashes, installed hashes, network
-checks, build/run exit codes and the example marker. Prerequisites fail closed.
+connection is denied through the profile with `EPERM`/`EACCES` only, and the
+same still-live listener accepts a second unsandboxed control afterwards. A
+timeout or connection refusal is not accepted as denial. The report records the
+runner, 64-character `GITHUB_SHA`, channel/archive hashes, component tree
+hashes, network checks, build/run exit codes and the example marker.
+Prerequisites fail closed. The script writes no report path: it prints JSON only,
+and the workflow redirects it into a fresh exclusive `mktemp` file in a checked
+private `RUNNER_TEMP`.
 
 This slice does not prove the full Alloto dependency closure, process-tree
 cleanup, cancellation, accounts or a candidate. Run only the benign synthetic
