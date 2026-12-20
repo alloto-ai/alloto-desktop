@@ -39,6 +39,11 @@ isolation = load_module("d_claude_isolation", HERE / "d_claude_isolation.py")
 isolation.load_manifest()
 fixture = load_module("d_claude_fixture", HERE / "d_claude_fixture.py")
 
+DIRECT_INTERPRETER = Path(
+    "/Library/Developer/CommandLineTools/Library/Frameworks/"
+    "Python3.framework/Versions/3.9/bin/python3.9"
+)
+
 
 def read_manifest() -> dict:
     return json.loads((HERE / "d_claude_isolation_manifest.json").read_text())
@@ -368,9 +373,125 @@ class RedirectAndSnapshotTests(unittest.TestCase):
         )
 
 
+class InterpreterTests(unittest.TestCase):
+    def test_candidates_stay_inside_the_approved_framework_roots(self):
+        candidates = isolation.approved_interpreter_candidates()
+        approved = [
+            root.resolve()
+            for root in isolation.APPROVED_INTERPRETER_ROOTS
+            if root.exists()
+        ]
+        for candidate in candidates:
+            self.assertTrue(candidate.is_absolute())
+            self.assertNotEqual(candidate, Path("/usr/bin/python3"))
+            self.assertEqual(candidate.name, f"python{isolation.APPROVED_INTERPRETER_VERSION}")
+            self.assertTrue(any(candidate.is_relative_to(root) for root in approved))
+
+    def test_resolver_never_falls_back_to_path_or_env(self):
+        with tempfile.TemporaryDirectory() as raw:
+            fake = Path(raw) / "python3"
+            fake.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            fake.chmod(0o755)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"PATH": raw, "PYTHONEXECUTABLE": str(fake)},
+                ),
+                mock.patch.object(
+                    isolation, "approved_interpreter_candidates", return_value=[]
+                ),
+            ):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    isolation.resolve_direct_interpreter()
+
+    def test_resolver_rejects_candidates_that_are_not_root_owned_regular_files(self):
+        for mode, uid in ((0o755, 501), (0o775, 0), (0o644, 0)):
+            with self.subTest(mode=mode, uid=uid):
+                info = os.stat_result((stat.S_IFREG | mode, 0, 0, 1, uid, 0, 0, 0, 0, 0))
+                with (
+                    mock.patch.object(
+                        isolation,
+                        "approved_interpreter_candidates",
+                        return_value=[DIRECT_INTERPRETER],
+                    ),
+                    mock.patch.object(
+                        isolation,
+                        "_approved_root_for",
+                        return_value=Path("/approved"),
+                    ),
+                    mock.patch.object(isolation.os, "lstat", return_value=info),
+                    mock.patch.object(isolation, "_probe_direct_interpreter") as probe,
+                ):
+                    with self.assertRaises(isolation.IsolationUnavailable):
+                        isolation.resolve_direct_interpreter()
+                probe.assert_not_called()
+
+    def test_resolver_accepts_only_a_validated_direct_candidate(self):
+        info = os.stat_result((stat.S_IFREG | 0o755, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with (
+            mock.patch.object(
+                isolation,
+                "approved_interpreter_candidates",
+                return_value=[Path("/usr/bin/python3"), DIRECT_INTERPRETER],
+            ),
+            mock.patch.object(
+                isolation,
+                "_approved_root_for",
+                side_effect=lambda candidate: (
+                    Path("/approved") if candidate == DIRECT_INTERPRETER else None
+                ),
+            ),
+            mock.patch.object(isolation.os, "lstat", return_value=info),
+            mock.patch.object(isolation, "_probe_direct_interpreter") as probe,
+        ):
+            self.assertEqual(isolation.resolve_direct_interpreter(), DIRECT_INTERPRETER)
+        probe.assert_called_once_with(DIRECT_INTERPRETER)
+
+    def test_probe_rejects_a_shim_that_reports_another_executable(self):
+        completed = mock.Mock(returncode=0, stderr="", stdout="/usr/bin/python3\n")
+        with mock.patch.object(isolation.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(isolation.IsolationUnavailable, "shim"):
+                isolation._probe_direct_interpreter(DIRECT_INTERPRETER)
+
+    def test_probe_uses_a_fixed_environment_outside_confinement(self):
+        completed = mock.Mock(
+            returncode=0, stderr="", stdout=f"{DIRECT_INTERPRETER}\n"
+        )
+        with mock.patch.object(
+            isolation.subprocess, "run", return_value=completed
+        ) as run:
+            isolation._probe_direct_interpreter(DIRECT_INTERPRETER)
+        self.assertEqual(run.call_args.kwargs["env"], {"PATH": "/usr/bin:/bin"})
+        self.assertNotIn("/usr/bin/python3", run.call_args.args[0])
+
+    def test_run_fixture_launches_the_direct_interpreter_under_sandbox(self):
+        completed = mock.Mock(
+            returncode=0, stderr="", stdout='{"config_write": "allowed"}'
+        )
+        profile = Path("/private/var/tmp/alloto-d-claude-run/enforcing.sb")
+        with mock.patch.object(
+            isolation.subprocess, "run", return_value=completed
+        ) as run:
+            observed = isolation.run_fixture(
+                spec={"operations": ["config_write"]},
+                profile=profile,
+                env={"PATH": "/usr/bin:/bin"},
+                cwd=profile.parent,
+                interpreter=DIRECT_INTERPRETER,
+            )
+        self.assertEqual(observed, {"config_write": "allowed"})
+        command = run.call_args.args[0]
+        self.assertEqual(
+            command[:3], [str(isolation.SANDBOX_EXEC), "-f", str(profile)]
+        )
+        self.assertEqual(command[3], str(DIRECT_INTERPRETER))
+        self.assertNotIn("/usr/bin/python3", command)
+
+
 class EnforcingPathVerificationTests(unittest.TestCase):
     def run_mocked_trial(self, calls, *, changed_at=None):
-        def mocked_fixture(*, spec, profile, env, cwd):
+        def mocked_fixture(*, spec, profile, env, cwd, interpreter):
+            assert interpreter == DIRECT_INTERPRETER
             step = len(calls) + 1
             calls.append((profile.name, Path(env["HOME"]).name))
             root = Path(spec["synthetic_root"])
@@ -399,6 +520,9 @@ class EnforcingPathVerificationTests(unittest.TestCase):
             mock.patch.object(isolation, "_loopback_listener", side_effect=[
                 (mock.Mock(), 50001), (mock.Mock(), 50002),
             ]),
+            mock.patch.object(
+                isolation, "resolve_direct_interpreter", return_value=DIRECT_INTERPRETER
+            ),
             mock.patch.object(isolation, "run_fixture", side_effect=mocked_fixture),
         ):
             return isolation.prove_boundary()

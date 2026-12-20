@@ -54,6 +54,20 @@ FIXTURE_PATH = HERE / "d_claude_fixture.py"
 APPROVED_MANIFEST_SHA256 = "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984"
 DEFAULT_PARENT = Path("/private/var/tmp")
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
+# The confined fixture must not be launched through Apple's /usr/bin/python3
+# developer shim: it writes an xcrun_db cache outside the synthetic tree, which
+# the enforcing policy denies. These fixed framework roots are the only places
+# a direct, root-owned interpreter may come from; PATH, PYTHON* variables and
+# any other ambient executable are never consulted.
+APPROVED_INTERPRETER_ROOTS = (
+    Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework"),
+    Path(
+        "/Applications/Xcode.app/Contents/Developer/Library/Frameworks/"
+        "Python3.framework"
+    ),
+)
+APPROVED_INTERPRETER_VERSION = "3.9"
+INTERPRETER_PROBE_TIMEOUT_SECONDS = 15
 MAX_FIXTURE_OUTPUT_BYTES = 64 * 1024
 EXPECTED_KIND = "alloto-desktop-d-claude-config"
 EXPECTED_REPOSITORY = "alloto-ai/alloto-desktop"
@@ -277,18 +291,125 @@ def verify_outcomes(observed: dict[str, str], expected: dict[str, str]) -> None:
         )
 
 
+def approved_interpreter_candidates() -> list[Path]:
+    """Return direct interpreter paths under the fixed approved framework roots."""
+    candidates: list[Path] = []
+    for root in APPROVED_INTERPRETER_ROOTS:
+        try:
+            framework = root.resolve(strict=True)
+        except OSError:
+            continue
+        candidates.append(
+            framework
+            / "Versions"
+            / APPROVED_INTERPRETER_VERSION
+            / "bin"
+            / f"python{APPROVED_INTERPRETER_VERSION}"
+        )
+    return candidates
+
+
+def _probe_direct_interpreter(path: Path) -> None:
+    """Run the candidate outside confinement and reject any shim or wrapper.
+
+    Apple's /usr/bin/python3 trampoline reports a different sys.executable and
+    creates an xcrun cache; a real framework interpreter reports exactly the
+    path it was invoked as. The probe uses a fixed environment so no ambient
+    PYTHON* or PATH setting can change which binary runs.
+    """
+    try:
+        result = subprocess.run(
+            [
+                str(path),
+                "-I",
+                "-B",
+                "-S",
+                "-c",
+                "import sys; print(sys.executable)",
+            ],
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin"},
+            cwd="/",
+            timeout=INTERPRETER_PROBE_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise IsolationUnavailable(
+            f"the approved direct Python interpreter cannot run: {exc}"
+        ) from exc
+    if result.returncode != 0:
+        raise IsolationUnavailable(
+            f"the approved direct Python interpreter exited {result.returncode}"
+        )
+    if result.stderr.strip():
+        raise IsolationUnavailable(
+            "the approved direct Python interpreter wrote to stderr"
+        )
+    if result.stdout.strip() != str(path):
+        raise IsolationUnavailable(
+            "the approved Python path is a developer shim, not a direct interpreter"
+        )
+
+
+def _approved_root_for(path: Path) -> Path | None:
+    for root in APPROVED_INTERPRETER_ROOTS:
+        try:
+            resolved_root = root.resolve(strict=True)
+        except OSError:
+            continue
+        if path.is_relative_to(resolved_root):
+            return resolved_root
+    return None
+
+
+def resolve_direct_interpreter() -> Path:
+    """Resolve and validate one direct interpreter before any confinement.
+
+    Nothing here reads PATH, an env override or a caller-supplied path. A
+    candidate must be inside an approved framework root, a regular, root-owned,
+    non-shared-writable executable, and must identify itself exactly when probed
+    outside the sandbox. Failure is reported instead of falling back to the
+    developer shim or any ambient executable.
+    """
+    for candidate in approved_interpreter_candidates():
+        if _approved_root_for(candidate) is None:
+            continue
+        try:
+            info = os.lstat(candidate)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise IsolationUnavailable(
+                f"cannot inspect the approved direct Python interpreter: {exc}"
+            ) from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
+            or stat.S_IMODE(info.st_mode) & 0o022
+            or not stat.S_IMODE(info.st_mode) & 0o111
+        ):
+            continue
+        _probe_direct_interpreter(candidate)
+        return candidate
+    raise IsolationUnavailable(
+        "no approved direct Python interpreter is available outside the shim"
+    )
+
+
 def run_fixture(
     *,
     spec: dict,
     profile: Path,
     env: dict[str, str],
     cwd: Path,
+    interpreter: Path,
 ) -> dict[str, str]:
     command = [
         str(SANDBOX_EXEC),
         "-f",
         str(profile),
-        "/usr/bin/python3",
+        str(interpreter),
         "-I",
         "-B",
         "-S",
@@ -450,6 +571,7 @@ def prove_boundary(
     manifest = load_manifest()
     fixture_hash = manifest["fixture"]["sha256"]
     manifest_hash = hosted.sha256_file(MANIFEST_PATH)
+    interpreter = resolve_direct_interpreter()
 
     old_umask = os.umask(0o077)
     base: Path | None = None
@@ -600,7 +722,13 @@ def prove_boundary(
         def run_enforcing(*, spec: dict, env: dict[str, str]) -> dict[str, str]:
             check_protected_paths()
             try:
-                return run_fixture(spec=spec, profile=profile, env=env, cwd=run_dir)
+                return run_fixture(
+                    spec=spec,
+                    profile=profile,
+                    env=env,
+                    cwd=run_dir,
+                    interpreter=interpreter,
+                )
             finally:
                 check_protected_paths()
 
@@ -609,6 +737,7 @@ def prove_boundary(
             profile=control_profile,
             env=base_env,
             cwd=run_dir,
+            interpreter=interpreter,
         )
         verify_outcomes(observed_control_before, control_expected)
 
@@ -628,6 +757,7 @@ def prove_boundary(
             profile=control_profile,
             env=base_env,
             cwd=run_dir,
+            interpreter=interpreter,
         )
         verify_outcomes(observed_control_after, control_expected)
 
@@ -659,6 +789,7 @@ def prove_boundary(
             "write_suite": False,
             "manifest_sha256": manifest_hash,
             "fixture_sha256": fixture_hash,
+            "interpreter": str(interpreter),
             "checks": {
                 "allowed_writes": ["config_write", "backup_write"],
                 "denied_canaries": [
