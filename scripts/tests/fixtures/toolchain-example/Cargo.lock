@@ -1,0 +1,6 @@
+# This example has no dependencies.  It is compiled with --locked --offline.
+version = 4
+
+[[package]]
+name = "alloto-toolchain-preflight-example"
+version = "0.1.0"
