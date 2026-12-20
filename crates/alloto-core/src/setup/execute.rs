@@ -671,10 +671,10 @@ fn execute_plan_locked(
         }
         Err(issue) => {
             let credential = adapters::credential_path(context);
-            // If the non-credential client files are already committed, an
-            // auth/official-credential failure must leave the journal pending
-            // instead of rolling committed bytes back.
-            if super::store::client_files_terminal(&record, credential.as_deref())? {
+            // Leave ambiguous moves and already committed client files pending.
+            if issue.code == ErrorCode::RecoveryRequired
+                || super::store::client_files_terminal(&record, credential.as_deref())?
+            {
                 return Err(issue);
             }
             let rollback = super::store::rollback_record(&record, credential.as_deref());
@@ -1238,10 +1238,10 @@ fn undo_record_inner(
             Ok(Row::new(&client, &scope, RowState::NotConfigured))
         }
         Err(issue) => {
-            // The official-auth restore runs after every client file. If those
-            // files are already terminal, an auth proof failure must leave the
-            // journal pending instead of rolling committed bytes back.
-            if super::store::client_files_terminal(&undo_record, credential.as_deref())? {
+            // Leave ambiguous moves and already committed client files pending.
+            if issue.code == ErrorCode::RecoveryRequired
+                || super::store::client_files_terminal(&undo_record, credential.as_deref())?
+            {
                 return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
             }
             super::store::rollback_record(&undo_record, credential.as_deref())?;

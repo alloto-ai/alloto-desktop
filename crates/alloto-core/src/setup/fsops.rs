@@ -1734,29 +1734,7 @@ pub fn move_verified(
         Ok(true) => parent.sync().map_err(|_| {
             postrename_moveback(&parent, from_name, to_name, expected_identity, from, to)
         }),
-        Ok(false) => {
-            let restored = parent.object_identity(from_name)?.is_none()
-                && parent
-                    .rename_noclobber_to(to_name, &parent, from_name)
-                    .is_ok();
-            if restored {
-                let _ = parent.sync();
-            }
-            Err(if restored {
-                Issue::new(
-                    ErrorCode::Conflict,
-                    "The moved file did not keep the captured identity; it was put back.",
-                )
-                .at_path(from.display().to_string())
-            } else {
-                Issue::new(
-                    ErrorCode::RecoveryRequired,
-                    "The moved file did not keep the captured identity; it was preserved beside the file.",
-                )
-                .at_path(to.display().to_string())
-            })
-        }
-        Err(_) => Err(postrename_moveback(
+        Ok(false) | Err(_) => Err(postrename_moveback(
             &parent,
             from_name,
             to_name,
@@ -1767,10 +1745,9 @@ pub fn move_verified(
     }
 }
 
-/// After a rename, an I/O failure while checking the destination must not
-/// leave the captured entry silently stranded. Move it back only when the
-/// source name is free and the destination still names the captured object;
-/// otherwise leave the captured entry in place and report recovery.
+/// A failed postcheck may reflect a changed object or just changed bytes.
+/// Move back only when the source is free and the destination is proven to
+/// name the captured object. Otherwise leave both names alone for recovery.
 fn postrename_moveback(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
@@ -1794,7 +1771,7 @@ fn postrename_moveback(
     } else {
         Issue::new(
             ErrorCode::RecoveryRequired,
-            "The post-move check failed; the captured entry was preserved beside the path.",
+            "The post-move check failed; no entry was moved back.",
         )
         .at_path(displaced.display().to_string())
     }
@@ -1823,7 +1800,7 @@ fn opaque_postrename_moveback(
     } else {
         Issue::new(
             ErrorCode::RecoveryRequired,
-            "The post-move check failed; the captured credential was preserved beside the path.",
+            "The post-move check failed; no credential was moved back.",
         )
         .at_path(displaced.display().to_string())
     }
@@ -1852,7 +1829,7 @@ pub fn preserve_owned_verified(
 /// Displace one file beside itself using a single pinned parent descriptor.
 /// The retained source descriptor (or one captured here) is read before and
 /// after the rename, so a competing save is never overwritten; a failed
-/// postcheck moves the same inode back through the same descriptor.
+/// postcheck can only move a proven inode back through the same descriptor.
 fn displace_verified(
     parent: &PinnedParent,
     path: &Path,
@@ -1938,31 +1915,7 @@ fn displace_verified(
                 displaced,
             )
         }),
-        Ok(false) => {
-            // An external save landed after preflight. Put exactly those bytes
-            // back when the name is still free; never overwrite anything.
-            let restored = parent.object_identity(from_name)?.is_none()
-                && parent
-                    .rename_noclobber_to(to_name, parent, from_name)
-                    .is_ok();
-            if restored {
-                let _ = parent.sync();
-            }
-            Err(if restored {
-                Issue::new(
-                    ErrorCode::Conflict,
-                    "The file was saved by another program while Alloto replaced it; the newer contents were kept.",
-                )
-                .at_path(path.display().to_string())
-            } else {
-                Issue::new(
-                    ErrorCode::RecoveryRequired,
-                    "The file was saved by another program and could not be moved back; those contents were preserved beside the file.",
-                )
-                .at_path(displaced.display().to_string())
-            })
-        }
-        Err(_) => Err(postrename_moveback(
+        Ok(false) | Err(_) => Err(postrename_moveback(
             parent,
             from_name,
             to_name,
@@ -2224,22 +2177,11 @@ fn move_opaque_impl(
             Ok(Some(current)) if current == expected => parent.sync().map_err(|_| {
                 opaque_postrename_moveback(&parent, from_name, to_name, expected, source, backup)
             }),
-            Ok(_) => {
-                // Put it back only when the source name is still free;
-                // otherwise fail closed and leave both copies named.
-                let restored = parent.object_identity(from_name)?.is_none()
-                    && parent
-                        .rename_noclobber_to(to_name, &parent, from_name)
-                        .is_ok();
-                if restored {
-                    let _ = parent.sync();
-                }
-                Err(Issue::new(
+            Ok(_) => Err(Issue::new(
                     ErrorCode::RecoveryRequired,
-                    "The opaque credential file identity changed during the move.",
+                    "The opaque credential could not be verified after the move; no credential was moved back.",
                 )
-                .at_path(source.display().to_string()))
-            }
+                .at_path(backup.display().to_string())),
             Err(_) => Err(opaque_postrename_moveback(
                 &parent, from_name, to_name, expected, source, backup,
             )),
@@ -2266,12 +2208,11 @@ fn move_opaque_impl(
             issue
         })?;
         if !matches!(identity_matches(backup, expected), Ok(true)) {
-            let _ = rename_noclobber(backup, source);
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
-                "The opaque credential file identity changed during the move.",
+                "The opaque credential could not be verified after the move; no credential was moved back.",
             )
-            .at_path(source.display().to_string()));
+            .at_path(backup.display().to_string()));
         }
         if let Some(parent) = source.parent() {
             sync_parent(parent)?;
@@ -3471,6 +3412,39 @@ mod tests {
         assert_eq!(issue.code, ErrorCode::RecoveryRequired);
         assert_eq!(std::fs::read(&live).unwrap(), b"competitor");
         assert_eq!(std::fs::read(&displaced).unwrap(), b"captured");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn moveback_requires_the_captured_destination_identity() {
+        let dir = super::super::execute::test_tempdir();
+        let parent = PinnedParent::open(dir.path()).unwrap();
+        let live = dir.path().join("live");
+        let displaced = dir.path().join("displaced");
+        let recorded = dir.path().join("recorded");
+        std::fs::write(&recorded, b"captured").unwrap();
+        let object = object_identity(&recorded).unwrap();
+        let metadata = identity(&recorded).unwrap();
+
+        for absent in [true, false] {
+            if !absent {
+                std::fs::write(&displaced, b"unrelated").unwrap();
+            }
+            let from = live.file_name().unwrap();
+            let to = displaced.file_name().unwrap();
+            for issue in [
+                postrename_moveback(&parent, from, to, object, &live, &displaced),
+                opaque_postrename_moveback(&parent, from, to, metadata, &live, &displaced),
+            ] {
+                assert_eq!(issue.code, ErrorCode::RecoveryRequired);
+            }
+            assert!(!live.exists());
+            if absent {
+                assert!(!displaced.exists());
+            } else {
+                assert_eq!(std::fs::read(&displaced).unwrap(), b"unrelated");
+            }
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -1513,6 +1513,18 @@ fn unknown_rollback(file: &FileRecord) -> Issue {
 }
 
 pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
+    if record.operation == "undo" {
+        for file in record.files.iter().filter(|file| file.credential) {
+            // A terminal config alone cannot authorize publishing official auth.
+            if !file_matches_after(record, file, Some(Path::new(&file.path)))? {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The undo credential rollback state could not be verified; official auth was not moved.",
+                )
+                .at_path(file.path.clone()));
+            }
+        }
+    }
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
         match fsops::opaque_state(
@@ -1582,6 +1594,8 @@ mod tests {
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn undo_recovers_on_both_sides_of_archiving_the_active_record() {
+        #[cfg(unix)]
+        use std::os::unix::fs::PermissionsExt;
         for archived in [false, true] {
             let temp = isolated_mutation_test_tempdir();
             let context = test_context(
@@ -1594,7 +1608,10 @@ mod tests {
             let path = temp.path().join(".claude/settings.json");
             let _lock = super::super::lock::SetupLock::acquire(&context.state_root, [path.clone()])
                 .unwrap();
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let parent = path.parent().unwrap();
+            fs::create_dir_all(parent).unwrap();
+            #[cfg(unix)]
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
             let applied_hash = fsops::hash_bytes(b"alloto config").hex();
             let active = Record {
                 schema_version: 1,
@@ -1656,7 +1673,7 @@ mod tests {
                 }
                 .to_json(),
             );
-            fs::write(&path, b"alloto config").unwrap();
+            fsops::write_private_bytes(&path, b"alloto config").unwrap();
             // Capture the real inode before journaling, so the durable begin
             // line carries the identity the forward sibling will name.
             undo.files[0].before_identity = Some(fsops::object_identity(&path).unwrap().to_json());
@@ -1671,7 +1688,7 @@ mod tests {
                 store.archive_record(&undo).unwrap();
                 // A client edit after completion differs from the recorded
                 // terminal (absent) state and must leave the journal pending.
-                fs::write(&path, b"later user edit").unwrap();
+                fsops::write_private_bytes(&path, b"later user edit").unwrap();
                 let error = store.recover_target(&context).unwrap_err();
                 assert_eq!(error.code, ErrorCode::RecoveryRequired);
                 assert_eq!(fs::read(&path).unwrap(), b"later user edit");
@@ -2483,6 +2500,91 @@ mod validation_tests {
         // terminal (absent) state.
         std::fs::remove_file(&path).unwrap();
         verify_undo_terminal(&record, None).unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn undo_recovery_waits_for_the_recorded_credential_sibling() {
+        let temp = test_tempdir();
+        let store = Store::new(&temp.path().join("state"));
+        let config = temp.path().join("config");
+        let live = temp.path().join("credential");
+        let official = temp.path().join("official-backup");
+        let recorded = temp.path().join("recorded-local");
+        let rollback = temp.path().join("rollback-sibling");
+        fsops::write_private_bytes(&config, b"restored config").unwrap();
+        fsops::write_private_bytes(&official, b"synthetic official").unwrap();
+        fsops::write_private_bytes(&recorded, b"synthetic local").unwrap();
+        let official_identity = fsops::identity(&official).unwrap();
+        let rollback_identity = fsops::identity(&recorded).unwrap();
+        let chain = fsops::capture_parent_chain(&live).unwrap();
+        let active = Record {
+            target_key: "codex@native".into(),
+            mutation_id: "m-configure".into(),
+            operation: "configure".into(),
+            status: "applied".into(),
+            phase: "applied".into(),
+            ..Default::default()
+        };
+        store.save_record(&active).unwrap();
+        let undo = Record {
+            target_key: active.target_key.clone(),
+            mutation_id: "m-undo".into(),
+            undo_of: Some(active.mutation_id.clone()),
+            operation: "undo".into(),
+            status: "pending".into(),
+            phase: "written".into(),
+            files: vec![
+                FileRecord {
+                    path: config.display().to_string(),
+                    after_hash: Some(hash_of(b"restored config")),
+                    stage_identity: Some(fsops::object_identity(&config).unwrap().to_json()),
+                    parents: chain.clone(),
+                    ..Default::default()
+                },
+                FileRecord {
+                    path: live.display().to_string(),
+                    credential: true,
+                    rollback_backup: Some(rollback.display().to_string()),
+                    rollback_identity: Some(rollback_identity.to_json()),
+                    parents: chain.clone(),
+                    ..Default::default()
+                },
+            ],
+            opaque: vec![OpaqueRecord {
+                path: live.display().to_string(),
+                backup: official.display().to_string(),
+                identity: official_identity.to_json(),
+                restored: false,
+                parents: chain,
+            }],
+            ..Default::default()
+        };
+
+        fsops::write_private_bytes(&rollback, b"other synthetic file").unwrap();
+        let other = fsops::identity(&rollback).unwrap();
+        for expected_sibling in [Some(other), None] {
+            if expected_sibling.is_none() {
+                fs::remove_file(&rollback).unwrap();
+            }
+            assert_eq!(
+                store.try_finalize(&undo, Some(&live)).unwrap_err().code,
+                ErrorCode::RecoveryRequired
+            );
+            assert!(!live.exists());
+            assert_eq!(fsops::identity(&official).unwrap(), official_identity);
+            assert_eq!(fsops::identity(&rollback).ok(), expected_sibling);
+            assert_eq!(fs::read(&config).unwrap(), b"restored config");
+            assert!(store.load_record(&undo.target_key).unwrap().is_some());
+            assert!(!store.undo_archive_path(&undo).exists());
+        }
+
+        fs::rename(&recorded, &rollback).unwrap();
+        assert!(store.try_finalize(&undo, Some(&live)).unwrap());
+        assert_eq!(fsops::identity(&live).unwrap(), official_identity);
+        assert!(!official.exists());
+        assert_eq!(fsops::identity(&rollback).unwrap(), rollback_identity);
+        assert!(store.undo_archived(&undo).unwrap());
     }
 
     #[cfg(unix)]
