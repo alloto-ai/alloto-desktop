@@ -109,8 +109,10 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
   "page not found"), so this is an implementation of the written flow, not a
   pixel-matched copy. Screenshot fidelity is unverified.
 - The preview has no editable key field and never reads the OS clipboard. It
-  uses the fixed `alloto-demo-token-invalid` value and a non-resolving
-  `https://api.example.invalid/v1` base URL. Production key input is a
+  uses the fixed `alloto-demo-token-invalid` value, but the manual
+  steps screen disables copying and shows the demo-only explanation instead of
+  a base URL or token. A core must return a real service address through
+  `manual_base_url` before any value is copyable. Production key input is a
   deliberate integration TODO, not a preview feature. Preview copy and error
   strings speak in terms of the demo token and should be revised with the real
   credential UX.

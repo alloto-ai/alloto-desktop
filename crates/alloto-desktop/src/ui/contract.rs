@@ -594,4 +594,12 @@ pub trait CoreApi {
     fn check_update(&mut self) -> Result<Option<String>, Issue> {
         Err(Issue::new(ErrorCode::UnsupportedReplace))
     }
+
+    /// The public API base URL manual clients should use, but only when this
+    /// core is wired to a real service. Ordinary and preview cores keep the
+    /// default `None`: the UI must disable copying rather than invent a
+    /// placeholder address.
+    fn manual_base_url(&self) -> Option<String> {
+        None
+    }
 }

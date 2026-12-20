@@ -84,6 +84,63 @@ impl Default for SettingsState {
     }
 }
 
+/// One value the manual Cursor/Cline steps can copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualField {
+    BaseUrl,
+    Key,
+    Model,
+}
+
+impl ManualField {
+    pub const ALL: [Self; 3] = [Self::BaseUrl, Self::Key, Self::Model];
+}
+
+/// The three values copied from the manual setup screen. They are only built
+/// from the key and catalog that produced the current validated connection.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ManualConfig {
+    base_url: String,
+    key: String,
+    model: String,
+}
+
+impl std::fmt::Debug for ManualConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualConfig")
+            .field("base_url", &self.base_url)
+            .field("key", &"••••")
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl ManualConfig {
+    pub fn value(&self, field: ManualField) -> &str {
+        match field {
+            ManualField::BaseUrl => &self.base_url,
+            ManualField::Key => &self.key,
+            ManualField::Model => &self.model,
+        }
+    }
+}
+
+/// Why the manual setup screen cannot offer real values to copy. Every reason
+/// has its own explanation in [`Copy::manual_copy_unavailable`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualCopyUnavailable {
+    /// The visible window is the explicit demo and must not look usable.
+    DemoData,
+    /// No key has been validated in this run.
+    NoKey,
+    /// The validated key has no catalog, or the catalog has no model.
+    NoCatalog,
+    /// The last report says the connection is offline.
+    Offline,
+    /// This build has no real service address wired, so no value is real.
+    NotWired,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     pub screen: Screen,
@@ -184,6 +241,13 @@ impl UiSession {
         };
     }
 
+    /// Test-only seam for a catalog that changes after validation, such as a
+    /// model being withdrawn by a later sync.
+    #[cfg(test)]
+    pub fn set_test_catalog(&mut self, catalog: Option<Catalog>) {
+        self.state.catalog = catalog;
+    }
+
     pub fn use_demo_token(&mut self) -> Result<(), Issue> {
         if !self.capabilities().demo_token {
             // The ordinary launch never takes this path. Returning an error
@@ -231,10 +295,58 @@ impl UiSession {
         self.key.as_ref().map(ApiKey::masked)
     }
 
-    /// The raw key is only exposed to the copy button on the manual-steps
-    /// screen. It is never written to disk or logs.
-    pub fn key_for_copy(&self) -> Option<&str> {
-        self.key.as_ref().map(ApiKey::expose)
+    /// Whether a key has been validated in this run.
+    pub fn has_key(&self) -> bool {
+        self.key.is_some()
+    }
+
+    /// The real values manual-client setup may offer. The address must come
+    /// from a wired core, the key must have produced the current catalog, a
+    /// model must exist, and the latest report must not be offline. A demo
+    /// window never qualifies, even when its fake core has a catalog.
+    pub fn manual_config(&self) -> Result<ManualConfig, ManualCopyUnavailable> {
+        if self.state.simulated {
+            return Err(ManualCopyUnavailable::DemoData);
+        }
+        let Some(key) = self.key.as_ref() else {
+            return Err(ManualCopyUnavailable::NoKey);
+        };
+        let Some(model) = self
+            .state
+            .catalog
+            .as_ref()
+            .and_then(Catalog::first_model_id)
+        else {
+            return Err(ManualCopyUnavailable::NoCatalog);
+        };
+        if self.state.status.network == super::contract::NetworkState::Offline {
+            return Err(ManualCopyUnavailable::Offline);
+        }
+        let Some(base_url) = self
+            .core
+            .manual_base_url()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            return Err(ManualCopyUnavailable::NotWired);
+        };
+        Ok(ManualConfig {
+            base_url,
+            key: key.expose().to_owned(),
+            model: model.to_owned(),
+        })
+    }
+
+    /// Resolve one manual value and hand the exact clipboard text to the
+    /// caller's sink. A disabled action writes nothing.
+    pub fn copy_manual_value(
+        &self,
+        field: ManualField,
+        mut write: impl FnMut(&str),
+    ) -> Result<String, ManualCopyUnavailable> {
+        let config = self.manual_config()?;
+        let value = config.value(field).to_owned();
+        write(&value);
+        Ok(value)
     }
 
     /// Validate the key with exactly one `fetch_models` call and reuse the
@@ -252,6 +364,13 @@ impl UiSession {
         }
 
         let candidate = ApiKey::new(trimmed);
+        // A different key invalidates the old key and its catalog immediately.
+        // If validation fails, the manual steps must not keep showing the
+        // previous account's values.
+        if self.key.as_ref().is_none_or(|key| key != &candidate) {
+            self.key = None;
+            self.state.catalog = None;
+        }
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
             Ok(catalog) => {
@@ -738,26 +857,33 @@ impl UiSession {
             }
             Screen::Steps => {
                 lines.push(copy.steps_intro().to_owned());
-                if self.key.is_none() {
-                    lines.push(if capabilities.demo_token {
-                        copy.steps_no_key().to_owned()
-                    } else {
-                        copy.key_unavailable_guidance().to_owned()
-                    });
-                } else {
-                    lines.push(format!(
-                        "{}: {}",
-                        copy.base_url_label(),
-                        super::model::STEPS_BASE_URL
-                    ));
-                    if let Some(model) = self
-                        .state
-                        .catalog
-                        .as_ref()
-                        .and_then(|catalog| catalog.first_model_id())
-                    {
-                        lines.push(format!("{}: {model}", copy.model_label()));
+                match self.manual_config() {
+                    Ok(config) => {
+                        lines.push(format!(
+                            "{}: {}",
+                            copy.base_url_label(),
+                            config.value(ManualField::BaseUrl)
+                        ));
+                        lines.push(format!(
+                            "{}: {}",
+                            copy.model_label(),
+                            config.value(ManualField::Model)
+                        ));
                     }
+                    Err(reason) => {
+                        let unavailable = copy.manual_copy_unavailable(reason);
+                        lines.push(unavailable.title);
+                        lines.push(unavailable.guidance);
+                        if self.key.is_none() {
+                            lines.push(if capabilities.demo_token {
+                                copy.steps_no_key().to_owned()
+                            } else {
+                                copy.key_unavailable_guidance().to_owned()
+                            });
+                        }
+                    }
+                }
+                if self.key.is_some() {
                     lines.extend(copy.cursor_steps().into_iter().map(str::to_owned));
                     lines.extend(copy.cline_steps().into_iter().map(str::to_owned));
                 }
@@ -808,8 +934,6 @@ impl UiSession {
         lines
     }
 }
-
-pub const STEPS_BASE_URL: &str = "https://api.example.invalid/v1";
 
 /// Scopes a result row can show, flattened and de-duplicated for rendering.
 pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {

@@ -23,7 +23,7 @@ use super::contract::{
     TargetOutcome,
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
-use super::model::{KeyState, STEPS_BASE_URL, Screen, UiSession};
+use super::model::{KeyState, ManualField, Screen, UiSession};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
@@ -1696,14 +1696,8 @@ impl AllotoApp {
     }
 
     fn screen_steps(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let key = self.session.key_for_copy().map(str::to_owned);
-        let model = self
-            .session
-            .state
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.first_model_id())
-            .map(str::to_owned);
+        let key = self.session.has_key();
+        let manual = self.session.manual_config();
         let focus = self
             .session
             .state
@@ -1765,7 +1759,7 @@ impl AllotoApp {
             .gap(px(12.))
             .child(header);
 
-        if key.is_none() {
+        if !key {
             content = content
                 .child(warning_note(
                     theme,
@@ -1808,9 +1802,22 @@ impl AllotoApp {
             return content.into_any_element();
         }
 
-        let key = key.unwrap_or_default();
-        let model =
-            model.unwrap_or_else(|| copy.text("等待模型清单", "Waiting for catalog").to_owned());
+        let manual_available = manual.is_ok();
+        let base_url = manual
+            .as_ref()
+            .map(|config| config.value(ManualField::BaseUrl).to_owned())
+            .unwrap_or_else(|_| "—".to_owned());
+        let model = manual
+            .as_ref()
+            .map(|config| config.value(ManualField::Model).to_owned())
+            .unwrap_or_else(|_| "—".to_owned());
+        let key_display = if manual_available {
+            self.session
+                .masked_key()
+                .unwrap_or_else(|| "••••••••".to_owned())
+        } else {
+            "—".to_owned()
+        };
 
         let cursor_id = ClientId::from_static("cursor");
         let cline_id = ClientId::from_static("cline");
@@ -1826,39 +1833,43 @@ impl AllotoApp {
             .child(self.step_segment(cline_id, focus, theme, cx));
 
         let values = list_card(theme)
-            .child(value_row(
+            .child(self.manual_value_row(
                 copy.base_url_label(),
-                (STEPS_BASE_URL.to_owned(), STEPS_BASE_URL.to_owned()),
+                base_url,
+                ManualField::BaseUrl,
+                manual_available,
                 "btn-copy-base-url".to_owned(),
                 self.focus_for("btn-copy-base-url", cx),
                 self.focus_probe("btn-copy-base-url"),
                 None,
                 theme,
+                cx,
             ))
             .child(divider(theme))
-            .child(value_row(
+            .child(self.manual_value_row(
                 copy.key_label(),
-                (
-                    self.session
-                        .masked_key()
-                        .unwrap_or_else(|| "••••••••".to_owned()),
-                    key.clone(),
-                ),
+                key_display,
+                ManualField::Key,
+                manual_available,
                 "btn-copy-key".to_owned(),
                 self.focus_for("btn-copy-key", cx),
                 self.focus_probe("btn-copy-key"),
                 Some(assets::ICON_EYE),
                 theme,
+                cx,
             ))
             .child(divider(theme))
-            .child(value_row(
+            .child(self.manual_value_row(
                 copy.model_label(),
-                (model.clone(), model.clone()),
+                model,
+                ManualField::Model,
+                manual_available,
                 "btn-copy-model".to_owned(),
                 self.focus_for("btn-copy-model", cx),
                 self.focus_probe("btn-copy-model"),
                 None,
                 theme,
+                cx,
             ));
 
         let steps: &[&'static str] = if focus.as_str() == "cline" {
@@ -1902,6 +1913,16 @@ impl AllotoApp {
                             .child((*step).to_owned()),
                     ),
             );
+        }
+
+        if let Err(reason) = &manual {
+            let unavailable = copy.manual_copy_unavailable(*reason);
+            content = content.child(guidance_panel(
+                theme,
+                &unavailable.title,
+                &unavailable.guidance,
+                theme.warn,
+            ));
         }
 
         content = content.child(segment).child(values).child(step_list).child(
@@ -2018,6 +2039,84 @@ impl AllotoApp {
                     .child(copy.client_name(client)),
             )
             .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn manual_value_row(
+        &self,
+        label: &str,
+        display_value: String,
+        field: ManualField,
+        enabled: bool,
+        id: String,
+        focus: FocusHandle,
+        probe: AnyElement,
+        extra_icon: Option<&'static str>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut button = div()
+            .id(id.clone())
+            .debug_selector({
+                let value = id.clone();
+                move || value.clone()
+            })
+            .size(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.));
+        if enabled {
+            let ring = focus_ring(theme);
+            button = button
+                .cursor_pointer()
+                .track_focus(&focus)
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(ring.clone()))
+                .hover(move |style| style.bg(color(theme.selected_row)))
+                .active(move |style| style.opacity(0.97))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.session.copy_manual_value(field, |value| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+                    });
+                }));
+        } else {
+            button = button.opacity(0.45);
+        }
+        button = button
+            .child(icon(assets::ICON_COPY, 18.0, theme.muted))
+            .child(probe);
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .min_h(px(56.))
+            .min_w(px(0.))
+            .px(px(18.))
+            .py(px(10.))
+            .child(
+                div()
+                    .w(px(84.))
+                    .flex_none()
+                    .text_size(px(13.))
+                    .text_color(color(theme.muted))
+                    .child(label.to_owned()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .font(mono())
+                    .text_size(px(14.))
+                    .text_color(color(theme.text))
+                    .truncate()
+                    .child(display_value),
+            );
+        if let Some(path) = extra_icon {
+            row = row.child(icon(path, 18.0, theme.muted));
+        }
+        row.child(button).into_any_element()
     }
 
     fn screen_settings(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -3009,75 +3108,6 @@ fn switch(
         })))
         .child(probe)
         .into_any_element()
-}
-
-fn value_row(
-    label: &str,
-    value: (String, String),
-    id: String,
-    focus: FocusHandle,
-    probe: AnyElement,
-    extra_icon: Option<&'static str>,
-    theme: Theme,
-) -> AnyElement {
-    let (display_value, clipboard_value) = value;
-    let mut row = div()
-        .flex()
-        .items_center()
-        .gap(px(12.))
-        .min_h(px(56.))
-        .min_w(px(0.))
-        .px(px(18.))
-        .py(px(10.))
-        .child(
-            div()
-                .w(px(84.))
-                .flex_none()
-                .text_size(px(13.))
-                .text_color(color(theme.muted))
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .font(mono())
-                .text_size(px(14.))
-                .text_color(color(theme.text))
-                .truncate()
-                .child(display_value),
-        );
-    if let Some(path) = extra_icon {
-        row = row.child(icon(path, 18.0, theme.muted));
-    }
-    row.child(
-        div()
-            .id(id.clone())
-            .debug_selector({
-                let value = id.clone();
-                move || value.clone()
-            })
-            .size(px(32.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .track_focus(&focus)
-            .tab_stop(true)
-            .focus_visible({
-                let ring = focus_ring(theme);
-                move |style| style.shadow(ring.clone())
-            })
-            .hover(move |style| style.bg(color(theme.selected_row)))
-            .active(move |style| style.opacity(0.97))
-            .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                cx.write_to_clipboard(ClipboardItem::new_string(clipboard_value.clone()));
-            })
-            .child(icon(assets::ICON_COPY, 18.0, theme.muted))
-            .child(probe),
-    )
-    .into_any_element()
 }
 
 fn method_icon(method: ConfigureMethod) -> &'static str {
