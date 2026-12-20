@@ -717,10 +717,10 @@ where
 }
 
 /// Check for an update and persist the accepted catalog identity in a durable
-/// monotonic record.
+/// monotonic record, without requesting an artifact.
 ///
-/// Same ordering as [`check_and_download_update`], with the acceptance store
-/// as the only persistence boundary:
+/// This is the check-only counterpart to
+/// [`check_and_download_update_persisted`]. It performs the same ordering:
 ///
 /// 1. load the last accepted `(generation, manifest identity)`;
 /// 2. fetch and verify the catalog;
@@ -728,8 +728,49 @@ where
 ///    [`VerifyError::Replay`]/[`VerifyError::ReplayConflict`] here, before any
 ///    artifact request;
 /// 4. record the accepted identity; an exact same-generation retry is
-///    idempotent and re-writes the record so durability is re-established;
-/// 5. only then request the selected artifact.
+///    idempotent and re-writes the record so durability is re-established.
+///
+/// A `None` result means no compatible release is newer than the installed
+/// version. The accepted catalog is still recorded, exactly as in the download
+/// path, so replay protection advances even when only availability is checked.
+/// A state load or write failure aborts the check with [`CheckError::State`].
+/// A failed write is reported, never treated as success, but it does not
+/// guarantee the previous record is unchanged: when the directory sync fails
+/// after the atomic replace, the just-written record can already be visible
+/// with uncertain durability.
+///
+/// This function never requests an artifact, installs anything, or activates a
+/// release. The record is independent of the installed application version, so
+/// an application rollback does not erase it and cannot re-accept a stale
+/// manifest.
+///
+/// V1 has no expiry field and this function makes no wall-clock expiry
+/// promise; staleness is decided by the recorded generation and identity.
+pub fn check_update_persisted<T: HttpTransport + ?Sized>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    target: Target,
+    installed_version: Version,
+    store: &CatalogStateStore,
+) -> Result<Option<UpdatePlan>, CheckError> {
+    let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
+    let trust = UpdateTrust::new(installed_version, last_accepted);
+
+    let catalog = fetch_verified_catalog(transport, config, key)?;
+    // Replay and compatibility are decided before the record is advanced.
+    let selection = select_update(&catalog, target, &trust)?;
+
+    store.record(catalog.acceptance())?;
+    Ok(selection)
+}
+
+/// Check for an update, persist the accepted catalog identity, then download
+/// and verify the selected artifact.
+///
+/// The catalog verification, replay check, compatibility selection, and durable
+/// acceptance are the same steps as [`check_update_persisted`]. The selected
+/// artifact is requested only after that function returns a plan.
 ///
 /// A state load or write failure aborts the check with [`CheckError::State`].
 /// The record is independent of the installed application version, so a
@@ -747,17 +788,9 @@ pub fn check_and_download_update_persisted<T: HttpTransport + ?Sized>(
     installed_version: Version,
     store: &CatalogStateStore,
 ) -> Result<CheckOutcome, CheckError> {
-    let last_accepted = store.load()?.map(LastAcceptedCatalog::from);
-    let trust = UpdateTrust::new(installed_version, last_accepted);
-
-    let catalog = fetch_verified_catalog(transport, config, key)?;
-    // Replay and compatibility are decided before the record is advanced and
-    // before any artifact request.
-    let selection = select_update(&catalog, target, &trust)?;
-
-    store.record(catalog.acceptance())?;
-
-    let Some(plan) = selection else {
+    let Some(plan) =
+        check_update_persisted(transport, config, key, target, installed_version, store)?
+    else {
         return Ok(CheckOutcome::NoUpdate);
     };
 
