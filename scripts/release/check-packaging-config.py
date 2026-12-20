@@ -13,8 +13,17 @@ make the prototype unsafe or surprising:
 * signing/notarization/hook/icon/resource settings in the prototype,
 * obviously secret-looking keys or values.
 
+After a native package run, `--verify-payload <matrix-target>` finds that one
+fresh attempt, checks the actual updater payload against the configured 128 MiB
+trial ceiling, and can append a configured-versus-observed evidence section to
+`GITHUB_STEP_SUMMARY`. It never installs, launches, signs, uploads, or publishes
+anything.
+
 Usage:
     python3 scripts/release/check-packaging-config.py
+    python3 scripts/release/check-packaging-config.py --verify-payload macos-arm64
+    python3 scripts/release/check-packaging-config.py --verify-payload windows-x64 \
+        --github-summary "$GITHUB_STEP_SUMMARY"
 
 Exit code 0 means every config passed; 1 prints every failure found.
 """
@@ -48,6 +57,21 @@ CONFIGS = {
 }
 PACKAGER_VERSION = "0.11.8"
 STAGE_ROOT = REPO_ROOT / "target" / "packager"
+
+# Configured ceiling, mirrored from the updater trial transport's
+# TRIAL_MAX_IN_MEMORY_BYTES (crates/alloto-updater). This prototype keeps its
+# own copy so it does not share modules with the updater slice; it only compares
+# observed payload bytes against the value and never downloads or installs.
+CONFIGURED_UPDATER_MAX_BYTES = 128 * 1024 * 1024
+
+# The four free hosted matrix targets and the native architecture each produces.
+# Values match cargo-packager 0.11.8's artifact suffix on this prototype.
+MATRIX_TARGETS = {
+    "macos-arm64": ("macos", "aarch64"),
+    "macos-x64": ("macos", "x64"),
+    "windows-x64": ("windows", "x64"),
+    "windows-arm64": ("windows", "arm64"),
+}
 
 # Top-level fields of cargo_packager::config::Config in 0.11.8 (camelCase
 # serialization names; `$schema`, `name` and `enabled` are accepted too).
@@ -430,6 +454,112 @@ def digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def updater_payload_name(label: str, version: str, arch: str) -> str:
+    """Return the unsigned updater payload name for one matrix architecture."""
+    if label == "macos":
+        if arch not in ("aarch64", "x64"):
+            raise ValueError(f"macos updater payload architecture must be aarch64 or x64, got {arch!r}")
+        return f"Alloto_{version}_{arch}.app.tar.gz"
+    if label == "windows":
+        if arch not in ("x64", "arm64"):
+            raise ValueError(f"windows updater payload architecture must be x64 or arm64, got {arch!r}")
+        return f"alloto-desktop_{version}_{arch}-setup.exe"
+    raise ValueError(f"unknown packaging label: {label!r}")
+
+
+def verify_payload_size(path: Path) -> int:
+    """Fail closed when an observed updater payload is empty or over budget."""
+    size = checked_path(path, directory=False).stat().st_size
+    if size == 0:
+        raise ValueError(f"expected updater payload is empty: {path}")
+    if size > CONFIGURED_UPDATER_MAX_BYTES:
+        raise ValueError(
+            f"updater payload is {size} bytes ({size / (1024 * 1024):.2f} MiB), "
+            f"above the configured {CONFIGURED_UPDATER_MAX_BYTES} byte "
+            f"({CONFIGURED_UPDATER_MAX_BYTES // (1024 * 1024)} MiB) trial ceiling: {path}"
+        )
+    return size
+
+
+def find_packaging_attempt(label: str) -> Path:
+    """Require exactly one fresh attempt so a stale directory cannot be summarized."""
+    try:
+        candidates = [checked_path(path, directory=True) for path in STAGE_ROOT.glob(f"{label}-*") if path.is_dir()]
+    except FileNotFoundError:
+        candidates = []
+    if len(candidates) != 1:
+        try:
+            stage = STAGE_ROOT.relative_to(REPO_ROOT)
+        except ValueError:
+            stage = STAGE_ROOT
+        raise ValueError(
+            f"expected exactly one {label} packaging attempt under {stage}, "
+            f"found {len(candidates)}; keep exactly one fresh attempt before verifying"
+        )
+    checked_path(candidates[0] / "out", directory=True)
+    return candidates[0]
+
+
+def payload_evidence_markdown(target: str, label: str, cfg: dict[str, Any], path: Path, size: int, sha256: str) -> str:
+    """Keep the configured contract and this run's observed bytes visibly separate."""
+    arch = MATRIX_TARGETS[target][1]
+    headroom = CONFIGURED_UPDATER_MAX_BYTES - size
+    configured_mib = CONFIGURED_UPDATER_MAX_BYTES // (1024 * 1024)
+    lines = [
+        f"### Updater payload evidence: {target}",
+        "",
+        "#### Configured contract (not measured by this job)",
+        "",
+        f"- updater trial in-memory ceiling: {CONFIGURED_UPDATER_MAX_BYTES} bytes ({configured_mib} MiB)",
+    ]
+    if label == "macos":
+        lines.append(
+            f"- macOS minimumSystemVersion: {cfg['macos']['minimumSystemVersion']} "
+            "(packaging/macos/Packager.toml)"
+        )
+        lines.append("- minimum-OS runtime behavior: not executed by this packaging prototype")
+    else:
+        lines.append(
+            f"- Windows installer mode: {cfg['nsis']['installMode']} "
+            "(packaging/windows/Packager.toml)"
+        )
+    lines += [
+        "",
+        "#### Observed in this run (unsigned, unpublished)",
+        "",
+        f"- target: {target} (native {arch})",
+        f"- updater payload: `{path.name}`",
+        f"- bytes: {size}",
+        f"- MiB: {size / (1024 * 1024):.2f}",
+        f"- sha256: `{sha256}`",
+        f"- headroom to configured ceiling: {headroom} bytes ({headroom / (1024 * 1024):.2f} MiB)",
+        f"- result: within the configured {configured_mib} MiB ceiling",
+        "- execution: packaging only; nothing was installed, launched, signed, uploaded, or published",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def verify_payload(target: str, github_summary: Path | None) -> None:
+    if target not in MATRIX_TARGETS:
+        raise ValueError(f"unknown matrix target: {target!r}")
+    label, arch = MATRIX_TARGETS[target]
+    _, cfg = read_config(label, CONFIGS[label])
+    attempt = find_packaging_attempt(label)
+    path = attempt / "out" / updater_payload_name(label, cfg["version"], arch)
+    size = verify_payload_size(path)
+    sha256 = digest(path)
+    markdown = payload_evidence_markdown(target, label, cfg, path, size, sha256)
+    print(f"Observed updater payload: {path}")
+    print(f"  bytes  {size} ({size / (1024 * 1024):.2f} MiB)")
+    print(f"  limit  {CONFIGURED_UPDATER_MAX_BYTES} bytes ({CONFIGURED_UPDATER_MAX_BYTES // (1024 * 1024)} MiB), configured")
+    print(f"  sha256 {sha256}")
+    if github_summary is not None:
+        with github_summary.open("a", encoding="utf-8") as stream:
+            stream.write(markdown)
+    print("ok    observed updater payload is within the configured trial ceiling; nothing was installed or published")
+
+
 def verify_macos_binary(exe: Path, machine: str, env: dict[str, str]) -> None:
     architectures = subprocess.check_output(["/usr/bin/xcrun", "lipo", "-archs", exe], text=True)
     if architectures.split() != [machine]:
@@ -552,7 +682,7 @@ def package(label: str) -> None:
         require_artifact(files, payload, "app bundle executable")
         if digest(payload) != binary_digest:
             raise ValueError("the app bundle executable differs from the verified build")
-        archive = out / "Alloto.app.tar.gz"
+        archive = out / updater_payload_name("macos", version, arch)
         with archive.open("xb") as stream:
             subprocess.run(["/usr/bin/tar", "-czf", "-", "Alloto.app"], cwd=out, stdout=stream,
                            env=dict(env, COPYFILE_DISABLE="1"), check=True)
@@ -560,11 +690,18 @@ def package(label: str) -> None:
         print(f"directory  {app}")
         artifacts = [dmg, archive]
     else:
-        installer = out / f"alloto-desktop_{version}_{arch}-setup.exe"
+        installer = out / updater_payload_name("windows", version, arch)
         require_artifact(files, installer, "NSIS installer")
         artifacts = [installer]
     for artifact in artifacts:
         print(f"{digest(artifact)}  {artifact}")
+    payload = archive if mac else installer
+    size = verify_payload_size(payload)
+    print(
+        f"payload {size} bytes ({size / (1024 * 1024):.2f} MiB) at or below the configured "
+        f"{CONFIGURED_UPDATER_MAX_BYTES} byte ({CONFIGURED_UPDATER_MAX_BYTES // (1024 * 1024)} MiB) "
+        f"trial ceiling: {payload.name}"
+    )
     print("ok    packaged unsigned payloads; nothing was signed, uploaded, or published")
 
 
@@ -586,8 +723,14 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--package", choices=CONFIGS)
     mode.add_argument("--dry-run", choices=("all", *CONFIGS))
+    mode.add_argument("--verify-payload", choices=tuple(MATRIX_TARGETS), metavar="TARGET",
+                      help="verify the observed updater payload of one completed matrix attempt")
+    parser.add_argument("--github-summary", type=Path,
+                        help="append the configured-versus-observed evidence to this file (requires --verify-payload)")
     parser.add_argument("--require-tool", action="store_true", help="probe only the standalone executable's version")
     args = parser.parse_args()
+    if args.github_summary is not None and args.verify_payload is None:
+        parser.error("--github-summary requires --verify-payload")
     refuse_overrides()
     checked_path(STAGE_ROOT, directory=True, missing_ok=True)
     for label, path in CONFIGS.items():
@@ -597,6 +740,8 @@ def main() -> int:
         print(f"ok    cargo-packager {PACKAGER_VERSION}: {packager_executable()}")
     if args.package:
         package(args.package)
+    elif args.verify_payload:
+        verify_payload(args.verify_payload, args.github_summary)
     elif args.dry_run:
         print("Would run (no build, package, sign, upload, or publication):")
         for label in CONFIGS if args.dry_run == "all" else (args.dry_run,):
@@ -605,10 +750,11 @@ def main() -> int:
             print("  verify native Mach-O and scripts/check-macos-minimum.sh" if label == "macos"
                   else "  verify native PE and scripts/check-windows-manifest.ps1")
             print(f"  stage unsigned artifacts under target/packager/{label}-<fresh>/out/")
-            print("  Alloto.app, Alloto_<version>_<arch>.dmg, Alloto.app.tar.gz" if label == "macos"
+            print("  Alloto.app, Alloto_<version>_<arch>.dmg, Alloto_<version>_<arch>.app.tar.gz" if label == "macos"
                   else "  alloto-desktop_<version>_<arch>-setup.exe")
+        print("  verify observed updater payload bytes against the configured 128 MiB trial ceiling")
         print("Signing: out of scope. Use only the guarded native scripts to package.")
-        print("ok    dry run complete; nothing was built, packaged, signed, uploaded, or published")
+        print("ok    dry run complete; nothing was built, packaged, installed, signed, uploaded, or published")
     return 0
 
 

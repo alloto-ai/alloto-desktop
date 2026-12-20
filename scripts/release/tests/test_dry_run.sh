@@ -89,7 +89,8 @@ fi
 # 3. package-macos.sh --dry-run prints its plan and creates nothing.
 bash scripts/release/package-macos.sh --dry-run >"$work/pkg.txt" 2>&1
 grep -q 'Would run (no build, package, sign, upload, or publication)' "$work/pkg.txt" || fail "package dry-run plan missing"
-grep -q 'Alloto.app.tar.gz' "$work/pkg.txt" || fail "updater payload not named"
+grep -q 'Alloto_<version>_<arch>.app.tar.gz' "$work/pkg.txt" || fail "updater payload not named"
+grep -q 'configured 128 MiB trial ceiling' "$work/pkg.txt" || fail "payload size evidence step missing from plan"
 grep -q 'Signing: out of scope' "$work/pkg.txt" || fail "signing must be out of scope"
 grep -q 'check-macos-minimum.sh' "$work/pkg.txt" || fail "D0 minimum check missing from plan"
 if [ "$had_out" = false ] && [ -e target/packager ]; then
