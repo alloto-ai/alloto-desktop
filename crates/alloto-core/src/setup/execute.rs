@@ -150,7 +150,10 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
 }
 
 pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
-    super::http::fetch_models(key)
+    // The shared read-only transport owns the only runtime HTTP client. Its
+    // errors are already fixed and redacted; the setup report widens the code
+    // set without ever re-rendering the key, endpoint, or response bytes.
+    crate::models::fetch_models(key).map_err(Issue::from_models)
 }
 
 pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
@@ -251,8 +254,8 @@ fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) ->
 
     let wire = Wire {
         key,
-        endpoint: &catalog.endpoint,
-        models: &catalog.models,
+        endpoint: catalog.endpoint(),
+        models: catalog.models(),
     };
     let plan = match adapters::plan(context, &wire) {
         Ok(plan) => plan,
@@ -1434,8 +1437,8 @@ mod tests {
     fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {
         Wire {
             key,
-            endpoint: &catalog.endpoint,
-            models: &catalog.models,
+            endpoint: catalog.endpoint(),
+            models: catalog.models(),
         }
     }
 

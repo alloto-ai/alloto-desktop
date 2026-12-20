@@ -15,7 +15,6 @@
 mod adapters;
 mod execute;
 mod fsops;
-mod http;
 mod jsonc;
 mod lock;
 mod paths;

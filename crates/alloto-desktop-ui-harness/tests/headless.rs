@@ -1688,6 +1688,16 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
             assert!(!app.is_focus_mounted("btn-check-updates"));
             assert!(!app.is_focus_mounted("toggle-sync-models"));
             assert!(!app.is_focus_mounted("toggle-auto-update"));
+            assert!(!app.session().sync_toggle_available());
+            assert!(!app.session().auto_update_toggle_available());
+            assert!(
+                !app.session().sync_new_models_on(),
+                "a disabled switch must paint off"
+            );
+            assert!(
+                !app.session().auto_update_on(),
+                "a disabled switch must paint off"
+            );
             let snapshot = app.session().text_snapshot();
             assert!(
                 snapshot
@@ -1715,6 +1725,61 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
         assert!(has_debug_bounds(cx, &window, "toggle-sync-models-disabled"));
         assert!(has_debug_bounds(cx, &window, "toggle-auto-update-disabled"));
     }
+}
+
+#[gpui::test]
+async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut TestAppContext) {
+    let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let session = UiSession::new(
+        Box::new(FakeCore::with_stats(Scenario::Full, stats.clone())),
+        Language::Chinese,
+    )
+    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()));
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().set_screen(Screen::Settings);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+
+    let activate = |cx: &mut TestAppContext, id| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    // Activating the rendered button must issue exactly one service request and
+    // paint only the value the service returned.
+    activate(cx, "btn-sync-now");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(stats.borrow().sync_calls, 1);
+            assert_eq!(
+                app.session().state.settings.last_sync.as_deref(),
+                Some("2026-12-19 10:20")
+            );
+        })
+        .expect("window update/read");
+
+    activate(cx, "btn-check-updates");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(stats.borrow().update_calls, 1);
+            assert_eq!(
+                app.session().state.settings.update,
+                ui::UpdateState::UpToDate
+            );
+        })
+        .expect("window update/read");
 }
 
 #[gpui::test]

@@ -9,64 +9,13 @@ use serde::Serialize;
 
 use crate::CLIENTS;
 
+// The setup core and the window share one read-only model transport. Re-export
+// its public types so the setup surface keeps its established paths
+// (`setup::ApiKey`, `setup::Catalog`, ...) without a second client or binding.
+pub use crate::models::{ApiKey, Catalog, Endpoint, Model};
+
 /// Current JSON schema version of the command-line report.
 pub const SCHEMA_VERSION: u32 = 1;
-
-/// An API key read from standard input or supplied by the GUI.
-///
-/// The value is never written to a report, log, error message, or `Debug`
-/// output. Cloning is allowed because an operation needs the key for exactly
-/// one model-list request and for local file contents.
-#[derive(Clone)]
-pub struct ApiKey(String);
-
-impl ApiKey {
-    /// Accept a key after trimming surrounding whitespace. Empty keys are
-    /// rejected before any network request is made.
-    pub fn parse(raw: impl Into<String>) -> Result<Self, Issue> {
-        let value = raw.into();
-        let value = value.trim();
-        if value.is_empty() {
-            return Err(Issue::new(ErrorCode::InvalidKey, "The API key is empty."));
-        }
-        // The key is placed in an `Authorization` header exactly once. Only
-        // ASCII graphic bytes are accepted, so it cannot inject headers,
-        // contain whitespace, or be mangled by a non-ASCII transport encoding.
-        if value.len() > 512 {
-            return Err(Issue::new(
-                ErrorCode::InvalidKey,
-                "The API key is too long.",
-            ));
-        }
-        if !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-            return Err(Issue::new(
-                ErrorCode::InvalidKey,
-                "The API key contains characters that cannot be sent in a header.",
-            ));
-        }
-        Ok(Self(value.to_owned()))
-    }
-
-    pub(crate) fn expose(&self) -> &str {
-        &self.0
-    }
-
-    /// A one-way binding used to prove a `Catalog` came from this exact key.
-    /// The digest is never printed.
-    fn binding(&self) -> [u8; 32] {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(b"alloto-setup-catalog-v1\0");
-        hasher.update(self.0.as_bytes());
-        hasher.finalize().into()
-    }
-}
-
-impl fmt::Debug for ApiKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("ApiKey(<redacted>)")
-    }
-}
 
 /// Stable error codes shared by the CLI and GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -143,6 +92,19 @@ impl Issue {
             _ => ErrorCode::PermissionDenied,
         };
         Self::new(code, error.to_string()).at_path(path.display().to_string())
+    }
+
+    /// Map a fixed, redacted transport error from the shared read-only model
+    /// client onto the setup core's wider error surface. The message is already
+    /// free of the key, endpoint, and response bytes, so it is carried as-is.
+    pub(crate) fn from_models(issue: crate::models::Issue) -> Self {
+        let code = match issue.code {
+            crate::models::ErrorCode::InvalidKey => ErrorCode::InvalidKey,
+            crate::models::ErrorCode::Network => ErrorCode::Network,
+            crate::models::ErrorCode::NoModels => ErrorCode::NoModels,
+            crate::models::ErrorCode::InvalidConfig => ErrorCode::InvalidConfig,
+        };
+        Self::new(code, issue.message)
     }
 }
 
@@ -415,171 +377,6 @@ impl Report {
     }
 }
 
-/// One model from `GET /v1/models`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Model {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-}
-
-/// The validated model list. Construction is private so a caller cannot
-/// fabricate a catalog for a different key or endpoint.
-#[derive(Clone)]
-pub struct Catalog {
-    pub(crate) models: Vec<Model>,
-    pub(crate) endpoint: Endpoint,
-    binding: [u8; 32],
-}
-
-impl Catalog {
-    pub(crate) fn new(models: Vec<Model>, endpoint: Endpoint, key: &ApiKey) -> Self {
-        Self {
-            models,
-            endpoint,
-            binding: key.binding(),
-        }
-    }
-
-    pub fn models(&self) -> &[Model] {
-        &self.models
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.models.is_empty()
-    }
-
-    /// Verify that this catalog belongs to `key`. A catalog fetched with one
-    /// key can never be used to write a different key's configuration.
-    pub(crate) fn belongs_to(&self, key: &ApiKey) -> bool {
-        self.binding == key.binding()
-    }
-
-    pub fn primary_model(&self) -> Option<&Model> {
-        self.models.first()
-    }
-}
-
-impl fmt::Debug for Catalog {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Catalog")
-            .field("models", &self.models.len())
-            .finish_non_exhaustive()
-    }
-}
-
-/// The single validated API endpoint. The production value is a compile-time
-/// literal; the loopback test value only exists with the `test-endpoint`
-/// feature and must be an explicit literal loopback address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Endpoint {
-    url: String,
-}
-
-impl Endpoint {
-    pub const PRODUCTION: &'static str = "https://api.alloto.ai";
-
-    pub fn production() -> Self {
-        Self {
-            url: Self::PRODUCTION.to_owned(),
-        }
-    }
-
-    #[cfg(feature = "test-endpoint")]
-    fn parse(raw: &str) -> Result<Self, Issue> {
-        let raw = raw.trim();
-        if raw.is_empty() || raw.ends_with('/') {
-            return Err(Issue::new(
-                ErrorCode::InvalidConfig,
-                "The endpoint is empty or has a trailing slash.",
-            ));
-        }
-        if raw == Self::PRODUCTION {
-            return Ok(Self::production());
-        }
-        #[cfg(feature = "test-endpoint")]
-        if let Some(port) = raw.strip_prefix("http://127.0.0.1:") {
-            let port: u16 = port.parse().map_err(|_| {
-                Issue::new(
-                    ErrorCode::InvalidConfig,
-                    "The loopback endpoint needs an explicit numeric port.",
-                )
-            })?;
-            if port == 0 {
-                return Err(Issue::new(
-                    ErrorCode::InvalidConfig,
-                    "The loopback endpoint needs a nonzero port.",
-                ));
-            }
-            return Ok(Self {
-                url: format!("http://127.0.0.1:{port}"),
-            });
-        }
-        Err(Issue::new(
-            ErrorCode::InvalidConfig,
-            "The endpoint is not an allowed Alloto endpoint.",
-        ))
-    }
-
-    /// Resolve the endpoint for this build. CI builds may set
-    /// `ALLOTO_TEST_ENDPOINT` to `http://127.0.0.1:<port>`; production builds
-    /// have no override and always use the immutable HTTPS literal.
-    pub(crate) fn active() -> Result<Self, Issue> {
-        #[cfg(feature = "test-endpoint")]
-        if let Ok(raw) = std::env::var("ALLOTO_TEST_ENDPOINT") {
-            return Self::parse(&raw);
-        }
-        Ok(Self::production())
-    }
-
-    pub fn models_url(&self) -> String {
-        format!("{}/v1/models", self.url)
-    }
-
-    pub fn origin(&self) -> &str {
-        &self.url
-    }
-
-    pub fn v1(&self) -> String {
-        format!("{}/v1", self.url)
-    }
-}
-
-#[cfg(feature = "test-endpoint")]
-impl Endpoint {
-    /// Construct a loopback endpoint. This is only available in the CI
-    /// feature build and is still validated by `parse`.
-    #[allow(dead_code)] // Used by feature-gated CI/D4 integration tests.
-    pub fn test_loopback(port: u16) -> Result<Self, Issue> {
-        Self::parse(&format!("http://127.0.0.1:{port}"))
-    }
-}
-
-#[cfg(test)]
-impl Endpoint {
-    pub(crate) fn from_test_url(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
-    }
-}
-
-impl fmt::Display for Endpoint {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.url)
-    }
-}
-
-#[cfg(all(test, feature = "test-endpoint"))]
-mod feature_tests {
-    use super::*;
-
-    #[test]
-    fn loopback_endpoint_needs_an_explicit_nonzero_port() {
-        assert!(Endpoint::test_loopback(8080).is_ok());
-        assert!(Endpoint::test_loopback(0).is_err());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -596,7 +393,7 @@ mod tests {
         assert!(ApiKey::parse("  sk-test  ").is_ok());
         assert_eq!(
             ApiKey::parse("   ").unwrap_err().code,
-            ErrorCode::InvalidKey
+            crate::models::ErrorCode::InvalidKey
         );
         for bad in [
             "sk test",
@@ -608,11 +405,18 @@ mod tests {
             "sk-\u{4e2d}",
         ] {
             let error = ApiKey::parse(bad.to_owned()).unwrap_err();
-            assert_eq!(error.code, ErrorCode::InvalidKey, "accepted {bad:?}");
+            assert_eq!(
+                error.code,
+                crate::models::ErrorCode::InvalidKey,
+                "accepted {bad:?}"
+            );
             assert!(!error.message.contains(bad), "echoed the key");
         }
         let long = "a".repeat(513);
-        assert_eq!(ApiKey::parse(long).unwrap_err().code, ErrorCode::InvalidKey);
+        assert_eq!(
+            ApiKey::parse(long).unwrap_err().code,
+            crate::models::ErrorCode::InvalidKey
+        );
         assert_eq!(
             format!("{:?}", ApiKey::parse("sk-test").unwrap()),
             "ApiKey(<redacted>)"

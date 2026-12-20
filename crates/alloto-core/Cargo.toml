@@ -13,9 +13,17 @@ sha2 = "0.11"
 # Format-preserving edits for Codex's TOML config. Claude Code's JSONC is
 # edited by the small lossless parser in `setup/jsonc.rs`.
 toml_edit = "0.22"
-# Blocking HTTPS for exactly one model-list request per validation. Bundled
-# roots keep the trust decision identical on every supported host.
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# One HTTP/1 connection over verified TLS. Do not enable Hyper's `tracing`
+# or Rustls's `logging` for this bearer transport. Use bundled roots and ring.
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
+http-body-util = "0.1"
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "net", "rt", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+# The API key is zeroized on drop. Same version and feature set as the desktop
+# credential cache.
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
 # The setup core's no-follow file access and advisory lock.
@@ -45,6 +53,7 @@ windows-sys = { version = "0.61", features = [
 tempfile = "3"
 
 [features]
-# Compiles the explicit loopback model-list endpoint used by the hosted
-# isolation job. Production builds never accept an HTTP or non-Alloto endpoint.
+# Compiles the explicit literal loopback model-list endpoint used by hosted
+# isolation and integration tests. Production builds have no endpoint override
+# and always use the immutable HTTPS literal.
 test-endpoint = []
