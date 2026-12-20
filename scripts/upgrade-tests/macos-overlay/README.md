@@ -85,8 +85,10 @@ run to the transferred source. It writes only below a new
 
 ## What the trial proves
 
-1. DMG bytes -> mounted executable -> installed executable -> running PID digest
-   chain, with the recorded bundle short version and native arm64 slice.
+1. SHA-256 verification of the DMG, mounted executable, and installed executable
+   against the manifest, with the recorded bundle short version and native arm64
+   slice. Separately, `proc_pidpath` confirms the live PID's installed executable
+   path, and the window check confirms ownership by that PID.
 2. Zero-argument launch from the installed path only, under isolated
    `HOME`/`CFFIXED_USER_HOME`/XDG/TMPDIR roots and a sandbox with observed
    IPv4/IPv6 loopback denial. A live unsandboxed/sandboxed loopback control

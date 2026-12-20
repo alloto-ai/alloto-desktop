@@ -7,8 +7,9 @@ sufficient: it first proves the VirtualMac hardware model,
 before creating any evidence or work directory), against the two unsigned DMGs
 produced by ``build_pair.py``. It uses the same isolated install root, isolated
 HOME/XDG/TMPDIR roots, and network-deny sandbox as the #51 installed
-ordinary-window smoke, and proves the DMG -> mounted -> installed -> running
-executable digest chain before it treats a window as evidence.
+ordinary-window smoke. It verifies the DMG, mounted executable, and installed
+executable SHA-256 digests against the manifest. Separately, it checks the live
+PID's installed executable path with ``proc_pidpath`` and verifies window ownership.
 
 Scenarios, in the same guest, account, and APFS volume:
   A. Install the old DMG, launch it with zero arguments from the installed
