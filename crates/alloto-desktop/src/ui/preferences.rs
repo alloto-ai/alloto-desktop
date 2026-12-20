@@ -10,9 +10,9 @@
 //!
 //! Writes are field-level and serialized by a same-directory cross-process
 //! lock: callers submit only what changed, and the store applies it to the
-//! latest on-disk record without rewriting fields it did not see. Replacement
-//! is Unix-only until the Windows durable replace and ACL behavior are tested;
-//! on other targets the file store is explicitly unavailable.
+//! latest on-disk record without overwriting other safe fields. The file
+//! backend is limited to trusted local macOS APFS paths; on other targets it
+//! is explicitly unavailable.
 //!
 //! The ordinary launch still has no platform provider: the data directory
 //! cannot be chosen here because the installer owner must first confirm a

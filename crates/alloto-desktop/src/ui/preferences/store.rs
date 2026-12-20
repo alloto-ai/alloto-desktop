@@ -27,10 +27,10 @@
 //!
 //! - Fields added by a newer build default when an older file omits them.
 //! - A file written by a newer format version is refused, not rewritten.
-//! - Unknown same-version keys (and hand-written `#` comments) are preserved
-//!   verbatim across an update, so another tool's data is not dropped.
-//! - Keys reserved for credentials, catalog payloads, and validation results
-//!   are refused instead of being preserved and rewritten.
+//! - Unknown same-version boolean flags with lowercase identifier names are
+//!   preserved verbatim. Comments, opaque extension values and reserved names
+//!   are refused, leaving the original file untouched. Free-form text cannot
+//!   safely be copied without knowing its schema.
 //! - Disabled switches are written explicitly, so `false` is not confused with
 //!   a missing field.
 //!
@@ -41,28 +41,32 @@
 //! concurrent writer cannot have its newer model, scope, or unknown entries
 //! overwritten by a stale snapshot.
 //!
-//! Writes are atomic and private: a fresh same-directory temporary file is
-//! created with `0600`, flushed and synced, then renamed over the destination.
-//! A missing immediate parent directory is created with `0700` and its own
-//! parent is synced before the first record is acknowledged. A failed write
+//! Writes are atomic and private: the directory chain and the fresh `0600`
+//! temporary descriptor are checked for ownership, mode and ACL grants before
+//! record bytes are written. Missing directories are created with `0700`;
+//! every writer syncs their ancestors, even if the directories already exist.
+//! The temporary file is synced before it replaces the destination. A failed write
 //! before the rename leaves the previous file untouched and removes the
 //! temporary file. A failed sync after the rename is reported as an uncertain
 //! commit, never as success. A read never writes.
 //!
-//! Replacement is Unix-only. On Windows and every other non-Unix target the
-//! store is explicitly unavailable: reads and writes return
-//! [`StoreError::UnsupportedPlatform`] without touching a file or directory,
-//! until durable replacement and the inherited ACL behavior are tested.
+//! The backend supports absolute, symlink-free paths on local macOS APFS with
+//! ownership enforced. Other platforms return [`StoreError::UnsupportedPlatform`]
+//! without touching a file or directory.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+use std::io::Write;
+#[cfg(target_os = "macos")]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+#[cfg(target_os = "macos")]
+mod macos;
 
 use super::super::contract::Scope;
 use super::super::copy::LanguageSetting;
@@ -106,6 +110,9 @@ pub enum StoreError {
     /// catalog, or validation material). `line` is the 1-based physical line;
     /// the value is deliberately not included in the error.
     ReservedField { line: usize },
+    /// A comment or an unknown field outside the safe boolean extension
+    /// grammar. The diagnostic deliberately includes no name or value.
+    OpaqueField { line: usize },
     /// The bytes this build would write do not parse back to the same record
     /// (for example a scope value whose surrounding whitespace would be
     /// trimmed). The original file is untouched.
@@ -256,8 +263,8 @@ impl StoredPreferences {
 /// The path is injected so callers (and tests) choose the directory. Production
 /// wiring must wait for the installer owner to confirm a directory that neither
 /// an automatic update nor a manual installer overwrite will clean. The chosen
-/// directory must not be writable by other users: the store creates its lock
-/// file and record inside it with owner-only permissions.
+/// directory must be owned by the current user. No ancestor may grant other
+/// users write access, and symlinks and ACL grants are not supported.
 #[derive(Clone, Debug)]
 pub struct FilePreferences {
     path: PathBuf,
@@ -276,11 +283,17 @@ impl FilePreferences {
     /// Read the full record. A missing file is a first launch and yields
     /// defaults; it is not created by this call.
     ///
-    /// Non-Unix targets report [`StoreError::UnsupportedPlatform`] and touch
+    /// Non-macOS targets report [`StoreError::UnsupportedPlatform`] and touch
     /// nothing, because no durable replacement path has been tested there.
     pub fn load_record(&self) -> Result<StoredPreferences, StoreError> {
-        if !cfg!(unix) {
+        if !cfg!(target_os = "macos") {
             return Err(StoreError::UnsupportedPlatform);
+        }
+        if checked_parent(&self.path, false, |_, _| Ok(()))
+            .map_err(|_| StoreError::Unreadable)?
+            .is_none()
+        {
+            return Ok(StoredPreferences::default());
         }
         match self.read_existing()? {
             Some(contents) => parse(&contents),
@@ -296,19 +309,22 @@ impl FilePreferences {
     /// newer-format file is returned as an error and is left byte-for-byte
     /// untouched; this call never repairs or resets it silently.
     pub fn update(&self, changes: PreferenceChanges) -> Result<(), StoreError> {
-        self.update_with_after_read(changes, || {})
+        self.update_with(changes, |_, directory| directory.sync_all(), || {})
     }
 
-    fn update_with_after_read<H: FnOnce()>(
+    fn update_with(
         &self,
         changes: PreferenceChanges,
-        after_read: H,
+        sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
+        after_read: impl FnOnce(),
     ) -> Result<(), StoreError> {
-        if !cfg!(unix) {
+        if !cfg!(target_os = "macos") {
             return Err(StoreError::UnsupportedPlatform);
         }
         changes.validate_submitted()?;
-        let parent = prepare_parent(&self.path)?;
+        let directory =
+            checked_parent(&self.path, true, sync_ancestor)?.ok_or(StoreError::WriteFailed)?;
+        let parent = self.path.parent().ok_or(StoreError::WriteFailed)?;
         let file_name = self.path.file_name().ok_or(StoreError::WriteFailed)?;
         let _lock = ParentLock::acquire(parent, file_name)?;
 
@@ -320,31 +336,45 @@ impl FilePreferences {
         changes.apply_to(&mut record);
         validate_record(&record)?;
         let rendered = render_checked(&record)?;
-        write_atomic(&self.path, parent, &rendered)
+        write_atomic_with(
+            &self.path,
+            parent,
+            &rendered,
+            |temporary, destination| fs::rename(temporary, destination),
+            |_| directory.sync_all(),
+        )
     }
 
+    #[cfg(target_os = "macos")]
     fn read_existing(&self) -> Result<Option<String>, StoreError> {
-        // Bound the allocation before reading. The post-read check still runs
-        // in case the file grew between the two calls.
-        match fs::metadata(&self.path) {
-            Ok(metadata) if metadata.len() > MAX_FILE_BYTES as u64 => {
-                return Err(StoreError::TooLarge);
-            }
-            Ok(_) => {}
+        use std::io::Read;
+        let file = match macos::file_options().read(true).open(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(StoreError::Unreadable),
+        };
+        if macos::check_file(&file, false)
+            .map_err(|_| StoreError::Unreadable)?
+            .len()
+            > MAX_FILE_BYTES as u64
+        {
+            return Err(StoreError::TooLarge);
         }
-        match fs::read(&self.path) {
-            Ok(bytes) => {
-                if bytes.len() > MAX_FILE_BYTES {
-                    return Err(StoreError::TooLarge);
-                }
-                let contents = String::from_utf8(bytes).map_err(|_| StoreError::Unreadable)?;
-                Ok(Some(contents))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(_) => Err(StoreError::Unreadable),
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| StoreError::Unreadable)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(StoreError::TooLarge);
         }
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| StoreError::Unreadable)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read_existing(&self) -> Result<Option<String>, StoreError> {
+        Err(StoreError::UnsupportedPlatform)
     }
 }
 
@@ -416,6 +446,7 @@ fn is_reserved_key(key: &str) -> bool {
         "catalog_response",
         "credential",
         "credentials",
+        "key",
         "last_validated",
         "model_catalog",
         "models",
@@ -452,46 +483,43 @@ fn parse(contents: &str) -> Result<StoredPreferences, StoreError> {
             continue;
         }
         if line.trim_start().starts_with('#') {
-            record.unknown.push(line.to_owned());
-            continue;
+            return Err(StoreError::OpaqueField { line: line_number });
         }
         let Some((raw_key, raw_value)) = line.split_once('=') else {
             return Err(StoreError::Invalid { line: line_number });
         };
         let key = raw_key.trim();
         let value = raw_value.trim();
-        if key.is_empty() {
+        if key.is_empty() || !seen.insert(key) {
             return Err(StoreError::Invalid { line: line_number });
         }
 
         let known = match key {
             KEY_VERSION => {
-                reject_duplicate(&mut seen, KEY_VERSION, line_number)?;
-                version = Some(parse_version(value, line_number)?);
+                let number = parse_version(value, line_number)?;
+                if number > FORMAT_VERSION {
+                    return Err(StoreError::FutureVersion(number));
+                }
+                version = Some(number);
                 true
             }
             KEY_LANGUAGE => {
-                reject_duplicate(&mut seen, KEY_LANGUAGE, line_number)?;
                 record.language = parse_language(value, line_number)?;
                 true
             }
             KEY_SYNC_NEW_MODELS => {
-                reject_duplicate(&mut seen, KEY_SYNC_NEW_MODELS, line_number)?;
                 record.sync_new_models = parse_bool(value, line_number)?;
                 true
             }
             KEY_AUTO_UPDATE => {
-                reject_duplicate(&mut seen, KEY_AUTO_UPDATE, line_number)?;
                 record.auto_update = parse_bool(value, line_number)?;
                 true
             }
             KEY_REMEMBER_KEY => {
-                reject_duplicate(&mut seen, KEY_REMEMBER_KEY, line_number)?;
                 record.remember_key = parse_bool(value, line_number)?;
                 true
             }
             KEY_SELECTED_MODEL => {
-                reject_duplicate(&mut seen, KEY_SELECTED_MODEL, line_number)?;
                 record.selected_model = if value.is_empty() {
                     None
                 } else {
@@ -500,7 +528,6 @@ fn parse(contents: &str) -> Result<StoredPreferences, StoreError> {
                 true
             }
             KEY_TARGET_SCOPE => {
-                reject_duplicate(&mut seen, KEY_TARGET_SCOPE, line_number)?;
                 record.scope = parse_scope(value, line_number)?;
                 true
             }
@@ -511,33 +538,29 @@ fn parse(contents: &str) -> Result<StoredPreferences, StoreError> {
             if is_reserved_key(key) {
                 return Err(StoreError::ReservedField { line: line_number });
             }
-            // Preserve another build's or another tool's line exactly. It is
-            // never interpreted by this build.
+            if !is_safe_extension(line, key, value) {
+                return Err(StoreError::OpaqueField { line: line_number });
+            }
             record.unknown.push(line.to_owned());
         }
     }
 
-    let Some(version) = version else {
+    if version.is_none() {
         return Err(StoreError::MissingVersion);
-    };
-    if version > FORMAT_VERSION {
-        return Err(StoreError::FutureVersion(version));
     }
     Ok(record)
 }
 
-fn reject_duplicate(
-    seen: &mut HashSet<&'static str>,
-    key: &'static str,
-    line: usize,
-) -> Result<(), StoreError> {
-    if seen.insert(key) {
-        Ok(())
-    } else {
-        // A repeated known key is ambiguous. Refuse rather than let the last
-        // line silently win.
-        Err(StoreError::Invalid { line })
-    }
+fn is_safe_extension(line: &str, key: &str, value: &str) -> bool {
+    matches!(value, "true" | "false")
+        && key.len() <= 64
+        && key.as_bytes()[0].is_ascii_lowercase()
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        && line
+            .bytes()
+            .all(|byte| byte == b' ' || byte == b'\t' || byte.is_ascii_graphic())
 }
 
 fn parse_version(value: &str, line: usize) -> Result<u32, StoreError> {
@@ -686,7 +709,7 @@ fn bool_name(value: bool) -> &'static str {
     if value { "true" } else { "false" }
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 fn lock_path(parent: &Path, file_name: &std::ffi::OsStr) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(file_name);
@@ -704,45 +727,24 @@ struct ParentLock {
     file: File,
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
 impl ParentLock {
     fn acquire(parent: &Path, file_name: &std::ffi::OsStr) -> Result<Self, StoreError> {
         let path = lock_path(parent, file_name);
-        for _ in 0..8 {
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create(true).mode(0o600);
-            let file = options.open(&path).map_err(|_| StoreError::WriteFailed)?;
-
-            // The lock file must be our regular file, not a symlink or a
-            // special file another writer could redirect. The parent is
-            // expected to be private; this check keeps a caller-chosen
-            // existing directory honest too.
-            let opened = file.metadata().map_err(|_| StoreError::WriteFailed)?;
-            let listed = fs::symlink_metadata(&path).map_err(|_| StoreError::WriteFailed)?;
-            if !opened.is_file() || listed.file_type().is_symlink() || !same_file(&opened, &listed)
-            {
-                return Err(StoreError::WriteFailed);
-            }
-
-            file.lock().map_err(|_| StoreError::WriteFailed)?;
-
-            // Re-check after locking. If another process replaced the lock
-            // path in between, our lock is not the one the next writer will
-            // take; retry on the current file.
-            let relisted = fs::symlink_metadata(&path).map_err(|_| StoreError::WriteFailed)?;
-            let held = file.metadata().map_err(|_| StoreError::WriteFailed)?;
-            if relisted.file_type().is_symlink() || !same_file(&held, &relisted) {
-                continue;
-            }
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|_| StoreError::WriteFailed)?;
-            return Ok(Self { file });
-        }
-        Err(StoreError::WriteFailed)
+        let file = macos::file_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|_| StoreError::WriteFailed)?;
+        macos::check_file(&file, true)?;
+        file.lock().map_err(|_| StoreError::WriteFailed)?;
+        Ok(Self { file })
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(target_os = "macos"))]
 impl ParentLock {
     fn acquire(_parent: &Path, _file_name: &std::ffi::OsStr) -> Result<Self, StoreError> {
         Err(StoreError::UnsupportedPlatform)
@@ -753,22 +755,6 @@ impl Drop for ParentLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
     }
-}
-
-#[cfg(unix)]
-fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    left.dev() == right.dev() && left.ino() == right.ino()
-}
-
-fn write_atomic(path: &Path, parent: &Path, contents: &str) -> Result<(), StoreError> {
-    write_atomic_with(
-        path,
-        parent,
-        contents,
-        |temporary, destination| fs::rename(temporary, destination),
-        sync_directory,
-    )
 }
 
 fn write_atomic_with<R, S>(
@@ -790,19 +776,8 @@ where
         armed: true,
     };
 
-    let write_result = (|| -> std::io::Result<()> {
-        file.write_all(contents.as_bytes())?;
-        file.flush()?;
-        // A crash after this point still leaves the previous file intact: the
-        // rename below is the only step that changes the destination.
-        file.sync_all()?;
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    })();
-    // Close before rename so Windows can replace the destination.
+    write_temporary(&mut file, contents)?;
     drop(file);
-    write_result.map_err(|_| StoreError::WriteFailed)?;
 
     rename(&temporary, path).map_err(|_| StoreError::WriteFailed)?;
     guard.armed = false;
@@ -814,122 +789,77 @@ where
     Ok(())
 }
 
-fn prepare_parent(path: &Path) -> Result<&Path, StoreError> {
-    prepare_parent_with(path, sync_directory)
+#[cfg(target_os = "macos")]
+fn checked_parent(
+    path: &Path,
+    write: bool,
+    mut sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
+) -> Result<Option<File>, StoreError> {
+    use std::path::Component;
+    let parent = path.parent().ok_or(StoreError::WriteFailed)?;
+    if !path.is_absolute()
+        || path.file_name().is_none()
+        || parent.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(StoreError::WriteFailed);
+    }
+    // Check each prefix before relying on a child name. Since no untrusted
+    // user can replace an entry in a checked directory, path operations below
+    // cannot be redirected by another user. The store never removes directories.
+    let mut current = PathBuf::from("/");
+    let mut opened = macos::open_directory(&current).map_err(|_| StoreError::WriteFailed)?;
+    macos::check_directory(&opened, parent == current, write)?;
+    for part in parent.components().skip(1) {
+        let child = current.join(part);
+        let file = match macos::open_directory(&child) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !write {
+                    return Ok(None);
+                }
+                match fs::DirBuilder::new().mode(0o700).create(&child) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return Err(StoreError::WriteFailed),
+                }
+                macos::open_directory(&child).map_err(|_| StoreError::WriteFailed)?
+            }
+            Err(_) => return Err(StoreError::WriteFailed),
+        };
+        macos::check_directory(&file, child == parent, write)?;
+        if write {
+            // Visibility does not prove that a competing creator synced the
+            // entry. Sync every containing directory before opening the lock.
+            sync_ancestor(&current, &opened).map_err(|_| StoreError::WriteFailed)?;
+        }
+        current = child;
+        opened = file;
+    }
+    Ok(Some(opened))
 }
 
-#[cfg(unix)]
-fn prepare_parent_with<S>(path: &Path, mut sync_directory: S) -> Result<&Path, StoreError>
-where
-    S: FnMut(&Path) -> std::io::Result<()>,
-{
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .ok_or(StoreError::WriteFailed)?;
-    if parent.exists() {
-        return if parent.is_dir() {
-            Ok(parent)
-        } else {
-            Err(StoreError::WriteFailed)
-        };
-    }
-
-    // Find the deepest existing ancestor, then create each missing level from
-    // the top down. Every created directory's parent is synced after the
-    // creation, so the first record is not acknowledged until each new
-    // directory entry is durable.
-    let mut missing = Vec::new();
-    let mut current = parent;
-    loop {
-        if current.exists() {
-            if !current.is_dir() {
-                return Err(StoreError::WriteFailed);
-            }
-            break;
-        }
-        missing.push(current);
-        current = match current.parent() {
-            Some(next) if !next.as_os_str().is_empty() => next,
-            _ => Path::new("."),
-        };
-        if current.exists() {
-            if !current.is_dir() {
-                return Err(StoreError::WriteFailed);
-            }
-            break;
-        }
-    }
-
-    let mut created = Vec::new();
-    for directory in missing.iter().rev() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(false).mode(0o700);
-        match builder.create(directory) {
-            Ok(()) => created.push(*directory),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AlreadyExists && directory.is_dir() => {}
-            Err(_) => {
-                remove_created_directories(&created);
-                return Err(StoreError::WriteFailed);
-            }
-        }
-        // The mode above is still filtered by the process umask. Set the
-        // directory explicitly so every umask gets 0700. A directory another
-        // writer created in the same race is ours to tighten too.
-        if fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).is_err() {
-            remove_created_directories(&created);
-            return Err(StoreError::WriteFailed);
-        }
-
-        let ancestor = match directory.parent() {
-            Some(ancestor) if !ancestor.as_os_str().is_empty() => ancestor,
-            _ => Path::new("."),
-        };
-        if sync_directory(ancestor).is_err() {
-            // The record was not written yet, so this is a clean pre-rename
-            // failure. Remove the directories whose entries we could not make
-            // durable.
-            remove_created_directories(&created);
-            return Err(StoreError::WriteFailed);
-        }
-    }
-
-    if parent.is_dir() {
-        Ok(parent)
-    } else {
-        Err(StoreError::WriteFailed)
-    }
-}
-
-#[cfg(unix)]
-fn remove_created_directories(created: &[&Path]) {
-    for directory in created.iter().rev() {
-        let _ = fs::remove_dir(directory);
-    }
-}
-
-#[cfg(not(unix))]
-fn prepare_parent_with<S>(_path: &Path, _sync_directory: S) -> Result<&Path, StoreError>
-where
-    S: FnOnce(&Path) -> std::io::Result<()>,
-{
+#[cfg(not(target_os = "macos"))]
+fn checked_parent(
+    _path: &Path,
+    _write: bool,
+    _sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
+) -> Result<Option<File>, StoreError> {
     Err(StoreError::UnsupportedPlatform)
 }
 
-fn sync_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        File::open(path)?.sync_all()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "directory sync is Unix-only",
-        ))
-    }
+#[cfg(target_os = "macos")]
+fn write_temporary(file: &mut File, contents: &str) -> Result<(), StoreError> {
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| StoreError::WriteFailed)?;
+    macos::check_file(file, true)?;
+    file.write_all(contents.as_bytes())
+        .map_err(|_| StoreError::WriteFailed)?;
+    file.sync_all().map_err(|_| StoreError::WriteFailed)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_temporary(_file: &mut File, _contents: &str) -> Result<(), StoreError> {
+    Err(StoreError::UnsupportedPlatform)
 }
 
 fn create_temporary(
@@ -947,7 +877,7 @@ fn create_temporary(
 
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
+        #[cfg(target_os = "macos")]
         options.mode(0o600);
 
         match options.open(&temporary) {
@@ -972,7 +902,7 @@ impl Drop for TemporaryGuard {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use std::sync::mpsc;
@@ -989,11 +919,14 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after epoch")
                 .as_nanos();
-            let root = std::env::temp_dir().join(format!(
-                "alloto-preferences-store-unit-{}-{nanos}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .expect("canonical temp path")
+                .join(format!(
+                    "alloto-preferences-store-unit-{}-{nanos}-{}",
+                    std::process::id(),
+                    COUNTER.fetch_add(1, Ordering::Relaxed)
+                ));
             fs::create_dir_all(&root).expect("create unit temporary tree");
             Self { root }
         }
@@ -1016,7 +949,7 @@ mod tests {
         fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
         fs::write(
             &path,
-            "version = 1\nselected_model = old\ntarget_scope = native\nkeep_me = yes\n",
+            "version = 1\nselected_model = old\ntarget_scope = native\nkeep_me = true\n",
         )
         .expect("seed record");
 
@@ -1031,10 +964,14 @@ mod tests {
                 ..PreferenceChanges::default()
             };
             first_store
-                .update_with_after_read(changes, || {
-                    read_tx.send(()).expect("report first read");
-                    go_rx.recv().expect("wait for second writer");
-                })
+                .update_with(
+                    changes,
+                    |_, directory| directory.sync_all(),
+                    || {
+                        read_tx.send(()).expect("report first read");
+                        go_rx.recv().expect("wait for second writer");
+                    },
+                )
                 .expect("first update");
         });
 
@@ -1074,7 +1011,7 @@ mod tests {
         assert_eq!(record.scope, Scope::wsl("Ubuntu-24.04"));
         assert_eq!(
             record.unknown_fields(),
-            ["keep_me = yes"],
+            ["keep_me = true"],
             "unknown entries survive both writers"
         );
     }
@@ -1160,18 +1097,90 @@ mod tests {
     fn first_directory_sync_failure_is_not_acknowledged() {
         let tree = TempTree::new();
         let path = tree.file();
-
-        let error = prepare_parent_with(&path, |_directory| {
-            Err(std::io::Error::other("injected first-create sync failure"))
-        })
-        .expect_err("first-create sync failure");
-
-        assert_eq!(error, StoreError::WriteFailed);
-        assert!(
-            !path.parent().expect("parent").exists(),
-            "a directory whose entry could not be synced is not left behind"
+        let store = FilePreferences::new(&path);
+        let result = store.update_with(
+            PreferenceChanges::default(),
+            |ancestor, file| {
+                if ancestor == tree.root {
+                    Err(std::io::Error::other("injected first-create sync failure"))
+                } else {
+                    file.sync_all()
+                }
+            },
+            || {},
         );
-        assert!(!path.exists());
+        assert_eq!(result, Err(StoreError::WriteFailed));
+        // An empty directory may remain; removing it would race another writer.
+        assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 0);
+        store
+            .update(PreferenceChanges::default())
+            .expect("retry syncs the existing directory and saves");
+    }
+
+    #[test]
+    fn a_visible_parent_is_not_proof_its_ancestor_was_synced() {
+        let tree = TempTree::new();
+        let path = tree.file();
+        let creator = FilePreferences::new(&path);
+        let observer = creator.clone();
+        let (visible_tx, visible_rx) = mpsc::channel();
+        let (sync_tx, sync_rx) = mpsc::channel();
+        let root = tree.root.clone();
+        let first = std::thread::spawn(move || {
+            creator.update_with(
+                PreferenceChanges::default(),
+                |ancestor, file| {
+                    if ancestor == root {
+                        visible_tx.send(()).unwrap();
+                        sync_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    }
+                    file.sync_all()
+                },
+                || {},
+            )
+        });
+        visible_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(path.parent().unwrap().is_dir());
+
+        let result = observer.update_with(
+            PreferenceChanges::default(),
+            |ancestor, file| {
+                if ancestor == tree.root {
+                    Err(std::io::Error::other("injected ancestor sync failure"))
+                } else {
+                    file.sync_all()
+                }
+            },
+            || {},
+        );
+        let entries = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        sync_tx.send(()).unwrap();
+        first.join().unwrap().unwrap();
+        assert_eq!(result, Err(StoreError::WriteFailed));
+        assert_eq!(
+            entries, 0,
+            "second writer must not create a lock or a record"
+        );
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn temporary_descriptor_with_an_acl_grant_receives_no_bytes() {
+        let tree = TempTree::new();
+        let (mut file, path) = create_temporary(&tree.root, "preferences.conf".as_ref()).unwrap();
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .args(["+a", "everyone allow read"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            write_temporary(&mut file, "version = 1\n"),
+            Err(StoreError::WriteFailed)
+        );
+        assert_eq!(file.metadata().unwrap().len(), 0);
     }
 
     #[test]

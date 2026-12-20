@@ -1,10 +1,10 @@
-//! The file store must be explicitly unavailable on non-Unix targets.
+//! The file store must be explicitly unavailable outside macOS.
 //!
 //! Windows replacement and inherited ACLs have not been tested, so the store
 //! must refuse every operation instead of exposing a write path that only
 //! looks atomic. This test runs only where that contract applies.
 
-#![cfg(not(unix))]
+#![cfg(not(target_os = "macos"))]
 
 use std::fs;
 use std::path::PathBuf;
@@ -43,8 +43,10 @@ fn the_file_store_refuses_to_touch_anything() {
         StoreError::UnsupportedPlatform
     );
 
-    let mut change = PreferenceChanges::default();
-    change.sync_new_models = Some(true);
+    let change = PreferenceChanges {
+        sync_new_models: Some(true),
+        ..PreferenceChanges::default()
+    };
     assert_eq!(
         store.update(change).expect_err("updating is unsupported"),
         StoreError::UnsupportedPlatform

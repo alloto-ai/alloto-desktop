@@ -2,11 +2,10 @@
 //!
 //! Every test uses an injected path under the process temporary directory. No
 //! test reads `HOME`, calls `platform_preferences()`, touches a credential
-//! store, or writes a real user directory. The store is Unix-only until the
-//! Windows durable replacement and ACL path are tested; the non-Unix contract
+//! store, or writes a real user directory. The store is macOS-only; the unsupported-platform contract
 //! has its own test file.
 
-#![cfg(unix)]
+#![cfg(target_os = "macos")]
 // The record is intentionally assembled field by field to show exactly which
 // approved preference each case exercises.
 #![allow(clippy::field_reassign_with_default)]
@@ -24,8 +23,7 @@ use alloto_desktop::ui::preferences::{
     StoredPreferences,
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 /// A synthetic temporary tree that is removed even when an assertion fails.
 struct TempTree {
@@ -39,11 +37,14 @@ impl TempTree {
             .duration_since(UNIX_EPOCH)
             .expect("clock after epoch")
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "alloto-preferences-store-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .expect("canonical temp path")
+            .join(format!(
+                "alloto-preferences-store-{}-{nanos}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
         fs::create_dir_all(&root).expect("create temporary tree");
         Self { root }
     }
@@ -173,7 +174,7 @@ fn partial_older_record_defaults_every_missing_field() {
 }
 
 #[test]
-fn unknown_fields_and_comments_survive_a_settings_save() {
+fn unknown_boolean_flags_survive_a_settings_save_verbatim() {
     let tree = TempTree::new();
     let path = tree.file();
     fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
@@ -185,9 +186,8 @@ auto_update = false
 remember_key = false
 selected_model = claude-sonnet-4.5
 target_scope = wsl:Ubuntu-24.04
-future_feature = alpha
-# a hand-written note
-another_tool = a = b
+future_feature   =   false
+another_tool = true
 ";
     fs::write(&path, original).expect("write record with extras");
 
@@ -197,11 +197,7 @@ another_tool = a = b
     assert_eq!(record.scope, Scope::wsl("Ubuntu-24.04"));
     assert_eq!(
         record.unknown_fields(),
-        [
-            "future_feature = alpha",
-            "# a hand-written note",
-            "another_tool = a = b",
-        ]
+        ["future_feature   =   false", "another_tool = true"]
     );
 
     // The current UI only writes the two switches; everything it did not see
@@ -224,11 +220,7 @@ another_tool = a = b
     assert_eq!(reloaded.scope, Scope::wsl("Ubuntu-24.04"));
     assert_eq!(
         reloaded.unknown_fields(),
-        [
-            "future_feature = alpha",
-            "# a hand-written note",
-            "another_tool = a = b",
-        ]
+        ["future_feature   =   false", "another_tool = true"]
     );
 
     let contents = fs::read_to_string(&path).expect("read raw record");
@@ -283,7 +275,7 @@ auto_update = false
 remember_key = true
 selected_model = claude-sonnet-4.5
 target_scope = wsl:Ubuntu-24.04
-future_feature = alpha
+future_feature = true
 ",
     )
     .expect("write record");
@@ -569,6 +561,136 @@ fn impossible_destination_reports_failure_without_disturbing_the_original() {
 }
 
 #[test]
+fn opaque_extensions_are_not_copied_into_a_replacement() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let parent = path.parent().unwrap();
+    fs::create_dir(parent).unwrap();
+    for line in [
+        "# sk-synthetic-canary",
+        "legacy_hint = sk-synthetic-canary",
+        "legacy_hint = synthetic-canary-without-prefix",
+        "legacy_hint = a = b",
+        "sk-synthetic-canary = true",
+    ] {
+        let original = format!("version = 1\n{line}\n");
+        fs::write(&path, &original).unwrap();
+        let inode = fs::metadata(&path).unwrap().ino();
+        let store = FilePreferences::new(&path);
+        assert_eq!(
+            store.load_record(),
+            Err(StoreError::OpaqueField { line: 2 })
+        );
+        assert_eq!(
+            store.update(PreferenceChanges::default()),
+            Err(StoreError::OpaqueField { line: 2 })
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        assert!(fs::read_dir(parent).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".tmp-")
+        }));
+    }
+}
+
+#[test]
+fn group_or_other_writable_directories_are_refused_before_creating_a_lock() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let directory = path.parent().unwrap();
+    fs::create_dir(directory).unwrap();
+    for (untrusted, permissions) in [(directory, 0o775), (tree.root.as_path(), 0o777)] {
+        fs::set_permissions(untrusted, fs::Permissions::from_mode(permissions)).unwrap();
+        assert_eq!(mode(untrusted), permissions);
+        let result = FilePreferences::new(&path).update(PreferenceChanges::default());
+        fs::set_permissions(untrusted, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn inheritable_acl_grants_are_refused_even_on_a_0700_directory() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let directory = path.parent().unwrap();
+    fs::create_dir(directory).unwrap();
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit,only_inherit"])
+            .arg(directory)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(mode(directory), 0o700);
+    let probe = directory.join("empty-inheritance-probe");
+    fs::File::create(&probe)
+        .unwrap()
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let listing = std::process::Command::new("/bin/ls")
+        .arg("-le")
+        .arg(&probe)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(listing.stdout)
+            .unwrap()
+            .contains("inherited allow read")
+    );
+    fs::remove_file(probe).unwrap();
+
+    assert!(
+        FilePreferences::new(&path)
+            .update(PreferenceChanges::default())
+            .is_err()
+    );
+    assert_eq!(fs::read_dir(directory).unwrap().count(), 0);
+}
+
+#[test]
+fn deny_only_ancestor_acl_like_the_default_macos_home_is_allowed() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone deny delete"])
+            .arg(&tree.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let acl = std::process::Command::new("/bin/ls")
+        .arg("-led")
+        .arg(&tree.root)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(acl.stdout)
+            .unwrap()
+            .contains("everyone deny delete")
+    );
+    let store = FilePreferences::new(&path);
+    let result = store.update(PreferenceChanges::default());
+    assert!(
+        std::process::Command::new("/bin/chmod")
+            .args(["-a", "everyone deny delete"])
+            .arg(&tree.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(result, Ok(()));
+    assert!(path.is_file());
+}
+
+#[test]
 fn new_directory_is_private_and_the_record_is_owner_only() {
     let tree = TempTree::new();
     let path = tree.file();
@@ -729,7 +851,6 @@ fn non_round_trip_values_are_rejected_before_replacing() {
     );
 }
 
-#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).expect("metadata").permissions().mode() & 0o777
 }
