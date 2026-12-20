@@ -1,11 +1,14 @@
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
 use ui::contract::{
-    ClientId, ConfigureMethod, ErrorCode, Issue, NetworkState, OutcomeStatus, Scope, Target,
+    ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
+    Issue, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection, Target,
+    TargetOutcome,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::mock::{
@@ -220,10 +223,18 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.footer_storage_note(),
         copy.key_validation_note(),
         copy.no_key_guidance(),
+        copy.key_unavailable_guidance(),
+        copy.configure_unavailable_guidance(),
+        copy.undo_unavailable_guidance(),
+        copy.sync_unavailable_guidance(),
+        copy.update_unavailable_guidance(),
         copy.network_guidance(),
         copy.results_simulated_note(),
         copy.clients_empty_title(),
         copy.clients_empty_guidance(),
+        copy.clients_no_detection_title(),
+        copy.clients_no_detection_guidance(),
+        copy.no_install_evidence(),
         copy.installed_heading(),
         copy.uninstalled_heading(),
         copy.not_installed_note(),
@@ -235,6 +246,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.results_empty_title(),
         copy.results_empty_guidance(),
         copy.undo_next_step(),
+        copy.undo_nothing_changed(),
         copy.backups_heading(),
         copy.backup_empty(),
         copy.undo_note(),
@@ -260,7 +272,13 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     strings.push(copy.uninstalled_summary(7));
     strings.push(copy.uninstalled_disclosure(7));
     strings.push(copy.selection_summary(3, 6));
-    strings.push(copy.results_summary(2, 1, 2));
+    strings.push(copy.results_summary(&ReportStats {
+        configured: 2,
+        needs_restart: 1,
+        failed: 1,
+        manual: 2,
+        ..ReportStats::default()
+    }));
     strings.push(copy.settings_sync_last(None));
     strings.push(copy.settings_sync_last(Some("今天 10:42")));
     strings.push(copy.language_current(Language::Chinese));
@@ -433,23 +451,27 @@ fn default_list_hides_uninstalled_until_expanded() {
     assert!(
         collapsed
             .iter()
-            .any(|line| line.contains("另有 5 个未安装"))
+            .any(|line| line.contains("另有 5 个没有安装证据"))
     );
     assert!(
         collapsed
             .iter()
             .any(|line| line.contains("安装后点“刷新”重新检测"))
     );
-    assert!(collapsed.iter().any(|line| line.contains("已安装的客户端")));
+    assert!(
+        collapsed
+            .iter()
+            .any(|line| line.contains("检测到安装证据的客户端"))
+    );
 
     session.toggle_uninstalled();
     assert_eq!(session.visible_clients().len(), 13);
     let expanded = session.text_snapshot();
-    assert!(expanded.iter().any(|line| line == "未安装"));
+    assert!(expanded.iter().any(|line| line == "没有安装证据"));
     assert!(
         expanded
             .iter()
-            .any(|line| line.contains("WorkBuddy") && line.contains("未检测到安装"))
+            .any(|line| line.contains("WorkBuddy") && line.contains("未检测到安装证据"))
     );
 
     session.toggle_uninstalled();
@@ -470,15 +492,20 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
+    // This host has no supported evidence source, so the list must not claim
+    // the clients are missing.
+    assert!(clients.iter().any(|line| {
+        line.contains("本机还没有可用的安装检测") || line.contains("没有检测到已安装的客户端")
+    }));
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("没有检测到已安装的客户端"))
+            .any(|line| line.contains("Windows 卸载注册表"))
     );
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("先安装一个受支持的客户端"))
+            .any(|line| line.contains("安装后点“刷新”重新检测"))
     );
 
     session.set_screen(Screen::Results);
@@ -1064,4 +1091,457 @@ fn undo_all_restores_only_successful_writes_across_configure_runs() {
     assert_eq!(stats.undo_calls, 1);
     assert_eq!(stats.last_undo_targets, expected);
     assert!(stats.recorded_targets.is_empty());
+}
+
+fn outcome_for(target: Target, status: OutcomeStatus) -> TargetOutcome {
+    TargetOutcome {
+        target,
+        status,
+        issue: None,
+        backup: None,
+        note: None,
+        can_undo: matches!(
+            status,
+            OutcomeStatus::Configured | OutcomeStatus::NeedsRestart
+        ),
+    }
+}
+
+#[test]
+fn report_stats_count_each_target_once_and_keep_statuses_exclusive() {
+    let claude = ClientId::from_static("claude-code");
+    let report = Report {
+        outcomes: vec![
+            outcome_for(Target::native(claude), OutcomeStatus::Configured),
+            outcome_for(
+                Target::wsl(claude, "Ubuntu-22.04"),
+                OutcomeStatus::NeedsRestart,
+            ),
+            outcome_for(Target::wsl(claude, "Debian"), OutcomeStatus::ManualSteps),
+            outcome_for(
+                Target::native(ClientId::from_static("codex")),
+                OutcomeStatus::AwaitingConfirmation,
+            ),
+            outcome_for(
+                Target::native(ClientId::from_static("cursor")),
+                OutcomeStatus::Failed,
+            ),
+            outcome_for(
+                Target::native(ClientId::from_static("opencode")),
+                OutcomeStatus::Undone,
+            ),
+            outcome_for(
+                Target::native(ClientId::from_static("cline")),
+                OutcomeStatus::Skipped,
+            ),
+        ],
+        ..Report::default()
+    };
+    let stats = report.stats();
+    assert_eq!(stats.total(), 7);
+    assert_eq!(stats.configured, 2, "needs-restart counts as configured");
+    assert_eq!(stats.needs_restart, 1);
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.manual, 1);
+    assert_eq!(stats.awaiting, 1);
+    assert_eq!(stats.undone, 1);
+    assert_eq!(stats.skipped, 1);
+
+    let mut duplicated = report.clone();
+    duplicated.outcomes.push(report.outcomes[0].clone());
+    duplicated.outcomes.push(report.outcomes[1].clone());
+    assert_eq!(
+        duplicated.stats(),
+        stats,
+        "one client + scope combination counts once"
+    );
+    duplicated.dedupe_outcomes();
+    assert_eq!(duplicated.outcomes.len(), 7);
+    assert_eq!(duplicated.stats().total(), 7);
+}
+
+#[test]
+fn full_results_summary_and_snapshot_share_one_count_of_eleven_targets() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    session.configure().expect("report");
+    let report = session.state.results.as_ref().expect("results");
+    let stats = report.stats();
+    assert_eq!(
+        (
+            stats.total(),
+            stats.configured,
+            stats.failed,
+            stats.manual,
+            stats.awaiting
+        ),
+        (11, 8, 0, 2, 1)
+    );
+    assert_eq!(stats.needs_restart, 1);
+    assert_eq!(
+        stats.configured + stats.needs_restart,
+        9,
+        "the restart row is already included in configured"
+    );
+
+    let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
+    assert_eq!(unique.len(), 11, "each client + scope appears once");
+
+    let summary = session.copy().results_summary(&stats);
+    for fragment in [
+        "共 11 项目标",
+        "完成 8 项",
+        "失败 0 项",
+        "需手动 2 项",
+        "待确认 1 项",
+    ] {
+        assert!(summary.contains(fragment), "missing {fragment}: {summary}");
+    }
+    assert!(session.text_snapshot().iter().any(|line| line == &summary));
+
+    let claude = report
+        .outcome_for(&Target::native(ClientId::from_static("claude-desktop")))
+        .expect("claude desktop row");
+    assert_eq!(claude.status, OutcomeStatus::NeedsRestart);
+    assert!(
+        session.copy().result_next_step(claude).contains("重启"),
+        "the row keeps its inline restart hint"
+    );
+}
+
+#[test]
+fn partial_failure_summary_still_adds_up_to_eleven() {
+    let (mut session, _) = session_with_key(Scenario::PartialFailure);
+    session.configure().expect("report");
+    let stats = session.state.results.as_ref().expect("results").stats();
+    assert_eq!(
+        (
+            stats.total(),
+            stats.configured,
+            stats.failed,
+            stats.manual,
+            stats.awaiting
+        ),
+        (11, 5, 3, 2, 1)
+    );
+}
+
+#[test]
+fn retry_replaces_only_its_own_row_and_keeps_the_total() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    session.configure().expect("report");
+    let codex = Target::native(ClientId::from_static("codex"));
+    let untouched = Target::native(ClientId::from_static("opencode"));
+    let untouched_before = session
+        .state
+        .results
+        .as_ref()
+        .expect("results")
+        .outcome_for(&untouched)
+        .cloned()
+        .expect("opencode row");
+
+    {
+        let report = session.state.results.as_mut().expect("results");
+        let row = report
+            .outcomes
+            .iter_mut()
+            .find(|outcome| outcome.target == codex)
+            .expect("codex row");
+        row.status = OutcomeStatus::Failed;
+        row.can_undo = false;
+    }
+    session.retry_target(codex.clone());
+
+    let report = session.state.results.as_ref().expect("results");
+    let stats = report.stats();
+    assert_eq!(stats.total(), 11);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(stats.configured, 8);
+    assert_eq!(
+        report.outcome_for(&codex).map(|outcome| outcome.status),
+        Some(OutcomeStatus::Configured)
+    );
+    assert_eq!(report.outcome_for(&untouched), Some(&untouched_before));
+}
+
+#[test]
+fn undo_replaces_only_its_own_row_and_moves_the_count() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    session.configure().expect("report");
+    let before = session.state.results.as_ref().expect("results").stats();
+    let codex = Target::native(ClientId::from_static("codex"));
+    session.undo_target(codex.clone());
+
+    let report = session.state.results.as_ref().expect("results");
+    let stats = report.stats();
+    assert_eq!(stats.total(), before.total());
+    assert_eq!(stats.configured, before.configured - 1);
+    assert_eq!(stats.undone, 1);
+    assert_eq!(
+        report.outcome_for(&codex).map(|outcome| outcome.status),
+        Some(OutcomeStatus::Undone)
+    );
+    let summary = session.copy().results_summary(&stats);
+    assert!(summary.contains("已撤销 1 项"), "{summary}");
+}
+
+#[test]
+fn request_level_failure_adds_no_result_rows() {
+    let (mut session, _) = session_with_key(Scenario::RequestFailed);
+    let report = session
+        .configure()
+        .expect("a failed request is still a report");
+    assert!(report.issue.is_some());
+    assert!(report.outcomes.is_empty());
+    assert_eq!(report.stats().total(), 0);
+    assert_eq!(session.state.screen, Screen::Results);
+
+    let snapshot = session.text_snapshot();
+    assert!(snapshot.iter().any(|line| line.contains("没有权限")));
+    assert!(snapshot.iter().any(|line| line.contains("共 0 项目标")));
+    assert!(
+        !snapshot
+            .iter()
+            .any(|line| line.contains("已写入") || line.contains("失败 1 项"))
+    );
+}
+
+#[test]
+fn ordinary_session_never_claims_a_demo_or_a_write() {
+    let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    let key = session.text_snapshot();
+    assert!(!key.iter().any(|line| line == "演示数据"));
+    assert!(
+        key.iter()
+            .any(|line| line.contains("还没有接通 Key 输入和验证"))
+    );
+    assert!(
+        !key.iter()
+            .any(|line| line.contains("Alloto 会验证这份 Key"))
+    );
+
+    session.set_screen(Screen::Clients);
+    let clients = session.text_snapshot();
+    assert!(
+        clients
+            .iter()
+            .any(|line| line.contains("这个版本还没有接通配置写入"))
+    );
+
+    session.set_screen(Screen::Results);
+    let results = session.text_snapshot();
+    assert!(
+        results
+            .iter()
+            .any(|line| line.contains("这个版本还没有接通配置写入"))
+    );
+
+    session.set_screen(Screen::Settings);
+    let settings = session.text_snapshot();
+    assert!(
+        settings
+            .iter()
+            .any(|line| line.contains("还没有接通模型同步"))
+    );
+    assert!(
+        settings
+            .iter()
+            .any(|line| line.contains("还没有接通更新检查"))
+    );
+    let up_to_date = session
+        .copy()
+        .update_state(&ui::model::UpdateState::UpToDate);
+    assert!(!settings.iter().any(|line| line == &up_to_date));
+    assert!(session.state.settings.last_sync.is_none());
+    assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
+}
+
+#[test]
+fn ordinary_client_list_says_no_evidence_not_missing() {
+    let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    session.set_screen(Screen::Clients);
+    let clients = session.text_snapshot();
+
+    match ui::ordinary::install_detection() {
+        InstallDetection::Unsupported => {
+            assert!(
+                clients
+                    .iter()
+                    .any(|line| line.contains("本机还没有可用的安装检测")),
+                "unsupported detection must say so: {clients:?}"
+            );
+            assert!(
+                !clients
+                    .iter()
+                    .any(|line| line.contains("没有检测到已安装的客户端")),
+                "unsupported detection must not claim the clients are missing"
+            );
+        }
+        InstallDetection::Supported => {
+            assert!(
+                clients
+                    .iter()
+                    .any(|line| line.contains("没有检测到已安装的客户端"))
+            );
+        }
+    }
+    assert!(
+        clients
+            .iter()
+            .any(|line| line.contains("Windows 卸载注册表")),
+        "the list states the only supported evidence source: {clients:?}"
+    );
+    assert!(!clients.iter().any(|line| line == "未安装"));
+
+    session.toggle_uninstalled();
+    let expanded = session.text_snapshot();
+    assert!(expanded.iter().any(|line| line == "没有安装证据"));
+    assert!(
+        expanded
+            .iter()
+            .any(|line| line.contains("未检测到安装证据"))
+    );
+    assert!(expanded.iter().all(|line| !line.ends_with(" — 未安装")));
+}
+
+#[test]
+fn retry_request_failure_keeps_rows_and_shows_the_error_once() {
+    let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
+    session.configure().expect("initial configure succeeds");
+    let before = session.state.results.as_ref().expect("results").clone();
+
+    session.retry_target(Target::native(ClientId::from_static("codex")));
+
+    let after = session.state.results.as_ref().expect("results");
+    assert_eq!(after.outcomes, before.outcomes, "retry must keep every row");
+    assert_eq!(after.stats(), before.stats(), "counts must not move");
+    assert_eq!(
+        after
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.status == OutcomeStatus::Failed)
+            .count(),
+        0,
+        "a request failure must not invent failed rows"
+    );
+
+    let error = session
+        .copy()
+        .error(&Issue::new(ErrorCode::PermissionDenied))
+        .combined();
+    let snapshot = session.text_snapshot();
+    assert_eq!(
+        snapshot.iter().filter(|line| **line == error).count(),
+        1,
+        "the request error is shown once: {snapshot:?}"
+    );
+}
+
+#[test]
+fn undo_request_failure_keeps_rows_and_marks_nothing_undone() {
+    let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
+    session.configure().expect("initial configure succeeds");
+    let before = session.state.results.as_ref().expect("results").clone();
+    let codex = Target::native(ClientId::from_static("codex"));
+
+    session.undo_target(codex);
+    let after = session.state.results.as_ref().expect("results");
+    assert_eq!(after.outcomes, before.outcomes, "undo must keep every row");
+    assert_eq!(after.stats(), before.stats(), "counts must not move");
+    assert_eq!(
+        after
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.status == OutcomeStatus::Undone)
+            .count(),
+        0,
+        "nothing is undone when the request failed"
+    );
+
+    let error = session
+        .copy()
+        .error(&Issue::new(ErrorCode::PermissionDenied))
+        .combined();
+    let snapshot = session.text_snapshot();
+    assert_eq!(snapshot.iter().filter(|line| **line == error).count(), 1);
+}
+
+#[test]
+fn undo_all_request_failure_keeps_rows() {
+    let (mut session, _) = session_with_key(Scenario::ActionRequestFailed);
+    session.configure().expect("initial configure succeeds");
+    let before = session.state.results.as_ref().expect("results").clone();
+
+    session.undo_all();
+    let after = session.state.results.as_ref().expect("results");
+    assert_eq!(after.outcomes, before.outcomes);
+    assert_eq!(after.stats(), before.stats());
+    assert_eq!(
+        after
+            .outcomes
+            .iter()
+            .filter(|outcome| outcome.status == OutcomeStatus::Undone)
+            .count(),
+        0
+    );
+}
+
+/// A misbehaving adapter that answers an undo without marking the row undone.
+struct UndoReportsConfigured {
+    inner: FakeCore,
+}
+
+impl CoreApi for UndoReportsConfigured {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<Catalog, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        let mut report = self.inner.undo(selection);
+        for outcome in &mut report.outcomes {
+            outcome.status = OutcomeStatus::Configured;
+            outcome.can_undo = true;
+        }
+        report
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+}
+
+#[test]
+fn undo_success_is_claimed_only_for_an_explicitly_undone_target() {
+    let core = UndoReportsConfigured {
+        inner: FakeCore::new(Scenario::Full),
+    };
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_test_key_input("sk-test-key");
+    session.submit_key().expect("valid key");
+    session.configure().expect("report");
+    let before = session.state.results.as_ref().expect("results").stats();
+    let codex = Target::native(ClientId::from_static("codex"));
+    let nothing_changed = session.copy().undo_nothing_changed().to_owned();
+
+    session.undo_target(codex.clone());
+
+    let report = session.state.results.as_ref().expect("results");
+    assert_eq!(
+        report.outcome_for(&codex).map(|outcome| outcome.status),
+        Some(OutcomeStatus::Configured),
+        "the model must not invent an undone row"
+    );
+    assert_eq!(report.stats(), before);
+    assert_eq!(
+        session.state.notice.as_deref(),
+        Some(nothing_changed.as_str())
+    );
 }

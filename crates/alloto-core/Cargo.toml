@@ -18,10 +18,16 @@ toml_edit = "0.22"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [target.'cfg(unix)'.dependencies]
+# The setup core's no-follow file access and advisory lock.
 libc = "0.2"
+# The install inventory's no-follow traversal.
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
+# Registry and no-follow filesystem access, using an already locked version.
 windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

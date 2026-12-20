@@ -6,10 +6,15 @@
 #                 passed.
 #   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
 #                 ended as success (the README parity check may be an explicit
-#                 out-of-scope skip on a pull request) and that the five proven
-#                 desktop images uploaded a validated screenshot. The two
-#                 trial images must pass the same platform checks but their
-#                 screenshot capture is temporarily nonblocking.
+#                 out-of-scope skip on a pull request, the UI harness always
+#                 runs) and that the five proven desktop images uploaded a
+#                 validated screenshot. The two trial images must pass the same
+#                 platform checks but their screenshot capture is temporarily
+#                 nonblocking.
+#   * `ui-harness` runs the headless GPUI suite from the out-of-workspace
+#                 `alloto-desktop-ui-harness` crate on a hosted macOS image, so
+#                 scroll, focus, layout, and honest-state regressions fail the
+#                 pull request.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
@@ -148,6 +153,54 @@ jobs:
           docker run --rm -v "$PWD:/repo" --workdir /repo
           rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
           -color
+
+  # The headless GPUI harness lives outside the main workspace because it needs
+  # GPUI's `test-support` feature. Run it on the same proven macOS image as the
+  # strict probe so a layout/focus regression fails this pull request before
+  # merge. Hosted runners only; no screenshot capture and no secrets.
+  ui-harness:
+    name: UI harness
+    if: >-
+      (github.event_name == 'push' &&
+       github.event.created == false &&
+       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
+      github.event_name == 'pull_request' ||
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            . -> target
+            crates/alloto-desktop-ui-harness -> target
+          shared-key: alloto-desktop-ui-harness
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run the headless UI harness
+        run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
 
   readme-parity:
     name: README parity
@@ -320,6 +373,7 @@ jobs:
     needs:
       - changes
       - actionlint
+      - ui-harness
       - readme-parity
       - screenshots-macos-15
       - screenshots-macos-15-intel
@@ -361,6 +415,7 @@ jobs:
           expected=(
             changes
             actionlint
+            ui-harness
             readme-parity
             screenshots-macos-15
             screenshots-macos-15-intel
@@ -388,7 +443,7 @@ jobs:
               'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
           }
 
-          for job in changes actionlint; do
+          for job in changes actionlint ui-harness; do
             result=$(result_of "$job")
             echo "$job=$result"
             if [ "$result" != "success" ]; then
@@ -486,6 +541,8 @@ jobs:
             echo "### D0 desktop matrix (temporary 5 required + 2 screenshot trials)"
             echo ""
             echo "All seven hosted images ran fmt, clippy, nextest, the actual build, and the embedded executable minimum. The gate requires all seven jobs to succeed."
+            echo ""
+            echo "The out-of-workspace headless UI harness also passed in its own hosted macOS job."
             echo ""
             echo "Screenshot capture is required on macos-15, macos-15-intel, xcode-27, windows-2022, and windows-2025. On macos-26-intel and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable both remaining captures in a follow-up."
             echo ""

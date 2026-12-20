@@ -1,25 +1,56 @@
 //! Read-only installation inventory for the thirteen D0 clients.
 //!
-//! The only supported evidence is a recognized Windows uninstall registry
-//! `DisplayName`. Filesystem discovery (PATH and application bundles) is
-//! disabled on all platforms: it requires locality before any lookup and
-//! no-follow, handle-anchored traversal through the final metadata read.
-//! `installed: false` means no supported evidence, not a confirmed absence.
+//! Supported evidence, by platform:
 //!
-//! There is no WSL2 or VS Code extension inventory. No client is started,
-//! no file or credential is read, and nothing is written or sent to a server.
-//! The JSON report contains client IDs, never raw paths or registry labels.
+//! * Windows: uninstall registry `DisplayName` values, `PATH` command shims,
+//!   VS Code family extension directories, and WSL2 registration status.
+//! * macOS: application bundles directly inside `/Applications` and
+//!   `~/Applications`, `PATH` command shims, and VS Code family extension
+//!   directories.
+//! * Linux: `PATH` command shims and VS Code family extension directories.
+//!   Native desktop bundles are not detected on Linux.
+//!
+//! Every location is fixed by this module; nothing is accepted from the
+//! request. Locality is checked before looking up paths. Directory traversal
+//! starts at the volume root and opens one ordinary directory at a time,
+//! without following links or Windows reparse points.
+//!
+//! A command is evidence only when it is a regular executable file, or a
+//! Unix launcher link whose target can be checked without following directory
+//! links or leaving a trusted root. Native WSL2 filesystem scans are deferred:
+//! accessing a WSL share can start a stopped distribution.
+//!
+//! No client is started, no client configuration or credential is read, and
+//! nothing is written or sent to a server. The JSON report contains client ids
+//! and scope labels, never raw paths or registry labels.
+//!
+//! `installed: false` means no supported evidence, not a confirmed absence.
+//! When a host source cannot be read at all, the clients that depend on it are
+//! omitted and the report carries an `error`, so "detection incomplete" is
+//! never confused with "not found". WSL2 evidence is reported per distribution:
+//! one unreadable distribution omits only its own rows and keeps the healthy
+//! scopes.
+
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::CLIENTS;
 
+mod local_fs;
+use local_fs::Directory;
+
 /// Version of the JSON report envelope. Matches the D1 `status` contract.
 pub const SCHEMA_VERSION: u32 = 1;
 
-/// JSON scope value for the machine itself. WSL2 scopes are not reported in
-/// this install-only milestone.
+/// JSON scope value for the machine itself.
 pub const SCOPE_NATIVE: &str = "native";
+
+/// JSON scope value for one WSL2 distribution.
+pub fn wsl_scope(distribution: &str) -> String {
+    format!("wsl:{distribution}")
+}
 
 /// The host platform whose install conventions should be applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,37 +78,318 @@ impl Platform {
     }
 }
 
-/// Read-only host facts used by the inventory. Tests supply in-memory data.
-pub trait InstallHost {
-    /// Installed-application display names from the Windows uninstall registry.
-    /// The strings are compared only and are never used as paths or serialized.
-    fn uninstall_display_names(&self) -> Vec<String>;
+/// Why an install evidence source could not be read.
+///
+/// The variants are deliberately distinct: a permission problem needs a
+/// different next step than an unavailable source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvidenceError {
+    /// The location exists but this process may not read it.
+    PermissionDenied,
+    /// The location exists but could not be read for another reason.
+    Unavailable,
 }
 
-/// The host facts for the machine this binary is running on.
-pub struct NativeHost;
-
-impl InstallHost for NativeHost {
-    fn uninstall_display_names(&self) -> Vec<String> {
-        #[cfg(windows)]
-        {
-            windows_uninstall::display_names()
+impl EvidenceError {
+    fn from_io(error: &std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            Self::PermissionDenied
+        } else {
+            Self::Unavailable
         }
-        #[cfg(not(windows))]
-        {
-            Vec::new()
+    }
+
+    /// The stable error code used in the `status` JSON envelope.
+    pub fn code(self) -> ErrorCode {
+        match self {
+            Self::PermissionDenied => ErrorCode::PermissionDenied,
+            Self::Unavailable => ErrorCode::Unavailable,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::PermissionDenied => "permission denied",
+            Self::Unavailable => "unavailable",
         }
     }
 }
 
-/// One native install row, keyed by the D0 client id.
+/// Command and extension evidence found inside one WSL2 distribution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslEvidence {
+    /// Command file names found in the distribution.
+    pub path_executables: Vec<String>,
+    /// VS Code family extension directory names found in the distribution.
+    pub extension_directories: Vec<String>,
+}
+
+/// One registered WSL2 distribution and its per-distribution outcome.
+///
+/// A readable distribution carries its evidence. An unreadable or
+/// unclassifiable one carries an error and no rows, while the other
+/// distributions in the same run keep their scopes. `name` is known only when
+/// the registry name was readable and passed [`valid_distribution_name`]; it is
+/// used as a path component and serialized into a scope label.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslDistribution {
+    pub name: Option<String>,
+    pub evidence: Result<WslEvidence, EvidenceError>,
+}
+
+/// Read-only host facts used by the inventory.
+///
+/// Production uses [`NativeHost`]. Tests supply in-memory or isolated
+/// filesystem data. Every method is read-only; implementations must not start
+/// a client, read client configuration or credentials, or use the network.
+pub trait InstallHost {
+    /// Installed-application display names from the Windows uninstall
+    /// registry. The strings are compared only and are never used as paths or
+    /// serialized.
+    fn uninstall_display_names(&self) -> Result<Vec<String>, EvidenceError> {
+        Ok(Vec::new())
+    }
+
+    /// Application bundle directory names found directly inside the allowed
+    /// macOS application roots. Only real directories are evidence.
+    fn application_bundles(&self) -> Result<Vec<String>, EvidenceError> {
+        Ok(Vec::new())
+    }
+
+    /// Executable file names found in the allowed `PATH` directories.
+    fn path_executables(&self) -> Result<Vec<String>, EvidenceError> {
+        Ok(Vec::new())
+    }
+
+    /// VS Code family extension directory names.
+    fn extension_directories(&self) -> Result<Vec<String>, EvidenceError> {
+        Ok(Vec::new())
+    }
+
+    /// WSL2 distributions and the install evidence found inside each one.
+    fn wsl_distributions(&self) -> Result<Vec<WslDistribution>, EvidenceError> {
+        Ok(Vec::new())
+    }
+}
+
+/// A filesystem-backed host with explicit roots.
+///
+/// [`LocalHost::from_environment`] reads the real environment once. Tests build
+/// the same struct from isolated temporary directories, so the traversal rules
+/// run against real files without touching user data.
+#[derive(Debug, Clone)]
+pub struct LocalHost {
+    /// The platform whose executable conventions apply.
+    pub platform: Platform,
+    /// Directories whose real child directories are bundle evidence.
+    pub app_roots: Vec<PathBuf>,
+    /// `PATH` directories to inspect for the fixed command names.
+    pub path_dirs: Vec<PathBuf>,
+    /// Directories whose real child directories are extension evidence.
+    pub extension_roots: Vec<PathBuf>,
+    /// On Unix, evidence directories must lie under one of these roots before
+    /// any lookup. A launcher link must stay within its own trusted root.
+    pub trusted_roots: Vec<PathBuf>,
+}
+
+impl LocalHost {
+    /// Build the host from the process environment without probing any paths.
+    pub fn from_environment(platform: Platform) -> Self {
+        let home = home_directory();
+        let path_dirs = std::env::var_os("PATH")
+            .map(|path| std::env::split_paths(&path).collect())
+            .unwrap_or_default();
+
+        let mut app_roots = Vec::new();
+        if platform == Platform::MacOs {
+            app_roots.push(PathBuf::from("/Applications"));
+            if let Some(home) = &home {
+                app_roots.push(home.join("Applications"));
+            }
+        }
+
+        let mut extension_roots = Vec::new();
+        if let Some(home) = &home {
+            for relative in [
+                ".vscode/extensions",
+                ".vscode-insiders/extensions",
+                ".vscode-server/extensions",
+                ".cursor/extensions",
+                ".windsurf/extensions",
+            ] {
+                extension_roots.push(home.join(relative));
+            }
+        }
+
+        let mut trusted_roots = Vec::new();
+        if let Some(home) = home {
+            trusted_roots.push(home);
+        }
+        #[cfg(not(windows))]
+        for prefix in [
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/opt",
+            "/Applications",
+            "/System/Applications",
+        ] {
+            trusted_roots.push(PathBuf::from(prefix));
+        }
+
+        Self {
+            platform,
+            app_roots,
+            path_dirs,
+            extension_roots,
+            trusted_roots,
+        }
+    }
+
+    fn executable_kind(&self) -> ExecutableKind {
+        match self.platform {
+            Platform::Windows => ExecutableKind::WindowsSuffix,
+            Platform::MacOs | Platform::Linux => ExecutableKind::UnixMode,
+        }
+    }
+
+    fn bundle_names(&self) -> Result<Vec<String>, EvidenceError> {
+        let mut bundles = Vec::new();
+        for root in &self.app_roots {
+            let Some(root) = self.checked_directory(root)? else {
+                continue;
+            };
+            bundles.extend(root.real_dir_names()?);
+        }
+        Ok(bundles)
+    }
+
+    fn command_names(&self) -> Result<Vec<String>, EvidenceError> {
+        let mut executables = Vec::new();
+        for path in &self.path_dirs {
+            let Some(directory) = self.checked_directory(path)? else {
+                continue;
+            };
+            executables.extend(commands_in_dir(
+                &directory,
+                self.executable_kind(),
+                self.trusted_root(path),
+            )?);
+        }
+        Ok(executables)
+    }
+
+    fn extension_names(&self) -> Result<Vec<String>, EvidenceError> {
+        let mut extensions = Vec::new();
+        for root in &self.extension_roots {
+            let Some(root) = self.checked_directory(root)? else {
+                continue;
+            };
+            extensions.extend(root.real_dir_names()?);
+        }
+        Ok(extensions)
+    }
+
+    fn checked_directory(&self, directory: &Path) -> Result<Option<Directory>, EvidenceError> {
+        #[cfg(unix)]
+        if self.trusted_root(directory).is_none() {
+            return Ok(None);
+        }
+        Directory::open(directory)
+    }
+
+    fn trusted_root(&self, path: &Path) -> Option<&Path> {
+        self.trusted_roots
+            .iter()
+            .filter(|root| root.is_absolute() && path.starts_with(root))
+            .max_by_key(|root| root.as_os_str().len())
+            .map(PathBuf::as_path)
+    }
+}
+
+/// A [`LocalHost`] can be used as an [`InstallHost`] directly, which lets
+/// tests drive the real traversal rules against isolated directories.
+impl InstallHost for LocalHost {
+    fn application_bundles(&self) -> Result<Vec<String>, EvidenceError> {
+        self.bundle_names()
+    }
+
+    fn path_executables(&self) -> Result<Vec<String>, EvidenceError> {
+        self.command_names()
+    }
+
+    fn extension_directories(&self) -> Result<Vec<String>, EvidenceError> {
+        self.extension_names()
+    }
+}
+
+/// The host facts for the machine this binary is running on.
+#[derive(Debug, Clone)]
+pub struct NativeHost {
+    platform: Platform,
+    local: LocalHost,
+}
+
+impl NativeHost {
+    pub fn new(platform: Platform) -> Self {
+        Self {
+            platform,
+            local: LocalHost::from_environment(platform),
+        }
+    }
+}
+
+impl InstallHost for NativeHost {
+    fn uninstall_display_names(&self) -> Result<Vec<String>, EvidenceError> {
+        #[cfg(windows)]
+        {
+            if self.platform == Platform::Windows {
+                return windows::uninstall_display_names();
+            }
+        }
+        let _ = self.platform;
+        Ok(Vec::new())
+    }
+
+    fn application_bundles(&self) -> Result<Vec<String>, EvidenceError> {
+        self.local.bundle_names()
+    }
+
+    fn path_executables(&self) -> Result<Vec<String>, EvidenceError> {
+        self.local.command_names()
+    }
+
+    fn extension_directories(&self) -> Result<Vec<String>, EvidenceError> {
+        self.local.extension_names()
+    }
+
+    fn wsl_distributions(&self) -> Result<Vec<WslDistribution>, EvidenceError> {
+        #[cfg(windows)]
+        {
+            if self.platform != Platform::Windows {
+                return Ok(Vec::new());
+            }
+            Ok(windows::wsl_registrations()?
+                .into_iter()
+                .map(undetermined_wsl_evidence)
+                .collect())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.platform;
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// One install row, keyed by the D0 client id and a scope label.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ClientInstall {
     pub client_id: String,
-    /// Always [`SCOPE_NATIVE`]; WSL2 scopes are not reported here.
+    /// [`SCOPE_NATIVE`] or a [`wsl_scope`] label.
     pub scope: String,
-    /// True only when supported native evidence was found. False means no
-    /// supported evidence, not a confirmed absence.
+    /// True only when supported evidence was found. False means no supported
+    /// evidence, not a confirmed absence.
     pub installed: bool,
 }
 
@@ -86,6 +398,8 @@ pub struct ClientInstall {
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
     InvalidConfig,
+    PermissionDenied,
+    Unavailable,
 }
 
 /// A safe, serializable error. It never carries a path, label or secret.
@@ -131,6 +445,38 @@ impl Report {
         }
     }
 
+    /// Wrap a detection result in the v1 envelope. Every distinct source
+    /// failure keeps its own sentence, and a permission problem wins the
+    /// machine-readable code.
+    pub fn from_detection(command: impl Into<String>, detection: Detection) -> Self {
+        let error = if detection.issues.is_empty() {
+            None
+        } else {
+            let code = if detection
+                .issues
+                .iter()
+                .any(|issue| issue.code == ErrorCode::PermissionDenied)
+            {
+                ErrorCode::PermissionDenied
+            } else {
+                detection.issues[0].code
+            };
+            let message = detection
+                .issues
+                .iter()
+                .map(|issue| issue.message.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some(Issue::new(code, message))
+        };
+        Self {
+            schema_version: SCHEMA_VERSION,
+            command: command.into(),
+            results: detection.rows,
+            error,
+        }
+    }
+
     /// The process exit status for the CLI: success means no top-level error.
     pub fn exit_code(&self) -> i32 {
         if self.error.is_some() { 1 } else { 0 }
@@ -142,81 +488,592 @@ impl Report {
     }
 }
 
+/// The shared detection result for the CLI and the window.
+///
+/// `rows` contains only clients whose state could be determined. A client that
+/// depends on an unreadable source is omitted instead of being reported as
+/// `installed: false`, and `issues` explains why. The window layer can render
+/// `issues` next to the remaining rows; the CLI folds them into `error`.
+#[derive(Debug, Clone)]
+pub struct Detection {
+    pub rows: Vec<ClientInstall>,
+    pub issues: Vec<Issue>,
+}
+
+impl Detection {
+    /// True when every applicable source was read.
+    pub fn complete(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
 /// Build the install inventory for this machine. Read-only.
 pub fn status() -> Report {
-    status_with(Platform::current(), &NativeHost)
+    let platform = Platform::current();
+    status_with(platform, &NativeHost::new(platform))
 }
 
 /// Build the install inventory from explicit host facts. Used by tests.
 pub fn status_with<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Report {
-    Report::new("status", inventory(platform, host))
+    Report::from_detection("status", detect(platform, host))
 }
 
-/// One row per registered client, in the registry order.
+/// Detect install evidence without wrapping it in the CLI envelope.
+pub fn detect<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Detection {
+    let sources = collect_sources(platform, host);
+    let mut rows = Vec::new();
+
+    for client in &CLIENTS {
+        let names = client_evidence(client.id);
+        let classes = classes_for(platform, &names);
+        if classes.is_empty() {
+            rows.push(row(client.id, SCOPE_NATIVE, false));
+            continue;
+        }
+        let mut installed = false;
+        let mut unknown = false;
+        for class in &classes {
+            match source(&sources, *class) {
+                Ok(found) => {
+                    installed |= matches_found(*class, found, &names);
+                }
+                Err(_) => unknown = true,
+            }
+        }
+        if installed {
+            // One readable source is enough to prove the client is present,
+            // even when a second source could not be read.
+            rows.push(row(client.id, SCOPE_NATIVE, true));
+        } else if unknown {
+            // Not determined: do not claim the client is absent.
+            continue;
+        } else {
+            rows.push(row(client.id, SCOPE_NATIVE, false));
+        }
+    }
+
+    let mut issues = source_issues(platform, &sources);
+
+    if platform == Platform::Windows
+        && let Ok(distributions) = &sources.wsl
+    {
+        for distribution in distributions {
+            let evidence = match &distribution.evidence {
+                Ok(evidence) => evidence,
+                Err(error) => {
+                    // Per-distribution failure: omit only this scope, keep the
+                    // healthy distributions, and report the cause distinctly
+                    // from an absent distribution.
+                    let message = match distribution.name.as_deref() {
+                        Some(name) => format!(
+                            "WSL2 distribution {name} could not be read ({}); its rows are omitted.",
+                            error.reason()
+                        ),
+                        None => format!(
+                            "a registered WSL2 distribution could not be read ({}); its rows are omitted.",
+                            error.reason()
+                        ),
+                    };
+                    issues.push(Issue::new(error.code(), message));
+                    continue;
+                }
+            };
+            let Some(name) = distribution
+                .name
+                .as_deref()
+                .filter(|name| valid_distribution_name(name))
+            else {
+                // A readable evidence set without a usable name cannot be
+                // represented as a scope; treat it as undetermined.
+                issues.push(Issue::new(
+                    ErrorCode::Unavailable,
+                    "a registered WSL2 distribution had no usable name; its rows are omitted.",
+                ));
+                continue;
+            };
+            for client in &CLIENTS {
+                let names = client_evidence(client.id);
+                if names.commands.is_empty() && names.extensions.is_empty() {
+                    // Desktop application bundles are not a WSL concept.
+                    continue;
+                }
+                let installed = commands_match(&evidence.path_executables, names.commands)
+                    || extensions_match(&evidence.extension_directories, names.extensions);
+                rows.push(row(client.id, &wsl_scope(name), installed));
+            }
+        }
+    }
+
+    // Keep allocation order deterministic for callers that diff reports.
+    Detection { rows, issues }
+}
+
+/// One row per registered client for the native scope, plus WSL rows.
 pub fn inventory<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Vec<ClientInstall> {
-    let uninstall = uninstall_evidence(platform, host);
-    CLIENTS
-        .iter()
-        .map(|client| ClientInstall {
-            client_id: client.id.to_owned(),
-            scope: SCOPE_NATIVE.to_owned(),
-            installed: installed_with(&uninstall, client.id),
-        })
-        .collect()
+    detect(platform, host).rows
 }
 
-/// Whether one registered client id has supported native install evidence.
+/// Whether one registered client has supported native install evidence.
+///
+/// Returns false when detection was incomplete for that client; use
+/// [`detect`] to distinguish "not found" from "not determined".
 pub fn is_installed<H: InstallHost + ?Sized>(
     platform: Platform,
     host: &H,
     client_id: &str,
 ) -> bool {
-    installed_with(&uninstall_evidence(platform, host), client_id)
+    detect(platform, host)
+        .rows
+        .iter()
+        .any(|row| row.scope == SCOPE_NATIVE && row.client_id == client_id && row.installed)
 }
 
 /// Convenience for the native host: whether `client_id` has supported evidence.
 pub fn is_installed_native(client_id: &str) -> bool {
-    is_installed(Platform::current(), &NativeHost, client_id)
+    let platform = Platform::current();
+    is_installed(platform, &NativeHost::new(platform), client_id)
 }
 
-fn uninstall_evidence<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Vec<String> {
-    if platform == Platform::Windows {
-        host.uninstall_display_names()
-    } else {
-        Vec::new()
+fn row(client_id: &str, scope: &str, installed: bool) -> ClientInstall {
+    ClientInstall {
+        client_id: client_id.to_owned(),
+        scope: scope.to_owned(),
+        installed,
     }
 }
 
-fn installed_with(uninstall: &[String], client_id: &str) -> bool {
-    uninstall_names(client_id).iter().any(|&expected| {
-        uninstall
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EvidenceClass {
+    Uninstall,
+    Applications,
+    Commands,
+    Extensions,
+}
+
+struct Sources {
+    uninstall: Result<Vec<String>, EvidenceError>,
+    applications: Result<Vec<String>, EvidenceError>,
+    commands: Result<Vec<String>, EvidenceError>,
+    extensions: Result<Vec<String>, EvidenceError>,
+    wsl: Result<Vec<WslDistribution>, EvidenceError>,
+}
+
+fn collect_sources<H: InstallHost + ?Sized>(platform: Platform, host: &H) -> Sources {
+    // Sources that a platform does not use are never queried, so a platform
+    // cannot accidentally depend on another platform's host facts.
+    Sources {
+        uninstall: if platform == Platform::Windows {
+            host.uninstall_display_names()
+        } else {
+            Ok(Vec::new())
+        },
+        applications: if platform == Platform::MacOs {
+            host.application_bundles()
+        } else {
+            Ok(Vec::new())
+        },
+        commands: host.path_executables(),
+        extensions: host.extension_directories(),
+        wsl: if platform == Platform::Windows {
+            host.wsl_distributions()
+        } else {
+            Ok(Vec::new())
+        },
+    }
+}
+
+fn source(sources: &Sources, class: EvidenceClass) -> &Result<Vec<String>, EvidenceError> {
+    match class {
+        EvidenceClass::Uninstall => &sources.uninstall,
+        EvidenceClass::Applications => &sources.applications,
+        EvidenceClass::Commands => &sources.commands,
+        EvidenceClass::Extensions => &sources.extensions,
+    }
+}
+
+fn classes_for(platform: Platform, names: &ClientEvidence) -> Vec<EvidenceClass> {
+    let mut classes = Vec::new();
+    if platform == Platform::Windows && !names.uninstall.is_empty() {
+        classes.push(EvidenceClass::Uninstall);
+    }
+    if platform == Platform::MacOs && !names.applications.is_empty() {
+        classes.push(EvidenceClass::Applications);
+    }
+    if !names.commands.is_empty() {
+        classes.push(EvidenceClass::Commands);
+    }
+    if !names.extensions.is_empty() {
+        classes.push(EvidenceClass::Extensions);
+    }
+    classes
+}
+
+fn matches_found(class: EvidenceClass, found: &[String], names: &ClientEvidence) -> bool {
+    match class {
+        EvidenceClass::Uninstall => labels_match(found, names.uninstall),
+        EvidenceClass::Applications => labels_match(found, names.applications),
+        EvidenceClass::Commands => commands_match(found, names.commands),
+        EvidenceClass::Extensions => extensions_match(found, names.extensions),
+    }
+}
+
+fn source_issues(platform: Platform, sources: &Sources) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let mut add = |class: EvidenceClass, location: &str, suffix: &str| {
+        let Err(error) = source(sources, class) else {
+            return;
+        };
+        issues.push(Issue::new(
+            error.code(),
+            format!(
+                "{location} could not be read ({}); {suffix}",
+                error.reason()
+            ),
+        ));
+    };
+
+    if platform == Platform::Windows {
+        add(
+            EvidenceClass::Uninstall,
+            "the Windows uninstall registry",
+            "affected clients are omitted.",
+        );
+    }
+    if platform == Platform::MacOs {
+        add(
+            EvidenceClass::Applications,
+            "macOS application locations",
+            "affected clients are omitted.",
+        );
+    }
+    add(
+        EvidenceClass::Commands,
+        "command locations on PATH",
+        "affected clients are omitted.",
+    );
+    add(
+        EvidenceClass::Extensions,
+        "VS Code extension locations",
+        "affected clients are omitted.",
+    );
+    if platform == Platform::Windows
+        && let Err(error) = &sources.wsl
+    {
+        issues.push(Issue::new(
+            error.code(),
+            format!(
+                "WSL2 distributions could not be read ({}); WSL rows are omitted.",
+                error.reason()
+            ),
+        ));
+    }
+
+    issues
+}
+
+/// Fixed install evidence per client id. These tables are the only names the
+/// detector trusts; they are never built from host input.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClientEvidence {
+    uninstall: &'static [&'static str],
+    applications: &'static [&'static str],
+    commands: &'static [&'static str],
+    extensions: &'static [&'static str],
+}
+
+fn client_evidence(client_id: &str) -> ClientEvidence {
+    let (uninstall, applications, commands, extensions): (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+    ) = match client_id {
+        "claude-code" => (&[], &[], &["claude"], &[]),
+        "claude-desktop" => (&["Claude", "Claude Desktop"], &["Claude.app"], &[], &[]),
+        "codex" => (&["Codex"], &[], &["codex"], &[]),
+        "opencode" => (&["OpenCode"], &[], &["opencode"], &[]),
+        "kilo-code" => (&[], &[], &["kilo"], &["kilocode.kilo-code"]),
+        "cline" => (&[], &[], &["cline"], &["saoudrizwan.claude-dev"]),
+        "roo-code" => (&[], &[], &["roo"], &["rooveterinaryinc.roo-cline"]),
+        "cursor" => (
+            &["Cursor", "Cursor (User)", "Cursor (System)"],
+            &["Cursor.app"],
+            &[],
+            &[],
+        ),
+        "cherry-studio" => (&["Cherry Studio"], &["Cherry Studio.app"], &[], &[]),
+        "openclaw" => (&[], &[], &["openclaw"], &[]),
+        "hermes-agent" => (&[], &[], &["hermes"], &[]),
+        "codebuddy" => (
+            &["CodeBuddy", "Tencent CodeBuddy"],
+            &["CodeBuddy.app"],
+            &[],
+            &[],
+        ),
+        "workbuddy" => (
+            &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
+            &["WorkBuddy.app"],
+            &[],
+            &[],
+        ),
+        _ => (&[], &[], &[], &[]),
+    };
+    ClientEvidence {
+        uninstall,
+        applications,
+        commands,
+        extensions,
+    }
+}
+
+/// The only command names the detector looks for. A `PATH` directory is never
+/// listed; these fixed names are stat'ed one by one.
+const COMMAND_NAMES: &[&str] = &[
+    "claude", "codex", "opencode", "openclaw", "hermes", "kilo", "cline", "roo",
+];
+
+/// Windows command shims keep their suffix; the matcher strips it.
+const COMMAND_SUFFIXES: &[&str] = &[".exe", ".cmd", ".bat", ".ps1"];
+
+fn labels_match(found: &[String], expected: &[&str]) -> bool {
+    expected
+        .iter()
+        .any(|expected| found.iter().any(|name| name.eq_ignore_ascii_case(expected)))
+}
+
+fn commands_match(found: &[String], expected: &[&str]) -> bool {
+    expected.iter().any(|expected| {
+        found
             .iter()
-            .any(|name| name.eq_ignore_ascii_case(expected))
+            .any(|name| command_name(name).eq_ignore_ascii_case(expected))
     })
 }
 
-fn uninstall_names(client: &str) -> &'static [&'static str] {
-    match client {
-        "claude-desktop" => &["Claude", "Claude Desktop"],
-        "cursor" => &["Cursor", "Cursor (User)", "Cursor (System)"],
-        "cherry-studio" => &["Cherry Studio"],
-        "codebuddy" => &["CodeBuddy", "Tencent CodeBuddy"],
-        "workbuddy" => &["WorkBuddy", "WorkBuddyAI", "WorkBuddy AI"],
-        "codex" => &["Codex"],
-        _ => &[],
+fn command_name(file_name: &str) -> &str {
+    for suffix in COMMAND_SUFFIXES {
+        let split = file_name.len().saturating_sub(suffix.len());
+        if let (Some(stem), Some(tail)) = (file_name.get(..split), file_name.get(split..))
+            && tail.eq_ignore_ascii_case(suffix)
+            && !stem.is_empty()
+        {
+            return stem;
+        }
+    }
+    file_name
+}
+
+fn extensions_match(found: &[String], expected: &[&str]) -> bool {
+    expected.iter().any(|expected| {
+        found
+            .iter()
+            .any(|directory| extension_matches(directory, expected))
+    })
+}
+
+/// A VS Code extension directory is `<publisher>.<name>-<version>`.
+fn extension_matches(directory: &str, extension_id: &str) -> bool {
+    let Some(prefix) = directory.get(..extension_id.len()) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(extension_id) {
+        return false;
+    }
+    matches!(directory.as_bytes().get(extension_id.len()), Some(b'-'))
+        && directory.len() > extension_id.len() + 1
+}
+
+/// How a command file must look to count as executable evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExecutableKind {
+    /// Native macOS/Linux: a regular file with any execute bit (following a
+    /// verified launcher link).
+    UnixMode,
+    /// Native Windows: a file with an executable suffix.
+    WindowsSuffix,
+    /// In the local Linux-filesystem walker, never follow launcher links.
+    LinuxName,
+}
+
+fn commands_in_dir(
+    directory: &Directory,
+    kind: ExecutableKind,
+    trusted_root: Option<&Path>,
+) -> Result<Vec<String>, EvidenceError> {
+    let mut names = Vec::new();
+    for command in COMMAND_NAMES {
+        for candidate in command_candidates(command) {
+            if kind == ExecutableKind::WindowsSuffix && !has_executable_suffix(&candidate) {
+                continue;
+            }
+            if directory.command(OsStr::new(&candidate), kind, trusted_root)? {
+                names.push(candidate);
+            }
+        }
+    }
+    Ok(names)
+}
+
+fn has_executable_suffix(candidate: &str) -> bool {
+    COMMAND_SUFFIXES.iter().any(|suffix| {
+        candidate.len() > suffix.len()
+            && candidate
+                .get(candidate.len() - suffix.len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
+    })
+}
+
+fn command_candidates(command: &str) -> Vec<String> {
+    let mut candidates = Vec::with_capacity(COMMAND_SUFFIXES.len() + 1);
+    candidates.push(command.to_owned());
+    for suffix in COMMAND_SUFFIXES {
+        candidates.push(format!("{command}{suffix}"));
+    }
+    candidates
+}
+
+/// Install evidence in a local directory shaped like a WSL2 filesystem.
+/// Only fixed directories and one level of `/home` entries are inspected;
+/// UNC roots are not accepted and this never starts a distribution.
+///
+/// Command evidence is limited to regular files; launcher links are skipped.
+pub fn linux_evidence(root: &Path) -> Result<(Vec<String>, Vec<String>), EvidenceError> {
+    let root = Directory::open(root)?.ok_or(EvidenceError::Unavailable)?;
+    let mut executables = Vec::new();
+    let mut extensions = Vec::new();
+
+    let mut homes = Vec::new();
+    if let Some(home_root) = root.below("home")? {
+        for name in home_root.real_dir_names()? {
+            homes.extend(home_root.below(&name)?);
+        }
+    }
+    homes.extend(root.below("root")?);
+
+    for home in &homes {
+        for bin in [".local/bin", ".npm-global/bin", ".bun/bin"] {
+            if let Some(directory) = home.below(bin)? {
+                executables.extend(commands_in_dir(
+                    &directory,
+                    ExecutableKind::LinuxName,
+                    None,
+                )?);
+            }
+        }
+        for extensions_dir in [
+            ".vscode/extensions",
+            ".vscode-server/extensions",
+            ".cursor/extensions",
+        ] {
+            if let Some(directory) = home.below(extensions_dir)? {
+                extensions.extend(directory.real_dir_names()?);
+            }
+        }
+    }
+    for bin in ["usr/local/bin", "usr/bin"] {
+        if let Some(directory) = root.below(bin)? {
+            executables.extend(commands_in_dir(
+                &directory,
+                ExecutableKind::LinuxName,
+                None,
+            )?);
+        }
+    }
+
+    Ok((executables, extensions))
+}
+
+fn home_directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let variable = "USERPROFILE";
+    #[cfg(not(windows))]
+    let variable = "HOME";
+
+    let value = std::env::var_os(variable)?;
+    if value.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(value))
+}
+
+/// Distribution names are used as a path component and in the JSON scope, so
+/// separators, traversal segments and control characters are refused.
+pub fn valid_distribution_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.chars().any(char::is_control)
+        && !name.chars().any(|character| {
+            matches!(
+                character,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        })
+}
+
+/// One registered WSL distribution after the `Version` filter.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WslRegistration {
+    /// A registered WSL2 distribution with a readable name.
+    Wsl2(String),
+    /// The name or version could not be read (or the version is not a WSL2
+    /// version), so its rows must stay undetermined.
+    Undetermined {
+        name: Option<String>,
+        error: EvidenceError,
+    },
+}
+
+#[cfg(any(windows, test))]
+fn undetermined_wsl_evidence(registration: WslRegistration) -> WslDistribution {
+    // ponytail: a running-state snapshot wouldn't keep a distro running until
+    // a share open. Defer until there is a filesystem API that can't start it.
+    let (name, error) = match registration {
+        WslRegistration::Wsl2(name) => (Some(name), EvidenceError::Unavailable),
+        WslRegistration::Undetermined { name, error } => (name, error),
+    };
+    WslDistribution {
+        name: name.filter(|name| valid_distribution_name(name)),
+        evidence: Err(error),
+    }
+}
+
+/// Classify one `Lxss` registry entry. Only version 2 is WSL2; version 1 and
+/// any other known version is not WSL2 and is skipped. A name or version that
+/// cannot be read is undetermined rather than absent.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn classify_wsl_registration(
+    name: Result<String, EvidenceError>,
+    version: Result<u32, EvidenceError>,
+) -> Option<WslRegistration> {
+    match version {
+        Ok(2) => match name {
+            Ok(name) => Some(WslRegistration::Wsl2(name)),
+            Err(error) => Some(WslRegistration::Undetermined { name: None, error }),
+        },
+        Ok(_) => None,
+        Err(error) => Some(WslRegistration::Undetermined {
+            name: name.ok(),
+            error,
+        }),
     }
 }
 
 #[cfg(windows)]
-mod windows_uninstall {
+mod windows {
     use std::ptr::{null, null_mut};
 
-    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS,
+    };
     use windows_sys::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
-        RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegCloseKey, RegEnumKeyExW,
-        RegGetValueW, RegOpenKeyExW,
+        RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY, RegCloseKey,
+        RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
     };
+
+    use super::{EvidenceError, WslRegistration, classify_wsl_registration};
 
     struct Key(HKEY);
 
@@ -228,7 +1085,7 @@ mod windows_uninstall {
         }
     }
 
-    pub(super) fn display_names() -> Vec<String> {
+    pub(super) fn uninstall_display_names() -> Result<Vec<String>, EvidenceError> {
         let mut names = Vec::new();
         let uninstall = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall");
         let display_name = wide("DisplayName");
@@ -241,10 +1098,13 @@ mod windows_uninstall {
         for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
             for (view, subkey_view) in views {
                 let mut raw = null_mut();
-                if unsafe { RegOpenKeyExW(hive, uninstall.as_ptr(), 0, KEY_READ | view, &mut raw) }
-                    != ERROR_SUCCESS
-                {
-                    continue;
+                match unsafe {
+                    RegOpenKeyExW(hive, uninstall.as_ptr(), 0, KEY_READ | view, &mut raw)
+                } {
+                    ERROR_SUCCESS => {}
+                    ERROR_FILE_NOT_FOUND => continue,
+                    ERROR_ACCESS_DENIED => return Err(EvidenceError::PermissionDenied),
+                    _ => return Err(EvidenceError::Unavailable),
                 }
                 let key = Key(raw);
                 let mut index = 0u32;
@@ -269,7 +1129,7 @@ mod windows_uninstall {
                     index += 1;
                     let mut value = [0u16; 512];
                     let mut bytes = std::mem::size_of_val(&value) as u32;
-                    if unsafe {
+                    match unsafe {
                         RegGetValueW(
                             key.0,
                             subkey.as_ptr(),
@@ -279,16 +1139,129 @@ mod windows_uninstall {
                             value.as_mut_ptr().cast(),
                             &mut bytes,
                         )
-                    } != ERROR_SUCCESS
-                    {
-                        continue;
+                    } {
+                        ERROR_SUCCESS => {}
+                        ERROR_FILE_NOT_FOUND => continue,
+                        ERROR_ACCESS_DENIED => return Err(EvidenceError::PermissionDenied),
+                        _ => continue,
                     }
                     let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
                     names.push(String::from_utf16_lossy(&value[..end]));
                 }
             }
         }
-        names
+        Ok(names)
+    }
+
+    pub(super) fn wsl_registrations() -> Result<Vec<WslRegistration>, EvidenceError> {
+        let lxss = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Lxss");
+        let distribution_name = wide("DistributionName");
+        let version_name = wide("Version");
+        let mut raw = null_mut();
+        match unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                lxss.as_ptr(),
+                0,
+                KEY_READ | KEY_WOW64_64KEY,
+                &mut raw,
+            )
+        } {
+            ERROR_SUCCESS => {}
+            // WSL is not installed: no distributions, not an error.
+            ERROR_FILE_NOT_FOUND => return Ok(Vec::new()),
+            ERROR_ACCESS_DENIED => return Err(EvidenceError::PermissionDenied),
+            _ => return Err(EvidenceError::Unavailable),
+        }
+        let key = Key(raw);
+        let mut registrations = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut subkey = [0u16; 256];
+            let mut len = subkey.len() as u32;
+            match unsafe {
+                RegEnumKeyExW(
+                    key.0,
+                    index,
+                    subkey.as_mut_ptr(),
+                    &mut len,
+                    null(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                )
+            } {
+                ERROR_SUCCESS => {}
+                ERROR_NO_MORE_ITEMS => break,
+                ERROR_ACCESS_DENIED => return Err(EvidenceError::PermissionDenied),
+                _ => return Err(EvidenceError::Unavailable),
+            }
+            index += 1;
+
+            // Read both values independently: one unreadable value leaves the
+            // distribution undetermined, while a readable non-2 version means
+            // it is not a WSL2 distribution and is filtered out.
+            let name = read_registry_string(key.0, subkey.as_ptr(), distribution_name.as_ptr())
+                .and_then(|name| name.ok_or(EvidenceError::Unavailable));
+            let version = read_registry_dword(key.0, subkey.as_ptr(), version_name.as_ptr())
+                .and_then(|version| version.ok_or(EvidenceError::Unavailable));
+            if let Some(registration) = classify_wsl_registration(name, version) {
+                registrations.push(registration);
+            }
+        }
+        Ok(registrations)
+    }
+
+    fn read_registry_string(
+        key: HKEY,
+        subkey: *const u16,
+        name: *const u16,
+    ) -> Result<Option<String>, EvidenceError> {
+        let mut value = [0u16; 256];
+        let mut bytes = std::mem::size_of_val(&value) as u32;
+        match unsafe {
+            RegGetValueW(
+                key,
+                subkey,
+                name,
+                RRF_RT_REG_SZ | RRF_SUBKEY_WOW6464KEY,
+                null_mut(),
+                value.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        } {
+            ERROR_SUCCESS => {}
+            ERROR_FILE_NOT_FOUND => return Ok(None),
+            ERROR_ACCESS_DENIED => return Err(EvidenceError::PermissionDenied),
+            _ => return Err(EvidenceError::Unavailable),
+        }
+        let end = value.iter().position(|&c| c == 0).unwrap_or(value.len());
+        Ok(Some(String::from_utf16_lossy(&value[..end])))
+    }
+
+    fn read_registry_dword(
+        key: HKEY,
+        subkey: *const u16,
+        name: *const u16,
+    ) -> Result<Option<u32>, EvidenceError> {
+        let mut value: u32 = 0;
+        let mut bytes = std::mem::size_of_val(&value) as u32;
+        match unsafe {
+            RegGetValueW(
+                key,
+                subkey,
+                name,
+                RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY,
+                null_mut(),
+                (&mut value as *mut u32).cast(),
+                &mut bytes,
+            )
+        } {
+            ERROR_SUCCESS => Ok(Some(value)),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            ERROR_ACCESS_DENIED => Err(EvidenceError::PermissionDenied),
+            _ => Err(EvidenceError::Unavailable),
+        }
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -300,25 +1273,99 @@ mod windows_uninstall {
 mod tests {
     use super::*;
 
-    struct FixtureHost<'a>(&'a [&'a str]);
+    #[derive(Default)]
+    struct Fixture {
+        uninstall: Option<Result<Vec<String>, EvidenceError>>,
+        applications: Option<Result<Vec<String>, EvidenceError>>,
+        commands: Option<Result<Vec<String>, EvidenceError>>,
+        extensions: Option<Result<Vec<String>, EvidenceError>>,
+        wsl: Option<Result<Vec<WslDistribution>, EvidenceError>>,
+    }
 
-    impl InstallHost for FixtureHost<'_> {
-        fn uninstall_display_names(&self) -> Vec<String> {
-            self.0.iter().map(|&name| name.to_owned()).collect()
+    fn strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    impl Fixture {
+        fn apps(mut self, items: &[&str]) -> Self {
+            self.applications = Some(Ok(strings(items)));
+            self
+        }
+
+        fn commands(mut self, items: &[&str]) -> Self {
+            self.commands = Some(Ok(strings(items)));
+            self
+        }
+
+        fn extensions(mut self, items: &[&str]) -> Self {
+            self.extensions = Some(Ok(strings(items)));
+            self
+        }
+
+        fn uninstall(mut self, items: &[&str]) -> Self {
+            self.uninstall = Some(Ok(strings(items)));
+            self
+        }
+
+        fn wsl(mut self, distributions: Vec<WslDistribution>) -> Self {
+            self.wsl = Some(Ok(distributions));
+            self
+        }
+
+        fn fail_apps(mut self, error: EvidenceError) -> Self {
+            self.applications = Some(Err(error));
+            self
+        }
+
+        fn fail_commands(mut self, error: EvidenceError) -> Self {
+            self.commands = Some(Err(error));
+            self
+        }
+
+        fn fail_extensions(mut self, error: EvidenceError) -> Self {
+            self.extensions = Some(Err(error));
+            self
+        }
+
+        fn fail_wsl(mut self, error: EvidenceError) -> Self {
+            self.wsl = Some(Err(error));
+            self
+        }
+    }
+
+    impl InstallHost for Fixture {
+        fn uninstall_display_names(&self) -> Result<Vec<String>, EvidenceError> {
+            self.uninstall.clone().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn application_bundles(&self) -> Result<Vec<String>, EvidenceError> {
+            self.applications.clone().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn path_executables(&self) -> Result<Vec<String>, EvidenceError> {
+            self.commands.clone().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn extension_directories(&self) -> Result<Vec<String>, EvidenceError> {
+            self.extensions.clone().unwrap_or_else(|| Ok(Vec::new()))
+        }
+
+        fn wsl_distributions(&self) -> Result<Vec<WslDistribution>, EvidenceError> {
+            self.wsl.clone().unwrap_or_else(|| Ok(Vec::new()))
         }
     }
 
     #[test]
-    fn non_windows_reports_no_supported_evidence_without_host_lookup() {
-        struct NoLookup;
-        impl InstallHost for NoLookup {
-            fn uninstall_display_names(&self) -> Vec<String> {
-                panic!("no host lookup is supported on this platform")
+    fn non_windows_reports_no_supported_evidence_without_uninstall_lookup() {
+        struct NoUninstallLookup;
+        impl InstallHost for NoUninstallLookup {
+            fn uninstall_display_names(&self) -> Result<Vec<String>, EvidenceError> {
+                panic!("the uninstall registry is Windows-only")
             }
         }
 
         for platform in [Platform::MacOs, Platform::Linux] {
-            let report = status_with(platform, &NoLookup);
+            let report = status_with(platform, &NoUninstallLookup);
             let ids: Vec<&str> = report
                 .results
                 .iter()
@@ -327,7 +1374,8 @@ mod tests {
             assert_eq!(ids, CLIENTS.map(|client| client.id));
             assert_eq!(report.results.len(), 13);
             assert!(report.results.iter().all(|row| !row.installed));
-            assert!(!is_installed(platform, &NoLookup, "codex"));
+            assert!(report.error.is_none());
+            assert!(!is_installed(platform, &NoUninstallLookup, "codex"));
             assert_eq!(report.exit_code(), 0);
         }
     }
@@ -335,7 +1383,7 @@ mod tests {
     #[test]
     fn windows_uses_only_recognized_uninstall_labels_and_preserves_the_json_schema() {
         // These strings are fixture labels, not paths to resolve or inspect.
-        let host = FixtureHost(&[
+        let host = Fixture::default().uninstall(&[
             "cUrSoR (uSeR)",
             "Tencent CodeBuddy",
             "WorkBuddy Installer",
@@ -347,7 +1395,12 @@ mod tests {
         let report = status_with(Platform::Windows, &host);
         assert_eq!(report.exit_code(), 0);
         assert!(is_installed(Platform::Windows, &host, "cursor"));
+        assert!(is_installed(Platform::Windows, &host, "codebuddy"));
         assert!(!is_installed(Platform::Windows, &host, "codex"));
+        // Cline and Roo Code are VS Code extensions; a same-named uninstall
+        // label is not their extension evidence.
+        assert!(!is_installed(Platform::Windows, &host, "cline"));
+        assert!(!is_installed(Platform::Windows, &host, "roo-code"));
         let json = report.to_json().unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(value.as_object().unwrap().len(), 3);
@@ -368,6 +1421,462 @@ mod tests {
         assert!(!json.contains("Tencent CodeBuddy"));
         assert!(!json.contains("fixture.invalid"));
         assert!(!json.contains("C:Codex"));
+    }
+
+    #[test]
+    fn macos_application_bundles_detect_desktop_clients() {
+        let host = Fixture::default().apps(&[
+            "Claude.app",
+            "Cursor.app",
+            "Cherry Studio.app",
+            "CodeBuddy.app",
+            "WorkBuddy.app",
+        ]);
+        let report = status_with(Platform::MacOs, &host);
+        assert_eq!(report.exit_code(), 0);
+        assert!(report.error.is_none());
+        for client_id in [
+            "claude-desktop",
+            "cursor",
+            "cherry-studio",
+            "codebuddy",
+            "workbuddy",
+        ] {
+            assert!(
+                is_installed(Platform::MacOs, &host, client_id),
+                "{client_id}"
+            );
+        }
+        for client_id in ["claude-code", "codex", "opencode", "cline", "roo-code"] {
+            assert!(
+                !is_installed(Platform::MacOs, &host, client_id),
+                "{client_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_line_path_detects_cli_clients_with_or_without_windows_suffixes() {
+        let host = Fixture::default().commands(&[
+            "claude",
+            "Codex.CMD",
+            "opencode.exe",
+            "openclaw",
+            "hermes",
+            "kilo",
+            "cline.ps1",
+            "roo",
+            "not-a-client",
+        ]);
+        for client_id in [
+            "claude-code",
+            "codex",
+            "opencode",
+            "openclaw",
+            "hermes-agent",
+            "kilo-code",
+            "cline",
+            "roo-code",
+        ] {
+            assert!(
+                is_installed(Platform::MacOs, &host, client_id),
+                "{client_id}"
+            );
+        }
+        assert!(!is_installed(Platform::MacOs, &host, "cursor"));
+        // A suffix is stripped for matching, but the report never echoes it.
+        let json = status_with(Platform::MacOs, &host).to_json().unwrap();
+        assert!(!json.contains("Codex.CMD"));
+        assert!(!json.contains("opencode.exe"));
+    }
+
+    #[test]
+    fn cline_and_roo_code_extensions_match_id_and_version_only() {
+        let host = Fixture::default().extensions(&[
+            "saoudrizwan.claude-dev-3.2.1",
+            "rooveterinaryinc.roo-cline-3.0.0",
+            "kilocode.kilo-code-4.1.0",
+            // Missing version, near-miss publisher and extension name.
+            "saoudrizwan.claude-dev",
+            "saoudrizwan.claude-devx-1.0.0",
+            "someone.saoudrizwan.claude-dev-1.0.0",
+            "rooveterinaryinc.roo-cline-",
+        ]);
+        assert!(is_installed(Platform::MacOs, &host, "cline"));
+        assert!(is_installed(Platform::MacOs, &host, "roo-code"));
+        assert!(is_installed(Platform::MacOs, &host, "kilo-code"));
+        assert!(!is_installed(Platform::MacOs, &host, "cursor"));
+        assert_eq!(status_with(Platform::MacOs, &host).exit_code(), 0);
+    }
+
+    #[test]
+    fn platform_gating_never_uses_another_platforms_sources() {
+        let host = Fixture::default()
+            .apps(&["Cursor.app", "Claude.app"])
+            .uninstall(&["Cursor"])
+            .commands(&["codex"])
+            .extensions(&["saoudrizwan.claude-dev-1.0.0"]);
+
+        assert!(is_installed(Platform::MacOs, &host, "cursor"));
+        assert!(!is_installed(Platform::Linux, &host, "cursor"));
+        assert!(!is_installed(Platform::Linux, &host, "claude-desktop"));
+        assert!(is_installed(Platform::Linux, &host, "codex"));
+        assert!(is_installed(Platform::Linux, &host, "cline"));
+
+        let windows = Fixture::default().apps(&["Cursor.app"]);
+        assert!(!is_installed(Platform::Windows, &windows, "cursor"));
+    }
+
+    #[test]
+    fn permission_denied_is_reported_instead_of_claiming_not_found() {
+        let host = Fixture::default().fail_apps(EvidenceError::PermissionDenied);
+        let report = status_with(Platform::MacOs, &host);
+        assert_eq!(report.exit_code(), 1);
+        let error = report
+            .error
+            .as_ref()
+            .expect("detection is incomplete")
+            .clone();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("permission denied"), "{error:?}");
+
+        let json = report.to_json().unwrap();
+        for client_id in [
+            "claude-desktop",
+            "cursor",
+            "cherry-studio",
+            "codebuddy",
+            "workbuddy",
+        ] {
+            assert!(
+                !json.contains(&format!("\"client_id\":\"{client_id}\"")),
+                "undetermined client {client_id} must be omitted"
+            );
+        }
+        // Clients that do not depend on application bundles are still present.
+        assert!(json.contains("\"client_id\":\"claude-code\""));
+        assert!(json.contains("\"client_id\":\"codex\""));
+        assert!(!json.contains("fixture"));
+    }
+
+    #[test]
+    fn unavailable_is_distinct_from_permission_denied_and_names_its_source() {
+        let host = Fixture::default().fail_commands(EvidenceError::Unavailable);
+        let report = status_with(Platform::MacOs, &host);
+        let error = report
+            .error
+            .as_ref()
+            .expect("detection is incomplete")
+            .clone();
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(
+            error.message.contains("command locations on PATH"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("unavailable"));
+        let json = report.to_json().unwrap();
+        assert!(!json.contains("\"client_id\":\"codex\""));
+        assert!(json.contains("\"client_id\":\"cursor\""));
+
+        let both = Fixture::default()
+            .fail_apps(EvidenceError::PermissionDenied)
+            .fail_extensions(EvidenceError::Unavailable);
+        let report = status_with(Platform::MacOs, &both);
+        let error = report
+            .error
+            .as_ref()
+            .expect("detection is incomplete")
+            .clone();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("permission denied"));
+        assert!(error.message.contains("VS Code extension locations"));
+    }
+
+    #[test]
+    fn wsl_distributions_get_their_own_scopes_and_keep_native_rows() {
+        let host = Fixture::default().commands(&["claude", "codex"]).wsl(vec![
+            WslDistribution {
+                name: Some("Ubuntu-22.04".to_owned()),
+                evidence: Ok(WslEvidence {
+                    path_executables: strings(&["claude", "codex"]),
+                    extension_directories: strings(&["saoudrizwan.claude-dev-3.2.1"]),
+                }),
+            },
+            WslDistribution {
+                name: Some("Debian".to_owned()),
+                evidence: Ok(WslEvidence {
+                    path_executables: strings(&["claude"]),
+                    extension_directories: Vec::new(),
+                }),
+            },
+        ]);
+        let detection = detect(Platform::Windows, &host);
+        assert!(detection.issues.is_empty());
+        let native = detection
+            .rows
+            .iter()
+            .filter(|row| row.scope == SCOPE_NATIVE)
+            .count();
+        assert_eq!(native, 13);
+        let wsl_rows: Vec<&ClientInstall> = detection
+            .rows
+            .iter()
+            .filter(|row| row.scope != SCOPE_NATIVE)
+            .collect();
+        assert_eq!(wsl_rows.len(), 8 * 2);
+        assert!(
+            wsl_rows
+                .iter()
+                .all(|row| row.scope == "wsl:Ubuntu-22.04" || row.scope == "wsl:Debian")
+        );
+        let rows_for = |client_id: &str, scope: &str| {
+            detection
+                .rows
+                .iter()
+                .find(|row| row.client_id == client_id && row.scope == scope)
+                .unwrap_or_else(|| panic!("missing {client_id} in {scope}"))
+                .installed
+        };
+        // The same tool on the machine and in two distributions is three rows.
+        assert!(rows_for("claude-code", SCOPE_NATIVE));
+        assert!(rows_for("claude-code", "wsl:Ubuntu-22.04"));
+        assert!(rows_for("claude-code", "wsl:Debian"));
+        assert!(rows_for("codex", SCOPE_NATIVE));
+        assert!(rows_for("codex", "wsl:Ubuntu-22.04"));
+        assert!(!rows_for("codex", "wsl:Debian"));
+        assert!(rows_for("cline", "wsl:Ubuntu-22.04"));
+        assert!(!rows_for("cline", "wsl:Debian"));
+
+        let json = status_with(Platform::Windows, &host).to_json().unwrap();
+        assert!(json.contains("wsl:Ubuntu-22.04"));
+        assert!(!json.contains("wsl.localhost"));
+        assert!(!json.contains("\\\\wsl"));
+    }
+
+    #[test]
+    fn wsl_enumeration_failure_is_incomplete_not_absent() {
+        let host = Fixture::default().fail_wsl(EvidenceError::Unavailable);
+        let detection = detect(Platform::Windows, &host);
+        assert!(!detection.complete());
+        assert_eq!(detection.rows.len(), 13);
+        assert!(detection.rows.iter().all(|row| row.scope == SCOPE_NATIVE));
+        let report = status_with(Platform::Windows, &host);
+        let error = report
+            .error
+            .as_ref()
+            .expect("detection is incomplete")
+            .clone();
+        assert!(error.message.contains("WSL2 distributions"));
+    }
+
+    #[test]
+    fn one_unreadable_wsl_distribution_keeps_healthy_scopes_and_marks_the_failure() {
+        let host = Fixture::default().wsl(vec![
+            WslDistribution {
+                name: Some("Ubuntu-22.04".to_owned()),
+                evidence: Ok(WslEvidence {
+                    path_executables: strings(&["claude"]),
+                    extension_directories: Vec::new(),
+                }),
+            },
+            WslDistribution {
+                name: Some("Debian".to_owned()),
+                evidence: Err(EvidenceError::PermissionDenied),
+            },
+            WslDistribution {
+                name: None,
+                evidence: Err(EvidenceError::Unavailable),
+            },
+        ]);
+        let detection = detect(Platform::Windows, &host);
+        assert_eq!(
+            detection
+                .rows
+                .iter()
+                .filter(|row| row.scope == "wsl:Ubuntu-22.04")
+                .count(),
+            8
+        );
+        assert!(detection.rows.iter().all(|row| row.scope != "wsl:Debian"));
+        assert!(
+            detection
+                .rows
+                .iter()
+                .all(|row| { row.scope == SCOPE_NATIVE || row.scope == "wsl:Ubuntu-22.04" })
+        );
+        assert_eq!(detection.issues.len(), 2);
+        assert!(
+            detection
+                .issues
+                .iter()
+                .any(|issue| issue.code == ErrorCode::PermissionDenied
+                    && issue.message.contains("Debian"))
+        );
+        assert!(
+            detection
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("registered WSL2 distribution"))
+        );
+
+        let report = status_with(Platform::Windows, &host);
+        assert_eq!(report.exit_code(), 1);
+        let error = report.error.as_ref().expect("detection is incomplete");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("Debian"));
+        assert!(error.message.contains("permission denied"));
+        // Healthy native and Ubuntu rows survive in the v1 envelope.
+        let json = report.to_json().unwrap();
+        assert!(json.contains("\"client_id\":\"claude-desktop\""));
+        assert!(json.contains("wsl:Ubuntu-22.04"));
+        assert!(!json.contains("wsl:Debian"));
+    }
+
+    #[test]
+    fn only_registered_wsl2_versions_are_detected() {
+        assert_eq!(
+            classify_wsl_registration(Ok("Ubuntu".to_owned()), Ok(2)),
+            Some(WslRegistration::Wsl2("Ubuntu".to_owned()))
+        );
+        // A known non-WSL2 version is filtered, not undetermined.
+        assert_eq!(
+            classify_wsl_registration(Ok("Legacy".to_owned()), Ok(1)),
+            None
+        );
+        assert_eq!(
+            classify_wsl_registration(Ok("Future".to_owned()), Ok(3)),
+            None
+        );
+        // An unreadable or missing version leaves the distribution unknown.
+        assert_eq!(
+            classify_wsl_registration(Ok("Ubuntu".to_owned()), Err(EvidenceError::Unavailable)),
+            Some(WslRegistration::Undetermined {
+                name: Some("Ubuntu".to_owned()),
+                error: EvidenceError::Unavailable,
+            })
+        );
+        // An unreadable name for a WSL2 entry is unknown too.
+        assert_eq!(
+            classify_wsl_registration(Err(EvidenceError::PermissionDenied), Ok(2)),
+            Some(WslRegistration::Undetermined {
+                name: None,
+                error: EvidenceError::PermissionDenied,
+            })
+        );
+    }
+
+    #[test]
+    fn windows_uninstall_failure_keeps_healthy_path_and_extension_rows() {
+        let host = Fixture::default()
+            .commands(&["codex"])
+            .extensions(&["saoudrizwan.claude-dev-3.2.1"]);
+        // No uninstall source result means the fixture returns an empty list;
+        // simulate an unreadable registry by failing it explicitly.
+        let host = {
+            let mut host = host;
+            host.uninstall = Some(Err(EvidenceError::PermissionDenied));
+            host
+        };
+        let report = status_with(Platform::Windows, &host);
+        assert_eq!(report.exit_code(), 1);
+        let error = report.error.as_ref().expect("detection is incomplete");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(error.message.contains("Windows uninstall registry"));
+        assert!(error.message.contains("permission denied"));
+        // Uninstall-only clients are omitted; PATH/extension evidence stays.
+        assert!(!is_installed(Platform::Windows, &host, "cursor"));
+        assert!(is_installed(Platform::Windows, &host, "codex"));
+        assert!(is_installed(Platform::Windows, &host, "cline"));
+        let json = report.to_json().unwrap();
+        assert!(!json.contains("\"client_id\":\"cursor\""));
+        assert!(json.contains("\"client_id\":\"codex\""));
+    }
+
+    #[test]
+    fn detection_exposes_issues_and_completeness_for_the_window_layer() {
+        let complete = detect(Platform::MacOs, &Fixture::default());
+        assert!(complete.complete());
+        assert!(complete.issues.is_empty());
+        assert_eq!(complete.rows.len(), 13);
+
+        let incomplete = detect(
+            Platform::MacOs,
+            &Fixture::default().fail_extensions(EvidenceError::PermissionDenied),
+        );
+        assert!(!incomplete.complete());
+        assert_eq!(incomplete.issues.len(), 1);
+        assert_eq!(incomplete.issues[0].code, ErrorCode::PermissionDenied);
+        // Only the extension clients are omitted.
+        let ids: Vec<&str> = incomplete
+            .rows
+            .iter()
+            .map(|row| row.client_id.as_str())
+            .collect();
+        assert!(!ids.contains(&"cline"));
+        assert!(!ids.contains(&"roo-code"));
+        assert!(!ids.contains(&"kilo-code"));
+        assert!(ids.contains(&"claude-code"));
+    }
+
+    #[test]
+    fn readable_installed_evidence_wins_over_an_unreadable_secondary_source() {
+        // Cline is both a command and an extension: a readable command shim
+        // proves it is present, while the unreadable extension tree only
+        // leaves the extension-only clients undetermined.
+        let host = Fixture::default()
+            .commands(&["cline"])
+            .fail_extensions(EvidenceError::PermissionDenied);
+        let detection = detect(Platform::MacOs, &host);
+        assert!(!detection.complete());
+        let cline = detection
+            .rows
+            .iter()
+            .find(|row| row.client_id == "cline")
+            .expect("installed evidence keeps the row");
+        assert!(cline.installed);
+        assert!(!detection.rows.iter().any(|row| row.client_id == "roo-code"));
+    }
+
+    #[test]
+    fn distribution_names_that_could_escape_the_wsl_root_are_refused() {
+        for name in ["Ubuntu-22.04", "Debian", "Ubuntu 24.04 LTS"] {
+            assert!(valid_distribution_name(name), "{name}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "../outside",
+            r"..\outside",
+            r"\\server\share",
+            "C:",
+            "a/b",
+            "a\\b",
+            "nul\u{0}byte",
+            "tab\tcharacter",
+        ] {
+            assert!(!valid_distribution_name(name), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn native_wsl_registration_without_safe_filesystem_access_is_undetermined() {
+        assert_eq!(
+            undetermined_wsl_evidence(WslRegistration::Wsl2("Ubuntu".to_owned())),
+            WslDistribution {
+                name: Some("Ubuntu".to_owned()),
+                evidence: Err(EvidenceError::Unavailable),
+            },
+        );
+        assert_eq!(
+            undetermined_wsl_evidence(WslRegistration::Undetermined {
+                name: Some("Debian".to_owned()),
+                error: EvidenceError::PermissionDenied,
+            })
+            .evidence,
+            Err(EvidenceError::PermissionDenied),
+        );
     }
 
     #[test]

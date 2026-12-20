@@ -239,8 +239,8 @@ impl Copy {
                 "Get an API key; Alloto then configures the coding tools on this computer.",
             ),
             Screen::Clients => self.text(
-                "只显示已安装的客户端；未安装的收成一行，展开后可以看到完整名单。",
-                "Only installed clients are shown; uninstalled ones are collapsed into one row you can expand.",
+                "只显示检测到安装证据的客户端；其余收成一行，展开后可以看到完整名单。",
+                "Only clients with install evidence are shown; the rest collapse into one row you can expand.",
             ),
             Screen::Results => self.text(
                 "写入结果和每个客户端的下一步都在这里。",
@@ -455,8 +455,23 @@ impl Copy {
 
     pub fn clients_empty_guidance(self) -> &'static str {
         self.text(
-            "先安装一个受支持的客户端，再点“刷新”。安装检测会看应用目录、卸载注册表和 PATH，不只看配置文件。你也可以展开未安装列表查看支持范围。",
-            "Install a supported client, then choose Refresh. Detection checks app folders, the uninstall registry, and PATH, not only configuration files. You can also expand the uninstalled list to see what is supported.",
+            "这个版本只在 Windows 卸载注册表里查找安装证据；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看支持范围。",
+            "This build looks for install evidence only in the Windows uninstall registry; no evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see what is supported.",
+        )
+    }
+
+    /// Shown when this platform has no supported evidence source at all.
+    pub fn clients_no_detection_title(self) -> &'static str {
+        self.text(
+            "本机还没有可用的安装检测",
+            "Install detection is not available on this system",
+        )
+    }
+
+    pub fn clients_no_detection_guidance(self) -> &'static str {
+        self.text(
+            "这个版本只在 Windows 卸载注册表里查找安装证据，所以在这台系统上不会做安装检测；下面的列表不代表客户端没有安装。",
+            "This build reads install evidence only from the Windows uninstall registry, so it does no install detection on this system. The list below does not mean those clients are missing.",
         )
     }
 
@@ -465,31 +480,36 @@ impl Copy {
     }
 
     pub fn uninstalled_heading(self) -> &'static str {
-        self.text("未安装", "Not installed")
+        self.text("没有安装证据", "No install evidence")
     }
 
     pub fn uninstalled_summary(self, count: usize) -> String {
         match self.language {
-            Language::Chinese => format!("另有 {count} 个未安装"),
-            Language::English => format!("{count} more not installed"),
+            Language::Chinese => format!("另有 {count} 个没有安装证据"),
+            Language::English => format!("{count} more without install evidence"),
         }
     }
 
     pub fn uninstalled_disclosure(self, count: usize) -> String {
         match self.language {
             Language::Chinese => format!(
-                "默认只显示已安装的客户端。这里还有 {count} 个未安装；安装后点“刷新”重新检测。"
+                "默认只显示检测到安装证据的客户端。这里还有 {count} 个没有安装证据；安装后点“刷新”重新检测。"
             ),
             Language::English => format!(
-                "Only installed clients are shown by default. {count} more are not installed; install one and choose Refresh to detect it."
+                "Only clients with install evidence are shown by default. {count} more have no evidence; install one and choose Refresh to detect it."
             ),
         }
     }
 
+    /// Short label for one row without supported install evidence.
+    pub fn no_install_evidence(self) -> &'static str {
+        self.text("未检测到安装证据", "No install evidence")
+    }
+
     pub fn not_installed_note(self) -> &'static str {
         self.text(
-            "未检测到安装。配置文件可能还没生成，所以不能只看配置文件判断。",
-            "Not installed. A configuration file may not exist yet, so detection cannot rely on configuration files alone.",
+            "未检测到安装证据。这不代表没有安装；当前版本只在 Windows 卸载注册表里查找。",
+            "No install evidence. This does not mean it is not installed; this build reads only the Windows uninstall registry.",
         )
     }
 
@@ -539,15 +559,76 @@ impl Copy {
         )
     }
 
-    pub fn results_summary(self, configured: usize, failed: usize, manual: usize) -> String {
+    pub fn results_summary(self, stats: &super::contract::ReportStats) -> String {
+        let mut counts = Vec::new();
         match self.language {
             Language::Chinese => {
-                format!("完成 {configured} 项，失败 {failed} 项，需手动 {manual} 项")
+                counts.push(format!("完成 {} 项", stats.configured));
+                counts.push(format!("失败 {} 项", stats.failed));
+                counts.push(format!("需手动 {} 项", stats.manual));
+                counts.push(format!("待确认 {} 项", stats.awaiting));
+                if stats.undone > 0 {
+                    counts.push(format!("已撤销 {} 项", stats.undone));
+                }
+                if stats.skipped > 0 {
+                    counts.push(format!("已跳过 {} 项", stats.skipped));
+                }
+                format!("共 {} 项目标：{}", stats.total(), counts.join("，"))
             }
             Language::English => {
-                format!("{configured} completed, {failed} failed, {manual} need manual steps")
+                counts.push(format!("{} completed", stats.configured));
+                counts.push(format!("{} failed", stats.failed));
+                counts.push(format!("{} need manual steps", stats.manual));
+                counts.push(format!("{} awaiting confirmation", stats.awaiting));
+                if stats.undone > 0 {
+                    counts.push(format!("{} undone", stats.undone));
+                }
+                if stats.skipped > 0 {
+                    counts.push(format!("{} skipped", stats.skipped));
+                }
+                format!("{} targets: {}", stats.total(), counts.join(", "))
             }
         }
+    }
+
+    /// Shown when this build cannot accept or validate a key yet.
+    pub fn key_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通 Key 输入和验证，不会真的联网。先到“客户端”页查看本机安装检测结果。",
+            "This build does not accept or validate a key yet and makes no network request. Use the client list to see what this computer actually reports.",
+        )
+    }
+
+    /// Shown when this build cannot write client configuration yet.
+    pub fn configure_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通配置写入，选中项不会改动任何文件。",
+            "This build does not write client configuration yet; the selection changes nothing on disk.",
+        )
+    }
+
+    /// Shown when this build cannot restore a backup yet.
+    pub fn undo_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通撤销，备份不会被恢复。",
+            "This build cannot undo a write yet; no backup is restored.",
+        )
+    }
+
+    /// Shown when this build cannot sync the model catalog yet.
+    pub fn sync_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通模型同步，不会更新同步时间。",
+            "This build does not sync the model list yet, so no sync time is recorded.",
+        )
+    }
+
+    /// Shown when this build cannot check for a newer release yet.
+    pub fn update_unavailable_guidance(self) -> &'static str {
+        self.text(
+            "这个版本还没有接通更新检查，不会显示已是最新版。",
+            "This build does not check for updates yet, so it never claims to be current.",
+        )
     }
 
     pub fn result_status(self, status: super::contract::OutcomeStatus) -> &'static str {
@@ -616,6 +697,14 @@ impl Copy {
         self.text(
             "已恢复写入前的备份。若客户端正在运行，重启后再确认。",
             "The pre-write backup was restored. Restart the client if it is running, then verify.",
+        )
+    }
+
+    /// The adapter did not report the requested target as undone.
+    pub fn undo_nothing_changed(self) -> &'static str {
+        self.text(
+            "没有可撤销的改动；状态未变。",
+            "There was nothing to undo; nothing changed.",
         )
     }
 
