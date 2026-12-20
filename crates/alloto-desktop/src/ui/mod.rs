@@ -1,8 +1,10 @@
 //! Five-screen GPUI desktop UI.
 //!
-//! The ordinary `alloto-desktop` launch opens this view through `main.rs`; the
-//! probe path keeps the D0 scaffold window for CI. The screens still read the
-//! fake core in `mock.rs` until the D1 adapter replaces it.
+//! The ordinary `alloto-desktop` launch opens this view through `main.rs` with
+//! the honest core in `ordinary.rs`: real install evidence and every unwired
+//! action disabled. The probe path keeps the D0 scaffold window for CI. Fake
+//! data lives only in `mock.rs`, which is used by the explicitly marked preview
+//! example and the tests.
 //!
 //! Nothing in this module persists an API key, opens the OS keychain, performs
 //! network I/O, writes a user configuration, or starts a client application.
@@ -17,14 +19,16 @@ pub mod contract;
 pub mod copy;
 pub mod mock;
 pub mod model;
+pub mod ordinary;
 pub mod theme;
 
 #[allow(unused_imports)]
 pub use app::AllotoApp;
 #[allow(unused_imports)]
 pub use contract::{
-    ApiKey, Backup, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi, ErrorCode, Issue,
-    Model, NetworkState, OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome,
+    ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
+    ErrorCode, Issue, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection,
+    Target, TargetOutcome,
 };
 #[allow(unused_imports)]
 pub use copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
@@ -32,3 +36,5 @@ pub use copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
 pub use mock::{DEMO_TOKEN, FakeCore, Scenario};
 #[allow(unused_imports)]
 pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
+#[allow(unused_imports)]
+pub use ordinary::{OrdinaryCore, ordinary_session};

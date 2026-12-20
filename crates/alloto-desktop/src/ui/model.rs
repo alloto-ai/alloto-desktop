@@ -7,7 +7,8 @@
 use std::collections::BTreeSet;
 
 use super::contract::{
-    ApiKey, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope, Selection, Target,
+    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, Report, Scope,
+    Selection, Target,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 
@@ -147,6 +148,12 @@ impl UiSession {
         Copy::new(self.state.language)
     }
 
+    /// What the current core can actually do. The view disables every action
+    /// this does not allow and says why.
+    pub fn capabilities(&self) -> Capabilities {
+        self.core.capabilities()
+    }
+
     pub fn set_screen(&mut self, screen: Screen) {
         self.state.screen = screen;
         self.state.notice = None;
@@ -178,6 +185,11 @@ impl UiSession {
     }
 
     pub fn use_demo_token(&mut self) -> Result<(), Issue> {
+        if !self.capabilities().demo_token {
+            // The ordinary launch never takes this path. Returning an error
+            // keeps a future wiring mistake from producing a demo success.
+            return Err(Issue::new(super::contract::ErrorCode::UnsupportedReplace));
+        }
         if self.key.is_some() && self.state.catalog.is_some() {
             self.state.key_state = KeyState::Valid;
             self.state.screen = Screen::Clients;
@@ -247,7 +259,6 @@ impl UiSession {
                 self.state.key_state = KeyState::Valid;
                 self.state.key_input.clear();
                 self.key = Some(candidate);
-                self.state.settings.last_sync = Some("2026-12-19 10:20".to_owned());
                 self.init_selection_from_status();
                 self.state.screen = Screen::Clients;
                 self.state.notice = None;
@@ -375,6 +386,10 @@ impl UiSession {
     }
 
     pub fn configure(&mut self) -> Option<&Report> {
+        if !self.capabilities().configure {
+            self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
+            return None;
+        }
         let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return None;
@@ -385,7 +400,9 @@ impl UiSession {
             return None;
         }
 
-        let report = self.core.configure(key, catalog, &targets);
+        let mut report = self.core.configure(key, catalog, &targets);
+        // One row per client + scope keeps the summary and the detail equal.
+        report.dedupe_outcomes();
         self.state.results = Some(report);
         self.state.screen = Screen::Results;
         self.state.notice = None;
@@ -399,17 +416,24 @@ impl UiSession {
     }
 
     pub fn retry_target(&mut self, target: Target) {
+        if !self.capabilities().configure {
+            self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
+            return;
+        }
         let (Some(key), Some(catalog)) = (self.key.as_ref(), self.state.catalog.as_ref()) else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return;
         };
-        let report = self.core.configure(key, catalog, &[target]);
+        let mut report = self.core.configure(key, catalog, &[target]);
+        report.dedupe_outcomes();
+        let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
-        self.state.notice = None;
+        // A request-level failure keeps every existing row and is shown once.
+        self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
     }
 
     pub fn back_to_results(&mut self) {
@@ -423,25 +447,58 @@ impl UiSession {
     }
 
     pub fn undo_target(&mut self, target: Target) {
-        let report = self.core.undo(Selection::new([target]));
-        if let Some(results) = self.state.results.as_mut() {
-            results.replace_outcomes(report);
-        } else {
-            self.state.results = Some(report);
+        if !self.capabilities().undo {
+            self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
+            return;
         }
-        self.state.notice = Some(self.copy().undo_next_step().to_owned());
+        let report = self.core.undo(Selection::new([target.clone()]));
+        let issue = report.issue.clone();
+        let undone = report
+            .outcome_for(&target)
+            .filter(|outcome| outcome.status == super::contract::OutcomeStatus::Undone)
+            .cloned();
+        let changed = undone.is_some();
+        if let Some(results) = self.state.results.as_mut() {
+            // A single undo changes only the target the adapter explicitly
+            // reported as undone; every other row keeps its status.
+            if let Some(outcome) = undone {
+                let mut replacement = report;
+                replacement.outcomes = vec![outcome];
+                results.replace_outcomes(replacement);
+            }
+        } else if let Some(outcome) = undone {
+            let mut replacement = report;
+            replacement.outcomes = vec![outcome];
+            self.state.results = Some(replacement);
+        }
+        // A request-level failure changes no row and is shown once. A success
+        // is claimed only when the adapter explicitly reported this target as
+        // undone.
+        self.state.notice = match issue {
+            Some(issue) => Some(self.copy().error(&issue).combined()),
+            None if changed => Some(self.copy().undo_next_step().to_owned()),
+            None => Some(self.copy().undo_nothing_changed().to_owned()),
+        };
     }
 
     pub fn undo_all(&mut self) {
+        if !self.capabilities().undo {
+            self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
+            return;
+        }
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
+        let issue = report.issue.clone();
         if let Some(results) = self.state.results.as_mut() {
             results.replace_outcomes(report);
         } else {
             self.state.results = Some(report);
         }
-        self.state.notice = Some(self.copy().undo_note().to_owned());
+        self.state.notice = match issue {
+            Some(issue) => Some(self.copy().error(&issue).combined()),
+            None => Some(self.copy().undo_note().to_owned()),
+        };
     }
 
     pub fn refresh_status(&mut self) {
@@ -479,14 +536,37 @@ impl UiSession {
     }
 
     pub fn check_for_updates(&mut self) {
+        if !self.capabilities().check_updates {
+            self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
+            return;
+        }
         self.state.settings.update = UpdateState::Checking;
-        self.state.settings.update = UpdateState::UpToDate;
-        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::UpToDate));
+        self.state.settings.update = match self.core.check_update() {
+            Ok(None) => UpdateState::UpToDate,
+            Ok(Some(version)) => UpdateState::Available(version),
+            Err(issue) => UpdateState::Failed(issue),
+        };
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
     }
 
     pub fn sync_models_now(&mut self) {
-        self.state.settings.last_sync = Some("2026-12-19 10:20".to_owned());
-        self.state.settings.notice = Some(self.copy().settings_sync_last(Some("2026-12-19 10:20")));
+        if !self.capabilities().sync_models {
+            self.state.settings.notice = Some(self.copy().sync_unavailable_guidance().to_owned());
+            return;
+        }
+        match self.core.sync_models() {
+            Ok(last_sync) => {
+                self.state.settings.last_sync = last_sync;
+                self.state.settings.notice = Some(
+                    self.copy()
+                        .settings_sync_last(self.state.settings.last_sync.as_deref()),
+                );
+            }
+            Err(_) => {
+                self.state.settings.notice =
+                    Some(self.copy().sync_unavailable_guidance().to_owned());
+            }
+        }
     }
 
     pub fn toggle_sync_new_models(&mut self) {
@@ -540,11 +620,14 @@ impl UiSession {
     /// copy methods; tests use this snapshot to assert guidance is present.
     pub fn text_snapshot(&self) -> Vec<String> {
         let copy = self.copy();
+        let capabilities = self.capabilities();
         let mut lines = vec![
             format!("Alloto — {}", copy.screen_title(self.state.screen)),
             copy.screen_subtitle(self.state.screen).to_owned(),
-            copy.trial_badge().to_owned(),
         ];
+        if self.state.simulated {
+            lines.push(copy.demo_data_badge().to_owned());
+        }
         if self.state.screen != Screen::Results {
             lines.extend(self.visible_warnings());
         }
@@ -555,10 +638,14 @@ impl UiSession {
         match self.state.screen {
             Screen::Key => {
                 lines.push(copy.key_heading().to_owned());
-                lines.push(copy.key_guidance().to_owned());
+                if capabilities.demo_token {
+                    lines.push(copy.key_guidance().to_owned());
+                    lines.push(copy.key_validation_note().to_owned());
+                } else {
+                    lines.push(copy.key_unavailable_guidance().to_owned());
+                }
                 lines.push(copy.key_storage_note().to_owned());
-                lines.push(copy.key_validation_note().to_owned());
-                if self.key.is_none() {
+                if self.key.is_none() && capabilities.demo_token {
                     lines.push(copy.no_key_guidance().to_owned());
                 }
                 if matches!(self.state.key_state, KeyState::Validating) {
@@ -572,8 +659,15 @@ impl UiSession {
             }
             Screen::Clients => {
                 if self.installed_clients().is_empty() {
-                    lines.push(copy.clients_empty_title().to_owned());
-                    lines.push(copy.clients_empty_guidance().to_owned());
+                    if self.state.status.install_detection
+                        == super::contract::InstallDetection::Unsupported
+                    {
+                        lines.push(copy.clients_no_detection_title().to_owned());
+                        lines.push(copy.clients_no_detection_guidance().to_owned());
+                    } else {
+                        lines.push(copy.clients_empty_title().to_owned());
+                        lines.push(copy.clients_empty_guidance().to_owned());
+                    }
                 } else {
                     lines.push(copy.installed_heading().to_owned());
                     for status in self.installed_clients() {
@@ -589,7 +683,7 @@ impl UiSession {
                         lines.push(format!(
                             "{} — {}",
                             copy.client_name(status.client),
-                            copy.not_installed_note()
+                            copy.no_install_evidence()
                         ));
                     }
                 }
@@ -600,8 +694,11 @@ impl UiSession {
                 if self.selected_target_count() == 0 {
                     lines.push(copy.no_selection_guidance().to_owned());
                 }
-                if self.state.key_state != KeyState::Valid {
+                if self.state.key_state != KeyState::Valid && capabilities.demo_token {
                     lines.push(copy.no_key_guidance().to_owned());
+                }
+                if !capabilities.configure {
+                    lines.push(copy.configure_unavailable_guidance().to_owned());
                 }
             }
             Screen::Results => {
@@ -611,11 +708,7 @@ impl UiSession {
                         lines.push(error.title);
                         lines.push(error.guidance);
                     }
-                    lines.push(copy.results_summary(
-                        report.configured_count(),
-                        report.failed_count(),
-                        report.manual_count(),
-                    ));
+                    lines.push(copy.results_summary(&report.stats()));
                     for outcome in &report.outcomes {
                         lines.push(format!(
                             "{} — {}",
@@ -631,7 +724,9 @@ impl UiSession {
                 } else {
                     lines.push(copy.results_empty_title().to_owned());
                     lines.push(copy.results_empty_guidance().to_owned());
-                    if self.key.is_none() {
+                    if !capabilities.configure {
+                        lines.push(copy.configure_unavailable_guidance().to_owned());
+                    } else if self.key.is_none() {
                         lines.push(copy.no_key_guidance().to_owned());
                     }
                 }
@@ -639,7 +734,11 @@ impl UiSession {
             Screen::Steps => {
                 lines.push(copy.steps_intro().to_owned());
                 if self.key.is_none() {
-                    lines.push(copy.steps_no_key().to_owned());
+                    lines.push(if capabilities.demo_token {
+                        copy.steps_no_key().to_owned()
+                    } else {
+                        copy.key_unavailable_guidance().to_owned()
+                    });
                 } else {
                     lines.push(format!(
                         "{}: {}",
@@ -666,10 +765,18 @@ impl UiSession {
                     copy.settings_key_missing().to_owned()
                 });
                 lines.push(copy.settings_sync_heading().to_owned());
-                lines.push(copy.settings_sync_note().to_owned());
+                lines.push(if capabilities.sync_models {
+                    copy.settings_sync_note().to_owned()
+                } else {
+                    copy.sync_unavailable_guidance().to_owned()
+                });
                 lines.push(copy.settings_sync_last(self.state.settings.last_sync.as_deref()));
                 lines.push(copy.settings_update_heading().to_owned());
-                lines.push(copy.settings_update_note().to_owned());
+                lines.push(if capabilities.check_updates {
+                    copy.settings_update_note().to_owned()
+                } else {
+                    copy.update_unavailable_guidance().to_owned()
+                });
                 lines.push(copy.update_state(&self.state.settings.update));
                 lines.push(copy.settings_backup_heading().to_owned());
                 if self.state.status.backups.is_empty() {
