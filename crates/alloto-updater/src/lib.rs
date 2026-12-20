@@ -110,8 +110,8 @@ pub use transport::{
     AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, DownloadError, HttpRequest,
     HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES,
     TransportConfig, TransportFailure, TransportSetupError, check_and_download_update,
-    check_and_download_update_persisted, download_catalog_bytes, fetch_verified_artifact,
-    fetch_verified_catalog,
+    check_and_download_update_persisted, check_update_persisted, download_catalog_bytes,
+    fetch_verified_artifact, fetch_verified_catalog,
 };
 pub use trust::{
     PRODUCTION_UPDATE_PUBLIC_KEY, UnavailableReason, UpdateAvailability, trusted_update_key,
