@@ -332,6 +332,25 @@ pub(crate) fn validate_value(bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Validate exactly one complete JSON array without decoding its strings.
+///
+/// A receipt recorded by this slice only ever writes the owned member's array
+/// value. Rejecting null, objects, scalars, and trailing bytes keeps a corrupt
+/// or foreign receipt from authorizing a restore.
+pub(crate) fn validate_array(bytes: &[u8]) -> Result<(), Error> {
+    let mut parser = Parser::new(bytes)?;
+    parser.skip_space();
+    if parser.peek() != Some(b'[') {
+        return Err(Error::new(ErrorCode::InferenceModelsNotArray));
+    }
+    parser.scan_value(1)?;
+    parser.skip_space();
+    if parser.position() != bytes.len() {
+        return Err(Error::new(ErrorCode::InvalidJson));
+    }
+    Ok(())
+}
+
 struct Parser<'a> {
     bytes: &'a [u8],
     position: usize,
@@ -726,5 +745,22 @@ mod tests {
             error_code(replace(b"{}", br#"["a"] trailing"#)),
             ErrorCode::InvalidJson
         );
+    }
+
+    #[test]
+    fn validate_array_requires_one_complete_array() {
+        assert!(validate_array(br#"[]"#).is_ok());
+        assert!(validate_array(br#"[ "a", {"b": true} ]"#).is_ok());
+        for bad in [
+            br#"null"#.as_slice(),
+            br#"{}"#,
+            br#""a""#,
+            br#"1"#,
+            br#"[1] trailing"#,
+            br#"[1"#,
+            b"",
+        ] {
+            assert!(validate_array(bad).is_err(), "accepted {bad:?}");
+        }
     }
 }

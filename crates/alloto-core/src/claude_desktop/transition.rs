@@ -408,7 +408,9 @@ fn restore_app_owned<S: TransactionStore + ?Sized>(
 /// binding-mismatched, incomplete, cyclic, or overlong chain, or an invalid
 /// root snapshot. Value equality alone is never accepted; every link must be
 /// the exact persisted receipt, in binding, with the predecessor's written
-/// bytes equal to this receipt's previous bytes.
+/// bytes equal to this receipt's previous bytes. Every receipt's written value
+/// and every present previous value must also be a complete JSON array, the
+/// only shape this slice can record.
 fn original_snapshot<S: TransactionStore + ?Sized>(
     store: &mut S,
     live: &Receipt,
@@ -431,6 +433,16 @@ fn original_snapshot<S: TransactionStore + ?Sized>(
             Some(persisted) if persisted == current => {}
             _ => return Ok(None),
         }
+        if json::validate_array(&current.written).is_err() {
+            return Ok(None);
+        }
+        if current.previous.present {
+            if json::validate_array(&current.previous.bytes).is_err() {
+                return Ok(None);
+            }
+        } else if !current.previous.bytes.is_empty() {
+            return Ok(None);
+        }
         match current.predecessor {
             Some(previous_id) => {
                 // A receipt with a predecessor wrote after a present field.
@@ -448,16 +460,7 @@ fn original_snapshot<S: TransactionStore + ?Sized>(
                 }
                 current = previous;
             }
-            None => {
-                if current.previous.present {
-                    if json::validate_value(&current.previous.bytes).is_err() {
-                        return Ok(None);
-                    }
-                } else if !current.previous.bytes.is_empty() {
-                    return Ok(None);
-                }
-                return Ok(Some(current.previous));
-            }
+            None => return Ok(Some(current.previous)),
         }
     }
 }
@@ -1620,6 +1623,64 @@ mod tests {
         let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
         assert_no_change(&outcome);
         assert_eq!(store.cas_calls, 0);
+    }
+
+    #[test]
+    fn a_non_array_root_snapshot_is_not_provenance() {
+        let written = written(&["claude-a"]);
+        let receipt = Receipt {
+            id: TransactionId(201),
+            predecessor: None,
+            binding: binding(),
+            previous: FieldSnapshot::present(br#"{"user":true}"#.to_vec()),
+            written: written.clone(),
+        };
+        let profile = format!(
+            "{{\"inferenceModels\":{}}}",
+            String::from_utf8(written).unwrap()
+        );
+        let mut store = MemoryStore::new(profile.as_bytes());
+        store.backups = vec![receipt];
+        store.target.undo = UndoState::committed(TransactionId(201), Some(TransactionId(201)));
+
+        let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
+        assert_no_change(&outcome);
+        assert_eq!(store.stage_calls, 0);
+        assert_eq!(store.cas_calls, 0);
+        assert!(store.target.bytes == profile.as_bytes());
+    }
+
+    #[test]
+    fn a_non_array_intermediate_written_value_is_not_provenance() {
+        let first_written = br#"{"not":"array"}"#.to_vec();
+        let live_written = written(&["claude-a"]);
+        let first = Receipt {
+            id: TransactionId(202),
+            predecessor: None,
+            binding: binding(),
+            previous: FieldSnapshot::absent(),
+            written: first_written.clone(),
+        };
+        let live = Receipt {
+            id: TransactionId(203),
+            predecessor: Some(TransactionId(202)),
+            binding: binding(),
+            previous: FieldSnapshot::present(first_written),
+            written: live_written.clone(),
+        };
+        let profile = format!(
+            "{{\"inferenceModels\":{}}}",
+            String::from_utf8(live_written).unwrap()
+        );
+        let mut store = MemoryStore::new(profile.as_bytes());
+        store.backups = vec![first, live];
+        store.target.undo = UndoState::committed(TransactionId(203), Some(TransactionId(203)));
+
+        let outcome = apply(&lease(), &mut store, &plain_catalog(&["gpt-5"])).unwrap();
+        assert_no_change(&outcome);
+        assert_eq!(store.stage_calls, 0);
+        assert_eq!(store.cas_calls, 0);
+        assert!(store.target.bytes == profile.as_bytes());
     }
 
     #[test]
