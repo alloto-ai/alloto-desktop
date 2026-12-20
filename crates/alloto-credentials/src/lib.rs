@@ -15,24 +15,25 @@
 //! or writes user/client configuration.
 //!
 //! On macOS the user-domain default file keychain is resolved once during
-//! [`CredentialStore::native`], and its path is recorded. Queries pass that
-//! exact `SecKeychain` via `kSecMatchSearchList` and creation passes it via
-//! `kSecUseKeychain`; they do not use the default keychain search list or the
-//! Data Protection keychain. A missing keychain fails closed.
+//! [`CredentialStore::native`], and its path is recorded. Queries and
+//! creation pass that exact `SecKeychain`; they do not use the default
+//! keychain search list or the Data Protection keychain. A missing keychain
+//! fails closed.
 //!
 //! The macOS item is created with the default Keychain access object, which
 //! trusts the current application. The same build can read and replace the
 //! key, but a different build is denied or requires reauthorization. This
 //! crate does not create an "allow any application" ACL and does not claim a
 //! seamless cross-build upgrade: after an app update the user may need to
-//! authorize the item again or re-enter the key. A failed replace leaves the
-//! previous value unchanged.
+//! authorize the item again or re-enter the key. A failed replace never
+//! deletes the previous item.
 //!
-//! Before every macOS create, the recorded keychain path is compared with the
-//! current user default and the keychain file is confirmed present. A mismatch
-//! or missing file fails closed without writing. If a create still cannot be
-//! confirmed in the pinned keychain, the fixed item is removed from the current
-//! default before the error is returned. There is no plaintext fallback.
+//! Before a macOS save, the current user default must match the pinned
+//! keychain and its file must still exist. First save creates a non-secret
+//! placeholder; only the exact item verified to belong to the pinned
+//! keychain receives the key. If ownership cannot be confirmed, the backend
+//! returns an error without looking for or deleting a rollback target.
+//! There is no plaintext fallback.
 //!
 //! Windows Credential Manager generic credentials are scoped to the logged-in
 //! user, not to an application. Until Alloto has a packaged/signed app identity
@@ -73,10 +74,8 @@
 //! errors, environment variables, or files.
 
 #![warn(missing_docs)]
-// The only native calls outside the safe wrapper crates are the Windows
-// Credential Manager bindings and the macOS keychain-path query used to detect
-// a changed default store. Both live in modules that opt in explicitly with
-// `#![allow(unsafe_code)]`; the rest of the crate stays safe.
+// Native calls outside the safe wrapper crates live in platform modules
+// that opt in explicitly with `#![allow(unsafe_code)]`.
 #![deny(unsafe_code)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -149,10 +148,9 @@ impl CredentialStore {
     ///
     /// If the operating system cannot create or update the item, the call
     /// returns a typed error and never writes a file, an environment variable,
-    /// or another store. A successful create is confirmed against the same
-    /// pinned keychain; an unconfirmed create removes the fixed item from the
-    /// current default before returning the error. A failed replace leaves the
-    /// previous value unchanged.
+    /// or another store. An unconfirmed create may leave a non-secret
+    /// placeholder, but never triggers a delete or writes the API key to an
+    /// unverified item. A failed replace does not delete the previous item.
     ///
     /// This does not validate the key against a server and does not write any
     /// user or client configuration.

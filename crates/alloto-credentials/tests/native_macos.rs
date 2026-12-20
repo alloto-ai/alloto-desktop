@@ -232,31 +232,32 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert!(matches!(store.read(), Ok(ReadOutcome::Missing)));
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Missing);
 
-    // A changed default must not redirect the write. The pinned store may
-    // still write to its selected keychain, or fail closed if it notices the
-    // change; either way the other keychain must stay untouched.
+    // A changed default is refused before either keychain is written.
     let other_path = fixture.create_other_keychain();
     fixture.set_default(&other_path);
-    let result = store.store(&first);
-    let other_present = item_exists_in_keychain(&other_path);
-    let pinned_present = store.status().expect("status") == CredentialStatus::Present;
+    assert_eq!(store.store(&first), Err(CredentialError::Unavailable));
     assert!(
-        !other_present,
+        !item_exists_in_keychain(&other_path),
         "a create must not fall back to the other keychain"
     );
-    match result {
-        Ok(()) => assert!(
-            pinned_present,
-            "a successful create must be in the pinned keychain"
-        ),
-        Err(CredentialError::Unavailable | CredentialError::WriteNotConfirmed) => assert!(
-            !pinned_present,
-            "a failed create must not leave the key in the pinned keychain"
-        ),
-        Err(error) => panic!("unexpected create error: {error:?}"),
-    }
+    assert_eq!(store.status().expect("status"), CredentialStatus::Missing);
+
+    // A separately opened store can use the alternate keychain deliberately.
+    // Its existing synthetic item must survive a rejected save by the
+    // original store, even though the alternate is now the default.
+    let other_store = CredentialStore::native().expect("open the alternate keychain");
+    other_store
+        .store(&second)
+        .expect("seed the alternate keychain");
+    assert_eq!(store.store(&third), Err(CredentialError::Unavailable));
+    assert_eq!(
+        store.remove().expect("remove pinned"),
+        RemoveOutcome::Missing
+    );
+    assert_found(other_store.read().expect("read alternate item"), SECOND_KEY);
+    drop(other_store);
+
     fixture.set_default(fixture.path());
-    let _ = store.remove();
     run_security(&["delete-keychain", &other_path.to_string_lossy()]);
     assert_eq!(store.status().expect("status"), CredentialStatus::Missing);
 
@@ -290,8 +291,8 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     assert!(!format!("{denied:?}").contains(SECOND_KEY));
     assert!(!denied.to_string().contains(SECOND_KEY));
 
-    // A failed replace keeps the previous value. The add reports a duplicate
-    // and the update is refused while locked.
+    // A failed replace keeps the previous value when the write is refused
+    // while locked.
     let write_error = store.store(&third).expect_err("locked replace must fail");
     assert!(
         matches!(

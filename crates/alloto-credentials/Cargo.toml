@@ -3,7 +3,7 @@ name = "alloto-credentials"
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
-description = "Alloto-only macOS Keychain and Windows Credential Manager storage for the Alloto API key"
+description = "Alloto API key storage in macOS Keychain; Windows persistent storage is disabled"
 
 # D1 is merged, so this crate is a normal workspace member instead of the
 # earlier standalone D2 trial workspace. Keeping one lockfile makes the normal

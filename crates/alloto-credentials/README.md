@@ -16,13 +16,13 @@ validation.
     `ai.alloto.desktop/api-key` remains defined for a future app-bound
     implementation, but persistent storage is disabled by default.
 - `CredentialStore::native()` pins the macOS file keychain once and records its
-  path. All queries use that exact `SecKeychain` via `kSecMatchSearchList`,
-  never the default search list. Resolution failure fails closed.
+  path. All queries use that exact `SecKeychain`, never the default search
+  list. Resolution failure fails closed.
 - A small synchronous API: `read`, `store`, `remove`, and `status` on
   `CredentialStore`.
 - **macOS first save works.** `store` creates the fixed item on the first call
-  and replaces it on later calls. Creation passes the pinned keychain via
-  `kSecUseKeychain` and uses the **default Keychain access object**, which
+  and replaces it on later calls. Creation passes the explicit pinned
+  keychain reference and uses the **default Keychain access object**, which
   trusts the current application. There is no "allow any application" ACL.
 - Typed, secret-free outcomes: `ReadOutcome::{Found, Missing}`,
   `RemoveOutcome::{Removed, Missing}`, `CredentialStatus::{Present, Missing}`,
@@ -56,16 +56,16 @@ reauthorization. This is intentional:
   old item;
 - after an update the user may need to authorize the item again or re-enter the
   key;
-- a failed replace leaves the previous value unchanged.
+- a failed replace never triggers deletion of the previous item.
 
-Before every create, the recorded keychain path is compared with the current
-user default and the keychain file is confirmed present. A mismatch or missing
-file fails closed without writing. Apple's legacy add path can fall back to the
-current default keychain only when the explicit keychain handle is no longer
-available; if a create still cannot be confirmed in the pinned keychain, the
-fixed item is removed from the current default before the error is returned. A
-successful create is confirmed with an attributes-only query. No success is
-reported for an unconfirmed write, and there is no plaintext fallback.
+Before a save, the current user default must match the pinned keychain and
+its file must still exist. On first save the legacy create call receives only a
+non-secret placeholder. The key is written only to the exact returned item,
+after its owning keychain and path are verified against the pin. A duplicate
+after a missing lookup is ambiguous and does not trigger a replace. An
+unconfirmed save can leave a placeholder that is not a valid API key; the
+backend never deletes an item to roll back a save, searches another keychain,
+or writes the API key there. There is no plaintext fallback.
 
 ## Windows: disabled by default
 
@@ -164,13 +164,14 @@ the user default, disables interaction, removes the item at the start, and
 restores/deletes the temporary keychain on drop. It checks:
 
 1. missing status/read/remove;
-2. first create with the default app-bound access object;
-3. replace;
-4. reopening the store in the same build;
-5. a locked keychain returns a typed failure for read and replace, not a
+2. a changed default is not used for saving or deleting an existing item;
+3. first create with the default app-bound access object;
+4. replace;
+5. reopening the store in the same build;
+6. a locked keychain returns a typed failure for read and replace, not a
    prompt or a plaintext fallback;
-6. the failed replace still reads the previous value after unlock;
-7. delete and missing-again.
+7. the failed replace still reads the previous value after unlock;
+8. delete and missing-again.
 
 The cross-build check builds the current crate and a read-only fixture pinned
 from commit `380a224`:

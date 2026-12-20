@@ -2,9 +2,8 @@
 //!
 //! The user-domain default file keychain is resolved once when the backend is
 //! created, and its path is recorded. Every query passes that exact
-//! `SecKeychain` via `kSecMatchSearchList`; creation passes it via
-//! `kSecUseKeychain`. No operation uses the default search list, the Data
-//! Protection keychain, another store, or a plaintext file.
+//! `SecKeychain`. No operation uses the default search list or the Data
+//! Protection keychain.
 //!
 //! The item is created with the default Keychain access object. That object
 //! trusts the current application, so the same build can read and replace the
@@ -13,33 +12,28 @@
 //! seamless cross-build upgrade: after an update the user may need to
 //! reauthorize or re-enter the key.
 //!
-//! Apple's legacy add path can fall back to the current default keychain when
-//! the explicit keychain handle is no longer available. Before every create,
-//! the recorded path is compared with the current default and the keychain
-//! file is confirmed present; a mismatch or missing file fails closed without
-//! writing. If a create still cannot be confirmed in the pinned keychain, the
-//! fixed item is removed from the current default before the error is
-//! returned. A failed replace never removes the prior value.
+//! A first save creates a non-secret placeholder with the explicit keychain
+//! reference. Only after verifying the returned item's owning keychain do we
+//! set its password on that exact item. Ambiguous creation fails closed
+//! without searching for, updating, or deleting an item as rollback.
 
-// This module owns one narrow FFI call: reading the pinned keychain path so a
-// silent fallback can be detected before writing.
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char};
+use std::ptr;
 
 use core_foundation::base::TCFType;
-use core_foundation::data::CFData;
 use core_foundation_sys::base::OSStatus;
 use security_framework::base::Error as SecurityError;
-use security_framework::item::{
-    ItemClass, ItemSearchOptions, ItemUpdateOptions, ItemUpdateValue, Location, SearchResult,
-    update_item,
-};
+use security_framework::item::{ItemClass, ItemSearchOptions, SearchResult};
 use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
+use security_framework::os::macos::keychain_item::SecKeychainItem;
 use security_framework_sys::base::{
     SecAccessRef, SecKeychainAttribute, SecKeychainAttributeList, SecKeychainItemRef,
     SecKeychainRef, errSecAuthFailed, errSecDuplicateItem, errSecIO, errSecItemNotFound,
 };
+use security_framework_sys::keychain::SecKeychainFindGenericPassword;
+use security_framework_sys::keychain_item::SecKeychainItemDelete;
 use zeroize::Zeroize;
 
 use crate::backend::{Backend, CredentialStatus, ReadOutcome, RemoveOutcome};
@@ -61,7 +55,9 @@ const ERR_SEC_DECODE: i32 = -26275;
 // The sys crate names these in framework style; alias them so pattern matching
 // follows Rust's upper-case constant convention.
 const ERR_SEC_AUTH_FAILED: i32 = errSecAuthFailed;
+const ERR_SEC_DUPLICATE_ITEM: i32 = errSecDuplicateItem;
 const ERR_SEC_IO: i32 = errSecIO;
+const ERR_SEC_ITEM_NOT_FOUND: i32 = errSecItemNotFound;
 
 // `SecKeychainItemCreateFromContent` is not re-exported by
 // security-framework-sys. It is the same explicit-keychain create path used by
@@ -87,6 +83,10 @@ unsafe extern "C" {
         initial_access: SecAccessRef,
         item_ref: *mut SecKeychainItemRef,
     ) -> OSStatus;
+    fn SecKeychainItemCopyKeychain(
+        item_ref: SecKeychainItemRef,
+        keychain_ref: *mut SecKeychainRef,
+    ) -> OSStatus;
 }
 
 fn keychain_path(keychain: &SecKeychain) -> Result<String, CredentialError> {
@@ -104,9 +104,7 @@ fn keychain_path(keychain: &SecKeychain) -> Result<String, CredentialError> {
     if status != 0 {
         return Err(classify_status(status));
     }
-    // SAFETY: on success Security.framework wrote a NUL-terminated path into
-    // the buffer.
-    let path = unsafe { CStr::from_ptr(buffer.as_ptr().cast()) };
+    let path = CStr::from_bytes_until_nul(&buffer).map_err(|_| CredentialError::Unavailable)?;
     path.to_str()
         .map(str::to_owned)
         .map_err(|_| CredentialError::Unavailable)
@@ -124,13 +122,15 @@ impl NativeBackend {
         let keychain =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(map_error)?;
         let path = keychain_path(&keychain)?;
-        Ok(Self { keychain, path })
+        let backend = Self { keychain, path };
+        backend.ensure_pinned_file()?;
+        Ok(backend)
     }
 
-    fn search_options_for(keychain: &SecKeychain) -> ItemSearchOptions {
+    fn search_options(&self) -> ItemSearchOptions {
         let mut options = ItemSearchOptions::new();
         options
-            .keychains(std::slice::from_ref(keychain))
+            .keychains(std::slice::from_ref(&self.keychain))
             .class(ItemClass::generic_password())
             .service(SERVICE)
             .account(ACCOUNT)
@@ -138,28 +138,19 @@ impl NativeBackend {
         options
     }
 
-    fn search_options(&self) -> ItemSearchOptions {
-        Self::search_options_for(&self.keychain)
-    }
-
-    fn location(&self) -> Location {
-        Location::FileKeychain(self.keychain.clone())
-    }
-
-    /// Refuse to write when the current user default no longer has the pinned
-    /// path. This is the pre-write half of the no-silent-fallback rule.
     fn ensure_pinned_is_default(&self) -> Result<(), CredentialError> {
         let current =
             SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(map_error)?;
-        if keychain_path(&current)? != self.path {
+        if !ptr::eq(
+            current.as_concrete_TypeRef(),
+            self.keychain.as_concrete_TypeRef(),
+        ) || keychain_path(&current)? != self.path
+        {
             return Err(CredentialError::Unavailable);
         }
-        Ok(())
+        self.ensure_pinned_file()
     }
 
-    /// Refuse to write when the pinned keychain file is gone. Apple's legacy
-    /// add path can fall back to the current default if the explicit keychain
-    /// no longer exists; checking the file first keeps that case fail-closed.
     fn ensure_pinned_file(&self) -> Result<(), CredentialError> {
         match std::fs::metadata(&self.path) {
             Ok(metadata) if metadata.is_file() => Ok(()),
@@ -167,58 +158,66 @@ impl NativeBackend {
         }
     }
 
-    /// Confirm a newly created item, or remove the likely fallback item.
-    ///
-    /// A create path can only leave an unconfirmed item when the explicit
-    /// keychain disappeared. The item is then in the current default keychain,
-    /// so remove the fixed identity there before reporting failure.
-    fn confirm_created(&self) -> Result<(), CredentialError> {
-        match self.status() {
-            Ok(CredentialStatus::Present) => Ok(()),
-            Ok(CredentialStatus::Missing) => {
-                self.remove_from_current_default();
-                Err(CredentialError::WriteNotConfirmed)
-            }
-            Err(error) => {
-                // The create may have fallen back to another store. Remove the
-                // fixed identity from the current default before reporting the
-                // failure, so no unconfirmed item is left behind silently.
-                self.remove_from_current_default();
-                Err(error)
-            }
+    fn ensure_item_pinned(&self, item: &SecKeychainItem) -> Result<(), CredentialError> {
+        let mut owner = ptr::null_mut();
+        // SAFETY: `item` is a live reference and `owner` is writable.
+        let status = unsafe { SecKeychainItemCopyKeychain(item.as_concrete_TypeRef(), &mut owner) };
+        if status != 0 {
+            return Err(classify_status(status));
+        }
+        if owner.is_null() {
+            return Err(CredentialError::WriteNotConfirmed);
+        }
+        // SAFETY: the successful copy returned a non-null retained keychain.
+        let owner = unsafe { SecKeychain::wrap_under_create_rule(owner) };
+        // Matching paths alone cannot establish ownership of a returned item.
+        if !ptr::eq(
+            owner.as_concrete_TypeRef(),
+            self.keychain.as_concrete_TypeRef(),
+        ) || keychain_path(&owner)? != self.path
+        {
+            return Err(CredentialError::WriteNotConfirmed);
+        }
+        self.ensure_pinned_file()
+    }
+
+    fn find_item(&self) -> Result<Option<SecKeychainItem>, CredentialError> {
+        let mut item = ptr::null_mut();
+        // SAFETY: the search is scoped to one live keychain, the identity
+        // buffers are valid, and the two null outputs request no password.
+        let status = unsafe {
+            SecKeychainFindGenericPassword(
+                self.keychain.as_CFTypeRef(),
+                SERVICE.len() as u32,
+                SERVICE.as_ptr().cast(),
+                ACCOUNT.len() as u32,
+                ACCOUNT.as_ptr().cast(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut item,
+            )
+        };
+        match status {
+            ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            0 if item.is_null() => Err(CredentialError::Unavailable),
+            // SAFETY: successful lookup returned a non-null retained item.
+            0 => Ok(Some(unsafe {
+                SecKeychainItem::wrap_under_create_rule(item)
+            })),
+            status => Err(classify_status(status)),
         }
     }
 
-    /// Confirm a replace without touching the prior value on an anomaly.
-    fn confirm_replaced(&self) -> Result<(), CredentialError> {
-        match self.status()? {
-            CredentialStatus::Present => Ok(()),
-            CredentialStatus::Missing => Err(CredentialError::WriteNotConfirmed),
-        }
-    }
-
-    fn remove_from_current_default(&self) {
-        if let Ok(default) = SecKeychain::default_for_domain(SecPreferencesDomain::User) {
-            let _ = Self::search_options_for(&default).delete();
-        }
-    }
-
-    /// Create the fixed generic-password item in the pinned keychain with the
-    /// default app-bound access object.
-    ///
-    /// `SecKeychainItemCreateFromContent` takes the keychain reference
-    /// explicitly; unlike a dictionary `SecItemAdd`, the current default
-    /// keychain cannot redirect the create to another store.
-    fn add_item(&self, key: &ApiKey) -> Result<(), OSStatus> {
+    fn add_placeholder(&self) -> Result<SecKeychainItem, CredentialError> {
         let mut attributes = [
             SecKeychainAttribute {
                 tag: K_SEC_SERVICE_ITEM_ATTR,
-                length: u32::try_from(SERVICE.len()).map_err(|_| ERR_SEC_NOT_AVAILABLE)?,
+                length: SERVICE.len() as u32,
                 data: SERVICE.as_ptr().cast_mut().cast(),
             },
             SecKeychainAttribute {
                 tag: K_SEC_ACCOUNT_ITEM_ATTR,
-                length: u32::try_from(ACCOUNT.len()).map_err(|_| ERR_SEC_NOT_AVAILABLE)?,
+                length: ACCOUNT.len() as u32,
                 data: ACCOUNT.as_ptr().cast_mut().cast(),
             },
         ];
@@ -226,27 +225,36 @@ impl NativeBackend {
             count: attributes.len() as u32,
             attr: attributes.as_mut_ptr(),
         };
-        let length = u32::try_from(key.expose().len()).map_err(|_| ERR_SEC_NOT_AVAILABLE)?;
-        // SAFETY: the attribute list, its data pointers, and the secret buffer
-        // stay alive for the call. A null initial access selects the default
-        // app-bound access object; a null item reference is ignored.
+        let mut item = ptr::null_mut();
+        // SAFETY: the attribute list and its data pointers stay alive for the
+        // call, and `item` is writable. Null initial access selects the
+        // default app-bound ACL. No secret is passed to the legacy add path.
         let status = unsafe {
             SecKeychainItemCreateFromContent(
                 K_SEC_GENERIC_PASSWORD_ITEM_CLASS,
                 &mut attribute_list,
-                length,
-                key.expose().as_ptr().cast(),
+                1,
+                [0_u8].as_ptr().cast(),
                 self.keychain.as_concrete_TypeRef(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                ptr::null_mut(),
+                &mut item,
             )
         };
-        if status == 0 { Ok(()) } else { Err(status) }
+        match status {
+            // A duplicate after the pinned lookup found nothing proves no
+            // ownership. Do not retry the lookup, update, or delete here.
+            ERR_SEC_DUPLICATE_ITEM => Err(CredentialError::WriteNotConfirmed),
+            0 if item.is_null() => Err(CredentialError::WriteNotConfirmed),
+            // SAFETY: successful creation returned a non-null retained item.
+            0 => Ok(unsafe { SecKeychainItem::wrap_under_create_rule(item) }),
+            status => Err(classify_status(status)),
+        }
     }
 }
 
 impl Backend for NativeBackend {
     fn read(&self) -> Result<ReadOutcome, CredentialError> {
+        self.ensure_pinned_file()?;
         let mut options = self.search_options();
         options.load_data(true).limit(1_i64);
 
@@ -271,39 +279,36 @@ impl Backend for NativeBackend {
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        // Create only in the pinned file keychain. The explicit
-        // `kSecUseKeychain` keeps the fixed Alloto item out of the default
-        // search list and the Data Protection keychain. If the item already
-        // exists, replace its data through the same explicit keychain.
         self.ensure_pinned_is_default()?;
-        self.ensure_pinned_file()?;
-
-        match self.add_item(key) {
-            Ok(()) => self.confirm_created(),
-            Err(status) if status == errSecDuplicateItem => {
-                let mut update = ItemUpdateOptions::new();
-                update
-                    .set_value(ItemUpdateValue::Data(CFData::from_buffer(
-                        key.expose().as_bytes(),
-                    )))
-                    .set_class(ItemClass::generic_password())
-                    .set_location(self.location());
-                update_item(&self.search_options(), &update).map_err(map_error)?;
-                self.confirm_replaced()
+        let mut item = match self.find_item()? {
+            Some(item) => item,
+            None => {
+                self.ensure_pinned_is_default()?;
+                self.add_placeholder()?
             }
-            Err(status) => Err(classify_status(status)),
-        }
+        };
+        self.ensure_item_pinned(&item)?;
+        item.set_password(key.expose().as_bytes())
+            .map_err(map_error)
     }
 
     fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
-        match self.search_options().delete() {
-            Ok(()) => Ok(RemoveOutcome::Removed),
-            Err(error) if error.code() == errSecItemNotFound => Ok(RemoveOutcome::Missing),
-            Err(error) => Err(map_error(error)),
+        self.ensure_pinned_file()?;
+        let Some(item) = self.find_item()? else {
+            return Ok(RemoveOutcome::Missing);
+        };
+        self.ensure_item_pinned(&item)?;
+        // SAFETY: this is the exact item in the verified pinned keychain;
+        // the retained reference stays alive for the call.
+        match unsafe { SecKeychainItemDelete(item.as_concrete_TypeRef()) } {
+            0 => Ok(RemoveOutcome::Removed),
+            ERR_SEC_ITEM_NOT_FOUND => Ok(RemoveOutcome::Missing),
+            status => Err(classify_status(status)),
         }
     }
 
     fn status(&self) -> Result<CredentialStatus, CredentialError> {
+        self.ensure_pinned_file()?;
         // Attributes-only query against the same explicit keychain: the
         // item's secret data is not requested or decrypted.
         let mut options = self.search_options();
@@ -335,8 +340,7 @@ fn classify_status(code: i32) -> CredentialError {
         | ERR_SEC_NOT_AVAILABLE
         | ERR_SEC_NO_SUCH_KEYCHAIN
         | ERR_SEC_NO_DEFAULT_KEYCHAIN => CredentialError::Unavailable,
-        // A duplicate add followed by an update search that no longer finds
-        // the fixed item (for example a concurrent removal) fails closed.
+        // A write targeting an item that disappeared fails closed.
         code if code == errSecItemNotFound => CredentialError::Unavailable,
         ERR_SEC_DECODE => CredentialError::InvalidStoredValue,
         code => CredentialError::Platform {
@@ -350,7 +354,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicate_update_without_a_match_is_unavailable() {
+    fn write_target_that_disappeared_is_unavailable() {
         assert_eq!(
             classify_status(errSecItemNotFound),
             CredentialError::Unavailable,

@@ -32,8 +32,8 @@ pub enum CredentialError {
     InteractionRequired,
     /// The credential service is not available in this session.
     Unavailable,
-    /// A write reported success but the fixed Alloto item could not be
-    /// confirmed in the pinned store. Nothing was written in plaintext.
+    /// The backend could not confirm the target item in the pinned store.
+    /// Nothing was written in plaintext.
     WriteNotConfirmed,
     /// Any other native status code. The code is platform-specific and safe.
     Platform {
