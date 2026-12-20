@@ -23,12 +23,14 @@ use ui::credentials::{
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
-use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
+use ui::preferences::{SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(scenario, stats.clone());
-    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
     session.set_test_key_input("sk-test-key");
     session
         .submit_key()
@@ -43,6 +45,30 @@ struct WiredCore {
     status_network: Rc<Cell<NetworkState>>,
     validation_network: NetworkState,
     fail_fetch: Rc<Cell<bool>>,
+    sync_mode: Rc<Cell<SyncMode>>,
+    update_mode: Rc<Cell<UpdateMode>>,
+    sync_calls: Rc<Cell<usize>>,
+    update_calls: Rc<Cell<usize>>,
+}
+
+#[derive(Clone, Copy)]
+enum SyncMode {
+    /// A real successful sync reporting this time.
+    Time(&'static str),
+    /// The sync request failed.
+    Fail,
+}
+
+#[derive(Clone, Copy)]
+enum UpdateMode {
+    /// The core reports that this version is current.
+    UpToDate,
+    /// A newer signed release is available.
+    Available(&'static str),
+    /// The check failed while offline.
+    Network,
+    /// The check failed for another reason.
+    Permission,
 }
 
 impl WiredCore {
@@ -53,6 +79,10 @@ impl WiredCore {
             status_network: Rc::new(Cell::new(NetworkState::Online)),
             validation_network: NetworkState::Online,
             fail_fetch: Rc::new(Cell::new(false)),
+            sync_mode: Rc::new(Cell::new(SyncMode::Time("2026-12-19 10:20"))),
+            update_mode: Rc::new(Cell::new(UpdateMode::UpToDate)),
+            sync_calls: Rc::new(Cell::new(0)),
+            update_calls: Rc::new(Cell::new(0)),
         }
     }
 }
@@ -92,6 +122,24 @@ impl CoreApi for WiredCore {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
+    }
+
+    fn sync_models(&mut self) -> Result<Option<String>, Issue> {
+        self.sync_calls.set(self.sync_calls.get() + 1);
+        match self.sync_mode.get() {
+            SyncMode::Time(time) => Ok(Some(time.to_owned())),
+            SyncMode::Fail => Err(Issue::new(ErrorCode::Network)),
+        }
+    }
+
+    fn check_update(&mut self) -> Result<Option<String>, Issue> {
+        self.update_calls.set(self.update_calls.get() + 1);
+        match self.update_mode.get() {
+            UpdateMode::UpToDate => Ok(None),
+            UpdateMode::Available(version) => Ok(Some(version.to_owned())),
+            UpdateMode::Network => Err(Issue::new(ErrorCode::Network)),
+            UpdateMode::Permission => Err(Issue::new(ErrorCode::PermissionDenied)),
+        }
     }
 }
 
@@ -307,6 +355,9 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.undo_unavailable_guidance(),
         copy.sync_unavailable_guidance(),
         copy.update_unavailable_guidance(),
+        copy.settings_preferences_unavailable(),
+        copy.settings_preferences_failed(),
+        copy.settings_sync_failed(),
         copy.network_guidance(),
         copy.results_simulated_note(),
         copy.clients_empty_title(),
@@ -934,9 +985,9 @@ fn screen_transitions_and_settings_language_work() {
 
     session.set_screen(Screen::Settings);
     session.toggle_sync_new_models();
-    assert!(!session.state.settings.sync_new_models);
+    assert!(session.state.settings.sync_new_models);
     session.toggle_auto_update();
-    assert!(!session.state.settings.auto_update);
+    assert!(session.state.settings.auto_update);
     session.sync_models_now();
     assert!(session.state.settings.last_sync.is_some());
     session.check_for_updates();
@@ -950,6 +1001,211 @@ fn screen_transitions_and_settings_language_work() {
         session.text_snapshot()
     };
     assert!(chinese.iter().any(|line| line.contains("设置")));
+}
+
+#[test]
+fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
+    let core = WiredCore::new(Scenario::Full, Some("http://127.0.0.1:9443/v1"));
+    let sync_mode = core.sync_mode.clone();
+    let update_mode = core.update_mode.clone();
+    let sync_calls = core.sync_calls.clone();
+    let update_calls = core.update_calls.clone();
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_preferences(Arc::new(SyntheticPreferences::default()));
+    session.set_screen(Screen::Settings);
+
+    // A manual sync is a real request to the core and records only what it
+    // returns.
+    assert_eq!(session.state.settings.last_sync, None);
+    session.sync_models_now();
+    assert_eq!(sync_calls.get(), 1, "the click must reach the service");
+    assert_eq!(
+        session.state.settings.last_sync.as_deref(),
+        Some("2026-12-19 10:20")
+    );
+
+    // A failed sync keeps the last successful time and never invents a new one.
+    sync_mode.set(SyncMode::Fail);
+    session.sync_models_now();
+    assert_eq!(sync_calls.get(), 2);
+    assert_eq!(
+        session.state.settings.last_sync.as_deref(),
+        Some("2026-12-19 10:20"),
+        "a failed sync must not advance or clear the last success"
+    );
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("同步失败"))
+    );
+
+    // Offline and permission failures are failures, never "up to date".
+    update_mode.set(UpdateMode::Network);
+    session.check_for_updates();
+    assert_eq!(update_calls.get(), 1);
+    assert!(matches!(
+        session.state.settings.update,
+        UpdateState::Failed(ref issue) if issue.code == ErrorCode::Network
+    ));
+    assert_ne!(session.state.settings.update, UpdateState::UpToDate);
+
+    update_mode.set(UpdateMode::Permission);
+    session.check_for_updates();
+    assert_eq!(update_calls.get(), 2);
+    assert!(matches!(
+        session.state.settings.update,
+        UpdateState::Failed(ref issue) if issue.code == ErrorCode::PermissionDenied
+    ));
+
+    // Only a successful check reports current or names a real version.
+    update_mode.set(UpdateMode::UpToDate);
+    session.check_for_updates();
+    assert_eq!(update_calls.get(), 3);
+    assert_eq!(session.state.settings.update, UpdateState::UpToDate);
+
+    update_mode.set(UpdateMode::Available("0.5.1"));
+    session.check_for_updates();
+    assert_eq!(update_calls.get(), 4);
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Available("0.5.1".to_owned())
+    );
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("0.5.1"))
+    );
+}
+
+#[test]
+fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let make_session = |preferences: Arc<SyntheticPreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_preferences(preferences)
+    };
+
+    // With a store attached, a switch is interactive and the saved value comes
+    // back in a new session, as after a restart.
+    let mut first = make_session(preferences.clone());
+    assert!(!first.sync_new_models_on());
+    assert!(!first.auto_update_on());
+    first.toggle_sync_new_models();
+    first.toggle_auto_update();
+    assert!(first.sync_new_models_on());
+    assert!(first.auto_update_on());
+    assert_eq!(
+        preferences.current(),
+        SettingsPreferences {
+            sync_new_models: true,
+            auto_update: true,
+        }
+    );
+    assert_eq!(preferences.calls(), vec!["load", "save", "save"]);
+
+    let restarted = make_session(preferences.clone());
+    assert!(restarted.sync_new_models_on());
+    assert!(restarted.auto_update_on());
+
+    // A failed write leaves the switch at its previous value.
+    preferences.fail_next_save();
+    let mut failing = make_session(preferences.clone());
+    assert!(failing.sync_new_models_on());
+    failing.toggle_sync_new_models();
+    assert!(
+        failing.sync_new_models_on(),
+        "a save failure must not flip the switch"
+    );
+    assert!(preferences.current().sync_new_models);
+    assert!(
+        failing
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("偏好没有保存"))
+    );
+
+    // A failed load leaves both switches off instead of guessing.
+    let unreadable = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
+        sync_new_models: true,
+        auto_update: true,
+    }));
+    unreadable.fail_next_load();
+    let unread = make_session(unreadable);
+    assert!(!unread.sync_new_models_on());
+    assert!(!unread.auto_update_on());
+
+    // Without a store a switch cannot be enabled at all, even though the core
+    // could perform the underlying action.
+    let core = FakeCore::new(Scenario::Full);
+    let mut no_store = UiSession::new(Box::new(core), Language::Chinese);
+    assert!(!no_store.sync_toggle_available());
+    assert!(!no_store.sync_new_models_on());
+    no_store.toggle_sync_new_models();
+    assert!(!no_store.state.settings.sync_new_models);
+    assert!(
+        no_store
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("不能保存设置偏好"))
+    );
+}
+
+#[test]
+fn ordinary_settings_stay_off_disabled_and_never_claim_sync_or_update() {
+    let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
+    assert!(!session.sync_toggle_available());
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.sync_new_models_on());
+    assert!(!session.auto_update_on());
+
+    session.set_screen(Screen::Settings);
+    session.sync_models_now();
+    assert!(session.state.settings.last_sync.is_none());
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("还没有接通模型同步"))
+    );
+
+    session.check_for_updates();
+    assert_eq!(session.state.settings.update, UpdateState::Idle);
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("还没有接通更新检查"))
+    );
+
+    // Attempting a disabled switch changes nothing and explains the gap.
+    session.toggle_sync_new_models();
+    session.toggle_auto_update();
+    assert!(!session.state.settings.sync_new_models);
+    assert!(!session.state.settings.auto_update);
+
+    let up_to_date = session.copy().update_state(&UpdateState::UpToDate);
+    assert!(
+        !session
+            .text_snapshot()
+            .iter()
+            .any(|line| line == &up_to_date),
+        "the ordinary launch must not claim to be current"
+    );
 }
 
 #[test]

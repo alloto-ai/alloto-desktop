@@ -91,6 +91,8 @@ pub struct FakeStats {
     pub fetch_calls: usize,
     pub configure_calls: usize,
     pub undo_calls: usize,
+    pub sync_calls: usize,
+    pub update_calls: usize,
     pub last_configure_catalog_model_ids: Vec<String>,
     pub last_configure_targets: Vec<Target>,
     pub last_undo_targets: Vec<Target>,
@@ -363,10 +365,12 @@ impl CoreApi for FakeCore {
     }
 
     fn sync_models(&mut self) -> Result<Option<String>, Issue> {
+        self.stats.borrow_mut().sync_calls += 1;
         Ok(Some("2026-12-19 10:20".to_owned()))
     }
 
     fn check_update(&mut self) -> Result<Option<String>, Issue> {
+        self.stats.borrow_mut().update_calls += 1;
         Ok(None)
     }
 
@@ -431,7 +435,12 @@ impl CoreApi for FakeCore {
 /// Build a session already positioned on a screen for the preview example.
 pub fn preview_session(scenario: Scenario, screen: Screen, setting: LanguageSetting) -> UiSession {
     let core = FakeCore::new(scenario);
-    let mut session = UiSession::new(Box::new(core), detect_system_language());
+    let mut session = UiSession::new(Box::new(core), detect_system_language())
+        // The preview is the explicit demo, so its switches use an in-memory
+        // synthetic store. The ordinary launch never does.
+        .with_preferences(std::sync::Arc::new(
+            super::preferences::SyntheticPreferences::default(),
+        ));
     session.set_language_setting(setting);
     session.mark_preview(scenario == Scenario::NoNetwork);
 

@@ -15,6 +15,7 @@ use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntry, KeyEntryStatus,
 };
+use super::preferences::{PreferenceApi, SettingsPreferences};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
@@ -79,8 +80,10 @@ pub struct SettingsState {
 impl Default for SettingsState {
     fn default() -> Self {
         Self {
-            sync_new_models: true,
-            auto_update: true,
+            // A switch that has not been loaded from a durable store must not
+            // look enabled. The ordinary launch keeps both off and disabled.
+            sync_new_models: false,
+            auto_update: false,
             update: UpdateState::Idle,
             last_sync: None,
             notice: None,
@@ -186,6 +189,7 @@ pub struct UiSession {
     key: Option<ApiKey>,
     manual: Option<ManualEvidence>,
     key_entry: Option<KeyEntry>,
+    preferences: Option<std::sync::Arc<dyn PreferenceApi>>,
     core: Box<dyn CoreApi>,
 }
 
@@ -218,6 +222,7 @@ impl UiSession {
             key: None,
             manual: None,
             key_entry: None,
+            preferences: None,
             core,
         }
     }
@@ -226,6 +231,29 @@ impl UiSession {
     /// with the platform credential API; preview sessions deliberately do not.
     pub fn with_key_entry(mut self, api: std::sync::Arc<dyn CredentialApi>) -> Self {
         self.key_entry = Some(KeyEntry::new(api));
+        self
+    }
+
+    /// Attach a durable settings-preferences store and load the saved switches.
+    ///
+    /// Without a store the two settings switches stay off and disabled: an
+    /// in-memory value must never look like a saved preference. A load failure
+    /// also leaves both switches off, because an unknown stored value cannot be
+    /// shown as enabled.
+    pub fn with_preferences(mut self, api: std::sync::Arc<dyn PreferenceApi>) -> Self {
+        match api.load() {
+            Ok(saved) => {
+                self.state.settings.sync_new_models = saved.sync_new_models;
+                self.state.settings.auto_update = saved.auto_update;
+            }
+            Err(_) => {
+                // An unreadable store cannot be shown as enabled; keep both off
+                // and say the saved preference was not read.
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_failed().to_owned());
+            }
+        }
+        self.preferences = Some(api);
         self
     }
 
@@ -831,6 +859,9 @@ impl UiSession {
             self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
             return;
         }
+        // Only the core's own answer may show a success state. A failure keeps
+        // the previous version information out of "up to date" and surfaces the
+        // real error instead.
         self.state.settings.update = UpdateState::Checking;
         self.state.settings.update = match self.core.check_update() {
             Ok(None) => UpdateState::UpToDate,
@@ -854,18 +885,94 @@ impl UiSession {
                 );
             }
             Err(_) => {
-                self.state.settings.notice =
-                    Some(self.copy().sync_unavailable_guidance().to_owned());
+                // A failed sync never advances or clears the last successful
+                // time; the row keeps the previous real value.
+                self.state.settings.notice = Some(self.copy().settings_sync_failed().to_owned());
             }
         }
     }
 
+    /// Whether the automatic-sync switch can be changed and persisted.
+    pub fn sync_toggle_available(&self) -> bool {
+        self.capabilities().sync_models && self.preferences.is_some()
+    }
+
+    /// Whether the automatic-update switch can be changed and persisted.
+    pub fn auto_update_toggle_available(&self) -> bool {
+        self.capabilities().check_updates && self.preferences.is_some()
+    }
+
+    pub fn preferences_available(&self) -> bool {
+        self.preferences.is_some()
+    }
+
+    /// The switch value the view paints. A switch without a store is off.
+    pub fn sync_new_models_on(&self) -> bool {
+        self.sync_toggle_available() && self.state.settings.sync_new_models
+    }
+
+    /// The switch value the view paints. A switch without a store is off.
+    pub fn auto_update_on(&self) -> bool {
+        self.auto_update_toggle_available() && self.state.settings.auto_update
+    }
+
     pub fn toggle_sync_new_models(&mut self) {
-        self.state.settings.sync_new_models = !self.state.settings.sync_new_models;
+        if !self.capabilities().sync_models {
+            self.state.settings.notice = Some(self.copy().sync_unavailable_guidance().to_owned());
+            return;
+        }
+        if !self.sync_toggle_available() {
+            self.state.settings.notice =
+                Some(self.copy().settings_preferences_unavailable().to_owned());
+            return;
+        }
+        let mut preferences = self.current_preferences();
+        preferences.sync_new_models = !self.state.settings.sync_new_models;
+        if self.save_preferences(preferences) {
+            self.state.settings.sync_new_models = preferences.sync_new_models;
+        }
     }
 
     pub fn toggle_auto_update(&mut self) {
-        self.state.settings.auto_update = !self.state.settings.auto_update;
+        if !self.capabilities().check_updates {
+            self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
+            return;
+        }
+        if !self.auto_update_toggle_available() {
+            self.state.settings.notice =
+                Some(self.copy().settings_preferences_unavailable().to_owned());
+            return;
+        }
+        let mut preferences = self.current_preferences();
+        preferences.auto_update = !self.state.settings.auto_update;
+        if self.save_preferences(preferences) {
+            self.state.settings.auto_update = preferences.auto_update;
+        }
+    }
+
+    fn current_preferences(&self) -> SettingsPreferences {
+        SettingsPreferences {
+            sync_new_models: self.state.settings.sync_new_models,
+            auto_update: self.state.settings.auto_update,
+        }
+    }
+
+    /// Persist the exact two-switch state. A failed write leaves both switches
+    /// at their previous values and says so.
+    fn save_preferences(&mut self, preferences: SettingsPreferences) -> bool {
+        let Some(api) = self.preferences.as_ref() else {
+            self.state.settings.notice =
+                Some(self.copy().settings_preferences_unavailable().to_owned());
+            return false;
+        };
+        match api.save(preferences) {
+            Ok(()) => true,
+            Err(_) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_failed().to_owned());
+                false
+            }
+        }
     }
 
     pub fn set_steps_focus(&mut self, client: ClientId) {
@@ -1114,6 +1221,11 @@ impl UiSession {
                     copy.update_unavailable_guidance().to_owned()
                 });
                 lines.push(copy.update_state(&self.state.settings.update));
+                if (capabilities.sync_models || capabilities.check_updates)
+                    && !self.preferences_available()
+                {
+                    lines.push(copy.settings_preferences_unavailable().to_owned());
+                }
                 lines.push(copy.settings_backup_heading().to_owned());
                 if self.state.status.backups.is_empty() {
                     lines.push(copy.backup_empty().to_owned());
