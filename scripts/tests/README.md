@@ -91,46 +91,26 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
-## Dependency-input ledger and frozen fixture — inert
+## Trusted dependency ledger — inert
 
-`d1_dependency_inputs.py` is the #36 A2 dependency-only work package. It does
-not fetch, build, install a toolchain, create accounts, or dispatch a workflow,
-and its CLI always refuses with exit `2`. It provides two reviewed, separable
-helpers for a later adoption:
+`d1_dependency_inputs.py` is the #36 A2 dependency-only work package. It
+derives package identities, checksums, and Git commits only from the exact
+reviewed `5c2d40d` `Cargo.lock` (`REVIEWED_LOCK_SHA256`). Its scoped origins are
+the crates.io index, the exact `zed-industries/gpui` revision, and the three
+workspace packages. A different lock is rejected: any delta needs a separately
+reviewed exact-SHA ledger first. There is no URL, path, flag, environment, or
+automatic-expansion input.
 
-* **Trusted ledger derivation.** `derive_trusted_ledger` derives package
-  identities, checksums, and Git commits only from the exact reviewed `5c2d40d`
-  `Cargo.lock` (`REVIEWED_LOCK_SHA256`). Its scoped origins are the crates.io
-  index, the exact `zed-industries/gpui` revision, and the three workspace
-  packages. A different lock is rejected: any delta needs a separately reviewed
-  exact-SHA ledger first. There is no URL, path, flag, environment, or
-  automatic-expansion input.
-* **Frozen fixture preparation.** `prepare_trusted_fixture` copies the reviewed
-  synthetic fixture from `fixtures/dependency-inputs`, renders the manifest and
-  lock for the fixed local Git input (commit `df71bbd`, tree `91cf1d3`), copies
-  the fixed Cargo config, and freezes the source, Git object store, and their
-  ancestors to read-only/trusted ownership before any fetch. The cold
-  `CARGO_HOME` cache and target are separate, writable, and empty.
-  `verify_before_offline_build` re-checks every identity (uid, gid, mode, inode)
-  and byte before a later locked/offline build, and rejects extra or replaced
-  paths, writable entries, writable ancestors, dirty cache/target, and any
-  changed lock, config, manifest, or Git revision.
-
-Still unproved: hosted toolchain provenance and fetch, the full 659-package
-Alloto closure (638 registry, 18 Git, 3 workspace), network isolation,
-process-tree shutdown, account cleanup, and actual cancellation. The module's
-synthetic tests cover only the offline ledger and fixture contracts:
+The module does not prepare a fixture, freeze files, fetch, build, or use a
+cache, and its CLI only refuses with exit `2`. Real fetched-cache and build
+verification will be integrated separately once a proven runner exists. The
+full 659-package closure (638 registry, 18 Git, 3 workspace), hosted toolchain
+provenance, network isolation, process cleanup, and cancellation remain
+unproved. Synthetic coverage:
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
 ```
-
-Adoption seam: a later, separately reviewed change may import
-`derive_trusted_ledger`, `prepare_trusted_fixture`, and
-`verify_before_offline_build` into the A1 preflight, place the work root under
-the trusted base parent, pass the distinct build identity, and call
-`verify_before_offline_build` immediately before the locked offline build.
-Until then, the A1 preflight and its refusal are unchanged.
 
 ## Verification
 
