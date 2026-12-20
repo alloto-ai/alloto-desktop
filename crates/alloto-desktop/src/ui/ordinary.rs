@@ -9,7 +9,7 @@
 //! Nothing here reads client configuration, opens a credential store, reaches
 //! the network, or writes to disk.
 
-use alloto_core::install::{self, Platform};
+use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 
 use super::contract::{
     ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, InstallDetection, Issue, NetworkState,
@@ -19,11 +19,23 @@ use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
 
 /// A core whose credential and setup work is not wired yet.
-pub struct OrdinaryCore;
+pub struct OrdinaryCore {
+    /// A supplied read-only detection result, used by tests so they never probe
+    /// this host. `None` means the real inventory is read on each status call.
+    detection: Option<Detection>,
+}
 
 impl OrdinaryCore {
     pub fn new() -> Self {
-        Self
+        Self { detection: None }
+    }
+
+    /// Build a core from a supplied detection result. Tests use this to exercise
+    /// partial, WSL and undetermined inventories without reading host state.
+    pub fn with_detection(detection: Detection) -> Self {
+        Self {
+            detection: Some(detection),
+        }
     }
 }
 
@@ -33,34 +45,82 @@ impl Default for OrdinaryCore {
     }
 }
 
-/// Whether this build has any supported install evidence source here. The
-/// install-only milestone reads only the Windows uninstall registry.
+fn current_detection() -> Detection {
+    let platform = Platform::current();
+    install::detect(platform, &install::NativeHost::new(platform))
+}
+
+/// Whether this run could read every applicable install evidence source.
+///
+/// Detection covers application bundles on macOS, `PATH` command shims and VS
+/// Code family extension directories everywhere, and the Windows uninstall
+/// registry plus WSL2 distributions on Windows. `Partial` means at least one
+/// source was unreadable: affected clients or WSL2 distributions are omitted
+/// from the rows instead of being reported as absent.
 pub fn install_detection() -> InstallDetection {
-    if Platform::current() == Platform::Windows {
+    install_detection_for(&current_detection())
+}
+
+fn install_detection_for(detection: &Detection) -> InstallDetection {
+    if detection.complete() {
         InstallDetection::Supported
     } else {
-        InstallDetection::Unsupported
+        InstallDetection::Partial
     }
 }
 
-/// The honest starting report: one row per registered client with the
-/// `installed` flag from the read-only inventory. `false` means "no supported
-/// evidence", not a confirmed absence.
+/// The honest starting report: one row per client with the evidence the
+/// read-only detector found. `installed: false` means "no supported evidence",
+/// not a confirmed absence. Native and WSL2 rows are grouped so a client appears
+/// once, with every scope that has evidence.
 pub fn status_report() -> Report {
-    let clients = install::status()
-        .results
-        .into_iter()
-        .filter_map(|row| {
-            let client = super::contract::ClientId::from_stable_id(&row.client_id)?;
-            Some(ClientStatus {
-                client,
-                installed: row.installed,
-                method: configure_method(client),
-                scopes: vec![Scope::Native],
-                configured: false,
-            })
-        })
-        .collect();
+    status_report_from(current_detection())
+}
+
+/// Map one detection result onto the window report.
+///
+/// A client whose native row was omitted because a source could not be read is
+/// omitted here too rather than shown as uninstalled; [`Report::install_detection`]
+/// is [`InstallDetection::Partial`] instead. WSL rows keep their distribution
+/// scope, so a client installed only inside WSL2 is shown with that scope and no
+/// fabricated native scope.
+pub fn status_report_from(detection: Detection) -> Report {
+    let mut clients = Vec::with_capacity(alloto_core::CLIENTS.len());
+    for spec in alloto_core::CLIENTS {
+        let mut installed = false;
+        let mut native_seen = false;
+        let mut scopes = Vec::new();
+        for row in detection.rows.iter().filter(|row| row.client_id == spec.id) {
+            let Some(scope) = install_scope(&row.scope) else {
+                continue;
+            };
+            if scope.is_native() {
+                native_seen = true;
+            }
+            if row.installed && !scopes.contains(&scope) {
+                installed = true;
+                scopes.push(scope);
+            }
+        }
+        if !installed {
+            if !native_seen {
+                // The detector omitted this client because its only applicable
+                // source was unreadable. Do not claim it is absent.
+                continue;
+            }
+            scopes.push(Scope::Native);
+        }
+        let Some(client) = super::contract::ClientId::from_stable_id(spec.id) else {
+            continue;
+        };
+        clients.push(ClientStatus {
+            client,
+            installed,
+            method: configure_method(client),
+            scopes,
+            configured: false,
+        });
+    }
     Report {
         key_present: false,
         network: NetworkState::Unknown,
@@ -68,8 +128,18 @@ pub fn status_report() -> Report {
         outcomes: Vec::new(),
         backups: Vec::new(),
         issue: None,
-        install_detection: install_detection(),
+        install_detection: install_detection_for(&detection),
     }
+}
+
+fn install_scope(scope: &str) -> Option<Scope> {
+    if scope == SCOPE_NATIVE {
+        return Some(Scope::Native);
+    }
+    scope
+        .strip_prefix("wsl:")
+        .filter(|distribution| !distribution.is_empty())
+        .map(Scope::wsl)
 }
 
 fn not_wired() -> Issue {
@@ -78,7 +148,10 @@ fn not_wired() -> Issue {
 
 impl CoreApi for OrdinaryCore {
     fn status(&self) -> Report {
-        status_report()
+        self.detection
+            .clone()
+            .map(status_report_from)
+            .unwrap_or_else(status_report)
     }
 
     fn fetch_models(&mut self, _key: &ApiKey) -> Result<Catalog, Issue> {
@@ -89,14 +162,14 @@ impl CoreApi for OrdinaryCore {
         // No rows: nothing was written. The report says so once at the top.
         Report {
             issue: Some(not_wired()),
-            ..status_report()
+            ..self.status()
         }
     }
 
     fn undo(&mut self, _selection: Selection) -> Report {
         Report {
             issue: Some(not_wired()),
-            ..status_report()
+            ..self.status()
         }
     }
 
@@ -115,29 +188,107 @@ pub fn ordinary_session_with_language(language: Language) -> UiSession {
     UiSession::new(Box::new(OrdinaryCore::new()), language)
 }
 
+/// Same as [`ordinary_session_with_language`] with an injected detection result.
+pub fn ordinary_session_with_detection(detection: Detection, language: Language) -> UiSession {
+    UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::model::{KeyState, UpdateState};
+    use alloto_core::install::{ClientInstall, Issue as InstallIssue};
+
+    fn native_rows(installed: &[&str]) -> Vec<ClientInstall> {
+        alloto_core::CLIENTS
+            .iter()
+            .map(|client| ClientInstall {
+                client_id: client.id.to_owned(),
+                scope: SCOPE_NATIVE.to_owned(),
+                installed: installed.contains(&client.id),
+            })
+            .collect()
+    }
 
     #[test]
-    fn ordinary_status_matches_the_read_only_inventory() {
-        let session = ordinary_session_with_language(Language::Chinese);
-        let inventory = install::status();
-        assert_eq!(session.state.status.clients.len(), inventory.results.len());
-        for (status, row) in session.state.status.clients.iter().zip(&inventory.results) {
-            assert_eq!(status.client.as_str(), row.client_id);
-            assert_eq!(status.installed, row.installed);
-            assert_eq!(status.scopes, vec![Scope::Native]);
-            assert!(!status.configured);
-        }
-        assert!(session.state.status.backups.is_empty());
-        assert!(session.state.status.outcomes.is_empty());
-        assert_eq!(session.state.status.network, NetworkState::Unknown);
+    fn ordinary_status_maps_native_and_wsl_rows_once_per_client() {
+        let mut rows = native_rows(&["claude-code", "codex"]);
+        rows.push(ClientInstall {
+            client_id: "claude-code".to_owned(),
+            scope: install::wsl_scope("Ubuntu-22.04"),
+            installed: true,
+        });
+        rows.push(ClientInstall {
+            client_id: "codex".to_owned(),
+            scope: install::wsl_scope("Ubuntu-22.04"),
+            installed: false,
+        });
+        rows.push(ClientInstall {
+            client_id: "opencode".to_owned(),
+            scope: install::wsl_scope("Debian"),
+            installed: true,
+        });
+
+        let report = status_report_from(Detection {
+            rows,
+            issues: Vec::new(),
+        });
+
+        assert_eq!(report.clients.len(), alloto_core::CLIENTS.len());
+        assert_eq!(report.install_detection, InstallDetection::Supported);
+        let claude_code = &report.clients[0];
+        assert_eq!(claude_code.client.as_str(), "claude-code");
+        assert!(claude_code.installed);
         assert_eq!(
-            session.state.status.install_detection,
-            install_detection(),
-            "the report says whether this platform has any supported evidence"
+            claude_code.scopes,
+            vec![Scope::Native, Scope::wsl("Ubuntu-22.04")]
+        );
+
+        let opencode = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "opencode")
+            .expect("opencode row");
+        assert!(opencode.installed);
+        assert_eq!(
+            opencode.scopes,
+            vec![Scope::wsl("Debian")],
+            "a WSL-only client must not gain a fabricated native scope"
+        );
+
+        let codex = report
+            .clients
+            .iter()
+            .find(|status| status.client.as_str() == "codex")
+            .expect("codex row");
+        assert!(codex.installed);
+        assert_eq!(
+            codex.scopes,
+            vec![Scope::Native],
+            "a distribution without evidence is not a configure scope"
+        );
+    }
+
+    #[test]
+    fn ordinary_status_omits_undetermined_clients_and_marks_the_run_partial() {
+        let mut rows = native_rows(&["claude-code"]);
+        rows.retain(|row| row.client_id != "cursor");
+        let report = status_report_from(Detection {
+            rows,
+            issues: vec![InstallIssue::new(
+                install::ErrorCode::Unavailable,
+                "VS Code extension locations could not be read (unavailable); affected clients are omitted.",
+            )],
+        });
+
+        assert_eq!(report.install_detection, InstallDetection::Partial);
+        assert_eq!(report.clients.len(), alloto_core::CLIENTS.len() - 1);
+        assert!(
+            report
+                .clients
+                .iter()
+                .all(|status| status.client.as_str() != "cursor"),
+            "an unreadable source must not turn into an uninstalled row"
         );
     }
 

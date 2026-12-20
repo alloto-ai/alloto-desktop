@@ -5,6 +5,10 @@ use std::rc::Rc;
 #[path = "../src/ui/mod.rs"]
 mod ui;
 
+use alloto_core::install::{
+    self, ClientInstall, Detection, ErrorCode as InstallErrorCode, Issue as InstallIssue,
+    SCOPE_NATIVE,
+};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
     Issue, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection, Target,
@@ -234,6 +238,8 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.clients_empty_guidance(),
         copy.clients_no_detection_title(),
         copy.clients_no_detection_guidance(),
+        copy.clients_partial_title(),
+        copy.clients_partial_guidance(),
         copy.no_install_evidence(),
         copy.installed_heading(),
         copy.uninstalled_heading(),
@@ -337,6 +343,40 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     ] {
         assert!(steps.contains(term), "missing third-party term: {term}");
     }
+}
+
+#[test]
+fn ordinary_inventory_copy_names_every_source_and_never_claims_registry_only() {
+    let chinese = Copy::new(Language::Chinese);
+    for text in [
+        chinese.clients_empty_guidance(),
+        chinese.clients_no_detection_guidance(),
+        chinese.not_installed_note(),
+    ] {
+        assert!(
+            !text.contains("只在 Windows 卸载注册表") && !text.contains("只读 Windows 卸载注册表"),
+            "stale registry-only copy: {text}"
+        );
+    }
+    assert!(chinese.clients_empty_guidance().contains("PATH"));
+    assert!(chinese.clients_empty_guidance().contains("WSL2"));
+    assert!(chinese.clients_partial_guidance().contains("WSL2"));
+
+    let english = Copy::new(Language::English);
+    for text in [
+        english.clients_empty_guidance(),
+        english.clients_no_detection_guidance(),
+        english.not_installed_note(),
+    ] {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("only in the windows uninstall registry")
+                && !lower.contains("only from the windows uninstall registry"),
+            "stale registry-only copy: {text}"
+        );
+    }
+    assert!(english.clients_empty_guidance().contains("WSL2"));
+    assert!(english.clients_partial_guidance().contains("WSL2"));
 }
 
 #[test]
@@ -492,10 +532,10 @@ fn empty_machine_start_state_explains_the_next_step_everywhere() {
 
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
-    // This host has no supported evidence source, so the list must not claim
-    // the clients are missing.
+    // The fixture has no installed clients, so the list must not claim the
+    // clients are missing.
     assert!(clients.iter().any(|line| {
-        line.contains("本机还没有可用的安装检测") || line.contains("没有检测到已安装的客户端")
+        line.contains("本机还没有可用的安装检测") || line.contains("没有检测到安装证据")
     }));
     assert!(
         clients
@@ -1356,40 +1396,46 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
 }
 
+fn native_inventory(installed: &[&str]) -> Detection {
+    Detection {
+        rows: alloto_core::CLIENTS
+            .iter()
+            .map(|client| ClientInstall {
+                client_id: client.id.to_owned(),
+                scope: SCOPE_NATIVE.to_owned(),
+                installed: installed.contains(&client.id),
+            })
+            .collect(),
+        issues: Vec::new(),
+    }
+}
+
 #[test]
 fn ordinary_client_list_says_no_evidence_not_missing() {
-    let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
+    let mut session =
+        ui::ordinary::ordinary_session_with_detection(native_inventory(&[]), Language::Chinese);
     session.set_screen(Screen::Clients);
     let clients = session.text_snapshot();
 
-    match ui::ordinary::install_detection() {
-        InstallDetection::Unsupported => {
-            assert!(
-                clients
-                    .iter()
-                    .any(|line| line.contains("本机还没有可用的安装检测")),
-                "unsupported detection must say so: {clients:?}"
-            );
-            assert!(
-                !clients
-                    .iter()
-                    .any(|line| line.contains("没有检测到已安装的客户端")),
-                "unsupported detection must not claim the clients are missing"
-            );
-        }
-        InstallDetection::Supported => {
-            assert!(
-                clients
-                    .iter()
-                    .any(|line| line.contains("没有检测到已安装的客户端"))
-            );
-        }
-    }
+    assert_eq!(
+        session.state.status.install_detection,
+        InstallDetection::Supported
+    );
     assert!(
         clients
             .iter()
-            .any(|line| line.contains("Windows 卸载注册表")),
-        "the list states the only supported evidence source: {clients:?}"
+            .any(|line| line.contains("没有检测到安装证据")),
+        "the empty list must say there is no evidence: {clients:?}"
+    );
+    assert!(
+        !clients
+            .iter()
+            .any(|line| line.contains("只在 Windows 卸载注册表")),
+        "detection is not registry-only any more: {clients:?}"
+    );
+    assert!(
+        clients.iter().any(|line| line.contains("PATH")),
+        "the empty guidance names the detector sources: {clients:?}"
     );
     assert!(!clients.iter().any(|line| line == "未安装"));
 
@@ -1399,7 +1445,102 @@ fn ordinary_client_list_says_no_evidence_not_missing() {
     assert!(
         expanded
             .iter()
-            .any(|line| line.contains("未检测到安装证据"))
+            .any(|line| line.contains("本机未检测到安装证据"))
+    );
+    assert!(expanded.iter().all(|line| !line.ends_with(" — 未安装")));
+}
+
+#[test]
+fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
+    let mut detection = native_inventory(&["claude-code"]);
+    // Cursor's native source is unreadable, so the detector omits its row.
+    detection.rows.retain(|row| row.client_id != "cursor");
+    detection.rows.push(ClientInstall {
+        client_id: "claude-code".to_owned(),
+        scope: install::wsl_scope("Ubuntu-22.04"),
+        installed: true,
+    });
+    detection.rows.push(ClientInstall {
+        client_id: "codex".to_owned(),
+        scope: install::wsl_scope("Ubuntu-22.04"),
+        installed: false,
+    });
+    detection.rows.push(ClientInstall {
+        client_id: "opencode".to_owned(),
+        scope: install::wsl_scope("Debian"),
+        installed: true,
+    });
+    detection.issues.push(InstallIssue::new(
+        InstallErrorCode::Unavailable,
+        "VS Code extension locations could not be read (unavailable); affected clients are omitted.",
+    ));
+
+    let mut session = ui::ordinary::ordinary_session_with_detection(detection, Language::Chinese);
+    assert_eq!(
+        session.state.status.install_detection,
+        InstallDetection::Partial
+    );
+    assert_eq!(
+        session.state.status.clients.len(),
+        alloto_core::CLIENTS.len() - 1,
+        "the omitted client is not invented as an uninstalled row"
+    );
+    assert_eq!(session.installed_clients().len(), 2);
+    assert_eq!(session.uninstalled_count(), 10);
+    assert!(
+        session
+            .state
+            .status
+            .clients
+            .iter()
+            .all(|status| status.client.as_str() != "cursor")
+    );
+
+    let claude_code = session
+        .status_for(ClientId::from_static("claude-code"))
+        .expect("claude-code row");
+    assert_eq!(
+        claude_code.scopes,
+        vec![Scope::Native, Scope::wsl("Ubuntu-22.04")]
+    );
+    let opencode = session
+        .status_for(ClientId::from_static("opencode"))
+        .expect("opencode row");
+    assert!(opencode.installed);
+    assert_eq!(
+        opencode.scopes,
+        vec![Scope::wsl("Debian")],
+        "a WSL-only client keeps no fabricated native scope"
+    );
+    let codex = session
+        .status_for(ClientId::from_static("codex"))
+        .expect("codex row");
+    assert_eq!(
+        codex.scopes,
+        vec![Scope::Native],
+        "a distribution without evidence is not a scope"
+    );
+
+    session.set_screen(Screen::Clients);
+    let clients = session.text_snapshot();
+    assert!(
+        clients
+            .iter()
+            .any(|line| line.contains("部分安装证据读取不到"))
+    );
+    assert!(clients.iter().any(|line| line.contains("WSL2")));
+    assert!(
+        !clients
+            .iter()
+            .any(|line| line.contains("Windows 卸载注册表"))
+    );
+    assert!(!clients.iter().any(|line| line.starts_with("Cursor")));
+
+    session.toggle_uninstalled();
+    let expanded = session.text_snapshot();
+    assert!(
+        expanded.iter().all(|line| !line.starts_with("Cursor")),
+        "an undetermined client must not appear in the no-evidence list: {expanded:?}"
     );
     assert!(expanded.iter().all(|line| !line.ends_with(" — 未安装")));
 }

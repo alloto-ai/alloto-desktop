@@ -450,13 +450,13 @@ impl Copy {
     }
 
     pub fn clients_empty_title(self) -> &'static str {
-        self.text("没有检测到已安装的客户端", "No installed clients detected")
+        self.text("没有检测到安装证据", "No install evidence detected")
     }
 
     pub fn clients_empty_guidance(self) -> &'static str {
         self.text(
-            "这个版本只在 Windows 卸载注册表里查找安装证据；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看支持范围。",
-            "This build looks for install evidence only in the Windows uninstall registry; no evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see what is supported.",
+            "这个版本会读取本机支持的安装证据：应用位置、PATH 命令、VS Code 扩展目录、Windows 卸载注册表和 WSL2 发行版；没有证据不等于没有安装。安装后点“刷新”重新检测，也可以展开下面的列表查看完整名单。",
+            "This build reads supported install evidence on this machine: application locations, PATH commands, VS Code extension directories, the Windows uninstall registry, and WSL2 distributions. No evidence does not mean a client is missing. Install one and choose Refresh, or expand the list to see the full registry.",
         )
     }
 
@@ -470,13 +470,28 @@ impl Copy {
 
     pub fn clients_no_detection_guidance(self) -> &'static str {
         self.text(
-            "这个版本只在 Windows 卸载注册表里查找安装证据，所以在这台系统上不会做安装检测；下面的列表不代表客户端没有安装。",
-            "This build reads install evidence only from the Windows uninstall registry, so it does no install detection on this system. The list below does not mean those clients are missing.",
+            "这台系统没有可用的安装证据来源；下面的列表不代表客户端没有安装。",
+            "No install evidence source is available on this system; the list below does not mean those clients are missing.",
+        )
+    }
+
+    /// Shown when some sources were readable but at least one was not.
+    pub fn clients_partial_title(self) -> &'static str {
+        self.text(
+            "部分安装证据读取不到",
+            "Some install evidence could not be read",
+        )
+    }
+
+    pub fn clients_partial_guidance(self) -> &'static str {
+        self.text(
+            "读取失败的客户端或 WSL2 发行版没有列在下面；这不代表没有安装。",
+            "Clients or WSL2 distributions whose evidence could not be read are omitted below; this does not mean they are missing.",
         )
     }
 
     pub fn installed_heading(self) -> &'static str {
-        self.text("已安装", "Installed")
+        self.text("已检测到安装证据", "Install evidence found")
     }
 
     pub fn uninstalled_heading(self) -> &'static str {
@@ -503,18 +518,18 @@ impl Copy {
 
     /// Short label for one row without supported install evidence.
     pub fn no_install_evidence(self) -> &'static str {
-        self.text("未检测到安装证据", "No install evidence")
+        self.text("本机未检测到安装证据", "No install evidence on this device")
     }
 
     pub fn not_installed_note(self) -> &'static str {
         self.text(
-            "未检测到安装证据。这不代表没有安装；当前版本只在 Windows 卸载注册表里查找。",
-            "No install evidence. This does not mean it is not installed; this build reads only the Windows uninstall registry.",
+            "未检测到安装证据。这不代表没有安装；这个版本只读取本机支持的安装证据。",
+            "No install evidence. This does not mean it is not installed; this build reads only supported install evidence on this machine.",
         )
     }
 
     pub fn installed_note(self) -> &'static str {
-        self.text("已安装", "Installed")
+        self.text("已检测到安装证据", "Install evidence found")
     }
 
     pub fn configured_note(self) -> &'static str {
