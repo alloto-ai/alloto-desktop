@@ -7,24 +7,22 @@ an absolute path, or ignore the environment entirely.
 
 This wrapper:
 
-1. canonicalises the real account home and every configured config root
-   (CODEX_HOME, CLAUDE_CONFIG_DIR, HERMES_HOME, Claude Desktop, XDG, and the
-   Windows shell Known Folders when applicable), refusing missing, relative,
-   broken-symlink or ambiguous roots;
+1. protects the OS account home, inherited HOME and configured client roots,
+   refusing ambiguous or redirected paths;
 2. allocates a fresh private sandbox only after proving its canonical parent is
    outside every protected root;
 3. starts a write-and-read sandbox around the disposable sandbox and makes the
    real client config candidates unreadable;
-4. verifies every expected denial with non-mutating syscalls under that sandbox:
-   stat/open without reading data, open for write without writing, and same-file
-   link to test create policy. It never creates, removes or writes anything in a
-   prospective protected tree, even if the policy is misconfigured;
+4. requires the OS policy to distinguish allowed from denied operations, even
+   on a genuinely fresh create target; the probes never open protected files
+   or mutate a protected tree;
 5. runs the command with every home/config variable redirected into the sandbox;
 6. fails closed on traversal errors and re-snapshots the exact same protected
    candidates before and after, including when the proof or the command failed.
 
-macOS is the only proven backend. Linux and Windows refuse to run (exit 2).
-No egress isolation is claimed here.
+macOS is the only candidate backend. If its policy query is unavailable or
+cannot distinguish fresh create from lookup failure, no command runs. Linux and
+Windows refuse to run (exit 2). No egress isolation is claimed here.
 
 Usage:
 
@@ -36,7 +34,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import errno
 import json
 import os
 import shutil
@@ -52,8 +49,7 @@ EXIT_ISOLATION_UNAVAILABLE = 2
 EXIT_GUARD_FAILED = 3
 
 SANDBOX_EXEC = Path("/usr/bin/sandbox-exec")
-
-DENIED_ERRNOS = {errno.EACCES, errno.EPERM, errno.EROFS}
+DEFAULT_TEMP_PARENT = Path("/private/tmp")
 
 ISOLATED_KEYS = (
     "HOME",
@@ -215,49 +211,68 @@ def _windows_known_folders() -> list[Path]:
     return folders
 
 
-def _account_home(env: dict[str, str], platform: str) -> Path:
-    key = "USERPROFILE" if _is_windows(platform) else "HOME"
-    raw = env.get(key)
-    if not raw:
-        raise IsolationUnavailable(
-            f"{key} is missing; the account home is absent or ambiguous."
-        )
-    path = Path(raw)
-    if not path.is_absolute():
-        raise IsolationUnavailable(f"{key} is not absolute; refusing an unknown root.")
-    home = _canonical(path)
-    if home == Path(home.anchor):
-        raise IsolationUnavailable(f"{key} resolves to the filesystem root.")
-    if not home.is_dir():
-        raise IsolationUnavailable(f"{key} does not resolve to an existing directory.")
-    return home
+def _account_home() -> str:
+    # expanduser() and Path.home() on POSIX consult inherited HOME first.
+    import pwd
+
+    try:
+        return pwd.getpwuid(os.geteuid()).pw_dir
+    except (KeyError, OSError) as exc:
+        raise IsolationUnavailable("cannot determine the OS account home") from exc
+
+
+def _path_chain(path: Path):
+    """Inspect lexical components without following a redirected component."""
+    if (
+        not path.is_absolute() or path.anchor == "//" or ".." in path.parts
+        or any(ord(char) < 32 for char in str(path))
+    ):
+        raise SnapshotError(f"ambiguous protected path: {path!r}")
+    for component in (*reversed(path.parents), path):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            yield component, None
+            return
+        except OSError as exc:
+            raise SnapshotError(f"cannot stat protected path {component}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+            raise SnapshotError(f"redirected protected path: {component}")
+        if component != path and not stat.S_ISDIR(info.st_mode):
+            raise SnapshotError(f"not a directory: {component}")
+        yield component, info
 
 
 def _configured_root(raw: str, key: str) -> Path:
     path = Path(raw)
-    if not path.is_absolute():
-        raise IsolationUnavailable(f"{key} is not absolute; refusing an unknown root.")
-    root = _canonical(path)
-    if root == Path(root.anchor):
-        raise IsolationUnavailable(f"{key} resolves to the filesystem root.")
-    if not root.exists():
-        raise IsolationUnavailable(f"{key} is set but does not exist.")
-    if not root.is_dir():
-        raise IsolationUnavailable(f"{key} is not a directory.")
-    return root
+    if path == Path(path.anchor):
+        raise IsolationUnavailable(f"{key} is empty or the filesystem root.")
+    try:
+        _, info = list(_path_chain(path))[-1]
+    except SnapshotError as exc:
+        raise IsolationUnavailable(f"{key}: {exc}") from exc
+    if info is None or not stat.S_ISDIR(info.st_mode):
+        raise IsolationUnavailable(f"{key} must be an existing directory.")
+    return path
 
 
 def build_protected(env: dict[str, str], platform: str) -> Protected:
-    """Canonical roots and exact credential-bearing candidates, computed once."""
-    home = _account_home(env, platform)
-    roots: list[Path] = [home]
+    """Non-redirected roots and exact credential-bearing candidates."""
+    windows = _is_windows(platform)
+    if windows:
+        homes = [_configured_root(env.get("USERPROFILE", ""), "USERPROFILE")]
+    else:
+        homes = [_configured_root(_account_home(), "OS account home")]
+        if "HOME" in env:
+            homes.append(_configured_root(env["HOME"], "HOME"))
+    roots = list(homes)
     direct_roots: set[Path] = set()
 
     keys = list(CONFIG_ROOT_KEYS)
     if _is_windows(platform):
         keys.extend(WINDOWS_ROOT_KEYS)
         for folder in _windows_known_folders():
-            if folder != home:
+            if folder not in homes:
                 roots.append(folder)
                 direct_roots.add(folder)
     if _is_windows(platform):
@@ -266,12 +281,9 @@ def build_protected(env: dict[str, str], platform: str) -> Protected:
         direct_root_keys = DIRECT_CONFIG_ROOT_KEYS
 
     for key in keys:
-        raw = env.get(key)
-        if not raw:
+        if key not in env:
             continue
-        root = _configured_root(raw, key)
-        if root == home:
-            continue
+        root = _configured_root(env[key], key)
         roots.append(root)
         if key in direct_root_keys:
             direct_roots.add(root)
@@ -280,138 +292,42 @@ def build_protected(env: dict[str, str], platform: str) -> Protected:
     candidates: list[Path] = []
 
     def add_candidate(raw: Path) -> None:
-        if raw.is_symlink() and not raw.exists():
-            raise IsolationUnavailable(f"broken symlink in protected tree: {raw}")
-        candidates.append(_canonical(raw))
+        try:
+            list(_path_chain(raw))
+        except SnapshotError as exc:
+            raise IsolationUnavailable(str(exc)) from exc
+        candidates.append(raw)
 
-    for name in POSIX_DOT_DIRS:
-        add_candidate(home / name)
-    if _is_windows(platform):
-        appdata = _canonical(env["APPDATA"]) if env.get("APPDATA") else home / "AppData" / "Roaming"
-        local = (
-            _canonical(env["LOCALAPPDATA"])
-            if env.get("LOCALAPPDATA")
-            else home / "AppData" / "Local"
-        )
-        for name in WINDOWS_CLIENT_DIRS:
-            add_candidate(appdata / name)
-            add_candidate(local / name)
-        add_candidate(home / ".config")
-    else:
-        support = home / "Library" / "Application Support"
-        for name in POSIX_APP_SUPPORT_DIRS:
-            add_candidate(support / name)
-        for name in ("opencode", "kilo", "roo"):
-            add_candidate(home / ".config" / name)
-        add_candidate(home / "AppData" / "Local" / "Claude")
-        add_candidate(home / "AppData" / "Local" / "Claude-3p")
-        add_candidate(home / "AppData" / "Local" / "hermes")
+    for home in _dedupe(homes):
+        for name in POSIX_DOT_DIRS:
+            add_candidate(home / name)
+        if windows:
+            appdata = Path(env["APPDATA"]) if env.get("APPDATA") else home / "AppData/Roaming"
+            local = Path(env["LOCALAPPDATA"]) if env.get("LOCALAPPDATA") else home / "AppData/Local"
+            for name in WINDOWS_CLIENT_DIRS:
+                add_candidate(appdata / name)
+                add_candidate(local / name)
+            add_candidate(home / ".config")
+        else:
+            support = home / "Library" / "Application Support"
+            for name in POSIX_APP_SUPPORT_DIRS:
+                add_candidate(support / name)
+            for name in ("opencode", "kilo", "roo", "Claude-3p/configLibrary"):
+                add_candidate(home / ".config" / name)
+            add_candidate(home / "AppData" / "Local" / "Claude")
+            add_candidate(home / "AppData" / "Local" / "Claude-3p")
+            add_candidate(home / "AppData" / "Local" / "hermes")
 
-    for root in roots[1:]:
+    for root in roots:
         if root in direct_roots:
             add_candidate(root)
-        else:
+        elif root not in homes:
             for name in POSIX_DOT_DIRS:
                 add_candidate(root / name)
             for name in WINDOWS_CLIENT_DIRS:
                 add_candidate(root / name)
 
-    candidates = _dedupe(candidates)
-
-    # A valid symlink can point outside the account home. Protect its canonical
-    # target as well, or refuse it when the target is not a stable directory.
-    outside = [path for path in candidates if not any(path == root or root in path.parents for root in roots)]
-    for path in outside:
-        if path.exists() and path.is_dir():
-            roots.append(path)
-    roots = _dedupe(roots)
-    return Protected(tuple(roots), tuple(candidates))
-
-
-CREDENTIAL_NAME_HINTS = (
-    ".claude",
-    ".codex",
-    ".openclaw",
-    ".hermes",
-    ".codebuddy",
-    ".workbuddy",
-    ".cursor",
-    ".vscode",
-    ".kilo",
-    "auth",
-    "credential",
-    "token",
-    "secret",
-    "keychain",
-    ".env",
-)
-
-
-def _safe_sample(item: Path, root: Path) -> bool:
-    try:
-        relative = str(item.relative_to(root)).lower()
-    except ValueError:
-        relative = item.name.lower()
-    return not any(hint in relative for hint in CREDENTIAL_NAME_HINTS)
-
-
-def _sample_supports_probes(item: Path) -> bool:
-    """The sample must be writable and support same-file link before we rely on EPERM."""
-    try:
-        fd = os.open(item, os.O_WRONLY)
-    except OSError:
-        return False
-    os.close(fd)
-    try:
-        os.link(item, item)
-    except OSError as exc:
-        return exc.errno == errno.EEXIST
-    return False
-
-
-def _read_supports_probe(path: Path) -> bool:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError:
-        return False
-    os.close(fd)
-    return True
-
-
-def select_sample(root: Path, max_entries: int = 5000) -> Path:
-    """Find a harmless regular file without reading contents, for non-mutating checks."""
-    seen = 0
-    for current, dirs, files in os.walk(root, followlinks=False, onerror=_snapshot_walk_error):
-        seen += len(dirs) + len(files)
-        if seen > max_entries:
-            break
-        for name in files:
-            item = Path(current) / name
-            if not _safe_sample(item, root):
-                continue
-            try:
-                info = item.lstat()
-            except OSError as exc:
-                raise SnapshotError(f"cannot inspect {item}: {exc}") from exc
-            if stat.S_ISREG(info.st_mode) and not item.is_symlink() and _sample_supports_probes(item):
-                return item
-    raise IsolationUnavailable(f"no non-credential regular file under {root} for a write proof.")
-
-
-def write_proofs(protected: Protected) -> list[tuple[Path, Path]]:
-    proofs: list[tuple[Path, Path]] = []
-    for root in protected.roots:
-        if not root.exists():
-            raise IsolationUnavailable(f"protected root disappeared: {root}")
-        proofs.append((root, select_sample(root)))
-    for candidate in protected.candidates:
-        if any(candidate == root or root in candidate.parents for root in protected.roots):
-            continue
-        if not candidate.exists():
-            continue
-        source = candidate if candidate.is_file() else select_sample(candidate)
-        proofs.append((candidate, source))
-    return proofs
+    return Protected(tuple(roots), tuple(_dedupe(candidates)))
 
 
 def _seatbelt_quote(path: str | Path) -> str:
@@ -457,36 +373,43 @@ def require_backend(platform: str) -> str:
 
 
 def validate_allocation_parent(parent: Path, roots: tuple[Path, ...]) -> Path:
-    canonical = _canonical(parent)
-    if not canonical.is_dir():
-        raise IsolationUnavailable("sandbox allocation parent is not a directory.")
+    parent = _configured_root(str(parent), "sandbox allocation parent")
+    chain = [info for _, info in _path_chain(parent)]
+    info = chain[-1]
+    if info is None:
+        raise IsolationUnavailable("sandbox allocation parent disappeared.")
+    if info.st_uid not in (0, os.geteuid()) or (
+        info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+    ):
+        raise IsolationUnavailable("unsafe sandbox allocation parent ownership or mode.")
+    ancestry = {(item.st_dev, item.st_ino) for item in chain}
     for root in roots:
-        if canonical == root or root in canonical.parents:
+        info = root.lstat()
+        if (info.st_dev, info.st_ino) in ancestry:
             raise IsolationUnavailable(
                 "sandbox allocation parent is inside a protected root; refusing to allocate."
             )
-    return canonical
+    return parent
 
 
 def allocate_sandbox(requested: Path | None, roots: tuple[Path, ...]) -> Path:
     if requested is None:
-        parent = validate_allocation_parent(Path(tempfile.gettempdir()), roots)
+        # gettempdir() can create a test file in inherited TMPDIR before returning.
+        parent = validate_allocation_parent(DEFAULT_TEMP_PARENT, roots)
         sandbox = Path(tempfile.mkdtemp(prefix="alloto-d1-isolation-", dir=parent))
     else:
-        if requested.exists() or requested.is_symlink():
-            raise IsolationUnavailable(
-                "--sandbox must be a fresh path; refusing an existing directory."
-            )
-        if not requested.is_absolute():
-            raise IsolationUnavailable("--sandbox must be absolute.")
+        if (not requested.is_absolute() or requested == Path(requested.anchor)
+                or requested.name == ".." or any(ord(c) < 32 for c in requested.name)):
+            raise IsolationUnavailable("--sandbox must be a fresh absolute path.")
         parent = validate_allocation_parent(requested.parent, roots)
         sandbox = parent / requested.name
-        if sandbox.exists() or sandbox.is_symlink():
-            raise IsolationUnavailable("--sandbox resolves to an existing path.")
-        os.mkdir(sandbox, 0o700)
-    os.chmod(sandbox, 0o700)
-    if stat.S_IMODE(sandbox.stat().st_mode) & 0o077:
-        raise IsolationUnavailable("sandbox directory is not private.")
+        try:
+            os.mkdir(sandbox, 0o700)
+        except FileExistsError as exc:
+            raise IsolationUnavailable("--sandbox must be a fresh path.") from exc
+    info = sandbox.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise IsolationUnavailable("sandbox directory is not private and owned by this account.")
     return sandbox
 
 
@@ -509,12 +432,23 @@ def allow_roots(sandbox: Path, env: dict[str, str], protected: Protected) -> lis
     for key in ("CARGO_HOME", "RUSTUP_HOME"):
         if env.get(key):
             roots.append(_canonical(env[key]))
+
+    def identities(path: Path) -> list[tuple[int, int] | None]:
+        return [(info.st_dev, info.st_ino) if info else None for _, info in _path_chain(path)]
+
+    protected_chains = [(path, identities(path)) for path in protected.candidates]
+    root_identities = {identities(path)[-1] for path in protected.roots}
     for allow in roots:
-        for candidate in protected.candidates:
+        allow_chain = identities(allow)
+        if root_identities.intersection(allow_chain[-1:]):
+            raise IsolationUnavailable(f"writable root equals a protected root: {allow}")
+        for candidate, candidate_chain in protected_chains:
             if (
                 candidate == allow
                 or allow in candidate.parents
                 or candidate in allow.parents
+                or (allow_chain[-1] is not None and allow_chain[-1] in candidate_chain)
+                or (candidate_chain[-1] is not None and candidate_chain[-1] in allow_chain)
             ):
                 raise IsolationUnavailable(
                     f"writable toolchain root overlaps protected config: {allow}"
@@ -528,52 +462,46 @@ def _snapshot_walk_error(error: OSError) -> None:
 
 def snapshot(paths: tuple[Path, ...], walk=os.walk) -> list[tuple]:
     """Metadata-only snapshot; any traversal error aborts the guard."""
-    entries: list[tuple] = []
-    for path in paths:
+    entries: set[tuple] = set()
+
+    def record(item: Path) -> None:
         try:
-            path_info = path.lstat()
-        except FileNotFoundError:
-            entries.append((str(path), "absent"))
-            continue
+            info = item.lstat()
         except OSError as exc:
-            raise SnapshotError(f"cannot stat protected path {path}: {exc}") from exc
-        if stat.S_ISLNK(path_info.st_mode):
-            if not path.exists():
-                raise SnapshotError(f"broken symlink in protected tree: {path}")
-            raise SnapshotError(f"symlink in protected tree: {path}")
-        if not stat.S_ISDIR(path_info.st_mode):
-            entries.append(
-                (str(path), "file", path_info.st_size, path_info.st_mtime_ns, path_info.st_mode)
-            )
+            raise SnapshotError(f"cannot stat {item}: {exc}") from exc
+        if getattr(info, "st_reparse_tag", 0) or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+            raise SnapshotError(f"redirected or unsupported protected entry: {item}")
+        entries.add((str(item), "dir" if stat.S_ISDIR(info.st_mode) else "file",
+                     info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                     info.st_mtime_ns, info.st_ctime_ns))
+
+    for path in paths:
+        chain = list(_path_chain(path))
+        for parent, info in chain[:-1]:
+            entries.add((str(parent), "ancestor", info.st_dev, info.st_ino))
+        last, info = chain[-1]
+        if info is None:
+            entries.add((str(path), "absent", str(last)))
+            continue
+        record(path)
+        if not stat.S_ISDIR(info.st_mode):
             continue
         for current, dirs, files in walk(path, followlinks=False, onerror=_snapshot_walk_error):
             current_path = Path(current)
-            try:
-                info = current_path.lstat()
-            except OSError as exc:
-                raise SnapshotError(f"cannot stat {current_path}: {exc}") from exc
-            entries.append(
-                (str(current_path), "dir", info.st_size, info.st_mtime_ns, info.st_mode)
-            )
-            for name in files:
-                item = current_path / name
-                try:
-                    info = item.lstat()
-                except OSError as exc:
-                    raise SnapshotError(f"cannot stat {item}: {exc}") from exc
-                entries.append(
-                    (str(item), info.st_size, info.st_mtime_ns, info.st_mode, item.is_symlink())
-                )
-            for name in dirs:
-                item = current_path / name
-                try:
-                    info = item.lstat()
-                except OSError as exc:
-                    raise SnapshotError(f"cannot stat {item}: {exc}") from exc
-                entries.append(
-                    (str(item), "dir-entry", info.st_size, info.st_mtime_ns, info.st_mode)
-                )
-    return sorted(entries, key=repr)
+            record(current_path)
+            for name in dirs + files:
+                record(current_path / name)
+    return sorted(entries)
+
+
+def snapshot_protected(protected: Protected) -> list[tuple]:
+    entries = snapshot(protected.candidates)
+    for root in protected.roots:
+        for component, info in _path_chain(root):
+            if info is None or not stat.S_ISDIR(info.st_mode):
+                raise SnapshotError(f"protected root disappeared: {root}")
+            entries.append((str(component), "root chain", info.st_dev, info.st_ino, info.st_mode))
+    return entries
 
 
 def verify_unchanged(before: list[tuple], after: list[tuple]) -> list[str]:
@@ -585,107 +513,78 @@ def verify_unchanged(before: list[tuple], after: list[tuple]) -> list[str]:
     return changed[:10]
 
 
-def _probe_result(path: Path, operation: str, expected: str, outcome: str, detail: str) -> dict:
-    return {
-        "path": str(path),
-        "operation": operation,
-        "expected": expected,
-        "outcome": outcome,
-        "detail": detail,
-    }
+def probe_expectations(protected: Protected, sandbox: Path) -> dict[tuple[str, str], str]:
+    """The parent owns every operation, path and required result."""
+    expected = {}
+    fresh_name = f"alloto-d1-fresh-{uuid.uuid4().hex}"
 
+    def expect_fresh(path: Path, outcome: str) -> None:
+        if list(_path_chain(path))[-1][1] is not None:
+            raise SnapshotError(f"expected a fresh create target: {path}")
+        expected["file-write-create", str(path)] = outcome
 
-def _open_write_allowed(path: Path) -> tuple[str, str]:
-    try:
-        fd = os.open(path, os.O_WRONLY)
-    except OSError as exc:
-        outcome = "denied" if exc.errno in DENIED_ERRNOS else "unproven"
-        return outcome, f"{exc.errno}: {exc.strerror}"
-    os.close(fd)
-    return "allowed", "open O_WRONLY without writing"
-
-
-def _link_create_allowed(path: Path) -> tuple[str, str]:
-    try:
-        os.link(path, path)
-    except OSError as exc:
-        if exc.errno == errno.EEXIST:
-            return "allowed", "same-file link returned EEXIST"
-        if exc.errno in DENIED_ERRNOS:
-            return "denied", f"{exc.errno}: {exc.strerror}"
-        return "unproven", f"{exc.errno}: {exc.strerror}"
-    return "unproven", "same-file link unexpectedly succeeded"
-
-
-def _open_read_allowed(path: Path) -> tuple[str, str]:
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except OSError as exc:
-        outcome = "denied" if exc.errno in DENIED_ERRNOS else "unproven"
-        return outcome, f"{exc.errno}: {exc.strerror}"
-    os.close(fd)
-    return "allowed", "open O_RDONLY without reading data"
+    expect_fresh(sandbox / fresh_name, "allowed")
+    for path in _dedupe(list(protected.roots + protected.candidates)):
+        info = list(_path_chain(path))[-1][1]
+        if info is None:
+            if path in protected.roots:
+                raise SnapshotError(f"protected root disappeared: {path}")
+            expect_fresh(path, "denied")
+            continue
+        if stat.S_ISDIR(info.st_mode):
+            expect_fresh(path / fresh_name, "denied")
+        expected["file-write-data", str(path)] = "denied"
+        if path in protected.candidates:
+            expected["file-read-data", str(path)] = "denied"
+            expected["file-read-metadata", str(path)] = "denied"
+    for op in ("file-write-data", "file-read-data", "file-read-metadata"):
+        expected[op, str(sandbox / "seatbelt.sb")] = "allowed"
+    return expected
 
 
 def probe_main(spec_json: str) -> int:
-    """Non-mutating policy oracle. Runs inside the sandbox."""
-    spec = json.loads(spec_json)
-    sandbox = Path(spec["sandbox"])
-    results: list[dict] = []
-
-    for root, sample in spec["write"]:
-        root_path = Path(root)
-        sample_path = Path(sample)
-        outcome, detail = _open_write_allowed(sample_path)
-        results.append(_probe_result(root_path, "write-data", "denied", outcome, detail))
-        outcome, detail = _link_create_allowed(sample_path)
-        results.append(_probe_result(root_path, "write-create", "denied", outcome, detail))
-
-    for path in spec["read"]:
-        path_obj = Path(path)
-        outcome, detail = _open_read_allowed(path_obj)
-        results.append(_probe_result(path_obj, "read", "denied", outcome, detail))
-
-    control_dir = sandbox / "control"
-    control_file = control_dir / "control-probe"
+    """Consult Seatbelt policy for the current process; never open the targets."""
     try:
-        control_dir.mkdir(mode=0o700)
-        with open(control_file, "xb") as handle:
-            handle.write(b"control")
-            handle.flush()
-            os.fsync(handle.fileno())
-        with open(control_file, "rb") as handle:
-            if handle.read() != b"control":
-                raise OSError("control readback mismatch")
-        link_outcome, link_detail = _link_create_allowed(control_file)
-        results.append(
-            _probe_result(
-                control_file,
-                "control-link",
-                "allowed",
-                link_outcome,
-                link_detail,
-            )
-        )
-        control_file.unlink()
-        control_ok = not any(control_dir.iterdir())
-    except OSError as exc:
-        control_ok = False
-        control_detail = str(exc)
-    else:
-        control_detail = "create/write/read/remove in disposable sandbox"
-    results.append(
-        _probe_result(
-            control_dir,
-            "control",
-            "allowed",
-            "allowed" if control_ok else "unproven",
-            control_detail,
-        )
-    )
+        library = ctypes.CDLL("/usr/lib/libsandbox.1.dylib", use_errno=True)
+        check = library.sandbox_check
+        check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        check.restype = ctypes.c_int
+        # SANDBOX_FILTER_PATH (SPI); the parent requires a permissive baseline
+        # for every exact target, since lookup failure can also look like denial.
+        path_filter = 1 | ctypes.c_int.in_dll(library, "SANDBOX_CHECK_NO_REPORT").value
+    except (AttributeError, OSError, ValueError) as exc:
+        print(f"OS policy query unavailable: {exc}", file=sys.stderr)
+        return 1
+    results = []
+    for operation, path in json.loads(spec_json):
+        ctypes.set_errno(0)
+        result = check(os.getpid(), operation.encode("ascii"), path_filter,
+                       ctypes.c_char_p(os.fsencode(path)))
+        outcome = {0: "allowed", 1: "denied"}.get(result, "unproven")
+        results.append([operation, path, "unproven" if ctypes.get_errno() else outcome])
+    print(json.dumps(results))
+    return 0
 
-    print(json.dumps(results, sort_keys=True))
-    return 0 if all(item["outcome"] == item["expected"] for item in results) else 1
+
+def verify_probe(probe: subprocess.CompletedProcess, expected: dict[tuple[str, str], str]) -> bool:
+    if probe.returncode or not probe.stdout:
+        return False
+    try:
+        rows = json.loads(probe.stdout)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(rows, list) or len(rows) != len(expected):
+        return False
+    observed = {}
+    for row in rows:
+        if (not isinstance(row, list) or len(row) != 3
+                or not all(isinstance(field, str) for field in row)):
+            return False
+        op, path, outcome = row
+        if (op, path) in observed:
+            return False
+        observed[op, path] = outcome
+    return observed == expected
 
 
 def run_in_sandbox(
@@ -711,10 +610,10 @@ def _cleanup(sandbox: Path, keep: bool) -> None:
 
 
 def _postcheck(
-    before: list[tuple], candidates: tuple[Path, ...]
+    before: list[tuple], protected: Protected
 ) -> list[str] | None:
     try:
-        after = snapshot(candidates)
+        after = snapshot_protected(protected)
     except SnapshotError as exc:
         print(f"FAILED: postcheck could not traverse the protected tree: {exc}", file=sys.stderr)
         return None
@@ -736,7 +635,6 @@ def main(
     *,
     environ: dict[str, str] | None = None,
     platform: str | None = None,
-    command_runner=None,
 ) -> int:
     parser = argparse.ArgumentParser(
         description="Run config-writing tests behind a fail-closed real-path isolation proof."
@@ -768,152 +666,68 @@ def main(
     try:
         require_backend(platform)
         protected = build_protected(env, platform)
-    except IsolationUnavailable as exc:
+    except (IsolationUnavailable, SnapshotError, OSError) as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
-        print("BLOCKED: no command ran and no config file was touched.", file=sys.stderr)
+        print("BLOCKED: no command ran.", file=sys.stderr)
         return EXIT_ISOLATION_UNAVAILABLE
 
     try:
+        before = snapshot_protected(protected)
+    except SnapshotError as exc:
+        print(f"FAILED: cannot snapshot protected tree before the proof: {exc}", file=sys.stderr)
+        return EXIT_GUARD_FAILED
+
+    try:
         sandbox = allocate_sandbox(args.sandbox, protected.roots)
-        prepare_sandbox(sandbox)
-    except (IsolationUnavailable, OSError) as exc:
+    except (IsolationUnavailable, SnapshotError, OSError) as exc:
         print(f"BLOCKED: {exc}", file=sys.stderr)
         print("BLOCKED: no command ran.", file=sys.stderr)
         return EXIT_ISOLATION_UNAVAILABLE
 
     keep = args.keep_sandbox or args.sandbox is not None
-    isolated = isolate_env(env, sandbox, platform)
-    profile = sandbox / "seatbelt.sb"
     try:
-        profile.write_text(
-            seatbelt_profile(
-                list(protected.roots) + list(protected.candidates),
-                list(protected.candidates),
-                allow_roots(sandbox, env, protected),
-            ),
-            encoding="utf-8",
-        )
-    except (IsolationUnavailable, OSError) as exc:
-        print(f"BLOCKED: {exc}", file=sys.stderr)
-        _cleanup(sandbox, keep)
-        return EXIT_ISOLATION_UNAVAILABLE
-
-    try:
-        before = snapshot(protected.candidates)
-    except SnapshotError as exc:
-        print(f"FAILED: cannot snapshot protected tree before the proof: {exc}", file=sys.stderr)
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-
-    try:
-        proofs = write_proofs(protected)
-    except (IsolationUnavailable, SnapshotError) as exc:
-        print(f"FAILED: cannot build a non-mutating proof: {exc}", file=sys.stderr)
-        _postcheck(before, protected.candidates)
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-
-    existing_reads = [
-        path
-        for path in protected.candidates
-        if path.exists() and _read_supports_probe(path)
-    ]
-    if not proofs:
-        print("FAILED: no protected root could be proven.", file=sys.stderr)
-        _postcheck(before, protected.candidates)
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-
-    spec = json.dumps(
-        {
-            "sandbox": str(sandbox),
-            "write": [[str(root), str(sample)] for root, sample in proofs],
-            "read": [str(path) for path in existing_reads],
-        }
-    )
-    try:
-        probe = run_in_sandbox(
-            [sys.executable, str(Path(__file__).resolve()), "--_probe", spec],
-            profile,
-            isolated,
-            str(sandbox),
-            capture_output=True,
-        )
-    except OSError as exc:
-        print(f"FAILED: could not start the OS sandbox: {exc}", file=sys.stderr)
-        _postcheck(before, protected.candidates)
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-
-    violations = []
-    results = []
-    if probe.stdout:
-        try:
-            parsed = json.loads(probe.stdout)
-        except json.JSONDecodeError:
-            parsed = []
-        if isinstance(parsed, list):
-            results = [item for item in parsed if isinstance(item, dict)]
-    expected = []
-    for root, _sample in proofs:
-        expected.append((str(root), "write-data"))
-        expected.append((str(root), "write-create"))
-    expected.extend((str(path), "read") for path in existing_reads)
-    expected.append((str(sandbox / "control"), "control"))
-    expected.append((str(sandbox / "control" / "control-probe"), "control-link"))
-    observed = [(item.get("path"), item.get("operation")) for item in results]
-    if len(results) != len(expected) or set(observed) != set(expected):
-        violations.append({"operation": "coverage", "expected": expected, "observed": observed})
-    violations.extend(
-        item for item in results if item.get("outcome") != item.get("expected")
-    )
-    if probe.returncode != 0 or violations or not probe.stdout:
-        print(
-            "FAILED: OS sandbox proof failed; every expected denial was not verified.",
-            file=sys.stderr,
-        )
-        if probe.stdout:
-            print(probe.stdout.rstrip(), file=sys.stderr)
-        for item in violations:
-            print(f"  unverified: {item}", file=sys.stderr)
-        if probe.stderr:
-            print(probe.stderr.rstrip(), file=sys.stderr)
-        _postcheck(before, protected.candidates)
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-    print(
-        f"proof: {len(proofs)} protected root(s) write-denied; "
-        f"{len(existing_reads)} config candidate(s) read-denied; control write allowed"
-    )
-
-    try:
+        prepare_sandbox(sandbox)
+        profile = sandbox / "seatbelt.sb"
+        profile.write_text(seatbelt_profile(
+            list(protected.roots + protected.candidates), list(protected.candidates),
+            allow_roots(sandbox, env, protected),
+        ), encoding="utf-8")
+        baseline = sandbox / "baseline.sb"
+        baseline.write_text("(version 1)\n(allow default)\n", encoding="utf-8")
+        expected = probe_expectations(protected, sandbox)
+        probe_command = [sys.executable, "-I", "-B", "-S", str(Path(__file__).resolve()),
+                         "--_probe", json.dumps(list(expected))]
+        # A lookup failure can look like a denial. Use the same exact paths
+        # and operations in both profiles, including not-yet-existing names.
+        for policy, outcomes, label in (
+            (baseline, dict.fromkeys(expected, "allowed"), "permissive baseline (including fresh create)"),
+            (profile, expected, "enforcing policy"),
+        ):
+            probe = run_in_sandbox(probe_command, policy, isolate_env({}, sandbox, platform),
+                                   str(sandbox), capture_output=True)
+            if not verify_probe(probe, outcomes):
+                if probe.stderr:
+                    print(probe.stderr.rstrip(), file=sys.stderr)
+                raise IsolationUnavailable(f"OS policy query did not verify the {label}")
+        print(f"proof: {len(expected)} OS policy outcomes verified in each profile")
         if args.check_only:
             command_rc = 0
-        elif command_runner is None:
-            command_rc = run_in_sandbox(
-                command, profile, isolated, os.getcwd()
-            ).returncode
         else:
-            result = command_runner(command, env=isolated, cwd=os.getcwd())
-            command_rc = result if isinstance(result, int) else result.returncode
-    except OSError as exc:
-        print(f"FAILED: could not start the command: {exc}", file=sys.stderr)
-        command_rc = 127
-    except Exception as exc:  # pragma: no cover - defensive
-        print(f"FAILED: command wrapper aborted: {exc}", file=sys.stderr)
-        command_rc = 127
+            try:
+                command_rc = run_in_sandbox(
+                    command, profile, isolate_env(env, sandbox, platform), os.getcwd()
+                ).returncode
+            except OSError as exc:
+                print(f"FAILED: could not start the command: {exc}", file=sys.stderr)
+                command_rc = 127
+    except (IsolationUnavailable, SnapshotError, OSError) as exc:
+        print(f"FAILED: {exc}; no command ran.", file=sys.stderr)
+        command_rc = EXIT_GUARD_FAILED
     finally:
-        changed = _postcheck(before, protected.candidates)
-
-    if changed is None:
+        changed = _postcheck(before, protected)
         _cleanup(sandbox, keep)
+    if changed != []:
         return EXIT_GUARD_FAILED
-    if changed:
-        _cleanup(sandbox, keep)
-        return EXIT_GUARD_FAILED
-    _cleanup(sandbox, keep)
-    if command_rc != 0:
-        print(f"command exited with status {command_rc}", file=sys.stderr)
     return command_rc
 
 

@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -51,7 +52,7 @@ def fake_roots(tmp: Path) -> dict[str, str]:
 
 
 def make_tree(env: dict[str, str], *, windows: bool = False) -> None:
-    """Create every configured root and one harmless sample file in each."""
+    """Create configured roots and harmless stand-ins for client files."""
     for key in isolation.CONFIG_ROOT_KEYS + (
         isolation.WINDOWS_ROOT_KEYS if windows else ()
     ):
@@ -76,33 +77,37 @@ def make_tree(env: dict[str, str], *, windows: bool = False) -> None:
         (support / "settings.json").write_text("{}")
 
 
-def sandboxed_probe(profile_text: str, spec: dict, sandbox: Path):
-    profile = sandbox / "test.sb"
-    profile.write_text(profile_text, encoding="utf-8")
-    return subprocess.run(
-        [
-            str(isolation.SANDBOX_EXEC),
-            "-f",
-            str(profile),
-            sys.executable,
-            str(Path(__file__).resolve().parent / "d1_config_isolation.py"),
-            "--_probe",
-            json.dumps(spec),
-        ],
-        capture_output=True,
-        text=True,
-        env=isolation.isolate_env(os.environ, sandbox, "darwin"),
-        cwd=str(sandbox),
-    )
+def protected_fixture(env: dict[str, str]):
+    with mock.patch.object(isolation, "_account_home", return_value=env["HOME"]):
+        return isolation.build_protected(env, "darwin")
 
 
 class ProtectedTreeTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "requires POSIX account lookup")
+    def test_os_account_and_distinct_inherited_home_are_both_protected(self):
+        import pwd
+
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            account, inherited = tmp / "account", tmp / "inherited"
+            account.mkdir()
+            inherited.mkdir()
+            def account_by_uid(uid):
+                self.assertEqual(uid, os.geteuid())
+                return SimpleNamespace(pw_dir=str(account))
+
+            with mock.patch.object(pwd, "getpwuid", side_effect=account_by_uid):
+                protected = isolation.build_protected({"HOME": str(inherited)}, "darwin")
+            self.assertEqual(protected.roots, (account, inherited))
+            for home in (account, inherited):
+                self.assertIn(home / ".config/Claude-3p/configLibrary", protected.candidates)
+
     def test_posix_roots_include_original_config_variables_and_xdg(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             env = fake_roots(root)
             make_tree(env)
-            protected = isolation.build_protected(env, "darwin")
+            protected = protected_fixture(env)
             for key in (
                 "HOME",
                 "CODEX_HOME",
@@ -127,16 +132,31 @@ class ProtectedTreeTests(unittest.TestCase):
     def test_missing_account_home_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
-            env.pop("HOME")
-            with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.build_protected(env, "darwin")
+            Path(env["HOME"]).mkdir()
+            with mock.patch.object(isolation, "_account_home", return_value=str(Path(raw) / "missing")):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    isolation.build_protected(env, "darwin")
+
+    def test_missing_inherited_home_uses_the_os_account_only(self):
+        with tempfile.TemporaryDirectory() as raw:
+            account = Path(raw).resolve()
+            with mock.patch.object(isolation, "_account_home", return_value=str(account)):
+                protected = isolation.build_protected({}, "darwin")
+            self.assertEqual(protected.roots, (account,))
+
+    def test_relative_inherited_home_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            with mock.patch.object(isolation, "_account_home", return_value=str(Path(raw).resolve())):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    isolation.build_protected({"HOME": "relative"}, "darwin")
 
     def test_relative_configured_root_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
+            Path(env["HOME"]).mkdir()
             env["CODEX_HOME"] = "relative/codex"
             with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.build_protected(env, "darwin")
+                protected_fixture(env)
 
     def test_absent_configured_root_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -144,9 +164,9 @@ class ProtectedTreeTests(unittest.TestCase):
             make_tree(env)
             shutil.rmtree(env["CODEX_HOME"])
             with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.build_protected(env, "darwin")
+                protected_fixture(env)
 
-    def test_symlinked_candidate_protects_its_canonical_target(self):
+    def test_symlinked_candidate_fails_closed_without_following_its_target(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
             env = fake_roots(tmp)
@@ -159,8 +179,8 @@ class ProtectedTreeTests(unittest.TestCase):
                 os.symlink(target, home / ".claude", target_is_directory=True)
             except (OSError, NotImplementedError):
                 self.skipTest("this platform cannot create directory symlinks")
-            protected = isolation.build_protected(env, "darwin")
-            self.assertIn(Path(os.path.realpath(target)), protected.roots)
+            with self.assertRaisesRegex(isolation.IsolationUnavailable, "redirected protected path"):
+                protected_fixture(env)
 
     def test_broken_candidate_symlink_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -173,14 +193,29 @@ class ProtectedTreeTests(unittest.TestCase):
             except (OSError, NotImplementedError):
                 self.skipTest("this platform cannot create symlinks")
             with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.build_protected(env, "darwin")
+                protected_fixture(env)
+
+    def test_redirected_inherited_home_is_refused(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            account = tmp / "account"
+            account.mkdir()
+            redirect = tmp / "redirect"
+            try:
+                redirect.symlink_to(account, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("this platform cannot create directory symlinks")
+            with (mock.patch.object(isolation, "_account_home", return_value=str(account)),
+                  self.assertRaisesRegex(isolation.IsolationUnavailable, "redirected protected path")):
+                isolation.build_protected({"HOME": str(redirect)}, "darwin")
 
     def test_windows_roots_and_candidates_cover_appdata_and_localappdata(self):
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
             env = fake_roots(tmp)
             make_tree(env, windows=True)
-            protected = isolation.build_protected(env, "win32")
+            with mock.patch.object(isolation, "_windows_known_folders", return_value=[]):
+                protected = isolation.build_protected(env, "win32")
             for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "OneDrive"):
                 self.assertIn(Path(os.path.realpath(env[key])), protected.roots, key)
             texts = {str(path) for path in protected.candidates}
@@ -204,22 +239,30 @@ class BackendTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == "nt", "POSIX directory modes are not meaningful on Windows")
 class AllocationTests(unittest.TestCase):
+    def test_default_temp_selection_never_calls_gettempdir(self):
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw).resolve()
+            with (mock.patch.object(isolation, "DEFAULT_TEMP_PARENT", parent),
+                  mock.patch.object(tempfile, "gettempdir", side_effect=AssertionError("tempfile probing"))):
+                sandbox = isolation.allocate_sandbox(None, ())
+            self.assertEqual(sandbox.parent, parent)
+
     def test_allocation_parent_inside_a_protected_root_is_refused(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
             make_tree(env)
-            protected = isolation.build_protected(env, "darwin")
+            protected = protected_fixture(env)
+            parent = Path(env["HOME"]) / "tmp"
+            parent.mkdir()
             with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.validate_allocation_parent(
-                    Path(env["HOME"]) / "tmp", protected.roots
-                )
+                isolation.validate_allocation_parent(parent, protected.roots)
 
     def test_existing_sandbox_path_is_refused(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
             make_tree(env)
-            protected = isolation.build_protected(env, "darwin")
-            existing = Path(raw) / "already-there"
+            protected = protected_fixture(env)
+            existing = Path(raw).resolve() / "already-there"
             existing.mkdir()
             with self.assertRaises(isolation.IsolationUnavailable):
                 isolation.allocate_sandbox(existing, protected.roots)
@@ -229,37 +272,39 @@ class AllocationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
             make_tree(env)
-            protected = isolation.build_protected(env, "darwin")
-            sandbox = isolation.allocate_sandbox(Path(raw) / "fresh", protected.roots)
+            protected = protected_fixture(env)
+            sandbox = isolation.allocate_sandbox(Path(raw).resolve() / "fresh", protected.roots)
             self.assertEqual(stat.S_IMODE(sandbox.stat().st_mode), 0o700)
 
     def test_default_temp_parent_inside_a_protected_root_is_refused(self):
         with tempfile.TemporaryDirectory() as raw:
             env = fake_roots(Path(raw))
             make_tree(env)
-            protected = isolation.build_protected(env, "darwin")
-            with mock.patch.object(
-                isolation.tempfile, "gettempdir", return_value=env["HOME"]
-            ):
+            protected = protected_fixture(env)
+            before = set(Path(env["HOME"]).iterdir())
+            with mock.patch.object(isolation, "DEFAULT_TEMP_PARENT", Path(env["HOME"])):
                 with self.assertRaises(isolation.IsolationUnavailable):
                     isolation.allocate_sandbox(None, protected.roots)
-            self.assertEqual(
-                [path.name for path in Path(env["HOME"]).iterdir() if path.name.startswith("alloto-d1-isolation-")],
-                [],
-            )
-
-    def test_root_without_a_safe_sample_fails_closed(self):
-        with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw) / "empty"
-            root.mkdir()
-            with self.assertRaises(isolation.IsolationUnavailable):
-                isolation.select_sample(root)
+            self.assertEqual(set(Path(env["HOME"]).iterdir()), before)
 
 
 class SnapshotTests(unittest.TestCase):
+    def test_postcheck_refuses_redirection_at_an_intermediate_component(self):
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw).resolve()
+            target = parent / "real"
+            target.mkdir()
+            candidate = parent / "redirect" / "absent"
+            try:
+                candidate.parent.symlink_to(target, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("this platform cannot create directory symlinks")
+            with self.assertRaises(isolation.SnapshotError):
+                isolation.snapshot((candidate,))
+
     def test_snapshot_records_metadata_not_contents(self):
         with tempfile.TemporaryDirectory() as raw:
-            target = Path(raw) / ".claude"
+            target = Path(raw).resolve() / ".claude"
             target.mkdir()
             (target / "secret.json").write_text('{"token": "canary"}', encoding="utf-8")
             entries = isolation.snapshot((target,))
@@ -269,14 +314,14 @@ class SnapshotTests(unittest.TestCase):
 
     def test_snapshot_records_a_config_file_candidate(self):
         with tempfile.TemporaryDirectory() as raw:
-            candidate = Path(raw) / ".claude.json"
+            candidate = Path(raw).resolve() / ".claude.json"
             candidate.write_text("{}", encoding="utf-8")
             entries = isolation.snapshot((candidate,))
-            self.assertEqual(entries[0][1], "file")
+            self.assertIn((str(candidate), "file"), [entry[:2] for entry in entries])
 
     def test_traversal_error_fails_closed(self):
         with tempfile.TemporaryDirectory() as raw:
-            target = Path(raw) / ".claude"
+            target = Path(raw).resolve() / ".claude"
             target.mkdir()
 
             def failing_walk(path, *, followlinks, onerror):
@@ -287,14 +332,17 @@ class SnapshotTests(unittest.TestCase):
                 isolation.snapshot((target,), walk=failing_walk)
 
     def test_verify_unchanged_reports_a_mutation(self):
-        before = isolation.snapshot((Path("/does/not/exist"),))
-        self.assertEqual(isolation.verify_unchanged(before, before), [])
-        after = before + [(("/does/not/exist", 1, 0),)]
-        self.assertTrue(isolation.verify_unchanged(before, after))
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            candidate = root / "file"
+            before = isolation.snapshot((candidate,))
+            self.assertEqual(isolation.verify_unchanged(before, before), [])
+            candidate.write_text("fixture")
+            self.assertTrue(isolation.verify_unchanged(before, isolation.snapshot((candidate,))))
 
     def test_snapshot_refuses_a_symlink_in_the_protected_tree(self):
         with tempfile.TemporaryDirectory() as raw:
-            root = Path(raw)
+            root = Path(raw).resolve()
             target = root / "target"
             target.mkdir()
             link = root / "link"
@@ -306,175 +354,158 @@ class SnapshotTests(unittest.TestCase):
                 isolation.snapshot((link,))
 
 
-@unittest.skipUnless(
-    sys.platform == "darwin" and isolation.SANDBOX_EXEC.exists(),
-    "requires the macOS seatbelt sandbox",
-)
-class ProbeTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.tmp = Path(os.path.realpath(self.temp.name))
-        self.protected = self.tmp / "protected"
-        self.protected.mkdir()
-        self.sample = self.protected / "sample.txt"
-        self.sample.write_text("do not touch", encoding="utf-8")
-        self.candidate = self.tmp / "candidate"
-        self.candidate.mkdir()
-        (self.candidate / "settings.json").write_text("{}", encoding="utf-8")
-        self.sandbox = self.tmp / "sandbox"
-        self.sandbox.mkdir()
-        isolation.prepare_sandbox(self.sandbox)
+class ProbeContractTests(unittest.TestCase):
+    def test_manifest_includes_absent_candidates_and_exact_fresh_targets(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            home, sandbox = tmp / "home", tmp / "sandbox"
+            home.mkdir()
+            sandbox.mkdir()
+            existing, absent = home / "existing", home / "absent"
+            existing.write_text("fixture")
+            manifest = isolation.probe_expectations(
+                isolation.Protected((home,), (existing, absent)), sandbox,
+            )
+            self.assertEqual(len(manifest), 10)
+            self.assertEqual(manifest["file-read-data", str(existing)], "denied")
+            self.assertEqual(manifest["file-read-metadata", str(existing)], "denied")
+            self.assertEqual(manifest["file-write-create", str(absent)], "denied")
+            fresh = [(Path(path), outcome) for (op, path), outcome in manifest.items()
+                     if op == "file-write-create" and path != str(absent)]
+            self.assertEqual({(path.parent, outcome) for path, outcome in fresh},
+                             {(home, "denied"), (sandbox, "allowed")})
+            self.assertTrue(all(not path.exists() for path, _ in fresh))
 
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def spec(self):
-        return {
-            "sandbox": str(self.sandbox),
-            "write": [[str(self.protected), str(self.sample)]],
-            "read": [str(self.candidate)],
-        }
-
-    def test_probe_confirms_denials_without_mutating_the_fake_tree(self):
-        profile = isolation.seatbelt_profile(
-            [self.protected], [self.candidate], [self.sandbox]
-        )
-        before = isolation.snapshot((self.protected, self.candidate))
-        result = sandboxed_probe(profile, self.spec(), self.sandbox)
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        entries = json.loads(result.stdout)
-        self.assertTrue(entries)
-        self.assertTrue(all(item["outcome"] == item["expected"] for item in entries))
-        self.assertEqual(self.sample.read_text(encoding="utf-8"), "do not touch")
-        self.assertEqual(isolation.snapshot((self.protected, self.candidate)), before)
-
-    def test_misconfigured_policy_is_rejected_and_writes_nothing(self):
-        before = isolation.snapshot((self.protected, self.candidate))
-        result = sandboxed_probe(
-            "(version 1)\n(allow default)\n", self.spec(), self.sandbox
-        )
-        self.assertNotEqual(result.returncode, 0)
-        entries = json.loads(result.stdout)
-        self.assertTrue(any(item["outcome"] == "allowed" for item in entries))
-        self.assertEqual(self.sample.read_text(encoding="utf-8"), "do not touch")
-        self.assertEqual(isolation.snapshot((self.protected, self.candidate)), before)
-
-    def test_every_expected_denial_is_reported(self):
-        profile = isolation.seatbelt_profile(
-            [self.protected], [self.candidate], [self.sandbox]
-        )
-        result = sandboxed_probe(profile, self.spec(), self.sandbox)
-        operations = {item["operation"] for item in json.loads(result.stdout)}
-        self.assertEqual(
-            operations,
-            {"write-data", "write-create", "read", "control", "control-link"},
-        )
+    def test_parent_rejects_wrong_outcome_missing_duplicate_and_extra_rows(self):
+        with tempfile.TemporaryDirectory() as raw:
+            path, control = str(Path(raw) / "new"), str(Path(raw) / "control")
+            denial = ["file-write-create", path, "denied"]
+            allowance = ["file-write-create", control, "allowed"]
+            understood = {(denial[0], path): "denied", (allowance[0], control): "allowed"}
+            for rows, valid in (
+                ([denial, allowance], True),
+                ([denial], False),
+                ([denial, denial], False),
+                ([denial, allowance, allowance], False),
+                ([[*denial[:2], "allowed"], allowance], False),
+                ([{"operation": denial[0], "path": path, "expected": "allowed",
+                   "outcome": "allowed"}, allowance], False),
+                ([[[], path, "denied"], allowance], False),
+            ):
+                with self.subTest(rows=rows):
+                    result = subprocess.CompletedProcess([], 0, stdout=json.dumps(rows))
+                    self.assertIs(isolation.verify_probe(result, understood), valid)
 
 
-@unittest.skipUnless(
-    sys.platform == "darwin" and isolation.SANDBOX_EXEC.exists(),
-    "requires the macOS seatbelt sandbox",
-)
+@unittest.skipUnless(sys.platform == "darwin" and isolation.SANDBOX_EXEC.exists(),
+                     "requires the macOS Seatbelt launcher")
 class WrapperIntegrationTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.tmp = Path(self.temp.name)
-        self.env = fake_roots(self.tmp)
-        make_tree(self.env)
+        self.addCleanup(self.temp.cleanup)
+        self.tmp = Path(self.temp.name).resolve()
+        self.home = self.tmp / "account"
+        self.home.mkdir()
         self.sandbox = self.tmp / "sandbox"
+        self.guard_path = self.home / ".claude.json"
+        self.guard_path.write_text("{}")
+        patcher = mock.patch.object(isolation, "_account_home", return_value=str(self.home))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(isolation, "allow_roots", return_value=[self.sandbox])
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def tearDown(self):
-        self.temp.cleanup()
-
-    def test_check_only_runs_the_proof_and_postcheck(self):
+    def invoke(self, *args):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = isolation.main(
-                ["--sandbox", str(self.sandbox), "--check-only"],
-                environ=self.env,
-                platform="darwin",
-            )
-        self.assertEqual(code, 0, err.getvalue())
-        self.assertIn("proof:", out.getvalue())
-        self.assertIn("postcheck:", out.getvalue())
+            code = isolation.main(["--sandbox", str(self.sandbox), *args], environ={}, platform="darwin")
+        return code, out.getvalue(), err.getvalue()
 
-    def test_command_cannot_write_a_real_config_candidate(self):
-        real = Path(self.env["HOME"]) / ".claude" / "escaped.json"
-        marker = self.sandbox / "command-ran"
-        command = "\n".join(
-            [
-                "import pathlib, sys",
-                f"pathlib.Path({str(marker)!r}).write_text('ok')",
-                "try:",
-                f"    pathlib.Path({str(real)!r}).write_text('x')",
-                "except PermissionError:",
-                "    sys.exit(7)",
-                "sys.exit(0)",
-            ]
-        )
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = isolation.main(
-                ["--sandbox", str(self.sandbox), "--", sys.executable, "-c", command],
-                environ=self.env,
-                platform="darwin",
-            )
-        self.assertEqual(code, 7, err.getvalue())
-        self.assertTrue(marker.exists())
-        self.assertFalse(real.exists())
-        self.assertIn("postcheck: real client config metadata unchanged", out.getvalue())
+    def reported_policy(self, argv, profile, env, cwd, *, capture_output=False):
+        if not capture_output:
+            raise AssertionError("fixture command unexpectedly launched")
+        rows = []
+        for op, path in json.loads(argv[-1]):
+            allowed = profile.name == "baseline.sb" or Path(path).is_relative_to(self.sandbox)
+            rows.append([op, path, "allowed" if allowed else "denied"])
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows), stderr="")
 
-    def test_command_cannot_read_a_real_config_candidate(self):
-        secret = Path(self.env["HOME"]) / ".claude" / "settings.json"
-        command = "\n".join(
-            [
-                "import pathlib, sys",
-                "try:",
-                f"    pathlib.Path({str(secret)!r}).read_text()",
-                "except PermissionError:",
-                "    sys.exit(8)",
-                "sys.exit(0)",
-            ]
-        )
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = isolation.main(
-                ["--sandbox", str(self.sandbox), "--", sys.executable, "-c", command],
-                environ=self.env,
-                platform="darwin",
-            )
-        self.assertEqual(code, 8, err.getvalue())
+    def test_ambiguous_permissive_create_stops_before_command_and_postchecks(self):
+        def unproven_create(argv, profile, env, cwd, *, capture_output=False):
+            result = self.reported_policy(argv, profile, env, cwd, capture_output=capture_output)
+            rows = json.loads(result.stdout)
+            # Even one absent path denied in the permissive process breaks the proof.
+            match = next(row for row in rows if row[:2] == ["file-write-create", str(self.home / ".codex")])
+            match[2] = "denied"
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows), stderr="")
 
-    def test_postcheck_fails_when_the_real_candidate_changes(self):
-        escaped = Path(self.env["HOME"]) / ".claude" / "escaped.json"
-
-        def mutating_runner(argv, **kwargs):
-            escaped.write_text("x", encoding="utf-8")
-            return 0
-
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = isolation.main(
-                ["--sandbox", str(self.sandbox), "--", "ignored"],
-                environ=self.env,
-                platform="darwin",
-                command_runner=mutating_runner,
-            )
+        with mock.patch.object(isolation, "run_in_sandbox", side_effect=unproven_create):
+            code, out, err = self.invoke("--", "fixture-only")
         self.assertEqual(code, isolation.EXIT_GUARD_FAILED)
-        self.assertIn("postcheck", err.getvalue())
+        self.assertNotIn("proof:", out)
+        self.assertIn("permissive baseline (including fresh create)", err)
+        self.assertIn("postcheck:", out)
 
-    def test_proof_failure_still_runs_the_postcheck(self):
-        completed = subprocess.CompletedProcess([], 1, stdout="[]", stderr="")
-        with mock.patch.object(isolation, "run_in_sandbox", return_value=completed):
-            out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = isolation.main(
-                    ["--sandbox", str(self.sandbox), "--check-only"],
-                    environ=self.env,
-                    platform="darwin",
-                )
+    def test_enforcing_policy_must_actually_deny_each_target(self):
+        def incomplete_denial(argv, profile, env, cwd, *, capture_output=False):
+            result = self.reported_policy(argv, profile, env, cwd, capture_output=capture_output)
+            rows = json.loads(result.stdout)
+            if profile.name == "seatbelt.sb":
+                next(row for row in rows if row[2] == "denied")[2] = "allowed"
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(rows), stderr="")
+
+        with mock.patch.object(isolation, "run_in_sandbox", side_effect=incomplete_denial):
+            code, out, err = self.invoke("--", "fixture-only")
         self.assertEqual(code, isolation.EXIT_GUARD_FAILED)
-        self.assertIn("postcheck", out.getvalue())
+        self.assertNotIn("proof:", out)
+        self.assertIn("enforcing policy", err)
+        self.assertIn("postcheck:", out)
+
+    def test_postcheck_refuses_new_redirection_after_child_fails(self):
+        def synthetic_child(argv, profile, env, cwd, *, capture_output=False):
+            if capture_output:
+                return self.reported_policy(argv, profile, env, cwd, capture_output=True)
+            target = self.tmp / "target"
+            self.guard_path.rename(target)
+            self.guard_path.symlink_to(target)
+            return subprocess.CompletedProcess(argv, 7)
+
+        with mock.patch.object(isolation, "run_in_sandbox", side_effect=synthetic_child):
+            code, _, err = self.invoke("--", "fixture-only")
+        self.assertEqual(code, isolation.EXIT_GUARD_FAILED)
+        self.assertIn("postcheck", err)
+        self.assertIn("redirected protected path", err)
+
+    def test_real_policy_query_reports_existing_fixture_allow_and_deny(self):
+        self.sandbox.mkdir()
+        owned = self.sandbox / "owned"
+        owned.write_text("fixture")
+        profile = self.sandbox / "seatbelt.sb"
+        profile.write_text(isolation.seatbelt_profile([self.home], [self.guard_path], [self.sandbox]))
+        expected = {("file-write-data", str(owned)): "allowed",
+                    ("file-write-data", str(self.guard_path)): "denied",
+                    ("file-read-data", str(self.guard_path)): "denied"}
+        command = [sys.executable, "-I", "-B", "-S", str(HERE / "d1_config_isolation.py"),
+                   "--_probe", json.dumps(list(expected))]
+        before = isolation.snapshot((self.guard_path, owned))
+        result = isolation.run_in_sandbox(command, profile, {}, str(self.sandbox), capture_output=True)
+        self.assertTrue(isolation.verify_probe(result, expected), (result.stdout, result.stderr))
+        self.assertEqual(isolation.snapshot((self.guard_path, owned)), before)
+
+    def test_real_check_only_result_requires_both_profiles_and_preserves_fixture(self):
+        before = isolation.snapshot((self.home,))
+        with mock.patch.object(isolation, "verify_probe", wraps=isolation.verify_probe) as checks:
+            code, out, err = self.invoke("--check-only")
+        if code == 0:
+            self.assertEqual(checks.call_count, 2)
+            self.assertIn("OS policy outcomes verified in each profile", out)
+        else:
+            self.assertEqual(code, isolation.EXIT_GUARD_FAILED, err)
+            self.assertIn("OS policy query did not verify", err)
+            self.assertNotIn("proof:", out)
+        self.assertIn("postcheck:", out)
+        self.assertEqual(isolation.snapshot((self.home,)), before)
 
 
 class FailClosedTests(unittest.TestCase):
