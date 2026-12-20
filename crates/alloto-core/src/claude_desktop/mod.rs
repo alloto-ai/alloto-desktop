@@ -1,13 +1,17 @@
 //! Pure Claude Desktop `inferenceModels` profile edit and field restore.
 //!
 //! This slice is deliberately private and inert: it has no filesystem, profile
-//! eligibility, backup, restart, or native writer code. It owns only:
+//! eligibility, process, or native writer code. It owns only:
 //!
 //! * a byte-preserving replacement of the single `inferenceModels` member,
 //!   leaving every unrelated byte - including an opaque wrapped
 //!   `inferenceGatewayApiKey` - untouched;
 //! * a field-only, conflict-aware in-memory restore that keeps later edits;
-//! * integration with the catalog helper's exact ordered-ID plan.
+//! * integration with the catalog helper's exact ordered-ID plan;
+//! * pure transaction sequencing over one injected storage boundary, with
+//!   append-only field-only undo receipts, an opaque uncertainty recovery
+//!   handle, and an explicit restart signal. The synthetic store and lease are
+//!   test-only; no production backend exists in this slice.
 //!
 //! The catalog helper (`crate::models::plan_inference_models`) owns model
 //! selection. Equivalent existing strings or objects with unknown metadata and
@@ -19,6 +23,7 @@
 
 mod error;
 mod json;
+mod transition;
 
 use crate::models::{Catalog, InferenceModelsUpdate, plan_inference_models};
 
