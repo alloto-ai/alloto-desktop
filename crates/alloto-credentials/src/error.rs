@@ -28,7 +28,9 @@ pub enum CredentialError {
     InvalidStoredValue,
     /// The operating system denied access, or the user cancelled a prompt.
     AccessDenied,
-    /// The keychain is locked or otherwise requires user interaction.
+    /// The keychain is locked or otherwise requires user interaction, including
+    /// an item this app build is not yet authorized to decrypt. A background
+    /// read cannot tell those cases apart; offer unlock, Authorize, and re-enter.
     InteractionRequired,
     /// The credential service is not available in this session.
     Unavailable,
