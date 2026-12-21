@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""V first-slice cross-version harness: matrix, baseline, witnesses, evidence.
+"""V cross-version harness: matrix, baseline, witnesses, evidence.
 
 This tool never installs, launches, or upgrades a product package. It has four
 jobs:
@@ -8,18 +8,39 @@ jobs:
 * render the matrix and any recorded evidence into a job summary,
 * prepare synthesized blank/existing baselines plus a local test manifest and
   test signature under an explicit disposable root, and
-* record a later cell result without editing the committed matrix.
+* record a later check result without editing the committed matrix.
 
-The only writes are below the explicit --root. The tool refuses a root outside
-RUNNER_TEMP on a GitHub-hosted runner (or outside the system temp directory in
-local, explicitly non-evidence mode), refuses symlinks, and never writes client
-config, credentials, or a real user path.
+prepare/plan writes stay below the explicit --root; record writes only the
+explicit evidence file. The tool refuses a root outside RUNNER_TEMP on a
+GitHub-hosted runner (or outside the system temp directory in local, explicitly
+non-evidence mode), refuses symlinks, and never writes client config,
+credentials, or a real user path.
 
-Installed upgrade cells stay `blocked` until U/I/J (and #17 for undo) land.
-A build or a synthetic fixture is never rendered as a product pass. Because no
-run in this slice can observe a real installed upgrade, a `passed` result is
-refused everywhere (schema, recorder, and render): an arbitrary GitHub URL or a
-matching semver is not acceptance evidence.
+Each of the 16 installed-upgrade cells records three independent checks:
+Settings, Key, and install/relaunch. A whole cell is `passed` only when every
+applicable check has sufficient evidence *and* all three checks cite one common
+exact old/new commit pair. Local and hosted checks may coexist in a cell, but
+differing pairs never make a whole pass. Until then a non-gated cell derives
+`pending`; the four post-upgrade-undo cells derive `blocked` while the setup
+write gate is closed. No Key pass is claimed for any historical probe.
+
+On macOS, a Key check passes only on signed old/new isolated probes that use
+the synthetic identifier `ai.alloto.desktop.keychain-test`, read the same
+synthetic item silently across both signed versions, and prove removal plus
+absence. Re-authorization, re-entry, and refusal are a manual fallback and stay
+a non-pass (`blocked`/`pending` with a reason) on macOS. The old
+`passed-reauth` classification remains for non-macOS Key checks only. The OS
+authorization prompt is manual, and no production credential or real user data
+may be used. Evidence is either an exact GitHub-hosted Actions run URL or a
+local evidence path, always paired with the exact source commits; an empty
+evidence reference is rejected. A build, a synthetic fixture (#87), or a hosted
+smoke (#91) is not ordinary cross-version Key proof. The four
+post-upgrade-undo cells stay blocked until the setup write gate is open (#89
+merged but the gate is false) and #17 lands, and imported evidence may not
+sneak a passing check into them. The per-macOS-architecture signing and
+notarization status is recorded outside the 16 cells because the user
+macOS-signing environment and all its secrets are still outstanding; a
+transient #90 run is not Apple signing or notarization.
 """
 
 from __future__ import annotations
@@ -47,17 +68,56 @@ BUILD_EVIDENCE_KIND = "alloto-upgrade-build-evidence"
 BUILD_SIDE_EVIDENCE_KIND = "alloto-upgrade-build-side-evidence"
 PLAN_KIND = "alloto-upgrade-build-plan"
 
-# This slice can build payloads and prepare synthesized fixtures, but it cannot
-# install, launch, or upgrade a package, so it cannot observe a real installed
-# upgrade. Until U/I/J (#17 for undo) land, a `passed` result is always a
-# placeholder and is refused by the schema, the recorder, and the renderer.
-INSTALLED_UPGRADE_VERIFIABLE = False
+# Installed upgrade results are now verifiable, but only through the explicit
+# per-check evidence below. A run URL or matching semver by itself is still not
+# acceptance evidence.
+INSTALLED_UPGRADE_VERIFIABLE = True
 
-VALID_STATUSES = {"blocked", "pending", "failed", "passed"}
+VALID_STATUSES = {"blocked", "pending", "failed", "passed", "passed-reauth"}
+VALID_CHECK_STATUSES = {"blocked", "pending", "failed", "passed", "passed-reauth"}
 VALID_BUILD_STATUSES = {"pending", "blocked", "failed", "planned-not-built", "built-not-installed"}
 SEMVER = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 FULL_SHA = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 CELL_KEY = re.compile(r"^[a-z0-9-]+\|[a-z0-9-]+$")
+HOSTED_RUN_URL = re.compile(
+    r"^https://github\.com/[^/\s]+/[^/\s]+/actions/runs/[1-9]\d*(?:/attempts/[1-9]\d*)?$"
+)
+RELATIVE_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+
+CHECK_IDS = ("settings", "key", "install-relaunch")
+CHECK_LABELS = {
+    "settings": "Settings",
+    "key": "Key",
+    "install-relaunch": "install/relaunch",
+}
+EVIDENCE_KINDS = ("hosted-actions", "local-path")
+KEY_PROMPT_VALUES = ("none", "authorization", "re-enter")
+
+# macOS Key passes are only accepted from signed isolated probes that share one
+# synthetic keychain item across the old and new signed builds, then prove the
+# item is gone. Re-authorization/re-entry/refusal stay a manual non-pass there.
+KEYCHAIN_TEST_IDENTIFIER = "ai.alloto.desktop.keychain-test"
+KEY_PROBE_KIND = "signed-isolated-probes"
+KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_absent")
+
+# Signing/notarization is tracked outside the 16 cells: the user macos-signing
+# environment and all of its secrets are still outstanding, so neither macOS
+# architecture may claim a signed or notarized package.
+SIGNING_TARGETS = ("macos-arm64", "macos-x64")
+VALID_SIGNING_STATUSES = {"blocked", "pending", "failed"}
+
+# A cell cannot pass while its product gate is closed. #89 is merged, but the
+# setup write gate is still false at this revision, so all four reversal cells
+# wait for #17 and the gate.
+MODE_GATES = {
+    "post-upgrade-undo": {"gate": "setup-write-gate", "open": False},
+}
+
+MATRIX_CONSTRAINTS = {
+    "production_user_data": False,
+    "manual_authorization_separate": True,
+    "system_prompt": "manual",
+}
 
 EXPECTED_TARGETS = {
     "macos-arm64": {
@@ -217,13 +277,240 @@ def _require_string(value: Any, where: str, errors: list[str]) -> str:
 
 
 def _passed_refusal(where: str) -> list[str]:
-    """A `passed` cell is never acceptance evidence in this slice."""
+    """Reject `passed` only when installed upgrades are not verifiable."""
     if INSTALLED_UPGRADE_VERIFIABLE:
         return []
     return [
         f"{where} cannot be 'passed': installed upgrade is not verifiable in this slice, so even a "
         "GitHub run URL and a matching semver are not acceptance evidence; keep it blocked"
     ]
+
+
+def _is_relative_path(value: str) -> bool:
+    return bool(value) and bool(RELATIVE_PATH.fullmatch(value))
+
+
+def _validate_source_refs(raw: Any, where: str, errors: list[str]) -> dict[str, Any]:
+    source = _require_mapping(raw, f"{where}.source", errors)
+    old_ref = _require_string(source.get("old_ref"), f"{where}.source.old_ref", errors)
+    new_ref = _require_string(source.get("new_ref"), f"{where}.source.new_ref", errors)
+    for label, ref in (("old_ref", old_ref), ("new_ref", new_ref)):
+        if ref and not FULL_SHA.fullmatch(ref):
+            errors.append(f"{where}.source.{label} must be a 40- or 64-hex commit")
+    if old_ref and new_ref and old_ref == new_ref:
+        errors.append(f"{where}.source.old_ref and new_ref must differ")
+    harness_ref = source.get("harness_ref")
+    if harness_ref is not None:
+        if not isinstance(harness_ref, str) or not FULL_SHA.fullmatch(harness_ref):
+            errors.append(f"{where}.source.harness_ref must be a 40- or 64-hex commit")
+    return source
+
+
+def _validate_evidence_ref(raw: Any, where: str, errors: list[str]) -> None:
+    """Accept exactly one of an HTTPS hosted Actions run or a local evidence path.
+
+    An empty reference is not evidence: the kind, the one accepted location, and
+    both exact source commits are always required.
+    """
+    ref = _require_mapping(raw, where, errors)
+    kind = _require_string(ref.get("kind"), f"{where}.kind", errors)
+    if kind and kind not in EVIDENCE_KINDS:
+        errors.append(f"{where}.kind must be one of {EVIDENCE_KINDS}")
+    if kind == "hosted-actions":
+        run_url = _require_string(ref.get("run_url"), f"{where}.run_url", errors)
+        if run_url and not HOSTED_RUN_URL.fullmatch(run_url):
+            errors.append(f"{where}.run_url must be an exact HTTPS GitHub Actions run URL")
+        if "path" in ref:
+            errors.append(f"{where} must not carry both a hosted run URL and a local path")
+    elif kind == "local-path":
+        path = _require_string(ref.get("path"), f"{where}.path", errors)
+        if path and not _is_relative_path(path):
+            errors.append(f"{where}.path must be a relative evidence path without '..'")
+        artifact = ref.get("artifact")
+        if artifact is not None:
+            if not isinstance(artifact, str) or not _is_relative_path(artifact):
+                errors.append(f"{where}.artifact must be a relative path without '..'")
+        if "run_url" in ref:
+            errors.append(f"{where} must not carry both a hosted run URL and a local path")
+    _validate_source_refs(ref.get("source"), where, errors)
+
+
+def _key_is_macos(target_id: str | None) -> bool:
+    target = EXPECTED_TARGETS.get(target_id or "")
+    return bool(target and target["os"] == "macOS")
+
+
+def _validate_key_probe(check: dict[str, Any], where: str, errors: list[str]) -> None:
+    """A macOS Key pass needs signed old/new isolated probes on one item."""
+    probe = check.get("key_probe")
+    if not isinstance(probe, dict):
+        errors.append(
+            f"{where} macOS Key pass requires key_probe signed isolated probes on "
+            f"{KEYCHAIN_TEST_IDENTIFIER}"
+        )
+        return
+    if probe.get("kind") != KEY_PROBE_KIND:
+        errors.append(f"{where}.key_probe.kind must be {KEY_PROBE_KIND!r}")
+    if probe.get("identifier") != KEYCHAIN_TEST_IDENTIFIER:
+        errors.append(f"{where}.key_probe.identifier must be {KEYCHAIN_TEST_IDENTIFIER!r}")
+    for field in KEY_PROBE_FIELDS:
+        if probe.get(field) is not True:
+            errors.append(
+                f"{where}.key_probe.{field} must be true: macOS Key passes require signed old and new "
+                "probes, the same synthetic item read silently across both, and removal plus absence proof"
+            )
+
+
+def _validate_key_proof(
+    check: dict[str, Any], where: str, errors: list[str], target_id: str | None
+) -> None:
+    status = check.get("status")
+    if status not in {"passed", "passed-reauth"}:
+        return
+    for field in ("old_item_present", "denial_preserves_old", "silent", "manual_prompt"):
+        if not isinstance(check.get(field), bool):
+            errors.append(f"{where}.{field} must be an explicit boolean for a Key pass")
+    if check.get("production_inputs") is not False:
+        errors.append(f"{where}.production_inputs must be false: no production user input is allowed")
+    if check.get("old_item_present") is not True:
+        errors.append(f"{where} Key pass requires proof the old Key item is still present")
+    prompt = check.get("prompt")
+    if prompt not in KEY_PROMPT_VALUES:
+        errors.append(f"{where}.prompt must be one of {KEY_PROMPT_VALUES} for a Key pass")
+    if status == "passed-reauth":
+        if _key_is_macos(target_id):
+            errors.append(
+                f"{where} passed-reauth is a manual non-pass on macOS: re-authorization, re-entry, or "
+                "refusal must be recorded as blocked/pending with a reason; only signed isolated probes on "
+                f"{KEYCHAIN_TEST_IDENTIFIER} can pass"
+            )
+            return
+        if prompt not in {"authorization", "re-enter"}:
+            errors.append(f"{where} passed-reauth requires a system authorization or re-entry prompt")
+        if check.get("denial_preserves_old") is not True:
+            errors.append(f"{where} passed-reauth requires proof that denial preserves the old Key")
+        if check.get("silent") is not False:
+            errors.append(f"{where} passed-reauth must not be recorded as a silent acceptance")
+        if check.get("manual_prompt") is not True:
+            errors.append(f"{where} passed-reauth requires manual_prompt=true for the OS prompt")
+        return
+    if prompt != "none":
+        errors.append(f"{where} with a user prompt must be 'passed-reauth', not 'passed'")
+    if check.get("silent") is not True:
+        errors.append(f"{where} silent Key pass must prove silent=true")
+    if check.get("manual_prompt") is not False:
+        errors.append(f"{where} silent Key pass must set manual_prompt=false")
+    if _key_is_macos(target_id):
+        _validate_key_probe(check, where, errors)
+
+
+def _validate_check(
+    raw: Any, where: str, *, check_id: str, target_id: str | None = None
+) -> list[str]:
+    errors: list[str] = []
+    check = _require_mapping(raw, where, errors)
+    if not check:
+        return errors
+    status = _require_string(check.get("status"), f"{where}.status", errors)
+    if status and status not in VALID_CHECK_STATUSES:
+        errors.append(f"{where}.status is invalid: {status!r}")
+    if check_id != "key" and status == "passed-reauth":
+        errors.append(
+            f"{where} cannot use 'passed-reauth': that classification belongs only to the Key check"
+        )
+    if status in {"blocked", "pending", "failed"}:
+        if not isinstance(check.get("reason"), str) or not check["reason"].strip():
+            errors.append(f"{where} needs a reason for status {status!r}")
+    if status in {"passed", "passed-reauth", "failed"}:
+        if not isinstance(check.get("evidence"), dict):
+            errors.append(f"{where} needs an evidence reference for status {status!r}")
+        else:
+            _validate_evidence_ref(check["evidence"], f"{where}.evidence", errors)
+    if check_id == "key":
+        _validate_key_proof(check, where, errors, target_id)
+    return errors
+
+
+def _evidence_source_pair(check: dict[str, Any]) -> tuple[str, str] | None:
+    evidence = check.get("evidence") if isinstance(check, dict) else None
+    source = evidence.get("source") if isinstance(evidence, dict) else None
+    if not isinstance(source, dict):
+        return None
+    old_ref = source.get("old_ref")
+    new_ref = source.get("new_ref")
+    if isinstance(old_ref, str) and isinstance(new_ref, str) and old_ref and new_ref:
+        return old_ref, new_ref
+    return None
+
+
+def common_source_pair(checks: dict[str, Any]) -> tuple[str, str] | None:
+    """Return the one exact old/new pair shared by every applicable check."""
+    pairs = {_evidence_source_pair(checks.get(check_id, {})) for check_id in CHECK_IDS}
+    if None in pairs or len(pairs) != 1:
+        return None
+    return pairs.pop()
+
+
+def derive_cell_status(checks: dict[str, Any], mode: str) -> str:
+    """Derive a whole cell: failed, gate-blocked, pending, blocked, or a pass."""
+    statuses = [checks[check_id].get("status") for check_id in CHECK_IDS]
+    if "failed" in statuses:
+        return "failed"
+    gate = MODE_GATES.get(mode)
+    if gate and not gate["open"]:
+        return "blocked"
+    if any(status not in {"passed", "passed-reauth"} for status in statuses):
+        return "pending"
+    if common_source_pair(checks) is None:
+        # Different local/hosted checks may coexist, but a whole pass needs one
+        # common exact old/new pair across all three checks.
+        return "blocked"
+    if checks["key"].get("status") == "passed-reauth":
+        return "passed-reauth"
+    return "passed"
+
+
+def _validate_checks(
+    raw: Any,
+    where: str,
+    mode: str,
+    cell_status: str | None,
+    target_id: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    checks = _require_mapping(raw, where, errors)
+    if not checks:
+        return errors
+    for check_id in CHECK_IDS:
+        if check_id not in checks:
+            errors.append(f"{where} is missing the {check_id} check")
+            continue
+        errors.extend(
+            _validate_check(
+                checks[check_id], f"{where}.{check_id}", check_id=check_id, target_id=target_id
+            )
+        )
+    for extra in sorted(set(checks) - set(CHECK_IDS)):
+        errors.append(f"{where} has unknown check {extra!r}")
+    if not errors and cell_status in VALID_STATUSES:
+        derived = derive_cell_status(checks, mode)
+        if cell_status != derived:
+            message = f"{where} status must be {derived!r} when all checks are considered, got {cell_status!r}"
+            if derived == "blocked" and not (MODE_GATES.get(mode) and not MODE_GATES[mode]["open"]):
+                message += (
+                    f"; a whole pass needs one exact old/new pair across all of {', '.join(CHECK_IDS)}"
+                )
+            errors.append(message)
+    gate = MODE_GATES.get(mode)
+    if gate and not gate["open"]:
+        for check_id in CHECK_IDS:
+            check = checks.get(check_id)
+            if isinstance(check, dict) and check.get("status") in {"passed", "passed-reauth"}:
+                errors.append(
+                    f"{where}.{check_id} cannot pass while the {gate['gate']} is closed "
+                    f"(#89 merged but the gate is false); keep it blocked"
+                )
+    return errors
 
 
 def _validate_failure_modes(root: dict[str, Any], errors: list[str]) -> None:
@@ -255,16 +542,44 @@ def _validate_failure_modes(root: dict[str, Any], errors: list[str]) -> None:
         if status == "failed":
             if not isinstance(mode.get("run_url"), str) or not mode["run_url"].startswith("https://github.com/"):
                 errors.append(f"matrix.failure_modes[{mode_id}] failed without a GitHub run_url")
+        if status == "passed-reauth":
+            errors.append(f"matrix.failure_modes[{mode_id}] cannot use the Key-only passed-reauth status")
         if status == "passed":
             errors.extend(_passed_refusal(f"matrix.failure_modes[{mode_id}]"))
             if INSTALLED_UPGRADE_VERIFIABLE:
-                if not isinstance(mode.get("run_url"), str) or not mode["run_url"].startswith("https://github.com/"):
-                    errors.append(f"matrix.failure_modes[{mode_id}] passed without a GitHub run_url")
+                run_url = mode.get("run_url")
+                if not isinstance(run_url, str) or not HOSTED_RUN_URL.fullmatch(run_url):
+                    errors.append(f"matrix.failure_modes[{mode_id}] passed without an exact GitHub Actions run_url")
                 if not isinstance(mode.get("startup_version"), str) or not SEMVER.fullmatch(mode["startup_version"]):
                     errors.append(f"matrix.failure_modes[{mode_id}] passed without a startup_version")
     missing = sorted(set(EXPECTED_FAILURE_MODES) - seen)
     if missing:
         errors.append(f"missing failure modes: {missing}")
+
+
+def _validate_signing(root: dict[str, Any], errors: list[str]) -> None:
+    """Per-macOS-architecture signing/notarization status, not extra matrix cells."""
+    signing = _require_mapping(root.get("signing"), "matrix.signing", errors)
+    if not signing:
+        return
+    for target_id in sorted(set(signing) - set(SIGNING_TARGETS)):
+        errors.append(f"matrix.signing has unknown signing target {target_id!r}")
+    for target_id in SIGNING_TARGETS:
+        where = f"matrix.signing[{target_id}]"
+        entry = _require_mapping(signing.get(target_id), where, errors)
+        if not entry:
+            continue
+        status = _require_string(entry.get("status"), f"{where}.status", errors)
+        if status and status not in VALID_SIGNING_STATUSES:
+            errors.append(
+                f"{where}.status must be one of {sorted(VALID_SIGNING_STATUSES)}; "
+                "no macOS signing or notarization result is claimed"
+            )
+        if status in VALID_SIGNING_STATUSES:
+            if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+                errors.append(f"{where} needs a reason for status {status!r}")
+        if entry.get("apple_signed") is not False or entry.get("notarized") is not False:
+            errors.append(f"{where} must not claim Apple signing or notarization")
 
 
 def validate_matrix(matrix: Any) -> list[str]:
@@ -367,26 +682,30 @@ def validate_matrix(matrix: Any) -> list[str]:
         if key in seen_cells:
             errors.append(f"duplicate cell: {target_id}|{mode_id}")
         seen_cells.add(key)
-        status = _require_string(cell.get("status"), f"matrix.cells[{target_id}|{mode_id}].status", errors)
+        where = f"matrix.cells[{target_id}|{mode_id}]"
+        status = _require_string(cell.get("status"), f"{where}.status", errors)
         if status and status not in VALID_STATUSES:
-            errors.append(f"matrix.cells[{target_id}|{mode_id}].status is invalid: {status!r}")
+            errors.append(f"{where}.status is invalid: {status!r}")
         reason = cell.get("reason")
         if status in {"blocked", "pending", "failed"}:
             if not isinstance(reason, str) or not reason.strip():
-                errors.append(f"matrix.cells[{target_id}|{mode_id}] needs a reason for status {status!r}")
-        if status == "failed":
-            if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                errors.append(f"matrix.cells[{target_id}|{mode_id}] failed without a GitHub run_url")
-        if status == "passed":
-            errors.extend(_passed_refusal(f"matrix.cells[{target_id}|{mode_id}]"))
-            if INSTALLED_UPGRADE_VERIFIABLE:
-                if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                    errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a GitHub run_url")
-                if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
-                    errors.append(f"matrix.cells[{target_id}|{mode_id}] passed without a startup_version")
+                errors.append(f"{where} needs a reason for status {status!r}")
+        if status in {"passed", "passed-reauth"}:
+            errors.extend(_passed_refusal(where))
+        if mode_id in EXPECTED_MODES:
+            errors.extend(
+                _validate_checks(
+                    cell.get("checks"), f"{where}.checks", mode_id, status, target_id
+                )
+            )
     expected_cells = {(target, mode) for target in EXPECTED_TARGETS for mode in EXPECTED_MODES}
     for target, mode in sorted(expected_cells - seen_cells):
         errors.append(f"missing cell: {target}|{mode}")
+
+    constraints = _require_mapping(root.get("constraints"), "matrix.constraints", errors)
+    for field, expected in MATRIX_CONSTRAINTS.items():
+        if constraints.get(field) != expected:
+            errors.append(f"matrix.constraints.{field} must be {expected!r}")
 
     builds = _require_mapping(root.get("builds"), "matrix.builds", errors)
     if builds:
@@ -397,6 +716,7 @@ def validate_matrix(matrix: Any) -> list[str]:
             errors.append(f"matrix.builds needs a reason for status {status!r}")
 
     _validate_failure_modes(root, errors)
+    _validate_signing(root, errors)
     errors.extend(find_secret_markers(root, "matrix"))
     return errors
 
@@ -408,6 +728,28 @@ def cell_key(target: str, mode: str) -> str:
     return key
 
 
+def matrix_cells_by_key(matrix: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {
+        cell_key(cell["target"], cell["mode"]): cell
+        for cell in matrix.get("cells", [])
+        if isinstance(cell, dict) and "target" in cell and "mode" in cell
+    }
+
+
+def merge_cell_checks(matrix_cell: dict[str, Any], evidence_cell: dict[str, Any] | None) -> dict[str, Any]:
+    """Committed checks plus any recorded check overrides, keyed by check id."""
+    checks = {
+        check_id: dict(matrix_cell.get("checks", {}).get(check_id, {}))
+        for check_id in CHECK_IDS
+    }
+    recorded = (evidence_cell or {}).get("checks", {})
+    if isinstance(recorded, dict):
+        for check_id, check in recorded.items():
+            if check_id in CHECK_IDS and isinstance(check, dict):
+                checks[check_id] = dict(check)
+    return checks
+
+
 def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
     errors: list[str] = []
     root = _require_mapping(evidence, "evidence", errors)
@@ -417,33 +759,57 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
         errors.append(f"evidence.schema must be {SCHEMA}")
     if root.get("kind") != EVIDENCE_KIND:
         errors.append(f"evidence.kind must be {EVIDENCE_KIND!r}")
-    matrix_cells = {
-        cell_key(cell["target"], cell["mode"])
-        for cell in matrix.get("cells", [])
-        if isinstance(cell, dict) and "target" in cell and "mode" in cell
-    }
+    known_cells = matrix_cells_by_key(matrix)
     cells = _require_mapping(root.get("cells", {}), "evidence.cells", errors)
     for key, raw in cells.items():
-        if key not in matrix_cells:
+        if key not in known_cells:
             errors.append(f"evidence has unknown cell {key!r}")
             continue
         cell = _require_mapping(raw, f"evidence.cells[{key}]", errors)
+        matrix_cell = known_cells[key]
+        mode_id = matrix_cell["mode"]
+        target_id = matrix_cell["target"]
         status = _require_string(cell.get("status"), f"evidence.cells[{key}].status", errors)
         if status and status not in VALID_STATUSES:
             errors.append(f"evidence.cells[{key}].status is invalid: {status!r}")
+        checks = _require_mapping(cell.get("checks"), f"evidence.cells[{key}].checks", errors)
+        for check_id, check in checks.items():
+            if check_id not in CHECK_IDS:
+                errors.append(f"evidence.cells[{key}] has unknown check {check_id!r}")
+                continue
+            errors.extend(
+                _validate_check(
+                    check,
+                    f"evidence.cells[{key}].checks.{check_id}",
+                    check_id=check_id,
+                    target_id=target_id,
+                )
+            )
+        merged = merge_cell_checks(matrix_cell, cell)
+        missing = [check_id for check_id in CHECK_IDS if not merged[check_id]]
+        if missing:
+            errors.append(f"evidence.cells[{key}] cannot be completed; missing committed checks {missing}")
+        else:
+            derived = derive_cell_status(merged, mode_id)
+            if status and status != derived:
+                errors.append(
+                    f"evidence.cells[{key}].status must be {derived!r} from Settings/Key/install-relaunch, got {status!r}"
+                )
         if status in {"blocked", "pending", "failed"}:
             if not isinstance(cell.get("reason"), str) or not cell["reason"].strip():
                 errors.append(f"evidence.cells[{key}] needs a reason for status {status!r}")
-        if status == "failed":
-            if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                errors.append(f"evidence.cells[{key}] failed without a GitHub run_url")
-        if status == "passed":
+        if status in {"passed", "passed-reauth"}:
             errors.extend(_passed_refusal(f"evidence.cells[{key}]"))
-            if INSTALLED_UPGRADE_VERIFIABLE:
-                if not isinstance(cell.get("run_url"), str) or not cell["run_url"].startswith("https://github.com/"):
-                    errors.append(f"evidence.cells[{key}] passed without a GitHub run_url")
-                if not isinstance(cell.get("startup_version"), str) or not SEMVER.fullmatch(cell["startup_version"]):
-                    errors.append(f"evidence.cells[{key}] passed without a startup_version")
+        # Imported evidence must not smuggle a passing check past a closed gate.
+        gate = MODE_GATES.get(mode_id)
+        if gate and not gate["open"]:
+            for check_id in CHECK_IDS:
+                check = merged.get(check_id)
+                if isinstance(check, dict) and check.get("status") in {"passed", "passed-reauth"}:
+                    errors.append(
+                        f"evidence.cells[{key}].{check_id} cannot pass while the {gate['gate']} is closed "
+                        f"(#89 merged but the gate is false); keep it blocked"
+                    )
     builds = _require_mapping(root.get("builds", {}), "evidence.builds", errors)
     for target, raw in builds.items():
         if target not in EXPECTED_TARGETS:
@@ -594,10 +960,61 @@ def md_escape(value: str) -> str:
 
 
 def _display_status(status: str) -> str:
-    """Never render a placeholder `passed` result as a pass in this slice."""
+    """Render the distinct Key re-authorization classification and fail closed."""
+    if status == "passed-reauth":
+        return "通过（需重新授权）"
     if status == "passed" and not INSTALLED_UPGRADE_VERIFIABLE:
         return "blocked (not verifiable)"
     return status
+
+
+def _evidence_label(check: dict[str, Any]) -> str:
+    evidence = check.get("evidence") if isinstance(check, dict) else None
+    if not isinstance(evidence, dict):
+        return ""
+    source = evidence.get("source") if isinstance(evidence.get("source"), dict) else {}
+    old_ref = str(source.get("old_ref", ""))[:7]
+    new_ref = str(source.get("new_ref", ""))[:7]
+    suffix = f" @ {old_ref}→{new_ref}" if old_ref and new_ref else ""
+    if evidence.get("kind") == "hosted-actions" and evidence.get("run_url"):
+        return f"URL {evidence['run_url']}{suffix}"
+    if evidence.get("kind") == "local-path" and evidence.get("path"):
+        path = evidence["path"]
+        if evidence.get("artifact"):
+            path = f"{path}/{evidence['artifact']}"
+        return f"local {path}{suffix}"
+    return ""
+
+
+def _check_counts(cells: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    counts = {check_id: {status: 0 for status in sorted(VALID_CHECK_STATUSES)} for check_id in CHECK_IDS}
+    for cell in cells:
+        for check_id in CHECK_IDS:
+            check = cell["checks"].get(check_id, {})
+            status = check.get("status")
+            if status in counts[check_id]:
+                counts[check_id][status] += 1
+    return counts
+
+
+def _cell_details(
+    matrix: dict[str, Any],
+    evidence_cells: dict[str, Any],
+    target_id: str,
+    mode_id: str,
+) -> tuple[str, dict[str, Any], str]:
+    key = cell_key(target_id, mode_id)
+    matrix_cell = next(
+        cell for cell in matrix["cells"] if cell["target"] == target_id and cell["mode"] == mode_id
+    )
+    evidence_cell = evidence_cells.get(key)
+    checks = merge_cell_checks(matrix_cell, evidence_cell)
+    if all(checks.get(check_id) for check_id in CHECK_IDS):
+        status = derive_cell_status(checks, mode_id)
+    else:
+        status = (evidence_cell or {}).get("status") or matrix_cell["status"]
+    reason = (evidence_cell or {}).get("reason") or matrix_cell.get("reason", "")
+    return status, checks, reason
 
 
 def render_markdown(
@@ -627,25 +1044,80 @@ def render_markdown(
             "",
             f"- old build: `{old['version']}` at `{old['ref']}`",
             f"- new build: `{new['version']}` at `{new['ref']}`",
-            "- installed upgrade is **not claimed** by this harness; a synthesized baseline or a package build is not a pass.",
+            "- each cell records Settings, Key, and install/relaunch separately; a whole cell passes only when every applicable check has sufficient evidence and all three cite one common exact old/new commit pair.",
+            "- Key passes on macOS only from signed old/new isolated probes on `ai.alloto.desktop.keychain-test` that silently read the same synthetic item and prove removal plus absence; re-authorization, re-entry, or refusal is a manual non-pass. `通过（需重新授权）` remains a distinct non-macOS Key classification, and denial must preserve the old Key.",
         ]
     )
     if run_url:
         lines.append(f"- run: {run_url}")
     lines.extend(["", "| Target | " + " | ".join(md_escape(mode["label"]) for mode in modes) + " |"])
     lines.append("| --- | " + " | ".join("---" for _ in modes) + " |")
+    all_cells: list[dict[str, Any]] = []
     for target in targets:
         row = [f"**{md_escape(target['label'])}**"]
         for mode in modes:
-            key = cell_key(target["id"], mode["id"])
-            result = evidence_cells.get(key, {})
-            status = result.get("status") or next(
-                cell["status"]
-                for cell in matrix["cells"]
-                if cell["target"] == target["id"] and cell["mode"] == mode["id"]
-            )
+            status, checks, _reason = _cell_details(matrix, evidence_cells, target["id"], mode["id"])
+            all_cells.append({"status": status, "checks": checks})
             row.append(_display_status(status))
         lines.append("| " + " | ".join(row) + " |")
+
+    counts = _check_counts(all_cells)
+    lines.extend(
+        [
+            "",
+            "#### Check totals",
+            "",
+            "| Check | passed | 通过（需重新授权） | blocked | pending | failed |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    )
+    for check_id in CHECK_IDS:
+        row = counts[check_id]
+        lines.append(
+            f"| {CHECK_LABELS[check_id]} | {row['passed']} | {row['passed-reauth']} | "
+            f"{row['blocked']} | {row['pending']} | {row['failed']} |"
+        )
+    whole = {status: sum(1 for cell in all_cells if cell["status"] == status) for status in VALID_STATUSES}
+    lines.append(
+        f"| **Whole cells** | {whole['passed']} | {whole['passed-reauth']} | "
+        f"{whole['blocked']} | {whole['pending']} | {whole['failed']} |"
+    )
+    lines.extend(
+        [
+            "",
+            "- a cell stays `pending` until every check passes, stays `blocked` while the setup write gate is closed, and never becomes a whole pass from checks with different old/new pairs.",
+            "",
+            "Evidence forms: `URL <https://github.com/.../actions/runs/<id>> @ <old>→<new>` or "
+            "`local <relative path> @ <old>→<new>`; both carry exact source commits.",
+        ]
+    )
+
+    signing = matrix.get("signing") if isinstance(matrix.get("signing"), dict) else {}
+    if signing:
+        lines.extend(
+            [
+                "",
+                "#### macOS signing / notarization (not an extra matrix cell)",
+                "",
+                "| Target | Status | Reason |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for target in targets:
+            entry = signing.get(target["id"])
+            if not isinstance(entry, dict):
+                continue
+            lines.append(
+                f"| {md_escape(target['label'])} | {md_escape(str(entry.get('status', 'pending')))} | "
+                f"{md_escape(str(entry.get('reason', '')))} |"
+            )
+        lines.extend(
+            [
+                "",
+                "- no Apple signing or notarization is claimed; a transient #90 run is not Apple signing or notarization.",
+            ]
+        )
+
     lines.extend(["", "#### Build evidence", ""])
     if evidence_builds:
         lines.extend(
@@ -691,27 +1163,32 @@ def render_markdown(
                 f"{md_escape(mode.get('status', 'pending'))} | {md_escape(mode.get('reason', ''))} |"
             )
 
-    lines.extend(["", "<details><summary>Cell status and unverified reasons</summary>", ""])
+    lines.extend(
+        [
+            "",
+            "<details><summary>Per-cell Settings / Key / install-relaunch evidence</summary>",
+            "",
+            "| Cell | Settings | Key | install/relaunch |",
+            "| --- | --- | --- | --- |",
+        ]
+    )
     for target in targets:
         for mode in modes:
-            key = cell_key(target["id"], mode["id"])
-            result = evidence_cells.get(key, {})
-            status = result.get("status") or next(
-                cell["status"]
-                for cell in matrix["cells"]
-                if cell["target"] == target["id"] and cell["mode"] == mode["id"]
-            )
-            reason = result.get("reason") or next(
-                cell.get("reason", "")
-                for cell in matrix["cells"]
-                if cell["target"] == target["id"] and cell["mode"] == mode["id"]
-            )
-            extra = ""
-            if result.get("run_url"):
-                extra += f" run: {result['run_url']}"
-            if result.get("startup_version"):
-                extra += f" startup_version: {result['startup_version']}"
-            lines.append(f"- `{target['id']}|{mode['id']}`: **{_display_status(status)}** — {reason}{extra}")
+            _status, checks, _reason = _cell_details(matrix, evidence_cells, target["id"], mode["id"])
+            row = [f"`{target['id']}|{mode['id']}`"]
+            for check_id in CHECK_IDS:
+                check = checks.get(check_id, {})
+                label = _display_status(str(check.get("status", "pending")))
+                evidence_label = _evidence_label(check)
+                row.append(f"{label}{('<br>' + evidence_label) if evidence_label else ''}")
+            lines.append("| " + " | ".join(row) + " |")
+    lines.extend(["", "</details>", ""])
+
+    lines.extend(["", "<details><summary>Cell reasons</summary>", ""])
+    for target in targets:
+        for mode in modes:
+            status, _checks, reason = _cell_details(matrix, evidence_cells, target["id"], mode["id"])
+            lines.append(f"- `{target['id']}|{mode['id']}`: **{_display_status(status)}** — {reason}")
     lines.extend(["", "</details>", ""])
     lines.extend(
         [
@@ -720,7 +1197,10 @@ def render_markdown(
             "- No installed package was launched, upgraded, or rolled back by this harness.",
             "- No real client config, credential, keychain item, or production update source is read or written.",
             "- Windows NSIS execution is not attempted because it writes outside the isolated roots.",
-            "- Installed upgrade cells remain blocked until U/I/J (and #17 for undo) land.",
+            "- The four post-upgrade-undo cells remain blocked until the setup write gate opens and #17 lands.",
+            "- A build, synthetic fixture (#87), or hosted smoke (#91) is not ordinary cross-version Key proof.",
+            "- No macOS or Windows Key pass is claimed for any historical probe; macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
+            "- macOS signing/notarization is tracked outside the 16 cells; no Apple signing or notarization is claimed.",
             "",
         ]
     )
@@ -1010,42 +1490,163 @@ def prepare(
     return run
 
 
+def _derived_reason(checks: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for check_id in CHECK_IDS:
+        check = checks.get(check_id, {})
+        status = check.get("status")
+        if status in {"blocked", "pending", "failed"} and check.get("reason"):
+            parts.append(f"{CHECK_LABELS[check_id]}: {check['reason']}")
+    return " ".join(parts)
+
+
 def record(
     matrix: dict[str, Any],
     evidence_path: Path,
     *,
     target: str,
     mode: str,
+    check: str,
     status: str,
-    reason: str | None,
-    run_url: str | None,
-    startup_version: str | None,
-    artifact_url: str | None,
+    reason: str | None = None,
+    run_url: str | None = None,
+    local_path: str | None = None,
+    artifact: str | None = None,
+    source_old_ref: str | None = None,
+    source_new_ref: str | None = None,
+    source_harness_ref: str | None = None,
+    old_item_present: bool = False,
+    prompt: str | None = None,
+    denial_preserves_old: bool = False,
+    manual_prompt: bool = False,
+    key_probe_signed_old: bool = False,
+    key_probe_signed_new: bool = False,
+    key_probe_same_item: bool = False,
+    key_probe_removal_absent: bool = False,
+    startup_version: str | None = None,
+    artifact_url: str | None = None,
 ) -> dict[str, Any]:
-    if status not in VALID_STATUSES:
+    if check not in CHECK_IDS:
+        raise HarnessError(f"invalid check: {check!r}; choose one of {CHECK_IDS}")
+    if status not in VALID_CHECK_STATUSES:
         raise HarnessError(f"invalid status: {status!r}")
-    if status == "passed" and not INSTALLED_UPGRADE_VERIFIABLE:
+    if status in {"passed", "passed-reauth"} and not INSTALLED_UPGRADE_VERIFIABLE:
         raise HarnessError(
             "status 'passed' is refused: installed upgrade cannot be verified in this slice, so even a "
             "GitHub --run-url and a matching semver are not acceptance evidence. Record 'blocked' with a reason."
         )
     key = cell_key(target, mode)
-    valid_keys = {
-        cell_key(cell["target"], cell["mode"])
-        for cell in matrix.get("cells", [])
-        if isinstance(cell, dict)
-    }
-    if key not in valid_keys:
+    cells = matrix_cells_by_key(matrix)
+    if key not in cells:
         raise HarnessError(f"unknown matrix cell: {key}")
+    matrix_cell = cells[key]
     if status in {"blocked", "pending", "failed"} and not (reason and reason.strip()):
         raise HarnessError(f"status {status!r} requires --reason")
-    if status == "failed" and not (run_url and run_url.startswith("https://github.com/")):
-        raise HarnessError("status 'failed' requires a GitHub --run-url")
-    if status == "passed":
-        if not (run_url and run_url.startswith("https://github.com/")):
-            raise HarnessError("status 'passed' requires a GitHub --run-url")
-        if not (startup_version and SEMVER.fullmatch(startup_version)):
-            raise HarnessError("status 'passed' requires --startup-version")
+    if status in {"passed", "passed-reauth", "failed"}:
+        if not (run_url or local_path):
+            raise HarnessError(f"status {status!r} requires --run-url or --evidence-path")
+        if run_url and local_path:
+            raise HarnessError("use exactly one of --run-url and --evidence-path")
+        if run_url and not HOSTED_RUN_URL.fullmatch(run_url):
+            raise HarnessError("--run-url must be an exact HTTPS GitHub Actions run URL")
+        if local_path and not _is_relative_path(local_path):
+            raise HarnessError("--evidence-path must be a relative path without '..'")
+        if artifact is not None and not _is_relative_path(artifact):
+            raise HarnessError("--artifact must be a relative path without '..'")
+        if not (source_old_ref and source_new_ref):
+            raise HarnessError(f"status {status!r} requires --source-old-ref and --source-new-ref")
+        if not FULL_SHA.fullmatch(source_old_ref) or not FULL_SHA.fullmatch(source_new_ref):
+            raise HarnessError("--source-old-ref and --source-new-ref must be full 40- or 64-hex commits")
+        if source_old_ref == source_new_ref:
+            raise HarnessError("--source-old-ref and --source-new-ref must differ")
+        if source_harness_ref is not None and not FULL_SHA.fullmatch(source_harness_ref):
+            raise HarnessError("--source-harness-ref must be a full 40- or 64-hex commit")
+        gate = MODE_GATES.get(mode)
+        if gate and not gate["open"]:
+            raise HarnessError(
+                f"cell {key} cannot record a passing check while the {gate['gate']} is closed "
+                "(#89 merged but the gate is false)"
+            )
+    if check == "key" and status in {"passed", "passed-reauth"}:
+        if prompt not in KEY_PROMPT_VALUES:
+            raise HarnessError("a Key pass requires --prompt none|authorization|re-enter")
+        if not old_item_present:
+            raise HarnessError("a Key pass requires --old-item-present proof for the old Key item")
+        if status == "passed-reauth":
+            if _key_is_macos(target):
+                raise HarnessError(
+                    "macOS Key re-authorization, re-entry, or refusal is a manual non-pass: record it as "
+                    "blocked/pending with a reason; only signed old/new isolated probes on "
+                    f"{KEYCHAIN_TEST_IDENTIFIER} can pass"
+                )
+            if prompt == "none":
+                raise HarnessError("passed-reauth requires an authorization or re-entry prompt")
+            if not denial_preserves_old:
+                raise HarnessError("passed-reauth requires --denial-preserves-old")
+            if not manual_prompt:
+                raise HarnessError("passed-reauth requires --manual-prompt: the OS prompt is manual")
+        else:
+            if prompt != "none":
+                raise HarnessError("a Key pass with a prompt must use status passed-reauth")
+            if manual_prompt:
+                raise HarnessError("a silent Key pass must not set --manual-prompt")
+            if _key_is_macos(target) and not all(
+                (
+                    key_probe_signed_old,
+                    key_probe_signed_new,
+                    key_probe_same_item,
+                    key_probe_removal_absent,
+                )
+            ):
+                raise HarnessError(
+                    "a macOS Key pass requires --key-probe-signed-old --key-probe-signed-new "
+                    "--key-probe-same-item --key-probe-removal-absent for the isolated probes on "
+                    f"{KEYCHAIN_TEST_IDENTIFIER}"
+                )
+
+    check_record: dict[str, Any] = {"status": status}
+    if reason:
+        check_record["reason"] = reason
+    if startup_version:
+        if not SEMVER.fullmatch(startup_version):
+            raise HarnessError("--startup-version must be semver")
+        check_record["startup_version"] = startup_version
+    if artifact_url:
+        check_record["artifact_url"] = artifact_url
+    if check == "key" and status in {"passed", "passed-reauth"}:
+        check_record.update(
+            {
+                "old_item_present": old_item_present,
+                "prompt": prompt,
+                "denial_preserves_old": denial_preserves_old,
+                "silent": prompt == "none",
+                "manual_prompt": manual_prompt,
+                "production_inputs": False,
+            }
+        )
+        if _key_is_macos(target):
+            check_record["key_probe"] = {
+                "kind": KEY_PROBE_KIND,
+                "identifier": KEYCHAIN_TEST_IDENTIFIER,
+                "signed_old": key_probe_signed_old,
+                "signed_new": key_probe_signed_new,
+                "same_synthetic_item": key_probe_same_item,
+                "removal_absent": key_probe_removal_absent,
+            }
+    if status in {"passed", "passed-reauth", "failed"}:
+        evidence_ref: dict[str, Any] = {"kind": "hosted-actions" if run_url else "local-path"}
+        if run_url:
+            evidence_ref["run_url"] = run_url
+        else:
+            evidence_ref["path"] = local_path
+            if artifact:
+                evidence_ref["artifact"] = artifact
+        source: dict[str, Any] = {"old_ref": source_old_ref, "new_ref": source_new_ref}
+        if source_harness_ref:
+            source["harness_ref"] = source_harness_ref
+        evidence_ref["source"] = source
+        check_record["evidence"] = evidence_ref
+
     evidence: dict[str, Any] = {"schema": SCHEMA, "kind": EVIDENCE_KIND, "cells": {}, "builds": {}}
     if evidence_path.exists():
         evidence = load_json(evidence_path)
@@ -1053,15 +1654,19 @@ def record(
             raise HarnessError("existing evidence is not an object")
         evidence.setdefault("cells", {})
         evidence.setdefault("builds", {})
-    evidence["cells"][key] = {
-        "status": status,
-        "reason": reason or "",
-        "run_url": run_url or "",
-        "startup_version": startup_version or "",
-        "artifact_url": artifact_url or "",
-        "old_ref": matrix["old"]["ref"],
-        "new_ref": matrix["new"]["ref"],
-    }
+    cell_record = evidence["cells"].setdefault(key, {"checks": {}})
+    if not isinstance(cell_record, dict):
+        raise HarnessError(f"existing evidence for {key} is not an object")
+    cell_record.setdefault("checks", {})
+    cell_record["checks"][check] = check_record
+    merged = merge_cell_checks(matrix_cell, cell_record)
+    derived = derive_cell_status(merged, mode)
+    cell_record["status"] = derived
+    cell_record["reason"] = reason or _derived_reason(merged)
+    if not cell_record["reason"] and derived == "blocked":
+        cell_record["reason"] = (
+            "checks do not share one exact old/new commit pair, so no whole-cell pass is claimed"
+        )
     errors = validate_evidence(evidence, matrix)
     if errors:
         raise HarnessError(summary_of(errors))
@@ -1102,13 +1707,29 @@ def main(argv: list[str] | None = None) -> int:
     plan_parser.add_argument("--github-summary", type=Path)
     plan_parser.add_argument("--local", action="store_true")
 
-    record_parser = subparsers.add_parser("record", help="record one cell result outside the committed matrix")
+    record_parser = subparsers.add_parser(
+        "record", help="record one Settings/Key/install-relaunch check outside the committed matrix"
+    )
     record_parser.add_argument("--evidence", type=Path, required=True)
     record_parser.add_argument("--target", required=True)
     record_parser.add_argument("--mode", required=True)
+    record_parser.add_argument("--check", required=True, choices=CHECK_IDS)
     record_parser.add_argument("--status", required=True)
     record_parser.add_argument("--reason")
     record_parser.add_argument("--run-url")
+    record_parser.add_argument("--evidence-path")
+    record_parser.add_argument("--artifact")
+    record_parser.add_argument("--source-old-ref")
+    record_parser.add_argument("--source-new-ref")
+    record_parser.add_argument("--source-harness-ref")
+    record_parser.add_argument("--old-item-present", action="store_true")
+    record_parser.add_argument("--prompt", choices=KEY_PROMPT_VALUES)
+    record_parser.add_argument("--denial-preserves-old", action="store_true")
+    record_parser.add_argument("--manual-prompt", action="store_true")
+    record_parser.add_argument("--key-probe-signed-old", action="store_true")
+    record_parser.add_argument("--key-probe-signed-new", action="store_true")
+    record_parser.add_argument("--key-probe-same-item", action="store_true")
+    record_parser.add_argument("--key-probe-removal-absent", action="store_true")
     record_parser.add_argument("--startup-version")
     record_parser.add_argument("--artifact-url")
 
@@ -1170,13 +1791,27 @@ def main(argv: list[str] | None = None) -> int:
                 args.evidence,
                 target=args.target,
                 mode=args.mode,
+                check=args.check,
                 status=args.status,
                 reason=args.reason,
                 run_url=args.run_url,
+                local_path=args.evidence_path,
+                artifact=args.artifact,
+                source_old_ref=args.source_old_ref,
+                source_new_ref=args.source_new_ref,
+                source_harness_ref=args.source_harness_ref,
+                old_item_present=args.old_item_present,
+                prompt=args.prompt,
+                denial_preserves_old=args.denial_preserves_old,
+                manual_prompt=args.manual_prompt,
+                key_probe_signed_old=args.key_probe_signed_old,
+                key_probe_signed_new=args.key_probe_signed_new,
+                key_probe_same_item=args.key_probe_same_item,
+                key_probe_removal_absent=args.key_probe_removal_absent,
                 startup_version=args.startup_version,
                 artifact_url=args.artifact_url,
             )
-            print(f"recorded {args.target}|{args.mode} -> {args.status} in {args.evidence}")
+            print(f"recorded {args.target}|{args.mode}|{args.check} -> {args.status} in {args.evidence}")
             return 0
     except HarnessError as exc:
         print(f"FAIL: {exc}", file=sys.stderr)

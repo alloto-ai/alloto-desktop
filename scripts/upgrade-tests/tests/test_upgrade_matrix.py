@@ -19,25 +19,169 @@ sys.path.insert(0, str(HERE.parent))
 
 import upgrade_matrix as um  # noqa: E402
 
+OLD_REF = "a" * 40
+NEW_REF = "b" * 40
+TART_OLD_REF = "71d56f70f3f7b17c7ac297cdd3d62f0b9ded2d1f23dbdf96f9fd97851b9e40a0"
+TART_NEW_REF = "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f"
+
+
+def hosted_evidence(old_ref: str = OLD_REF, new_ref: str = NEW_REF) -> dict:
+    return {
+        "kind": "hosted-actions",
+        "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157",
+        "source": {"old_ref": old_ref, "new_ref": new_ref},
+    }
+
+
+def key_probe(**overrides) -> dict:
+    probe = {
+        "kind": "signed-isolated-probes",
+        "identifier": "ai.alloto.desktop.keychain-test",
+        "signed_old": True,
+        "signed_new": True,
+        "same_synthetic_item": True,
+        "removal_absent": True,
+    }
+    probe.update(overrides)
+    return probe
+
+
+def cell_index(matrix: dict, target: str, mode: str) -> int:
+    return next(
+        index
+        for index, cell in enumerate(matrix["cells"])
+        if cell["target"] == target and cell["mode"] == mode
+    )
+
+
+def local_evidence() -> dict:
+    return {
+        "kind": "local-path",
+        "path": "artifacts/macos-overlay-item1.rbgCHN6X",
+        "artifact": "tart-trial/guest/macos-overlay-trial/evidence.json",
+        "source": {"old_ref": OLD_REF, "new_ref": NEW_REF, "harness_ref": "c" * 40},
+    }
+
+
+def passing_check(evidence: dict | None = None) -> dict:
+    return {"status": "passed", "evidence": evidence or hosted_evidence()}
+
+
+def reauth_key() -> dict:
+    return {
+        "status": "passed-reauth",
+        "evidence": local_evidence(),
+        "old_item_present": True,
+        "prompt": "authorization",
+        "denial_preserves_old": True,
+        "silent": False,
+        "manual_prompt": True,
+        "production_inputs": False,
+    }
+
+
+def silent_key(evidence: dict | None = None, *, probe: bool = True) -> dict:
+    key = {
+        "status": "passed",
+        "evidence": evidence or hosted_evidence(),
+        "old_item_present": True,
+        "prompt": "none",
+        "denial_preserves_old": True,
+        "silent": True,
+        "manual_prompt": False,
+        "production_inputs": False,
+    }
+    if probe:
+        key["key_probe"] = key_probe()
+    return key
+
+
+def fully_passed_cell(matrix: dict, index: int, key: dict | None = None) -> dict:
+    cell = matrix["cells"][index]
+    cell["checks"] = {
+        "settings": passing_check(),
+        "key": key or silent_key(),
+        "install-relaunch": passing_check(),
+    }
+    cell["status"] = "passed-reauth" if (key or silent_key())["status"] == "passed-reauth" else "passed"
+    cell.pop("reason", None)
+    return cell
+
 
 class MatrixValidationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
 
-    def test_committed_matrix_is_valid_and_installed_cells_are_blocked(self) -> None:
+    def test_committed_matrix_is_valid_with_12_pending_and_4_gate_blocked_cells(self) -> None:
         self.assertEqual(len(self.matrix["targets"]), 4)
         self.assertEqual(len(self.matrix["modes"]), 4)
         self.assertEqual(len(self.matrix["cells"]), 16)
         self.assertNotEqual(self.matrix["old"]["version"], self.matrix["new"]["version"])
+        statuses = [cell["status"] for cell in self.matrix["cells"]]
+        self.assertEqual(statuses.count("pending"), 12)
+        self.assertEqual(statuses.count("blocked"), 4)
+        self.assertEqual(statuses.count("failed"), 0)
+        self.assertEqual(statuses.count("passed"), 0)
+        self.assertEqual(statuses.count("passed-reauth"), 0)
         for cell in self.matrix["cells"]:
-            self.assertEqual(cell["status"], "blocked")
             self.assertTrue(cell["reason"].strip())
+            self.assertEqual(set(cell["checks"]), set(um.CHECK_IDS))
+            for check_id in um.CHECK_IDS:
+                self.assertIn(cell["checks"][check_id]["status"], um.VALID_CHECK_STATUSES)
+            derived = um.derive_cell_status(cell["checks"], cell["mode"])
+            self.assertEqual(cell["status"], derived)
+            if cell["mode"] == "post-upgrade-undo":
+                self.assertEqual(cell["status"], "blocked")
+                self.assertIn("setup write gate", cell["reason"])
+            else:
+                self.assertEqual(cell["status"], "pending")
         self.assertEqual(self.matrix["builds"]["status"], "pending")
         self.assertEqual(len(self.matrix["failure_modes"]), 7)
         for mode in self.matrix["failure_modes"]:
             self.assertEqual(mode["status"], "blocked")
             self.assertTrue(mode["reason"].strip())
-        self.assertNotIn("passed", {cell["status"] for cell in self.matrix["cells"]})
+        self.assertEqual(
+            self.matrix["constraints"],
+            {
+                "production_user_data": False,
+                "manual_authorization_separate": True,
+                "system_prompt": "manual",
+            },
+        )
+
+    def test_committed_matrix_records_tart_partial_evidence_without_whole_cell_passes(self) -> None:
+        by_key = {
+            (cell["target"], cell["mode"]): cell for cell in self.matrix["cells"]
+        }
+        settings = by_key[("macos-arm64", "manual-overlay")]["checks"]["settings"]
+        self.assertEqual(settings["status"], "passed")
+        self.assertEqual(settings["evidence"]["kind"], "local-path")
+        self.assertIn("tart-trial/guest/macos-overlay-trial", settings["evidence"]["artifact"])
+        self.assertEqual(
+            by_key[("macos-arm64", "manual-overlay")]["checks"]["install-relaunch"]["status"], "passed"
+        )
+        self.assertEqual(
+            by_key[("macos-arm64", "auto-update-restart")]["checks"]["install-relaunch"]["status"],
+            "passed",
+        )
+        self.assertEqual(
+            by_key[("macos-arm64", "interrupted-recovery")]["checks"]["install-relaunch"]["status"],
+            "passed",
+        )
+        for cell in self.matrix["cells"]:
+            self.assertEqual(cell["checks"]["key"]["status"], "blocked")
+            self.assertNotEqual(cell["status"], "passed-reauth")
+
+    def test_committed_matrix_records_macos_signing_status_without_extra_cells(self) -> None:
+        self.assertEqual(len(self.matrix["cells"]), 16)
+        signing = self.matrix["signing"]
+        self.assertEqual(set(signing), {"macos-arm64", "macos-x64"})
+        for target in ("macos-arm64", "macos-x64"):
+            entry = signing[target]
+            self.assertEqual(entry["status"], "blocked")
+            self.assertIn("macos-signing", entry["reason"])
+            self.assertIn("#90", entry["reason"])
+            self.assertIn("签名", entry["reason"])
 
     def test_equal_versions_are_rejected(self) -> None:
         broken = copy.deepcopy(self.matrix)
@@ -58,13 +202,179 @@ class MatrixValidationTests(unittest.TestCase):
         errors = um.validate_matrix(broken)
         self.assertTrue(any("duplicate cell" in error for error in errors), errors)
 
-    def test_passed_status_is_refused_even_with_url_and_version(self) -> None:
+    def test_passed_status_requires_all_checks_and_evidence(self) -> None:
         broken = copy.deepcopy(self.matrix)
         broken["cells"][0]["status"] = "passed"
-        broken["cells"][0]["run_url"] = "https://github.com/alloto-ai/alloto-desktop/actions/runs/1"
-        broken["cells"][0]["startup_version"] = broken["new"]["version"]
         errors = um.validate_matrix(broken)
-        self.assertTrue(any("cannot be 'passed'" in error for error in errors), errors)
+        self.assertTrue(any("status must be 'pending'" in error for error in errors), errors)
+
+    def test_cell_passes_when_all_three_checks_share_one_exact_pair(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"))
+        self.assertEqual(um.validate_matrix(matrix), [])
+
+    def test_whole_cell_pass_allows_local_and_hosted_checks_with_the_same_pair(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        index = cell_index(matrix, "macos-arm64", "manual-overlay")
+        fully_passed_cell(matrix, index, key=silent_key(local_evidence()))
+        cell = matrix["cells"][index]
+        cell["checks"]["settings"]["evidence"] = local_evidence()
+        cell["checks"]["install-relaunch"]["evidence"] = hosted_evidence()
+        self.assertEqual(um.validate_matrix(matrix), [])
+
+    def test_whole_cell_pass_requires_one_common_old_new_pair(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        index = cell_index(matrix, "macos-arm64", "manual-overlay")
+        fully_passed_cell(matrix, index)
+        cell = matrix["cells"][index]
+        cell["checks"]["key"]["evidence"] = hosted_evidence(OLD_REF, "e" * 40)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("one exact old/new pair" in error for error in errors), errors)
+        self.assertEqual(um.derive_cell_status(cell["checks"], cell["mode"]), "blocked")
+
+    def test_passed_reauth_key_is_distinct_and_rendered(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=reauth_key())
+        self.assertEqual(cell["status"], "passed-reauth")
+        self.assertEqual(um.validate_matrix(matrix), [])
+        markdown = um.render_markdown(matrix, None)
+        self.assertIn("通过（需重新授权）", markdown)
+
+    def test_key_reauth_requires_old_item_and_denial_proof(self) -> None:
+        index = cell_index(self.matrix, "windows-x64", "manual-overlay")
+        matrix = copy.deepcopy(self.matrix)
+        key = reauth_key()
+        key["denial_preserves_old"] = False
+        fully_passed_cell(matrix, index, key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("denial preserves the old Key" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        key = reauth_key()
+        key["old_item_present"] = False
+        fully_passed_cell(matrix, index, key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("old Key item is still present" in error for error in errors), errors)
+
+    def test_key_prompt_cannot_be_recorded_as_silent_pass(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["prompt"] = "authorization"
+        fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("must be 'passed-reauth'" in error for error in errors), errors)
+
+    def test_silent_key_pass_requires_the_old_item(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["old_item_present"] = False
+        fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("old Key item is still present" in error for error in errors), errors)
+
+    def test_passed_reauth_is_key_only(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=reauth_key())
+        cell["checks"]["settings"]["status"] = "passed-reauth"
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("belongs only to the Key check" in error for error in errors), errors)
+
+    def test_windows_key_silent_pass_needs_no_macos_probe(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=silent_key(probe=False))
+        cell = matrix["cells"][cell_index(matrix, "windows-x64", "manual-overlay")]
+        self.assertNotIn("key_probe", cell["checks"]["key"])
+        self.assertEqual(um.validate_matrix(matrix), [])
+
+    def test_macos_key_pass_requires_signed_isolated_probes(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"), key=silent_key(probe=False))
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("ai.alloto.desktop.keychain-test" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["key_probe"] = key_probe(identifier="ai.alloto.desktop")
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("ai.alloto.desktop.keychain-test" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["key_probe"] = key_probe(signed_new=False)
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("signed_new" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["key_probe"] = key_probe(removal_absent=False)
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("removal_absent" in error for error in errors), errors)
+
+    def test_macos_key_reauth_is_a_manual_non_pass(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        fully_passed_cell(matrix, cell_index(matrix, "macos-arm64", "manual-overlay"), key=reauth_key())
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("non-pass" in error for error in errors), errors)
+
+    def test_key_pass_rejects_production_inputs(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        key = silent_key()
+        key["production_inputs"] = True
+        fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=key)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("production user input" in error for error in errors), errors)
+
+    def test_empty_evidence_ref_is_rejected(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=reauth_key())
+        cell["checks"]["settings"]["evidence"] = {}
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("settings.evidence" in error for error in errors), errors)
+
+    def test_hosted_evidence_requires_exact_actions_run_url(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, 0)
+        cell["checks"]["settings"]["evidence"]["run_url"] = "https://github.com/alloto-ai/alloto-desktop"
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("exact HTTPS GitHub Actions run URL" in error for error in errors), errors)
+
+    def test_local_evidence_requires_relative_path_and_exact_source(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, 0)
+        evidence = cell["checks"]["settings"]["evidence"]
+        evidence["kind"] = "local-path"
+        evidence.pop("run_url", None)
+        evidence["path"] = "/tmp/evidence"
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("relative evidence path" in error for error in errors), errors)
+
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, 0)
+        cell["checks"]["settings"]["evidence"]["source"]["new_ref"] = OLD_REF
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("must differ" in error for error in errors), errors)
+
+    def test_evidence_must_carry_one_form_and_both_commits(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        cell = fully_passed_cell(matrix, 0)
+        cell["checks"]["settings"]["evidence"]["source"].pop("new_ref")
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("source.new_ref" in error for error in errors), errors)
+
+    def test_post_upgrade_undo_cannot_pass_while_write_gate_is_closed(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        index = next(
+            i
+            for i, cell in enumerate(matrix["cells"])
+            if cell["mode"] == "post-upgrade-undo"
+        )
+        cell = fully_passed_cell(matrix, index)
+        errors = um.validate_matrix(matrix)
+        self.assertTrue(any("setup-write-gate is closed" in error for error in errors), errors)
+        self.assertEqual(cell["status"], "passed")
 
     def test_blocked_without_reason_is_rejected(self) -> None:
         broken = copy.deepcopy(self.matrix)
@@ -95,6 +405,29 @@ class MatrixValidationTests(unittest.TestCase):
         errors = um.validate_matrix(broken)
         self.assertTrue(any("unknown target id" in error for error in errors), errors)
         self.assertTrue(any("unknown mode id" in error for error in errors), errors)
+
+    def test_macos_signing_cannot_be_claimed_as_passed(self) -> None:
+        broken = copy.deepcopy(self.matrix)
+        broken["signing"]["macos-arm64"]["status"] = "passed"
+        errors = um.validate_matrix(broken)
+        self.assertTrue(any("matrix.signing[macos-arm64].status" in error for error in errors), errors)
+
+    def test_macos_signing_requires_both_arches_with_reasons(self) -> None:
+        broken = copy.deepcopy(self.matrix)
+        broken["signing"].pop("macos-x64")
+        errors = um.validate_matrix(broken)
+        self.assertTrue(any("matrix.signing[macos-x64]" in error for error in errors), errors)
+
+        broken = copy.deepcopy(self.matrix)
+        broken["signing"]["macos-arm64"]["reason"] = " "
+        errors = um.validate_matrix(broken)
+        self.assertTrue(any("needs a reason" in error for error in errors), errors)
+
+    def test_macos_signing_rejects_unknown_targets(self) -> None:
+        broken = copy.deepcopy(self.matrix)
+        broken["signing"]["linux-x64"] = {"status": "blocked", "reason": "nope"}
+        errors = um.validate_matrix(broken)
+        self.assertTrue(any("unknown signing target" in error for error in errors), errors)
 
 
 class RootSafetyTests(unittest.TestCase):
@@ -195,89 +528,302 @@ class RecordAndRenderTests(unittest.TestCase):
         self.matrix = um._load_valid_matrix(um.DEFAULT_MATRIX)
         self.evidence = self.base / "evidence.json"
 
-    def test_blocked_record_round_trips_and_does_not_mutate_matrix(self) -> None:
+    def test_blocked_check_record_round_trips_and_does_not_mutate_matrix(self) -> None:
         um.record(
             self.matrix,
             self.evidence,
             target="macos-arm64",
             mode="auto-update-restart",
+            check="settings",
             status="blocked",
-            reason="still waiting for U/I/J",
-            run_url=None,
-            startup_version=None,
-            artifact_url=None,
+            reason="still waiting for hosted Settings evidence",
         )
         recorded = um.load_json(self.evidence)
         self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
+        self.assertEqual(
+            recorded["cells"]["macos-arm64|auto-update-restart"]["checks"]["settings"]["status"],
+            "blocked",
+        )
         reread = um._load_valid_matrix(um.DEFAULT_MATRIX)
         cell = next(
             cell for cell in reread["cells"] if cell["target"] == "macos-arm64" and cell["mode"] == "auto-update-restart"
         )
-        self.assertEqual(cell["status"], "blocked")
+        self.assertEqual(cell["status"], "pending")
 
-    def test_record_refuses_passed_even_with_url_and_matching_semver(self) -> None:
+    def test_record_passed_check_needs_exact_evidence_and_source(self) -> None:
         with self.assertRaises(um.HarnessError):
             um.record(
                 self.matrix,
                 self.evidence,
                 target="macos-arm64",
-                mode="auto-update-restart",
+                mode="manual-overlay",
+                check="settings",
                 status="passed",
-                reason=None,
+            )
+        self.assertFalse(self.evidence.exists())
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="macos-arm64",
+                mode="manual-overlay",
+                check="settings",
+                status="passed",
                 run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
-                startup_version=self.matrix["new"]["version"],
-                artifact_url=None,
+            )
+        um.record(
+            self.matrix,
+            self.evidence,
+            target="macos-arm64",
+            mode="manual-overlay",
+            check="settings",
+            status="passed",
+            run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+            source_old_ref=OLD_REF,
+            source_new_ref=NEW_REF,
+        )
+        recorded = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
+        cell = recorded["cells"]["macos-arm64|manual-overlay"]
+        self.assertEqual(cell["status"], "pending")
+        self.assertEqual(cell["checks"]["settings"]["status"], "passed")
+
+    def test_record_passed_reauth_key_requires_manual_prompt_and_denial_proof(self) -> None:
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="windows-x64",
+                mode="manual-overlay",
+                check="key",
+                status="passed-reauth",
+                run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+                source_old_ref=OLD_REF,
+                source_new_ref=NEW_REF,
+                prompt="authorization",
+                old_item_present=True,
+            )
+        um.record(
+            self.matrix,
+            self.evidence,
+            target="windows-x64",
+            mode="manual-overlay",
+            check="key",
+            status="passed-reauth",
+            run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+            source_old_ref=OLD_REF,
+            source_new_ref=NEW_REF,
+            prompt="authorization",
+            old_item_present=True,
+            denial_preserves_old=True,
+            manual_prompt=True,
+        )
+        recorded = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
+        key = recorded["cells"]["windows-x64|manual-overlay"]["checks"]["key"]
+        self.assertEqual(key["status"], "passed-reauth")
+        self.assertTrue(key["manual_prompt"])
+        self.assertFalse(key["silent"])
+        self.assertFalse(key["production_inputs"])
+
+    def test_record_refuses_macos_reauth_as_a_non_pass(self) -> None:
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="macos-arm64",
+                mode="manual-overlay",
+                check="key",
+                status="passed-reauth",
+                run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+                source_old_ref=OLD_REF,
+                source_new_ref=NEW_REF,
+                prompt="authorization",
+                old_item_present=True,
+                denial_preserves_old=True,
+                manual_prompt=True,
             )
         self.assertFalse(self.evidence.exists())
 
-    def test_failed_requires_run_url(self) -> None:
+    def test_record_macos_key_pass_requires_signed_isolated_probe_flags(self) -> None:
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="macos-arm64",
+                mode="manual-overlay",
+                check="key",
+                status="passed",
+                run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+                source_old_ref=OLD_REF,
+                source_new_ref=NEW_REF,
+                prompt="none",
+                old_item_present=True,
+            )
+        self.assertFalse(self.evidence.exists())
+        um.record(
+            self.matrix,
+            self.evidence,
+            target="macos-arm64",
+            mode="manual-overlay",
+            check="key",
+            status="passed",
+            run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+            source_old_ref=TART_OLD_REF,
+            source_new_ref=TART_NEW_REF,
+            prompt="none",
+            old_item_present=True,
+            key_probe_signed_old=True,
+            key_probe_signed_new=True,
+            key_probe_same_item=True,
+            key_probe_removal_absent=True,
+        )
+        recorded = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
+        cell = recorded["cells"]["macos-arm64|manual-overlay"]
+        self.assertEqual(cell["status"], "passed")
+        probe = cell["checks"]["key"]["key_probe"]
+        self.assertEqual(probe["identifier"], "ai.alloto.desktop.keychain-test")
+        self.assertTrue(probe["signed_old"] and probe["signed_new"])
+        self.assertTrue(probe["same_synthetic_item"] and probe["removal_absent"])
+
+    def test_record_silent_key_pass_requires_the_old_item(self) -> None:
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="windows-x64",
+                mode="manual-overlay",
+                check="key",
+                status="passed",
+                run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+                source_old_ref=OLD_REF,
+                source_new_ref=NEW_REF,
+                prompt="none",
+            )
+        self.assertFalse(self.evidence.exists())
+
+    def test_record_failed_check_requires_evidence(self) -> None:
         with self.assertRaises(um.HarnessError):
             um.record(
                 self.matrix,
                 self.evidence,
                 target="macos-x64",
                 mode="interrupted-recovery",
+                check="install-relaunch",
                 status="failed",
                 reason="replacement failed",
-                run_url=None,
-                startup_version=None,
-                artifact_url=None,
             )
         um.record(
             self.matrix,
             self.evidence,
             target="macos-x64",
             mode="interrupted-recovery",
+            check="install-relaunch",
             status="failed",
             reason="replacement failed",
             run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/9",
-            startup_version=None,
-            artifact_url=None,
+            source_old_ref=OLD_REF,
+            source_new_ref=NEW_REF,
         )
+        recorded = um.load_json(self.evidence)
+        self.assertEqual(um.validate_evidence(recorded, self.matrix), [])
 
-    def test_passed_is_never_rendered_and_evidence_rejects_it(self) -> None:
-        broken = copy.deepcopy(self.matrix)
-        broken["cells"][0]["status"] = "passed"
-        broken["cells"][0]["run_url"] = "https://github.com/alloto-ai/alloto-desktop/actions/runs/123"
-        broken["cells"][0]["startup_version"] = self.matrix["new"]["version"]
-        markdown = um.render_markdown(broken, None)
-        self.assertNotIn("passed", markdown)
-        self.assertIn("blocked (not verifiable)", markdown)
+    def test_record_refuses_undo_pass_while_write_gate_is_closed(self) -> None:
+        with self.assertRaises(um.HarnessError):
+            um.record(
+                self.matrix,
+                self.evidence,
+                target="macos-arm64",
+                mode="post-upgrade-undo",
+                check="settings",
+                status="passed",
+                run_url="https://github.com/alloto-ai/alloto-desktop/actions/runs/1",
+                source_old_ref=OLD_REF,
+                source_new_ref=NEW_REF,
+            )
 
+    def test_evidence_status_must_match_merged_checks(self) -> None:
         evidence = {
             "schema": um.SCHEMA,
             "kind": um.EVIDENCE_KIND,
             "cells": {
                 "macos-arm64|auto-update-restart": {
                     "status": "passed",
-                    "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/123",
-                    "startup_version": self.matrix["new"]["version"],
+                    "checks": {
+                        "settings": {
+                            "status": "passed",
+                            "evidence": hosted_evidence(),
+                        }
+                    },
                 }
             },
             "builds": {},
         }
         errors = um.validate_evidence(evidence, self.matrix)
-        self.assertTrue(any("cannot be 'passed'" in error for error in errors), errors)
+        self.assertTrue(any("must be 'pending'" in error for error in errors), errors)
+
+    def test_imported_evidence_rejects_undo_check_pass_while_gate_is_closed(self) -> None:
+        evidence = {
+            "schema": um.SCHEMA,
+            "kind": um.EVIDENCE_KIND,
+            "cells": {
+                "macos-arm64|post-upgrade-undo": {
+                    "status": "blocked",
+                    "reason": "waiting for the setup write gate",
+                    "checks": {
+                        "settings": {
+                            "status": "passed",
+                            "evidence": hosted_evidence(),
+                        }
+                    },
+                }
+            },
+            "builds": {},
+        }
+        errors = um.validate_evidence(evidence, self.matrix)
+        self.assertTrue(any("setup-write-gate is closed" in error for error in errors), errors)
+
+    def test_imported_evidence_rejects_empty_source_refs(self) -> None:
+        evidence = {
+            "schema": um.SCHEMA,
+            "kind": um.EVIDENCE_KIND,
+            "cells": {
+                "macos-arm64|auto-update-restart": {
+                    "status": "pending",
+                    "checks": {
+                        "settings": {
+                            "status": "passed",
+                            "evidence": {
+                                "kind": "local-path",
+                                "path": "artifacts/run1",
+                                "source": {"old_ref": "", "new_ref": NEW_REF},
+                            },
+                        }
+                    },
+                }
+            },
+            "builds": {},
+        }
+        errors = um.validate_evidence(evidence, self.matrix)
+        self.assertTrue(any("source.old_ref" in error for error in errors), errors)
+
+    def test_render_shows_distinct_reauth_label_and_check_totals(self) -> None:
+        matrix = copy.deepcopy(self.matrix)
+        fully_passed_cell(matrix, cell_index(matrix, "windows-x64", "manual-overlay"), key=reauth_key())
+        markdown = um.render_markdown(matrix, None)
+        self.assertIn("通过（需重新授权）", markdown)
+        self.assertIn("| Settings |", markdown)
+        self.assertIn("| Key |", markdown)
+        self.assertIn("| install/relaunch |", markdown)
+        self.assertIn("URL https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157", markdown)
+
+    def test_render_distinguishes_12_pending_from_4_gate_blocked_cells(self) -> None:
+        markdown = um.render_markdown(self.matrix, None)
+        self.assertIn("| **Whole cells** | 0 | 0 | 4 | 12 | 0 |", markdown)
+        self.assertIn("macOS signing / notarization", markdown)
+        self.assertIn("macos-signing", markdown)
+        self.assertIn("#90", markdown)
 
     def test_record_rejects_unknown_cell(self) -> None:
         with self.assertRaises(um.HarnessError):
@@ -286,11 +832,9 @@ class RecordAndRenderTests(unittest.TestCase):
                 self.evidence,
                 target="linux-x64",
                 mode="auto-update-restart",
+                check="settings",
                 status="blocked",
                 reason="nope",
-                run_url=None,
-                startup_version=None,
-                artifact_url=None,
             )
 
     def test_render_marks_pending_build_and_local_only(self) -> None:

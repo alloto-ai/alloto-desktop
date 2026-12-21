@@ -409,11 +409,9 @@ class PlanAndScopeTests(unittest.TestCase):
             evidence,
             target="macos-x64",
             mode="manual-overlay",
+            check="settings",
             status="blocked",
             reason="no overlay helper",
-            run_url=None,
-            startup_version=None,
-            artifact_url=None,
         )
         self.assertEqual(self.matrix, before)
 

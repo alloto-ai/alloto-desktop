@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "kind": "alloto-desktop-upgrade-matrix",
-  "slice": "V first slice: two distinct builds, synthesized baseline, explicit blocked installed-upgrade cells",
+  "slice": "V matrix: 16 cells with separate Settings, Key, and install/relaunch checks; whole-cell pass requires all applicable checks and one common exact old/new pair",
   "old": {
     "ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
     "version": "0.1.0"
@@ -9,6 +9,25 @@
   "new": {
     "ref": "HEAD",
     "version": "0.1.1"
+  },
+  "constraints": {
+    "production_user_data": false,
+    "manual_authorization_separate": true,
+    "system_prompt": "manual"
+  },
+  "signing": {
+    "macos-arm64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    },
+    "macos-x64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    }
   },
   "targets": [
     {
@@ -52,120 +71,393 @@
     {
       "id": "auto-update-restart",
       "label": "自动下载并重启 (auto-download+restart)",
-      "requires": ["U", "I", "J"]
+      "requires": [
+        "U",
+        "I",
+        "J"
+      ]
     },
     {
       "id": "manual-overlay",
       "label": "手动覆盖 (manual overlay)",
-      "requires": ["I", "J"]
+      "requires": [
+        "I",
+        "J"
+      ]
     },
     {
       "id": "interrupted-recovery",
       "label": "中断或失败恢复 (interrupted/failed recovery)",
-      "requires": ["U", "I"]
+      "requires": [
+        "U",
+        "I"
+      ]
     },
     {
       "id": "post-upgrade-undo",
       "label": "升级后撤销旧配置 (post-upgrade undo)",
-      "requires": ["#17", "J"]
+      "requires": [
+        "#17",
+        "J"
+      ]
     }
   ],
   "cells": [
     {
       "target": "macos-arm64",
-      "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "mode": "manual-overlay",
+      "status": "pending",
+      "reason": "Settings 与同路径安装/启动已有本地一次性 Tart 来宾证据；Key 无签名隔离探针证据（#87/#91 不计入），整格 pending。该试用的失败恢复是手动还原，不是自动恢复的数据保留。",
+      "checks": {
+        "settings": {
+          "status": "passed",
+          "evidence": {
+            "kind": "local-path",
+            "path": "artifacts/macos-overlay-item1.rbgCHN6X",
+            "artifact": "tart-trial/guest/macos-overlay-trial/evidence.json",
+            "source": {
+              "old_ref": "71d56f70f3f7b17c7ac297cdd3d62f0b9ded2d1f23dbdf96f9fd97851b9e40a0",
+              "new_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "harness_ref": "7bb427c3425454f50e3bb64d582c12c1adc90be03c172cebbff74103129f7c45"
+            }
+          },
+          "reason": "旧版 GUI 在一次性 Tart 来宾中选择语言与记住 Key 开关，正常退出重开；同路径覆盖后新版读取相同值并再次持久化。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "local-path",
+            "path": "artifacts/macos-overlay-item1.rbgCHN6X",
+            "artifact": "tart-trial/guest/macos-overlay-trial/evidence.json",
+            "source": {
+              "old_ref": "71d56f70f3f7b17c7ac297cdd3d62f0b9ded2d1f23dbdf96f9fd97851b9e40a0",
+              "new_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "harness_ref": "7bb427c3425454f50e3bb64d582c12c1adc90be03c172cebbff74103129f7c45"
+            }
+          },
+          "reason": "旧 DMG 安装到一次性 Applications 根，零参数启动；新 DMG 覆盖同一路径后以新 PID/版本启动。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
-      "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+      "mode": "auto-update-restart",
+      "status": "pending",
+      "reason": "托管 50809380157 记录 signed archive 安装/启动，但无 Settings/Key 数据证据，整格 pending；该 lane 使用临时测试签名，不是生产更新器、生产更新源或 Apple 签名/公证。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "托管 signed archive lane 不主张 Settings 保留；本地设置证据是手动覆盖，不是自动下载/重启路径。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "8a5fc7873700d26adde57ee363dc49eaa986b11f05e4bfd90d036c3a694353d2"
+            }
+          },
+          "reason": "signed archive apply lane 从同一安装路径安装并启动新版；仅测试签名，不声称生产更新器。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "托管 50809380157 记录精确 exit-23 后自动恢复旧包，但无 Settings/Key 数据证据，整格 pending；本地手动还原不能替代自动恢复的数据保留。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "托管故障/恢复 lane 不主张 Settings 保留；本地手动恢复不计为自动恢复。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "8a5fc7873700d26adde57ee363dc49eaa986b11f05e4bfd90d036c3a694353d2"
+            }
+          },
+          "reason": "failure lane 记录精确 exit-23 与旧包自动恢复；仅测试签名，不声称生产更新器。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
       "mode": "post-upgrade-undo",
       "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "无 macOS x64 托管安装/设置/Key 证据；ARM64 证据不能跨架构外推，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+      "status": "pending",
+      "reason": "无 macOS x64 手动覆盖、设置或 Key 证据；ARM64 本地证据不能跨架构外推，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "无 macOS x64 故障/恢复、设置或 Key 证据；ARM64 证据不能跨架构外推，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 macOS x64 托管安装、Settings 与 Key 证据；现有 ARM64 证据不能跨平台外推。"
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "post-upgrade-undo",
       "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "无 Windows x64 安装、设置或 Key 证据；Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前不执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows x64 Settings 证据；Windows NSIS 未执行。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows NSIS 未执行，无安装/启动证据。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+      "status": "pending",
+      "reason": "无 Windows x64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows x64 Settings 证据；Windows NSIS 未执行。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows NSIS 未执行，无同路径覆盖/启动证据。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "无 Windows x64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows x64 故障恢复 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 Windows x64 故障恢复或自动回退证据。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "post-upgrade-undo",
       "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "无 Windows ARM64 安装、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 Settings 证据；Windows NSIS 未执行。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows NSIS 未执行，无安装/启动证据。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+      "status": "pending",
+      "reason": "无 Windows ARM64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 Settings 证据；Windows NSIS 未执行。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows NSIS 未执行，无同路径覆盖/启动证据。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "无 Windows ARM64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 故障恢复 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 故障恢复或自动回退证据。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "post-upgrade-undo",
       "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "等待 setup write gate（#89 已合并但 gate 仍为 false）与 #17 撤销；四平台撤销格保持 blocked，不得用合成基线或普通设置保留冒充撤销。"
+        }
+      }
     }
   ],
   "failure_modes": [
@@ -173,7 +465,7 @@
       "id": "offline",
       "label": "断网 (offline)",
       "status": "blocked",
-      "reason": "Blocked: requires U's real transport and I's staging/install; no network fault injection is possible in this harness."
+      "reason": "Blocked: requires U's real transport and I's staging/install; no network fault injection is available in this matrix."
     },
     {
       "id": "http-404",
@@ -185,13 +477,13 @@
       "id": "bad-signature",
       "label": "signature or manifest rejected",
       "status": "blocked",
-      "reason": "Blocked: U signature verification is not merged; the HMAC fixture is explicitly not updater Ed25519."
+      "reason": "Blocked: U signature verification is not merged; the hosted signed-archive lane uses transient in-process test signing only."
     },
     {
       "id": "corrupt-package",
       "label": "corrupt package bytes",
       "status": "blocked",
-      "reason": "Blocked: I replacement/verification is not merged; no package bytes are installed."
+      "reason": "Blocked: no corrupt package bytes were installed; the signed-archive lane uses pinned, verified inputs."
     },
     {
       "id": "incompatible-system",
@@ -203,22 +495,24 @@
       "id": "process-in-use",
       "label": "old process holds the install path",
       "status": "blocked",
-      "reason": "Blocked: I replacement/relaunch is not merged; no running app or install path is exercised."
+      "reason": "Blocked: no live old-process replacement fault was injected; the hosted install/restart is a controlled test path."
     },
     {
       "id": "first-launch-failure",
       "label": "new version fails its first launch",
       "status": "blocked",
-      "reason": "Blocked: I launch confirmation/rollback is not merged; no installed app is launched."
+      "reason": "Blocked: the hosted lane injects exact exit 23 then restores; it is not a real new-version first-launch failure product pass."
     }
   ],
   "builds": {
     "status": "pending",
-    "reason": "No hosted two-version build has been recorded in this first slice. The manual desktop-upgrade workflow can build the pinned old version and the checked-out new version without installing them.",
+    "reason": "The committed matrix does not claim a four-target two-version build. Existing local and hosted trial artifacts are cited only by their own cells and exact commits.",
     "non_claims": [
-      "No package is installed, launched, or upgraded by this slice.",
+      "No package is installed, launched, or upgraded by this matrix's prepare/build jobs.",
       "A build or payload digest is not upgrade evidence.",
-      "Synthetic baseline files are not product preference or client-config formats."
+      "Synthetic baseline files are not product preference or client-config formats.",
+      "The local macOS ARM64 evidence is a disposable-guest manual-overlay trial, not an automatic updater or automatic rollback.",
+      "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof."
     ]
   }
 }
