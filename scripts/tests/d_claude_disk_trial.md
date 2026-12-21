@@ -48,17 +48,27 @@ argument cannot replace any of them.
     The unsandboxed harness opens it just before launch and verifies its exact
     bytes, owner, mode and single-link identity. Writes are allowed only in the
     manifest-pinned synthetic `Claude-3p/configLibrary` and backup roots.
-    External network is denied; only the harness's live loopback control is
-    allowed. No real host user path is named by the profile or the workload.
+    The compiled write process has **no network allowance at all**: no
+    loopback exception, no external allowance. The harness independently
+    proves its synthetic loopback listener is live before launch, then the
+    workload must observe an explicit sandbox `EACCES`/`EPERM` for that live
+    target and for the fixed non-service external control before it writes. A
+    timeout, a connection refusal or a success is rejected, so a dead target
+    cannot stand in for confinement. #50's own before/after positive loopback
+    controls remain unchanged. No real host user path is named by the profile
+    or the workload.
 5. The workload derives its root only from the harness-created working
    directory. It refuses unless that directory is the fixed private synthetic
    tree, and it verifies the fixed environment strings match those derived
     paths rather than using them as path sources. Before any create attempt or
     connection the workload must observe an allowed scratch read and an actual
     `EACCES`/`EPERM` from a read-only `open` of the live control. An allowed
-    open, missing file, or local validation failure is not a denial. If the
-    runtime cannot load or this gate fails, the workload never reaches its
-    create or connection probes; there is no broader fallback.
+    open, missing file, or local validation failure is not a denial. It then
+    probes the live loopback target and the external control and requires an
+    explicit sandbox errno from both **before either file-creation probe runs**;
+    timeout, refusal and success are rejected. If the runtime cannot load or
+    this gate fails, the workload never reaches its create or write step; there
+    is no broader fallback.
 
 ## What the workload proves
 

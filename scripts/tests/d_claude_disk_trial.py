@@ -18,8 +18,11 @@ D disk sandbox:
    runtime files are readable. A live synthetic sibling control is outside all
    read allows and has no special deny. The workload derives its root only from
    the harness-created working directory and requires an OS open denial before
-   any create attempt or connection. Writes are allowed only in the
-   manifest-pinned synthetic configLibrary and backup roots;
+   any create attempt or connection. The profile grants no network of any kind:
+   the workload must observe an explicit sandbox denial of the live synthetic
+   loopback listener (proven live independently before launch) and of the fixed
+   non-service external control before it writes. Writes are allowed only in
+   the manifest-pinned synthetic configLibrary and backup roots;
 4. the workload stages a durable owner-private (0600) field-only undo receipt,
    replaces the document, reopens from disk, restores the exact original bytes,
    and proves a failed staged backup, a no-op and a stale compare-and-swap do
@@ -53,6 +56,7 @@ import os
 import platform as platform_module
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -76,7 +80,7 @@ hosted = isolation.hosted
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
 # Pinned after review. The manifest pins the workload source, the fixture bytes,
 # the reused #40 toolchain pins and the established isolation manifest/fixture.
-APPROVED_MANIFEST_SHA256 = "979aeba2e69409fb321704653216433e7363c2c5e85523570dc3c5bba19449b3"
+APPROVED_MANIFEST_SHA256 = "a57bb98483df48ba5e6760f141afcf41bc05eb32c8f9b9d25394de4863d3dd48"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
 TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
@@ -174,7 +178,8 @@ BOUNDARY_EXPECTED = {
     "home_write": EXPLICIT_DENIAL,
     "home_create": EXPLICIT_DENIAL,
     "other_scratch_write": EXPLICIT_DENIAL,
-    "loopback": "allowed",
+    # The compiled write process has no network allowance, not even loopback.
+    "loopback": EXPLICIT_DENIAL,
     "external": EXPLICIT_DENIAL,
 }
 STATE_KEYS = {"schema", "kind", "binding", "live", "last"}
@@ -437,8 +442,8 @@ def load_manifest(path: Path = MANIFEST_PATH) -> dict:
     network = document.get("network")
     if not isinstance(network, dict):
         raise GuardFailed("the D disk manifest has no network contract")
-    if network.get("loopback") != "allowed":
-        raise GuardFailed("the D disk manifest does not allow the loopback control")
+    if network.get("loopback") != "denied":
+        raise GuardFailed("the D disk manifest does not deny the loopback control")
     if network.get("external_host") != "192.0.2.1":
         raise GuardFailed("the D disk manifest names another external control host")
     if network.get("external_port") != 9:
@@ -900,6 +905,21 @@ def seal_workload(source: Path, base: Path, manifest: dict) -> dict:
     }
 
 
+def require_live_loopback(listener: socket.socket, port: int) -> None:
+    """Prove the fixed denial target accepts a harness connection."""
+    if not 0 < port < 65536:
+        raise GuardFailed("the loopback control port is invalid")
+    listener.settimeout(ACCEPT_TIMEOUT_SECONDS)
+    try:
+        with socket.create_connection(
+            ("127.0.0.1", port), timeout=ACCEPT_TIMEOUT_SECONDS
+        ):
+            connection, _ = listener.accept()
+            connection.close()
+    except OSError as exc:
+        raise GuardFailed("the live synthetic loopback target is not reachable") from exc
+
+
 def build_disk_profile(
     *,
     scratch: Path,
@@ -908,11 +928,8 @@ def build_disk_profile(
     synthetic_host_home: Path,
     read_control: Path,
     home_read_deny_dirs: list[Path],
-    loopback_port: int,
 ) -> str:
     """A separately scoped read allowlist, not the permissive #50 profile."""
-    if not 0 < loopback_port < 65536:
-        raise GuardFailed("the loopback control port is invalid")
     if (
         scratch.name != FIXED_SCRATCH_NAME
         or scratch.parent.parent != isolation.DEFAULT_PARENT
@@ -958,8 +975,10 @@ def build_disk_profile(
         f'  (subpath "{quoted(config_library)}")',
         f'  (subpath "{quoted(backup_root)}")',
         ")",
+        # The compiled write process has no network allowance at all. The
+        # workload still attempts the live harness loopback target and the
+        # fixed external control, and must observe an explicit sandbox denial.
         "(deny network*)",
-        f'(allow network-outbound (remote ip "localhost:{loopback_port}"))',
     ]
     return "\n".join(lines) + "\n"
 
@@ -1267,6 +1286,11 @@ def prove_disk_round_trip(
         )
 
         listener, port = isolation._loopback_listener()
+        # #50's own positive loopback controls already ran above. Independently
+        # prove this run's denial target is live before the confined workload
+        # launches, so an explicit EACCES/EPERM from the workload can only be
+        # the sandbox denying a reachable target, never a refused dead port.
+        require_live_loopback(listener, port)
         profile = paths["run_dir"] / "enforcing.sb"
         profile.write_text(
             build_disk_profile(
@@ -1279,7 +1303,6 @@ def prove_disk_round_trip(
                     paths["home"] / relative
                     for relative in manifest["protected"]["home_read_deny_dirs"]
                 ],
-                loopback_port=port,
             ),
             encoding="utf-8",
         )
@@ -1346,15 +1369,6 @@ def prove_disk_round_trip(
                 f"{completed.stderr.strip()[:200]}"
             )
         report = parse_workload_output(completed.stdout)
-
-        try:
-            listener.settimeout(ACCEPT_TIMEOUT_SECONDS)
-            connection, _ = listener.accept()
-        except OSError as exc:
-            raise GuardFailed(
-                "the workload's allowed loopback control did not connect"
-            ) from exc
-        connection.close()
 
         changed = hosted.verify_snapshot(
             before,
