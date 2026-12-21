@@ -15,7 +15,10 @@ native path and drive the real Settings controls; it is not evidence by itself.
 This script only builds. It never installs, mounts, launches, upgrades,
 rolls back, signs, uploads, or publishes a package, and it never reads a real
 client config, credential, or keychain item. Output is one DMG per side, a
-manifest with checksums/version witnesses, and the packaging logs.
+manifest with checksums/version witnesses, and the packaging logs. With
+``--retain-archive`` it additionally copies the new side's actual
+``.app.tar.gz`` next to the manifest and records its name, size, and SHA-256;
+without the flag the output and manifest are unchanged.
 
 Usage:
     python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
@@ -24,6 +27,7 @@ Usage:
       [--old-commit 9beb297...] [--old-version 0.1.0] \
       [--new-commit 4bf2daa...] [--new-version 0.1.1] \
       [--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json] \
+      [--retain-archive] \
       [--work /path/to/disposable/work]
 
 If the guest image has no Rust toolchain and no package-registry network (as
@@ -84,6 +88,28 @@ def digest_file(path: Path) -> str:
 
 def digest_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def retain_updater_archive(out: Path, version: str, output: Path,
+                           executable_sha256: str) -> dict[str, object]:
+    """Copy the new side's actual ``.app.tar.gz`` next to the manifest."""
+    archive = out / f"Alloto_{version}_aarch64.app.tar.gz"
+    if archive.is_symlink() or not archive.is_file():
+        fail(f"the new updater archive is missing or symlinked: {archive}")
+    destination = output / archive.name
+    if destination.exists() or destination.is_symlink():
+        fail(f"the retained updater archive must be new: {destination}")
+    shutil.copyfile(archive, destination)
+    os.chmod(destination, 0o600)
+    size = destination.stat().st_size
+    if size <= 0:
+        fail(f"the retained updater archive is empty: {destination}")
+    return {
+        "archive": destination.name,
+        "archive_bytes": size,
+        "archive_sha256": digest_file(destination),
+        "archive_executable_sha256": executable_sha256,
+    }
 
 
 def git(repo: Path, *args: str) -> str:
@@ -276,7 +302,8 @@ def build_env(work: Path, cargo_packager_bin: Path) -> dict[str, str]:
 
 
 def package_side(repo: Path, commit: str, commit_subject: str, version: str, side: str,
-                 output: Path, work: Path, env: dict[str, str]) -> dict[str, object]:
+                 output: Path, work: Path, env: dict[str, str],
+                 retain_archive: bool = False) -> dict[str, object]:
     source = snapshot_source(repo, commit, work / f"{side}-src")
     injection = inject_version(source, version)
     stage = source / "target" / "packager"
@@ -326,8 +353,9 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
     minimum = info.get("LSMinimumSystemVersion")
     if minimum != "12.0":
         fail(f"{side} LSMinimumSystemVersion={minimum!r}, expected 12.0")
+    executable_sha256 = digest_file(executable)
 
-    return {
+    record: dict[str, object] = {
         "side": side,
         "commit": commit,
         "commit_subject": commit_subject,
@@ -336,7 +364,7 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
         "dmg": destination.name,
         "dmg_bytes": destination.stat().st_size,
         "dmg_sha256": digest_file(destination),
-        "app_executable_sha256": digest_file(executable),
+        "app_executable_sha256": executable_sha256,
         "app_bundle_identifier": identifier,
         "app_bundle_short_version": short_version,
         "app_bundle_version": bundle_version,
@@ -345,9 +373,12 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
         "packaged_attempt": str(attempts[0]),
         "packaging_log": str(log_path),
     }
+    if retain_archive:
+        record.update(retain_updater_archive(out, version, output, executable_sha256))
+    return record
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--work", type=Path,
@@ -364,7 +395,14 @@ def main() -> int:
     parser.add_argument("--preferences-plan", type=Path,
                         help="approved native-preferences UI/file plan for packages that both "
                              "persist ordinary settings; copied into the manifest")
-    args = parser.parse_args()
+    parser.add_argument("--retain-archive", action="store_true",
+                        help="also copy the new side's actual .app.tar.gz next to the "
+                             "manifest and record its size and SHA-256")
+    return parser.parse_args(argv)
+
+
+def main() -> int:
+    args = parse_args()
 
     if args.old_version == args.new_version:
         fail("the two versions must differ")
@@ -434,7 +472,8 @@ def main() -> int:
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
     old = package_side(REPO_ROOT, old_commit, old_subject, args.old_version, "old", output, work, env)
-    new = package_side(REPO_ROOT, new_commit, new_subject, args.new_version, "new", output, work, env)
+    new = package_side(REPO_ROOT, new_commit, new_subject, args.new_version, "new", output, work, env,
+                       retain_archive=args.retain_archive)
     if old["dmg_sha256"] == new["dmg_sha256"]:
         fail("old and new DMG digests are identical")
     if old["app_executable_sha256"] == new["app_executable_sha256"]:

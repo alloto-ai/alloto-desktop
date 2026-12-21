@@ -169,11 +169,23 @@ if (unset GITHUB_ACTIONS; bash "$script" --nonsense) >"$work/bad-arg.txt" 2>&1; 
 fi
 grep -q 'unknown argument' "$work/bad-arg.txt" || fail "missing unknown-argument diagnostic"
 if (unset GITHUB_ACTIONS; bash "$script" --mode test-endpoint --screenshot "$work/disabled.png") \
-  >"$work/disabled-mode.txt" 2>&1; then
-  fail "the script accepted a test-only mode"
+  >"$work/endpoint-mode.txt" 2>&1; then
+  fail "the script accepted test-endpoint without a port"
 fi
-grep -q -- '--mode must be probe or ordinary' "$work/disabled-mode.txt" ||
-  fail "the test-only mode did not stop at argument parsing"
+grep -q -- '--test-endpoint-port must be a bare decimal port' "$work/endpoint-mode.txt" ||
+  fail "the test-endpoint mode did not require a bare decimal port"
+if (unset GITHUB_ACTIONS; bash "$script" --mode test-endpoint --test-endpoint-port x1 \
+  --screenshot "$work/disabled.png") >"$work/endpoint-bad-port.txt" 2>&1; then
+  fail "the script accepted a non-decimal test-endpoint port"
+fi
+grep -q -- '--test-endpoint-port must be a bare decimal port' "$work/endpoint-bad-port.txt" ||
+  fail "the malformed test-endpoint port did not stop at argument parsing"
+if (unset GITHUB_ACTIONS; bash "$script" --mode unknown --screenshot "$work/disabled.png") \
+  >"$work/unknown-mode.txt" 2>&1; then
+  fail "the script accepted an unknown mode"
+fi
+grep -q -- '--mode must be probe, ordinary, or test-endpoint' "$work/unknown-mode.txt" ||
+  fail "the unknown mode did not stop at argument parsing"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
 # installer, or network is real; the fixture app only writes the D0 marker.
@@ -253,6 +265,14 @@ set -euo pipefail
 [ "${1:-}" = "lipo" ] && [ "${2:-}" = "-archs" ] || exit 1
 printf 'arm64\n'
 FAKE_XCRUN
+# Deterministic replacement for `strings`: the fixture apps are text files, so
+# a plain read makes the marker check exact and platform-independent.
+cat >"$work/fake-bin/strings" <<'FAKE_STRINGS'
+#!/usr/bin/env bash
+set -euo pipefail
+[ "$#" -eq 1 ] || exit 1
+cat "$1"
+FAKE_STRINGS
 cat >"$work/fake-window-lookup" <<'FAKE_LOOKUP'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -292,6 +312,7 @@ run_fixture_smoke() {
     DITTO="$work/fake-bin/ditto" \
     SCREENCAPTURE="$work/fake-bin/screencapture" \
     XCRUN="$work/fake-bin/xcrun" \
+    STRINGS="$work/fake-bin/strings" \
     WINDOW_LOOKUP="$lookup" \
     FAKE_DMG_APP="$fake_app" \
     FAKE_LAUNCH_LOG="$work/launch.log" \
@@ -490,5 +511,129 @@ done
 if grep -qE 'open -a|/usr/bin/open' "$script"; then
   fail "script uses the LaunchServices opener"
 fi
+
+# 12. The launch is allowed only for the correctly named DMG variant and only
+# when the exact installed executable carries the marker the mode expects.
+# Fake sandbox/python/sips keep the launch inert: no network, no real window.
+endpoint_dmg="Alloto_0.1.0_aarch64-test-endpoint.dmg"
+regular_dmg="Alloto_0.1.0_aarch64.dmg"
+cat >"$work/fake-bin/sandbox-exec" <<'FAKE_SANDBOX'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in
+  -p) exit 0 ;;
+  -f)
+    printf '%s ALLOTO_TEST_ENDPOINT_PORT=%s\n' "$3" "${ALLOTO_TEST_ENDPOINT_PORT:-unset}" \
+      >>"${FAKE_ENV_LOG:?}"
+    shift 2
+    exec "$@"
+    ;;
+  *) exit 1 ;;
+esac
+FAKE_SANDBOX
+cat >"$work/fake-python" <<'FAKE_PYTHON'
+#!/usr/bin/env bash
+printf 'IPv4=EPERM IPv6=EACCES\n'
+FAKE_PYTHON
+cat >"$work/fake-bin/sips" <<'FAKE_SIPS'
+#!/usr/bin/env bash
+echo "/fixture"
+echo "  pixelWidth: 760"
+echo "  pixelHeight: 420"
+FAKE_SIPS
+cat >"$work/fake-app-regular" <<'FAKE_APP_REGULAR'
+#!/usr/bin/env bash
+exec sleep 60
+FAKE_APP_REGULAR
+cat >"$work/fake-app-endpoint" <<'FAKE_APP_ENDPOINT'
+#!/usr/bin/env bash
+# ALLOTO_TEST_ENDPOINT_PORT
+exec sleep 60
+FAKE_APP_ENDPOINT
+chmod +x "$work/fake-bin/sandbox-exec" "$work/fake-bin/sips" "$work/fake-python" \
+  "$work/fake-app-regular" "$work/fake-app-endpoint"
+
+run_variant_smoke() {
+  local tag=$1 mode=$2 app=$3 dmg_name=$4 port=${5:-}
+  local fake_out="$fake_repo/target/packager/macos-fixture/out"
+  local args=(--mode "$mode" --screenshot "$work/variant-$tag.png" \
+    --github-summary "$work/variant-$tag.md")
+  if [ -n "$port" ]; then
+    args+=(--test-endpoint-port "$port")
+  fi
+  rm -f "$fake_out"/Alloto_*.dmg
+  printf 'fixture-dmg' >"$fake_out/$dmg_name"
+  cp "$app" "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
+  chmod +x "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
+  env \
+    GITHUB_ACTIONS=true \
+    RUNNER_ENVIRONMENT=github-hosted \
+    RUNNER_OS=macOS \
+    RUNNER_TEMP="$work/temp" \
+    PATH="$work/fake-bin:$PATH" \
+    SHASUM=/usr/bin/shasum \
+    HDIUTIL="$work/fake-bin/hdiutil" \
+    DITTO="$work/fake-bin/ditto" \
+    SCREENCAPTURE="$work/fake-bin/screencapture" \
+    SIPS="$work/fake-bin/sips" \
+    XCRUN="$work/fake-bin/xcrun" \
+    STRINGS="$work/fake-bin/strings" \
+    SANDBOX_EXEC="$work/fake-bin/sandbox-exec" \
+    PYTHON="$work/fake-python" \
+    FOREGROUND_LOOKUP="$work/fake-foreground" \
+    FAKE_DMG_APP="$app" \
+    FAKE_ENV_LOG="$work/env-$tag.log" \
+    FAKE_CAPTURE_LOG="$work/capture-$tag.log" \
+    bash "$fake_scripts/smoke-installed-macos.sh" "${args[@]}"
+}
+
+if ! run_variant_smoke endpoint test-endpoint "$work/fake-app-endpoint" "$endpoint_dmg" 0 \
+  >"$work/variant-endpoint.log" 2>&1; then
+  cat "$work/variant-endpoint.log" >&2
+  fail "the test-endpoint variant fixture did not complete"
+fi
+grep -q 'ok    launched only the installed test-endpoint copy' "$work/variant-endpoint.log" ||
+  fail "the test-endpoint variant did not report the installed-copy launch"
+grep -q "ok    installed test-endpoint build contains the explicit seam variable" \
+  "$work/variant-endpoint.log" || fail "the endpoint marker was not checked before launch"
+grep -qF "$endpoint_dmg" "$work/variant-endpoint.md" ||
+  fail "the summary did not bind the test-endpoint DMG variant"
+endpoint_env=$(cat "$work/env-endpoint.log")
+case "$endpoint_env" in
+  *"/Applications/Alloto.app/Contents/MacOS/alloto-desktop ALLOTO_TEST_ENDPOINT_PORT=0") ;;
+  *) fail "the test-endpoint variant did not launch the exact installed binary with port 0: '$endpoint_env'" ;;
+esac
+
+if run_variant_smoke wrong-dmg test-endpoint "$work/fake-app-endpoint" "$regular_dmg" 0 \
+  >"$work/variant-wrong-dmg.log" 2>&1; then
+  fail "test-endpoint accepted the regular DMG name"
+fi
+grep -q 'test-endpoint aarch64 DMG variant' "$work/variant-wrong-dmg.log" ||
+  fail "missing wrong test-endpoint DMG diagnostic"
+[ ! -e "$work/env-wrong-dmg.log" ] || fail "launched a wrongly named test-endpoint DMG"
+
+if run_variant_smoke wrong-regular ordinary "$work/fake-app-regular" "$endpoint_dmg" \
+  >"$work/variant-wrong-regular.log" 2>&1; then
+  fail "ordinary accepted the test-endpoint DMG name"
+fi
+grep -q 'regular aarch64 DMG variant' "$work/variant-wrong-regular.log" ||
+  fail "missing wrong regular DMG diagnostic"
+[ ! -e "$work/env-wrong-regular.log" ] || fail "launched a wrongly named ordinary DMG"
+
+if run_variant_smoke missing-marker test-endpoint "$work/fake-app-regular" "$endpoint_dmg" 0 \
+  >"$work/variant-missing-marker.log" 2>&1; then
+  fail "test-endpoint accepted an installed binary without the seam marker"
+fi
+grep -q 'lacks ALLOTO_TEST_ENDPOINT_PORT' "$work/variant-missing-marker.log" ||
+  fail "missing absent-marker diagnostic"
+[ ! -e "$work/env-missing-marker.log" ] || fail "launched an endpoint variant without the marker"
+
+if run_variant_smoke stray-marker ordinary "$work/fake-app-endpoint" "$regular_dmg" \
+  >"$work/variant-stray-marker.log" 2>&1; then
+  fail "ordinary accepted an installed binary that contains the seam marker"
+fi
+grep -q 'contains ALLOTO_TEST_ENDPOINT_PORT' "$work/variant-stray-marker.log" ||
+  fail "missing unexpected-marker diagnostic"
+[ ! -e "$work/env-stray-marker.log" ] || fail "launched a regular variant that contains the marker"
 
 echo "PASS: installed smoke fixtures, containment, hosted refusal, and static contracts are inert and fail closed"

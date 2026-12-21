@@ -40,11 +40,13 @@ HDIUTIL=${HDIUTIL:-/usr/bin/hdiutil}
 DITTO=${DITTO:-/usr/bin/ditto}
 SCREENCAPTURE=${SCREENCAPTURE:-/usr/sbin/screencapture}
 SIPS=${SIPS:-/usr/bin/sips}
+STRINGS=${STRINGS:-/usr/bin/strings}
 XCRUN=${XCRUN:-xcrun}
 WINDOW_LOOKUP=${WINDOW_LOOKUP:-}
 FOREGROUND_LOOKUP=${FOREGROUND_LOOKUP:-}
 PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
+TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
@@ -55,6 +57,8 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
          --mode probe --validator PATH --screenshot PATH [--github-summary PATH]
        bash scripts/release/smoke-installed-macos.sh \
          --mode ordinary --screenshot PATH [--github-summary PATH]
+       bash scripts/release/smoke-installed-macos.sh \
+         --mode test-endpoint --test-endpoint-port PORT --screenshot PATH [--github-summary PATH]
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
@@ -68,6 +72,17 @@ Modes:
             foreground main window and capture it twice. The sandbox is
             configured to deny inbound and outbound network; live controls
             verify outbound IPv4 and IPv6 loopback connect denials.
+  test-endpoint
+            Launch an installed alloto-desktop/test-endpoint build with
+            ALLOTO_TEST_ENDPOINT_PORT set to PORT. A valid port on this hosted
+            runner selects the literal loopback route; invalid ports such as 0
+            stay Disabled. Neither route attaches durable preferences or a
+            credential store. This smoke still uses the deny-all network profile.
+
+Only the DMG variant a mode launches is accepted (the regular
+Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
+the installed executable that will launch must contain ALLOTO_TEST_ENDPOINT_PORT
+for test-endpoint and must not contain it for probe or ordinary.
 
 The test-only interaction/rendered-model/OCR trial remains pending. The strict
 IPv4-only loopback boundary has not been demonstrated and is not relaxed.
@@ -187,6 +202,54 @@ find_dmg() {
   [ "$count" -eq 1 ] ||
     { echo "FAIL: expected exactly one packaged DMG under $out, found $count" >&2; return 1; }
   printf '%s\n' "$dmg"
+}
+
+# The DMG name states which build it contains. Accept only the variant the mode
+# launches, so the regular and test-endpoint packages cannot be mixed up.
+require_dmg_variant() {
+  local mode=$1 dmg=$2 name expected
+  name=$(basename "$dmg")
+  if [ "$mode" = "test-endpoint" ]; then
+    expected="test-endpoint"
+    case "$name" in
+      Alloto_*_aarch64-test-endpoint.dmg) return 0 ;;
+    esac
+  else
+    expected="regular"
+    case "$name" in
+      Alloto_*_aarch64.dmg) return 0 ;;
+    esac
+  fi
+  echo "FAIL: --mode $mode requires the $expected aarch64 DMG variant, got: $name" >&2
+  return 1
+}
+
+# Listing first avoids `strings | grep -q`: grep exiting on the first match can
+# leave strings with SIGPIPE, which under pipefail turns a present marker into a
+# passing check.
+list_binary_strings() {
+  local path=$1 listing=$2
+  require_regular_file "$path" "installed executable" || return 1
+  "$STRINGS" "$path" >"$listing" ||
+    { echo "FAIL: could not list strings for $path" >&2; return 1; }
+}
+
+require_test_endpoint_marker() {
+  local path=$1 listing=$2
+  list_binary_strings "$path" "$listing" || return 1
+  grep -qF "$TEST_ENDPOINT_MARKER" "$listing" ||
+    { echo "FAIL: the installed executable lacks $TEST_ENDPOINT_MARKER: $path" >&2; return 1; }
+  echo "ok    installed test-endpoint build contains the explicit seam variable"
+}
+
+require_no_test_endpoint_marker() {
+  local path=$1 listing=$2
+  list_binary_strings "$path" "$listing" || return 1
+  if grep -qF "$TEST_ENDPOINT_MARKER" "$listing"; then
+    echo "FAIL: the installed executable unexpectedly contains $TEST_ENDPOINT_MARKER: $path" >&2
+    return 1
+  fi
+  echo "ok    installed regular build has no $TEST_ENDPOINT_MARKER"
 }
 
 lookup_window() {
@@ -382,19 +445,33 @@ require_png_dimensions() {
   printf '%sx%s\n' "$width" "$height"
 }
 
-# The only hosted non-probe launch. It always uses the installed regular copy,
-# zero arguments, an isolated HOME, and the network deny profile. Two
-# window-only captures are each surrounded by installed-digest/foreground proofs.
+# The only hosted non-probe launch. It always uses the installed copy, zero
+# arguments, an isolated HOME, and the network deny profile. Two window-only
+# captures are each surrounded by installed-digest/foreground proofs. The
+# test-endpoint variant adds only ALLOTO_TEST_ENDPOINT_PORT to the environment.
 run_ordinary_window() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
   local screenshot_path=${10} summary=${11}
+  local variant=${12:-regular} endpoint_port=${13:-}
   local home_root="$root/home" state_root="$root/app-state" tmp_root="$root/tmp"
   local out_log="$root/app.out.log" err_log="$root/app.err.log"
   local profile="$root/deny-network.sb"
   local after_screenshot="$root/after-window.png"
   local fg_before network_observed
   local screenshot_bytes after_bytes screenshot_digest after_digest dimensions1 dimensions2
+  local -a launch_env=(
+    "HOME=$home_root"
+    "CFFIXED_USER_HOME=$home_root"
+    "TMPDIR=$tmp_root/"
+    "XDG_CONFIG_HOME=$state_root/config"
+    "XDG_CACHE_HOME=$state_root/cache"
+    "XDG_DATA_HOME=$state_root/data"
+    "XDG_STATE_HOME=$state_root/state"
+  )
+  if [ -n "$endpoint_port" ]; then
+    launch_env+=("ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port")
+  fi
 
   require_sandbox || fail "the OS egress proof is unavailable"
   write_network_sandbox "$profile"
@@ -404,17 +481,9 @@ run_ordinary_window() {
   [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
     fail "the installed executable digest changed before launch"
 
-  echo "Launching the installed regular copy with zero arguments under isolated HOME roots and the network deny profile"
+  echo "Launching the installed $variant copy with zero arguments under isolated HOME roots and the network deny profile"
   (
-    exec env \
-      HOME="$home_root" \
-      CFFIXED_USER_HOME="$home_root" \
-      TMPDIR="$tmp_root/" \
-      XDG_CONFIG_HOME="$state_root/config" \
-      XDG_CACHE_HOME="$state_root/cache" \
-      XDG_DATA_HOME="$state_root/data" \
-      XDG_STATE_HOME="$state_root/state" \
-      "$SANDBOX_EXEC" -f "$profile" "$installed_path"
+    exec env "${launch_env[@]}" "$SANDBOX_EXEC" -f "$profile" "$installed_path"
   ) >"$out_log" 2>"$err_log" &
   APP_PID=$!
 
@@ -457,9 +526,14 @@ run_ordinary_window() {
 
   if [ -n "$summary" ]; then
     {
-      echo "### Installed ordinary-window smoke: regular"
+      echo "### Installed ordinary-window smoke: $variant"
       echo ""
-      echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+      if [ "$variant" = "test-endpoint" ]; then
+        echo "Variant: installed alloto-desktop/test-endpoint package, zero arguments, ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port, no synthetic input."
+        echo "Only a valid nonzero port with all hosted runner markers selects the literal 127.0.0.1 loopback route; otherwise the route stays Disabled. Neither route attaches durable preferences or a credential store. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
+      else
+        echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+      fi
       echo "Configured launch profile: deny network-inbound and network-outbound without exceptions."
       echo "Observed with that profile: outbound loopback TCP connect denials (\`$network_observed\`); the same IPv4 and IPv6 listeners were reachable without the profile both before and after. Inbound and non-loopback traffic were not measured."
       echo ""
@@ -489,7 +563,7 @@ run_ordinary_window() {
     } >>"$summary"
   fi
 
-  echo "ok    launched only the installed regular copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
+  echo "ok    launched only the installed $variant copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
   echo "      no upload, publication, updater activation, synthetic input, or real user data was used"
 }
 
@@ -532,7 +606,7 @@ write_summary() {
 
 main() {
   set -euo pipefail
-  local validator="" screenshot="" summary="" mode="probe"
+  local validator="" screenshot="" summary="" mode="probe" test_endpoint_port=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --validator)
@@ -548,6 +622,11 @@ main() {
       --mode)
         [ "$#" -ge 2 ] || { usage >&2; return 2; }
         mode=$2
+        shift 2
+        ;;
+      --test-endpoint-port)
+        [ "$#" -ge 2 ] || { usage >&2; return 2; }
+        test_endpoint_port=$2
         shift 2
         ;;
       --github-summary)
@@ -567,14 +646,25 @@ main() {
     esac
   done
   case "$mode" in
-    probe | ordinary) ;;
-    *) echo "FAIL: --mode must be probe or ordinary: $mode" >&2; return 2 ;;
+    probe | ordinary | test-endpoint) ;;
+    *) echo "FAIL: --mode must be probe, ordinary, or test-endpoint: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
     [ -n "$validator" ] || { echo "FAIL: --validator is required for --mode probe" >&2; return 2; }
   else
     [ -z "$validator" ] ||
       { echo "FAIL: --validator is only valid with --mode probe" >&2; return 2; }
+  fi
+  if [ "$mode" = "test-endpoint" ]; then
+    case "$test_endpoint_port" in
+      '' | *[!0-9]*)
+        echo "FAIL: --test-endpoint-port must be a bare decimal port: '$test_endpoint_port'" >&2
+        return 2
+        ;;
+    esac
+  else
+    [ -z "$test_endpoint_port" ] ||
+      { echo "FAIL: --test-endpoint-port is only valid with --mode test-endpoint" >&2; return 2; }
   fi
   [ -n "$screenshot" ] || { echo "FAIL: --screenshot is required" >&2; return 2; }
   case "$screenshot" in
@@ -613,6 +703,7 @@ main() {
   require_regular_file "$packaged_exe" "packaged app executable"
   [ -x "$packaged_exe" ] || fail "packaged app executable is not executable: $packaged_exe"
   dmg=$(find_dmg "$out")
+  require_dmg_variant "$mode" "$dmg" || fail "packaged DMG is not the variant this mode launches"
 
   local packaged_digest dmg_digest dmg_bytes
   packaged_digest=$(digest_file "$packaged_exe")
@@ -672,10 +763,21 @@ main() {
   bash "$repo_root/scripts/check-macos-minimum.sh" "$installed_path" ||
     fail "installed executable did not pass the D0 macOS 12.0.0 minimum check"
 
-  if [ "$mode" = "ordinary" ]; then
+  local marker_listing="$root/$TEST_ENDPOINT_MARKER.txt"
+  if [ "$mode" = "test-endpoint" ]; then
+    require_test_endpoint_marker "$installed_path" "$marker_listing" ||
+      fail "the installed test-endpoint build lacks $TEST_ENDPOINT_MARKER"
+  else
+    require_no_test_endpoint_marker "$installed_path" "$marker_listing" ||
+      fail "the installed regular build unexpectedly contains $TEST_ENDPOINT_MARKER"
+  fi
+
+  if [ "$mode" = "ordinary" ] || [ "$mode" = "test-endpoint" ]; then
+    local window_variant=regular
+    [ "$mode" = "test-endpoint" ] && window_variant=test-endpoint
     run_ordinary_window "$repo_root" "$root" "$installed_path" "$installed_digest" \
       "$packaged_digest" "$mounted_digest" "$dmg" "$dmg_bytes" "$dmg_digest" \
-      "$screenshot_path" "$summary"
+      "$screenshot_path" "$summary" "$window_variant" "$test_endpoint_port"
     echo "Run root retained for inspection: $root"
     return 0
   fi
