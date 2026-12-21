@@ -64,12 +64,15 @@ import json
 import os
 import platform as platform_module
 import re
+import selectors
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -241,6 +244,22 @@ PROBE_LIST_ARGS = ("--list", "--exact", TEST_NAME)
 # output, summary count or log line is rejected rather than echoed.
 PROBE_EXPECTED_LISTING = f"{TEST_NAME}: test\n\n1 test, 0 benchmarks\n"
 MAX_PROBE_OUTPUT_BYTES = 4 * 1024
+PROBE_PIPE_READ_BYTES = 64 * 1024
+PROBE_POLL_SECONDS = 0.25
+PROBE_STOP_TIMEOUT_SECONDS = 5
+PROBE_SETUP_TERMINATION = "setup-error"
+PROBE_SETUP_PHASES = (
+    "guard",
+    "manifest",
+    "boundary",
+    "toolchain",
+    "build",
+    "stage",
+    "seal",
+    "profile",
+    "snapshot",
+    "launch",
+)
 
 
 def _unique_pairs(pairs):
@@ -1107,6 +1126,21 @@ def _workload_phase(stdout: bytes) -> str:
     return PROGRESS_PHASES[len(observed) - 1].decode("ascii")
 
 
+def _probe_snapshot(paths: list[Path]) -> list[tuple]:
+    """Snapshot the full probe tree and fail on any traversal error."""
+    return hosted.snapshot(paths, fail_closed=True)
+
+
+def _probe_setup_failure(phase: str) -> str:
+    """A fixed, sanitized setup diagnostic; never include nested exception text."""
+    if phase not in PROBE_SETUP_PHASES:
+        phase = "unknown"
+    return (
+        f"the fixed D startup probe failed: "
+        f"termination={PROBE_SETUP_TERMINATION}; phase={phase}"
+    )
+
+
 def _run_confined_workload(
     command: list[str],
     *,
@@ -1208,6 +1242,84 @@ def _format_probe_diagnostic(observation: dict) -> str:
     )
 
 
+def _close_probe_pipes(process: subprocess.Popen) -> None:
+    for stream in (process.stdout, process.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _stop_probe_process(process: subprocess.Popen) -> None:
+    """Kill the child group if needed, then always reap the child."""
+    pid = getattr(process, "pid", None)
+    if process.poll() is None:
+        try:
+            if isinstance(pid, int) and pid > 0:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            try:
+                process.kill()
+            except OSError:
+                pass
+    try:
+        process.wait(timeout=PROBE_STOP_TIMEOUT_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    # Clear any surviving group member after the leader is reaped.
+    if isinstance(pid, int) and pid > 0:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def _collect_probe_output(
+    process: subprocess.Popen, *, deadline: float
+) -> tuple[bytes, bool, str]:
+    """Drain both pipes with a hard byte cap and no unbounded buffering."""
+    selector = selectors.DefaultSelector()
+    stdout = bytearray()
+    stderr_present = False
+    stderr_bytes = 0
+    try:
+        for stream in (process.stdout, process.stderr):
+            if stream is None:
+                raise GuardFailed("a probe pipe is missing")
+            selector.register(stream, selectors.EVENT_READ)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return bytes(stdout), stderr_present, "timeout"
+            for key, _ in selector.select(min(remaining, PROBE_POLL_SECONDS)):
+                stream = key.fileobj
+                try:
+                    chunk = os.read(stream.fileno(), PROBE_PIPE_READ_BYTES)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    selector.unregister(stream)
+                    continue
+                if stream is process.stdout:
+                    if len(stdout) + len(chunk) > MAX_PROBE_OUTPUT_BYTES:
+                        return bytes(stdout), stderr_present, "overflow"
+                    stdout.extend(chunk)
+                else:
+                    stderr_present = True
+                    stderr_bytes += len(chunk)
+                    if stderr_bytes > MAX_PROBE_OUTPUT_BYTES:
+                        return bytes(stdout), stderr_present, "overflow"
+        return bytes(stdout), stderr_present, "eof"
+    finally:
+        selector.close()
+
+
 def _run_confined_probe(
     command: list[str],
     *,
@@ -1217,42 +1329,55 @@ def _run_confined_probe(
     check_snapshot: Callable[[], None],
     check_postcondition: Callable[[], None],
 ) -> dict:
-    """Run the fixed list command with capped capture and redacted reporting."""
+    """Run the fixed list command with capped pipes and redacted reporting."""
     termination = "launch-error"
     test_listed = "no"
+    stdout = b""
+    stderr_present = False
+    outcome = "launch-error"
+    process = None
+    deadline = time.monotonic() + TRIAL_TIMEOUT_SECONDS
     try:
-        with (
-            tempfile.TemporaryFile(dir=work_dir) as stdout_file,
-            tempfile.TemporaryFile(dir=work_dir) as stderr_file,
-        ):
-            try:
-                completed = subprocess.run(
-                    command,
-                    stdout=stdout_file,
-                    stderr=stderr_file,
-                    env=env,
-                    cwd=cwd,
-                    timeout=TRIAL_TIMEOUT_SECONDS,
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+            close_fds=True,
+        )
+        stdout, stderr_present, outcome = _collect_probe_output(
+            process, deadline=deadline
+        )
+        if outcome == "timeout":
+            termination = "timeout"
+        elif outcome != "overflow":
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 termination = "timeout"
-            except (OSError, subprocess.SubprocessError):
-                termination = "launch-error"
             else:
-                code = completed.returncode
-                termination = f"signal:{-code}" if code < 0 else f"exit:{code}"
-            stdout_file.seek(0)
-            stdout = stdout_file.read(MAX_PROBE_OUTPUT_BYTES + 1)
-            stderr_file.seek(0)
-            stderr_present = bool(stderr_file.read(1))
-            if _probe_listed_exact_test(
-                stdout, stderr_present=stderr_present, termination=termination
-            ):
-                test_listed = "yes"
-    except (OSError, ValueError):
+                try:
+                    code = process.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    termination = "timeout"
+                else:
+                    termination = f"signal:{-code}" if code < 0 else f"exit:{code}"
+    except (OSError, ValueError, GuardFailed, subprocess.SubprocessError):
         termination = "launch-error"
         test_listed = "no"
+    finally:
+        if process is not None:
+            _stop_probe_process(process)
+            if outcome == "overflow" and isinstance(process.returncode, int):
+                code = process.returncode
+                termination = f"signal:{-code}" if code < 0 else f"exit:{code}"
+            _close_probe_pipes(process)
+    if _probe_listed_exact_test(
+        stdout, stderr_present=stderr_present, termination=termination
+    ):
+        test_listed = "yes"
 
     snapshot_match, postcondition = "no", "not-checked"
     try:
@@ -1490,18 +1615,30 @@ def _require_passed_boundary(
 
 
 def _stage_sealed_workload(
-    work: Path, module, manifest: dict
+    work: Path,
+    module,
+    manifest: dict,
+    *,
+    on_phase: Callable[[str], None] | None = None,
 ) -> tuple[dict, dict, dict, dict, Path]:
     """Reuse the reviewed install, build, stage, seal and reread sequence."""
+    if on_phase is not None:
+        on_phase("toolchain")
     try:
         installed = install_verified_toolchain(work, module, manifest)
+        if on_phase is not None:
+            on_phase("build")
         artifact, build_evidence = build_workload(
             work, module, installed["toolchain"], manifest
         )
     except module.PreflightError as exc:
         raise GuardFailed(f"the verified pinned toolchain path failed: {exc}") from exc
 
+    if on_phase is not None:
+        on_phase("stage")
     paths = _prepare_tree(manifest)
+    if on_phase is not None:
+        on_phase("seal")
     try:
         sealed = seal_workload(artifact, paths["scratch"], manifest)
         sealed_path = paths["scratch"] / manifest["workload"]["sealed"]
@@ -1694,28 +1831,44 @@ def probe_startup(
     euid: int | None = None,
 ) -> dict:
     """Diagnostic-only: list the fixed test in the sealed read-only sandbox."""
-    require_disk_startup_probe(environ=environ, platform=platform, euid=euid)
-    manifest = load_manifest()
-
-    # The same established boundary proof gates the probe before any build.
-    boundary_proof = _require_passed_boundary(
-        environ=environ, platform=platform, euid=euid
-    )
-
-    module = load_toolchain(manifest)
-    manifest_sha256 = hosted.sha256_file(MANIFEST_PATH)
-    old_umask = os.umask(0o077)
+    phase = "guard"
+    old_umask = None
     work = None
     paths = None
+    observation = None
     try:
+        require_disk_startup_probe(environ=environ, platform=platform, euid=euid)
+
+        phase = "manifest"
+        manifest = load_manifest()
+
+        # The same established boundary proof gates the probe before any build.
+        phase = "boundary"
+        boundary_proof = _require_passed_boundary(
+            environ=environ, platform=platform, euid=euid
+        )
+
+        phase = "toolchain"
+        module = load_toolchain(manifest)
+        phase = "manifest"
+        manifest_sha256 = hosted.sha256_file(MANIFEST_PATH)
+
+        old_umask = os.umask(0o077)
+        phase = "stage"
         work = Path(
             tempfile.mkdtemp(prefix="alloto-d-claude-work-", dir=isolation.DEFAULT_PARENT)
         )
         isolation._validate_private_parent(work)
+
+        def set_phase(value: str) -> None:
+            nonlocal phase
+            phase = value
+
         installed, build_evidence, paths, sealed, sealed_path = (
-            _stage_sealed_workload(work, module, manifest)
+            _stage_sealed_workload(work, module, manifest, on_phase=set_phase)
         )
 
+        phase = "profile"
         profile = paths["run_dir"] / PROBE_PROFILE_NAME
         profile.write_text(
             build_disk_profile(
@@ -1740,16 +1893,19 @@ def probe_startup(
             expected_sha256=sealed["sha256"],
             expected_size=sealed["bytes"],
         )
-        # Full tree snapshot: the probe is allowed no write anywhere.
-        before = hosted.snapshot([paths["base"]])
+        # Full tree snapshot: the probe is allowed no write anywhere, and a
+        # traversal error must fail closed instead of being silently skipped.
+        phase = "snapshot"
+        before = _probe_snapshot([paths["base"]])
 
         def check_snapshot() -> None:
-            if hosted.verify_snapshot(before, hosted.snapshot([paths["base"]])):
+            if hosted.verify_snapshot(before, _probe_snapshot([paths["base"]])):
                 raise GuardFailed("the full D startup probe tree changed")
 
         def check_postcondition() -> None:
             verify_probe_postcondition(paths, sealed, sealed_path)
 
+        phase = "launch"
         observation = _run_confined_probe(
             build_probe_command(profile, sealed_path),
             env=build_probe_environment(paths),
@@ -1758,54 +1914,62 @@ def probe_startup(
             check_snapshot=check_snapshot,
             check_postcondition=check_postcondition,
         )
-        if not (
-            observation["termination"] == "exit:0"
-            and observation["test_listed"] == "yes"
-            and observation["snapshot_match"] == "yes"
-            and observation["postcondition"] == "verified"
-        ):
-            raise GuardFailed(
-                "the fixed D startup probe failed: "
-                f"{_format_probe_diagnostic(observation)}"
-            )
-
-        return {
-            "schema": 1,
-            "kind": KIND,
-            "mode": PROBE_MODE,
-            "status": "passed",
-            "diagnostic_only": True,
-            "candidate_execution": False,
-            "write_suite": False,
-            "manifest_sha256": manifest_sha256,
-            "toolchain": installed["evidence"],
-            "workload": {
-                "source_sha256": manifest["workload"]["source_sha256"],
-                "test_name": TEST_NAME,
-                "build": build_evidence,
-                "sealed": {"sha256": sealed["sha256"], "bytes": sealed["bytes"], "mode": "0500"},
-            },
-            "isolation_proof": {
-                "status": boundary_proof["status"],
-                "manifest_sha256": boundary_proof["manifest_sha256"],
-                "fixture_sha256": boundary_proof["fixture_sha256"],
-                "checks": boundary_proof["checks"],
-            },
-            "command_args": list(PROBE_LIST_ARGS),
-            "termination": observation["termination"],
-            "test_listed": observation["test_listed"],
-            "snapshot_match": observation["snapshot_match"],
-            "postcondition": observation["postcondition"],
-            "test_body_executed": False,
-            "fixture_writes": False,
-            "postcheck": {"unchanged": True},
-        }
+    except IsolationUnavailable:
+        raise
+    except Exception as exc:  # noqa: BLE001 - probe setup details stay private
+        raise GuardFailed(_probe_setup_failure(phase)) from exc
     finally:
+        if old_umask is not None:
+            os.umask(old_umask)
         if paths is not None:
             shutil.rmtree(paths["base"], ignore_errors=True)
         if work is not None:
             shutil.rmtree(work, ignore_errors=True)
-        os.umask(old_umask)
+
+    if observation is None:
+        raise GuardFailed(_probe_setup_failure("launch"))
+    if not (
+        observation["termination"] == "exit:0"
+        and observation["test_listed"] == "yes"
+        and observation["snapshot_match"] == "yes"
+        and observation["postcondition"] == "verified"
+    ):
+        raise GuardFailed(
+            "the fixed D startup probe failed: "
+            f"{_format_probe_diagnostic(observation)}"
+        )
+
+    return {
+        "schema": 1,
+        "kind": KIND,
+        "mode": PROBE_MODE,
+        "status": "passed",
+        "diagnostic_only": True,
+        "candidate_execution": False,
+        "write_suite": False,
+        "manifest_sha256": manifest_sha256,
+        "toolchain": installed["evidence"],
+        "workload": {
+            "source_sha256": manifest["workload"]["source_sha256"],
+            "test_name": TEST_NAME,
+            "build": build_evidence,
+            "sealed": {"sha256": sealed["sha256"], "bytes": sealed["bytes"], "mode": "0500"},
+        },
+        "isolation_proof": {
+            "status": boundary_proof["status"],
+            "manifest_sha256": boundary_proof["manifest_sha256"],
+            "fixture_sha256": boundary_proof["fixture_sha256"],
+            "checks": boundary_proof["checks"],
+        },
+        "command_args": list(PROBE_LIST_ARGS),
+        "termination": observation["termination"],
+        "test_listed": observation["test_listed"],
+        "snapshot_match": observation["snapshot_match"],
+        "postcondition": observation["postcondition"],
+        "test_body_executed": False,
+        "fixture_writes": False,
+        "postcheck": {"unchanged": True},
+    }
 
 
 def main(

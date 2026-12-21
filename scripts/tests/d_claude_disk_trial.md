@@ -166,7 +166,9 @@ apply unchanged. The workflow exposes this only through its single optional
 `probe_startup` boolean input, which defaults to `false`; when false the
 existing disk round-trip step runs exactly as before. The probe step and the
 disk step are mutually exclusive, and the probe never chains into the disk
-round trip.
+round trip. A probe run reports its own distinct check name, so a green probe
+can never satisfy a branch-protection rule for the ordinary real-disk round
+trip.
 
 The probe runs the exact reviewed sealed binary with only the fixed libtest
 selection `--list --exact claude_desktop::transition::disk_trial::d_disk_round_trip`.
@@ -176,9 +178,14 @@ read allowlist while denying every file write and all network with no write
 allowance at all. It performs an independent full private-tree snapshot before
 launch (including the fixture roots, read control and sealed artifact) and
 rechecks the same snapshot plus the sealed identity, live read control and
-empty fixture roots afterwards. Output is capped and redacted: only
-`termination` (`signal:N`/`exit:N`/`timeout`/`launch-error`), `test_listed`
-yes/no, `snapshot_match` yes/no and the postcondition outcome are reported.
+empty fixture roots afterwards. Traversal errors fail closed; the probe does
+not silently skip a directory. The child receives closed stdin, and its
+stdout/stderr are drained through pipes under a fixed time and byte cap with
+process cleanup; no file target or unbounded communicate call is used. Output
+is capped and redacted: only `termination`
+(`signal:N`/`exit:N`/`timeout`/`launch-error`), `test_listed` yes/no,
+`snapshot_match` yes/no and the postcondition outcome are reported. Setup
+failures likewise report only fixed sanitized phase/termination codes.
 Raw stdout, stderr, libc values, host paths and logs are never echoed. A
 non-clean exit, a missing or extra listed test, a changed snapshot or a failed
 postcondition fails closed with that bounded diagnostic and never writes a

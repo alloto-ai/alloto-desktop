@@ -1150,29 +1150,82 @@ class ProbeRunTests(unittest.TestCase):
         snapshot=None,
         postcondition=None,
     ):
-        def fake_run(command, **kwargs):
-            out = kwargs["stdout"]
-            err = kwargs["stderr"]
-            out.write(stdout)
-            out.flush()
-            if timeout:
-                raise subprocess.TimeoutExpired(command, disk.TRIAL_TIMEOUT_SECONDS)
-            err.write(stderr)
-            err.flush()
-            return subprocess.CompletedProcess(command, returncode)
-
+        if timeout:
+            script = "import time; time.sleep(5)"
+        else:
+            script = (
+                "import sys; "
+                f"sys.stdout.buffer.write({stdout!r}); "
+                f"sys.stdout.buffer.flush(); "
+                f"sys.stderr.buffer.write({stderr!r}); "
+                f"sys.stderr.buffer.flush(); "
+            )
+            if returncode < 0:
+                script += (
+                    "import os, signal; "
+                    f"os.kill(os.getpid(), {-returncode})"
+                )
+            else:
+                script += f"sys.exit({returncode})"
         check_snapshot = mock.Mock(side_effect=snapshot)
         check_postcondition = mock.Mock(side_effect=postcondition)
-        with mock.patch.object(disk.subprocess, "run", side_effect=fake_run):
+        with mock.patch.object(
+            disk, "TRIAL_TIMEOUT_SECONDS", 0.3 if timeout else 5
+        ):
             observation = disk._run_confined_probe(
-                ["synthetic-command"],
-                env={},
-                cwd="synthetic-cwd",
+                [sys.executable, "-c", script],
+                env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+                cwd=str(self.root),
                 work_dir=self.root,
                 check_snapshot=check_snapshot,
                 check_postcondition=check_postcondition,
             )
         return observation, check_snapshot, check_postcondition
+
+    def test_child_uses_closed_stdin_and_pipes_without_file_targets(self):
+        real_popen = subprocess.Popen
+        with (
+            mock.patch.object(disk.subprocess, "Popen", side_effect=real_popen) as popen,
+            mock.patch.object(
+                disk.tempfile,
+                "TemporaryFile",
+                side_effect=AssertionError("the probe must not use file targets"),
+            ),
+        ):
+            observation, _, _ = self.run_fixture(
+                stdout=disk.PROBE_EXPECTED_LISTING.encode()
+            )
+        self.assertEqual(observation["test_listed"], "yes")
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(kwargs["stderr"], subprocess.PIPE)
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertTrue(kwargs["close_fds"])
+
+    def test_stdin_is_empty_and_process_is_cleaned_up_after_timeout(self):
+        script = (
+            "import sys; "
+            "sys.exit(0 if not sys.stdin.buffer.read() else 1)"
+        )
+        observation = disk._run_confined_probe(
+            [sys.executable, "-c", script],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd=str(self.root),
+            work_dir=self.root,
+            check_snapshot=mock.Mock(),
+            check_postcondition=mock.Mock(),
+        )
+        self.assertEqual(observation["termination"], "exit:0")
+
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        disk._stop_probe_process(process)
+        self.assertIsNotNone(process.poll())
 
     def test_exact_listing_runs_independent_snapshot_and_postcondition(self):
         observation, snapshot, postcondition = self.run_fixture(
@@ -1194,9 +1247,9 @@ class ProbeRunTests(unittest.TestCase):
         observation, snapshot, postcondition = self.run_fixture(
             stdout=b"\xffprivate stdout\n",
             stderr=b"/private/libc stderr\n",
-            returncode=-6,
+            returncode=-15,
         )
-        self.assertEqual(observation["termination"], "signal:6")
+        self.assertEqual(observation["termination"], "signal:15")
         self.assertEqual(observation["test_listed"], "no")
         self.assertEqual(observation["snapshot_match"], "yes")
         self.assertEqual(observation["postcondition"], "verified")
@@ -1259,6 +1312,26 @@ class ProbePostconditionTests(unittest.TestCase):
     def test_accepts_the_sealed_empty_fixture_tree(self):
         paths, sealed, sealed_path = self.prepare()
         disk.verify_probe_postcondition(paths, sealed, sealed_path)
+
+    def test_probe_snapshot_fails_closed_on_a_traversal_error(self):
+        root = Path(tempfile.mkdtemp(prefix="alloto-d-probe-snapshot-")).resolve()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+
+        def broken_walk(path, *, followlinks, onerror):
+            onerror(OSError("private traversal detail"))
+            return iter(())
+
+        with mock.patch.object(disk.hosted.os, "walk", side_effect=broken_walk):
+            with self.assertRaises(disk.GuardFailed) as caught:
+                disk._probe_snapshot([root])
+        self.assertNotIn("/private", str(caught.exception))
+
+        def quiet_walk(path, *, followlinks, onerror):
+            return iter(())
+
+        with mock.patch.object(disk.hosted.os, "walk", side_effect=quiet_walk):
+            unchanged = disk.hosted.snapshot([root])
+        self.assertEqual([entry[0] for entry in unchanged], [str(root)])
 
     def test_refuses_a_fixture_or_state_write(self):
         for relative in ("config_file", "state_file", "sequence"):
@@ -1373,6 +1446,32 @@ class ProbeStartupTests(unittest.TestCase):
         self.assertEqual(report["test_listed"], "yes")
         self.assertEqual(report["snapshot_match"], "yes")
         self.assertEqual(report["postcondition"], "verified")
+
+    def test_nested_setup_errors_use_fixed_sanitized_codes(self):
+        proof = {
+            "status": "passed",
+            "candidate_execution": False,
+            "write_suite": False,
+            "manifest_sha256": "0" * 64,
+            "fixture_sha256": "0" * 64,
+            "checks": {},
+        }
+        with (
+            mock.patch.object(disk, "require_disk_startup_probe"),
+            mock.patch.object(disk, "load_toolchain"),
+            mock.patch.object(disk, "_require_passed_boundary", return_value=proof),
+            mock.patch.object(
+                disk,
+                "_stage_sealed_workload",
+                side_effect=RuntimeError("/private/toolchain output"),
+            ),
+            self.assertRaises(disk.GuardFailed) as caught,
+        ):
+            disk.probe_startup()
+        message = str(caught.exception)
+        self.assertIn("termination=setup-error; phase=stage", message)
+        for private in ("/private", "toolchain output", "stdout", "stderr"):
+            self.assertNotIn(private, message)
 
     def test_probe_failure_reports_only_bounded_fields(self):
         manifest, paths, sealed, sealed_path = self.prepare()
@@ -1639,6 +1738,20 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"', self.active)
         self.assertIn('ALLOTO_D_CLAUDE_DISK_TRIAL: "1"', self.active)
         self.assertIn("d_claude_disk_trial.py --check-manifest", self.active)
+
+    def test_probe_check_name_is_distinct_from_the_disk_round_trip(self):
+        self.assertIn(
+            "D Claude-3p real-disk round trip (main only)", self.active
+        )
+        self.assertIn(
+            "D Claude-3p sealed startup probe (diagnostic only)", self.active
+        )
+        name_line = next(
+            line for line in self.active.splitlines() if line.strip().startswith("name: ${{")
+        )
+        self.assertIn("inputs.probe_startup", name_line)
+        self.assertIn("&&", name_line)
+        self.assertIn("||", name_line)
 
     def test_dispatch_has_only_the_explicit_diagnostic_input_and_no_write_permissions(self):
         self.assertIn("workflow_dispatch:", self.active)

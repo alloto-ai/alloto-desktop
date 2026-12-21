@@ -747,7 +747,8 @@ def validate_runner_namespace(
     return home
 
 
-def snapshot(paths: list[Path]) -> list[tuple]:
+def snapshot(paths: list[Path], *, fail_closed: bool = False) -> list[tuple]:
+    """Snapshot trees; fail_closed opts a caller into traversal errors."""
     entries: set[tuple] = set()
 
     def record(item: Path) -> None:
@@ -775,12 +776,18 @@ def snapshot(paths: list[Path]) -> list[tuple]:
             )
         )
 
+    def onerror(error: OSError) -> None:
+        raise GuardFailed("could not traverse a protected tree") from error
+
     for path in paths:
         canonical_existing(path)
         record(path)
         if not path.is_dir():
             continue
-        for current, dirs, files in os.walk(path, followlinks=False):
+        walk = os.walk(
+            path, followlinks=False, onerror=onerror if fail_closed else None
+        )
+        for current, dirs, files in walk:
             current_path = Path(current)
             record(current_path)
             for name in dirs + files:

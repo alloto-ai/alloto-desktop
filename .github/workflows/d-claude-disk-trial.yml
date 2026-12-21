@@ -35,7 +35,9 @@ concurrency:
 
 jobs:
   disk-round-trip:
-    name: D Claude-3p real-disk round trip (main only)
+    # The probe keeps a distinct check name so a green probe can never satisfy
+    # a branch-protection rule for the ordinary real-disk round trip.
+    name: ${{ inputs.probe_startup && 'D Claude-3p sealed startup probe (diagnostic only)' || 'D Claude-3p real-disk round trip (main only)' }}
     if: >-
       github.event_name == 'workflow_dispatch' &&
       github.ref == 'refs/heads/main' &&
