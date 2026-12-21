@@ -8,15 +8,23 @@
 //! ```text
 //! printf '%s' "$SYNTHETIC_KEY" | keychain_probe create
 //! printf '%s' "$SYNTHETIC_KEY" | keychain_probe read
+//! printf '%s' "$SYNTHETIC_KEY" | keychain_probe read-noninteractive
 //! keychain_probe status
 //! keychain_probe remove
 //! ```
+//!
+//! `read-noninteractive` exercises the product's startup/background path. With
+//! `ALLOTO_EXPECT_DENIED=1` a typed refusal prints `DENIED` and exits 0, so the
+//! forward cross-build check can require that the new build does not silently
+//! read an item created by an older build.
 
 use std::env;
 use std::io::Read;
 use std::process::{self, ExitCode};
 
-use alloto_credentials::{ApiKey, CredentialStatus, CredentialStore, ReadOutcome, RemoveOutcome};
+use alloto_credentials::{
+    ApiKey, CredentialError, CredentialStatus, CredentialStore, ReadOutcome, RemoveOutcome,
+};
 use security_framework::os::macos::keychain::SecKeychain;
 use zeroize::Zeroize;
 
@@ -87,6 +95,44 @@ fn read_and_compare(store: &CredentialStore, expected: &str) -> ExitCode {
     }
 }
 
+fn read_noninteractive_and_compare(store: &CredentialStore, expected: &str) -> ExitCode {
+    let expect_denied = env::var("ALLOTO_EXPECT_DENIED").as_deref() == Ok("1");
+    match store.read_noninteractive() {
+        Err(CredentialError::AccessDenied | CredentialError::InteractionRequired)
+            if expect_denied =>
+        {
+            println!("DENIED");
+            ExitCode::SUCCESS
+        }
+        Ok(ReadOutcome::Missing) if expect_denied => {
+            println!("MISSING");
+            ExitCode::from(10)
+        }
+        Ok(ReadOutcome::Found(found)) if expect_denied => {
+            drop(found);
+            println!("UNEXPECTEDLY_ALLOWED");
+            ExitCode::from(12)
+        }
+        Ok(ReadOutcome::Found(found)) => {
+            if found.expose() == expected {
+                println!("MATCH");
+                ExitCode::SUCCESS
+            } else {
+                println!("MISMATCH");
+                ExitCode::from(11)
+            }
+        }
+        Ok(ReadOutcome::Missing) => {
+            println!("MISSING");
+            ExitCode::from(10)
+        }
+        Err(error) => {
+            eprintln!("noninteractive read failed: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn run() -> ExitCode {
     if !authorized() {
         return ExitCode::from(2);
@@ -125,6 +171,12 @@ fn run() -> ExitCode {
             expected.zeroize();
             code
         }
+        "read-noninteractive" => {
+            let mut expected = read_secret_stdin();
+            let code = read_noninteractive_and_compare(&store, &expected);
+            expected.zeroize();
+            code
+        }
         "status" => match store.status() {
             Ok(CredentialStatus::Present) => {
                 println!("PRESENT");
@@ -154,7 +206,7 @@ fn run() -> ExitCode {
             }
         },
         _ => {
-            eprintln!("usage: keychain_probe create|read|status|remove");
+            eprintln!("usage: keychain_probe create|read|read-noninteractive|status|remove");
             ExitCode::from(2)
         }
     }

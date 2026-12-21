@@ -91,6 +91,310 @@ Do not enable the workflow or helper until a separate review verifies both:
    the hosted image and does not prove process quiescence. A hosted proof needs
    OS-backed containment and verified teardown of both throwaway accounts.
 
+## Trusted dependency ledger — inert
+
+`d1_dependency_inputs.py` is the #36 A2 dependency-only work package. It
+derives package identities, checksums, and Git commits only from the exact
+reviewed `5c2d40d` `Cargo.lock` (`REVIEWED_LOCK_SHA256`). Its scoped origins are
+the crates.io index, the exact `zed-industries/gpui` revision, and the three
+workspace packages. A different lock is rejected: any delta needs a separately
+reviewed exact-SHA ledger first. There is no URL, path, flag, environment, or
+automatic-expansion input.
+
+The module does not prepare a fixture, freeze files, fetch, build, or use a
+cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
+below exercises the fixture-scale download/vendor/offline boundary; it does not
+prove the full closure. The later registry-intake slice derives and verifies
+only the 638 immutable crates.io archives when manually dispatched from `main`.
+The later Git-source-intake slice verifies only the 18 Git-pinned GPUI
+workspace package manifests at their fixed commit and root tree when manually
+dispatched from `main`. The full 659-package closure, the three workspace
+packages, cold offline build, hosted toolchain provenance, network isolation,
+process cleanup, and cancellation remain unproved. Synthetic coverage:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+```
+
+## Toolchain preflight — Round 4 A first slice
+
+Workflow: `.github/workflows/d1-toolchain-preflight.yml`
+Check: `toolchain-preflight`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref and 64-character SHA; the
+action checks out that exact SHA and a post-check binds `HEAD` to it. The job
+uses a read-only token. It does not use a candidate, `#17`, `sudo`, new
+accounts, rustup, a dependency closure, publish, deploy, or the inert `#31`
+gate.
+
+The script downloads the official pinned Rust channel manifest and
+`rust-1.100.1-<host>.tar.xz` archive, verifies their exact hashes, and
+independently checks the channel's version/commit and archive URL/hash plus the
+archive's components and `rustc`/`cargo` bytes. It extracts only the reviewed
+components and installs them with the archive's official `install.sh` into a
+private synthetic temp prefix; no rustup remote or self-update path is used.
+
+Before any installed file is opened, the verifier walks the physical Darwin
+temp ancestry and the installed prefix with no-follow directory handles. It
+rejects links and special files throughout the prefix, including in installer
+bookkeeping. It then checks the component list and hashes every file in the
+reviewed `rustc`, `cargo` and `rust-std` manifests against the verified archive.
+The `bin`, top-level `lib` files and host `bin`/`lib` inventories must match;
+missing, changed or unexpected relevant files fail closed. Release, commit
+and host probes run only after that tree proof.
+
+An empty `CARGO_HOME` and target are created and a fixed dependency-free example
+is compiled with `cargo build --locked --offline` and run under a `sandbox-exec`
+profile that denies all networking and writes outside the temp tree. A real
+loopback listener first accepts an unsandboxed same-user control, then the same
+connection is denied through the profile with `EPERM`/`EACCES` only, and the
+same still-live listener accepts a second unsandboxed control afterwards. A
+timeout or connection refusal is not accepted as denial. The report records the
+runner, 64-character `GITHUB_SHA`, channel/archive hashes, component tree
+hashes, network checks, build/run exit codes and the example marker.
+Prerequisites fail closed. The script prints bounded JSON directly to the job
+log; neither the script nor the workflow writes a report file.
+
+This slice does not prove the full Alloto dependency closure, process-tree
+cleanup, cancellation, accounts or a candidate. Run only the benign synthetic
+tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_toolchain_preflight.py' -v
+actionlint .github/workflows/d1-toolchain-preflight.yml
+```
+
+## Dependency trial — Round 4 A2
+
+Workflow: `.github/workflows/d1-dependency-trial.yml`
+Check: `dependency-trial`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. It
+does not use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, process-tree
+cleanup, cancellation, publish, deploy, or any client/user configuration. It
+reuses the reviewed `#40` toolchain module and `#42` inventory module only after
+their exact pinned SHA-256 bytes have been checked; the same check runs before
+ordinary tests or any import/execution of those modules. It records the `#42`
+pinned Alloto dependency inventory as the baseline handoff without building or
+running Alloto.
+
+The fixture is the reviewed `#36` draft fixture (`a289f9a`): one crates.io
+package (`cfg-if` 1.0.0, checksum
+`baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd`) and one
+local Git package. The fixture source hashes, registry checksum, manifest/lock
+and deterministic Git commit `df71bbd10f27845f2e9547c8ef90b61da22e8257` (tree
+`91cf1d3f4d0d4a63a01bdfada3c873d72ac95510`) are independently checked before
+use. The reviewed `.cargo/config.toml` fixes the crates.io sparse protocol and
+disables Git CLI fetching; the only Git URL is the private local `file://`
+fixture.
+
+The script materializes the reviewed `Cargo.toml`, `Cargo.lock`,
+`.cargo/config.toml` and local Git repository in a private `0700` scratch tree
+from pinned bytes, freezes files to `0444` and directories to `0555`, and takes
+a snapshot that records content, mode, owner, device and inode before any
+network step. The trial-local downloader allows only the two exact `#40`
+`https://static.rust-lang.org/` URLs and
+`https://static.crates.io/crates/cfg-if/cfg-if-1.0.0.crate`. It rejects all
+redirects before following them and verifies the pinned SHA-256 of each
+response. This is an application-level rule, not OS per-host egress control.
+
+The script reconstructs a fresh sanitized vendor source from the verified crate
+archive and the verified local Git input, writes Cargo's
+`.cargo-checksum.json` entries, authenticates the vendor tree, and freezes it
+read-only. A sanitized read-only `CARGO_HOME/config.toml` maps `crates-io` and
+the exact local Git source to that vendor directory. Both build profiles deny
+data reads of ambient `.cargo/config` and `.cargo/config.toml`, with an exact
+exception for that build's frozen, hash-checked fixture `.cargo/config.toml`.
+This supplements the preflight config audit. The `CARGO_HOME` contains no
+registry index or cache; the directory source replaces `crates-io` entirely.
+The frozen source, vendor source, build config and toolchain are re-verified
+immediately before the build, and the separate build target must be empty.
+
+The locked offline build and the fixture binary run under an OS profile that
+denies networking and writes to the source, vendor and build-config roots; only
+the disposable target/home/tmp/logs are writable. A real loopback listener
+tests the ordinary build profile's denial with unsandboxed positive controls
+before and after. The two
+dependency-resolving Cargo invocations use `--locked --offline` under OS
+network denial; the earlier version-only `cargo -V` probe is unsandboxed. The
+negative build retains the Git vendor package but omits `cfg-if`. It must fail
+with Cargo's exact offline diagnostic naming `cfg-if` from the negative
+directory source replacing `crates-io` and the reviewed fixture that requires
+it. The frozen manifest and lock pin `cfg-if` at 1.0.0; Cargo's diagnostic
+does not print the version. The report goes directly to the job log; no report
+file is written.
+
+This trial proves only the two-package fixture boundary. The full 659-package
+Alloto closure, the `#31` gate, the `#36` candidate runner, process-tree
+cleanup, cancellation, accounts, and hosted candidate execution remain
+unproved and need separate reviewed work. The workflow is not dispatched by
+this branch; it must be merged and manually dispatched from `main`. Run only
+the benign synthetic tests and actionlint on a host:
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_trial.py' -v
+python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-dependency-trial.yml
+```
+
+## Registry intake — Round 4 A2 continuation
+
+Workflow: `.github/workflows/d1-registry-intake.yml`
+Check: `registry-intake`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref and 64-character SHA plus the
+trusted `github-hosted`/`macOS`/`ARM64` runner markers; the action checks out
+that exact SHA and a post-check binds `HEAD` to it. The Python launch check
+repeats the same context and runner checks. Both the synthetic tests and the
+intake use the approved isolated interpreter invocation
+`/usr/bin/python3 -I -B -S`, so ambient Python startup hooks, user site and
+`PYTHON*` overrides are ignored. The job uses a read-only token. It does not
+use a candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, a build, a cache,
+publish, deploy, or client/user configuration.
+
+The script verifies the `#42` module bytes before import/exec and requires the
+exact reviewed `5c2d40d` lock and ledger pins. It filters the ledger to the 638
+registry packages and derives exactly one lower-case URL of the form
+`https://static.crates.io/crates/<name>/<name>-<version>.crate` from each exact
+ledger name and version; there is no URL, path, flag or environment override.
+Any non-approved source, unsafe identity character, non-HTTPS URL, userinfo,
+port, query, fragment, percent escape or uppercase URL fails before transport.
+
+For every archive the downloader uses an empty proxy handler and an
+unauthenticated opener with no auth, cookie or netrc handler, sends only one
+fixed User-Agent, refuses redirects before following them, requires status 200
+and the exact response URL, and hashes capped response chunks directly in
+memory. No archive file is ever persisted and there is no cleanup step that
+could hide retention. The fixed TLS context removes `SSL_CERT_FILE`,
+`SSL_CERT_DIR` and `SSLKEYLOGFILE` before context creation and restores them
+afterwards, requires certificate and hostname verification and TLS 1.2 as the
+minimum version, checks that key logging is disabled, and fails closed without
+any weaker fallback. Integrity rests on the pinned Cargo.lock SHA-256 metadata,
+not certificate pinning.
+
+The downloader bounds each archive to 64 MiB and the total to 2 GiB. It also
+checks any declared `Content-Length`, so a silent short read or an invalid or
+repeated length header fails, and catches HTTP framing/truncation errors such
+as `IncompleteRead`. These failures produce a bounded JSON failure report with
+the current package identity, verified count and a finished timestamp; they
+never produce a traceback or a stale `running` status. The 60-second request
+timeout is a per-socket-operation timeout, not a wall-clock deadline; the
+workflow's 45-minute job timeout bounds the whole run. The bounded report goes
+directly to the job log and no report file is written. The redirect/proxy rule
+is an application-level policy, not OS per-host egress control.
+
+When manually dispatched, this slice is limited to showing that the 638
+immutable registry archives are available at their fixed crates.io URLs and
+match the reviewed checksums; the hosted run has not happened yet. The 18
+Git-pinned packages, three workspace packages, cold offline build, lifecycle,
+cancellation, process cleanup, accounts, candidate execution and the full
+closure remain separate unproved work. The workflow is not dispatched by this
+branch; it must be merged and manually dispatched from `main`. Run only the
+benign synthetic tests and actionlint on a host:
+
+```sh
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_registry_intake.py' -v
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-registry-intake.yml
+```
+
+## Git source intake — Round 4 A2 continuation
+
+Workflow: `.github/workflows/d1-git-source-intake.yml`
+Check: `git-source-intake`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref, 64-character SHA plus the
+trusted `github-hosted`/`macOS`/`ARM64` runner markers; the action checks out
+that exact SHA and a post-check binds `HEAD` to it. The Python launch check
+repeats the same context and runner checks. Both the synthetic tests and the
+intake use the approved isolated interpreter invocation
+`/usr/bin/python3 -I -B -S`. The job uses a read-only token. It does not use a
+candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, a build, a cache,
+publish, deploy, or client/user configuration. The separate #58
+registry-intake slice verified the 638 crates.io archives on hosted macOS;
+this slice does not repeat or claim that work.
+
+The script verifies the `#42` module bytes before import/exec and requires the
+exact reviewed `5c2d40d` lock and ledger pins plus agreement with the `#42`
+module origin and revision constants. It derives the 18 Git package identities
+(name, version and the fixed
+`git+https://github.com/zed-industries/gpui?rev=531fd5df2f7fb9c6f8406f885c5254dfa5755ba9#531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`
+source) from the reviewed ledger, and re-validates the exact lower-case HTTPS
+`github.com/zed-industries/gpui` origin and full 40-character pin before use;
+the fetch re-checks the single-entry origin and revision allowlists before it
+runs Git. Any other origin, revision, checksum, identity or count fails closed;
+there is no URL, path, flag or environment override.
+
+The script creates a private `0700` scratch directory under the fixed Darwin
+temp parent, initialises a bare SHA-1 repository from an empty template and
+runs one depth-1 fetch of only the pinned commit from the fixed HTTPS origin.
+The child environment is built from scratch (no ambient `HOME`, `GIT_*`,
+proxy, `SSL_*` or credential variables): global and system Git config are
+`/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_COUNT=0`, ceiling
+directories are pinned to the scratch root, and only the `https` transport
+protocol is allowed. `core.hooksPath` points at an empty scratch directory;
+there are no tags, no submodules, no checkout, no repo-controlled hook,
+filter, script or asset execution, no proxy, no credential helper or askpass
+prompt, netrc/credential-store use is unavailable through the empty
+environment and cleared helper, HTTP empty and proactive authentication are
+explicitly disabled (`http.emptyAuth=false`, `http.proactiveAuth=none`), no
+redirects (`http.followRedirects=false`), no fallback origin and no weaker TLS
+policy (`http.sslVerify=true`). The scratch repository must contain no refs,
+no `FETCH_HEAD`, no packed refs, no remote/url/hook config keys and only the
+empty-template object store layout (an empty legacy `branches` directory is
+tolerated).
+
+The script rehashes the raw commit and root tree objects with Git's own SHA-1
+object format, requires the commit to equal the reviewed pin, and bounds the
+accepted fetched store (256 MiB and 50000 objects), tree listing (20000
+entries), tree/commit objects and each `Cargo.toml` manifest (256 KiB, at most
+512 candidates). It reads only regular-file `Cargo.toml` blobs from the pinned
+tree; symlink and gitlink entries are never followed. It parses each manifest
+as a bounded TOML subset, resolves `[workspace.package]` version inheritance,
+and requires every one of the 18 ledger identities to match exactly one
+workspace manifest in the pinned commit tree. The tree ID is recorded, not
+independently pinned by the `#42` ledger. The 300-second fetch and 60-second
+plumbing deadlines apply before shutdown; the workflow's 30-minute job timeout
+bounds the run. Each Git command's stdout and stderr are capped while read.
+On overflow or timeout, the runner attempts to terminate the direct child and
+waits up to five seconds, then attempts to kill it and waits up to five more
+seconds if necessary. It fails explicitly if reaping cannot be confirmed and
+never echoes captured output. The output cap is not a cap on the fetch
+transport's pack download.
+The accepted-store bounds are enforced only after the single fixed-origin
+shallow fetch and before any manifest is read; the Python layer does not impose
+a streaming byte cap on Git's HTTP transport, and process-tree cleanup and
+cancellation on timeout are not proved. An oversized report falls back to a
+bounded failed document and the process exits nonzero even if verification
+otherwise passed. The private scratch repository is removed after the run and
+nothing is retained for a build or cache. The bounded report goes directly to
+the job log and no report file is written.
+
+When manually dispatched, this slice is limited to verifying the fixed commit,
+its root tree and the 18 workspace package manifest identities; the 638
+crates.io archives (the separate #58 slice), the three workspace packages,
+cold offline build, lifecycle, cancellation, process cleanup, accounts,
+candidate execution and the full 659-package closure remain separate unproved
+work. The workflow is not dispatched by this branch; it must be merged and
+manually dispatched from `main`. Run only the benign synthetic tests and
+actionlint on a host:
+
+```sh
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_git_source_intake.py' -v
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-git-source-intake.yml
+```
+
 ## Verification
 
 Run only the hosted scaffold's synthetic tests on a real host:

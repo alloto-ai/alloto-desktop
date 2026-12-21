@@ -1,0 +1,94 @@
+# Round 4 A2: trusted fixture download/vendor/offline boundary trial.
+#
+# Input-free, manual-only.  This is deliberately not the D1 candidate gate and
+# it does not build Alloto.  It reuses the pinned #40 toolchain verification and
+# exercises only the reviewed two-package fixture closure: cfg-if 1.0.0 from
+# crates.io plus a deterministic local Git package.
+#
+# The exact repository/ref/workflow/SHA guard runs in shell before the pinned
+# trusted checkout action; expressions are only passed through
+# env, never interpolated into shell source.  The script then materializes the
+# reviewed Cargo.toml, Cargo.lock, .cargo/config.toml and local Git repository
+# in a private scratch tree, freezes them, and downloads only pinned toolchain
+# and crate inputs without following redirects. It reconstructs an authenticated
+# read-only vendor source and sanitized build config. Both locked offline Cargo
+# builds deny networking and ambient Cargo config reads; the version-only
+# cargo -V probe is unsandboxed. The negative control requires Cargo's exact
+# missing-cfg-if diagnostic from the offline registry replacement. No OS
+# per-host egress rule is claimed.
+#
+# No candidate, #17, #31 or #36 execution, dependency closure, sudo, new
+# accounts, process-tree cleanup, cancellation, publish, deploy or client
+# configuration is used.  The full 659-package Alloto closure remains separate
+# reviewed work.  See scripts/tests/README.md.
+
+name: d1-dependency-trial
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d1-dependency-trial
+  cancel-in-progress: false
+
+jobs:
+  dependency-trial:
+    name: dependency trial
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: Validate exact dispatch
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$REPOSITORY" == "alloto-ai/alloto-desktop" ]]
+          [[ "$REF" == "refs/heads/main" ]]
+          [[ "$WORKFLOW_NAME" == "d1-dependency-trial" ]]
+          [[ "$WORKFLOW_REF" == "alloto-ai/alloto-desktop/.github/workflows/d1-dependency-trial.yml@refs/heads/main" ]]
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+
+      - name: Check out the exact dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Bind checkout to dispatch SHA
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+
+      - name: Verify reviewed fixture bytes and synthetic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/tests \
+            -p 'test_d1_dependency_trial.py' -v
+          python3 -B -m unittest discover -s scripts/tests \
+            -p 'test_d1_dependency_inputs.py' -v
+
+      - name: Prove the trusted download, vendor, and offline boundary
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec /usr/bin/python3 -B scripts/tests/d1_dependency_trial.py

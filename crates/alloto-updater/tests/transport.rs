@@ -17,11 +17,12 @@ use std::{
 
 use alloto_updater::{
     AcceptanceError, Arch, Artifact, CATALOG_URL, CatalogStateStore, CheckError, CheckOutcome,
-    DownloadError, Error as VerifyError, HttpRequest, HttpResponse, HttpTransport,
+    CheckStatus, DownloadError, Error as VerifyError, HttpRequest, HttpResponse, HttpTransport,
     LastAcceptedCatalog, MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release,
     ReleaseSources, Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig,
     TransportFailure, UpdatePlan, UpdateTrust, check_and_download_update,
-    check_and_download_update_persisted, fetch_verified_catalog, select_update, verify_catalog,
+    check_and_download_update_persisted, check_update_persisted, fetch_verified_catalog,
+    select_update, verify_catalog,
 };
 use support::{
     ARTIFACT_BYTES, TempRoot, artifact_signed_with, envelope, other_signing_key, payload, release,
@@ -466,7 +467,7 @@ fn non_availability_primary_status_does_not_retry() {
 }
 
 #[test]
-fn both_hosts_missing_means_stay_on_the_installed_version() {
+fn both_hosts_missing_reports_the_missing_artifact_distinctly() {
     let transport = FakeTransport::default();
     let acceptance = RecordedAcceptance::default();
     let catalog = default_catalog();
@@ -486,12 +487,85 @@ fn both_hosts_missing_means_stay_on_the_installed_version() {
         &trust(),
         acceptance.callback(),
     )
-    .expect("both 404 is a normal no-update result");
+    .expect("both 404 is a completed check, not an error");
 
-    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    match outcome {
+        CheckOutcome::ArtifactUnavailable { plan } => {
+            assert_eq!(
+                plan.version(),
+                &version("0.3.0"),
+                "the missing artifact keeps the selected plan"
+            );
+        }
+        other => panic!("both hosts missing must not be reported as {other:?}"),
+    }
     assert_eq!(
         transport.urls(),
         vec![CATALOG_URL.to_owned(), primary_url, fallback_url]
+    );
+    assert_eq!(acceptance.values().len(), 1);
+}
+
+#[test]
+fn a_mirror_404_after_a_primary_outage_reports_the_outage_not_missing_bytes() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, failure());
+    transport.reply(&fallback_url, status(404));
+
+    let error = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+    )
+    .expect_err("an unreachable primary plus a mirror 404 is not 'missing from both'");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::Transport(ref failure))
+                if failure.message().contains("inert transport unavailable")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned(), primary_url, fallback_url]
+    );
+}
+
+#[test]
+fn an_installed_current_version_is_reported_up_to_date_without_an_artifact_request() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let outcome = check_and_download_update(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &UpdateTrust::new(version("0.3.0"), None),
+        acceptance.callback(),
+    )
+    .expect("a current install is a completed check");
+
+    assert!(matches!(outcome, CheckOutcome::UpToDate), "{outcome:?}");
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "a current install must not request an artifact"
     );
     assert_eq!(acceptance.values().len(), 1);
 }
@@ -1086,7 +1160,7 @@ fn minimum_os_selects_the_newest_compatible_release() {
 }
 
 #[test]
-fn minimum_os_leaves_an_old_host_on_the_installed_version() {
+fn minimum_os_reports_no_compatible_release_distinctly_from_current() {
     let transport = FakeTransport::default();
     let acceptance = RecordedAcceptance::default();
     let catalog = catalog_envelope(vec![release_for(
@@ -1109,7 +1183,10 @@ fn minimum_os_leaves_an_old_host_on_the_installed_version() {
     )
     .expect("an incompatible release is not an error");
 
-    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    assert!(
+        matches!(outcome, CheckOutcome::NoCompatibleRelease),
+        "a newer but incompatible release must not be reported as {outcome:?}"
+    );
     assert_eq!(
         transport.urls(),
         vec![CATALOG_URL.to_owned()],
@@ -1284,6 +1361,222 @@ fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_r
 
 #[cfg(unix)]
 #[test]
+fn check_only_reports_current_and_records_acceptance_without_artifact_request() {
+    let root = TempRoot::new("transport-check-current");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+
+    let status = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.3.0"),
+        &store,
+    )
+    .expect("the check-only path succeeds");
+
+    assert!(
+        matches!(status, CheckStatus::UpToDate),
+        "the installed version is current, got {status:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "check-only must not request an artifact"
+    );
+    let recorded = store.load().expect("load").expect("state");
+    let expected = catalog_verified(&catalog).acceptance();
+    assert_eq!(recorded.generation(), expected.generation);
+    assert_eq!(recorded.payload_sha256(), expected.payload_sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_only_reports_no_compatible_release_distinctly_from_current() {
+    let root = TempRoot::new("transport-check-incompatible");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = catalog_envelope(vec![release_for(
+        "0.3.0",
+        OsVersion::new(13, 0, 0, 0),
+        ARTIFACT_BYTES,
+        &signing_key(),
+    )]);
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+
+    let status = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("a newer but incompatible release is a completed check");
+
+    assert!(
+        matches!(status, CheckStatus::NoCompatibleRelease),
+        "a newer but incompatible release must not be reported as {status:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "check-only must not request an artifact"
+    );
+    let recorded = store.load().expect("load").expect("state");
+    let expected = catalog_verified(&catalog).acceptance();
+    assert_eq!(recorded.generation(), expected.generation);
+    assert_eq!(recorded.payload_sha256(), expected.payload_sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_only_reports_available_and_records_acceptance_without_artifact_request() {
+    let root = TempRoot::new("transport-check-available");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    transport.reply(CATALOG_URL, ok(catalog.clone()));
+
+    let status = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect("the check-only path succeeds");
+    let CheckStatus::Available(plan) = status else {
+        panic!("a newer compatible release must be available, got {status:?}");
+    };
+
+    assert_eq!(plan.generation(), 7);
+    assert_eq!(plan.version(), &version("0.3.0"));
+    assert_eq!(plan.target(), target());
+    assert_eq!(plan.artifact().size, ARTIFACT_BYTES.len() as u64);
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "check-only must not request an artifact"
+    );
+    let recorded = store.load().expect("load").expect("state");
+    let expected = catalog_verified(&catalog).acceptance();
+    assert_eq!(recorded.generation(), expected.generation);
+    assert_eq!(recorded.payload_sha256(), expected.payload_sha256);
+}
+
+#[cfg(unix)]
+#[test]
+fn check_only_failure_leaves_the_record_unaccepted_and_requests_no_artifact() {
+    let root = TempRoot::new("transport-check-failure");
+    let store = CatalogStateStore::new(root.join("missing-directory/state.json"));
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let error = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a failed durable write must abort the check");
+
+    assert!(
+        matches!(error, CheckError::State(StateError::Io(_))),
+        "{error:?}"
+    );
+    assert_eq!(
+        transport.urls(),
+        vec![CATALOG_URL.to_owned()],
+        "a durability failure must not fall through to an artifact request"
+    );
+    assert!(!root.join("missing-directory").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn check_only_rejects_a_stale_catalog_before_recording_or_requesting_an_artifact() {
+    let root = TempRoot::new("transport-check-stale");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let accepted = LastAcceptedCatalog::new(8, Sha256Digest::of(b"previously accepted catalog"));
+    store.record(accepted).expect("seed the durable state");
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let error = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a stale manifest must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::Replay {
+                generation: 7,
+                last_accepted: 8
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+    assert_eq!(
+        store.load().expect("load").expect("state"),
+        alloto_updater::CatalogState::from(accepted),
+        "a rejected stale manifest must not change the recorded identity"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn check_only_rejects_a_same_generation_conflict_before_recording_or_requesting_an_artifact() {
+    let root = TempRoot::new("transport-check-conflict");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let accepted = LastAcceptedCatalog::new(
+        7,
+        Sha256Digest::of(b"a different catalog under generation seven"),
+    );
+    store.record(accepted).expect("seed the durable state");
+    let transport = FakeTransport::default();
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let error = check_update_persisted(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        target(),
+        version("0.1.0"),
+        &store,
+    )
+    .expect_err("a same-generation conflict must be rejected");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ReplayConflict { generation: 7 })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+    assert_eq!(
+        store.load().expect("load").expect("state"),
+        alloto_updater::CatalogState::from(accepted),
+        "a rejected conflicting manifest must not change the recorded identity"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn an_accepted_manifest_survives_an_artifact_failure_and_the_same_retry_works() {
     let root = TempRoot::new("transport-retry");
     let store = CatalogStateStore::new(root.join("state.json"));
@@ -1305,8 +1598,17 @@ fn an_accepted_manifest_survives_an_artifact_failure_and_the_same_retry_works() 
         version("0.1.0"),
         &store,
     )
-    .expect("both hosts missing is 'stay', not an error");
-    assert!(matches!(outcome, CheckOutcome::NoUpdate));
+    .expect("both hosts missing is a completed check, not an error");
+    match outcome {
+        CheckOutcome::ArtifactUnavailable { plan } => {
+            assert_eq!(
+                plan.version(),
+                &version("0.3.0"),
+                "the accepted manifest still names the selected release"
+            );
+        }
+        other => panic!("both hosts missing must not be reported as {other:?}"),
+    }
     assert_eq!(
         store.load().expect("load").expect("state").generation(),
         7,

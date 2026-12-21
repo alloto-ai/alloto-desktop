@@ -387,6 +387,24 @@ impl AllotoApp {
         cx.notify();
     }
 
+    /// Run the ordinary Settings sync through the same background model
+    /// transport as an explicit Key Test. A core that answers inline (the
+    /// preview) returns no job and has already applied its own result.
+    fn start_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.session.sync_models_now() else {
+            return;
+        };
+        let task = cx.background_spawn(async move { job.execute() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_sync_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.session.begin_key_load() {
             self.run_key_job(job, cx);
@@ -2597,7 +2615,7 @@ impl AllotoApp {
                 theme.muted,
                 theme,
                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.sync_models_now();
+                    this.start_sync(cx);
                     cx.notify();
                 }),
             ));
@@ -2623,11 +2641,51 @@ impl AllotoApp {
         } else {
             Some(switch_disabled("toggle-sync-models-disabled", false, theme).into_any_element())
         };
-        let sync_subtitle = if capabilities.sync_models {
+        let sync_subtitle = if sync_toggle_available {
             copy.settings_sync_last(state.settings.last_sync.as_deref())
+        } else if capabilities.sync_models {
+            copy.settings_sync_automatic_unavailable().to_owned()
         } else {
             copy.sync_unavailable_guidance().to_owned()
         };
+        let sync_subtitle = div().child(sync_subtitle).when(
+            capabilities.sync_models && !sync_toggle_available,
+            |this| {
+                this.when_some(state.settings.last_sync.as_deref(), |this, last_sync| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "settings-manual-sync-time".to_owned())
+                            .child(copy.settings_sync_last(Some(last_sync))),
+                    )
+                })
+            },
+        );
+        // The remember-key choice is saved only when both a durable store is
+        // loaded and the platform can persist the key. Otherwise this build
+        // cannot make the promise, so the switch stays off and disabled.
+        let remember_available = self.session.remember_key_available();
+        let remember_trailing = if remember_available {
+            switch(
+                "toggle-remember-key".to_owned(),
+                self.focus_for("toggle-remember-key", cx),
+                self.focus_probe("toggle-remember-key"),
+                self.session.remember_key_on(),
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.toggle_remember_key();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
+        };
+        let remember_subtitle = if remember_available {
+            copy.settings_remember_note()
+        } else {
+            copy.settings_remember_unavailable()
+        }
+        .to_owned();
         let account = list_card(theme)
             .child(settings_row(
                 theme,
@@ -2635,6 +2693,14 @@ impl AllotoApp {
                 copy.settings_key_heading(),
                 key_subtitle,
                 Some(change_key),
+            ))
+            .child(divider(theme))
+            .child(settings_row(
+                theme,
+                assets::ICON_KEY,
+                copy.settings_remember_heading(),
+                remember_subtitle,
+                Some(remember_trailing),
             ))
             .child(divider(theme))
             .child(settings_row(
@@ -2825,6 +2891,15 @@ impl AllotoApp {
             .flex_col()
             .gap(px(12.))
             .child(self.page_header(copy, theme, Screen::Settings, None))
+            .when_some(
+                self.session.settings_preferences_warning(),
+                |this, warning| {
+                    this.child(
+                        guidance_panel(theme, copy.text("提示", "Notice"), warning, theme.warn)
+                            .debug_selector(|| "settings-preferences-warning".to_owned()),
+                    )
+                },
+            )
             .child(section_label(
                 theme,
                 copy.text("账号与模型", "Account and models"),
@@ -2848,7 +2923,7 @@ impl AllotoApp {
                 theme.warn,
             ));
         }
-        if let Some(notice) = &state.settings.notice {
+        if let Some(notice) = self.session.settings_notice() {
             content = content.child(guidance_panel(
                 theme,
                 copy.text("提示", "Notice"),
@@ -3478,7 +3553,7 @@ fn settings_row(
     theme: Theme,
     icon_path: &'static str,
     title: impl Into<String>,
-    subtitle: String,
+    subtitle: impl IntoElement,
     trailing: Option<AnyElement>,
 ) -> AnyElement {
     let title = title.into();

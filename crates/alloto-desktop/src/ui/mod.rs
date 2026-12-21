@@ -46,5 +46,6 @@ pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
 pub use ordinary::{OrdinaryCore, ordinary_session};
 #[allow(unused_imports)]
 pub use preferences::{
-    PreferenceApi, PreferenceError, SettingsPreferences, SyntheticPreferences, platform_preferences,
+    LoadedPreferences, PreferenceApi, PreferenceError, SettingsPreferences, SyntheticPreferences,
+    platform_preferences,
 };

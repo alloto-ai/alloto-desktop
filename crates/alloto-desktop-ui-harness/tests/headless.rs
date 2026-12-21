@@ -33,7 +33,10 @@ use ui::contract::{
     ValidatedEndpoint,
 };
 use ui::copy::{Language, LanguageSetting};
-use ui::credentials::{KEY_MASK, KeyEditError, KeyEntryStatus, SyntheticCredentials};
+use ui::credentials::{
+    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEditError, KeyEntryStatus,
+    SyntheticCredentials,
+};
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
 use ui::{AllotoApp, Capabilities, ErrorCode};
@@ -1679,7 +1682,7 @@ async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestApp
 }
 
 #[gpui::test]
-async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContext) {
+async fn ordinary_settings_show_wired_sync_but_disable_unwired_controls(cx: &mut TestAppContext) {
     let session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     window
@@ -1692,7 +1695,10 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
 
     window
         .read_with(cx, |app, _| {
-            assert!(!app.is_focus_mounted("btn-sync-now"));
+            assert!(
+                app.is_focus_mounted("btn-sync-now"),
+                "the read-only model sync is wired"
+            );
             assert!(!app.is_focus_mounted("btn-check-updates"));
             assert!(!app.is_focus_mounted("toggle-sync-models"));
             assert!(!app.is_focus_mounted("toggle-auto-update"));
@@ -1710,7 +1716,7 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
             assert!(
                 snapshot
                     .iter()
-                    .any(|line| line.contains("还没有接通模型同步"))
+                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
             );
             assert!(
                 snapshot
@@ -1725,6 +1731,7 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
                 !snapshot.iter().any(|line| line == &up_to_date),
                 "the ordinary launch must not claim to be current"
             );
+            assert!(app.session().state.settings.last_sync.is_none());
         })
         .expect("window update/read");
 
@@ -1732,6 +1739,268 @@ async fn ordinary_settings_disable_sync_and_update_claims(cx: &mut TestAppContex
     {
         assert!(has_debug_bounds(cx, &window, "toggle-sync-models-disabled"));
         assert!(has_debug_bounds(cx, &window, "toggle-auto-update-disabled"));
+    }
+}
+
+#[gpui::test]
+async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_verified_time(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("200 OK", r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+        harness_response("401 Unauthorized", ""),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
+        Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        },
+        port,
+    )
+    .expect("literal loopback endpoint");
+    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(preferences.clone());
+    preferences.fail_next_save_uncertain();
+    preferences.fail_next_load();
+    session.toggle_remember_key();
+
+    // The explicit load is a user action before the window; launch itself still
+    // touches nothing. Sync then uses this active key.
+    let job = session.begin_key_load().expect("explicit load starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    }));
+    session.set_screen(Screen::Settings);
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    let activate = |cx: &mut TestAppContext, id: &str| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    activate(cx, "btn-sync-now");
+    drain_background(cx, &window);
+    let first = window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_is_syncing());
+            app.session()
+                .state
+                .settings
+                .last_sync
+                .clone()
+                .expect("one verified response records a time")
+        })
+        .expect("window read");
+    assert!(first.ends_with(" UTC"), "unexpected sync label: {first}");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "one click, one GET");
+    #[cfg(target_os = "macos")]
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "settings-preferences-warning"
+    ));
+
+    // The second request fails. The ordinary window keeps the previously
+    // verified time and never paints a new successful sync.
+    activate(cx, "btn-sync-now");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().state.settings.last_sync.as_deref(),
+                Some(first.as_str())
+            );
+            assert!(
+                app.session()
+                    .state
+                    .settings
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("同步失败"))
+            );
+            assert!(!app.session().key_entry_is_syncing());
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == &format!("上次同步：{first}"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
+            );
+        })
+        .expect("window read");
+    #[cfg(target_os = "macos")]
+    {
+        assert!(has_debug_bounds(
+            cx,
+            &window,
+            "settings-preferences-warning"
+        ));
+        assert!(has_debug_bounds(cx, &window, "settings-manual-sync-time"));
+    }
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                HARNESS_LOOPBACK_KEY.to_ascii_lowercase()
+            )),
+            "{request}"
+        );
+    }
+}
+
+#[gpui::test]
+async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_notice(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![
+        harness_response("401 Unauthorized", ""),
+        harness_response("200 OK", r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(HARNESS_LOOPBACK_KEY)));
+    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
+        Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        },
+        port,
+    )
+    .expect("literal loopback endpoint");
+    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let job = session.begin_key_load().expect("explicit load starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    }));
+    session.set_screen(Screen::Settings);
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    let running = window
+        .read_with(cx, |app, _| app.session().copy().settings_sync_running())
+        .expect("window read");
+
+    // The first request is live, then an explicit replacement draft abandons it
+    // before its result can be applied.
+    let abandoned = window
+        .update(cx, |app, _window, cx| {
+            let job = app.session_mut().sync_models_now().expect("sync starts");
+            cx.notify();
+            job
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().key_entry_is_syncing());
+            assert_eq!(app.session().settings_notice(), Some(running));
+        })
+        .expect("window read");
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut()
+                .paste_key_text("replacement-draft")
+                .expect("single-line replacement");
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_is_syncing());
+            assert_eq!(app.session().settings_notice(), None);
+            assert_ne!(
+                app.session().state.settings.notice.as_deref(),
+                Some(running),
+                "an abandoned request must not leave a running notice"
+            );
+        })
+        .expect("window read");
+    window
+        .update(cx, |app, _window, cx| {
+            assert!(
+                !app.session_mut().apply_sync_outcome(abandoned.execute()),
+                "the abandoned result must be discarded"
+            );
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().settings_notice(), None);
+            assert!(app.session().state.settings.last_sync.is_none());
+        })
+        .expect("window read");
+
+    // A replacement request uses the still-active key and records only its own
+    // verified result; the abandoned failure must not surface.
+    let replacement = window
+        .update(cx, |app, _window, cx| {
+            let job = app.session_mut().sync_models_now().expect("sync restarts");
+            cx.notify();
+            job
+        })
+        .expect("window update");
+    window
+        .update(cx, |app, _window, cx| {
+            assert!(app.session_mut().apply_sync_outcome(replacement.execute()));
+            cx.notify();
+        })
+        .expect("window update");
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().key_entry_is_syncing());
+            assert!(app.session().state.settings.last_sync.is_some());
+            assert_ne!(app.session().settings_notice(), Some(running));
+            assert!(
+                app.session()
+                    .state
+                    .settings
+                    .notice
+                    .as_deref()
+                    .is_some_and(|notice| !notice.contains("失败")),
+                "the replacement result must replace the abandoned request"
+            );
+        })
+        .expect("window read");
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 2, "one GET per request");
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
+        assert!(
+            request.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                HARNESS_LOOPBACK_KEY.to_ascii_lowercase()
+            )),
+            "{request}"
+        );
     }
 }
 

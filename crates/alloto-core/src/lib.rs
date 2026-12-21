@@ -5,8 +5,10 @@
 //! report. The `models` module provides the read-only model-list transport that
 //! setup and the window share; the setup core adds validated model discovery,
 //! transactional client configuration and undo for the clients enabled in its
-//! batch.
+//! batch. The private `claude_desktop` module prepares the pure byte-preserving
+//! Claude Desktop profile edit without an active writer.
 
+mod claude_desktop;
 mod clients;
 pub mod install;
 pub mod models;

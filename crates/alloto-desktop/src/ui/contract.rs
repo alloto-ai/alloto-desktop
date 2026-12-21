@@ -127,8 +127,13 @@ pub struct Capabilities {
     pub configure: bool,
     /// `undo` restores real backups.
     pub undo: bool,
-    /// The settings screen can sync the model catalog.
+    /// The settings screen can sync the model catalog now, on demand.
     pub sync_models: bool,
+    /// The settings screen can persist an automatic sync-at-launch choice.
+    /// Kept separate from [`Capabilities::sync_models`]: the manual sync is
+    /// wired for the ordinary launch, but automatic sync is not implemented
+    /// yet and must stay disabled.
+    pub automatic_sync_models: bool,
     /// The settings screen can check for a newer release.
     pub check_updates: bool,
 }
@@ -140,6 +145,7 @@ impl Capabilities {
         configure: true,
         undo: true,
         sync_models: true,
+        automatic_sync_models: true,
         check_updates: true,
     };
 
@@ -149,6 +155,19 @@ impl Capabilities {
         configure: false,
         undo: false,
         sync_models: false,
+        automatic_sync_models: false,
+        check_updates: false,
+    };
+
+    /// The ordinary launch today: the explicit Key lifecycle can run one
+    /// read-only model-list sync, while demo, writes, undo, update checks, and
+    /// automatic sync remain unavailable.
+    pub const ORDINARY: Self = Self {
+        demo_token: false,
+        configure: false,
+        undo: false,
+        sync_models: true,
+        automatic_sync_models: false,
         check_updates: false,
     };
 }
@@ -641,7 +660,10 @@ pub trait CoreApi {
     }
 
     /// The last successful model sync, for the settings screen. The preview
-    /// core supplies its fixed clock; a real adapter supplies the real time.
+    /// core supplies its fixed clock and answers inline. The ordinary launch
+    /// does not use this method for its explicit sync: it sends one request
+    /// through [`KeyValidator`] with the active Key so a stale result can be
+    /// tied to the key revision.
     fn sync_models(&mut self) -> Result<Option<String>, Issue> {
         Err(Issue::new(ErrorCode::UnsupportedReplace))
     }

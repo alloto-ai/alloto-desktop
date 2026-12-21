@@ -186,9 +186,12 @@ alphanumeric, with no `..`.
    the **same selected artifact** (same version, path, size, SHA-256,
    signature). Any other status, a rejected redirect, or an oversized body is
    terminal and is never retried on the mirror.
-3. If both hosts lack the artifact (404 from both), report no update and stay on
-   the installed version. Do not select an older release, another path, or a
-   different artifact.
+3. If both hosts lack the artifact (404 from both), report the selected release
+   as artifact-unavailable, distinct from "current" and "no compatible
+   release", and stay on the installed version. A 404 from the mirror after the
+   primary failed for another reason (for example it was unreachable) is not
+   proof of a missing artifact: report the primary failure instead. Do not
+   select an older release, another path, or a different artifact.
 4. Pass every downloaded body to the same plan's artifact check before
    installation.
 5. A size, SHA-256, or signature mismatch is a **terminal tamper/error**: close
@@ -331,8 +334,10 @@ V1 defines **no expiry, "not after", or wall-clock freshness field**. Staleness
 is decided only by the generation and authenticated payload identity; the client
 makes no expiry promise. A failed transport can retry the same plan (primary,
 then mirror). A cryptographic failure is terminal. If both hosts lack the
-artifact, stay on the old version; do not weaken replay checks or substitute an
-older release.
+artifact (a 404 from each), report the selected release as
+artifact-unavailable, distinct from current and no-compatible-release; stay on
+the old version and do not weaken replay checks or substitute an older release.
+A mirror 404 after a non-404 primary failure reports that primary failure.
 
 Installing: `VerifiedUpdate` (exact size, SHA-256, and signature verified) is the
 only input to the install-trial seam. That seam stages bytes into a dedicated,

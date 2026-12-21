@@ -28,6 +28,14 @@
 //! authorize the item again or re-enter the key. A failed replace never
 //! deletes the previous item.
 //!
+//! [`CredentialStore::read_noninteractive`] is the startup/background read: it
+//! temporarily disables Keychain user interaction for one query, returns
+//! [`CredentialError::InteractionRequired`] or [`CredentialError::AccessDenied`]
+//! when the item is locked or this build is unauthorized, and leaves the
+//! stored item unchanged. [`CredentialStore::read`] is the interactive read and
+//! may show the system prompt, so it must follow an explicit user action such
+//! as "Load" or "Authorize". Neither method writes or falls back.
+//!
 //! Before a macOS save, the current user default must match the pinned
 //! keychain and its file must still exist. The legacy Security framework
 //! caches the user-domain default for a short interval (currently 30
@@ -53,9 +61,11 @@
 //! 1. Keep one `Arc<CredentialStore>` and call it from a background task
 //!    (`cx.background_executor()` or equivalent), then deliver the typed result
 //!    back to the foreground through a channel.
-//! 2. Serialize read/store/remove/status work. The store already has an
-//!    internal gate so calls through one instance do not overlap; do not create
-//!    competing long-lived stores.
+//! 2. Serialize read/store/remove/status work. One process-wide gate serializes
+//!    every native call across all stores and is held until the macOS
+//!    interaction policy has been restored, because that policy is
+//!    process-global. Keep one `Arc<CredentialStore>`; a second store in the
+//!    same process waits on the same gate instead of running concurrently.
 //! 3. Never call a store method from a nested callback, prompt handler, or
 //!    `Drop` implementation that might run while another store call is in
 //!    flight. That is the reentrancy rule; the gate does not make nested calls
@@ -110,13 +120,51 @@ pub const ACCOUNT: &str = "api-key";
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) const WINDOWS_TARGET: &str = "ai.alloto.desktop/api-key";
 
+/// Serializes every native credential operation in this process.
+///
+/// macOS Keychain interaction policy (`SecKeychain::disable_user_interaction`)
+/// is process-wide, not per-store: a background read that disables prompts
+/// would otherwise make an interactive read or save on another store fail
+/// closed. The gate is therefore a single process-wide mutex shared by every
+/// [`CredentialStore`], and it is held until the backend has restored the
+/// previous policy.
+static NATIVE_GATE: Mutex<()> = Mutex::new(());
+
+struct NativeGateGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+// A test must observe ownership by the calling thread, not contention which
+// could come from an unrelated unit test running concurrently.
+#[cfg(all(test, target_os = "macos"))]
+std::thread_local! {
+    static NATIVE_GATE_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Drop for NativeGateGuard {
+    fn drop(&mut self) {
+        NATIVE_GATE_HELD.set(false);
+    }
+}
+
+fn lock_native() -> NativeGateGuard {
+    // A panic in a backend must not permanently brick every credential store.
+    let lock = NATIVE_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(all(test, target_os = "macos"))]
+    NATIVE_GATE_HELD.set(true);
+    NativeGateGuard { _lock: lock }
+}
+
 /// The single Alloto API key store.
 ///
-/// All methods block. See the crate documentation for the GPUI/D1 background
+/// All methods block. Every store in the process acquires the same
+/// process-wide gate. See the crate documentation for the GPUI/D1 background
 /// and reentrancy rules.
 pub struct CredentialStore {
     backend: Box<dyn Backend>,
-    gate: Mutex<()>,
 }
 
 impl CredentialStore {
@@ -129,16 +177,40 @@ impl CredentialStore {
     pub fn native() -> Result<Self, CredentialError> {
         Ok(Self {
             backend: Box::new(platform::NativeBackend::new()?),
-            gate: Mutex::new(()),
         })
     }
 
     /// Read the fixed Alloto API key, or report that it is absent.
     ///
     /// Missing is an outcome, not an error. No fallback store is consulted.
+    ///
+    /// This call may show the operating-system authorization prompt on macOS
+    /// (for example when a different app build created the item). Call it only
+    /// after an explicit user action. For automatic load at startup use
+    /// [`read_noninteractive`](Self::read_noninteractive).
     pub fn read(&self) -> Result<ReadOutcome, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.read()
+    }
+
+    /// Read the fixed Alloto API key without allowing an OS prompt.
+    ///
+    /// This is the method for an automatic load at startup or any other
+    /// background path. On macOS it temporarily disables Keychain user
+    /// interaction for this one query and restores the previous policy before
+    /// returning. The process-wide gate is held until that restoration, so no
+    /// other store can read or write while prompts are disabled. If the item is
+    /// locked, or this app build is not authorized to decrypt it, the call
+    /// returns [`CredentialError::InteractionRequired`] or
+    /// [`CredentialError::AccessDenied`]; the stored item is left unchanged and
+    /// the user can then choose to authorize access or re-enter the key.
+    ///
+    /// If interaction was already disabled by the caller, this method leaves it
+    /// disabled. Missing and found remain outcomes, not errors. There is no
+    /// fallback store and nothing is written.
+    pub fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+        let _gate = lock_native();
+        self.backend.read_noninteractive()
     }
 
     /// Store (or replace) only the Alloto API key under the fixed identity.
@@ -159,7 +231,7 @@ impl CredentialStore {
     /// This does not validate the key against a server and does not write any
     /// user or client configuration.
     pub fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.store(key)
     }
 
@@ -167,7 +239,7 @@ impl CredentialStore {
     ///
     /// Missing is an outcome, not an error.
     pub fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.remove()
     }
 
@@ -178,22 +250,14 @@ impl CredentialStore {
     /// the fixed blob is read into the OS buffer and immediately freed without
     /// parsing or exposing it.
     pub fn status(&self) -> Result<CredentialStatus, CredentialError> {
-        let _gate = self.lock();
+        let _gate = lock_native();
         self.backend.status()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, ()> {
-        // A panic in a backend must not permanently brick the credential store.
-        self.gate
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     #[cfg(test)]
     fn with_backend(backend: impl Backend + 'static) -> Self {
         Self {
             backend: Box::new(backend),
-            gate: Mutex::new(()),
         }
     }
 }
@@ -318,6 +382,34 @@ mod tests {
         assert!(matches!(store.read(), Ok(ReadOutcome::Missing)));
         assert_eq!(store.status().expect("status"), CredentialStatus::Missing);
         assert_eq!(mock.calls(), ["read", "status"]);
+    }
+
+    #[test]
+    fn noninteractive_read_uses_the_same_outcome_contract() {
+        let mock = Mock::default();
+        let store = CredentialStore::with_backend(mock.clone());
+        let api_key = key("alloto-unit-test-key");
+
+        assert!(matches!(
+            store.read_noninteractive(),
+            Ok(ReadOutcome::Missing)
+        ));
+
+        store.store(&api_key).expect("store");
+        match store.read_noninteractive().expect("noninteractive read") {
+            ReadOutcome::Found(found) => assert!(
+                found.expose() == api_key.expose(),
+                "noninteractive read returned a different key"
+            ),
+            ReadOutcome::Missing => panic!("stored key was not found without prompts"),
+        }
+        assert_eq!(mock.calls(), ["read", "store", "read"]);
+
+        mock.fail_next(CredentialError::InteractionRequired);
+        assert_eq!(
+            store.read_noninteractive().map(|_| ()),
+            Err(CredentialError::InteractionRequired)
+        );
     }
 
     #[test]

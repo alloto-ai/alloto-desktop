@@ -24,8 +24,9 @@ workspace. It never installs or activates a release.
   stays.
 - Trusted URL construction only for `https://dl.alloto.ai/desktop/` and the
   configured GitHub Releases fallback. Primary transport/404 uses the same-plan
-  mirror; if both hosts lack the artifact, stay. Mirror-only retry; no downgrade
-  or substitution API.
+  mirror; if both hosts lack the artifact, report the selected release as
+  artifact-unavailable (distinct from current/no-compatible) and stay.
+  Mirror-only retry; no downgrade or substitution API.
 - Download verification against the selected plan (size, SHA-256, signature).
   Signature/digest failure is terminal: keep the old version, never install and
   never substitute an older release.
@@ -89,6 +90,16 @@ workspace. It never installs or activates a release.
   does not fake a durable write.
 - A second entry point, `check_and_download_update_persisted`, records the
   accepted identity in a durable [`CatalogStateStore`] instead of a callback.
+- A persisted check-only entry point, `check_update_persisted`, uses the same
+  catalog verification, replay check, platform/version compatibility, and
+  durable acceptance, then reports a `CheckStatus` without requesting an
+  artifact. `UpToDate` means the verified catalog has no release newer than the
+  installed version; `NoCompatibleRelease` means newer releases exist but none
+  has a compatible artifact for this host; `Available` carries the selected
+  plan. A write failure is reported, never treated as success, but it does not
+  promise the previous record is unchanged: if the directory sync fails after
+  the atomic replace, the just-written record can already be visible with
+  uncertain durability. The download path calls it before fetching anything.
   The store keeps the highest accepted generation plus the authenticated
   payload SHA-256 (the manifest identity), serializes writers with an exclusive
   advisory file lock, and replaces the record atomically (owner-only on Unix).
@@ -368,9 +379,9 @@ transport, the durable state store, and the install-trial seam.
 
 ```rust
 use alloto_updater::{
-    Arch, CatalogStateStore, CheckOutcome, InstallTrial, Os, OsVersion, ReleaseSources,
-    ReqwestTransport, StageOutcome, Target, TransportConfig, UpdateKey, VerifiedUpdate,
-    check_and_download_update_persisted, trusted_update_key,
+    Arch, CatalogStateStore, CheckOutcome, HandoffOutcome, InstallTrial, Os, OsVersion,
+    ReleaseSources, ReqwestTransport, StageOutcome, Target, TransportConfig, UpdateKey,
+    VerifiedUpdate, check_and_download_update_persisted, trusted_update_key,
 };
 
 let key = match trusted_update_key() {
@@ -394,8 +405,14 @@ let outcome = check_and_download_update_persisted(
     &store,
 )?;
 
-let Some(update) = VerifiedUpdate::from_outcome(outcome, &key)? else {
-    return Ok(UpToDate);
+let update = match VerifiedUpdate::from_outcome(outcome, &key)? {
+    HandoffOutcome::Verified(update) => update,
+    // Every other result is a distinct, non-installable outcome.
+    HandoffOutcome::UpToDate => return Ok(UpToDate),
+    HandoffOutcome::NoCompatibleRelease => return Ok(NoCompatibleRelease),
+    HandoffOutcome::ArtifactUnavailable { plan } => {
+        return Ok(ArtifactMissing { version: plan.version().clone() });
+    }
 };
 
 // Trial seam only: no installer runs here. `trial_root` is a dedicated,
@@ -415,12 +432,16 @@ match trial.stage(&update)? {
 
 The catalog is loaded, verified, and replay-checked against the durable record
 before any artifact request, and the accepted identity is written before the
-artifact request. No compatible update, or a `404` from both hosts, leaves the
-installation in place. The mirror uses the same plan; it is never reselected.
-Fallback eligibility is limited to a transport availability failure, `404`,
-`408`, `429`, or a `5xx` from the primary. Any unexpected status, rejected
-redirect, oversized body, size/hash/signature mismatch, or catalog trust failure
-is terminal and never rerouted.
+artifact request. A current install, a newer-but-incompatible release, and a
+compatible release whose artifact is missing from both hosts (404 from both)
+are three distinct results; none reports the other. An offline or failed
+download is an error, not one of those results. The mirror uses the same plan;
+it is never reselected. Fallback eligibility is limited to a transport
+availability failure, `404`, `408`, `429`, or a `5xx` from the primary. A `404`
+from the mirror after a non-404 primary failure reports the primary failure,
+because one host's 404 cannot prove the artifact is missing from both. Any
+unexpected status, rejected redirect, oversized body, size/hash/signature
+mismatch, or catalog trust failure is terminal and never rerouted.
 
 ## Tests
 
@@ -458,7 +479,9 @@ Coverage includes:
   allowlists, five allowed redirects, a rejected sixth redirect, rejected
   scheme/userinfo/port/lookalike hosts, fresh no-auth headers on every hop,
   transport/404/`408`/`429`/`5xx` fallback, non-availability status and
-  oversized-body terminal errors, both-host `404` staying put, terminal
+  oversized-body terminal errors, both-host `404` reported as an
+  artifact-unavailable result distinct from current and no-compatible-release,
+  a mirror `404` after a primary outage reported as the primary failure, terminal
   digest/signature/catalog-trust failures with no mirror attempt,
   acceptance-before-artifact ordering, persistence failure aborting before
   download, and minimum-OS selection staying on the newest compatible release;
@@ -471,6 +494,16 @@ Coverage includes:
   and a generated-key envelope plus artifact signature that the verifier
   accepts from inert fixture bytes; the CLI also reproduces the checked-in
   inert fixture signatures from the inert test seed;
+- a signed loopback trial (macOS): an ephemeral test key is minted in process
+  and the standard Ed25519 library signs the inert artifact and catalog in the
+  packaging tool's envelope format, two loopback TLS origins serve the fixed
+  `dl.alloto.ai` and GitHub fallback paths, and the production transport runs
+  through the test-only fixture root and a loopback DNS map. It proves the
+  manual check records the accepted manifest without requesting an artifact,
+  the record survives a reopened store, only the confirmed download fetches and
+  delivers the artifact to `VerifiedUpdate`, an exact replay is idempotent, and
+  current, stale, conflicting, missing, tampered, and offline results stay
+  distinct without lowering the accepted manifest or requesting a downgrade;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
   same-generation retry re-writing the record (proved with a read-only directory
   so a skipped write would fail the test), older generation rejected and never
@@ -486,8 +519,13 @@ Coverage includes:
   request, exact same-manifest retry accepted and re-written, an accepted
   manifest surviving an artifact failure and being retried, and a state write
   failure aborting before any artifact request;
-- guarded handoff and install trial: unverified or wrong-key bytes cannot become
-  a handoff; macOS staging retains the active version and payload until a
+- the persisted check-only path: current, no-compatible-release, and available
+  results record the accepted identity without any artifact request, a state
+  write failure aborts before one, and stale/conflicting manifests are still
+  rejected without changing the record;
+- guarded handoff and install trial: every non-installable check outcome keeps
+  its own handoff variant, and unverified or wrong-key bytes cannot become a
+  handoff; macOS staging retains the active version and payload until a
   verified startup, promotes only after re-verifying the staged bytes, refuses a
   tampered pending payload, clears a failed startup back to the retained version
   and allows the exact retry, survives reopening, treats an exact restage as

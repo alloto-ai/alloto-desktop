@@ -6,10 +6,14 @@
 //! one reused store. Only one request is in flight at a time; a result that
 //! belongs to an older request is ignored.
 //!
-//! After a successful save or load, the session runs exactly one read-only
-//! model-list check off the UI thread. That check has its own request id and
-//! key revision, so a late result for a replaced key is discarded and save
-//! status stays separate from validation status.
+//! After a successful save or load, the ordinary session runs exactly one
+//! read-only model-list check off the UI thread. That check has its own request
+//! id and key revision, so a late result for a replaced key is discarded and
+//! save status stays separate from validation status.
+//!
+//! The Settings sync uses the same read-only transport against the current
+//! active key, with its own request id and key revision. It never reads the
+//! store by itself and never uses a draft that was not saved or loaded.
 //!
 //! The draft and active secret live here, outside the cloned and debuggable
 //! [`super::model::UiState`]. Both are zeroized on drop, have no `Debug` or
@@ -266,6 +270,8 @@ pub struct KeyEntry {
     in_flight: Option<InFlight>,
     validation_request: u64,
     validation_in_flight: bool,
+    sync_request: u64,
+    sync_in_flight: bool,
 }
 
 impl KeyEntry {
@@ -285,6 +291,8 @@ impl KeyEntry {
             in_flight: None,
             validation_request: 0,
             validation_in_flight: false,
+            sync_request: 0,
+            sync_in_flight: false,
         }
     }
 
@@ -328,6 +336,11 @@ impl KeyEntry {
         self.validation_in_flight
     }
 
+    /// True while a Settings model-list sync is in flight.
+    pub fn is_syncing(&self) -> bool {
+        self.sync_in_flight
+    }
+
     /// The current key revision. It changes on every accepted edit, rejected
     /// input, load, save, clear, and Change Key, so evidence can be bound to it.
     pub(crate) fn revision(&self) -> u64 {
@@ -341,6 +354,7 @@ impl KeyEntry {
         self.can_accept_input()
             && self.in_flight.is_none()
             && !self.validation_in_flight
+            && !self.sync_in_flight
             && (self.has_draft() || self.active.is_some())
     }
 
@@ -354,6 +368,7 @@ impl KeyEntry {
         // that belongs to the previous revision must be ignored when it lands,
         // even if its result says the old key was fine.
         self.abandon_validation();
+        self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
         if !matches!(self.status, KeyEntryStatus::Unsaved(_)) {
             self.status = KeyEntryStatus::Idle;
@@ -369,10 +384,19 @@ impl KeyEntry {
         }
     }
 
+    /// Discard an in-flight Settings sync for the same reason as a Test.
+    pub(crate) fn abandon_sync(&mut self) {
+        if self.sync_in_flight {
+            self.sync_request = self.sync_request.wrapping_add(1);
+            self.sync_in_flight = false;
+        }
+    }
+
     /// Withdraw evidence without changing the active key. Used when the user
     /// asks to change keys or starts a new explicit request.
     pub(crate) fn invalidate_validation(&mut self) {
         self.abandon_validation();
+        self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -458,6 +482,7 @@ impl KeyEntry {
             return None;
         }
         self.abandon_validation();
+        self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.in_flight = Some(InFlight::Load(generation));
@@ -596,7 +621,7 @@ impl KeyEntry {
         &mut self,
         validator: Arc<dyn KeyValidator>,
     ) -> Option<KeyValidationJob> {
-        if self.validation_in_flight || self.in_flight.is_some() {
+        if self.validation_in_flight || self.sync_in_flight || self.in_flight.is_some() {
             return None;
         }
         let key = self.test_candidate()?;
@@ -629,6 +654,45 @@ impl KeyEntry {
             revision: outcome.revision,
             result: outcome.result,
         })
+    }
+
+    /// Start one Settings sync for the current active key. Only an explicitly
+    /// loaded or saved key qualifies; an unsaved draft is never used. The same
+    /// serialization as Test applies: no credential operation, Test, or sync may
+    /// already be in flight.
+    pub(crate) fn begin_sync(
+        &mut self,
+        validator: Arc<dyn KeyValidator>,
+    ) -> Option<KeyValidationJob> {
+        if self.sync_in_flight || self.validation_in_flight || self.in_flight.is_some() {
+            return None;
+        }
+        let key = UiApiKey::new(self.active.as_ref()?.expose().to_owned());
+        self.sync_request = self.sync_request.wrapping_add(1);
+        self.sync_in_flight = true;
+        Some(KeyValidationJob {
+            request: self.sync_request,
+            revision: self.generation,
+            key,
+            validator,
+        })
+    }
+
+    /// Accept a sync result only when both its request id and key revision still
+    /// match. A late result for a replaced or edited key is discarded and a new
+    /// sync started after the switch is unaffected.
+    pub(crate) fn apply_sync(
+        &mut self,
+        outcome: KeyValidationOutcome,
+    ) -> Option<Result<KeyValidation, UiIssue>> {
+        if !self.sync_in_flight || outcome.request != self.sync_request {
+            return None;
+        }
+        self.sync_in_flight = false;
+        if outcome.revision != self.generation {
+            return None;
+        }
+        Some(outcome.result)
     }
 }
 
