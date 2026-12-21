@@ -1,4 +1,4 @@
-//! Pure recovery policy for reusing the saved Alloto API key.
+//! Pure policy for reusing the saved Alloto API key.
 //!
 //! The ordinary window may try to reuse the saved key without showing an
 //! operating-system prompt. When that silent read cannot return the key, the
@@ -9,52 +9,76 @@
 //! It owns no secret, performs no I/O, and writes nothing. It emits two read
 //! operations only:
 //!
-//! * [`RecoveryOperation::ReadWithoutPrompt`] for the one automatic background
-//!   read (`read_noninteractive` once that lands from K/#43),
-//! * [`RecoveryOperation::ReadWithUserAction`] for one interactive read
-//!   (`read`) that only follows an explicit user action.
+//! * [`RecoveryReadKind::WithoutPrompt`] for the one automatic startup read
+//!   (`CredentialStore::read_noninteractive`),
+//! * [`RecoveryReadKind::UserAction`] for one interactive read (`read`) that
+//!   only follows an explicit user action.
 //!
-//! It also reports whether user authorization is still required, so silent
-//! reuse, recovery after an explicit authorization, and unreadable results
-//! stay separate in the UI and in acceptance evidence. The J integrator embeds
-//! this policy in the existing credential lifecycle; it is not a second app
-//! state, session, writer, or source of truth for a draft or secret.
+//! # Not a second key-entry state
+//!
+//! The existing [`KeyEntry`](super::credentials::KeyEntry) remains the single
+//! source of truth for the visible status, the draft, and the active secret.
+//! This policy deliberately does not keep a parallel `RecoveryState`, last
+//! result, or projected status: it tracks only the two facts the key-entry
+//! lifecycle cannot infer by itself:
+//!
+//! * whether the one startup non-interactive read has been consumed, and
+//! * whether a native read still occupies the credential store.
+//!
+//! [`RecoveryOutcome`] is a classification a caller applies to the existing
+//! lifecycle; it is not stored here. The J integrator embeds this policy in the
+//! existing credential lifecycle after the preferences work lands. It is not a
+//! second app state, session, writer, or source of truth for a draft or secret.
 //!
 //! # Do not claim more than the platform knows
 //!
-//! * [`CredentialError::AccessDenied`] can mean a refusal, a prompt the user
-//!   did not approve, or an item this build is not authorized to read. There is
-//!   one [`RecoveryState::Denied`] state; do not split it into "refused" and
+//! * [`CredentialError::AccessDenied`] can mean a refusal, a prompt the user did
+//!   not approve, or an item this build is not authorized to read. There is one
+//!   [`RecoveryOutcome::Denied`] outcome; do not split it into "refused" and
 //!   "cancelled".
 //! * [`CredentialError::InteractionRequired`] from a background read can mean a
 //!   locked keychain or an item this build is not yet authorized to decrypt.
-//!   There is one [`RecoveryState::Locked`] state; offer the explicit
-//!   authorize/retry and enter-new-key actions without claiming which cause
-//!   applies.
-//! * On Windows persistent storage is disabled. [`CredentialAvailability::
-//!   SessionOnly`] never starts a read and never offers a stored-key
-//!   authorization action; the key stays for this run only.
+//!   There is one [`RecoveryOutcome::InteractionRequired`] outcome, and it is
+//!   deliberately not named "locked": the policy never claims that a true lock
+//!   was observed. Offer the explicit authorize/retry and enter-new-key actions
+//!   without asserting which cause applies.
+//! * A successful explicit read is not proof that a prompt appeared or that
+//!   authorization was granted. A retry may succeed silently, for example after
+//!   a transient failure. [`RecoveryOutcome::LoadedOnExplicitRead`] therefore
+//!   reports only that the read the user asked for succeeded, and acceptance
+//!   evidence must not record it as "authorized".
+//! * On Windows persistent storage is disabled.
+//!   [`CredentialAvailability::SessionOnly`] never starts a read and never
+//!   offers a stored-key authorization action; the key stays for this run only.
 //! * A platform with no credential path ([`CredentialAvailability::Unavailable`])
 //!   never starts a read or accepts input through this policy.
 //!
 //! # Prompt-loop and write rules
 //!
-//! * The automatic read is allowed exactly once per policy instance and only
-//!   from [`RecoveryState::Unchecked`]. A failure never schedules another
-//!   automatic read.
+//! * The automatic read is allowed exactly once per policy instance and only on
+//!   a persistent platform. A failure, an invalidation, or a stale completion
+//!   never schedules another automatic read.
 //! * An interactive read is allowed only from
 //!   [`RecoveryPolicy::begin_user_action`] with
-//!   [`RecoveryAction::AuthorizeOrRetrySavedKey`]. While one read is in
-//!   flight, another cannot start.
+//!   [`RecoveryAction::AuthorizeOrRetrySavedKey`]. Any read, automatic or
+//!   explicit, consumes the one startup attempt, so an explicit read that
+//!   happens first prevents a later silent one.
+//! * While one native read is in flight, another cannot start.
+//! * A native read cannot be cancelled. When a new draft or a rejected input
+//!   supersedes it, [`RecoveryPolicy::invalidate`] marks its result stale but
+//!   keeps the store occupied until the completion is delivered through
+//!   [`RecoveryPolicy::complete`]. No new read may start in the meantime.
+//! * A stale or rejected completion is never applied: it releases the occupied
+//!   slot and reports nothing. It cannot erase the stored item, write, or show
+//!   another prompt, because the policy has no store, remove, or prompt
+//!   operation at all.
 //! * [`RecoveryAction::EnterNewKey`] produces no store operation here. It hands
 //!   the user to the existing draft and explicit save flow, which validates
 //!   before replacing. Recovery never deletes or overwrites on denial.
-//! * Stale or duplicate completions are ignored by ticket and read kind, so a
-//!   late result cannot make the policy start or accept another prompt.
 
 use alloto_credentials::{ApiKey, CredentialError};
 
-use super::credentials::{CredentialAvailability, KeyEntryStatus};
+use super::credentials::CredentialAvailability;
 
 /// Which stored-key read an operation permits.
 ///
@@ -80,14 +104,14 @@ pub enum RecoveryOperation {
     /// Run the non-interactive read (`read_noninteractive`). It must never be
     /// wired to the interactive `read`.
     ReadWithoutPrompt {
-        /// Opaque request id used to accept only this read's completion.
+        /// Request id used to accept only this read's completion.
         ticket: u64,
     },
     /// Run the interactive read (`read`) because the user explicitly asked to
     /// authorize or retry the saved key. It may show the operating-system
     /// prompt.
     ReadWithUserAction {
-        /// Opaque request id used to accept only this read's completion.
+        /// Request id used to accept only this read's completion.
         ticket: u64,
     },
 }
@@ -109,49 +133,6 @@ impl RecoveryOperation {
     }
 }
 
-/// The stored-key state that the ordinary window can show.
-///
-/// Only distinctions the native platform can actually make are represented.
-/// There is no "cancelled prompt", "refused", "locked-but-not-unauthorized", or
-/// "unauthorized-but-not-locked" variant because the platform cannot
-/// distinguish those cases.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RecoveryState {
-    /// No stored-key read has started in this window.
-    Unchecked,
-    /// The one automatic non-interactive read is in flight. This operation
-    /// cannot show an operating-system prompt.
-    ReadingWithoutPrompt,
-    /// An interactive read requested by the user is in flight. It may show the
-    /// operating-system prompt.
-    ReadingWithUserAction,
-    /// The key was loaded by the automatic read without user interaction
-    /// (silent reuse).
-    LoadedSilently,
-    /// The key was loaded by an interactive read the user explicitly requested
-    /// (recovery after authorization).
-    LoadedAfterAuthorization,
-    /// No Alloto item is stored.
-    Absent,
-    /// The system denied access or its prompt was not approved. A refusal and a
-    /// cancelled prompt are indistinguishable. The stored item is retained.
-    Denied,
-    /// The store needs interaction: it is locked, or this build is not yet
-    /// authorized to decrypt the item. A background read cannot tell those
-    /// apart. The stored item is retained.
-    Locked,
-    /// The credential service is unavailable in this session. On a persistent
-    /// platform this can be a read-time failure; [`RecoveryPolicy::availability`]
-    /// still reports the platform capability.
-    Unavailable,
-    /// Any other typed credential failure, preserved exactly as returned. The
-    /// stored item is retained.
-    Failed(CredentialError),
-    /// This platform is session-only (Windows): no store is read, nothing is
-    /// persisted, and the key is used for this run only.
-    SessionOnly,
-}
-
 /// Explicit choices the recovery UI may offer.
 ///
 /// There is deliberately no delete or replace action. Entering a new key goes
@@ -168,41 +149,97 @@ pub enum RecoveryAction {
     EnterNewKey,
 }
 
+/// How a completed read should be applied to the existing key-entry lifecycle.
+///
+/// This is a classification, not stored state. The caller applies it to the
+/// current [`KeyEntry`](super::credentials::KeyEntry) status and must word it
+/// no more strongly than the variant allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    /// The one automatic startup read returned the key without user
+    /// interaction (silent reuse).
+    LoadedSilently,
+    /// An interactive read the user explicitly requested returned the key.
+    ///
+    /// This proves only that the read succeeded. It does not prove that a
+    /// prompt was shown or that a new authorization was granted; a retry can
+    /// succeed silently.
+    LoadedOnExplicitRead,
+    /// No Alloto item is stored.
+    Absent,
+    /// The system denied access or its prompt was not approved. A refusal and a
+    /// cancelled prompt are indistinguishable. The stored item is retained.
+    Denied,
+    /// The store needs user interaction: it is locked, or this build is not yet
+    /// authorized to decrypt the item. A background read cannot tell those
+    /// apart, so this is not proof of a true lock. The stored item is retained.
+    InteractionRequired,
+    /// The credential service is unavailable in this session. On a persistent
+    /// platform this can be a read-time failure;
+    /// [`RecoveryPolicy::availability`] still reports the platform capability.
+    Unavailable,
+    /// Any other typed credential failure, preserved exactly as returned. The
+    /// stored item is retained.
+    Failed(CredentialError),
+}
+
+impl RecoveryOutcome {
+    /// True when the result means only an explicit user authorization, unlock,
+    /// or retry can recover the stored key.
+    ///
+    /// The acceptance report lists these results separately from silent reuse
+    /// and from an explicit read that succeeded.
+    pub fn requires_user_authorization(self) -> bool {
+        matches!(self, Self::Denied | Self::InteractionRequired)
+    }
+
+    fn from_result(
+        kind: RecoveryReadKind,
+        result: &Result<Option<ApiKey>, CredentialError>,
+    ) -> Self {
+        match result {
+            Ok(Some(_)) => match kind {
+                RecoveryReadKind::WithoutPrompt => Self::LoadedSilently,
+                RecoveryReadKind::UserAction => Self::LoadedOnExplicitRead,
+            },
+            Ok(None) => Self::Absent,
+            Err(CredentialError::AccessDenied) => Self::Denied,
+            Err(CredentialError::InteractionRequired) => Self::InteractionRequired,
+            Err(CredentialError::Unavailable) => Self::Unavailable,
+            Err(error) => Self::Failed(*error),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingRead {
     kind: RecoveryReadKind,
     ticket: u64,
+    /// The completion must still be delivered, but its result must not be
+    /// applied. The native call itself cannot be cancelled.
+    stale: bool,
 }
 
 /// Pure state and action policy for stored-key recovery.
 ///
 /// This type is `Copy` and contains no secret. It is meant to be embedded in
-/// the existing credential lifecycle so the UI has one source of truth for
-/// which read may run and which recovery actions are valid.
+/// the existing credential lifecycle. It holds only the startup latch and the
+/// native-read occupancy; the key-entry lifecycle keeps the visible status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecoveryPolicy {
     availability: CredentialAvailability,
-    state: RecoveryState,
-    automatic_started: bool,
+    startup_consumed: bool,
     pending: Option<PendingRead>,
-    resume_state: Option<RecoveryState>,
     next_ticket: u64,
 }
 
 impl RecoveryPolicy {
     /// Start from the compiled platform capability without touching a store.
     pub fn new(availability: CredentialAvailability) -> Self {
-        let state = match availability {
-            CredentialAvailability::Persistent => RecoveryState::Unchecked,
-            CredentialAvailability::SessionOnly => RecoveryState::SessionOnly,
-            CredentialAvailability::Unavailable => RecoveryState::Unavailable,
-        };
         Self {
             availability,
-            state,
-            automatic_started: false,
+            startup_consumed: false,
             pending: None,
-            resume_state: None,
             next_ticket: 0,
         }
     }
@@ -212,191 +249,141 @@ impl RecoveryPolicy {
         self.availability
     }
 
-    /// The current stored-key state.
-    pub fn state(&self) -> RecoveryState {
-        self.state
-    }
-
-    /// The read that is in flight, if any.
+    /// The read that still occupies the native credential store, if any.
+    ///
+    /// An invalidated read stays here until its completion is delivered with
+    /// [`Self::complete`], because the operating-system call cannot be
+    /// cancelled. The caller must not start another native read while this is
+    /// `Some`, even though the result will not be applied.
     pub fn in_flight(&self) -> Option<RecoveryReadKind> {
         self.pending.map(|pending| pending.kind)
     }
 
-    /// True when the silent load could not read the key and only an explicit
-    /// user authorization, unlock, or retry can recover it.
+    /// Whether the UI may offer this explicit user action right now.
     ///
-    /// The acceptance report lists these results separately from silent reuse
-    /// and from a successful read after authorization.
-    pub fn requires_user_authorization(&self) -> bool {
-        matches!(self.state, RecoveryState::Denied | RecoveryState::Locked)
-    }
-
-    /// Project the recovery state onto the existing Key status used by the
-    /// current view.
-    ///
-    /// Both in-flight kinds map to [`KeyEntryStatus::Loading`]; use
-    /// [`RecoveryState`] to word the automatic read without claiming that an
-    /// operating-system prompt can appear.
-    pub fn status(&self) -> KeyEntryStatus {
-        match self.state {
-            RecoveryState::Unchecked => KeyEntryStatus::Idle,
-            RecoveryState::ReadingWithoutPrompt | RecoveryState::ReadingWithUserAction => {
-                KeyEntryStatus::Loading
-            }
-            RecoveryState::LoadedSilently | RecoveryState::LoadedAfterAuthorization => {
-                KeyEntryStatus::Loaded
-            }
-            RecoveryState::Absent => KeyEntryStatus::Missing,
-            RecoveryState::Denied => KeyEntryStatus::Denied,
-            RecoveryState::Locked => KeyEntryStatus::Locked,
-            RecoveryState::Unavailable => KeyEntryStatus::Unavailable,
-            RecoveryState::Failed(error) => KeyEntryStatus::Failed(error),
-            RecoveryState::SessionOnly => KeyEntryStatus::SessionOnly,
-        }
-    }
-
-    /// Whether the UI may offer this explicit user action in the current
-    /// state.
-    ///
-    /// `AuthorizeOrRetrySavedKey` needs a persistent store and no read in
-    /// flight. `EnterNewKey` is the existing input/save flow, so it is offered
-    /// whenever this build can accept a key at all; it never emits a store
-    /// operation from this policy.
+    /// `AuthorizeOrRetrySavedKey` needs a persistent store and no native read
+    /// occupying the store. `EnterNewKey` is the existing input/save flow, so
+    /// it is offered whenever this build can accept a key at all; it never
+    /// emits a store operation from this policy.
     pub fn offers(&self, action: RecoveryAction) -> bool {
         match action {
             RecoveryAction::AuthorizeOrRetrySavedKey => {
-                self.availability == CredentialAvailability::Persistent && !self.state.is_reading()
+                self.availability == CredentialAvailability::Persistent && self.pending.is_none()
             }
             RecoveryAction::EnterNewKey => self.availability != CredentialAvailability::Unavailable,
         }
     }
 
-    /// Start the one automatic, non-interactive read for this window.
+    /// Start the one startup, non-interactive read for this window.
     ///
-    /// It is available only on a persistent platform and only once, from
-    /// [`RecoveryState::Unchecked`]. A failure never causes another automatic
-    /// read. The caller must run the returned operation off the UI thread and
-    /// deliver its completion to [`Self::apply`].
-    #[must_use = "the returned read must run and its completion must be applied; dropping it leaves the policy reading"]
+    /// It is available only on a persistent platform and only once. A failure,
+    /// invalidation, or stale completion never causes another automatic read.
+    /// The caller must run the returned operation off the UI thread and deliver
+    /// its completion to [`Self::complete`].
+    #[must_use = "the returned read must run and its completion must be applied; dropping it leaves the store occupied"]
     pub fn begin_automatic_load(&mut self) -> Option<RecoveryOperation> {
         if self.availability != CredentialAvailability::Persistent
-            || self.state != RecoveryState::Unchecked
-            || self.automatic_started
+            || self.startup_consumed
             || self.pending.is_some()
         {
             return None;
         }
 
-        let ticket = self.issue_ticket();
-        self.automatic_started = true;
-        self.resume_state = Some(self.state);
+        let operation = RecoveryOperation::ReadWithoutPrompt {
+            ticket: self.issue_ticket(),
+        };
+        self.startup_consumed = true;
         self.pending = Some(PendingRead {
-            kind: RecoveryReadKind::WithoutPrompt,
-            ticket,
+            kind: operation.kind(),
+            ticket: operation.ticket(),
+            stale: false,
         });
-        self.state = RecoveryState::ReadingWithoutPrompt;
-        Some(RecoveryOperation::ReadWithoutPrompt { ticket })
+        Some(operation)
     }
 
     /// Handle one explicit user action.
     ///
     /// Only [`RecoveryAction::AuthorizeOrRetrySavedKey`] can start a read; it
     /// starts exactly one interactive read and cannot overlap another read.
+    /// Any started read consumes the one startup attempt.
     /// [`RecoveryAction::EnterNewKey`] always returns `None` here because the
     /// recovery path never writes: the caller opens the existing draft/save
     /// flow instead, without deleting or overwriting the stored item.
-    #[must_use = "an interactive read must run and its completion must be applied; dropping it leaves the policy reading"]
+    #[must_use = "an interactive read must run and its completion must be applied; dropping it leaves the store occupied"]
     pub fn begin_user_action(&mut self, action: RecoveryAction) -> Option<RecoveryOperation> {
         let RecoveryAction::AuthorizeOrRetrySavedKey = action else {
+            // Entering a new key belongs to the existing draft/save flow. The
+            // recovery path emits no store operation and never starts a read
+            // for it.
             return None;
         };
-        if !self.offers(action) || self.pending.is_some() {
+        if !self.offers(action) {
             return None;
         }
 
-        let ticket = self.issue_ticket();
-        self.resume_state = Some(self.state);
+        let operation = RecoveryOperation::ReadWithUserAction {
+            ticket: self.issue_ticket(),
+        };
+        self.startup_consumed = true;
         self.pending = Some(PendingRead {
-            kind: RecoveryReadKind::UserAction,
-            ticket,
+            kind: operation.kind(),
+            ticket: operation.ticket(),
+            stale: false,
         });
-        self.state = RecoveryState::ReadingWithUserAction;
-        Some(RecoveryOperation::ReadWithUserAction { ticket })
+        Some(operation)
+    }
+
+    /// Mark an occupied read as superseded without releasing the store.
+    ///
+    /// Call this when a new draft or a rejected input makes the read's result
+    /// irrelevant. The native call keeps running; the store stays occupied
+    /// until [`Self::complete`] receives its completion. This makes no store
+    /// call, never erases the saved item, never writes, and never starts another
+    /// prompt. Returns `false` when the operation no longer matches an
+    /// un-invalidated read; nothing changes in that case.
+    #[must_use = "a false return means the operation was already stale or is not the occupied read"]
+    pub fn invalidate(&mut self, operation: RecoveryOperation) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        if pending.kind != operation.kind() || pending.ticket != operation.ticket() || pending.stale
+        {
+            return false;
+        }
+
+        pending.stale = true;
+        true
     }
 
     /// Accept the completion of the exact read this policy issued.
     ///
-    /// Returns `false` for a stale, duplicated, wrong-kind, or fabricated
-    /// operation without changing any state. A successful background read
-    /// becomes [`RecoveryState::LoadedSilently`]; a successful interactive read
-    /// becomes [`RecoveryState::LoadedAfterAuthorization`] so silent reuse and
-    /// authorization recovery stay separate.
-    #[must_use = "a false return means the completion was stale or did not belong to this policy"]
-    pub fn apply(
+    /// Returns `None` for a stale, duplicated, wrong-kind, or fabricated
+    /// operation. A stale completion still releases the occupied store, but its
+    /// result is discarded. A live completion releases the store and reports the
+    /// [`RecoveryOutcome`] the caller applies to the current key-entry status.
+    #[must_use = "a None return means the completion was stale, duplicated, or did not belong to this policy"]
+    pub fn complete(
         &mut self,
         operation: RecoveryOperation,
         result: &Result<Option<ApiKey>, CredentialError>,
-    ) -> bool {
-        let expected_state = match operation.kind() {
-            RecoveryReadKind::WithoutPrompt => RecoveryState::ReadingWithoutPrompt,
-            RecoveryReadKind::UserAction => RecoveryState::ReadingWithUserAction,
-        };
-        let expected_pending = PendingRead {
-            kind: operation.kind(),
-            ticket: operation.ticket(),
-        };
-        if self.state != expected_state || self.pending != Some(expected_pending) {
-            return false;
+    ) -> Option<RecoveryOutcome> {
+        let pending = self.pending?;
+        if pending.kind != operation.kind() || pending.ticket != operation.ticket() {
+            return None;
         }
 
         self.pending = None;
-        self.resume_state = None;
-        self.state = match result {
-            Ok(Some(_)) => match operation.kind() {
-                RecoveryReadKind::WithoutPrompt => RecoveryState::LoadedSilently,
-                RecoveryReadKind::UserAction => RecoveryState::LoadedAfterAuthorization,
-            },
-            Ok(None) => RecoveryState::Absent,
-            Err(CredentialError::AccessDenied) => RecoveryState::Denied,
-            Err(CredentialError::InteractionRequired) => RecoveryState::Locked,
-            Err(CredentialError::Unavailable) => RecoveryState::Unavailable,
-            Err(error) => RecoveryState::Failed(*error),
-        };
-        true
-    }
-
-    /// Abandon one in-flight read whose result must no longer be applied.
-    ///
-    /// This is for a superseded read (for example, an edit or newer request
-    /// made it stale). It makes no store call and does not restart the
-    /// automatic read. Returns `false` when the operation no longer matches the
-    /// pending read; the state is unchanged in that case.
-    #[must_use = "a false return means the operation was already stale"]
-    pub fn abandon(&mut self, operation: RecoveryOperation) -> bool {
-        let expected_pending = PendingRead {
-            kind: operation.kind(),
-            ticket: operation.ticket(),
-        };
-        if self.pending != Some(expected_pending) {
-            return false;
+        if pending.stale {
+            return None;
         }
 
-        self.pending = None;
-        self.state = self.resume_state.take().unwrap_or(RecoveryState::Unchecked);
-        true
+        Some(RecoveryOutcome::from_result(operation.kind(), result))
     }
 
     fn issue_ticket(&mut self) -> u64 {
+        // Tickets are only matched against the one pending read. Wrapping is
+        // harmless because the read kind is checked too.
         self.next_ticket = self.next_ticket.wrapping_add(1);
         self.next_ticket
-    }
-}
-
-impl RecoveryState {
-    fn is_reading(self) -> bool {
-        matches!(
-            self,
-            Self::ReadingWithoutPrompt | Self::ReadingWithUserAction
-        )
     }
 }
