@@ -34,9 +34,9 @@
 //!   It proves no file locking, no cross-process arbitration and no real
 //!   profile race. It does not authorise a D write suite or a native writer.
 //!
-//! The workload prints exactly one `ALLOTO_D_CLAUDE_DISK_RESULT` line carrying
-//! a path-free, byte-free report. It reaches the report only after the fixed
-//! confinement observation and every transaction check passed.
+//! The workload emits fixed progress labels for failure diagnostics and one
+//! `ALLOTO_D_CLAUDE_DISK_RESULT` report only after confinement and every
+//! transaction check passed. Neither carries paths or fixture bytes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -59,6 +59,13 @@ pub(super) const RESULT_MARKER: &str = "ALLOTO_D_CLAUDE_DISK_RESULT ";
 pub(super) const TEST_NAME: &str = "claude_desktop::transition::disk_trial::d_disk_round_trip";
 const KIND: &str = "alloto-desktop-d-claude-disk-workload";
 const SCHEMA: u64 = 1;
+
+fn mark_progress(phase: &str) {
+    let mut stdout = std::io::stdout().lock();
+    // libtest may leave its test-name prefix on the current line.
+    let _ = writeln!(stdout, "\nALLOTO_D_CLAUDE_DISK_PHASE {phase}");
+    let _ = stdout.flush();
+}
 
 const SYNTHETIC_PARENT: &str = "/private/var/tmp";
 const SYNTHETIC_PREFIX: &str = "alloto-d-claude-";
@@ -382,6 +389,7 @@ impl TrialPaths {
         if opted_in.as_deref().and_then(|value| value.to_str()) != Some("1") {
             return None;
         }
+        mark_progress("entered");
         let mut values = Map::new();
         for name in PINNED_ENVIRONMENT {
             let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) else {
@@ -1019,6 +1027,7 @@ fn run_trial(paths: TrialPaths) -> Value {
         paths.require_components(path);
     }
     require_fresh_tree(&paths);
+    mark_progress("startup-verified");
 
     // No create or connect operation is reached without actual read-open denial.
     after_read_gate(
@@ -1029,8 +1038,10 @@ fn run_trial(paths: TrialPaths) -> Value {
 }
 
 fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Value>) -> Value {
+    mark_progress("read-boundary-verified");
     observe_remaining_boundary(paths, &mut observed_boundary);
     verify_boundary(&observed_boundary);
+    mark_progress("boundary-verified");
 
     write_fixture(paths);
     let mut store = DiskTransactionStore::new(paths.clone());
@@ -1384,6 +1395,7 @@ fn d_disk_round_trip() {
         return;
     };
     let report = run_trial(paths);
+    mark_progress("completed");
     println!("{RESULT_MARKER}{report}");
 }
 

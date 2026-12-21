@@ -16,6 +16,7 @@ import io
 import json
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -441,6 +442,78 @@ class MarkerTests(unittest.TestCase):
         )
         with self.assertRaises(disk.GuardFailed):
             disk.parse_workload_output(stdout)
+
+
+class WorkloadFailureTests(unittest.TestCase):
+    def run_fixture(self, result, *, snapshot=None, state=None):
+        check_protected = mock.Mock(side_effect=snapshot)
+        check_state = mock.Mock(return_value={}, side_effect=state)
+        with (
+            mock.patch.object(disk.subprocess, "run", **result),
+            self.assertRaises(disk.GuardFailed) as caught,
+        ):
+            disk._run_confined_workload(
+                ["synthetic-command"], env={}, cwd="synthetic-cwd",
+                check_protected=check_protected, check_state=check_state,
+            )
+        check_protected.assert_called_once_with()
+        if snapshot is None:
+            check_state.assert_called_once_with()
+        else:
+            check_state.assert_not_called()
+        return str(caught.exception)
+
+    def test_abort_preserves_allowlisted_progress_and_independent_postchecks(self):
+        result = subprocess.CompletedProcess(
+            [], -6,
+            b"\xffprivate-stdout\nALLOTO_D_CLAUDE_DISK_PHASE entered\n"
+            b"ALLOTO_D_CLAUDE_DISK_PHASE startup-verified\n",
+            b"private-stderr",
+        )
+        message = self.run_fixture({"return_value": result})
+        self.assertIn("termination=signal:6", message)
+        self.assertIn("phase=startup-verified", message)
+        self.assertIn("snapshot=unchanged; postcondition=verified", message)
+        self.assertNotIn("private-", message)
+
+    def test_timeout_rejects_unordered_progress_and_redacts_snapshot_failure(self):
+        timeout = subprocess.TimeoutExpired(
+            ["/private/command"], 90,
+            output=b"ALLOTO_D_CLAUDE_DISK_PHASE boundary-verified\n",
+        )
+        message = self.run_fixture(
+            {"side_effect": timeout}, snapshot=disk.GuardFailed("/private/snapshot"),
+        )
+        self.assertIn("termination=timeout; phase=invalid-sequence", message)
+        self.assertIn("snapshot=not-verified; postcondition=not-checked", message)
+        self.assertNotIn("/private/", message)
+
+    def test_nonzero_without_marker_does_not_claim_entry_or_restored_state(self):
+        result = subprocess.CompletedProcess([], 1, b"", b"")
+        message = self.run_fixture(
+            {"return_value": result}, state=FileNotFoundError("/private/postcondition"),
+        )
+        self.assertIn("termination=exit:1; phase=not-observed", message)
+        self.assertIn("snapshot=unchanged; postcondition=not-verified", message)
+        self.assertNotIn("/private/", message)
+
+    def test_zero_exit_with_malformed_report_is_not_a_pass(self):
+        stdout = workload_stdout().replace(
+            disk.RESULT_MARKER + "{", disk.RESULT_MARKER + '{"private-key":1, "private-key":2, ',
+        )
+        message = self.run_fixture({
+            "return_value": subprocess.CompletedProcess([], 0, stdout.encode(), b""),
+        })
+        self.assertIn("termination=exit:0", message)
+        self.assertIn("output=invalid", message)
+        self.assertNotIn("private-key", message)
+
+    def test_success_marker_never_substitutes_for_independent_postconditions(self):
+        result = subprocess.CompletedProcess([], 0, workload_stdout().encode(), b"")
+        message = self.run_fixture(
+            {"return_value": result}, state=disk.GuardFailed("unexpected state"),
+        )
+        self.assertIn("output=valid; snapshot=unchanged; postcondition=not-verified", message)
 
 
 class ReadProfileTests(unittest.TestCase):
