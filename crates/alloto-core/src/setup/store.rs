@@ -1823,7 +1823,7 @@ mod journal_tests {
 #[cfg(test)]
 mod validation_tests {
     use super::*;
-    use crate::setup::execute::{test_context, test_tempdir};
+    use crate::setup::execute::{isolated_mutation_test_tempdir, test_context, test_tempdir};
     use crate::setup::paths::Platform;
 
     fn hash_of(bytes: &[u8]) -> String {
@@ -2214,6 +2214,7 @@ mod validation_tests {
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn rollback_recreates_a_missing_target_only_from_its_verified_backup() {
+        let _guard = isolated_mutation_test_tempdir();
         let (_temp, mut record, _forward, reverse) = rollback_record_fixture(true, false);
         let path = record.files[0].path();
         let backup = record.files[0].rollback_backup_path().unwrap();

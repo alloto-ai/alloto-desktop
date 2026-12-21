@@ -1356,9 +1356,14 @@ pub(crate) fn test_tempdir() -> tempfile::TempDir {
 #[cfg(test)]
 pub(crate) fn isolated_mutation_test_tempdir() -> tempfile::TempDir {
     assert_eq!(
-        std::env::var("ALLOTO_ISOLATED_MUTATION_TESTS").as_deref(),
-        Ok("1"),
-        "requires an independently proven isolated runner; this opt-in does not provide isolation"
+        std::env::var("GITHUB_ACTIONS").as_deref(),
+        Ok("true"),
+        "config-write tests run only in CI, never on a developer machine"
+    );
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted"),
+        "config-write tests run only on a disposable GitHub-hosted runner"
     );
     test_tempdir()
 }
@@ -1460,7 +1465,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn configure_and_undo_claude_code_preserves_other_keys() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1489,7 +1494,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn undo_preserves_later_user_edits_and_only_reverts_managed_settings() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1518,7 +1523,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn undo_stops_without_writing_when_a_managed_setting_changed() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1547,7 +1552,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn codex_moves_auth_without_reading_it() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -1614,7 +1619,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn reconfiguring_without_official_auth_does_not_invent_one() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -1643,7 +1648,7 @@ mod tests {
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn new_auth_file_is_owner_private() {
         use std::os::unix::fs::PermissionsExt;
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".codex")).unwrap();
@@ -1663,7 +1668,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_finalizes_only_the_fully_written_state() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let state = temp.path().join("state");
         let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
         let file = temp.path().join(".claude/settings.json");
@@ -1686,7 +1691,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_aborts_when_nothing_was_written() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let state = temp.path().join("state");
         let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
         let file = temp.path().join(".claude/settings.json");
@@ -1710,7 +1715,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_refuses_an_unknown_partial_state() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let state = temp.path().join("state");
         let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
         let file = temp.path().join(".claude/settings.json");
@@ -1733,7 +1738,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_finalizes_a_merged_undo_with_its_actual_hash() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -1848,7 +1853,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn recovery_rolls_back_an_undo_that_did_not_write_its_files() {
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         std::fs::create_dir_all(home.join(".claude")).unwrap();
@@ -2000,7 +2005,7 @@ mod tests {
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn a_symlinked_config_file_is_rejected_without_touching_outside_bytes() {
         use std::os::unix::fs::symlink;
-        let temp = test_tempdir();
+        let temp = isolated_mutation_test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
         let outside = temp.path().join("outside.json");
@@ -2021,6 +2026,7 @@ mod tests {
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn a_wsl_target_is_a_structured_error_without_native_fallback() {
+        let _temp = isolated_mutation_test_tempdir();
         let key = ApiKey::parse("sk-test").unwrap();
         let catalog = catalog(&key);
         let target = Target::wsl("claude-code", "Ubuntu-22.04").unwrap();
