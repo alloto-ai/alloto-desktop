@@ -15,14 +15,14 @@
 #     old bundle at the same path.
 #
 # It also proves the ordinary no-click settings path on the actual hosted
-# account home: each native phase requires the approved `Alloto` root to be
-# absent, seeds one independent Chinese v1 preferences record, captures the real
-# installed PID's window, reads it with the system Vision OCR helper, and checks
-# the exact file SHA-256 again after the process stops. There is no click, key
-# input, Accessibility prompt, TCC change, or Settings automation. A missing
-# screenshot or OCR result is reported as not proven; an English window is a
-# contradiction and fails. The seed is removed again at the end of each phase
-# and only that owned tree is removed.
+# account home: each lane's bootstrap phase requires the approved `Alloto` root
+# to be absent and seeds one Chinese v1 preferences record; the later apply/fail
+# phase reuses that same byte-identical record, captures the real installed
+# PID's window, reads it with the system Vision OCR helper, and checks the exact
+# file SHA-256 again after the process stops. The record is removed only at the
+# end of that lane. There is no click, key input, Accessibility prompt, TCC
+# change, or Settings automation. A missing screenshot or OCR result is reported
+# as not proven; an English window is a contradiction and fails.
 #
 # The pair is built with the ordinary (non-test) Cargo feature set. There is no
 # test endpoint, loopback worker, or Key/Test/Save action in this job, and the
@@ -401,15 +401,26 @@ jobs:
                   status = record.get("status")
                   verdict = text_of(record.get("ocr"), "verdict")
                   version = text_of(record, "version")
+                  lifecycle = text_of(record, "lifecycle")
                   pid = record.get("pid")
+                  if lifecycle == "seeded":
+                      ownership_ok = (
+                          record.get("retained_for_next_phase") is True
+                          and record.get("cleanup_absent") is False
+                      )
+                  elif lifecycle == "preserved":
+                      ownership_ok = record.get("cleanup_absent") is True
+                  else:
+                      ownership_ok = False
                   if (
                       status not in ("proven", "unproven")
                       or verdict not in ("proven", "unproven")
                       or version is None
+                      or lifecycle not in ("seeded", "preserved")
                       or isinstance(pid, bool)
                       or not isinstance(pid, int)
                       or record.get("file_unchanged") is not True
-                      or record.get("cleanup_absent") is not True
+                      or not ownership_ok
                   ):
                       rows.append(
                           f"  - {key}: not proven: incomplete phase record"
@@ -423,15 +434,15 @@ jobs:
                           )
                           continue
                       rows.append(
-                          f"  - {key}: status={status} version={version} "
-                          f"pid={pid} ocr={verdict} "
+                          f"  - {key}: status={status} lifecycle={lifecycle} "
+                          f"version={version} pid={pid} ocr={verdict} "
                           f"chinese={'|'.join(chinese)[:160]}"
                       )
                   else:
                       reason = text_of(record.get("ocr"), "reason") or "OCR unavailable"
                       rows.append(
-                          f"  - {key}: status={status} version={version} "
-                          f"pid={pid} ocr={verdict} reason={reason}"
+                          f"  - {key}: status={status} lifecycle={lifecycle} "
+                          f"version={version} pid={pid} ocr={verdict} reason={reason}"
                       )
               return rows
 

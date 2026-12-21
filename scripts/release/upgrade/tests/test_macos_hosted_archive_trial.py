@@ -335,6 +335,7 @@ class OrchestrationTests(unittest.TestCase):
         role = MODULE.RETENTION_ROLES[phase]
         expected = "0.1.64" if phase in ("bootstrap", "fail") else version
         seed_sha = hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest()
+        seeded_here = phase == "bootstrap"
         return {
             "schema": 1,
             "mode": MODULE.RETENTION_MODE,
@@ -342,10 +343,11 @@ class OrchestrationTests(unittest.TestCase):
             "phase": phase,
             "role": role,
             "status": "proven",
+            "lifecycle": "seeded" if seeded_here else "preserved",
             "account_home": "/Users/runner",
             "volume": {"filesystem": "apfs", "mount_point": "/System/Volumes/Data",
                        "device": "disk3s5", "apfs_container": "disk3"},
-            "root_absent_before": True,
+            "root_absent_before": seeded_here,
             "seed": {
                 "path": "/Users/runner/Library/Application Support/Alloto/desktop/preferences",
                 "sha256": seed_sha,
@@ -381,8 +383,13 @@ class OrchestrationTests(unittest.TestCase):
             },
             "file": {"sha256": seed_sha, "bytes": len(MODULE.HOSTED.RETENTION_SEED),
                      "mode": "0600", "uid": 501, "unchanged": True},
-            "cleanup": {"removed": ["preferences", "desktop", "Alloto"],
-                        "paths_absent_after": True, "refused": False},
+            "cleanup": {
+                "performed": not seeded_here,
+                "removed": [] if seeded_here else ["preferences", "desktop", "Alloto"],
+                "paths_absent_after": not seeded_here,
+                "retained_for_next_phase": seeded_here,
+                "refused": False,
+            },
         }
 
     def native_result(self, phase: str, path: Path, sha: str,
@@ -587,6 +594,8 @@ class OrchestrationTests(unittest.TestCase):
         )
         self.assertTrue(result["retention"]["seed_equal_across_phases"])
         self.assertTrue(result["retention"]["file_sha_unchanged"])
+        self.assertTrue(result["retention"]["preserved_across_upgrade"])
+        self.assertTrue(result["retention"]["lanes_independent"])
         self.assertEqual(
             result["retention"]["seed_sha256"],
             hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest(),

@@ -312,19 +312,20 @@ into the archive-trial input facts with `archive_input.py --run-id
 `scripts/release/upgrade/macos_hosted_archive_trial.py`. Its success (apply) and
 failure (exact exit-23 then old restore) lanes stay separate.
 
-The same job also runs the no-click retention witness: each native phase
-requires the account's `Library/Application Support/Alloto` tree to be absent,
-seeds the pinned Chinese v1 preferences there (0700 product directories, 0600
-record), launches the real installed app under an English locale, captures the
-proven PID's window and reads it with the system Vision OCR helper, then checks
-the exact file SHA-256 again after the process stops. A missing screenshot or
-OCR result is reported as not proven; an English window is a contradiction and
-fails. Only the seeded tree is removed again; no click, key input,
-Accessibility prompt, TCC change, or Settings automation is used. The summary
-claims no Settings edit or Key retention and no live or production update. It
-also states that staging is the #90 signed-loopback path with in-process
-transient test signing only, so it is not a production key and not the Key test
-endpoint or a Key loopback.
+The same job also runs the no-click retention witness: each lane's bootstrap
+phase requires the account's `Library/Application Support/Alloto` tree to be
+absent and seeds the pinned Chinese v1 preferences there (0700 product
+directories, 0600 record). The later apply/fail phase reuses that same record
+without rewriting it, launches the real installed app under an English locale,
+captures the proven PID's window and reads it with the system Vision OCR helper,
+then checks the exact file SHA-256 again after the process stops. The record is
+removed only at the end of that lane. A missing screenshot or OCR result is
+reported as not proven; an English window is a contradiction and fails. Only the
+seeded tree is removed again; no click, key input, Accessibility prompt, TCC
+change, or Settings automation is used. The summary claims no Settings edit or
+Key retention and no live or production update. It also states that staging is
+the #90 signed-loopback path with in-process transient test signing only, so it
+is not a production key and not the Key test endpoint or a Key loopback.
 
 The workflow is dispatched from `main` with only `reviewed_sha`; it has no
 `lane` choice and no Settings job. The former hosted Settings clicking row

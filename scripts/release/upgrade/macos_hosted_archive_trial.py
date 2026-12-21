@@ -574,13 +574,15 @@ def _require_retention(result: dict, *, phase: str, facts: dict) -> dict:
     role = RETENTION_ROLES[phase]
     expected_version = facts["old"]["version"] if phase in ("bootstrap", "fail") \
         else facts["new"]["version"]
+    seeded_here = phase == "bootstrap"
     checks = {
         "schema": 1,
         "mode": RETENTION_MODE,
         "enabled": True,
         "phase": phase,
         "role": role,
-        "root_absent_before": True,
+        "lifecycle": "seeded" if seeded_here else "preserved",
+        "root_absent_before": seeded_here,
     }
     for key, value in checks.items():
         if retention.get(key) != value:
@@ -672,8 +674,19 @@ def _require_retention(result: dict, *, phase: str, facts: dict) -> dict:
     ):
         fail(f"the native {phase} retention file is not byte-identical to the seed")
     cleanup = _mapping(retention.get("cleanup"), f"the native {phase} retention cleanup")
-    if cleanup.get("paths_absent_after") is not True:
-        fail(f"the native {phase} retention seed was not removed from the account home")
+    if seeded_here:
+        if (
+            cleanup.get("performed") is not False
+            or cleanup.get("retained_for_next_phase") is not True
+            or cleanup.get("paths_absent_after") is not False
+        ):
+            fail(f"the native {phase} retention seed was not retained for the next phase")
+    else:
+        if (
+            cleanup.get("performed") is not True
+            or cleanup.get("paths_absent_after") is not True
+        ):
+            fail(f"the native {phase} retention seed was not removed from the account home")
 
     return {
         "role": role,
@@ -681,6 +694,8 @@ def _require_retention(result: dict, *, phase: str, facts: dict) -> dict:
         "version": window["version"],
         "pid": window["pid"],
         "state": "seeded-chinese-v1",
+        "lifecycle": retention["lifecycle"],
+        "root_absent_before": seeded_here,
         "seed_sha256": seed["sha256"],
         "seed_bytes": seed["bytes"],
         "seed_path": path,
@@ -700,7 +715,8 @@ def _require_retention(result: dict, *, phase: str, facts: dict) -> dict:
             "english": ocr.get("english") or [],
             "observed": len(ocr.get("observed") or []),
         },
-        "cleanup_absent": True,
+        "retained_for_next_phase": seeded_here,
+        "cleanup_absent": (not seeded_here) and cleanup["paths_absent_after"] is True,
     }
 
 
@@ -823,6 +839,27 @@ def aggregate_retention(lanes: dict) -> dict:
         fail("the independently seeded lanes did not use the same v1 record")
     if len(files) != 1 or files != seeds:
         fail("a seeded preferences file was not byte-identical across the phases")
+    for bootstrap_key, final_key in (
+        ("success_old_bootstrap", "success_new_apply"),
+        ("failure_old_bootstrap", "failure_restored_old"),
+    ):
+        bootstrap = windows[bootstrap_key]
+        final = windows[final_key]
+        if (
+            bootstrap["lifecycle"] != "seeded"
+            or bootstrap["retained_for_next_phase"] is not True
+            or final["lifecycle"] != "preserved"
+            or final["cleanup_absent"] is not True
+        ):
+            fail(
+                f"the {bootstrap_key} seed was not preserved into the "
+                f"{final_key} phase and cleaned only at the end"
+            )
+        if (
+            bootstrap["seed_sha256"] != final["seed_sha256"]
+            or bootstrap["file_sha256"] != final["file_sha256"]
+        ):
+            fail(f"the {bootstrap_key} record changed in the {final_key} phase")
     proven = all(record["ocr"]["verdict"] == "proven" for record in windows.values())
     return {
         "schema": 1,
@@ -830,6 +867,8 @@ def aggregate_retention(lanes: dict) -> dict:
         "status": "proven" if proven else "unproven",
         "seed_sha256": next(iter(seeds)),
         "seed_equal_across_phases": True,
+        "preserved_across_upgrade": True,
+        "lanes_independent": True,
         "file_sha_unchanged": True,
         "windows": windows,
     }

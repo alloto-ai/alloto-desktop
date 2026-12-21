@@ -175,19 +175,24 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         return completed.stdout
 
     def ready(self) -> dict:
-        window = {
-            "status": "proven",
-            "version": "0.1.0",
-            "pid": 101,
-            "file_unchanged": True,
-            "cleanup_absent": True,
-            "ocr": {
-                "verdict": "proven",
-                "chinese": ["连接你的 Alloto 账号", "继续"],
-                "english": [],
-                "reason": None,
-            },
-        }
+        def window(version: str, pid: int, lifecycle: str) -> dict:
+            seeded = lifecycle == "seeded"
+            return {
+                "status": "proven",
+                "version": version,
+                "pid": pid,
+                "lifecycle": lifecycle,
+                "file_unchanged": True,
+                "retained_for_next_phase": seeded,
+                "cleanup_absent": not seeded,
+                "ocr": {
+                    "verdict": "proven",
+                    "chinese": ["连接你的 Alloto 账号", "继续"],
+                    "english": [],
+                    "reason": None,
+                },
+            }
+
         return {
             "status": "ready",
             "signed_evidence": True,
@@ -209,10 +214,10 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                 "seed_equal_across_phases": True,
                 "file_sha_unchanged": True,
                 "windows": {
-                    "success_old_bootstrap": dict(window),
-                    "success_new_apply": dict(window, version="0.1.1", pid=102),
-                    "failure_old_bootstrap": dict(window, pid=201),
-                    "failure_restored_old": dict(window, pid=202),
+                    "success_old_bootstrap": window("0.1.0", 101, "seeded"),
+                    "success_new_apply": window("0.1.1", 102, "preserved"),
+                    "failure_old_bootstrap": window("0.1.0", 201, "seeded"),
+                    "failure_restored_old": window("0.1.0", 202, "preserved"),
                 },
             },
         }
@@ -258,7 +263,11 @@ class SignedArchiveSummaryTests(unittest.TestCase):
             lambda report: report["retention"].update(seed_equal_across_phases=False),
             lambda report: report["retention"].update(file_sha_unchanged=False),
             lambda report: report["retention"]["windows"]["success_old_bootstrap"].update(
+                retained_for_next_phase=False),
+            lambda report: report["retention"]["windows"]["success_new_apply"].update(
                 cleanup_absent=False),
+            lambda report: report["retention"]["windows"]["success_old_bootstrap"].update(
+                lifecycle="preserved"),
             lambda report: report["retention"]["windows"]["success_old_bootstrap"].update(
                 pid="not-a-pid"),
         )

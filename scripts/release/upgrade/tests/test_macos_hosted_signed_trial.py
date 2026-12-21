@@ -437,6 +437,20 @@ class RetentionSeedTests(unittest.TestCase):
         self.assertEqual(second["sha256"], first["sha256"])
         self.assertEqual(second["values"], first["values"])
 
+    def test_the_next_phase_loads_the_same_record_without_rewriting_it(self):
+        home = self.home()
+        seeded = self.seed(home)
+        loaded = MODULE.load_native_preferences(home)
+        self.assertEqual(loaded["sha256"], seeded["sha256"])
+        self.assertEqual(loaded["values"], MODULE.RETENTION_VALUES)
+        self.assertEqual(loaded["file_mode"], "0600")
+        self.assertFalse(loaded["root_absent_before"])
+        path = home / "Library" / "Application Support" / "Alloto" / "desktop" / "preferences"
+        self.assertEqual(path.read_bytes(), MODULE.RETENTION_SEED)
+        MODULE.cleanup_native_preferences(home, seeded["sha256"])
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_native_preferences(home)
+
     def test_cleanup_refuses_changed_bytes_permissions_and_extra_entries(self):
         for mutation in ("bytes", "mode", "extra"):
             with self.subTest(mutation=mutation):

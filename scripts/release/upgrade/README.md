@@ -228,10 +228,11 @@ python3 -B scripts/release/upgrade/macos_archive_stage.py \
 命令行与原驱动完全一致，另可加 `--retention-seed`（只读观察，不点击）：
 
 - 用 Darwin 账户数据库（`getpwuid`，不是 `HOME`）解析真实 runner 账户 home；
-  要求 `Library/Application Support/Alloto` 整棵树初始不存在；
-- 写入固定的 v1 偏好文件（`language = chinese`、两个开关 `false`、
+  **每条 lane 的 bootstrap** 要求 `Library/Application Support/Alloto` 整棵树初始
+  不存在，并写入固定的 v1 偏好文件（`language = chinese`、两个开关 `false`、
   `selected_model =` 空、`target_scope = native`，0600，0600 的 `Alloto`/`desktop`
-  目录），并核对文件 SHA-256；每个 lane/phase 独立 seed；
+  目录）并核对文件 SHA-256；**该 lane 的 apply/fail 阶段只读取同一份文件**，不重写、
+  不重新 seed，证明升级前后字节完全一致；lane 结束时才删除；
 - 以 `LANG=LC_ALL=en_US.UTF-8`（系统语言 English）启动真实安装的
   `Alloto.app`，在窗口存活期间抓取该 PID 的窗口截图并用 Vision OCR 读取；
   只要出现精确英文标题/动作就判定矛盾并失败，缺截图或 OCR 结果则记录

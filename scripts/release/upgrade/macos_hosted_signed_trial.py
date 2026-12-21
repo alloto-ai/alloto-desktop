@@ -30,18 +30,19 @@ required:
   second workspace, with the exact exit-23 first-launch fault, positively
   absent window, restored old bundle, and a proven relaunch of the old version.
 
-With ``--retention-seed`` each phase additionally proves the ordinary
-no-click settings path on the *actual* GitHub-hosted account home (Darwin's
-account database, never ``HOME``): the approved ``Alloto`` root must be absent,
-one independent v1 record is seeded at
+With ``--retention-seed`` the ordinary no-click settings path is proven on the
+*actual* GitHub-hosted account home (Darwin's account database, never ``HOME``):
+the lane's ``bootstrap`` phase requires the approved ``Alloto`` root to be
+absent and seeds one independent v1 record at
 ``~/Library/Application Support/Alloto/desktop/preferences`` with the pinned
-Chinese values, the real launched window is captured and read with the system
-Vision OCR helper, and the exact file SHA-256 is checked again after the
-process stops. The seed is removed again at the end of the phase, and only that
-owned tree is removed. A missing screenshot or OCR result is reported as
-``unproven``, never as a pass; an English window is a contradiction and fails.
-There is still no click, key input, Accessibility prompt, TCC change, or
-Settings automation of any kind.
+Chinese values, then the later ``apply``/``fail`` phase reuses that same
+byte-identical record without rewriting it. At each launch the real installed
+PID's window is captured and read with the system Vision OCR helper, and the
+exact file SHA-256 is checked again after the process stops. The record is
+removed only at the end of the lane, and only that owned tree is removed. A
+missing screenshot or OCR result is reported as ``unproven``, never as a pass;
+an English window is a contradiction and fails. There is still no click, key
+input, Accessibility prompt, TCC change, or Settings automation of any kind.
 
 It does not run on a Tart guest, a local Mac, or a self-hosted runner, and it
 introduces no production key, environment, update source, install path, release,
@@ -621,6 +622,49 @@ def _read_seeded_preferences(desktop_fd: int, path: Path) -> dict:
     }
 
 
+def load_native_preferences(home: Path) -> dict:
+    """Load the exact seed a previous phase left; never create or rewrite it."""
+    home = Path(home)
+    device = home.stat().st_dev
+    path = preferences_path(home)
+    fd = _open_directory(home, "the account home", device)
+    library_fd = app_support_fd = alloto_fd = desktop_fd = -1
+    chain: list[dict] = []
+    try:
+        library_fd = _open_child(fd, "Library", "~/Library", device)
+        chain.append(_descriptor_record(fd, "Library", library_fd))
+        try:
+            app_support_fd = _open_child(
+                library_fd, "Application Support", "~/Library/Application Support", device
+            )
+            chain.append(_descriptor_record(
+                library_fd, "Library/Application Support", app_support_fd
+            ))
+        finally:
+            os.close(library_fd)
+        alloto_fd = _open_child(
+            app_support_fd, "Alloto", "the seeded Alloto root", device
+        )
+        chain.append(_descriptor_record(
+            app_support_fd, "Library/Application Support/Alloto", alloto_fd
+        ))
+        desktop_fd = _open_child(
+            alloto_fd, "desktop", "the seeded desktop root", device
+        )
+        chain.append(_descriptor_record(
+            alloto_fd, "Library/Application Support/Alloto/desktop", desktop_fd
+        ))
+        record = _read_seeded_preferences(desktop_fd, path)
+    finally:
+        for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
+            if descriptor >= 0:
+                os.close(descriptor)
+    record["dir_chain"] = chain
+    record["root_absent_before"] = False
+    record["created"] = []
+    return record
+
+
 def recheck_native_preferences(home: Path, expected_sha256: str) -> dict:
     """Prove the exact seeded file is still present and byte-identical."""
     home = Path(home)
@@ -821,6 +865,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
         self.retention_volume: dict | None = None
         self.retention_cleanup_record: dict | None = None
         self.retention_cleaned = False
+        self.retention_finished = False
+        self.retention_lifecycle: str | None = None
 
     def verify_guest(self) -> None:
         host = verify_hosted_runner(self.workspace)
@@ -885,12 +931,22 @@ class HostedTrial(SIGNED.MacSignedTrial):
             "apfs_container": account_volume.get("APFSContainerReference"),
         }
         SIGNED.HELPERS.regular_file(OCR_HELPER, "the Vision OCR helper")
-        self.retention_seed = seed_native_preferences(home)
-        self.log(
-            "seeded the pinned Chinese v1 preferences on the account home",
-            path=self.retention_seed["path"],
-            sha256=self.retention_seed["sha256"],
-        )
+        if self.phase == "bootstrap":
+            self.retention_seed = seed_native_preferences(home)
+            self.retention_lifecycle = "seeded"
+            self.log(
+                "seeded the pinned Chinese v1 preferences on the account home",
+                path=self.retention_seed["path"],
+                sha256=self.retention_seed["sha256"],
+            )
+        else:
+            self.retention_seed = load_native_preferences(home)
+            self.retention_lifecycle = "preserved"
+            self.log(
+                "reused the bootstrap's pinned Chinese v1 preferences",
+                path=self.retention_seed["path"],
+                sha256=self.retention_seed["sha256"],
+            )
 
     def retention_launch_env(self) -> dict[str, str]:
         env = self.native_env()
@@ -1050,12 +1106,14 @@ class HostedTrial(SIGNED.MacSignedTrial):
 
     def retention_cleanup(self) -> dict:
         if self.retention_seed is None:
-            return {"removed": [], "paths_absent_after": True, "refused": False}
+            return {"performed": False, "removed": [],
+                    "paths_absent_after": True, "refused": False}
         if self.retention_cleaned and self.retention_cleanup_record is not None:
             return self.retention_cleanup_record
         record = cleanup_native_preferences(
             self.retention_home(), self.retention_seed["sha256"]
         )
+        record["performed"] = True
         self.retention_cleanup_record = record
         self.retention_cleaned = True
         self.log(
@@ -1070,9 +1128,18 @@ class HostedTrial(SIGNED.MacSignedTrial):
             return
         if self.retention_seed is None or self.retention_file is None:
             fail("the seeded retention phase left no file witness")
-        cleanup = self.retention_cleanup()
-        if not cleanup["paths_absent_after"]:
-            fail("the seeded preferences tree was not removed after the phase")
+        if self.phase in ("apply", "fail"):
+            cleanup = self.retention_cleanup()
+            if not cleanup["paths_absent_after"]:
+                fail("the seeded preferences tree was not removed after the phase")
+        else:
+            cleanup = {
+                "performed": False,
+                "removed": [],
+                "paths_absent_after": False,
+                "retained_for_next_phase": True,
+                "refused": False,
+            }
         role = ROLES[self.phase]
         window = self.retention_windows.get(role)
         if window is None:
@@ -1085,6 +1152,7 @@ class HostedTrial(SIGNED.MacSignedTrial):
             "role": role,
             "phase": self.phase,
             "status": status,
+            "lifecycle": self.retention_lifecycle,
             "account_home": str(self.retention_home()),
             "volume": self.retention_volume,
             "root_absent_before": self.retention_seed["root_absent_before"],
@@ -1110,10 +1178,16 @@ class HostedTrial(SIGNED.MacSignedTrial):
         }
         if self.retention_file["sha256"] != self.retention_seed["sha256"]:
             fail("the seeded preferences file changed during the phase")
-        self.log("retention phase recorded", role=role, status=status)
+        self.retention_finished = True
+        self.log("retention phase recorded", role=role, status=status,
+                 lifecycle=self.retention_lifecycle)
 
     def cleanup(self) -> None:
-        if self.retention_enabled and self.retention_seed is not None:
+        if (
+            self.retention_enabled
+            and self.retention_seed is not None
+            and not self.retention_finished
+        ):
             try:
                 self.retention_cleanup()
             except Exception as exc:  # Never hide the original failure.
