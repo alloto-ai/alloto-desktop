@@ -219,11 +219,18 @@ pub fn state_root(home: &Path, platform: Platform) -> PathBuf {
 pub(crate) fn scope_home(scope: &Scope, native_home: &Path) -> Result<PathBuf, Issue> {
     match scope {
         Scope::Native => Ok(native_home.to_path_buf()),
-        Scope::Wsl { .. } => Err(Issue::new(
-            ErrorCode::UnsupportedReplace,
-            "WSL setup is not supported yet; the native target was not changed.",
-        )),
+        Scope::Wsl { .. } => Err(unsupported_wsl()),
     }
+}
+
+/// The one structured error for a WSL scope. Shared by target resolution and
+/// the pure support policy so a CLI front end can reject WSL before reading a
+/// secret or a home directory, with the same code and message.
+pub(crate) fn unsupported_wsl() -> Issue {
+    Issue::new(
+        ErrorCode::UnsupportedReplace,
+        "WSL setup is not supported yet; the native target was not changed.",
+    )
 }
 
 /// Read the client-directory overrides once per target. A relative value is

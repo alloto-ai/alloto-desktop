@@ -28,6 +28,28 @@ fn writes_disabled(command: &str) -> Report {
     )
 }
 
+/// Pure support policy for one target: a native scope and a client that has an
+/// adapter in this batch. It applies the same rules as the executor with the
+/// same structured errors, and it reads no file, environment variable,
+/// standard input, or network. Front ends call it before acquiring a secret or
+/// touching a home directory; the executor reuses it for each target.
+pub fn supported(target: &Target) -> Result<(), Issue> {
+    support_parts(&target.client, &target.scope)
+}
+
+fn support_parts(client: &ClientId, scope: &Scope) -> Result<(), Issue> {
+    if matches!(scope, Scope::Wsl { .. }) {
+        return Err(paths::unsupported_wsl());
+    }
+    if !adapters::implemented(client) {
+        return Err(Issue::new(
+            ErrorCode::InvalidConfig,
+            "This client is not supported yet.",
+        ));
+    }
+    Ok(())
+}
+
 /// Read-only state for the two clients this batch can configure.
 pub fn status() -> Report {
     let platform = Platform::current();
@@ -203,11 +225,8 @@ fn configure_one(key: &ApiKey, catalog: &Catalog, target: &Target) -> Row {
 }
 
 fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) -> Row {
-    if !adapters::implemented(&context.client) {
-        return Row::new(&context.client, &context.scope, RowState::Error).with_error(Issue::new(
-            ErrorCode::InvalidConfig,
-            "This client is not supported yet.",
-        ));
+    if let Err(issue) = support_parts(&context.client, &context.scope) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
     let store = Store::for_context(context);
     let mut lock = match super::lock::SetupLock::acquire(
@@ -811,14 +830,8 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                         continue;
                     }
                 };
-                if !adapters::implemented(&context.client) {
-                    rows.push(record_error_row(
-                        &record,
-                        Issue::new(
-                            ErrorCode::InvalidConfig,
-                            "This client is not supported yet.",
-                        ),
-                    ));
+                if let Err(issue) = support_parts(&context.client, &context.scope) {
+                    rows.push(record_error_row(&record, issue));
                     continue;
                 }
                 if let Err(issue) = lock.add_paths(record_paths(&record)) {
@@ -854,11 +867,8 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                         continue;
                     }
                 };
-                if !adapters::implemented(&context.client) {
-                    rows.push(row(Issue::new(
-                        ErrorCode::InvalidConfig,
-                        "This client is not supported yet.",
-                    )));
+                if let Err(issue) = support_parts(&context.client, &context.scope) {
+                    rows.push(row(issue));
                     continue;
                 }
                 let store = Store::for_context(&context);
@@ -2278,5 +2288,28 @@ mod tests {
             }],
             opaque: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_support_policy_is_pure_and_structured() {
+        for client in adapters::IMPLEMENTED {
+            assert!(
+                supported(&Target::native(client).expect("registry id")).is_ok(),
+                "{client} should be supported natively"
+            );
+        }
+
+        let unimplemented =
+            supported(&Target::native("cursor").expect("registry id")).expect_err("no adapter");
+        assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
+        assert_eq!(unimplemented.message, "This client is not supported yet.");
+
+        let wsl = supported(&Target::wsl("codex", "Ubuntu").expect("valid target"))
+            .expect_err("WSL is not supported");
+        assert_eq!(wsl.code, ErrorCode::UnsupportedReplace);
+        assert_eq!(
+            wsl.message,
+            "WSL setup is not supported yet; the native target was not changed."
+        );
     }
 }

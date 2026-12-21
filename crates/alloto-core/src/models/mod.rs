@@ -35,4 +35,4 @@ mod types;
 pub use http::fetch_models;
 #[cfg(any(test, feature = "test-endpoint"))]
 pub use http::fetch_models_at;
-pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
+pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, MAX_KEY_BYTES, Model};

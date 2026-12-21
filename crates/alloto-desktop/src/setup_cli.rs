@@ -2,9 +2,10 @@
 //!
 //! A parsed request maps onto the established setup-core types:
 //!
-//! * `configure --client ID [--wsl DISTRO] --key-stdin` reads the key from
-//!   standard input (never from an argument), fetches the model catalog, and
-//!   configures the one requested target.
+//! * `configure --client ID [--wsl DISTRO] --key-stdin` checks the shared pure
+//!   support policy, reads the key from standard input (never from an
+//!   argument), fetches the model catalog, and configures the one requested
+//!   target.
 //! * `undo --client ID [--wsl DISTRO]` selects that one target; `undo --all`
 //!   selects every target Alloto recorded.
 //!
@@ -17,15 +18,21 @@
 //! request can never look like a successful setup.
 
 use std::ffi::OsString;
-use std::io::Read as _;
+use std::io::Read;
 
-use alloto_core::models;
+use alloto_core::models::{self, MAX_KEY_BYTES};
 use alloto_core::setup::{self, ApiKey, ErrorCode, Issue, Report, Selection, Target};
+use zeroize::Zeroizing;
 
 use crate::cli::{self, Command, ConfigureRequest, UndoRequest};
 
 const WRITES_DISABLED: &str =
     "Setup writes are disabled in this build; no configuration was read or changed.";
+
+/// The largest raw standard-input payload: the shared key limit plus the one
+/// line ending (`"\n"` or `"\r\n"`) that a pipe or editor may add. A longer
+/// payload is rejected, never truncated.
+const RAW_KEY_LIMIT: usize = MAX_KEY_BYTES + 2;
 
 /// Whether this build may perform setup writes.
 ///
@@ -73,14 +80,8 @@ fn perform(command: &Command) -> Report {
 }
 
 fn configure(request: &ConfigureRequest) -> Report {
-    // Validation is pure and happens before the key is read or any file is
-    // touched, so an impossible request never consumes a secret.
-    let target = match target(&request.client, request.wsl.as_deref()) {
-        Ok(target) => target,
-        Err(issue) => return Report::failed("configure", issue),
-    };
-    let key = match read_key() {
-        Ok(key) => key,
+    let (target, key) = match prepare_configure(request, &mut std::io::stdin()) {
+        Ok(prepared) => prepared,
         Err(issue) => return Report::failed("configure", issue),
     };
     let catalog = match setup::fetch_models(&key) {
@@ -90,26 +91,69 @@ fn configure(request: &ConfigureRequest) -> Report {
     setup::configure(&key, &catalog, std::slice::from_ref(&target))
 }
 
+/// Validate the request against the shared pure support policy, then read the
+/// key from the bounded reader. An unsupported or WSL target is rejected
+/// before any standard input is consumed, so a secret is never read for a
+/// request the core cannot apply.
+fn prepare_configure(
+    request: &ConfigureRequest,
+    input: &mut impl Read,
+) -> Result<(Target, ApiKey), Issue> {
+    let target = target(&request.client, request.wsl.as_deref())?;
+    setup::supported(&target)?;
+    let key = read_key_from(input)?;
+    Ok((target, key))
+}
+
 fn undo(request: &UndoRequest) -> Report {
     let selection = match selection(request) {
         Ok(selection) => selection,
         Err(issue) => return Report::failed("undo", issue),
     };
+    if let Err(issue) = check_selection(&selection) {
+        return Report::failed("undo", issue);
+    }
     setup::undo(selection)
 }
 
+/// Apply the shared support policy to a selection of user-named targets before
+/// the core resolves a home directory. `--all` discovers its own recorded
+/// targets, so it has nothing to check here.
+fn check_selection(selection: &Selection) -> Result<(), Issue> {
+    match selection {
+        Selection::All => Ok(()),
+        Selection::Targets(targets) => targets.iter().try_for_each(setup::supported),
+    }
+}
+
 /// Read the key from standard input, the only acquisition path the CLI
-/// contract offers. `ApiKey::parse` clears the buffer whether it accepts or
-/// rejects the value.
-fn read_key() -> Result<ApiKey, Issue> {
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw).map_err(|_| {
-        Issue::new(
-            ErrorCode::PermissionDenied,
-            "The API key could not be read from standard input.",
-        )
-    })?;
-    ApiKey::parse(raw).map_err(setup_issue)
+/// contract offers. The buffer is bounded before anything is allocated to
+/// end-of-file, and it is cleared on every outcome: a short or failed read, an
+/// over-long payload, invalid text, or a rejected key.
+fn read_key_from(input: &mut impl Read) -> Result<ApiKey, Issue> {
+    let mut raw = Zeroizing::new(Vec::with_capacity(RAW_KEY_LIMIT + 1));
+    input
+        .take((RAW_KEY_LIMIT as u64) + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| {
+            Issue::new(
+                ErrorCode::PermissionDenied,
+                "The API key could not be read from standard input.",
+            )
+        })?;
+    if raw.len() > RAW_KEY_LIMIT {
+        return Err(too_long());
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| Issue::new(ErrorCode::InvalidKey, "The API key is not valid text."))?;
+    ApiKey::parse(text.to_owned()).map_err(setup_issue)
+}
+
+/// The same rejection `ApiKey::parse` applies to a key over the shared limit,
+/// used when the raw payload itself is over the allowance. A test compares it
+/// with the core message so the two cannot drift.
+fn too_long() -> Issue {
+    Issue::new(ErrorCode::InvalidKey, "The API key is too long.")
 }
 
 /// Widen a fixed, redacted model-client error onto the setup report's code
@@ -172,10 +216,14 @@ fn emit(report: Report) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{report, selection, target};
-    use crate::cli::UndoRequest;
+    use super::{
+        check_selection, prepare_configure, read_key_from, report, selection, target, undo,
+    };
+    use crate::cli::{ConfigureRequest, UndoRequest};
+    use alloto_core::models::{ApiKey, MAX_KEY_BYTES};
     use alloto_core::setup::{ErrorCode, Selection, Target};
     use std::ffi::OsString;
+    use std::io::{self, Read};
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
@@ -358,5 +406,145 @@ mod tests {
         assert_eq!(issue.message, super::WRITES_DISABLED);
         let json = serde_json::to_string(&report).expect("report serializes");
         assert!(!json.contains("not-a-client"));
+    }
+
+    /// A reader that fails the test if a disabled or unsupported request
+    /// reaches standard input.
+    struct NoRead;
+
+    impl Read for NoRead {
+        fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+            panic!("standard input must not be read");
+        }
+    }
+
+    /// A pipe that yields bytes and then closes mid-key.
+    struct PartialThenFail {
+        bytes: Vec<u8>,
+        sent: bool,
+    }
+
+    impl Read for PartialThenFail {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.sent {
+                return Err(io::Error::other("pipe closed"));
+            }
+            self.sent = true;
+            let count = buffer.len().min(self.bytes.len());
+            buffer[..count].copy_from_slice(&self.bytes[..count]);
+            Ok(count)
+        }
+    }
+
+    fn configure_request(client: &str, wsl: Option<&str>) -> ConfigureRequest {
+        ConfigureRequest {
+            client: client.to_owned(),
+            wsl: wsl.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_key_with_one_line_ending_is_accepted() {
+        for ending in ["\n", "\r\n"] {
+            let mut input = io::Cursor::new(format!("sk-test{ending}").into_bytes());
+            let key = read_key_from(&mut input).expect("a piped key is accepted");
+            assert_eq!(format!("{key:?}"), "ApiKey(<redacted>)");
+        }
+    }
+
+    #[test]
+    fn the_longest_key_plus_a_line_ending_fits_the_bound() {
+        let payload = format!("{}{}", "a".repeat(MAX_KEY_BYTES), "\r\n");
+        let mut input = io::Cursor::new(payload.into_bytes());
+        assert!(read_key_from(&mut input).is_ok());
+    }
+
+    #[test]
+    fn input_over_the_allowance_is_rejected_not_truncated() {
+        let payload = "a".repeat(MAX_KEY_BYTES + 3);
+        let mut input = io::Cursor::new(payload.into_bytes());
+        let error = read_key_from(&mut input).expect_err("over-long input is rejected");
+        assert_eq!(error.code, ErrorCode::InvalidKey);
+        let canonical = ApiKey::parse("a".repeat(MAX_KEY_BYTES + 1)).expect_err("core rejects");
+        assert_eq!(error.message, canonical.message);
+    }
+
+    #[test]
+    fn a_failed_read_after_partial_input_does_not_echo_it() {
+        let mut input = PartialThenFail {
+            bytes: b"sk-partial-secret".to_vec(),
+            sent: false,
+        };
+        let error = read_key_from(&mut input).expect_err("a failed read is reported");
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!error.message.contains("sk-partial"));
+        assert!(!format!("{error:?}").contains("sk-partial"));
+    }
+
+    #[test]
+    fn non_utf8_input_is_rejected_without_echo() {
+        let mut input = io::Cursor::new(vec![b's', b'k', b'-', 0xff, 0xfe]);
+        let error = read_key_from(&mut input).expect_err("invalid text is rejected");
+        assert_eq!(error.code, ErrorCode::InvalidKey);
+        assert_eq!(error.message, "The API key is not valid text.");
+        assert!(!format!("{error:?}").contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn wsl_is_rejected_before_standard_input_is_read() {
+        let error = prepare_configure(&configure_request("codex", Some("Ubuntu")), &mut NoRead)
+            .expect_err("WSL has no native fallback");
+        assert_eq!(error.code, ErrorCode::UnsupportedReplace);
+        assert_eq!(
+            error.message,
+            "WSL setup is not supported yet; the native target was not changed."
+        );
+    }
+
+    #[test]
+    fn a_registered_but_unimplemented_client_is_rejected_before_standard_input_is_read() {
+        let error = prepare_configure(&configure_request("cursor", None), &mut NoRead)
+            .expect_err("no adapter");
+        assert_eq!(error.code, ErrorCode::InvalidConfig);
+        assert_eq!(error.message, "This client is not supported yet.");
+    }
+
+    #[test]
+    fn a_supported_native_request_reads_the_bounded_key() {
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+        let (target, _key) = prepare_configure(&configure_request("claude-code", None), &mut input)
+            .expect("supported native request");
+        assert_eq!(
+            target,
+            Target::native("claude-code").expect("registered client")
+        );
+    }
+
+    #[test]
+    fn undo_checks_the_pure_policy_before_the_core_gate() {
+        let report = undo(&UndoRequest::Client {
+            client: "codex".to_owned(),
+            wsl: Some("Ubuntu".to_owned()),
+        });
+        assert_eq!(report.command, "undo");
+        assert!(report.results.is_empty());
+        assert_eq!(
+            report
+                .error
+                .as_ref()
+                .expect("policy issue is reported")
+                .code,
+            ErrorCode::UnsupportedReplace
+        );
+    }
+
+    #[test]
+    fn undo_all_has_no_user_named_target_to_check() {
+        assert!(check_selection(&Selection::All).is_ok());
+        let unimplemented = check_selection(&Selection::Targets(vec![
+            Target::native("cursor").expect("registered client"),
+        ]))
+        .expect_err("no adapter");
+        assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
     }
 }

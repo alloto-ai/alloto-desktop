@@ -22,7 +22,7 @@ mod store;
 mod text;
 mod types;
 
-pub use execute::{configure, fetch_models, status, undo};
+pub use execute::{configure, fetch_models, status, supported, undo};
 pub use paths::Platform;
 pub use types::{
     ApiKey, Catalog, ClientId, ErrorCode, Issue, Model, NextAction, Report, Row, RowState,
