@@ -63,11 +63,17 @@ fn default_message(code: ErrorCode) -> String {
 
 /// An API key supplied by the GUI or CLI.
 ///
-/// Parsing rejects empty values, values longer than 512 bytes, and anything
-/// that is not printable ASCII, so a key can never inject a header or be
-/// mangled by transport encoding. The value is cleared when dropped.
+/// Parsing rejects empty values, values longer than [`MAX_KEY_BYTES`], and
+/// anything that is not printable ASCII, so a key can never inject a header or
+/// be mangled by transport encoding. The value is cleared when dropped.
 #[derive(Clone)]
 pub struct ApiKey(Zeroizing<String>);
+
+/// The longest accepted API key, in bytes, before trimming.
+///
+/// Front ends that read a key from standard input bound their buffer with this
+/// same limit so an over-long input is rejected instead of truncated.
+pub const MAX_KEY_BYTES: usize = 512;
 
 impl ApiKey {
     pub fn parse(raw: impl Into<String>) -> Result<Self, Issue> {
@@ -77,7 +83,7 @@ impl ApiKey {
             if value.is_empty() {
                 return Err(Issue::new(ErrorCode::InvalidKey, "The API key is empty."));
             }
-            if value.len() > 512 {
+            if value.len() > MAX_KEY_BYTES {
                 return Err(Issue::new(
                     ErrorCode::InvalidKey,
                     "The API key is too long.",
@@ -335,7 +341,9 @@ mod tests {
             assert_eq!(error.code, ErrorCode::InvalidKey, "accepted {bad:?}");
             assert!(!error.message.contains(bad), "echoed the key");
         }
-        let long = "a".repeat(513);
+        let longest = "a".repeat(MAX_KEY_BYTES);
+        assert!(ApiKey::parse(longest).is_ok());
+        let long = "a".repeat(MAX_KEY_BYTES + 1);
         assert_eq!(ApiKey::parse(long).unwrap_err().code, ErrorCode::InvalidKey);
     }
 

@@ -78,23 +78,27 @@ impl ModelValidator {
         };
 
         let catalog = catalog?;
+        // Keep the transport's actual catalog, which is bound to this key, for
+        // the no-write configuration handoff. The presentation list below is
+        // display-only and is never rebuilt into a catalog later.
+        let models = catalog
+            .models()
+            .iter()
+            .map(|model| Model {
+                id: model.id.clone(),
+                display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
+            })
+            .collect();
+        let endpoint = Some(ValidatedEndpoint {
+            base_url: catalog.endpoint().v1(),
+            network: NetworkState::Online,
+        });
         Ok(KeyValidation {
-            catalog: Catalog {
-                models: catalog
-                    .models()
-                    .iter()
-                    .map(|model| Model {
-                        id: model.id.clone(),
-                        display_name: model.name.clone().unwrap_or_else(|| model.id.clone()),
-                    })
-                    .collect(),
-            },
+            catalog: Catalog { models },
+            shared_catalog: Some(catalog),
             // The successful request is the only source of the service address
             // and online proof. Neither comes from a status report or a cache.
-            endpoint: Some(ValidatedEndpoint {
-                base_url: catalog.endpoint().v1(),
-                network: NetworkState::Online,
-            }),
+            endpoint,
         })
     }
 }

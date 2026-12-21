@@ -2,9 +2,12 @@
 //!
 //! The default mode opens one real GPUI window and stays until it is closed.
 //! `status` prints a read-only JSON install report and exits without opening a
-//! window. `--probe-ready-file` and `--probe-hold-seconds` let a hosted CI job
-//! capture the desktop while the app runs. The marker file only gates when to
-//! capture. The probe window also paints a product-owned three-color marker
+//! window. `configure` and `undo` parse a setup request and report that setup
+//! writes are unavailable in this build; they never read standard input, a
+//! real configuration file, or the network. `--probe-ready-file` and
+//! `--probe-hold-seconds` let a hosted CI job capture the desktop while the
+//! app runs. The marker file only gates when to capture. The probe window
+//! also paints a product-owned three-color marker
 //! row; the CI screenshot validator requires that row in the PNG, so a blank
 //! image or an unrelated desktop image fails instead of passing silently. The
 //! probe never touches any client or user configuration.
@@ -26,6 +29,8 @@ use gpui::{
 };
 use gpui_platform::application;
 
+mod cli;
+mod setup_cli;
 mod status_cli;
 
 const WINDOW_TITLE: &str = "Alloto Desktop";
@@ -171,12 +176,22 @@ fn print_help() {
          \x20      alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
          \n\
          status                   Print one read-only JSON install report and exit; no window.\n\
+         configure, undo          Parse a setup request and report that setup writes are unavailable; no window.\n\
          --probe-ready-file PATH  Write a marker after the frame callback (gates the screenshot; the captured PNG is still validated).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help.\n\
          \n\
          WSL2 inventory is unsupported_or_unverified in this install-only build."
     );
+}
+
+/// Setup commands own a JSON contract even while writes are unavailable, so
+/// they are routed before the window and the probe parser.
+fn is_setup_command(arguments: &[OsString]) -> bool {
+    arguments.first().is_some_and(|argument| {
+        argument.as_os_str() == OsStr::new("configure")
+            || argument.as_os_str() == OsStr::new("undo")
+    })
 }
 
 /// Keeps CI from hanging if the window or screenshot step fails.
@@ -262,6 +277,10 @@ fn main() {
         .is_some_and(|argument| argument.as_os_str() == OsStr::new("status"))
     {
         std::process::exit(status_cli::run(&arguments[1..]));
+    }
+
+    if is_setup_command(&arguments) {
+        std::process::exit(setup_cli::run(&arguments));
     }
 
     let invocation = match parse_invocation(&arguments) {
@@ -385,6 +404,18 @@ mod tests {
         assert!(session.state.results.is_none());
         session.undo_all();
         assert!(session.state.results.is_none());
+    }
+
+    #[test]
+    fn setup_commands_route_before_the_probe_parser() {
+        assert!(is_setup_command(&[OsString::from("configure")]));
+        assert!(is_setup_command(&[OsString::from("undo")]));
+        assert!(!is_setup_command(&[]));
+        assert!(!is_setup_command(&[OsString::from("status")]));
+        assert!(!is_setup_command(&[
+            OsString::from("--probe-ready-file"),
+            OsString::from("marker.txt"),
+        ]));
     }
 
     #[test]

@@ -1,0 +1,7 @@
+# user comment
+model = "gpt-5"
+approval_policy = "on-request"
+
+[model_providers.keep]
+name = "Keep"
+base_url = "https://keep.example/v1"

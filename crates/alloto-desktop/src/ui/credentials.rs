@@ -741,6 +741,19 @@ impl KeyEntry {
         }
     }
 
+    /// The key an explicit Test would use: the private unsaved draft when
+    /// present, otherwise the active key. Returns a transient copy for one call
+    /// and never stores it in the session or any cloneable state.
+    pub(crate) fn test_candidate(&self) -> Option<UiApiKey> {
+        if self.has_draft() {
+            Some(UiApiKey::new(self.draft.candidate()))
+        } else {
+            self.active
+                .as_ref()
+                .map(|key| UiApiKey::new(key.expose().to_owned()))
+        }
+    }
+
     /// Start exactly one explicit Test check. A private draft is validated
     /// first and is not moved, saved, or used to change the active key. When
     /// there is no draft, the explicitly loaded/active key is checked. A
@@ -753,11 +766,7 @@ impl KeyEntry {
         if self.validation_in_flight || self.sync_in_flight || self.in_flight.is_some() {
             return None;
         }
-        let key = if self.has_draft() {
-            UiApiKey::new(self.draft.candidate())
-        } else {
-            UiApiKey::new(self.active.as_ref()?.expose().to_owned())
-        };
+        let key = self.test_candidate()?;
         // Until this newer check succeeds, the draft must not unlock Save.
         self.validated_revision = None;
         self.validation_request = self.validation_request.wrapping_add(1);
@@ -1088,6 +1097,7 @@ mod tests {
                         display_name: "Test Model".to_owned(),
                     }],
                 },
+                shared_catalog: None,
                 endpoint: None,
             })
         }

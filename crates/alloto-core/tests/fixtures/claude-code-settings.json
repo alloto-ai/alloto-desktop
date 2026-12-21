@@ -1,0 +1,10 @@
+{
+  // Kept from the user's existing settings.
+  "env": {
+    "KEEP_ME": "1",
+    "ANTHROPIC_MODEL": "old-model"
+  },
+  "permissions": {
+    "allow": ["Bash(git status)"]
+  }
+}

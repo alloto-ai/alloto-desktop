@@ -1,0 +1,2315 @@
+//! Transactional execution, status, configure and undo.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use super::adapters::{self, Plan, Wire};
+use super::fsops::{self, StagedWrite};
+use super::paths::{self, Platform, TargetContext, ensure_safe_path, state_root};
+use super::store::{
+    FileRecord, ManagedFormat, OpaqueRecord, Record, Store, new_mutation_id, now_nanos,
+};
+use super::types::{
+    ApiKey, Catalog, ClientId, ErrorCode, Issue, NextAction, Report, Row, RowState, Scope,
+    Selection, SetupMode, Target,
+};
+
+// Do not expose the draft transaction paths until retention and recovery are proven.
+const SETUP_WRITES_AVAILABLE: bool = false;
+const _: () = assert!(!SETUP_WRITES_AVAILABLE);
+
+fn writes_disabled(command: &str) -> Report {
+    Report::failed(
+        command,
+        Issue::new(
+            ErrorCode::PermissionDenied,
+            "Setup writes are disabled in this build; no configuration was read or changed.",
+        ),
+    )
+}
+
+/// Pure support policy for one target: a native scope and a client that has an
+/// adapter in this batch. It applies the same rules as the executor with the
+/// same structured errors, and it reads no file, environment variable,
+/// standard input, or network. Front ends call it before acquiring a secret or
+/// touching a home directory; the executor reuses it for each target.
+pub fn supported(target: &Target) -> Result<(), Issue> {
+    support_parts(&target.client, &target.scope)
+}
+
+fn support_parts(client: &ClientId, scope: &Scope) -> Result<(), Issue> {
+    if matches!(scope, Scope::Wsl { .. }) {
+        return Err(paths::unsupported_wsl());
+    }
+    if !adapters::implemented(client) {
+        return Err(Issue::new(
+            ErrorCode::InvalidConfig,
+            "This client is not supported yet.",
+        ));
+    }
+    Ok(())
+}
+
+/// Read-only state for the two clients this batch can configure.
+pub fn status() -> Report {
+    let platform = Platform::current();
+    let native = match paths::native_home_public() {
+        Ok(home) => home,
+        Err(issue) => return Report::failed("status", issue),
+    };
+    let state = state_root(&native, platform);
+    let store = Store::new(&state);
+    let mut rows = Vec::new();
+    for id in adapters::IMPLEMENTED {
+        let client = ClientId::parse(id).expect("registry id");
+        let scope = Scope::Native;
+        let target = Target::new(client.clone(), scope.clone());
+        let context = match TargetContext::resolve_with(&target, &native, state.clone(), platform) {
+            Ok(context) => context,
+            Err(issue) => {
+                rows.push(Row::new(&client, &scope, RowState::Error).with_error(issue));
+                continue;
+            }
+        };
+        rows.push(status_row(&context, &store));
+    }
+    Report::with_results("status", rows)
+}
+
+fn status_row(context: &TargetContext, store: &Store) -> Row {
+    let mode = adapters::mode(&context.client);
+    let record = match store.load_record(&context.key()) {
+        Ok(record) => record,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
+    if let Some(record) = record {
+        return match record_state(context, store, &record) {
+            RecordState::Matches => {
+                let mut row =
+                    Row::new(&context.client, &context.scope, RowState::Configured).with_undo(true);
+                if mode == SetupMode::RestartRequired {
+                    row = row.with_action(NextAction::Restart);
+                }
+                row
+            }
+            RecordState::Conflict => {
+                Row::new(&context.client, &context.scope, RowState::Conflict).with_undo(true)
+            }
+            RecordState::Recovery => {
+                let mut row = Row::new(&context.client, &context.scope, RowState::RecoveryRequired);
+                row.error = Some(Issue::code(ErrorCode::RecoveryRequired));
+                row
+            }
+        };
+    }
+
+    if mode == SetupMode::ManualSteps {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(Issue::new(
+            ErrorCode::InvalidConfig,
+            "This client is not supported yet.",
+        ));
+    }
+
+    if !adapters::installed(context) {
+        return Row::new(&context.client, &context.scope, RowState::NotInstalled);
+    }
+    if adapters::detect_configured(context) {
+        return Row::new(&context.client, &context.scope, RowState::Configured);
+    }
+    Row::new(&context.client, &context.scope, RowState::NotConfigured)
+}
+
+enum RecordState {
+    Matches,
+    Conflict,
+    Recovery,
+}
+
+fn record_state(context: &TargetContext, store: &Store, record: &Record) -> RecordState {
+    if !record.is_applied() || store.validate_record(context, record).is_err() {
+        return RecordState::Recovery;
+    }
+    let credential = adapters::credential_path(context);
+    for file in &record.files {
+        if file.existed && !file.backup_path().is_some_and(|backup| backup.exists()) {
+            return RecordState::Recovery;
+        }
+        if credential.as_deref() == Some(Path::new(&file.path)) {
+            let Some(identity) = file.after_identity() else {
+                return RecordState::Recovery;
+            };
+            match fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity) {
+                Ok(true) => {}
+                Ok(false) => return RecordState::Conflict,
+                Err(_) => return RecordState::Recovery,
+            }
+            continue;
+        }
+        if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
+            match fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash) {
+                Ok(true) => {}
+                Ok(false) => return RecordState::Conflict,
+                Err(_) => return RecordState::Recovery,
+            }
+            continue;
+        }
+        return RecordState::Recovery;
+    }
+    for opaque in &record.opaque {
+        let Some(identity) = opaque.identity() else {
+            return RecordState::Recovery;
+        };
+        if !matches!(
+            fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity,),
+            Ok(true)
+        ) {
+            return RecordState::Recovery;
+        }
+    }
+    RecordState::Matches
+}
+
+pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
+    // The shared read-only transport owns the only runtime HTTP client. Its
+    // errors are already fixed and redacted; the setup report widens the code
+    // set without ever re-rendering the key, endpoint, or response bytes.
+    crate::models::fetch_models(key).map_err(Issue::from_models)
+}
+
+pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("configure");
+    }
+    configure_internal(key, catalog, targets)
+}
+
+/// Internal route used by unit and hosted tests. The public entry point above
+/// stays disabled in every build; this function is not exported.
+pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+    if !catalog.belongs_to(key) {
+        return Report::failed(
+            "configure",
+            Issue::new(
+                ErrorCode::InvalidKey,
+                "This model list was fetched with a different key.",
+            ),
+        );
+    }
+    if catalog.is_empty() {
+        return Report::failed("configure", Issue::code(ErrorCode::NoModels));
+    }
+    if targets.is_empty() {
+        return Report::failed(
+            "configure",
+            Issue::new(ErrorCode::InvalidConfig, "No client was selected."),
+        );
+    }
+
+    let mut rows = Vec::new();
+    for target in targets {
+        rows.push(configure_one(key, catalog, target));
+    }
+    Report::with_results("configure", rows)
+}
+
+fn configure_one(key: &ApiKey, catalog: &Catalog, target: &Target) -> Row {
+    let context = match TargetContext::resolve(target) {
+        Ok(context) => context,
+        Err(issue) => {
+            return Row::new(&target.client, &target.scope, RowState::Error).with_error(issue);
+        }
+    };
+    configure_one_at(key, catalog, &context)
+}
+
+fn configure_one_at(key: &ApiKey, catalog: &Catalog, context: &TargetContext) -> Row {
+    if let Err(issue) = support_parts(&context.client, &context.scope) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    let store = Store::for_context(context);
+    let mut lock = match super::lock::SetupLock::acquire(
+        &context.state_root,
+        adapters::potential_paths(context),
+    ) {
+        Ok(lock) => lock,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
+    if let Err(issue) = store.recover_target(context) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    let existing = match store.load_record(&context.key()) {
+        Ok(record) => record,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
+    if let Some(record) = &existing
+        && let Err(issue) = lock.add_paths(record_paths(record))
+    {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    if let Some(record) = &existing {
+        match record_state(context, &store, record) {
+            RecordState::Matches => {}
+            RecordState::Conflict => {
+                let mut row = Row::new(&context.client, &context.scope, RowState::Conflict);
+                row.error = Some(Issue::new(
+                    ErrorCode::Conflict,
+                    "A file changed after Alloto wrote it; nothing was changed.",
+                ));
+                return row;
+            }
+            RecordState::Recovery => {
+                let mut row = Row::new(&context.client, &context.scope, RowState::RecoveryRequired);
+                row.error = Some(Issue::code(ErrorCode::RecoveryRequired));
+                return row;
+            }
+        }
+    }
+
+    let wire = Wire {
+        key,
+        endpoint: catalog.endpoint(),
+        models: catalog.models(),
+    };
+    let plan = match adapters::plan(context, &wire) {
+        Ok(plan) => plan,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
+    // Reconfigure is one journaled transaction: the previous baseline is
+    // carried forward, never undone in a separate step.
+    match execute_plan_locked(context, &store, plan, existing.as_ref(), &mut lock) {
+        Ok(_) => {
+            let action = adapters::default_action(&context.client);
+            configured_row(context, action, true)
+        }
+        Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
+    }
+}
+
+#[cfg(test)]
+fn execute_plan(context: &TargetContext, plan: Plan) -> Result<Record, Issue> {
+    let store = Store::for_context(context);
+    let mut lock =
+        super::lock::SetupLock::acquire(&context.state_root, adapters::potential_paths(context))?;
+    store.recover_target(context)?;
+    let existing = store
+        .load_record(&context.key())?
+        .filter(Record::is_applied);
+    execute_plan_locked(context, &store, plan, existing.as_ref(), &mut lock)
+}
+
+fn configured_row(context: &TargetContext, action: Option<NextAction>, can_undo: bool) -> Row {
+    let mut row =
+        Row::new(&context.client, &context.scope, RowState::Configured).with_undo(can_undo);
+    if let Some(action) = action {
+        row = row.with_action(action);
+    }
+    row
+}
+
+fn execute_plan_locked(
+    context: &TargetContext,
+    store: &Store,
+    plan: Plan,
+    existing: Option<&Record>,
+    lock: &mut super::lock::SetupLock,
+) -> Result<Record, Issue> {
+    if plan.writes.is_empty() && plan.opaque_moves.is_empty() {
+        return Err(Issue::new(
+            ErrorCode::InvalidConfig,
+            "The adapter produced no changes.",
+        ));
+    }
+    let mut seen = HashSet::new();
+    for write in &plan.writes {
+        ensure_safe_path(&context.allowed_roots(), &write.path)?;
+        // An existing file will be displaced and retained. Validate that
+        // before any baseline, stage or journal entry is created.
+        if write.expected.is_some() {
+            fsops::ensure_retention_eligible(&write.path)?;
+        }
+        if !seen.insert(write.path.clone()) {
+            return Err(Issue::new(
+                ErrorCode::InvalidConfig,
+                "The adapter planned the same file twice.",
+            )
+            .at_path(write.path.display().to_string()));
+        }
+        let managed_ok = if write.opaque {
+            write.format == ManagedFormat::None && write.managed.is_empty()
+        } else {
+            match write.format {
+                ManagedFormat::None => write.managed.is_empty(),
+                _ => {
+                    let mut managed_paths = HashSet::new();
+                    !write.managed.is_empty()
+                        && write
+                            .managed
+                            .iter()
+                            .all(|field| managed_paths.insert(&field.path))
+                }
+            }
+        };
+        if !managed_ok {
+            return Err(Issue::new(
+                ErrorCode::InvalidConfig,
+                "The adapter produced inconsistent managed-field data.",
+            )
+            .at_path(write.path.display().to_string()));
+        }
+    }
+    for path in &plan.opaque_moves {
+        ensure_safe_path(&context.allowed_roots(), path)?;
+        // This file will be moved aside before its replacement is committed.
+        // Validate retention before any secret-bearing stage is created.
+        if path.exists() {
+            fsops::ensure_retention_eligible(path)?;
+        }
+    }
+    let mut lock_paths: Vec<PathBuf> = plan.paths();
+    if let Some(record) = existing {
+        lock_paths.extend(record.files.iter().map(FileRecord::path));
+        lock_paths.extend(record.opaque.iter().map(OpaqueRecord::path));
+    }
+    lock.add_paths(lock_paths)?;
+
+    let mutation_id = new_mutation_id();
+    let mut files = Vec::new();
+    let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(plan.writes.len());
+    let opaque_sources: HashSet<PathBuf> = plan.opaque_moves.iter().cloned().collect();
+
+    for (index, write) in plan.writes.iter().enumerate() {
+        let existing_file =
+            existing.and_then(|record| record.files.iter().find(|file| file.path() == write.path));
+        let (baseline_existed, baseline_backup, baseline_hash, baseline_identity);
+        let (rollback_existed, rollback_backup, rollback_hash, rollback_identity);
+        if write.opaque {
+            let previous = existing_file
+                .map(|file| {
+                    let Some(previous) = file.after_identity() else {
+                        return Err(Issue::new(
+                            ErrorCode::RecoveryRequired,
+                            "The previous credential record has no identity.",
+                        )
+                        .at_path(write.path.display().to_string()));
+                    };
+                    if !fsops::verify_pinned_opaque_file(&write.path, &file.parents, previous)? {
+                        return Err(Issue::new(
+                            ErrorCode::Conflict,
+                            "The credential file changed after Alloto wrote it.",
+                        )
+                        .at_path(write.path.display().to_string()));
+                    }
+                    Ok(previous)
+                })
+                .transpose()?;
+            if previous.is_none() && write.path.exists() && !opaque_sources.contains(&write.path) {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "An unexpected credential file already exists.",
+                )
+                .at_path(write.path.display().to_string()));
+            }
+            // Whichever credential occupies this path will be retained beside
+            // it. Validate that before creating the replacement's secret
+            // stage; the conflict and identity checks above run first.
+            if write.path.exists() {
+                fsops::ensure_retention_eligible(&write.path)?;
+            }
+            baseline_existed = existing_file.is_some_and(|file| file.existed);
+            baseline_backup = existing_file.and_then(|file| file.backup.clone());
+            baseline_hash = existing_file.and_then(|file| file.before_hash.clone());
+            baseline_identity = existing_file
+                .and_then(FileRecord::backup_identity_value)
+                .map(|identity| identity.to_json());
+            if let Some(previous) = previous {
+                rollback_existed = true;
+                rollback_backup = Some(
+                    store
+                        .opaque_rollback_path(&write.path, &mutation_id, index)
+                        .display()
+                        .to_string(),
+                );
+                rollback_hash = None;
+                rollback_identity = Some(previous.to_json());
+            } else {
+                rollback_existed = false;
+                rollback_backup = None;
+                rollback_hash = None;
+                rollback_identity = None;
+            }
+        } else {
+            if let Some(file) = existing_file
+                && let Some(after) = file.after()
+                && write.input.as_deref().map(fsops::hash_bytes) != Some(after)
+            {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "A file changed after Alloto wrote it; nothing was changed.",
+                )
+                .at_path(write.path.display().to_string()));
+            }
+            if let Some(expected) = write.expected_identity
+                && !fsops::object_identity_matches(&write.path, expected)?
+            {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "The file object changed after Alloto read it; nothing was changed.",
+                )
+                .at_path(write.path.display().to_string()));
+            }
+            if write.expected.is_some() && write.expected_identity.is_none() {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The adapter did not capture the source object identity.",
+                )
+                .at_path(write.path.display().to_string()));
+            }
+            if let Some(file) = existing_file {
+                baseline_existed = file.existed;
+                baseline_backup = file.backup.clone();
+                baseline_hash = file.before_hash.clone();
+                baseline_identity = file
+                    .backup_identity_value()
+                    .map(|identity| identity.to_json());
+            } else if let Some(input) = &write.input {
+                let backup = store.write_baseline(&context.key(), &mutation_id, index, input)?;
+                baseline_existed = true;
+                baseline_backup = Some(backup.display().to_string());
+                baseline_hash = Some(fsops::hash_bytes(input).hex());
+                baseline_identity = Some(fsops::object_identity(&backup)?.to_json());
+            } else {
+                baseline_existed = false;
+                baseline_backup = None;
+                baseline_hash = None;
+                baseline_identity = None;
+            }
+            if let Some(input) = &write.input {
+                let backup = store.write_rollback(&context.key(), &mutation_id, index, input)?;
+                rollback_existed = true;
+                rollback_backup = Some(backup.display().to_string());
+                rollback_hash = Some(fsops::hash_bytes(input).hex());
+                rollback_identity = None;
+            } else {
+                rollback_existed = false;
+                rollback_backup = None;
+                rollback_hash = None;
+                rollback_identity = None;
+            }
+        }
+        let staged_file = fsops::stage_empty(&write.path, write.private)?;
+        let parents = staged_file.parent_chain().to_vec();
+        let credential = write.opaque;
+        let source_absent = if write.opaque {
+            !write.path.exists()
+        } else {
+            write.expected.is_none()
+        };
+        let before_identity = if credential {
+            None
+        } else {
+            write.expected_identity.map(|identity| identity.to_json())
+        };
+        let (restore_stage_path, restore_stage_identity) = if !credential && rollback_existed {
+            let path = store.restore_stage_path(&write.path, &mutation_id, index);
+            let identity = fsops::reserve_empty(&path)?;
+            (Some(path.display().to_string()), Some(identity.to_json()))
+        } else {
+            (None, None)
+        };
+        let rollback_backup_identity = if write.opaque {
+            // The opaque rollback sibling is a destination name, not a file
+            // that exists yet. Its moved inode identity is `rollback_identity`.
+            None
+        } else {
+            rollback_backup
+                .as_deref()
+                .map(Path::new)
+                .map(fsops::object_identity)
+                .transpose()?
+                .map(|identity| identity.to_json())
+        };
+        files.push(FileRecord {
+            path: write.path.display().to_string(),
+            private: write.private,
+            existed: baseline_existed,
+            backup: baseline_backup,
+            before_hash: baseline_hash,
+            after_hash: if write.opaque {
+                None
+            } else {
+                Some(fsops::hash_bytes(&write.bytes).hex())
+            },
+            after_identity: None,
+            rollback_existed,
+            rollback_backup,
+            rollback_hash,
+            rollback_identity,
+            credential,
+            source_absent,
+            before_identity,
+            stage_path: Some(staged_file.temp.display().to_string()),
+            stage_identity: Some(staged_file.object.to_json()),
+            restore_stage_path,
+            restore_stage_identity,
+            parents,
+            backup_identity: baseline_identity,
+            rollback_backup_identity,
+            mode: if write.opaque {
+                None
+            } else {
+                file_mode(&write.path)
+            },
+            managed_format: write.format,
+            managed: write.managed.clone(),
+        });
+        staged.push(Some(staged_file));
+    }
+
+    let mut opaque = existing
+        .map(|record| record.opaque.clone())
+        .unwrap_or_default();
+    if opaque.is_empty() {
+        let existing_alloto_auth: HashSet<PathBuf> =
+            plan.writes
+                .iter()
+                .filter(|write| write.opaque)
+                .filter(|write| {
+                    existing.is_some_and(|record| {
+                        record.files.iter().any(|file| {
+                            file.path() == write.path && file.after_identity().is_some()
+                        })
+                    })
+                })
+                .map(|write| write.path.clone())
+                .collect();
+        for (index, path) in plan.opaque_moves.iter().enumerate() {
+            if !path.exists() || existing_alloto_auth.contains(path) {
+                continue;
+            }
+            let identity = fsops::identity(path)?;
+            let backup = store.opaque_backup_path(path, &mutation_id, index);
+            opaque.push(OpaqueRecord {
+                path: path.display().to_string(),
+                backup: backup.display().to_string(),
+                identity: identity.to_json(),
+                restored: false,
+                parents: fsops::capture_parent_chain(path)?,
+            });
+        }
+    } else {
+        for item in &opaque {
+            if item.identity().is_none() || !item.backup_path().exists() {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The original official credential backup is missing.",
+                )
+                .at_path(item.path.clone()));
+            }
+        }
+    }
+
+    let mut record = Record {
+        schema_version: 1,
+        target_key: context.key(),
+        client_id: context.client.as_str().to_owned(),
+        scope: context.scope.as_string(),
+        mutation_id: mutation_id.clone(),
+        undo_of: None,
+        operation: "configure".to_owned(),
+        status: "pending".to_owned(),
+        phase: "staged".to_owned(),
+        created_at: now_nanos(),
+        files,
+        opaque,
+    };
+    store.journal_begin(&record)?;
+
+    let fill_result = (|| -> Result<(), Issue> {
+        for (index, write) in plan.writes.iter().enumerate() {
+            let Some(staged_file) = staged[index].as_mut() else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            };
+            if write.opaque {
+                fsops::fill_staged_identity_only(staged_file, &write.bytes)?;
+                record.files[index].after_identity =
+                    Some(staged_file.written_identity()?.to_json());
+            } else {
+                fsops::fill_staged(staged_file, &write.bytes)?;
+            }
+        }
+        record.phase = "written".to_owned();
+        store.journal_begin(&record)?;
+        Ok(())
+    })();
+    if let Err(issue) = fill_result {
+        return match super::store::rollback_record(
+            &record,
+            adapters::credential_path(context).as_deref(),
+        ) {
+            Ok(()) => {
+                let _ = store.journal_abort(&mutation_id, &context.key());
+                Err(issue)
+            }
+            Err(recovery) => Err(recovery),
+        };
+    }
+
+    let existing_opaque: HashSet<PathBuf> = existing
+        .map(|record| record.opaque.iter().map(OpaqueRecord::path).collect())
+        .unwrap_or_default();
+    let result = commit_transaction(&record, &plan, &staged, &existing_opaque);
+    match result {
+        Ok(()) => {
+            let mut applied = record;
+            applied.status = "applied".to_owned();
+            applied.phase = "applied".to_owned();
+            store.save_record(&applied)?;
+            // A saved record is not treated as success until the final files
+            // and retained official auth are re-proved. Any failure here leaves
+            // the record applied and the journal pending; it is never rolled
+            // back over committed bytes.
+            super::store::verify_applied_record(
+                &applied,
+                adapters::credential_path(context).as_deref(),
+            )?;
+            for file in &applied.files {
+                if let (Some(path), Some(identity)) = (
+                    file.restore_stage_path_path(),
+                    file.restore_stage_identity_value(),
+                ) {
+                    let _ = fsops::remove_object_if_matches(&path, identity);
+                }
+            }
+            store.journal_commit(&mutation_id, &context.key())?;
+            Ok(applied)
+        }
+        Err(issue) => {
+            let credential = adapters::credential_path(context);
+            // Leave ambiguous moves and already committed client files pending.
+            if issue.code == ErrorCode::RecoveryRequired
+                || super::store::client_files_terminal(&record, credential.as_deref())?
+            {
+                return Err(issue);
+            }
+            let rollback = super::store::rollback_record(&record, credential.as_deref());
+            match rollback {
+                Ok(()) => {
+                    let _ = store.journal_abort(&mutation_id, &context.key());
+                    Err(issue)
+                }
+                Err(recovery) => Err(recovery),
+            }
+        }
+    }
+}
+
+fn commit_transaction(
+    record: &Record,
+    plan: &Plan,
+    staged: &[Option<fsops::StagedFile>],
+    existing_opaque: &HashSet<PathBuf>,
+) -> Result<(), Issue> {
+    // Move official auth aside first (first-time configure only). The recorded
+    // parent chain is opened once and used for the retention proof, rename,
+    // postcheck, move-back and fsync.
+    for item in &record.opaque {
+        if existing_opaque.contains(&item.path()) {
+            continue;
+        }
+        fsops::retain_opaque(
+            &item.path(),
+            &item.backup_path(),
+            item.identity()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?,
+            &item.parents,
+        )?;
+    }
+    for (index, write) in plan.writes.iter().enumerate() {
+        let file = &record.files[index];
+        fsops::verify_parent_chain(&file.parents)?;
+        if write.opaque {
+            if let Some(rollback_identity) = file.rollback_identity_value() {
+                let Some(rollback_path) = file.rollback_backup_path() else {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                };
+                fsops::retain_opaque(
+                    &write.path,
+                    &rollback_path,
+                    rollback_identity,
+                    &file.parents,
+                )?;
+            }
+            let staged_file = staged[index]
+                .as_ref()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+            fsops::commit_staged_identity_only(staged_file, &write.path)?;
+            let identity = file
+                .after_identity()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+            if !fsops::verify_pinned_opaque_file(&write.path, &file.parents, identity)? {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The staged credential did not keep its identity.",
+                )
+                .at_path(write.path.display().to_string()));
+            }
+        } else {
+            let staged_file = staged[index]
+                .as_ref()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+            if staged_file.parent_chain() != file.parents.as_slice() {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            }
+            fsops::write_atomic_prepared(
+                &StagedWrite {
+                    path: write.path.clone(),
+                    bytes: write.bytes.clone(),
+                    private: write.private,
+                    expected: write.expected,
+                    expected_identity: file.before_identity_value(),
+                    source_file: write.source.clone(),
+                },
+                staged_file,
+                &record.displaced_path(file),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn undo(selection: Selection) -> Report {
+    if !SETUP_WRITES_AVAILABLE {
+        return writes_disabled("undo");
+    }
+    undo_internal(selection)
+}
+
+/// Internal undo route. It is not reachable through the public CLI guard.
+pub(crate) fn undo_internal(selection: Selection) -> Report {
+    match selection {
+        Selection::All => {
+            let platform = Platform::current();
+            let native = match paths::native_home_public() {
+                Ok(home) => home,
+                Err(issue) => return Report::failed("undo", issue),
+            };
+            let state = state_root(&native, platform);
+            let store = Store::new(&state);
+            let mut lock = match super::lock::SetupLock::acquire(&state, Vec::new()) {
+                Ok(lock) => lock,
+                Err(issue) => return Report::failed("undo", issue),
+            };
+            let blocked = match store.recover_all(context_for_record) {
+                Ok(blocked) => blocked,
+                Err(issue) => return Report::failed("undo", issue),
+            };
+            let records = match store.list_records() {
+                Ok(records) => records,
+                Err(issue) => return Report::failed("undo", issue),
+            };
+            let mut rows = Vec::new();
+            let mut reported = std::collections::HashSet::new();
+            for record in records {
+                reported.insert(record.target_key.clone());
+                if let Some(issue) = blocked.get(&record.target_key) {
+                    rows.push(record_error_row(&record, issue.clone()));
+                    continue;
+                }
+                let context = match context_for_record(&record) {
+                    Ok(context) => context,
+                    Err(issue) => {
+                        rows.push(record_error_row(&record, issue));
+                        continue;
+                    }
+                };
+                if let Err(issue) = support_parts(&context.client, &context.scope) {
+                    rows.push(record_error_row(&record, issue));
+                    continue;
+                }
+                if let Err(issue) = lock.add_paths(record_paths(&record)) {
+                    rows.push(record_error_row(&record, issue));
+                    continue;
+                }
+                rows.push(undo_record_locked(&record, &context, &store));
+            }
+            // Recovery-only failures belong to a pending journal entry with no
+            // active target record. They must still be reported instead of
+            // making `undo --all` look clean because nothing was configured.
+            for (target_key, issue) in blocked {
+                if reported.contains(&target_key) {
+                    continue;
+                }
+                rows.push(recovery_only_row(&target_key, issue));
+            }
+            Report::with_results("undo", rows)
+        }
+        Selection::Targets(targets) => {
+            let mut rows = Vec::new();
+            for target in targets {
+                // Every failure from here is scoped to this target. Earlier
+                // rows already describe completed work and are never dropped
+                // because a later target is unsupported or unreadable.
+                let row = |issue: Issue| {
+                    Row::new(&target.client, &target.scope, RowState::Error).with_error(issue)
+                };
+                let context = match TargetContext::resolve(&target) {
+                    Ok(context) => context,
+                    Err(issue) => {
+                        rows.push(row(issue));
+                        continue;
+                    }
+                };
+                if let Err(issue) = support_parts(&context.client, &context.scope) {
+                    rows.push(row(issue));
+                    continue;
+                }
+                let store = Store::for_context(&context);
+                let mut lock =
+                    match super::lock::SetupLock::acquire(&context.state_root, Vec::new()) {
+                        Ok(lock) => lock,
+                        Err(issue) => {
+                            rows.push(row(issue));
+                            continue;
+                        }
+                    };
+                if let Err(issue) = store.recover_target(&context) {
+                    rows.push(row(issue));
+                    continue;
+                }
+                let record = match store.load_record(&context.key()) {
+                    Ok(record) => record,
+                    Err(issue) => {
+                        rows.push(row(issue));
+                        continue;
+                    }
+                };
+                let Some(record) = record else {
+                    rows.push(Row::new(
+                        &context.client,
+                        &context.scope,
+                        RowState::NotConfigured,
+                    ));
+                    continue;
+                };
+                if let Err(issue) = lock.add_paths(record_paths(&record)) {
+                    rows.push(
+                        Row::new(&context.client, &context.scope, RowState::Error)
+                            .with_error(issue),
+                    );
+                    continue;
+                }
+                rows.push(undo_record_locked(&record, &context, &store));
+            }
+            Report::with_results("undo", rows)
+        }
+    }
+}
+
+fn context_for_record(record: &Record) -> Result<TargetContext, Issue> {
+    let client = ClientId::parse(&record.client_id)?;
+    let scope = match record.scope.strip_prefix("wsl:") {
+        Some(distro) => Scope::Wsl {
+            distro: distro.to_owned(),
+        },
+        None => Scope::Native,
+    };
+    TargetContext::resolve(&Target::new(client, scope))
+}
+
+fn record_error_row(record: &Record, issue: Issue) -> Row {
+    let client = ClientId::parse(&record.client_id)
+        .unwrap_or_else(|_| ClientId::parse("claude-code").expect("registry id"));
+    let scope = match record.scope.strip_prefix("wsl:") {
+        Some(distro) => Scope::Wsl {
+            distro: distro.to_owned(),
+        },
+        None => Scope::Native,
+    };
+    Row::new(&client, &scope, RowState::Error).with_error(issue)
+}
+
+/// A row for a recovery-only journal failure whose target has no active record.
+/// The key is the `client@scope` form used by `TargetContext::key`.
+fn recovery_only_row(target_key: &str, issue: Issue) -> Row {
+    let (client_id, scope) = target_key.split_once('@').unwrap_or((target_key, "native"));
+    let client = ClientId::parse(client_id)
+        .unwrap_or_else(|_| ClientId::parse("claude-code").expect("registry id"));
+    let scope = match scope.strip_prefix("wsl:") {
+        Some(distro) => Scope::Wsl {
+            distro: distro.to_owned(),
+        },
+        None => Scope::Native,
+    };
+    Row::new(&client, &scope, RowState::Error).with_error(issue)
+}
+
+fn record_paths(record: &Record) -> Vec<PathBuf> {
+    record
+        .files
+        .iter()
+        .map(FileRecord::path)
+        .chain(record.opaque.iter().map(OpaqueRecord::path))
+        .collect()
+}
+
+#[cfg(test)]
+fn undo_one_with_context(record: &Record, context: &TargetContext) -> Row {
+    let store = Store::for_context(context);
+    let _lock = match super::lock::SetupLock::acquire(&context.state_root, record_paths(record)) {
+        Ok(lock) => lock,
+        Err(issue) => {
+            return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+        }
+    };
+    if let Err(issue) = store.recover_target(context) {
+        return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
+    }
+    undo_record_locked(record, context, &store)
+}
+
+fn undo_record_locked(record: &Record, context: &TargetContext, store: &Store) -> Row {
+    match undo_record_inner(record, context, store) {
+        Ok(row) => row,
+        Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
+    }
+}
+
+/// What undo writes for one file. `Bytes` is the exact baseline or a
+/// field-level merge of it with the user's later edits.
+#[derive(Debug, PartialEq, Eq)]
+enum Restore {
+    Opaque,
+    Bytes(Vec<u8>),
+    Absent,
+}
+
+/// Field-level three-way decision for one file: original baseline, applied
+/// hash Alloto recorded, and the current bytes. Untouched applied bytes (or
+/// bytes already restored to the baseline) are handled whole-file; anything
+/// else must prove every managed field is still Alloto's before the adapter
+/// merges the baseline back in.
+fn decide_restore(
+    applied: Option<fsops::ContentHash>,
+    before: Option<fsops::ContentHash>,
+    current: fsops::ContentHash,
+    current_bytes: &[u8],
+    baseline: Option<&[u8]>,
+    format: ManagedFormat,
+    managed: &[super::store::ManagedField],
+) -> Result<Restore, Issue> {
+    if Some(current) == applied || Some(current) == before {
+        return Ok(match baseline {
+            Some(bytes) => Restore::Bytes(bytes.to_vec()),
+            None => Restore::Absent,
+        });
+    }
+    super::adapters::restore_managed(format, current_bytes, baseline, managed).map(Restore::Bytes)
+}
+
+fn undo_record_inner(
+    record: &Record,
+    context: &TargetContext,
+    store: &Store,
+) -> Result<Row, Issue> {
+    let client = context.client.clone();
+    let scope = context.scope.clone();
+    store.validate_record(context, record)?;
+    if !record.is_applied() {
+        return Err(Issue::code(ErrorCode::RecoveryRequired));
+    }
+    let conflict_row = |issue: Option<Issue>| {
+        let mut row = Row::new(&client, &scope, RowState::Conflict).with_undo(true);
+        row.error = Some(issue.unwrap_or_else(|| {
+            Issue::new(
+                ErrorCode::Conflict,
+                "A file changed after Alloto wrote it; nothing was changed.",
+            )
+        }));
+        row
+    };
+    for opaque in &record.opaque {
+        let Some(identity) = opaque.identity() else {
+            return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
+        };
+        if !fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity)? {
+            return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
+        }
+    }
+    let mutation_id = new_mutation_id();
+    let mut files = Vec::new();
+    let mut restores = Vec::with_capacity(record.files.len());
+    let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
+    let credential = adapters::credential_path(context);
+    for file in &record.files {
+        if credential.as_deref() == Some(Path::new(&file.path)) {
+            let identity = file
+                .after_identity()
+                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
+            if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
+                return Ok(conflict_row(None));
+            }
+            files.push(FileRecord {
+                path: file.path.clone(),
+                private: file.private,
+                existed: file.existed,
+                backup: file.backup.clone(),
+                before_hash: file.before_hash.clone(),
+                after_hash: file.before_hash.clone(),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(
+                    store
+                        .opaque_rollback_path(&file.path(), &mutation_id, files.len())
+                        .display()
+                        .to_string(),
+                ),
+                rollback_hash: None,
+                rollback_identity: Some(identity.to_json()),
+                credential: file.credential,
+                source_absent: false,
+                before_identity: None,
+                stage_path: None,
+                stage_identity: None,
+                restore_stage_path: None,
+                restore_stage_identity: None,
+                parents: fsops::capture_parent_chain(&file.path())?,
+                backup_identity: file.backup_identity.clone(),
+                rollback_backup_identity: None,
+                mode: file.mode,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            });
+            restores.push(Restore::Opaque);
+            staged.push(None);
+            continue;
+        }
+        let Some((current, current_object)) = fsops::read_optional_with_identity(&file.path())?
+        else {
+            return Ok(conflict_row(None));
+        };
+        let current_hash = fsops::hash_bytes(&current);
+        if Some(current_hash) == file.after() && Some(current_object) != file.stage_identity_value()
+        {
+            return Ok(conflict_row(Some(
+                Issue::new(
+                    ErrorCode::Conflict,
+                    "The file bytes match but its identity changed; nothing was changed.",
+                )
+                .at_path(file.path.clone()),
+            )));
+        }
+        let baseline = if let Some(backup) = file.backup_path() {
+            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            };
+            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            }
+            Some(original)
+        } else {
+            None
+        };
+        // Three-way: original (baseline) / applied (recorded hash) / current.
+        // An untouched applied file is restored byte-exactly. A file the user
+        // later edited keeps every unrelated edit and only loses the fields
+        // Alloto wrote; a changed or missing managed field stops this target.
+        let restored = match decide_restore(
+            file.after(),
+            file.before(),
+            current_hash,
+            &current,
+            baseline.as_deref(),
+            file.managed_format,
+            &file.managed,
+        ) {
+            Ok(restored) => restored,
+            Err(issue) if issue.code == ErrorCode::Conflict => {
+                let issue = if issue.path.is_none() {
+                    issue.at_path(file.path.clone())
+                } else {
+                    issue
+                };
+                return Ok(conflict_row(Some(issue)));
+            }
+            Err(issue) => {
+                return Err(if issue.path.is_none() {
+                    issue.at_path(file.path.clone())
+                } else {
+                    issue
+                });
+            }
+        };
+        let rollback = store.write_rollback(&context.key(), &mutation_id, files.len(), &current)?;
+        let mut staged_file = if matches!(restored, Restore::Bytes(_)) {
+            Some(fsops::stage_empty(&file.path(), file.private)?)
+        } else {
+            None
+        };
+        let stage_path = staged_file
+            .as_ref()
+            .map(|staged| staged.temp.display().to_string());
+        let stage_identity = staged_file.as_ref().map(|staged| staged.object.to_json());
+        let restore_stage = store.restore_stage_path(&file.path(), &mutation_id, files.len());
+        let restore_stage_identity = fsops::reserve_empty(&restore_stage)?;
+        // Journal the hash of the bytes this undo will actually write, not the
+        // baseline hash: a field-level merge differs from the original file,
+        // and recovery must recognize the completed state.
+        let after_hash = match &restored {
+            Restore::Bytes(bytes) => Some(fsops::hash_bytes(bytes).hex()),
+            Restore::Absent => None,
+            Restore::Opaque => unreachable!("handled above"),
+        };
+        files.push(FileRecord {
+            path: file.path.clone(),
+            private: file.private,
+            existed: file.existed,
+            backup: file.backup.clone(),
+            before_hash: file.before_hash.clone(),
+            after_hash,
+            after_identity: None,
+            rollback_existed: true,
+            rollback_backup: Some(rollback.display().to_string()),
+            rollback_hash: Some(current_hash.hex()),
+            rollback_identity: None,
+            credential: file.credential,
+            source_absent: false,
+            before_identity: Some(current_object.to_json()),
+            stage_path,
+            stage_identity,
+            restore_stage_path: Some(restore_stage.display().to_string()),
+            restore_stage_identity: Some(restore_stage_identity.to_json()),
+            parents: fsops::capture_parent_chain(&file.path())?,
+            backup_identity: file.backup_identity.clone(),
+            rollback_backup_identity: Some(fsops::object_identity(&rollback)?.to_json()),
+            mode: file.mode,
+            managed_format: ManagedFormat::None,
+            managed: Vec::new(),
+        });
+        restores.push(restored);
+        staged.push(staged_file.take());
+    }
+    let mut undo_record = Record {
+        schema_version: 1,
+        target_key: record.target_key.clone(),
+        client_id: record.client_id.clone(),
+        scope: record.scope.clone(),
+        mutation_id: mutation_id.clone(),
+        undo_of: Some(record.mutation_id.clone()),
+        operation: "undo".to_owned(),
+        status: "pending".to_owned(),
+        phase: "staged".to_owned(),
+        created_at: now_nanos(),
+        files,
+        opaque: record.opaque.clone(),
+    };
+    if let Err(issue) = store.journal_begin(&undo_record) {
+        return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
+    }
+    let fill_result = (|| -> Result<(), Issue> {
+        for (index, restore) in restores.iter().enumerate() {
+            let Restore::Bytes(bytes) = restore else {
+                continue;
+            };
+            let Some(staged_file) = staged[index].as_mut() else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired));
+            };
+            fsops::fill_staged(staged_file, bytes)?;
+        }
+        undo_record.phase = "written".to_owned();
+        store.journal_begin(&undo_record)?;
+        Ok(())
+    })();
+    if let Err(issue) = fill_result {
+        return match super::store::rollback_record(&undo_record, credential.as_deref()) {
+            Ok(()) => {
+                let _ = store.journal_abort(&mutation_id, &record.target_key);
+                Ok(Row::new(&client, &scope, RowState::Error).with_error(issue))
+            }
+            Err(recovery) => Err(recovery),
+        };
+    }
+    let result = commit_undo_transaction(&undo_record, restores, &staged);
+    match result {
+        Ok(()) => {
+            store.finish_undo(&undo_record)?;
+            for file in &undo_record.files {
+                if let (Some(path), Some(identity)) = (
+                    file.restore_stage_path_path(),
+                    file.restore_stage_identity_value(),
+                ) {
+                    let _ = fsops::remove_object_if_matches(&path, identity);
+                }
+            }
+            Ok(Row::new(&client, &scope, RowState::NotConfigured))
+        }
+        Err(issue) => {
+            // Leave ambiguous moves and already committed client files pending.
+            if issue.code == ErrorCode::RecoveryRequired
+                || super::store::client_files_terminal(&undo_record, credential.as_deref())?
+            {
+                return Ok(Row::new(&client, &scope, RowState::Error).with_error(issue));
+            }
+            super::store::rollback_record(&undo_record, credential.as_deref())?;
+            store.journal_abort(&mutation_id, &record.target_key)?;
+            Ok(Row::new(&client, &scope, RowState::Error).with_error(issue))
+        }
+    }
+}
+
+fn commit_undo_transaction(
+    undo_record: &Record,
+    restores: Vec<Restore>,
+    staged: &[Option<fsops::StagedFile>],
+) -> Result<(), Issue> {
+    for (index, (file, restore)) in undo_record.files.iter().zip(restores).enumerate() {
+        fsops::verify_parent_chain(&file.parents)?;
+        match restore {
+            Restore::Opaque => {
+                let Some(identity) = file.rollback_identity_value() else {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                };
+                let Some(rollback) = file.rollback_backup_path() else {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                };
+                fsops::retain_opaque(&file.path(), &rollback, identity, &file.parents)?;
+            }
+            Restore::Bytes(bytes) => {
+                let Some(staged_file) = staged[index].as_ref() else {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                };
+                if staged_file.parent_chain() != file.parents.as_slice() {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                }
+                fsops::write_atomic_prepared(
+                    &StagedWrite {
+                        path: file.path(),
+                        bytes,
+                        private: file.private,
+                        expected: file.rollback_hash_value(),
+                        expected_identity: file.before_identity_value(),
+                        source_file: None,
+                    },
+                    staged_file,
+                    &undo_record.displaced_path(file),
+                )?;
+                apply_mode(&file.path(), file.mode);
+            }
+            Restore::Absent => {
+                let Some(expected) = file.rollback_hash_value() else {
+                    return Err(Issue::code(ErrorCode::RecoveryRequired));
+                };
+                fsops::preserve_owned_verified(
+                    &file.path(),
+                    &undo_record.displaced_path(file),
+                    expected,
+                    file.before_identity_value(),
+                    &file.parents,
+                )?;
+            }
+        }
+    }
+    // Restore official auth last. This cannot be undone by copying bytes; the
+    // rollback above only moves our own auth back if this step fails.
+    super::store::restore_official_auth(undo_record)?;
+    Ok(())
+}
+
+fn file_mode(path: &Path) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .ok()
+            .map(|metadata| metadata.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn apply_mode(path: &Path, mode: Option<u32>) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(mode) = mode {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+    let _ = (path, mode);
+}
+
+#[cfg(test)]
+pub(crate) fn test_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
+#[cfg(test)]
+pub(crate) fn isolated_mutation_test_tempdir() -> tempfile::TempDir {
+    assert_eq!(
+        std::env::var("ALLOTO_ISOLATED_MUTATION_TESTS").as_deref(),
+        Ok("1"),
+        "requires an independently proven isolated runner; this opt-in does not provide isolation"
+    );
+    test_tempdir()
+}
+
+#[cfg(test)]
+pub(crate) fn test_context(
+    client: &str,
+    home: &Path,
+    state: &Path,
+    platform: Platform,
+) -> TargetContext {
+    let mut context = TargetContext {
+        client: ClientId::parse(client).expect("registry id"),
+        scope: Scope::Native,
+        home: home.to_path_buf(),
+        state_root: state.to_path_buf(),
+        platform,
+        dirs: std::collections::BTreeMap::new(),
+    };
+    let default = match client {
+        "claude-code" => home.join(".claude"),
+        _ => home.join(".codex"),
+    };
+    context.dirs.insert(
+        match client {
+            "claude-code" => "claude-code",
+            _ => "codex",
+        },
+        default,
+    );
+    context
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::setup::types::{Endpoint, Model};
+    use serde_json::json;
+
+    /// Synthetic fixtures in ignored mutation tests are owner-only so the
+    /// retention preflight can prove they are private when run under #31.
+    fn write_private_fixture(path: &Path, bytes: &[u8]) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn catalog(key: &ApiKey) -> Catalog {
+        Catalog::new(
+            vec![Model {
+                id: "alloto-model-a".to_owned(),
+                name: None,
+            }],
+            Endpoint::production(),
+            key,
+        )
+    }
+
+    #[test]
+    fn public_mutation_entry_points_refuse_before_resolving_targets() {
+        // Empty selections keep the test free of filesystem access even if
+        // the guard is removed.
+        let key = ApiKey::parse("synthetic-test-input").unwrap();
+        for (command, report) in [
+            ("configure", configure(&key, &catalog(&key), &[])),
+            ("undo", undo(Selection::Targets(Vec::new()))),
+        ] {
+            assert_eq!(report.command, command);
+            assert_eq!(report.exit_code(), 1);
+            assert!(report.results.is_empty());
+            assert_eq!(report.error.unwrap().code, ErrorCode::PermissionDenied);
+        }
+    }
+
+    fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {
+        Wire {
+            key,
+            endpoint: catalog.endpoint(),
+            models: catalog.models(),
+        }
+    }
+
+    fn configure_plan(context: &TargetContext, key: &ApiKey) -> Plan {
+        let catalog = catalog(key);
+        adapters::plan(context, &wire(key, &catalog)).unwrap()
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn configure_and_undo_claude_code_preserves_other_keys() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        write_private_fixture(
+            &home.join(".claude/settings.json"),
+            b"{\n  // keep\n  \"env\": {\"KEEP\": \"yes\"},\n  \"other\": 1\n}\n",
+        );
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let record = execute_plan(&context, plan).unwrap();
+        assert!(record.is_applied());
+        let text = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        assert!(text.contains("// keep"));
+        assert!(text.contains("KEEP"));
+        assert!(text.contains("sk-test"));
+        assert!(text.contains("api.alloto.ai"));
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        let restored = std::fs::read_to_string(home.join(".claude/settings.json")).unwrap();
+        assert!(!restored.contains("sk-test"));
+        assert!(restored.contains("KEEP"));
+        assert!(restored.contains("// keep"));
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn undo_preserves_later_user_edits_and_only_reverts_managed_settings() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let record = execute_plan(&context, plan).unwrap();
+
+        // The user edits an unrelated setting after Alloto wrote the file.
+        let path = home.join(".claude/settings.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        doc.set(&["editor", "fontSize"], &json!(14)).unwrap();
+        std::fs::write(&path, doc.source()).unwrap();
+
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        let restored = std::fs::read_to_string(&path).unwrap();
+        assert!(restored.contains("\"fontSize\": 14"), "{restored}");
+        assert!(!restored.contains("sk-test"));
+        assert!(!restored.contains("ANTHROPIC_BASE_URL"));
+        assert!(!restored.contains("ALLOTO_MANAGED"));
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn undo_stops_without_writing_when_a_managed_setting_changed() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let record = execute_plan(&context, plan).unwrap();
+
+        let path = home.join(".claude/settings.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        doc.set(
+            &["env", "ANTHROPIC_BASE_URL"],
+            &json!("https://elsewhere.example"),
+        )
+        .unwrap();
+        std::fs::write(&path, doc.source()).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::Conflict), "{undo:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn codex_moves_auth_without_reading_it() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_private_fixture(&home.join(".codex/auth.json"), b"\x00official-bytes\xff");
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let record = execute_plan(&context, plan).unwrap();
+        assert_eq!(record.opaque.len(), 1);
+        let auth_record = record
+            .files
+            .iter()
+            .find(|file| file.path.ends_with("auth.json"))
+            .expect("auth file record");
+        assert!(auth_record.after_identity.is_some());
+        assert!(auth_record.after_hash.is_none());
+        assert!(auth_record.backup.is_none());
+        let auth = std::fs::read_to_string(home.join(".codex/auth.json")).unwrap();
+        assert!(auth.contains("sk-test"));
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        assert_eq!(
+            std::fs::read(home.join(".codex/auth.json")).unwrap(),
+            b"\x00official-bytes\xff"
+        );
+    }
+
+    #[test]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
+    fn reconfiguring_codex_keeps_the_original_official_auth() {
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        write_private_fixture(&home.join(".codex/auth.json"), b"official-auth");
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let first = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(first.state, RowState::Configured), "{first:?}");
+        let second = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(second.state, RowState::Configured), "{second:?}");
+        let record = Store::for_context(&context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record");
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        assert_eq!(
+            std::fs::read(home.join(".codex/auth.json")).unwrap(),
+            b"official-auth"
+        );
+        let displaced = record
+            .files
+            .iter()
+            .find_map(|file| {
+                file.rollback_identity_value()
+                    .zip(file.rollback_backup_path())
+            })
+            .expect("displaced Alloto credential");
+        assert!(fsops::identity_matches(&displaced.1, displaced.0).unwrap());
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn reconfiguring_without_official_auth_does_not_invent_one() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let first = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(first.state, RowState::Configured), "{first:?}");
+        let second = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(second.state, RowState::Configured), "{second:?}");
+        let record = Store::for_context(&context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record");
+        assert!(
+            record.opaque.is_empty(),
+            "Alloto's own auth must not be recorded as official auth"
+        );
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        assert!(!home.join(".codex/auth.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn new_auth_file_is_owner_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let row = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        let mode = std::fs::metadata(home.join(".codex/auth.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_finalizes_only_the_fully_written_state() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let file = temp.path().join(".claude/settings.json");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let after_bytes = b"after";
+        std::fs::write(&file, after_bytes).unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let after = fsops::hash_bytes(after_bytes);
+        let record = pending_record(&context, &file, Some(b"before"), after);
+        store.journal_begin(&record).unwrap();
+        Store::new(&state).recover_target(&context).unwrap();
+        let saved = Store::new(&state)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("record");
+        assert!(saved.is_applied());
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_aborts_when_nothing_was_written() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let file = temp.path().join(".claude/settings.json");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        let before = b"before";
+        std::fs::write(&file, before).unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let record = pending_record(&context, &file, Some(before), fsops::hash_bytes(b"after"));
+        store.journal_begin(&record).unwrap();
+        Store::new(&state).recover_target(&context).unwrap();
+        assert!(
+            Store::new(&state)
+                .load_record(&context.key())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_refuses_an_unknown_partial_state() {
+        let temp = test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let file = temp.path().join(".claude/settings.json");
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"someone-else").unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let record = pending_record(
+            &context,
+            &file,
+            Some(b"before"),
+            fsops::hash_bytes(b"after"),
+        );
+        store.journal_begin(&record).unwrap();
+        let error = Store::new(&state).recover_target(&context).unwrap_err();
+        assert_eq!(error.code, ErrorCode::RecoveryRequired);
+        assert_eq!(std::fs::read(&file).unwrap(), b"someone-else");
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_finalizes_a_merged_undo_with_its_actual_hash() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let configured = execute_plan(&context, plan).unwrap();
+        let store = Store::for_context(&context);
+        let path = home.join(".claude/settings.json");
+
+        // A later unrelated edit, then exactly the bytes undo would write.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        doc.set(&["editor", "fontSize"], &json!(16)).unwrap();
+        std::fs::write(&path, doc.source()).unwrap();
+        let current = std::fs::read(&path).unwrap();
+        let original = std::fs::read(
+            configured.files[0]
+                .backup
+                .as_ref()
+                .expect("baseline")
+                .as_str(),
+        )
+        .unwrap();
+        let merged = adapters::restore_managed(
+            configured.files[0].managed_format,
+            &current,
+            Some(&original),
+            &configured.files[0].managed,
+        )
+        .unwrap();
+        let mutation_id = new_mutation_id();
+        let rollback = store
+            .write_rollback(&context.key(), &mutation_id, 0, &current)
+            .unwrap();
+        let undo = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: Some(configured.mutation_id.clone()),
+            operation: "undo".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            created_at: now_nanos(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                backup: configured.files[0].backup.clone(),
+                before_hash: configured.files[0].before_hash.clone(),
+                after_hash: Some(fsops::hash_bytes(&merged).hex()),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback.display().to_string()),
+                rollback_hash: Some(fsops::hash_bytes(&current).hex()),
+                rollback_identity: None,
+                before_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                credential: false,
+                source_absent: false,
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 19,
+                        inode: 20,
+                    }
+                    .to_json(),
+                ),
+                parents: fsops::capture_parent_chain(&path).unwrap(),
+                backup_identity: configured.files[0].backup_identity.clone(),
+                rollback_backup_identity: Some(
+                    fsops::object_identity(&rollback).unwrap().to_json(),
+                ),
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        };
+        assert_ne!(undo.files[0].after_hash, undo.files[0].before_hash);
+        store.journal_begin(&undo).unwrap();
+        // Crash after the merged bytes were written but before the archive.
+        std::fs::write(&path, &merged).unwrap();
+        store.recover_target(&context).unwrap();
+        assert!(
+            store.load_record(&context.key()).unwrap().is_none(),
+            "the completed undo must be archived, not rolled back"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), merged);
+        assert!(
+            std::fs::read_to_string(store.journal_path())
+                .unwrap()
+                .lines()
+                .last()
+                .unwrap()
+                .contains("\"phase\":\"commit\"")
+        );
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn recovery_rolls_back_an_undo_that_did_not_write_its_files() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        write_private_fixture(&home.join(".claude/settings.json"), b"{}\n");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let plan = configure_plan(&context, &key);
+        let configured = execute_plan(&context, plan).unwrap();
+        let store = Store::for_context(&context);
+        let path = home.join(".claude/settings.json");
+        let current = std::fs::read(&path).unwrap();
+        let mutation_id = new_mutation_id();
+        let rollback = store
+            .write_rollback(&context.key(), &mutation_id, 0, &current)
+            .unwrap();
+        let undo = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: Some(configured.mutation_id.clone()),
+            operation: "undo".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            created_at: now_nanos(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                backup: configured.files[0].backup.clone(),
+                before_hash: configured.files[0].before_hash.clone(),
+                after_hash: Some(fsops::hash_bytes(b"merged but never written").hex()),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback.display().to_string()),
+                rollback_hash: Some(fsops::hash_bytes(&current).hex()),
+                rollback_identity: None,
+                before_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(fsops::object_identity(&path).unwrap().to_json()),
+                credential: false,
+                source_absent: false,
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 19,
+                        inode: 20,
+                    }
+                    .to_json(),
+                ),
+                parents: fsops::capture_parent_chain(&path).unwrap(),
+                backup_identity: configured.files[0].backup_identity.clone(),
+                rollback_backup_identity: Some(
+                    fsops::object_identity(&rollback).unwrap().to_json(),
+                ),
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        };
+        store.journal_begin(&undo).unwrap();
+        store.recover_target(&context).unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            current,
+            "a partial undo must leave the applied configuration intact"
+        );
+        assert!(
+            store
+                .load_record(&context.key())
+                .unwrap()
+                .is_some_and(|record| record.is_applied())
+        );
+    }
+
+    #[test]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
+    fn recovery_restores_bytes_displaced_before_a_crash() {
+        let temp = isolated_mutation_test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let file = temp.path().join(".claude/settings.json");
+        let _lock = super::super::lock::SetupLock::acquire(&state, [file.clone()]).unwrap();
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"before").unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let record = pending_record(
+            &context,
+            &file,
+            Some(b"before"),
+            fsops::hash_bytes(b"after"),
+        );
+        store.journal_begin(&record).unwrap();
+        // Simulate a crash after displacing the file, before placing the new
+        // bytes: the target name is gone and the previous bytes are preserved
+        // beside it under a displacement name.
+        let displaced = record.displaced_path(&record.files[0]);
+        std::fs::rename(&file, &displaced).unwrap();
+        Store::new(&state).recover_target(&context).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        assert!(!displaced.exists());
+        assert!(
+            Store::new(&state)
+                .load_record(&context.key())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
+    fn recovery_drops_only_an_incomplete_trailing_append() {
+        let temp = isolated_mutation_test_tempdir();
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", temp.path(), &state, Platform::MacOs);
+        let _lock = super::super::lock::SetupLock::acquire(&state, []).unwrap();
+        let store = Store::new(&state);
+        store.ensure_dirs().unwrap();
+        let good =
+            "{\"mutation_id\":\"m1\",\"target_key\":\"claude-code@native\",\"phase\":\"commit\"}\n";
+        let mut bytes = good.as_bytes().to_vec();
+        bytes.extend_from_slice(b"{\"mutation_id\":\"m2\",\"tar");
+        std::fs::write(store.journal_path(), &bytes).unwrap();
+        store.recover_target(&context).unwrap();
+        let repaired = std::fs::read(store.journal_path()).unwrap();
+        assert_eq!(repaired, good.as_bytes());
+        store
+            .journal_commit("m3", "claude-code@native")
+            .expect("appends on a record boundary");
+        store.recover_target(&context).unwrap();
+        let journal = std::fs::read_to_string(store.journal_path()).unwrap();
+        assert!(journal.starts_with(good));
+        assert_eq!(journal.lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn a_symlinked_config_file_is_rejected_without_touching_outside_bytes() {
+        use std::os::unix::fs::symlink;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let outside = temp.path().join("outside.json");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        symlink(&outside, home.join(".claude/settings.json")).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let error = match adapters::plan(&context, &wire(&key, &catalog)) {
+            Ok(_) => panic!("a symlinked config must be rejected"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn a_wsl_target_is_a_structured_error_without_native_fallback() {
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let target = Target::wsl("claude-code", "Ubuntu-22.04").unwrap();
+        let report = configure_internal(&key, &catalog, &[target]);
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.results.len(), 1);
+        assert_eq!(report.results[0].state, RowState::Error);
+        assert_eq!(
+            report.results[0].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::UnsupportedReplace)
+        );
+    }
+
+    fn managed(path: &str, value: &str) -> super::super::store::ManagedField {
+        super::super::store::ManagedField {
+            path: path.to_owned(),
+            value_hash: super::super::store::managed_value_hash(value),
+        }
+    }
+
+    #[test]
+    fn undo_decision_restores_applied_bytes_exactly_or_field_by_field() {
+        let baseline = b"{\"env\":{}}\n";
+        let applied = fsops::hash_bytes(b"{\"env\":{\"K\":\"v\"}}\n");
+        let before = fsops::hash_bytes(baseline);
+        let fields = [managed("env.K", "v")];
+
+        // Untouched applied file: exact baseline bytes.
+        let restored = decide_restore(
+            Some(applied),
+            Some(before),
+            applied,
+            b"{\"env\":{\"K\":\"v\"}}\n",
+            Some(baseline),
+            ManagedFormat::Jsonc,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(restored, Restore::Bytes(baseline.to_vec()));
+
+        // Already restored by the user: idempotent.
+        let restored = decide_restore(
+            Some(applied),
+            Some(before),
+            before,
+            baseline,
+            Some(baseline),
+            ManagedFormat::Jsonc,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(restored, Restore::Bytes(baseline.to_vec()));
+
+        // A file Alloto created: untouched undo removes it.
+        let applied_only = fsops::hash_bytes(b"{\"env\":{\"K\":\"v\"}}\n");
+        let restored = decide_restore(
+            Some(applied_only),
+            None,
+            applied_only,
+            b"{\"env\":{\"K\":\"v\"}}\n",
+            None,
+            ManagedFormat::Jsonc,
+            &fields,
+        )
+        .unwrap();
+        assert_eq!(restored, Restore::Absent);
+
+        // Later unrelated user edit: field-level merge keeps it.
+        let current = b"{\"env\":{\"K\":\"v\"},\"editor\":1}\n";
+        let restored = decide_restore(
+            Some(applied),
+            Some(before),
+            fsops::hash_bytes(current),
+            current,
+            Some(baseline),
+            ManagedFormat::Jsonc,
+            &fields,
+        )
+        .unwrap();
+        match restored {
+            Restore::Bytes(bytes) => {
+                let text = String::from_utf8(bytes).unwrap();
+                assert!(text.contains("\"editor\":1"), "{text}");
+                assert!(!text.contains("\"K\""), "{text}");
+            }
+            other => panic!("expected merged bytes, got {other:?}"),
+        }
+
+        // A changed managed field stops the target.
+        let changed = b"{\"env\":{\"K\":\"other\"}}\n";
+        let error = decide_restore(
+            Some(applied),
+            Some(before),
+            fsops::hash_bytes(changed),
+            changed,
+            Some(baseline),
+            ManagedFormat::Jsonc,
+            &fields,
+        )
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+    }
+
+    #[test]
+    fn unsupported_targets_never_discard_earlier_rows() {
+        // Both targets fail before any state is touched, so this is a
+        // read-only regression: the first row must survive the second target's
+        // scope error instead of being replaced by a top-level failure.
+        let report = undo_internal(Selection::Targets(vec![
+            Target::native("cursor").unwrap(),
+            Target::wsl("codex", "Ubuntu-22.04").unwrap(),
+        ]));
+        assert!(report.error.is_none());
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[0].client_id, "cursor");
+        assert_eq!(report.results[0].scope, "native");
+        assert_eq!(report.results[0].state, RowState::Error);
+        assert_eq!(report.results[1].client_id, "codex");
+        assert_eq!(report.results[1].scope, "wsl:Ubuntu-22.04");
+        assert_eq!(
+            report.results[1].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::UnsupportedReplace)
+        );
+        assert_eq!(report.exit_code(), 1);
+
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let report = configure_internal(
+            &key,
+            &catalog,
+            &[
+                Target::native("cursor").unwrap(),
+                Target::wsl("claude-code", "Ubuntu-22.04").unwrap(),
+            ],
+        );
+        assert!(report.error.is_none());
+        assert_eq!(report.results.len(), 2);
+        assert_eq!(report.results[1].scope, "wsl:Ubuntu-22.04");
+        assert_eq!(
+            report.results[1].error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::UnsupportedReplace)
+        );
+    }
+
+    #[test]
+    fn recovery_only_failures_keep_their_client_and_scope() {
+        let row = recovery_only_row(
+            "codex@wsl:Ubuntu-22.04",
+            Issue::code(ErrorCode::RecoveryRequired),
+        );
+        assert_eq!(row.client_id, "codex");
+        assert_eq!(row.scope, "wsl:Ubuntu-22.04");
+        assert_eq!(row.state, RowState::Error);
+        assert_eq!(
+            row.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::RecoveryRequired)
+        );
+
+        // A malformed key still produces one redacted row rather than a panic.
+        let row = recovery_only_row("not-a-key", Issue::code(ErrorCode::RecoveryRequired));
+        assert_eq!(row.state, RowState::Error);
+    }
+
+    #[test]
+    fn configure_rejects_a_catalog_for_another_key() {
+        let first = ApiKey::parse("sk-first").unwrap();
+        let second = ApiKey::parse("sk-second").unwrap();
+        let catalog = catalog(&first);
+        let report =
+            configure_internal(&second, &catalog, &[Target::native("claude-code").unwrap()]);
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.results.is_empty());
+        assert_eq!(
+            report.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::InvalidKey)
+        );
+    }
+
+    #[test]
+    fn status_json_never_contains_a_key_or_a_file_body() {
+        let report = Report::with_results("status", Vec::new());
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"schema_version\":1"));
+        assert!(!json.contains("sk-"));
+    }
+
+    fn pending_record(
+        context: &TargetContext,
+        path: &Path,
+        before: Option<&[u8]>,
+        after: fsops::ContentHash,
+    ) -> Record {
+        let store = Store::for_context(context);
+        let mutation_id = new_mutation_id();
+        let baseline = before.map(|bytes| {
+            store
+                .write_baseline(&context.key(), &mutation_id, 0, bytes)
+                .unwrap()
+        });
+        let baseline_identity = baseline
+            .as_ref()
+            .map(|path| fsops::object_identity(path).unwrap().to_json());
+        let baseline = baseline.map(|path| path.display().to_string());
+        let rollback_backup = before.map(|bytes| {
+            store
+                .write_rollback(&context.key(), &mutation_id, 0, bytes)
+                .unwrap()
+        });
+        let rollback_backup_identity = rollback_backup
+            .as_ref()
+            .map(|path| fsops::object_identity(path).unwrap().to_json());
+        let rollback_backup = rollback_backup.map(|path| path.display().to_string());
+        let before_identity = before.map(|_| fsops::object_identity(path).unwrap().to_json());
+        let source_absent = before.is_none();
+        let (restore_stage_path, restore_stage_identity) = if before.is_some() {
+            let restore = path.with_file_name(format!(".alloto-restore-{mutation_id}"));
+            let identity = fsops::reserve_empty(&restore).unwrap();
+            (
+                Some(restore.display().to_string()),
+                Some(identity.to_json()),
+            )
+        } else {
+            (None, None)
+        };
+        Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: context.client.as_str().to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            undo_of: None,
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            created_at: now_nanos(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: before.is_some(),
+                backup: baseline,
+                before_hash: before.map(|bytes| fsops::hash_bytes(bytes).hex()),
+                after_hash: Some(after.hex()),
+                after_identity: None,
+                rollback_existed: before.is_some(),
+                rollback_backup,
+                rollback_hash: before.map(|bytes| fsops::hash_bytes(bytes).hex()),
+                rollback_identity: None,
+                credential: false,
+                source_absent,
+                before_identity,
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(fsops::object_identity(path).unwrap().to_json()),
+                restore_stage_path,
+                restore_stage_identity,
+                parents: fsops::capture_parent_chain(path).unwrap(),
+                backup_identity: baseline_identity,
+                rollback_backup_identity,
+                mode: None,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            opaque: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_support_policy_is_pure_and_structured() {
+        for client in adapters::IMPLEMENTED {
+            assert!(
+                supported(&Target::native(client).expect("registry id")).is_ok(),
+                "{client} should be supported natively"
+            );
+        }
+
+        let unimplemented =
+            supported(&Target::native("cursor").expect("registry id")).expect_err("no adapter");
+        assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
+        assert_eq!(unimplemented.message, "This client is not supported yet.");
+
+        let wsl = supported(&Target::wsl("codex", "Ubuntu").expect("valid target"))
+            .expect_err("WSL is not supported");
+        assert_eq!(wsl.code, ErrorCode::UnsupportedReplace);
+        assert_eq!(
+            wsl.message,
+            "WSL setup is not supported yet; the native target was not changed."
+        );
+    }
+}
