@@ -79,9 +79,41 @@ const REAL_DMG_REPORT_FILE: &str = "signed-trial.json";
 /// SHA-256 of the historical #63 macOS ARM64 test DMG. This trial consumes only
 /// those exact bytes; a caller-supplied digest is accepted only when it matches
 /// this pin, and there is no fallback to an arbitrary local package.
-const REAL_DMG_KNOWN_SHA256: &str = "535991b14ef4cc9d6517ab0350dff7abea7008b1727a05e46b92d043517776c7";
+const REAL_DMG_KNOWN_SHA256: &str =
+    "535991b14ef4cc9d6517ab0350dff7abea7008b1727a05e46b92d043517776c7";
 /// Stable version carried by the known historical #63 test DMG.
 const REAL_DMG_KNOWN_VERSION: &str = "0.1.1";
+
+/// Explicit opt-in for the trusted newer-build `.app.tar.gz` trial. It is
+/// separate from the historical DMG trial so the existing fixture is unchanged.
+const REAL_ARCHIVE_OPT_IN_ENV: &str = "ALLOTO_MACOS_SIGNED_ARCHIVE_TRIAL";
+const REAL_ARCHIVE_PATH_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_ARCHIVE";
+const REAL_ARCHIVE_SOURCE_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_SOURCE_SHA256";
+const REAL_ARCHIVE_SIZE_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_SIZE";
+const REAL_ARCHIVE_WORKSPACE_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_WORKSPACE";
+const REAL_ARCHIVE_EXPECTED_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_EXPECTED_VERSION";
+const REAL_ARCHIVE_INSTALLED_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_INSTALLED_VERSION";
+const REAL_ARCHIVE_JSON_PREFIX: &str = "ALLOTO_SIGNED_ARCHIVE_TRIAL_JSON:";
+const REAL_ARCHIVE_REPORT_FILE: &str = "signed-archive-trial.json";
+
+/// SHA-256, size, version, and executable identity of the shipped-format
+/// `Alloto_0.1.72_aarch64.app.tar.gz` payload produced in isolated scratch from
+/// the approved new bundle at `0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f`
+/// with the trusted `COPYFILE_DISABLE=1 /usr/bin/tar -czf - Alloto.app` recipe.
+///
+/// This is the only archive this trial accepts. The unrelated 0.1.0 archive is
+/// not an update and is refused by the file-name, size, digest, and version
+/// pins instead of being used as a stand-in. No published artifact is claimed.
+const REAL_ARCHIVE_KNOWN_SHA256: &str =
+    "3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009";
+const REAL_ARCHIVE_KNOWN_SIZE: u64 = 6_401_259;
+const REAL_ARCHIVE_KNOWN_VERSION: &str = "0.1.72";
+const REAL_ARCHIVE_KNOWN_FILE: &str = "Alloto_0.1.72_aarch64.app.tar.gz";
+const REAL_ARCHIVE_KNOWN_EXECUTABLE_SHA256: &str =
+    "2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d";
+const REAL_ARCHIVE_KNOWN_SOURCE_COMMIT: &str =
+    "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f";
+const REAL_ARCHIVE_DEFAULT_INSTALLED: &str = "0.1.64";
 
 static NEXT_TRIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -609,6 +641,132 @@ fn known_real_dmg_version() -> Version {
     Version::parse(REAL_DMG_KNOWN_VERSION).expect("valid known real-DMG version")
 }
 
+/// Inputs for the explicitly opted-in trial of the pinned trusted newer-build
+/// `.app.tar.gz` update payload.
+struct RealArchiveTrial {
+    archive: PathBuf,
+    source_sha256: Sha256Digest,
+    source_size: u64,
+    scratch_parent: PathBuf,
+    workspace: PathBuf,
+    expected: Version,
+    installed: Version,
+}
+
+/// Parse the opt-in archive trial inputs without reading the archive.
+///
+/// The test is `#[ignore]` and returns `None` unless the explicit archive
+/// opt-in marker is set, so an ordinary `cargo test` never reaches this code.
+/// An opted-in run on the wrong host shape fails instead of silently skipping.
+fn real_archive_trial_config() -> Option<RealArchiveTrial> {
+    if env::var_os(REAL_ARCHIVE_OPT_IN_ENV).is_none() {
+        eprintln!("{REAL_ARCHIVE_OPT_IN_ENV} is not set; skipping the real-archive signed trial");
+        return None;
+    }
+    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
+        panic!(
+            "the real-archive signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest"
+        );
+    }
+    if std::env::consts::ARCH != "aarch64" {
+        panic!("the real-archive signed trial requires an ARM64 host");
+    }
+
+    let archive =
+        require_absolute_regular_file(
+            Path::new(&env::var_os(REAL_ARCHIVE_PATH_ENV).unwrap_or_else(|| {
+                panic!("{REAL_ARCHIVE_PATH_ENV} must name the approved archive")
+            })),
+            "staged .app.tar.gz input",
+        );
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the archive file name is UTF-8");
+    assert_eq!(
+        file_name, REAL_ARCHIVE_KNOWN_FILE,
+        "the archive trial only accepts the pinned trusted #64/#72 .app.tar.gz"
+    );
+    let source_sha256 = pinned_archive_digest(env::var(REAL_ARCHIVE_SOURCE_ENV).ok().as_deref())
+        .unwrap_or_else(|reason| panic!("{REAL_ARCHIVE_SOURCE_ENV} {reason}"));
+    let source_size = pinned_archive_size(env::var(REAL_ARCHIVE_SIZE_ENV).ok().as_deref())
+        .unwrap_or_else(|reason| panic!("{REAL_ARCHIVE_SIZE_ENV} {reason}"));
+
+    let scratch_parent = require_absolute_plain_directory(
+        Path::new(&env::var_os(REAL_ARCHIVE_WORKSPACE_ENV).unwrap_or_else(|| {
+            panic!("{REAL_ARCHIVE_WORKSPACE_ENV} must name an approved scratch parent")
+        })),
+        "scratch parent",
+    );
+    require_no_user_data_parent(&scratch_parent);
+
+    let expected = parse_stable_version(
+        &env::var(REAL_ARCHIVE_EXPECTED_ENV).unwrap_or_else(|_| {
+            panic!("{REAL_ARCHIVE_EXPECTED_ENV} must name the archive version")
+        }),
+        "expected version",
+    );
+    assert_eq!(
+        expected,
+        known_real_archive_version(),
+        "the archive trial only accepts the trusted newer #64/#72 build version"
+    );
+    let installed = env::var(REAL_ARCHIVE_INSTALLED_ENV)
+        .map(|value| parse_stable_version(&value, "installed version"))
+        .unwrap_or_else(|_| {
+            Version::parse(REAL_ARCHIVE_DEFAULT_INSTALLED)
+                .expect("valid default installed archive-trial version")
+        });
+    assert!(
+        installed < expected,
+        "the archive trial requires installed {installed} to be older than expected {expected}"
+    );
+
+    let workspace = create_fresh_private_workspace(&scratch_parent);
+
+    Some(RealArchiveTrial {
+        archive,
+        source_sha256,
+        source_size,
+        scratch_parent,
+        workspace,
+        expected,
+        installed,
+    })
+}
+
+fn known_real_archive_version() -> Version {
+    Version::parse(REAL_ARCHIVE_KNOWN_VERSION).expect("valid known real-archive version")
+}
+
+/// Return the pinned trusted archive digest. A supplied digest is validated and
+/// must match the known newer-build archive; it is never a substitute identity.
+fn pinned_archive_digest(supplied: Option<&str>) -> Result<Sha256Digest, &'static str> {
+    let known = Sha256Digest::from_hex(REAL_ARCHIVE_KNOWN_SHA256)
+        .expect("the pinned trusted archive digest is valid");
+    let Some(value) = supplied else {
+        return Ok(known);
+    };
+    let supplied =
+        Sha256Digest::from_hex(value).map_err(|_| "must be 64 lowercase hexadecimal characters")?;
+    if supplied != known {
+        return Err("does not match the pinned trusted #64/#72 archive digest");
+    }
+    Ok(known)
+}
+
+/// Return the pinned trusted archive size. A supplied size must match exactly.
+fn pinned_archive_size(supplied: Option<&str>) -> Result<u64, &'static str> {
+    let Some(value) = supplied else {
+        return Ok(REAL_ARCHIVE_KNOWN_SIZE);
+    };
+    let size: u64 = value.parse().map_err(|_| "must be a decimal byte count")?;
+    if size != REAL_ARCHIVE_KNOWN_SIZE {
+        return Err("does not match the pinned trusted #64/#72 archive size");
+    }
+    Ok(size)
+}
+
 /// Return the pinned real-DMG digest. A supplied digest is validated and must
 /// match the known fixture; it is never accepted as a substitute identity.
 fn pinned_source_digest(supplied: Option<&str>) -> Result<Sha256Digest, &'static str> {
@@ -617,8 +775,8 @@ fn pinned_source_digest(supplied: Option<&str>) -> Result<Sha256Digest, &'static
     let Some(value) = supplied else {
         return Ok(known);
     };
-    let supplied = Sha256Digest::from_hex(value)
-        .map_err(|_| "must be 64 lowercase hexadecimal characters")?;
+    let supplied =
+        Sha256Digest::from_hex(value).map_err(|_| "must be 64 lowercase hexadecimal characters")?;
     if supplied != known {
         return Err("does not match the pinned historical #63 test DMG digest");
     }
@@ -1308,9 +1466,7 @@ fn scratch_parent_mode_is_preserved_and_the_workspace_is_a_private_child() {
         0o700
     );
     assert_eq!(
-        fs::read_dir(&child)
-            .expect("read the fresh child")
-            .count(),
+        fs::read_dir(&child).expect("read the fresh child").count(),
         0,
         "the fresh workspace must start empty"
     );
@@ -1646,6 +1802,289 @@ fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
     // for consuming the ready receipt.
     println!(
         "{REAL_DMG_JSON_PREFIX}{}",
+        serde_json::to_string(&report).expect("serialize the ready report")
+    );
+    write_trial_report(&report_path, &report);
+}
+
+#[test]
+fn the_real_archive_source_is_pinned_to_the_trusted_newer_build() {
+    let known = Sha256Digest::from_hex(REAL_ARCHIVE_KNOWN_SHA256)
+        .expect("the pinned trusted archive digest is valid");
+    assert_eq!(pinned_archive_digest(None), Ok(known));
+    assert_eq!(
+        pinned_archive_digest(Some(REAL_ARCHIVE_KNOWN_SHA256)),
+        Ok(known)
+    );
+    assert!(
+        pinned_archive_digest(Some(&"0".repeat(64))).is_err(),
+        "a caller-selected digest must never replace the trusted archive"
+    );
+    assert!(pinned_archive_digest(Some("not-a-digest")).is_err());
+
+    assert_eq!(pinned_archive_size(None), Ok(REAL_ARCHIVE_KNOWN_SIZE));
+    assert_eq!(
+        pinned_archive_size(Some(&REAL_ARCHIVE_KNOWN_SIZE.to_string())),
+        Ok(REAL_ARCHIVE_KNOWN_SIZE)
+    );
+    assert!(pinned_archive_size(Some("1")).is_err());
+    assert!(pinned_archive_size(Some("not-a-size")).is_err());
+
+    assert_eq!(
+        known_real_archive_version(),
+        Version::parse(REAL_ARCHIVE_KNOWN_VERSION).unwrap()
+    );
+    assert!(
+        known_real_archive_version()
+            > Version::parse(TRIAL_INSTALLED).expect("valid trial installed version"),
+        "the pinned archive must be an update, not the unrelated 0.1.0 archive"
+    );
+    assert!(REAL_ARCHIVE_KNOWN_FILE.ends_with(".app.tar.gz"));
+    assert!(is_safe_trial_file_name(REAL_ARCHIVE_KNOWN_FILE));
+}
+
+#[test]
+#[ignore = "opt-in macOS ARM64 disposable real-.app.tar.gz trial; see README"]
+fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer() {
+    let Some(inputs) = real_archive_trial_config() else {
+        return;
+    };
+
+    let metadata = fs::symlink_metadata(&inputs.archive).expect("inspect the archive input");
+    let size = metadata.len();
+    assert!(size > 0, "the archive input is empty");
+    assert_eq!(
+        size, inputs.source_size,
+        "the archive input does not match the pinned trusted #64/#72 size"
+    );
+    assert!(
+        size <= TRIAL_MAX_IN_MEMORY_BYTES,
+        "the archive input exceeds the trial in-memory budget"
+    );
+    let bytes = fs::read(&inputs.archive).expect("read the approved archive input");
+    assert_eq!(
+        bytes.len() as u64,
+        size,
+        "the archive input changed while reading"
+    );
+    let file_name = inputs
+        .archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the archive file name is UTF-8");
+    assert_eq!(file_name, REAL_ARCHIVE_KNOWN_FILE);
+    assert!(
+        is_safe_trial_file_name(file_name),
+        "the archive file name is not a safe immutable artifact name: {file_name:?}"
+    );
+    let sha256 = Sha256Digest::of(&bytes);
+    assert_eq!(
+        sha256, inputs.source_sha256,
+        "the archive input does not match the pinned trusted #64/#72 digest"
+    );
+    let expected = inputs.expected.to_string();
+
+    // This build still ships no production trust, so production updates remain
+    // disabled. The loopback key is minted only in this process.
+    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
+
+    use std::os::unix::fs::PermissionsExt as _;
+    let workspace_mode = fs::symlink_metadata(&inputs.workspace)
+        .expect("inspect the fresh workspace")
+        .permissions()
+        .mode();
+    assert_eq!(
+        workspace_mode & 0o777,
+        0o700,
+        "the actual workspace must be owner-only"
+    );
+    assert_eq!(
+        inputs.workspace.parent().map(Path::to_path_buf),
+        Some(inputs.scratch_parent.clone()),
+        "the actual workspace must be a direct child of the approved parent"
+    );
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the fresh workspace")
+            .count(),
+        0,
+        "the actual workspace must start empty"
+    );
+
+    let trial = SignedTrial::with_artifact(bytes.clone(), &expected, file_name);
+    let config = trial.config();
+    let target = trial.target();
+    let store = trial.store();
+    let staging_root = inputs.workspace.join("staged-trial");
+    assert!(
+        !staging_root.exists(),
+        "the disposable workspace must not already contain a staging root: {staging_root:?}"
+    );
+
+    // Step 1: the manual check records the accepted manifest and fetches no
+    // artifact. It must not create or stage anything.
+    let check = check_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the manual signed check completes");
+    let CheckStatus::Available(plan) = check else {
+        panic!("expected the trusted archive release to be available, got {check:?}");
+    };
+    assert_eq!(plan.version(), &inputs.expected);
+    assert_eq!(trial.requests(), vec![catalog_request()]);
+    assert!(!staging_root.exists(), "a check must not stage anything");
+
+    // Step 2: only the explicit confirmed download requests and verifies the
+    // archive. The bytes still do not become an installable file yet.
+    let outcome = check_and_download_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        &trial.sources,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the confirmed signed archive download completes");
+    let handoff = VerifiedUpdate::from_outcome(outcome, &trial.key)
+        .expect("the verified outcome is a handoff");
+    let HandoffOutcome::Verified(update) = handoff else {
+        panic!("expected the trusted archive to verify, got {handoff:?}");
+    };
+    assert_eq!(update.version(), &inputs.expected);
+    assert_eq!(update.bytes(), bytes.as_slice());
+    assert_eq!(
+        trial.requests(),
+        vec![
+            catalog_request(),
+            catalog_request(),
+            trial.artifact_request()
+        ]
+    );
+    assert!(
+        !staging_root.exists(),
+        "a verified download must not stage before the caller asks"
+    );
+
+    // Step 3: the guarded VerifiedUpdate is staged into the disposable root.
+    let mut install = InstallTrial::create(&staging_root).expect("create the staging root");
+    let StageOutcome::Staged(staged) = install.stage(&update).expect("stage the trusted archive")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(staged.version, inputs.expected);
+    assert_eq!(staged.generation, 2);
+    assert_eq!(staged.file_name, file_name);
+    assert_eq!(staged.size, size);
+    assert_eq!(staged.sha256, sha256);
+    assert_eq!(
+        fs::read(&staged.payload_path).expect("read the staged archive"),
+        bytes,
+        "the staged archive must be byte-for-byte the approved input"
+    );
+
+    let accepted = store
+        .load()
+        .expect("load the durable catalog state")
+        .expect("the real signed catalog is accepted")
+        .last_accepted();
+    assert_eq!(accepted.generation, 2);
+    assert_eq!(
+        accepted.payload_sha256,
+        trial.acceptance().payload_sha256,
+        "the accepted manifest is the signed loopback catalog"
+    );
+    let recorded_state = fs::read(store.path()).expect("read the recorded catalog state");
+
+    // Step 4: an explicit synthetic pending-state rollback must not lower or
+    // clear the accepted catalog generation, and the exact catalog record must
+    // survive it. This does not claim a native app startup, failure, or
+    // restoration. The same verified archive can then be staged again.
+    install
+        .rollback_failed_startup()
+        .expect("a synthetic pending state may be rolled back");
+    assert_eq!(install.state().pending, None);
+    assert_eq!(
+        fs::read(store.path()).expect("read the recorded catalog state"),
+        recorded_state,
+        "the synthetic rollback must not rewrite the accepted catalog record"
+    );
+    assert_eq!(
+        store
+            .load()
+            .expect("load the durable catalog state")
+            .expect("the catalog record survives the rollback")
+            .last_accepted(),
+        accepted
+    );
+
+    let StageOutcome::Staged(ready) = install.stage(&update).expect("restage the trusted archive")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(ready.version, inputs.expected);
+    assert_eq!(ready.sha256, sha256);
+    assert_eq!(
+        fs::read(&ready.payload_path).expect("read the restaged archive"),
+        bytes
+    );
+    sync_staged_payload(&ready.payload_path).expect("flush the staged archive before ready");
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the actual workspace")
+            .count(),
+        1,
+        "before the ready report the fresh workspace holds only the staging root"
+    );
+
+    let report = serde_json::json!({
+        "schema": "alloto-macos-signed-trial/v1",
+        "status": "ready",
+        "source": "signed-loopback-real-archive",
+        "artifact_kind": "app.tar.gz",
+        "archive": file_name,
+        "source_commit": REAL_ARCHIVE_KNOWN_SOURCE_COMMIT,
+        "version": ready.version.to_string(),
+        "expected_version": ready.version.to_string(),
+        "generation": ready.generation,
+        "file_name": ready.file_name,
+        "staged_archive": ready.payload_path.display().to_string(),
+        "staged_sha256": ready.sha256.to_hex(),
+        "staged_size": ready.size,
+        "workspace": inputs.workspace.display().to_string(),
+        "workspace_parent": inputs.scratch_parent.display().to_string(),
+        "trial_root": staging_root.display().to_string(),
+        "installed_version": inputs.installed.to_string(),
+        "catalog_payload_sha256": accepted.payload_sha256.to_hex(),
+        "source_sha256": sha256.to_hex(),
+        "source_size": size,
+        "source_sha256_pinned": true,
+        "source_size_pinned": true,
+        "source_version_pinned": true,
+        // The archive digest/size are proven here; this executable identity is
+        // the trusted-build pin checked by the archive validator on the bundle.
+        "pinned_app_executable_sha256": REAL_ARCHIVE_KNOWN_EXECUTABLE_SHA256,
+        "production_key_absent": true,
+        "user_data_written": false,
+        "payload_reverified": true,
+        "catalog_acceptance_unchanged_after_synthetic_pending_rollback": true,
+        "installer_executed": false,
+        "host_data_written": false,
+        "trial_exit_required": 0
+    });
+    let report_path = inputs.workspace.join(REAL_ARCHIVE_REPORT_FILE);
+
+    drop(update);
+    drop(install);
+    drop(trial);
+
+    println!(
+        "{REAL_ARCHIVE_JSON_PREFIX}{}",
         serde_json::to_string(&report).expect("serialize the ready report")
     );
     write_trial_report(&report_path, &report);

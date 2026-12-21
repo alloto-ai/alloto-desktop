@@ -718,6 +718,166 @@ class IsolationTests(unittest.TestCase):
         self.assertEqual(sorted(path.name for path in workspace.iterdir()), before)
 
 
+class CandidateExtractionTests(unittest.TestCase):
+    """Extraction into the #68 private same-volume apply candidate."""
+
+    def workspace(self) -> Path:
+        workspace = make_workspace(self)
+        os.chmod(workspace, 0o700)
+        return workspace
+
+    def candidate(self, workspace: Path) -> Path:
+        parent = workspace / "Applications"
+        parent.mkdir(mode=0o700)
+        return parent / "Alloto.app"
+
+    def extract(self, archive: Path, workspace: Path, candidate: Path, *,
+                version: str = "0.1.0", executable_sha256: str | None = None,
+                expected_sha256: str | None = None,
+                expected_size: int | None = None) -> dict:
+        digest, size = archive_identity(archive)
+        return MODULE.extract_archive_to_candidate(
+            str(archive),
+            expected_sha256 if expected_sha256 is not None else digest,
+            expected_size if expected_size is not None else size,
+            version,
+            str(candidate),
+            str(workspace),
+            executable_sha256,
+        )
+
+    def assert_no_scratch(self, workspace: Path) -> None:
+        leftovers = [
+            path.name for path in workspace.iterdir()
+            if path.name.startswith(MODULE.CANDIDATE_PREFIX)
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_extracts_the_verified_bundle_to_a_same_volume_candidate(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        expected_executable = hashlib.sha256(executable_bytes()).hexdigest()
+        evidence = self.extract(archive, workspace, candidate,
+                                executable_sha256=expected_executable)
+        self.assertEqual(evidence["status"], "extracted")
+        self.assertEqual(evidence["candidate"]["path"], str(candidate))
+        self.assertEqual(evidence["candidate"]["workspace"], str(workspace.resolve()))
+        self.assertTrue(evidence["candidate"]["same_volume"])
+        self.assertTrue(evidence["candidate"]["published_by_rename"])
+        self.assertEqual(evidence["app"]["bundle_short_version"], "0.1.0")
+        self.assertTrue(candidate.is_dir())
+        self.assertEqual(
+            (candidate / "Contents" / "MacOS" / "alloto-desktop").read_bytes(),
+            executable_bytes(),
+        )
+        self.assertTrue((candidate / "Contents" / "Info.plist").is_file())
+        self.assertFalse(Path(evidence["scratch"]["path"]).exists())
+        self.assertTrue(evidence["scratch"]["removed"])
+        self.assertEqual(
+            [path.name for path in workspace.iterdir()], ["Applications"]
+        )
+        self.assert_no_scratch(workspace)
+
+    def test_wrong_digest_size_and_version_leave_no_candidate_or_scratch(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        digest, size = archive_identity(archive)
+        cases = (
+            ("digest", {"expected_sha256": "f" * 64}),
+            ("size", {"expected_size": size + 1}),
+            ("version", {"version": "9.9.9"}),
+            ("executable", {"executable_sha256": "f" * 64}),
+        )
+        for label, overrides in cases:
+            with self.subTest(label=label):
+                with self.assertRaises(MODULE.ArchiveStageError):
+                    self.extract(archive, workspace, candidate, **overrides)
+                self.assertFalse(candidate.exists())
+                self.assertEqual(
+                    [path.name for path in workspace.iterdir()], ["Applications"]
+                )
+                self.assert_no_scratch(workspace)
+
+    def test_existing_candidate_is_never_replaced(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        candidate.mkdir()
+        marker = candidate / "keep.txt"
+        marker.write_text("keep", encoding="utf-8")
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, "must not exist"):
+            self.extract(archive, workspace, candidate)
+        self.assertEqual(marker.read_text(encoding="utf-8"), "keep")
+
+    def test_candidate_and_workspace_paths_are_contained_and_plain(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        other = self.workspace()
+        outside_parent = other / "Applications"
+        outside_parent.mkdir(mode=0o700)
+        with self.assertRaises(MODULE.ArchiveStageError):
+            self.extract(archive, workspace, outside_parent / "Alloto.app")
+
+        alias = workspace / "alias"
+        alias.symlink_to(workspace, target_is_directory=True)
+        with self.assertRaises(MODULE.ArchiveStageError):
+            self.extract(archive, workspace, alias / "Alloto.app")
+
+        link_workspace = self.workspace()
+        real_workspace = self.workspace()
+        link_workspace.rmdir()
+        link_workspace.symlink_to(real_workspace, target_is_directory=True)
+        with self.assertRaises(MODULE.ArchiveStageError):
+            self.extract(archive, link_workspace, real_workspace / "Alloto.app")
+
+    def test_symlinked_archive_is_refused_by_the_no_follow_snapshot(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        link = workspace / "linked.app.tar.gz"
+        link.symlink_to(archive)
+        digest, size = archive_identity(archive)
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, "symlink"):
+            MODULE.extract_archive_to_candidate(
+                str(link), digest, size, "0.1.0", str(candidate), str(workspace)
+            )
+        self.assertFalse(candidate.exists())
+        self.assert_no_scratch(workspace)
+
+    def test_candidate_must_be_on_the_workspace_volume(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        with mock.patch.object(MODULE, "_same_volume", return_value=False):
+            with self.assertRaisesRegex(MODULE.ArchiveStageError, "same volume"):
+                self.extract(archive, workspace, candidate)
+        self.assertFalse(candidate.exists())
+        self.assert_no_scratch(workspace)
+
+    def test_all_writes_stay_in_the_workspace_and_no_network_is_used(self):
+        archive = valid_archive(self)
+        workspace = self.workspace()
+        candidate = self.candidate(workspace)
+        RECORDING.update(on=False, writes=[], network=[], processes=[])
+        RECORDING["on"] = True
+        try:
+            evidence = self.extract(archive, workspace, candidate)
+        finally:
+            RECORDING["on"] = False
+        resolved = workspace.resolve()
+        self.assertTrue(RECORDING["writes"], "the audit hook recorded no writes")
+        for path in RECORDING["writes"]:
+            self.assertTrue(
+                path == resolved or resolved in path.parents,
+                f"write escaped the workspace: {path} (workspace {resolved})",
+            )
+        self.assertEqual(RECORDING["network"], [])
+        self.assertEqual(RECORDING["processes"], [])
+        self.assertFalse(Path(evidence["scratch"]["path"]).exists())
+
+
 class CliContractTests(unittest.TestCase):
     def arguments(self, archive: Path, **overrides: object) -> list[str]:
         digest, size = archive_identity(archive)
