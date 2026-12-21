@@ -5,9 +5,9 @@ Consumes the source-artifact contract written by ``prepare-source.py`` and, in
 ``--execute`` mode only, uses shipped Apple tools to:
 
 0. prove a positive GitHub-hosted macOS ARM64/X64 runner bound to the exact
-   repository/run/attempt/SHA, confine source/out/scratch under ``RUNNER_TEMP``,
-   and reject a test-endpoint marker, non-native Mach-O, or already non-ad-hoc
-   signed input *before* reading any secret;
+   repository/ref/run/attempt/SHA, confine source/out/scratch under the standard
+   hosted ``RUNNER_TEMP``, and require regular, native, unsigned or linker-ad-hoc
+   Mach-O inputs *before* reading any secret;
 1. create a private, explicit signing keychain in hosted scratch (never the
    default keychain and never the login/search list permanently), keep it visible
    for codesign, and grant only the standard ``apple-tool:,apple:,codesign:``
@@ -45,6 +45,7 @@ import platform
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True
 import signing_contract as contract  # noqa: E402
 
 SECURITY = "/usr/bin/security"
@@ -75,9 +77,9 @@ RUNNER_ARCHES = {"ARM64": "arm64", "X64": "x86_64"}
 # A local Tart guest reuses the same CLI and must never be mistaken for a
 # GitHub-hosted run, even if its environment mimics the hosted markers.
 TART_MARKER = "TART_CI"
-# GitHub-hosted macOS runs as the shared ``runner`` user; every other home is
-# treated as real user data that this slice must never write into.
-HOSTED_RUNNER_HOMES = (Path("/Users/runner"), Path("/home/runner"))
+HOSTED_RUNNER_HOME = Path("/Users/runner")
+HOSTED_RUNNER_TEMP = HOSTED_RUNNER_HOME / "work" / "_temp"
+HOSTED_REF = "refs/heads/main"
 
 # Minimal child environment. Nothing from APPLE_*, CARGO_*, GITHUB_* or the
 # parent CI token set is inherited by a shipped Apple tool.
@@ -88,10 +90,14 @@ CHILD_ENV_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # The temporary keychain must be visible while signing, and its private keys
 # must authorize codesign non-interactively. Never grant ``all`` or ``-A``.
 PARTITION_LIST = "apple-tool:,apple:,codesign:"
-SIGNATURE_LINE = re.compile(r"^Signature=(?P<value>.*)$", re.MULTILINE)
-AUTHORITY_LINE = re.compile(r"^Authority=", re.MULTILINE)
-TEAM_LINE = re.compile(r"^TeamIdentifier=(?P<value>.*)$", re.MULTILINE)
-SUBJECT_SPLIT = re.compile(r"\s*[,/]\s*")
+LINKER_FLAGS = re.compile(r"^CodeDirectory .* flags=0x20002\(adhoc,linker-signed\)(?: |$)",
+                          re.MULTILINE)
+MACH_HEADER = struct.Struct("<8I")
+MH_MAGIC_64 = 0xFEEDFACF
+MH_EXECUTE = 2
+MACH_CPU_TYPES = {"arm64": 0x0100000C, "x86_64": 0x01000007}
+SUBJECT_ESCAPE = r'\\([ ,+="<>#;\\])'
+SUBJECT_FIELD = re.compile(rf"([A-Za-z0-9.]+)=((?:{SUBJECT_ESCAPE}|[^\\,+\x00-\x1f\x7f])+)([,+]|$)")
 
 
 # --------------------------------------------------------------------------- #
@@ -147,41 +153,26 @@ def parse_identities(text: str) -> list[DeveloperIdentity]:
     return list(found.values())
 
 
-def subject_components(subject: str) -> list[str]:
-    """Return the bounded forms of an openssl/security certificate subject.
-
-    ``openssl x509 -subject`` uses either ``subject=CN=Name, OU=TEAM`` or the
-    LibreSSL ``subject= /CN=Name/OU=TEAM`` form. Every ``key=value`` pair and
-    every bare value is masked so team/name fragments cannot leak.
-    """
-    text = (subject or "").strip()
-    if text.lower().startswith("subject="):
-        text = text[len("subject="):].strip()
-    values: list[str] = []
-    for part in SUBJECT_SPLIT.split(text):
-        part = part.strip()
-        if not part:
-            continue
-        if "=" in part:
-            key, value = part.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if key and value:
-                values.append(f"{key}={value}")
-                if value not in values:
-                    values.append(value)
-        elif part not in values:
-            values.append(part)
-    return values
+def subject_components(subject: str) -> list[tuple[str, str, str]]:
+    """Parse OpenSSL's requested RFC2253 format without splitting escaped names."""
+    prefix = "subject="
+    text = subject[len(prefix):].lstrip(" ") if subject.startswith(prefix) else ""
+    fields = []
+    offset = 0
+    while match := SUBJECT_FIELD.match(text, offset):
+        key, raw, _, separator = match.groups()
+        fields.append((key, raw, re.sub(SUBJECT_ESCAPE, r"\1", raw)))
+        offset = match.end()
+        if offset == len(text) and not separator:
+            return fields
+    raise contract.GuardError("could not parse the Developer ID certificate subject")
 
 
 def sensitive_tokens(identity: DeveloperIdentity, subject: str) -> list[str]:
-    tokens: list[str] = []
-    for value in (subject, *subject_components(subject), identity.name,
-                  identity.full, identity.team):
-        if value and value not in tokens:
-            tokens.append(value)
-    return tokens
+    fields = subject_components(subject)
+    return list(dict.fromkeys((subject, *(token for key, raw, value in fields
+                                        for token in (f"{key}={raw}", raw, f"{key}={value}", value)),
+                               identity.name, identity.full, identity.team)))
 
 
 # --------------------------------------------------------------------------- #
@@ -238,21 +229,41 @@ class Runner:
 # --------------------------------------------------------------------------- #
 # Positive hosted provenance and disposable scratch
 # --------------------------------------------------------------------------- #
+def require_canonical(path: Path, label: str) -> Path:
+    try:
+        if path.is_absolute() and path.resolve() == path:
+            return path
+    except (OSError, RuntimeError, ValueError):
+        pass
+    raise contract.GuardError(f"{label} must be an absolute canonical path with no symlinks")
+
+
+def directory_within(directory: Path, root: Path) -> bool:
+    # Path.resolve() does not normalize spelling on a case-insensitive volume.
+    return any(root.samefile(parent) for parent in (directory, *directory.parents))
+
+
 def runner_temp_root(environ: dict) -> Path:
-    raw = environ.get("RUNNER_TEMP")
-    if not raw:
-        raise contract.GuardError("RUNNER_TEMP is required; this slice runs only "
-                                  "on a GitHub-hosted runner")
-    raw_path = Path(raw)
-    if not raw_path.is_absolute():
-        raise contract.GuardError("RUNNER_TEMP must be an absolute path")
-    if raw_path.is_symlink():
-        raise contract.GuardError("RUNNER_TEMP must not be a symlink")
-    if not raw_path.is_dir():
-        raise contract.GuardError("RUNNER_TEMP is missing")
-    if raw_path.stat().st_uid != os.getuid():
-        raise contract.GuardError("RUNNER_TEMP is not owned by the current user")
-    return raw_path.resolve()
+    if environ.get("RUNNER_TEMP") != str(HOSTED_RUNNER_TEMP):
+        raise contract.GuardError("RUNNER_TEMP must be the standard GitHub-hosted macOS temp directory")
+    root = require_canonical(HOSTED_RUNNER_TEMP, "RUNNER_TEMP")
+    if not root.is_dir() or root.stat().st_uid != os.getuid():
+        raise contract.GuardError("RUNNER_TEMP must be a real directory owned by the runner")
+    return root
+
+
+def require_runner_account() -> None:
+    import pwd
+
+    uid = os.getuid()
+    try:
+        account = pwd.getpwuid(uid)
+    except KeyError:
+        raise contract.GuardError("could not establish the GitHub-hosted macOS runner account") from None
+    home = require_canonical(HOSTED_RUNNER_HOME, "runner home")
+    if (uid == 0 or uid != os.geteuid() or account.pw_name != "runner"
+            or account.pw_dir != str(home) or not home.is_dir() or home.stat().st_uid != uid):
+        raise contract.GuardError("this slice requires the GitHub-hosted macOS runner account")
 
 
 def hosted_platform(environ: dict) -> dict[str, str]:
@@ -286,51 +297,47 @@ def hosted_platform(environ: dict) -> dict[str, str]:
 
 
 def bind_source_run(environ: dict, source: dict, expected_arch: str) -> dict[str, str]:
-    """Bind the source manifest to this exact repository/run/attempt/SHA."""
+    """Bind v1 source inputs to the trusted ref and this repository/run/attempt/SHA."""
     run = source["run"]
     if run["arch"] != expected_arch:
         raise contract.GuardError(
             "the source manifest architecture does not match the native runner")
     pairs = (("id", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"))
     for key, marker in pairs:
-        value = (environ.get(marker) or "").strip()
+        value = environ.get(marker)
         if not value or value != run[key]:
             raise contract.GuardError(
                 f"the source manifest is not from this exact run ({marker} mismatch)")
-    sha = (environ.get("GITHUB_SHA") or "").strip().lower()
+    if environ.get("GITHUB_REF") != HOSTED_REF:
+        raise contract.GuardError(f"GITHUB_REF must be {HOSTED_REF!r}")
+    sha = environ.get("GITHUB_SHA") or ""
     if contract.COMMIT_RE.fullmatch(sha) is None:
         raise contract.GuardError("GITHUB_SHA must be a full commit SHA")
     if source["new"]["commit"] != sha:
         raise contract.GuardError(
             "the new source commit is not the dispatched GITHUB_SHA")
-    return {"github_sha": sha}
+    return {"github_sha": sha, "github_ref": HOSTED_REF}
 
 
 def guard_hosted_path(path: Path, environ: dict, label: str, *,
                       must_exist: bool, must_not_exist: bool) -> Path:
-    """Resolve one path under RUNNER_TEMP, outside the workspace and user home."""
-    original = Path(path)
-    resolved = original.resolve()
+    """Require one unlinked path strictly inside the disposable temp topology."""
     root = runner_temp_root(environ)
-    if resolved == root or root not in resolved.parents:
+    raw_workspace = environ.get("GITHUB_WORKSPACE") or ""
+    workspace = require_canonical(Path(raw_workspace), "GITHUB_WORKSPACE")
+    if (raw_workspace != str(workspace) or not workspace.is_dir()
+            or directory_within(workspace, root) or directory_within(root, workspace)):
+        raise contract.GuardError("GITHUB_WORKSPACE must be a canonical directory disjoint from RUNNER_TEMP")
+    path = require_canonical(path, label)
+    if root not in path.parents:
         raise contract.GuardError(f"{label} must be a strict descendant of RUNNER_TEMP")
-    home = Path.home().resolve()
-    if home not in HOSTED_RUNNER_HOMES and (resolved == home or home in resolved.parents):
-        raise contract.GuardError(f"{label} must be outside the local user home")
-    workspace = environ.get("GITHUB_WORKSPACE")
-    if workspace:
-        checked_out = Path(workspace).resolve()
-        if (resolved == checked_out or checked_out in resolved.parents
-                or resolved in checked_out.parents):
-            raise contract.GuardError(f"{label} must be outside GITHUB_WORKSPACE")
-    if must_exist and (original.is_symlink() or not resolved.is_dir()):
+    if must_exist and not path.is_dir():
         raise contract.GuardError(f"{label} must be an existing real directory")
-    if must_not_exist and (original.is_symlink() or resolved.exists()):
+    if must_not_exist and path.exists():
         raise contract.GuardError(f"{label} must not exist yet")
-    parent = resolved.parent
-    if parent.is_symlink() or not parent.is_dir():
-        raise contract.GuardError(f"{label} parent must be a real directory")
-    return resolved
+    if not path.parent.is_dir() or path.parent.stat().st_uid != os.getuid():
+        raise contract.GuardError(f"{label} parent must be a real directory owned by the runner")
+    return path
 
 
 # --------------------------------------------------------------------------- #
@@ -340,27 +347,22 @@ def parse_lipo_archs(text: str) -> list[str]:
     return [item for item in text.replace("\n", " ").split() if item]
 
 
-def signature_is_unsigned_or_adhoc(text: str) -> bool:
-    if AUTHORITY_LINE.search(text):
-        return False
-    team = TEAM_LINE.search(text)
-    if team is not None and team.group("value").strip() not in ("", "not set"):
-        return False
-    if "not signed at all" in text:
-        return True
-    match = SIGNATURE_LINE.search(text)
-    return match is not None and match.group("value").strip() == "adhoc"
-
-
 def check_signature_status(runner: Runner, path: Path, label: str) -> None:
-    """Refuse any input that is already signed by anything but an ad-hoc linker."""
+    """Accept only the native unsigned diagnostic or a successful linker display."""
     result = runner.run([CODESIGN, "-d", "--verbose=4", str(path)], check=False,
                         label=f"{label} signature")
-    status = ((result.stdout or b"") + (result.stderr or b"")).decode(
-        "utf-8", "replace")
-    if not signature_is_unsigned_or_adhoc(status):
-        raise contract.GuardError(
-            f"{label} already carries a non-ad-hoc signature; refusing to overwrite it")
+    status = (result.stderr or b"").decode("utf-8", "replace")
+    if (result.returncode == 1 and not result.stdout
+            and status.rstrip("\n") == f"{path}: code object is not signed at all"):
+        return
+    if result.returncode == 0 and not result.stdout and LINKER_FLAGS.search(status):
+        lines = status.splitlines()
+        if ([line for line in lines if line.startswith("Signature=")] == ["Signature=adhoc"]
+                and [line for line in lines if line.startswith("TeamIdentifier=")] == ["TeamIdentifier=not set"]
+                and not any(line.startswith("Authority=") for line in lines)):
+            return
+    raise contract.GuardError(
+        f"{label} signature state is unexpected; refusing non-ad-hoc or non-linker inputs")
 
 
 def verify_regular_executable(runner: Runner, path: Path, expected_arch: str,
@@ -371,12 +373,21 @@ def verify_regular_executable(runner: Runner, path: Path, expected_arch: str,
         raise contract.GuardError(
             f"{label} contains {contract.TEST_ENDPOINT_MARKER.decode()}; "
             "test-endpoint inputs are refused")
+    error = f"{label} is not a native thin {expected_arch} Mach-O MH_EXECUTE"
+    with path.open("rb") as stream:
+        header = stream.read(MACH_HEADER.size)
+    if len(header) != MACH_HEADER.size:
+        raise contract.GuardError(error)
+    magic, cpu, _, filetype, command_count, command_bytes, _, _ = MACH_HEADER.unpack(header)
+    if ((magic, cpu, filetype) != (MH_MAGIC_64, MACH_CPU_TYPES[expected_arch], MH_EXECUTE)
+            or not command_count or command_bytes % 8
+            or not 8 * command_count <= command_bytes <= path.stat().st_size - MACH_HEADER.size):
+        raise contract.GuardError(error)
     text = runner.capture_stdout([XCRUN, "lipo", "-archs", str(path)],
                                  label=f"{label} architecture")
     archs = parse_lipo_archs(text)
     if archs != [expected_arch]:
-        raise contract.GuardError(
-            f"{label} is not a single {expected_arch} Mach-O executable")
+        raise contract.GuardError(error)
     check_signature_status(runner, path, label)
 
 
@@ -384,10 +395,10 @@ def verify_source_executables(runner: Runner, root: Path, expected_arch: str) ->
     """Check the regular app bundles/executables and the two inputs we will sign."""
     for side in ("old", "new"):
         bundle = contract.require_directory(root / side / "Alloto.app", f"{side} app bundle")
-        check_signature_status(runner, bundle, f"{side} app bundle")
         verify_regular_executable(
             runner, bundle / "Contents" / "MacOS" / contract.EXECUTABLE_NAME,
             expected_arch, f"{side} app executable")
+        check_signature_status(runner, bundle, f"{side} app bundle")
     for name in contract.PROBE_NAMES:
         verify_regular_executable(runner, root / "bin" / name, expected_arch,
                                   f"bin/{name}")
@@ -397,6 +408,11 @@ def verify_source_executables(runner: Runner, root: Path, expected_arch: str) ->
 # Secret env (read only after provenance and executable checks pass)
 # --------------------------------------------------------------------------- #
 def validate_env(environ: dict) -> dict[str, str]:
+    forbidden = [name for name in contract.FORBIDDEN_BUILD_ENV if environ.get(name)]
+    if forbidden:
+        raise contract.GuardError(
+            "the signing phase must not carry build/signing env: " + ", ".join(forbidden)
+        )
     values: dict[str, str] = {}
     missing: list[str] = []
     for name in contract.SECRET_ENV:
@@ -407,11 +423,6 @@ def validate_env(environ: dict) -> dict[str, str]:
             values[name] = value
     if missing:
         raise contract.GuardError("missing required signing secrets: " + ", ".join(missing))
-    forbidden = [name for name in contract.FORBIDDEN_BUILD_ENV if environ.get(name)]
-    if forbidden:
-        raise contract.GuardError(
-            "the signing phase must not carry build/signing env: " + ", ".join(forbidden)
-        )
     return values
 
 
@@ -527,7 +538,7 @@ class SigningKeychain:
             self._attempt(
                 problems, "could not delete the temporary signing keychain",
                 lambda: runner.run([SECURITY, "delete-keychain", str(self.path)],
-                                   check=False, label="delete-keychain"))
+                                   label="delete-keychain"))
         self._attempt(
             problems, "could not remove the temporary keychain file",
             lambda: self.path.unlink() if self.path.exists() else None)
@@ -573,14 +584,25 @@ def discover_identity(runner: Runner, keychain: Path) -> DeveloperIdentity:
 
 
 def discover_subject(runner: Runner, keychain: Path, identity: DeveloperIdentity) -> str:
-    pem = runner.run([SECURITY, "find-certificate", "-c", identity.full, "-p",
+    pem = runner.run([SECURITY, "find-certificate", "-a", "-c", identity.full, "-p",
                       str(keychain)], check=False, label="find-certificate")
-    if pem.returncode != 0 or not (pem.stdout or b"").strip():
-        return identity.full
-    subject = runner.run([OPENSSL, "x509", "-noout", "-subject"], input_bytes=pem.stdout,
-                         check=False, label="openssl-subject")
-    text = (subject.stdout or b"").decode("utf-8", "replace").strip()
-    return text or identity.full
+    if pem.returncode != 0 or not re.fullmatch(
+            rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----",
+            (pem.stdout or b"").strip()):
+        raise contract.GuardError("could not obtain exactly one Developer ID certificate for its subject")
+    subject = runner.run([OPENSSL, "x509", "-noout", "-subject", "-nameopt", "RFC2253,-esc_msb"],
+                         input_bytes=pem.stdout, check=False, label="openssl-subject")
+    if subject.returncode != 0:
+        raise contract.GuardError("could not extract the Developer ID certificate subject")
+    try:
+        text = (subject.stdout or b"").decode("utf-8").rstrip("\r\n")
+    except UnicodeError:
+        raise contract.GuardError("could not decode the Developer ID certificate subject") from None
+    fields = subject_components(text)
+    if ([value for key, _, value in fields if key == "CN"] != [identity.full]
+            or [value for key, _, value in fields if key == "OU"] != [identity.team]):
+        raise contract.GuardError("the certificate subject does not match the Developer ID identity")
+    return text
 
 
 # --------------------------------------------------------------------------- #
@@ -604,7 +626,7 @@ def sign_app(runner: Runner, identity: DeveloperIdentity, keychain: Path, app: P
     identifier = codesign_identifier(runner, app)
     if identifier != contract.APP_IDENTIFIER:
         raise contract.GuardError(
-            f"the signed app identifier is {identifier!r}, expected {contract.APP_IDENTIFIER!r}")
+            f"the signed app does not have identifier {contract.APP_IDENTIFIER!r}")
 
 
 def notarize(runner: Runner, artifact: Path, key: Path, key_id: str, issuer: str) -> None:
@@ -619,7 +641,7 @@ def notarize(runner: Runner, artifact: Path, key: Path, key_id: str, issuer: str
         raise contract.GuardError("notarytool did not return a JSON status document")
     status = document.get("status")
     if status != "Accepted":
-        raise contract.GuardError(f"notarization was not accepted (status={status!r})")
+        raise contract.GuardError("notarization was not accepted")
 
 
 def staple(runner: Runner, artifact: Path) -> None:
@@ -655,10 +677,9 @@ def sign_probe(runner: Runner, identity: DeveloperIdentity, keychain: Path, prob
                 str(probe)], label="codesign probe")
     runner.run([CODESIGN, "--verify", "--strict", str(probe)], label="codesign verify probe")
     identifier = codesign_identifier(runner, probe)
-    if identifier == contract.APP_IDENTIFIER or identifier != contract.PROBE_IDENTIFIER:
+    if identifier != contract.PROBE_IDENTIFIER:
         raise contract.GuardError(
-            f"the probe identifier is {identifier!r}; it must be "
-            f"{contract.PROBE_IDENTIFIER!r} and never {contract.APP_IDENTIFIER!r}")
+            f"the signed probe does not have identifier {contract.PROBE_IDENTIFIER!r}")
 
 
 # --------------------------------------------------------------------------- #
@@ -675,11 +696,11 @@ def plan_lines(source: dict, out: Path, scratch: Path) -> list[str]:
         "::add-mask::<developer-id-full-identity>",
         "::add-mask::<developer-id-team-id>",
         "execute only: positive GitHub-hosted macOS ARM64/X64, bound to the exact "
-        "repository/run/attempt/SHA",
-        "execute only: source/out/scratch strict RUNNER_TEMP descendants, outside "
-        "GITHUB_WORKSPACE and the local user home",
-        "execute only: refuse a test-endpoint marker, non-native Mach-O, or an "
-        "already non-ad-hoc signed input",
+        f"repository/{HOSTED_REF}/run/attempt/SHA",
+        f"execute only: canonical source/out/scratch under {HOSTED_RUNNER_TEMP}, "
+        "disjoint from GITHUB_WORKSPACE; source parents unlinked and out/scratch fresh",
+        "execute only: native thin Mach-O MH_EXECUTE, unsigned or linker-ad-hoc, "
+        "with no test-endpoint marker",
         f"RUN {SECURITY} list-keychains -d user  (capture prior search list)",
         f"RUN {SECURITY} create-keychain -p <redacted> {scratch}/keychain/signing.keychain-db",
         f"RUN {SECURITY} list-keychains -d user -s {scratch}/keychain/signing.keychain-db "
@@ -687,7 +708,8 @@ def plan_lines(source: dict, out: Path, scratch: Path) -> list[str]:
         f"RUN {SECURITY} import {scratch}/certificate.p12 -k <keychain> -P <redacted> -T {CODESIGN} -T {SECURITY}",
         f"RUN {SECURITY} set-key-partition-list -S {PARTITION_LIST} -s -k <redacted> <keychain>",
         f"RUN {SECURITY} find-identity -v -p codesigning <keychain>  (resolve exactly one Developer ID)",
-        f"RUN {OPENSSL} x509 -noout -subject  (mask subject before any emission)",
+        f"RUN {OPENSSL} x509 -noout -subject -nameopt RFC2253,-esc_msb  "
+        "(require the matching subject and mask it before signing)",
     ]
     for side in ("old", "new"):
         lines += [
@@ -790,23 +812,27 @@ def _cleanup_sealing(runner: Runner, keychain: SigningKeychain | None,
 
 
 def execute(source_root: Path, out: Path, scratch: Path) -> dict:
-    environ = dict(os.environ)
+    environ = os.environ
     # Provenance and input hygiene are proven *before* any secret is read.
+    hosted = hosted_platform(environ)
+    require_runner_account()
     source_root = guard_hosted_path(source_root, environ, "--source",
                                     must_exist=True, must_not_exist=False)
-    source = contract.load_source(source_root)
-    hosted = hosted_platform(environ)
-    binding = bind_source_run(environ, source, hosted["arch"])
     out = guard_hosted_path(out, environ, "--out",
                             must_exist=False, must_not_exist=True)
     scratch = guard_hosted_path(scratch, environ, "--scratch",
                                 must_exist=False, must_not_exist=True)
     if scratch == out or scratch in out.parents or out in scratch.parents:
-        # Out and scratch must both be fresh; do not nest one in the other.
         raise contract.GuardError("--out and --scratch must be distinct fresh directories")
+    if directory_within(out.parent, source_root) or directory_within(scratch.parent, source_root):
+        raise contract.GuardError("--out and --scratch must not be inside --source")
+    source, source_digest = contract.load_source_with_digest(source_root)
+    binding = bind_source_run(environ, source, hosted["arch"])
 
     logger = Logger()
-    runner = Runner(logger, build_child_env(environ))
+    child_env = build_child_env(environ)
+    child_env.update(HOME=str(HOSTED_RUNNER_HOME), TMPDIR=str(HOSTED_RUNNER_TEMP), LC_ALL="C")
+    runner = Runner(logger, child_env)
     verify_source_executables(runner, source_root, hosted["arch"])
 
     secrets_env = validate_env(environ)
@@ -821,6 +847,7 @@ def execute(source_root: Path, out: Path, scratch: Path) -> dict:
     scratch.mkdir(mode=0o700, parents=False)
 
     try:
+        runner.base_env["TMPDIR"] = str(scratch)
         certificate = scratch / "certificate.p12"
         private_key = scratch / "notary-key.p8"
         _write_secret(certificate, decode_certificate(secrets_env["APPLE_CERTIFICATE"]))
@@ -848,7 +875,7 @@ def execute(source_root: Path, out: Path, scratch: Path) -> dict:
         notarize_zip_root.mkdir(mode=0o700)
         dmg_stage_root = scratch / "dmg"
         dmg_stage_root.mkdir(mode=0o700)
-        out.mkdir(mode=0o700, parents=True)
+        out.mkdir(mode=0o700, parents=False)
 
         signed_apps: dict[str, Path] = {}
         for side in ("old", "new"):
@@ -908,13 +935,13 @@ def execute(source_root: Path, out: Path, scratch: Path) -> dict:
         document = {
             "schema": contract.SEALED_SCHEMA,
             "kind": contract.SEALED_KIND,
-            "source_manifest_sha256": contract.digest_file(source_root / "manifest.json"),
+            "source_manifest_sha256": source_digest,
             "run": source["run"],
             "provenance": {
                 "runner_environment": HOSTED_ENVIRONMENT,
                 "runner_arch": hosted["runner_arch"],
                 "native_arch": hosted["arch"],
-                "github_sha": binding["github_sha"],
+                **binding,
             },
             "identity_masked": True,
             "apps_notarized_and_stapled": True,

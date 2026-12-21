@@ -101,15 +101,21 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
   `TART_CI=1`；不满足任一项就拒绝（不接受“仅缺省”或 self-hosted）；
 - **原生架构**：`RUNNER_ARCH` 必须是 `ARM64` 或 `X64`，`platform.machine()`
   必须与之匹配，且源 manifest 的 `run.arch` 与 Mach-O 实际架构必须一致；
-- **同 run/SHA 绑定**：源 manifest 的 `run.id` / `run.attempt` 必须等于本次
-  `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`；`new.commit` 必须等于 `GITHUB_SHA`；
-- **scratch 边界**：已解析的 `--source` / `--out` / `--scratch` 必须都是
-  `RUNNER_TEMP` 的严格子路径，且不在 `GITHUB_WORKSPACE` 或本机真实用户 home
-  内；`RUNNER_TEMP` 必须是当前用户拥有的真实目录（非符号链接）；
+- **同 run/ref/SHA 绑定**：要求 `GITHUB_REF=refs/heads/main`；源 manifest 的
+  `run.id` / `run.attempt` 必须等于本次 `GITHUB_RUN_ID` / `GITHUB_RUN_ATTEMPT`，
+  `new.commit` 必须等于 `GITHUB_SHA`。源 manifest v1 格式不变；sealed manifest
+  记录已校验的 manifest 原始字节摘要和本次 ref；
+- **scratch 边界**：只允许 macOS `runner` 账户的标准临时目录
+  `/Users/runner/work/_temp`，必须与绝对、规范的 `GITHUB_WORKSPACE` 不重叠。
+  `--source` / `--out` / `--scratch` 必须是该临时目录下没有符号链接的绝对子路径；
+  读取源文件前拒绝链接的 `old` / `new` / `bin`；`--out` / `--scratch` 必须全新、
+  互不嵌套且不在源目录内；
 - **真实可执行文件**：两侧 `Alloto.app` 的 EXE 与两个 `probe-old/probe-new` 都不许
-  包含 `ALLOTO_TEST_ENDPOINT_PORT`；`xcrun lipo -archs` 必须只报告一个与
-  `run.arch` 一致的架构；`codesign -d --verbose=4` 只接受“未签名”或 linker
-  ad-hoc（`Signature=adhoc`、无 `Authority=`、`TeamIdentifier=not set`），
+  包含 `ALLOTO_TEST_ENDPOINT_PORT`；文件头必须是原生 thin `MH_EXECUTE`，且
+  `xcrun lipo -archs` 必须成功并仅报告与 `run.arch` 一致的架构；
+  `codesign -d --verbose=4` 只接受明确的未签名诊断（退出码 1）或成功的 linker
+  ad-hoc（`flags=0x20002(adhoc,linker-signed)`、`Signature=adhoc`、无 `Authority=`、
+  `TeamIdentifier=not set`），
   **绝不覆盖已由 Developer ID 签名的输入**；
 - 以上通过后才读取五个 secret；`--plan` / `--verify-source` 仍然完全离线，
   不需要 hosted 环境或 secret。
@@ -126,7 +132,7 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
 
 只使用这五个；seal 阶段拒绝 `CARGO_PACKAGER_SIGN_PRIVATE_KEY*` 和
 `CARGO_BUILD_TARGET` 等构建变量。所有 Apple 工具都只拿到显式最小环境
-（固定 `PATH`、`HOME`、`TMPDIR` 等白名单），不会继承 `APPLE_*`、
+（固定 `PATH`、`HOME` 为 runner home、`TMPDIR` 为校验过的 runner temp / scratch），不会继承 `APPLE_*`、
 `CARGO_*`、`GITHUB_TOKEN` 或其它父进程变量。
 
 ### 动态 Developer ID 与 mask 顺序
@@ -139,8 +145,9 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
    只核对未变；
 3. 用 `security find-identity -v -p codesigning <keychain>` 动态解析**恰好一个**
    `Developer ID Application: Name (TEAMID)`；零个或多个都拒绝（不猜）；
-4. 解析证书 subject，然后**先**对所有原始敏感值发出 GitHub `::add-mask::`：
-   完整 subject、subject 的每个 `key=value`/裸值、name、full identity、Team ID；
+4. 必须成功提取唯一证书的 RFC2253 subject，且 CN / OU 分别匹配 identity / Team ID；
+   不回退到 identity 字符串。签名前对完整 subject、每个 `key=value`/裸值、name、
+   full identity 和 Team ID 发出 GitHub `::add-mask::`；
 5. 之后任何日志都经过脱敏；任何 Apple 工具失败都只报告 label 和退出码，
    **不输出原始工具文本**（无论是否做过字面量替换），失败路径也不打印 secret。
 
@@ -195,8 +202,8 @@ xcrun --sdk macosx swiftc -O -suppress-warnings \
   恢复并核对 search list、核对默认 keychain、删除 secret 文件、递归删除
   `--scratch`；任一步失败都继续后面的步骤，最后核对 keychain 目录/文件/
   sidecar 与私有 scratch 树确已消失；
-- `sealed-manifest.json` **只在清理确认成功之后**写出；任何失败都不会留下
-  success manifest（写入也是临时文件 + rename）；
+- `sealed-manifest.json` **只在清理确认成功之后**以临时文件 + rename 写出；即使
+  手动文件清理和 search list 恢复成功，`delete-keychain` 非零退出仍禁止写出 success manifest；
 - 清理在任何构建产物可能运行之前完成；本切片本身不运行任何构建产物。
 
 ### 不做的事
@@ -233,7 +240,7 @@ python3 -B -m unittest discover -s scripts/release/macos-signing/tests -p 'test_
 
 测试覆盖：契约/摘要/大小校验、test-endpoint 与非 regular 拒绝、secret-free
 guard、待交付输入的 `PENDING` 退出码、pair 组装的通过/失败、mask 先于敏感输出、
-脱敏（含 subject 组件的两种 openssl 形式）、动态 identity 解析（单/多）、只允许
+脱敏（含 RFC2253 转义组件）、动态 identity 解析（单/多）、只允许
 Apple 工具、plan 中 probe 只能是 `ai.alloto.desktop.keychain-test`、hosted 正标记
 与 Tart/self-hosted 拒绝、同 run/attempt/SHA 绑定、RUNNER_TEMP/workspace 边界、
 EXE 的 test-endpoint/Mach-O 架构/已有 Developer ID 签名拒绝、最小子环境、无原始
@@ -241,8 +248,7 @@ EXE 的 test-endpoint/Mach-O 架构/已有 Developer ID 签名拒绝、最小子
 
 ## 五、已验证 / 未验证
 
-- 已验证（本机离线）：三个 Python 文件 `py_compile` 通过；上述 46 个 inert
-  测试全部通过；plan/verify 不写文件、不调用签名工具。
+- 本机验证只用上述 inert 测试；plan/verify 不写文件、不调用签名工具。
 - **未验证**：真实 `codesign`/`notarytool`/`stapler`、真实 Developer ID 证书、
   真实 hosted keychain 生命周期、真实 probe 二进制、真实 #90 验收接口、以及
   任何 workflow 接线。这些都需要后续切片或人类批准后再做。

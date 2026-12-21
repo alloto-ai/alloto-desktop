@@ -24,9 +24,10 @@ import signing_contract as contract  # noqa: E402
 
 
 def _macho(cputype: int) -> bytes:
-    """A minimal 64-bit little-endian Mach-O executable header."""
-    header = struct.pack("<IiiIIIII", 0xFEEDFACF, cputype, 0, 2, 0, 0, 0, 0)
-    return header + b"\0" * 64
+    """An inert thin Mach-O executable header and LC_MAIN."""
+    subtype = 3 if cputype == 0x01000007 else 0
+    main = struct.pack("<IIQQ", 0x80000028, 24, 56, 0)
+    return struct.pack("<8I", 0xFEEDFACF, cputype, subtype, 2, 1, len(main), 0, 0) + main
 
 
 MACHO_ARM64 = _macho(0x0100000C)
@@ -39,10 +40,10 @@ ORIGIN_MAIN = "3" * 40
 
 
 def write_app(app: Path, version: str, *, bundle_id: str = contract.APP_IDENTIFIER,
-              minimum: str = "12.0") -> Path:
+              minimum: str = "12.0", payload: bytes = EXECUTABLE_BYTES) -> Path:
     executable = app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
     executable.parent.mkdir(parents=True, exist_ok=True)
-    executable.write_bytes(EXECUTABLE_BYTES)
+    executable.write_bytes(payload)
     os.chmod(executable, 0o755)
     info = {
         "CFBundleIdentifier": bundle_id,
@@ -57,12 +58,12 @@ def write_app(app: Path, version: str, *, bundle_id: str = contract.APP_IDENTIFI
     return executable
 
 
-def make_bins(bin_dir: Path) -> dict[str, Path]:
+def make_bins(bin_dir: Path, *, payload: bytes = EXECUTABLE_BYTES) -> dict[str, Path]:
     bin_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, Path] = {}
     for index, name in enumerate(contract.BIN_NAMES):
         path = bin_dir / name
-        path.write_bytes(EXECUTABLE_BYTES + f"# inert {name} {index}\n".encode())
+        path.write_bytes(payload + f"# inert {name} {index}\n".encode())
         os.chmod(path, 0o755)
         paths[name] = path
     return paths
@@ -94,9 +95,10 @@ def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False
     root.mkdir(parents=True, exist_ok=True)
     old_app = root / "old" / "Alloto.app"
     new_app = root / "new" / "Alloto.app"
-    write_app(old_app, old_version)
-    write_app(new_app, new_version)
-    paths = make_bins(root / "bin")
+    payload = MACHO_X86_64 if arch == "x86_64" else MACHO_ARM64
+    write_app(old_app, old_version, payload=payload)
+    write_app(new_app, new_version, payload=payload)
+    paths = make_bins(root / "bin", payload=payload)
     manifest = {
         "schema": contract.SCHEMA,
         "kind": contract.KIND,
@@ -163,15 +165,7 @@ def make_pair(root: Path, *, old_version: str = "0.1.0", new_version: str = "0.1
 
 
 def clean_env() -> dict[str, str]:
-    env = dict(os.environ)
-    for name in contract.SECRET_ENV + contract.FORBIDDEN_BUILD_ENV:
-        env.pop(name, None)
-    env.pop("ALLOTO_TEST_ENDPOINT", None)
-    env.pop("ALLOTO_TEST_ENDPOINT_PORT", None)
-    env.pop("GITHUB_ACTIONS", None)
-    env.pop("RUNNER_TEMP", None)
-    env.pop("GITHUB_WORKSPACE", None)
-    return env
+    return {"PATH": os.defpath}
 
 
 RUNNER_ARCH = {"arm64": "ARM64", "x86_64": "X64"}.get(platform.machine(), "ARM64")
@@ -189,6 +183,7 @@ def hosted_env(runner_temp: Path, *, run_id: str = "1234567890",
         "GITHUB_REPOSITORY": contract.REPOSITORY,
         "GITHUB_RUN_ID": run_id,
         "GITHUB_RUN_ATTEMPT": attempt,
+        "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": sha,
         "RUNNER_TEMP": str(runner_temp),
     })

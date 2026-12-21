@@ -198,15 +198,20 @@ def tree_digest(root: Path) -> dict[str, object]:
     return {"sha256": value.hexdigest(), "bytes": total, "files": len(entries)}
 
 
-def load_json(path: Path, label: str) -> dict:
+def _read_json(path: Path, label: str) -> tuple[dict, bytes]:
     path = require_regular_file(path, label)
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        payload = path.read_bytes()
+        value = json.loads(payload.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         fail(f"{label} is not readable JSON: {exc}")
     if not isinstance(value, dict):
         fail(f"{label} must be a JSON object")
-    return value
+    return value, payload
+
+
+def load_json(path: Path, label: str) -> dict:
+    return _read_json(path, label)[0]
 
 
 def mapping(value, label: str) -> dict:
@@ -258,8 +263,9 @@ def run_marker(container: dict, key: str, label: str) -> str:
 
 def _verify_app(root: Path, side: str, record: dict, version: str) -> None:
     app = require_directory(root / side / "Alloto.app", f"{side} app bundle")
-    executable = require_regular_file(app / "Contents" / "MacOS" / EXECUTABLE_NAME,
-                                      f"{side} app executable")
+    contents = require_directory(app / "Contents", f"{side} app Contents")
+    macos = require_directory(contents / "MacOS", f"{side} app MacOS")
+    executable = require_regular_file(macos / EXECUTABLE_NAME, f"{side} app executable")
     if not os.access(executable, os.X_OK) or executable.stat().st_size == 0:
         fail(f"{side} app executable is empty or not owner-executable")
     if digest_file(executable) != digest_value(record, "app_executable_sha256", side):
@@ -364,6 +370,12 @@ def validate_source_manifest(data: dict, root: Path, *, verify_files: bool = Tru
 
 
 def load_source(root: Path) -> dict:
+    return load_source_with_digest(root)[0]
+
+
+def load_source_with_digest(root: Path) -> tuple[dict, str]:
     root = require_directory(Path(root), "source root")
-    manifest = load_json(root / "manifest.json", "source manifest")
-    return validate_source_manifest(manifest, root)
+    for name in ("old", "new", "bin"):
+        require_directory(root / name, f"source {name} directory")
+    manifest, payload = _read_json(root / "manifest.json", "source manifest")
+    return validate_source_manifest(manifest, root), digest_bytes(payload)
