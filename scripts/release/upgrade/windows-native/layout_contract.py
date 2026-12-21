@@ -61,6 +61,46 @@ NSIS_PLUGIN_PINS: dict[str, str | None] = {
     "NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll": None,
     "NSIS/Plugins/x86-unicode/ApplicationID.dll": None,
 }
+# Upstream provenance inspected on 2026-12-21 from the pinned cargo-packager
+# 0.11.8 source and the public release metadata. These records are diagnostic:
+# they are not digests and must never fill NSIS_PLUGIN_PINS. A digest computed
+# from bytes fetched on this machine is not an upstream commitment, and a SHA-1
+# commitment is not the reviewed SHA-256 this trial requires. No signature
+# analysis was performed.
+NSIS_PLUGIN_PROVENANCE: dict[str, dict[str, str | None]] = {
+    "NSIS/Plugins/x86-unicode/ApplicationID.dll": {
+        "download": "https://github.com/tauri-apps/binary-releases/releases/download/nsis-plugins-v0/NSIS-ApplicationID.zip",
+        "upstream": (
+            "connectiblutz/NSIS-ApplicationID release 1.1 "
+            "(tag commit ad7e5084c69342d8f9fa7c66c6a135ca04e3c284), re-uploaded "
+            "under tauri-apps/binary-releases tag nsis-plugins-v0 "
+            "(release target branch dev, tag commit 826d39332614fbeefc9dbdbcb8c7ffa38a20af34)"
+        ),
+        "upstream_sha256": None,
+        "upstream_sha1": None,
+    },
+    "NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll": {
+        "download": "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.2.1/nsis_tauri_utils.dll",
+        "upstream": (
+            "tauri-apps/nsis-tauri-utils tag nsis_tauri_utils-v0.2.1 "
+            "(commit c3a4447060a260c5e4e09d94284948c4f864da02)"
+        ),
+        "upstream_sha256": None,
+        "upstream_sha1": "53A7CFAEB6A4A9653D6D5FBFF02A3C3B8720130A",
+    },
+}
+# cargo-packager 0.11.8 also downloads the NSIS toolchain on Windows. Its crate
+# source verifies only a SHA-1 and publishes no SHA-256, so this package input
+# is not pinnable from the reviewed upstream material either.
+NSIS_TOOLCHAIN_PROVENANCE: dict[str, str | None] = {
+    "download": "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.9/nsis-3.09.zip",
+    "upstream": (
+        "SourceForge NSIS 3.09, re-uploaded under tauri-apps/binary-releases "
+        "tag nsis-3.9 (release target branch dev)"
+    ),
+    "upstream_sha256": None,
+    "upstream_sha1": "586855A743A6E0ADE203D8758AF303A48EE0716B",
+}
 # Matching cache files after packaging do not prove those bytes went into the installer.
 NSIS_PLUGIN_PROVISIONING_REVIEWED = False
 
@@ -101,9 +141,10 @@ PENDING = (
     "installation remains pending.",
     "No real user profile, credential, production endpoint, or signed/published package is "
     "read or written; the witness is synthetic test data.",
-    "The NSIS plugin chain (NSIS-ApplicationID.zip and nsis_tauri_utils.dll) has no reviewed "
-    "SHA-256 pin in this repository; the trial's own preflight refuses, so this trial "
-    "is a draft and must not be run until that chain is pinned and provisioned.",
+    "The NSIS plugin/toolchain chain has no reviewed SHA-256 upstream pin: the "
+    "ApplicationID asset publishes no digest at all, while nsis_tauri_utils.dll and "
+    "nsis-3.09.zip publish only SHA-1. The trial's own preflight refuses, so this trial "
+    "is a draft and must not be run until verified provisioning exists.",
 )
 
 
@@ -115,12 +156,37 @@ def is_sha256(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
-def require_trial_ready() -> None:
-    unresolved = [path for path, pin in NSIS_PLUGIN_PINS.items() if not is_sha256(pin)]
-    if unresolved:
-        raise ContractError("no reviewed SHA-256 pin for NSIS plugin(s): " + ", ".join(unresolved))
+def provenance_gaps() -> list[str]:
+    """Return every unreviewed plugin/toolchain provenance gap, with its source."""
+    gaps = []
+    for path, pin in NSIS_PLUGIN_PINS.items():
+        if is_sha256(pin):
+            continue
+        record = NSIS_PLUGIN_PROVENANCE.get(path, {})
+        commitment = (
+            f"only SHA-1 {record.get('upstream_sha1')}"
+            if record.get("upstream_sha1")
+            else "no upstream digest"
+        )
+        gaps.append(
+            f"no reviewed SHA-256 pin for NSIS plugin {path}; "
+            f"{record.get('upstream', 'unrecorded upstream')} publishes {commitment}"
+        )
+    if not is_sha256(NSIS_TOOLCHAIN_PROVENANCE.get("upstream_sha256")):
+        gaps.append(
+            "no reviewed SHA-256 pin for the NSIS toolchain nsis-3.09.zip; "
+            f"{NSIS_TOOLCHAIN_PROVENANCE['upstream']} publishes only SHA-1 "
+            f"{NSIS_TOOLCHAIN_PROVENANCE['upstream_sha1']}"
+        )
     if not NSIS_PLUGIN_PROVISIONING_REVIEWED:
-        raise ContractError("NSIS plugin provisioning and installer provenance are not reviewed")
+        gaps.append("NSIS plugin provisioning and installer provenance are not reviewed")
+    return gaps
+
+
+def require_trial_ready() -> None:
+    gaps = provenance_gaps()
+    if gaps:
+        raise ContractError("; ".join(gaps))
 
 
 def packager_digest_errors(packager: dict[str, Any]) -> list[str]:

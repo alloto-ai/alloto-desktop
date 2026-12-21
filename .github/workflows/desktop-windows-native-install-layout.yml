@@ -35,11 +35,16 @@
 #     runner temp root and created exclusively, so a refusal cannot follow a
 #     symlink and overwrite a caller-supplied path.
 #
-# Draft status: cargo-packager 0.11.8 downloads NSIS-ApplicationID.zip with no
-# digest and pins only a SHA-1 for nsis_tauri_utils.dll, so no trusted SHA-256
-# plugin chain exists. This workflow and the direct trial refuse while the
-# trial-local pins and verified packaging provenance are unresolved. The
-# existing packaging entry point and workflows are unaffected.
+# Draft status: upstream provenance was checked against the pinned
+# cargo-packager 0.11.8 source and public release metadata. The
+# NSIS-ApplicationID.zip asset (tauri-apps/binary-releases tag nsis-plugins-v0,
+# original connectiblutz/NSIS-ApplicationID release 1.1) publishes no digest at
+# all, and the other package inputs publish only SHA-1
+# (nsis_tauri_utils.dll 53A7CFAE...; nsis-3.09.zip 586855A7...). No reviewed
+# SHA-256 plugin/toolchain pin exists, and bytes fetched here are never treated
+# as trust. This workflow and the direct trial refuse before packaging, writing
+# an observation, or running an installer. The existing packaging entry point
+# and workflows are unaffected.
 #
 # Not claimed even on a green run: the app's runtime data root (#17), uninstall
 # cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater

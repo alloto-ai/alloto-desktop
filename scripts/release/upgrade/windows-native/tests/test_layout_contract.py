@@ -229,6 +229,58 @@ class WindowsPathTests(unittest.TestCase):
         )
 
 
+class ProvenanceTests(unittest.TestCase):
+    """The checked upstream identities are not digests and must not enable the trial."""
+
+    def test_upstream_records_publish_no_sha256_pin(self) -> None:
+        self.assertEqual(
+            contract.NSIS_PLUGIN_PINS,
+            {
+                "NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll": None,
+                "NSIS/Plugins/x86-unicode/ApplicationID.dll": None,
+            },
+        )
+        for path, record in contract.NSIS_PLUGIN_PROVENANCE.items():
+            self.assertIsNone(record["upstream_sha256"], path)
+            self.assertIn("upstream", record)
+        application_id = contract.NSIS_PLUGIN_PROVENANCE[
+            "NSIS/Plugins/x86-unicode/ApplicationID.dll"
+        ]
+        self.assertIsNone(application_id["upstream_sha1"])
+        self.assertIn(
+            "ad7e5084c69342d8f9fa7c66c6a135ca04e3c284", application_id["upstream"]
+        )
+        self.assertIn(
+            "826d39332614fbeefc9dbdbcb8c7ffa38a20af34", application_id["upstream"]
+        )
+        tauri_utils = contract.NSIS_PLUGIN_PROVENANCE[
+            "NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll"
+        ]
+        self.assertEqual(
+            tauri_utils["upstream_sha1"].lower(),
+            "53a7cfaeb6a4a9653d6d5fbff02a3c3b8720130a",
+        )
+        self.assertIsNone(contract.NSIS_TOOLCHAIN_PROVENANCE["upstream_sha256"])
+        self.assertEqual(
+            contract.NSIS_TOOLCHAIN_PROVENANCE["upstream_sha1"].lower(),
+            "586855a743a6e0ade203d8758af303a48ee0716b",
+        )
+
+    def test_readiness_names_each_missing_upstream_and_stays_closed(self) -> None:
+        text = "\n".join(contract.provenance_gaps())
+        for needle in (
+            "ApplicationID.dll",
+            "nsis_tauri_utils.dll",
+            "nsis-3.09.zip",
+            "ad7e5084c69342d8f9fa7c66c6a135ca04e3c284",
+            "c3a4447060a260c5e4e09d94284948c4f864da02",
+            "no upstream digest",
+        ):
+            self.assertIn(needle, text)
+        with self.assertRaisesRegex(contract.ContractError, "no reviewed SHA-256 pin"):
+            contract.require_trial_ready()
+
+
 class VerdictTests(unittest.TestCase):
     def setUp(self) -> None:
         self.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))

@@ -57,24 +57,33 @@ scripts/release/upgrade/windows-native/
 `layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
 的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
 
-## NSIS 插件链：未钉死，试验保持草稿且不得运行
+## NSIS 插件与打包输入：上游可追溯性已核对，仍无可用 SHA-256，试验保持草稿
 
-本目录只钉死了 cargo-packager 0.11.8 的 crate 归档和 `installer.nsi` 模板。真正的
-NSIS 插件由 cargo-packager 在打包时下载，其中：
+2026-12-21 对钉死的 `cargo-packager 0.11.8` 归档源码和公开发布元数据做了只读核对。
+结论是**不充分**：没有一个可复核的上游 SHA-256 承诺，不能把“本机下载后算出的摘要”
+补成信任，也没有做任何签名分析。
 
-- `nsis_tauri_utils.dll` 只有 cargo-packager 源码里的 SHA-1，没有本仓库复核过的 SHA-256；
-- `NSIS-ApplicationID.zip`（提供 `ApplicationID.dll`）在 cargo-packager 0.11.8 里
-  **完全没有摘要**。
+| 打包输入 | 已核对的上游身份 | 上游摘要承诺 | 结论 |
+| --- | --- | --- | --- |
+| `ApplicationID.dll`（来自 `NSIS-ApplicationID.zip`） | cargo-packager 下载 `tauri-apps/binary-releases` 的 `nsis-plugins-v0` 资产；发布目标是分支 `dev`，标签提交 `826d3933…`。发布说明注明原始文件来自 `connectiblutz/NSIS-ApplicationID` 的 `1.1` 发布（标签提交 `ad7e5084…`） | **无。** 两个发布资产都没有摘要，原始发布正文为空 | 没有可钉死的上游摘要 |
+| `nsis_tauri_utils.dll` | `tauri-apps/nsis-tauri-utils` 的 `nsis_tauri_utils-v0.2.1`，标签提交 `c3a44470…`；发布正文与 cargo-packager 源码都写着同一个 SHA-1 | 只有 SHA-1 `53A7CFAE…130A` | 不能当作复核过的 SHA-256 |
+| `nsis-3.09.zip`（Windows 上的 NSIS 工具链） | `tauri-apps/binary-releases` 的 `nsis-3.9` 资产，发布目标同样是分支 `dev`；原始文件来自 SourceForge | 只有 cargo-packager 源码里的 SHA-1 `586855A7…716b` | 不能当作复核过的 SHA-256 |
 
-因此本试验在 `layout_contract.py` 将两个插件 SHA-256 留为 `None`。新 workflow 在打包前
-失败关闭，直接调用 `run_native_trial.py` 也在准备观测目录、写见证或运行安装器之前拒绝。
-即使仅补齐这两个摘要，闸门也不会放行：还需要另行复核并实现打包前的验证/预置步骤，证明
-实际安装包来自已验证的插件，而不是仅在事后看到缓存匹配。现有共享打包入口及 workflow 不受影响。
+`cargo-packager 0.11.8` 的 crate 归档和 `installer.nsi` 模板本身仍由已合入的 SHA-256
+钉死，来源是 crates.io 索引 checksum。问题只在上述预编译插件和 NSIS 工具链。
+
+因此 `layout_contract.py` 继续把两个插件 SHA-256 留为 `None`，并把上述上游身份记录在
+`NSIS_PLUGIN_PROVENANCE` / `NSIS_TOOLCHAIN_PROVENANCE` 中；拒绝信息会逐项列出缺失的
+来源。闸门在打包、准备观测目录、写见证或运行安装器之前失败关闭，直接调用
+`run_native_trial.py` 也拒绝。即使只补齐本机算出的两个摘要，闸门仍不会放行：还要另行
+复核并实现打包前验证/预置步骤，证明实际安装包来自已验证的插件，而不是仅在事后看到
+缓存匹配。现有共享打包入口及 workflow 不受影响。
 
 ## 试验步骤（同一次全新 runner 内）
 
-1. 前置检查，全部必须为真：草稿闸门通过，crate 归档和 NSIS 模板摘要、原生缓存中的两个插件
-   摘要以及 cargo-packager 版本探测全部匹配后，才准备观测目录。安装前还要求：
+1. 前置检查，全部必须为真：草稿闸门通过（两个插件和 NSIS 工具链都有复核过的 SHA-256
+   来源），crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要、NSIS 工具链摘要以及
+   cargo-packager 版本探测全部匹配后，才准备观测目录。安装前还要求：
    `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
    不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
    （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point

@@ -36,6 +36,12 @@ INSTALLER_SHA = "1" * 64
 def enable_fixture_pins(test: unittest.TestCase) -> None:
     test.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
     test.enterContext(patch.object(contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True))
+    test.enterContext(
+        patch.dict(
+            contract.NSIS_TOOLCHAIN_PROVENANCE,
+            {"upstream_sha256": "a" * 64},
+        )
+    )
 
 
 def _key(raw: str) -> tuple[str, ...]:
@@ -268,6 +274,13 @@ class DraftTrialTests(unittest.TestCase):
     def test_resolved_pins_alone_do_not_enable_trial(self) -> None:
         with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS):
             with self.assertRaisesRegex(contract.ContractError, "provisioning.*not reviewed"):
+                contract.require_trial_ready()
+
+    def test_toolchain_gap_alone_keeps_the_trial_closed(self) -> None:
+        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS), patch.object(
+            contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True
+        ):
+            with self.assertRaisesRegex(contract.ContractError, "nsis-3.09.zip"):
                 contract.require_trial_ready()
 
 

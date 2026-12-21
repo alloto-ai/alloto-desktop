@@ -104,6 +104,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Windows native trial is a draft", result.stderr)
         self.assertIn("ApplicationID.dll", result.stderr)
         self.assertIn("nsis_tauri_utils.dll", result.stderr)
+        self.assertIn("nsis-3.09.zip", result.stderr)
+        self.assertIn("ad7e5084c69342d8f9fa7c66c6a135ca04e3c284", result.stderr)
 
     def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")
