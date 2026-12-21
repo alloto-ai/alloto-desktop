@@ -30,6 +30,13 @@ workspace. It never installs or activates a release.
 - Download verification against the selected plan (size, SHA-256, signature).
   Signature/digest failure is terminal: keep the old version, never install and
   never substitute an older release.
+- Bounded per-attempt byte progress for the actual selected-artifact download
+  path (`ArtifactProgressObserver`). It observes only body bytes actually read,
+  never more than the signed size, starts again at zero for a mirror retry, and
+  is silent for the catalog and every check-only path. A completed byte count is
+  not a verification claim: `verified` is called only after the same independent
+  exact-size, SHA-256, and detached-signature checks succeed. Existing download
+  entry points keep their signatures; the `_with_progress` variants are additive.
 - Bounded, inert HTTPS transport for the catalog and the selected artifact. It
   is HTTPS-only with default ports and no userinfo; it enforces connect and
   read/write operation timeouts; it caps the bytes actually read (768 KiB for
@@ -332,7 +339,9 @@ These remain unclaimed and must be done by the packaging/integration slices:
 - installer invocation, silent install, privilege elevation, relaunch, and any
   automatic update check. The install-trial seam only proves the filesystem
   transaction shape for staged bytes; it never runs an installer;
-- app/UI integration, settings, progress, user prompts, and release activation;
+- app/UI integration, settings, progress rendering, user prompts, and release
+  activation; the crate exposes bounded artifact progress observations, but it
+  does not draw them or run a scheduler;
 - app wiring of the durable catalog state (the store exists, but main.rs and the
   UI do not call it yet);
 - production key custody and secret storage; the constant in `src/trust.rs` is
@@ -567,6 +576,11 @@ Coverage includes:
 - primary and GitHub fallback URL derivation and mirror-only retry;
 - artifact size/digest/signature rejection, including a same-length tamper and
   an artifact signed by the wrong key;
+- bounded artifact progress: actual primary and mirror reads are reported, a
+  mirror retry restarts at zero, an oversized body stays bounded, check-only and
+  current paths stay silent, tampered bytes never report verification, the
+  existing `.app.tar.gz` catalog shape still works, and the persisted download
+  path reports the same events;
 - inert transport tests over scripted responses: catalog and artifact byte caps
   on actual bytes, an oversize probe that consumes at most one byte past the
   cap, the terminal 128 MiB in-memory budget rejecting before any artifact

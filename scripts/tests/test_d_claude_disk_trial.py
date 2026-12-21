@@ -549,10 +549,20 @@ class ArtifactSelectionTests(unittest.TestCase):
             "", encoding="utf-8"
         )
         self.target = self.root / "target"
-        self.executable = self.target / "debug/deps/alloto_core-0123456789abcdef"
-        self.executable.parent.mkdir(parents=True)
-        self.executable.write_bytes(b"synthetic executable")
-        self.executable.chmod(0o755)
+        self.metadata = "0123456789abcdef"
+        self.executable = self.materialize(self.pinned_layout(self.metadata))
+
+    def pinned_layout(self, metadata: str, *, crate: str = "alloto-core") -> Path:
+        return (
+            self.target
+            / f"debug/build/{crate}/{metadata}/out/alloto_core-{metadata}"
+        )
+
+    def materialize(self, executable: Path) -> Path:
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.write_bytes(b"synthetic executable")
+        executable.chmod(0o755)
+        return executable
 
     def row(
         self,
@@ -590,13 +600,43 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_selects_the_single_feature_gated_artifact(self):
         self.assertEqual(self.select([self.row()]), self.executable)
 
-    def test_accepts_the_cargo_1_100_build_directory_layout(self):
-        layout = self.target / "debug/build/alloto-core-0123456789abcdef/out"
-        layout.mkdir(parents=True)
-        executable = layout / "alloto_core-0123456789abcdef"
-        executable.write_bytes(b"synthetic executable")
-        executable.chmod(0o755)
-        self.assertEqual(self.select([self.row(executable=executable)]), executable)
+    def test_accepts_the_pinned_cargo_build_directory_layout(self):
+        self.assertEqual(self.select([self.row()]), self.executable)
+        self.assertEqual(self.executable.parent.name, "out")
+        self.assertEqual(self.executable.parent.parent.name, self.metadata)
+        self.assertEqual(self.executable.parent.parent.parent.name, "alloto-core")
+
+    def test_refuses_other_cargo_output_layouts(self):
+        cases = [
+            self.target / f"debug/deps/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core-{self.metadata}/out/alloto_core-{self.metadata}",
+            self.pinned_layout(self.metadata, crate="other-crate"),
+            self.target
+            / f"debug/build/alloto-core/{self.metadata}/nested/out/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core/{self.metadata[:-2]}/out/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core/{self.metadata}/out/alloto_core-fedcba9876543210",
+            self.target
+            / "debug/build/alloto-core/AABBCCDDEEFF0011/out/alloto_core-aabbccddeeff0011",
+        ]
+        for executable in cases:
+            with self.subTest(executable=executable):
+                self.materialize(executable)
+                with self.assertRaises(disk.GuardFailed):
+                    self.select([self.row(executable=executable)])
+
+    def test_refuses_a_redirected_cargo_build_directory(self):
+        outside = self.root / "outside"
+        redirected = outside / "out/alloto_core-fedcba9876543210"
+        self.materialize(redirected)
+        metadata = self.target / "debug/build/alloto-core/fedcba9876543210"
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.symlink_to(outside, target_is_directory=True)
+        executable = metadata / "out/alloto_core-fedcba9876543210"
+        with self.assertRaises(disk.GuardFailed):
+            self.select([self.row(executable=executable)])
 
     def test_refuses_an_ambiguous_foreign_or_unfeatured_artifact(self):
         cases = [

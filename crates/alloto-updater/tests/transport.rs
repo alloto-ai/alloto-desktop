@@ -16,12 +16,14 @@ use std::{
 };
 
 use alloto_updater::{
-    AcceptanceError, Arch, Artifact, CATALOG_URL, CatalogStateStore, CheckError, CheckOutcome,
-    CheckStatus, DownloadError, Error as VerifyError, HttpRequest, HttpResponse, HttpTransport,
-    LastAcceptedCatalog, MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release,
-    ReleaseSources, Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig,
-    TransportFailure, UpdatePlan, UpdateTrust, check_and_download_update,
-    check_and_download_update_persisted, check_update_persisted, fetch_verified_catalog,
+    AcceptanceError, Arch, Artifact, ArtifactProgress, ArtifactProgressObserver, CATALOG_URL,
+    CatalogStateStore, CheckError, CheckOutcome, CheckStatus, DownloadError, DownloadSource,
+    Error as VerifyError, HttpRequest, HttpResponse, HttpTransport, LastAcceptedCatalog,
+    MACOS_MINIMUM, MAX_ENVELOPE_BYTES, MAX_REDIRECTS, Os, OsVersion, Release, ReleaseSources,
+    Sha256Digest, StateError, TRIAL_MAX_IN_MEMORY_BYTES, Target, TransportConfig, TransportFailure,
+    UpdatePlan, UpdateTrust, check_and_download_update, check_and_download_update_persisted,
+    check_and_download_update_persisted_with_progress, check_and_download_update_with_progress,
+    check_update_persisted, fetch_verified_artifact_with_progress, fetch_verified_catalog,
     select_update, verify_catalog,
 };
 use support::{
@@ -44,6 +46,10 @@ enum Reply {
         body: Vec<u8>,
         consumed: Arc<AtomicUsize>,
     },
+    PartialThenFailure {
+        body: Vec<u8>,
+        fail_after: usize,
+    },
     Failure,
 }
 
@@ -59,6 +65,13 @@ fn counting_ok(body: impl Into<Vec<u8>>, consumed: Arc<AtomicUsize>) -> Reply {
     Reply::CountingResponse {
         body: body.into(),
         consumed,
+    }
+}
+
+fn partial_then_failure(body: impl Into<Vec<u8>>, fail_after: usize) -> Reply {
+    Reply::PartialThenFailure {
+        body: body.into(),
+        fail_after,
     }
 }
 
@@ -101,6 +114,27 @@ impl Read for CountingReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let read = self.inner.read(buffer)?;
         self.consumed.fetch_add(read, Ordering::SeqCst);
+        Ok(read)
+    }
+}
+
+/// Yields `fail_after` body bytes and then a body-read error, so a test can
+/// prove partial progress and an availability retry without a socket.
+struct PartialThenFailureReader {
+    inner: Cursor<Vec<u8>>,
+    fail_after: usize,
+    delivered: usize,
+}
+
+impl Read for PartialThenFailureReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.delivered >= self.fail_after {
+            return Err(io::Error::other("injected body read failure"));
+        }
+        let remaining = self.fail_after - self.delivered;
+        let limit = buffer.len().min(remaining);
+        let read = self.inner.read(&mut buffer[..limit])?;
+        self.delivered += read;
         Ok(read)
     }
 }
@@ -159,6 +193,15 @@ impl HttpTransport for FakeTransport {
                 body: Box::new(CountingReader {
                     inner: Cursor::new(body),
                     consumed,
+                }),
+            }),
+            Some(Reply::PartialThenFailure { body, fail_after }) => Ok(HttpResponse {
+                status: 200,
+                location: None,
+                body: Box::new(PartialThenFailureReader {
+                    inner: Cursor::new(body),
+                    fail_after,
+                    delivered: 0,
                 }),
             }),
             Some(Reply::Failure) => Err(TransportFailure::new("inert transport unavailable")),
@@ -264,6 +307,68 @@ fn artifact_urls(plan: &UpdatePlan) -> (String, String) {
     (primary.url, fallback.url)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ProgressEvent {
+    Attempt {
+        source: DownloadSource,
+        downloaded: u64,
+        total: u64,
+    },
+    Bytes {
+        source: DownloadSource,
+        downloaded: u64,
+        total: u64,
+    },
+    Verified {
+        version: String,
+    },
+}
+
+#[derive(Default)]
+struct ProgressLog {
+    events: Vec<ProgressEvent>,
+}
+
+impl ArtifactProgressObserver for ProgressLog {
+    fn attempt_started(&mut self, progress: ArtifactProgress) {
+        self.events.push(ProgressEvent::Attempt {
+            source: progress.source(),
+            downloaded: progress.downloaded(),
+            total: progress.total(),
+        });
+    }
+
+    fn bytes_downloaded(&mut self, progress: ArtifactProgress) {
+        self.events.push(ProgressEvent::Bytes {
+            source: progress.source(),
+            downloaded: progress.downloaded(),
+            total: progress.total(),
+        });
+    }
+
+    fn verified(&mut self, plan: &UpdatePlan) {
+        self.events.push(ProgressEvent::Verified {
+            version: plan.version().to_string(),
+        });
+    }
+}
+
+fn attempt(source: DownloadSource, total: u64) -> ProgressEvent {
+    ProgressEvent::Attempt {
+        source,
+        downloaded: 0,
+        total,
+    }
+}
+
+fn bytes(source: DownloadSource, downloaded: u64, total: u64) -> ProgressEvent {
+    ProgressEvent::Bytes {
+        source,
+        downloaded,
+        total,
+    }
+}
+
 #[test]
 fn catalog_body_cap_is_enforced_on_actual_bytes() {
     let transport = FakeTransport::default();
@@ -332,6 +437,272 @@ fn downloads_the_selected_artifact_from_the_primary() {
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
     assert_eq!(acceptance.values().len(), 1);
     assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn artifact_progress_reports_actual_bytes_and_verifies_last() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let total = ARTIFACT_BYTES.len() as u64;
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let mut progress = ProgressLog::default();
+    let outcome = check_and_download_update_with_progress(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+        &mut progress,
+    )
+    .expect("progress-aware check succeeds");
+
+    assert!(matches!(outcome, CheckOutcome::ArtifactReady { .. }));
+    assert_eq!(
+        progress.events,
+        vec![
+            attempt(DownloadSource::Primary, total),
+            bytes(DownloadSource::Primary, total, total),
+            ProgressEvent::Verified {
+                version: "0.3.0".to_owned()
+            },
+        ],
+        "progress must describe only actual artifact reads and verify last"
+    );
+    assert_eq!(acceptance.values().len(), 1);
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+    assert_inert_headers(&transport.requests());
+}
+
+#[test]
+fn artifact_progress_resets_on_a_mirror_retry() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+    let total = ARTIFACT_BYTES.len() as u64;
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, partial_then_failure(ARTIFACT_BYTES, 10));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let mut progress = ProgressLog::default();
+    let download = fetch_verified_artifact_with_progress(
+        &plan,
+        &sources(),
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &mut progress,
+    )
+    .expect("a partial primary body is an availability failure and the mirror verifies");
+
+    assert!(matches!(
+        download,
+        alloto_updater::ArtifactDownload::Verified(ref bytes) if bytes == ARTIFACT_BYTES
+    ));
+    assert_eq!(
+        progress.events,
+        vec![
+            attempt(DownloadSource::Primary, total),
+            bytes(DownloadSource::Primary, 10, total),
+            attempt(DownloadSource::GitHubFallback, total),
+            bytes(DownloadSource::GitHubFallback, total, total),
+            ProgressEvent::Verified {
+                version: "0.3.0".to_owned()
+            },
+        ],
+        "the mirror attempt must restart at zero without carrying primary bytes forward"
+    );
+}
+
+#[test]
+fn artifact_progress_never_reports_past_the_selected_size() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+    let total = ARTIFACT_BYTES.len() as u64;
+
+    let mut oversized = ARTIFACT_BYTES.to_vec();
+    oversized.push(0);
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(oversized));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let mut progress = ProgressLog::default();
+    let error = check_and_download_update_with_progress(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &trust(),
+        acceptance.callback(),
+        &mut progress,
+    )
+    .expect_err("an oversized body is terminal");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Download(DownloadError::BodyTooLarge { limit }) if limit == total
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        progress.events.last(),
+        Some(&bytes(DownloadSource::Primary, total, total)),
+        "the bounded prefix must be reported before BodyTooLarge"
+    );
+    assert!(
+        progress.events.iter().all(|event| match event {
+            ProgressEvent::Attempt {
+                downloaded, total, ..
+            }
+            | ProgressEvent::Bytes {
+                downloaded, total, ..
+            } => *downloaded <= *total,
+            ProgressEvent::Verified { .. } => false,
+        }),
+        "progress must stay bounded and must not claim verification: {:?}",
+        progress.events
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned(), primary_url]);
+}
+
+#[test]
+fn artifact_progress_does_not_claim_verification_for_tampered_bytes() {
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, fallback_url) = artifact_urls(&plan);
+    let total = ARTIFACT_BYTES.len() as u64;
+
+    let mut tampered = ARTIFACT_BYTES.to_vec();
+    tampered[0] ^= 0x01;
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(tampered));
+    transport.reply(&fallback_url, ok(ARTIFACT_BYTES));
+
+    let mut progress = ProgressLog::default();
+    let error = fetch_verified_artifact_with_progress(
+        &plan,
+        &sources(),
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &mut progress,
+    )
+    .expect_err("tampered bytes must fail verification");
+
+    assert!(
+        matches!(
+            error,
+            CheckError::Verify(VerifyError::ArtifactDigestMismatch)
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        progress.events,
+        vec![
+            attempt(DownloadSource::Primary, total),
+            bytes(DownloadSource::Primary, total, total),
+        ],
+        "a complete byte count must not be reported as verified"
+    );
+    assert_eq!(transport.urls(), vec![primary_url]);
+}
+
+#[test]
+fn artifact_progress_is_silent_when_no_artifact_is_requested() {
+    let transport = FakeTransport::default();
+    let acceptance = RecordedAcceptance::default();
+
+    transport.reply(CATALOG_URL, ok(default_catalog()));
+
+    let mut progress = ProgressLog::default();
+    let outcome = check_and_download_update_with_progress(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        &UpdateTrust::new(version("0.3.0"), None),
+        acceptance.callback(),
+        &mut progress,
+    )
+    .expect("a current install is a completed check");
+
+    assert!(matches!(outcome, CheckOutcome::UpToDate), "{outcome:?}");
+    assert!(
+        progress.events.is_empty(),
+        "check-only must not report artifact progress: {:?}",
+        progress.events
+    );
+    assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
+    assert_eq!(acceptance.values().len(), 1);
+}
+
+#[test]
+fn artifact_progress_works_for_the_app_tar_gz_catalog_shape() {
+    let transport = FakeTransport::default();
+    let release_version = version("0.3.0");
+    let bytes = b"inert .app.tar.gz artifact bytes";
+    let artifact = artifact_signed_with(
+        Os::Macos,
+        Arch::Aarch64,
+        MACOS_MINIMUM,
+        &release_version,
+        "Alloto-0.3.0.app.tar.gz",
+        bytes,
+        &signing_key(),
+    );
+    let catalog = catalog_envelope(vec![release(release_version, vec![artifact])]);
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let total = bytes.len() as u64;
+
+    assert_eq!(plan.artifact().file_name, "Alloto-0.3.0.app.tar.gz");
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(bytes));
+
+    let mut progress = ProgressLog::default();
+    let download = fetch_verified_artifact_with_progress(
+        &plan,
+        &sources(),
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &mut progress,
+    )
+    .expect("the existing catalog shape still verifies");
+
+    assert!(matches!(
+        download,
+        alloto_updater::ArtifactDownload::Verified(ref delivered) if delivered == bytes
+    ));
+    assert_eq!(
+        progress.events.last(),
+        Some(&ProgressEvent::Verified {
+            version: "0.3.0".to_owned()
+        })
+    );
+    assert_eq!(
+        progress.events.first(),
+        Some(&attempt(DownloadSource::Primary, total))
+    );
 }
 
 #[test]
@@ -666,7 +1037,8 @@ fn trial_in_memory_budget_is_terminal_before_any_artifact_request() {
 
     transport.reply(CATALOG_URL, ok(catalog));
 
-    let error = check_and_download_update(
+    let mut progress = ProgressLog::default();
+    let error = check_and_download_update_with_progress(
         &transport,
         &TransportConfig::default(),
         &update_key(),
@@ -674,6 +1046,7 @@ fn trial_in_memory_budget_is_terminal_before_any_artifact_request() {
         target(),
         &trust(),
         acceptance.callback(),
+        &mut progress,
     )
     .expect_err("an artifact above the trial in-memory budget must fail");
 
@@ -690,6 +1063,11 @@ fn trial_in_memory_budget_is_terminal_before_any_artifact_request() {
         transport.urls(),
         vec![CATALOG_URL.to_owned()],
         "no artifact request may be issued for an over-budget artifact"
+    );
+    assert!(
+        progress.events.is_empty(),
+        "a terminal budget rejection must not report artifact progress: {:?}",
+        progress.events
     );
     assert_eq!(
         acceptance.values().len(),
@@ -1095,7 +1473,8 @@ fn persistence_failure_aborts_before_any_artifact_request() {
     transport.reply(CATALOG_URL, ok(catalog));
     transport.reply(&primary_url, ok(ARTIFACT_BYTES));
 
-    let error = check_and_download_update(
+    let mut progress = ProgressLog::default();
+    let error = check_and_download_update_with_progress(
         &transport,
         &TransportConfig::default(),
         &update_key(),
@@ -1107,10 +1486,16 @@ fn persistence_failure_aborts_before_any_artifact_request() {
                 "injected persistence failure",
             )))
         },
+        &mut progress,
     )
     .expect_err("persistence failure must abort");
 
     assert!(matches!(error, CheckError::Persist(_)), "{error:?}");
+    assert!(
+        progress.events.is_empty(),
+        "no artifact progress may precede the consent/persistence boundary: {:?}",
+        progress.events
+    );
     assert_eq!(transport.urls(), vec![CATALOG_URL.to_owned()]);
 }
 
@@ -1356,6 +1741,51 @@ fn the_persisted_check_records_the_manifest_identity_and_allows_the_exact_same_r
         fs::read(store.path()).expect("read state"),
         before,
         "an exact retry re-writes the same durable identity value"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn persisted_download_progress_observes_the_same_verified_artifact_path() {
+    let root = TempRoot::new("transport-persisted-progress");
+    let store = CatalogStateStore::new(root.join("state.json"));
+    let transport = FakeTransport::default();
+    let catalog = default_catalog();
+    let plan = plan_for(&catalog);
+    let (primary_url, _) = artifact_urls(&plan);
+    let total = ARTIFACT_BYTES.len() as u64;
+
+    transport.reply(CATALOG_URL, ok(catalog));
+    transport.reply(&primary_url, ok(ARTIFACT_BYTES));
+
+    let mut progress = ProgressLog::default();
+    let outcome = check_and_download_update_persisted_with_progress(
+        &transport,
+        &TransportConfig::default(),
+        &update_key(),
+        &sources(),
+        target(),
+        version("0.1.0"),
+        &store,
+        &mut progress,
+    )
+    .expect("the persisted progress check succeeds");
+
+    assert!(matches!(outcome, CheckOutcome::ArtifactReady { .. }));
+    assert_eq!(
+        progress.events,
+        vec![
+            attempt(DownloadSource::Primary, total),
+            bytes(DownloadSource::Primary, total, total),
+            ProgressEvent::Verified {
+                version: "0.3.0".to_owned()
+            },
+        ]
+    );
+    assert_eq!(
+        store.load().expect("load").expect("state").generation(),
+        7,
+        "the durable acceptance record is unchanged by progress reporting"
     );
 }
 

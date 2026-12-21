@@ -260,6 +260,15 @@ before any artifact request, with no mirror retry. This is a temporary transport
 limit, not a wire-format or signed-catalog change. Buffer reservation is
 fallible and bounded; there is no `read_to_end` or infallible capacity growth.
 
+Bounded progress is an observation of that same path, not a format or transport
+change. `ArtifactProgressObserver` receives one attempt-start per primary/mirror
+request, actual body-byte counts capped by the selected artifact's signed size,
+and `verified` only after the independent exact-size, SHA-256, and signature
+checks pass. The catalog fetch and all check-only paths report nothing. A mirror
+retry starts a new attempt at zero, and the one-byte oversize probe is never
+reported as progress. The existing download entry points are unchanged; the
+`_with_progress` variants are additive.
+
 The transport is a single-hop `HttpTransport` trait. `ReqwestTransport` disables
 automatic redirects and compression and follows the platform/environment proxy
 policy described above. Tests inject scripted responses; a separate
@@ -437,7 +446,9 @@ This slice deliberately leaves these unclaimed:
   any automatic update check. The install-trial seam stages verified bytes only;
   Windows startup verification and transactional rollback remain unproven, and
   nothing executes an installer;
-- app/UI integration, settings, progress, user prompts, and release activation;
+- app/UI integration, settings, progress rendering, user prompts, and release
+  activation; the crate exposes bounded artifact progress observations, but it
+  does not render them;
 - app wiring of the durable catalog state and the install trial (the APIs exist
   but `main.rs` and the UI do not call them);
 - production key provisioning; `PRODUCTION_UPDATE_PUBLIC_KEY` is empty and is
