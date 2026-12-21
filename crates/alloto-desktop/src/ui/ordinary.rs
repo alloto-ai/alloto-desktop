@@ -864,6 +864,11 @@ mod tests {
             Capabilities::ORDINARY,
             "the ordinary launch may only add the read-only model sync"
         );
+        // No fake or backend update route exists in the ordinary launch: there
+        // is nothing to check, download, restart, or do automatically.
+        assert!(!session.update_supported());
+        assert!(session.begin_automatic_update_check().is_none());
+        assert!(session.state.settings.update == UpdateState::Idle);
 
         // Neither the demo token nor a write/undo/restore can run.
         assert!(session.use_demo_token().is_err());

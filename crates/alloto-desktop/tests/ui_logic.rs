@@ -45,7 +45,8 @@ fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(scenario, stats.clone());
     let mut session = UiSession::new(Box::new(core), Language::Chinese)
-        .with_preferences(Arc::new(SyntheticPreferences::default()));
+        .with_preferences(Arc::new(SyntheticPreferences::default()))
+        .with_update_backend(Arc::new(SyntheticUpdateBackend::supported()));
     session.set_test_key_input("sk-test-key");
     session
         .submit_key()
@@ -471,6 +472,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         },
         ui::model::UpdateState::Staged("0.2.0".to_owned()),
         ui::model::UpdateState::Restarting,
+        ui::model::UpdateState::RestartRequested,
         ui::model::UpdateState::Failed(Issue::new(ErrorCode::Network)),
     ] {
         strings.push(copy.update_state(&state));
@@ -541,7 +543,11 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.update_download_not_ready(),
         copy.update_restart_not_ready(),
         copy.update_restart_succeeded(),
+        copy.update_wait_for_key_write(),
+        copy.update_wait_for_configure(),
+        copy.wait_for_pending_request(),
         copy.update_retry_nothing(),
+        &copy.update_restart_requested_for("1.2.3"),
         copy.settings_backup_heading(),
         copy.settings_language_heading(),
         copy.settings_about_heading(),
@@ -1254,6 +1260,7 @@ fn manual_update_check_download_and_restart_stay_separate_and_explicit() {
     let job = session
         .begin_update_check()
         .expect("supported backend starts a check");
+    let check_attempt = job.attempt();
     assert_eq!(session.state.settings.update, UpdateState::Checking);
     assert!(session.apply_update_outcome(job.execute()));
     assert_eq!(
@@ -1273,11 +1280,19 @@ fn manual_update_check_download_and_restart_stay_separate_and_explicit() {
     let job = session
         .begin_update_download()
         .expect("an Available result can be downloaded");
+    let attempt = job.attempt();
     assert!(matches!(
         session.state.settings.update,
         UpdateState::Downloading { progress, .. } if progress == UpdateProgress::default()
     ));
-    assert!(session.apply_update_progress(UpdateProgress::new(7, 10)));
+    assert!(session.apply_update_progress(attempt, UpdateProgress::new(7, 10)));
+    // A report from any other attempt (here, the earlier check) is stale and
+    // changes nothing.
+    assert!(!session.apply_update_progress(check_attempt, UpdateProgress::new(1, 10)));
+    assert!(matches!(
+        session.state.settings.update,
+        UpdateState::Downloading { progress, .. } if progress.downloaded() == 7
+    ));
     assert!(matches!(
         session.state.settings.update,
         UpdateState::Downloading { progress, .. } if progress.downloaded() == 7 && progress.total() == 10
@@ -1309,7 +1324,21 @@ fn manual_update_check_download_and_restart_stay_separate_and_explicit() {
         .expect("a staged update can be restarted into");
     assert_eq!(session.state.settings.update, UpdateState::Restarting);
     assert!(session.apply_update_outcome(job.execute()));
-    assert_eq!(session.state.settings.update, UpdateState::UpToDate);
+    // Acceptance means a restart was requested, never that the app is current.
+    assert_eq!(session.state.settings.update, UpdateState::RestartRequested);
+    assert_ne!(session.state.settings.update, UpdateState::UpToDate);
+    assert!(session.update_restart_requested());
+    assert_eq!(session.update_handoff_version(), Some("1.4.0"));
+    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 1);
+
+    // Nothing starts after an accepted restart in the same run.
+    assert!(!session.leave_update_for_later());
+    assert!(session.begin_update_check().is_none());
+    assert!(session.begin_update_download().is_none());
+    assert!(session.begin_update_restart().is_none());
+    assert!(session.retry_update().is_none());
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
     assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -1383,13 +1412,16 @@ fn update_unavailable_is_distinct_from_a_failure_and_retry_repeats_only_the_fail
     session.set_screen(Screen::Settings);
 
     let job = session.begin_update_check().expect("check starts");
-    assert!(session.apply_update_outcome(job.execute()));
+    let stale = job.execute();
+    assert!(session.apply_update_outcome(stale.clone()));
     assert_eq!(
         session.state.settings.update,
         UpdateState::Failed(Issue::new(ErrorCode::Network))
     );
     assert_ne!(session.state.settings.update, UpdateState::Unavailable);
     assert_eq!(backend.download_calls.load(Ordering::SeqCst), 0);
+    // Replaying the already-applied result is ignored, not applied twice.
+    assert!(!session.apply_update_outcome(stale));
 
     // Retry repeats the check, reaches the next scripted result, and does not
     // download by itself.
@@ -1436,6 +1468,9 @@ fn update_unavailable_is_distinct_from_a_failure_and_retry_repeats_only_the_fail
     };
     assert!(session.apply_update_outcome(job.execute()));
     assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 2);
+
+    // The retry that succeeds ends in the requested state, not UpToDate.
+    assert_eq!(session.state.settings.update, UpdateState::RestartRequested);
 }
 
 #[test]
@@ -1469,11 +1504,229 @@ fn unavailable_update_build_is_not_an_error_and_reaches_no_backend_step() {
 }
 
 #[test]
+fn automatic_check_needs_a_loaded_opt_in_and_a_supported_injected_backend() {
+    // No durable store was loaded: even a set value is not a saved opt-in.
+    let backend = Arc::new(SyntheticUpdateBackend::supported());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    session.state.settings.auto_update = true;
+    assert!(session.update_supported());
+    assert!(!session.auto_update_on(), "no loaded store means no opt-in");
+    assert!(session.begin_automatic_update_check().is_none());
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+
+    // A loaded store keeps the opt-in off until the user turns it on.
+    let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
+        sync_new_models: false,
+        auto_update: false,
+    }));
+    let mut off = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(preferences)
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    assert!(off.begin_automatic_update_check().is_none());
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+
+    // A saved opt-in plus a supported backend is the only path that checks.
+    let preferences = Arc::new(SyntheticPreferences::with_value(SettingsPreferences {
+        sync_new_models: false,
+        auto_update: true,
+    }));
+    let mut on = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(preferences)
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    assert!(on.auto_update_on());
+    let job = on
+        .begin_automatic_update_check()
+        .expect("a saved opt-in and supported backend allow one automatic check");
+    assert!(on.apply_update_outcome(job.execute()));
+    assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn update_restart_and_retry_wait_for_a_key_write_and_new_writes_stop_after_handoff() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.6.0".to_owned(),
+            })),
+    );
+    let credentials = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = UiSession::new(
+        Box::new(KeyEntryCore {
+            inner: ui::ordinary::OrdinaryCore::with_detection(native_inventory(&[])),
+        }),
+        Language::Chinese,
+    )
+    .with_key_entry(Arc::clone(&credentials) as Arc<dyn CredentialApi>)
+    .with_preferences(Arc::new(SyntheticPreferences::default()))
+    .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+
+    let job = session.begin_update_check().expect("check starts");
+    assert!(session.apply_update_outcome(job.execute()));
+    let job = session.begin_update_download().expect("download starts");
+    assert!(session.apply_update_outcome(job.execute()));
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.6.0".to_owned())
+    );
+
+    // A pending credential write defers the restart without touching the
+    // backend or the staged handle.
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("test key draft");
+    let job = session.begin_key_test().expect("test starts");
+    assert!(session.apply_key_test(job.execute()));
+    let save = session.begin_key_save().expect("save starts");
+    assert!(session.key_entry_is_saving());
+    assert!(session.begin_update_restart().is_none());
+    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.6.0".to_owned())
+    );
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("写入密钥"))
+    );
+    // The job is dropped without running: the save stays pending until its
+    // real completion, so no new update step may overlap it.
+    drop(save);
+
+    // A pending setup/rollback request also defers a retry.
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.1".to_owned(),
+            })))
+            .with_download(Err(Issue::new(ErrorCode::Network))),
+    );
+    let mut failing = update_session(Arc::clone(&backend));
+    let job = failing.begin_update_check().expect("check starts");
+    assert!(failing.apply_update_outcome(job.execute()));
+    let job = failing.begin_update_download().expect("download starts");
+    assert!(failing.apply_update_outcome(job.execute()));
+    assert!(matches!(
+        failing.state.settings.update,
+        UpdateState::Failed(_)
+    ));
+    assert!(failing.begin_setup_request());
+    assert!(failing.retry_update().is_none());
+    assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        failing
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("配置或回滚"))
+    );
+    failing.finish_setup_request();
+    assert!(failing.retry_update().is_some());
+
+    // After the restart is accepted, no new update, setup, undo, or preference
+    // write starts in this run. A fresh session has no key write in flight.
+    let mut handed_off = update_session(Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.6.2".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.6.2".to_owned(),
+            }))
+            .with_restart(Ok(())),
+    ));
+    let job = handed_off.begin_update_check().expect("check starts");
+    assert!(handed_off.apply_update_outcome(job.execute()));
+    let job = handed_off.begin_update_download().expect("download starts");
+    assert!(handed_off.apply_update_outcome(job.execute()));
+    let job = handed_off.begin_update_restart().expect("restart starts");
+    assert!(handed_off.apply_update_outcome(job.execute()));
+    assert!(handed_off.update_restart_requested());
+    assert_eq!(
+        handed_off.state.settings.update,
+        UpdateState::RestartRequested
+    );
+    assert!(handed_off.begin_update_restart().is_none());
+    assert!(handed_off.retry_update().is_none());
+    let auto_before = handed_off.state.settings.auto_update;
+    handed_off.toggle_auto_update();
+    assert_eq!(handed_off.state.settings.auto_update, auto_before);
+}
+
+#[test]
+fn stale_results_and_mismatched_versions_are_ignored() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.7.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "9.9.9".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend));
+
+    let job = session.begin_update_check().expect("check starts");
+    let first = job.execute();
+    assert!(session.apply_update_outcome(first.clone()));
+    assert!(!session.apply_update_outcome(first), "a replay is stale");
+
+    let job = session.begin_update_download().expect("download starts");
+    let download = job.execute();
+    // A staged handoff naming a different release than the one requested is
+    // never staged; it becomes an explicit, retryable failure.
+    assert!(session.apply_update_outcome(download));
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Failed(Issue::new(ErrorCode::Conflict))
+    );
+    assert!(!session.update_pending());
+    assert!(session.retry_update().is_some());
+}
+
+#[test]
+fn a_staged_update_waits_for_the_user_and_can_be_left_staged() {
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.8.0".to_owned(),
+            })))
+            .with_download(Ok(StagedUpdate {
+                version: "1.8.0".to_owned(),
+            })),
+    );
+    let mut session = update_session(Arc::clone(&backend));
+    let job = session.begin_update_check().expect("check starts");
+    assert!(session.apply_update_outcome(job.execute()));
+    let job = session.begin_update_download().expect("download starts");
+    assert!(session.apply_update_outcome(job.execute()));
+
+    // Navigating or waiting changes nothing and starts no restart.
+    session.set_screen(Screen::Clients);
+    session.set_screen(Screen::Settings);
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.8.0".to_owned())
+    );
+    assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+    assert!(session.update_gate().is_none());
+}
+
+#[test]
 fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
     let preferences = Arc::new(SyntheticPreferences::default());
     let make_session = |preferences: Arc<SyntheticPreferences>| {
         UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
             .with_preferences(preferences)
+            .with_update_backend(Arc::new(SyntheticUpdateBackend::supported()))
     };
 
     // With a store attached, a switch is interactive and the saved value comes
@@ -1611,6 +1864,7 @@ fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
         UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
             .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
             .with_preferences(preferences)
+            .with_update_backend(Arc::new(SyntheticUpdateBackend::supported()))
     };
 
     for change_language in [true, false] {

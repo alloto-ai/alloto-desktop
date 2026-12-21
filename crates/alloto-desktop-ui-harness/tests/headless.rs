@@ -2262,11 +2262,13 @@ async fn ordinary_settings_abandoned_sync_then_replacement_clears_the_running_no
 #[gpui::test]
 async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut TestAppContext) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let backend = Arc::new(HeadlessUpdateBackend::default());
     let session = UiSession::new(
         Box::new(FakeCore::with_stats(Scenario::Full, stats.clone())),
         Language::Chinese,
     )
-    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()));
+    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()))
+    .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     window
         .update(cx, |app, _window, cx| {
@@ -2303,15 +2305,75 @@ async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut T
         .expect("window update/read");
 
     activate(cx, "btn-check-updates");
+    drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
-            assert_eq!(stats.borrow().update_calls, 1);
+            assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
             assert_eq!(
                 app.session().state.settings.update,
-                ui::UpdateState::UpToDate
+                ui::UpdateState::Available("9.9.9".to_owned())
             );
         })
         .expect("window update/read");
+}
+
+#[gpui::test]
+async fn startup_update_check_needs_a_supported_backend_and_a_saved_opt_in(
+    cx: &mut TestAppContext,
+) {
+    // A saved opt-in alone does not check: the ordinary launch has no backend.
+    let no_backend_preferences = Arc::new(ui::preferences::SyntheticPreferences::with_value(
+        ui::preferences::SettingsPreferences {
+            sync_new_models: false,
+            auto_update: true,
+        },
+    ));
+    let no_backend = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(no_backend_preferences);
+    let window = cx.add_window(|_, _| AllotoApp::new(no_backend));
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().update_supported());
+            assert_eq!(app.session().state.settings.update, UpdateState::Idle);
+        })
+        .expect("window read");
+
+    // A supported backend without the saved opt-in does not check either.
+    let off_backend = Arc::new(HeadlessUpdateBackend::default());
+    let off = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+            ui::preferences::SettingsPreferences {
+                sync_new_models: false,
+                auto_update: false,
+            },
+        )))
+        .with_update_backend(Arc::clone(&off_backend) as Arc<dyn UpdateBackend>);
+    let window = cx.add_window(|_, _| AllotoApp::new(off));
+    drain_background(cx, &window);
+    assert_eq!(off_backend.check_calls.load(Ordering::SeqCst), 0);
+
+    // Both together allow exactly one automatic check at startup.
+    let on_backend = Arc::new(HeadlessUpdateBackend::default());
+    let on = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+            ui::preferences::SettingsPreferences {
+                sync_new_models: false,
+                auto_update: true,
+            },
+        )))
+        .with_update_backend(Arc::clone(&on_backend) as Arc<dyn UpdateBackend>);
+    let window = cx.add_window(|_, _| AllotoApp::new(on));
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(on_backend.check_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                app.session().state.settings.update,
+                UpdateState::Available("9.9.9".to_owned())
+            );
+        })
+        .expect("window read");
 }
 
 #[gpui::test]
@@ -2360,13 +2422,18 @@ async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext
         .expect("window read");
 
     // Download is a second explicit action and stages the verified bytes
-    // without restarting.
+    // without restarting. The off-thread partial reports were forwarded to the
+    // UI thread while the session was still Downloading.
     activate(cx, "btn-download-update");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
             assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+            assert!(
+                app.update_progress_notifications() >= 1,
+                "partial download progress reached the Downloading state"
+            );
             assert_eq!(
                 app.session().state.settings.update,
                 UpdateState::Staged("9.9.9".to_owned())
@@ -2375,13 +2442,25 @@ async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext
         })
         .expect("window read");
 
-    // Only the rendered restart action reaches the backend.
+    // Only the rendered restart action reaches the backend, and acceptance
+    // means a restart was requested rather than the app already being current.
     activate(cx, "btn-restart-update");
     drain_background(cx, &window);
     window
         .read_with(cx, |app, _| {
             assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 1);
-            assert_eq!(app.session().state.settings.update, UpdateState::UpToDate);
+            assert_eq!(
+                app.session().state.settings.update,
+                UpdateState::RestartRequested
+            );
+            assert_ne!(app.session().state.settings.update, UpdateState::UpToDate);
+            assert!(app.session().update_restart_requested());
+            assert!(!app.is_focus_mounted("btn-restart-update"));
+            assert!(!app.is_focus_mounted("btn-check-updates"));
+            assert!(!app.is_focus_mounted("btn-retry-update"));
+            assert!(!app.session().text_snapshot().iter().any(|line| {
+                line == &app.session().copy().update_state(&UpdateState::UpToDate)
+            }));
         })
         .expect("window read");
 }

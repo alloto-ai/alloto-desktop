@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -22,11 +23,13 @@ use zeroize::Zeroizing;
 use super::assets;
 use super::contract::{
     ClientId, ClientStatus, ConfigureMethod, NetworkState, OutcomeStatus, Scope, Target,
-    TargetOutcome,
+    TargetOutcome, UpdateProgress,
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
 use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
-use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateState};
+use super::model::{
+    KeyState, ManualField, Screen, UiSession, UpdateAttempt, UpdateJob, UpdateState,
+};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
@@ -120,6 +123,8 @@ pub struct AllotoApp {
     appearance_notifications: Cell<usize>,
     #[cfg(test)]
     key_clipboard_metadata: Option<(usize, &'static [&'static str])>,
+    #[cfg(test)]
+    update_progress_notifications: Cell<usize>,
 }
 
 impl AllotoApp {
@@ -144,6 +149,8 @@ impl AllotoApp {
             appearance_notifications: Cell::new(0),
             #[cfg(test)]
             key_clipboard_metadata: None,
+            #[cfg(test)]
+            update_progress_notifications: Cell::new(0),
         }
     }
 
@@ -238,6 +245,14 @@ impl AllotoApp {
     #[cfg(test)]
     pub fn appearance_notifications(&self) -> usize {
         self.appearance_notifications.get()
+    }
+
+    /// How many bounded download-progress reports reached the session while it
+    /// was actually in the Downloading state. Proves off-thread reports are
+    /// forwarded to the UI thread, not just the final result.
+    #[cfg(test)]
+    pub fn update_progress_notifications(&self) -> usize {
+        self.update_progress_notifications.get()
     }
 
     #[cfg(test)]
@@ -408,19 +423,74 @@ impl AllotoApp {
     }
 
     /// Run one signed-update step on the background executor. A backend that is
-    /// absent (the ordinary launch) returns no job; the preview's legacy inline
-    /// check applies its own result instantly.
+    /// absent (the ordinary launch) returns no job, so nothing is spawned.
+    ///
+    /// A download forwards each bounded progress report from the worker to the
+    /// UI thread tagged with its attempt, and every result carries the attempt
+    /// it belongs to; the session drops reports and results that no longer
+    /// match the attempt it is waiting for.
     fn start_update_job(&mut self, job: UpdateJob, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async move { job.execute() });
-        cx.spawn(async move |this, cx| {
-            let outcome = task.await;
-            let _ = this.update(cx, |this, cx| {
-                this.session.apply_update_outcome(outcome);
-                cx.notify();
-            });
-        })
-        .detach();
+        match job {
+            UpdateJob::Download(job) => {
+                let (sender, receiver) = mpsc::channel::<(UpdateAttempt, UpdateProgress)>();
+                let task = cx.background_spawn(async move {
+                    job.execute_with_attempt_progress(|attempt, progress| {
+                        let _ = sender.send((attempt, progress));
+                    })
+                });
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        match receiver.try_recv() {
+                            Ok((attempt, progress)) => {
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.session.apply_update_progress(attempt, progress) {
+                                        #[cfg(test)]
+                                        this.update_progress_notifications
+                                            .set(this.update_progress_notifications.get() + 1);
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // Wake soon without pinning the UI thread; the
+                                // reports are bounded and stop when the job's
+                                // sender is dropped.
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(16))
+                                    .await;
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    let outcome = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.session.apply_update_outcome(outcome) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            other => {
+                let task = cx.background_spawn(async move { other.execute() });
+                cx.spawn(async move |this, cx| {
+                    let outcome = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.session.apply_update_outcome(outcome) {
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
         cx.notify();
+    }
+
+    fn start_automatic_update_check(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_automatic_update_check() {
+            self.start_update_job(UpdateJob::Check(job), cx);
+        }
     }
 
     fn start_update_check(&mut self, cx: &mut Context<Self>) {
@@ -2768,15 +2838,22 @@ impl AllotoApp {
 
         let auto_update_toggle_available = self.session.auto_update_toggle_available();
         let update_supported = self.session.update_supported();
-        let update_busy = matches!(
-            state.settings.update,
-            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Restarting
-        );
+        let update_restart_requested = self.session.update_restart_requested();
+        let update_busy =
+            self.session.update_pending() || state.settings.update == UpdateState::Restarting;
+        let update_locked = update_busy || update_restart_requested;
         let update_trailing = if update_supported {
             let mut trailing = div().flex().items_center().gap(px(12.));
             if update_busy {
                 trailing = trailing.child(loading_button(
                     copy.text("处理中…", "Working…").to_owned(),
+                    theme,
+                ));
+            } else if update_restart_requested {
+                // The backend accepted the restart; nothing else may start in
+                // this run, and the label never claims the app is current.
+                trailing = trailing.child(loading_button(
+                    copy.update_restart_succeeded().to_owned(),
                     theme,
                 ));
             } else {
@@ -2794,7 +2871,7 @@ impl AllotoApp {
                 ));
             }
             match &state.settings.update {
-                UpdateState::Available(_) if !update_busy => {
+                UpdateState::Available(_) if !update_locked => {
                     trailing = trailing.child(secondary_button(
                         "btn-download-update".to_owned(),
                         self.focus_for("btn-download-update", cx),
@@ -2806,8 +2883,23 @@ impl AllotoApp {
                             this.start_update_download(cx);
                         }),
                     ));
+                    // Leaving the selected release staged for later: clears the
+                    // offer without downloading, restarting, or writing anything.
+                    trailing = trailing.child(link_button(
+                        "btn-download-update-later".to_owned(),
+                        self.focus_for("btn-download-update-later", cx),
+                        self.focus_probe("btn-download-update-later"),
+                        ButtonLabel::UpdateLater.text(copy.language),
+                        None,
+                        theme.muted,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.session.leave_update_for_later();
+                            cx.notify();
+                        }),
+                    ));
                 }
-                UpdateState::Staged(_) if !update_busy => {
+                UpdateState::Staged(_) if !update_locked => {
                     trailing = trailing.child(primary_button(
                         "btn-restart-update".to_owned(),
                         self.focus_for("btn-restart-update", cx),
@@ -2820,7 +2912,7 @@ impl AllotoApp {
                         }),
                     ));
                 }
-                UpdateState::Failed(_) if !update_busy => {
+                UpdateState::Failed(_) if !update_locked => {
                     trailing = trailing.child(link_button(
                         "btn-retry-update".to_owned(),
                         self.focus_for("btn-retry-update", cx),
@@ -2856,7 +2948,14 @@ impl AllotoApp {
             Some(switch_disabled("toggle-auto-update-disabled", false, theme).into_any_element())
         };
         let update_subtitle = if update_supported {
-            copy.update_state(&state.settings.update)
+            match &state.settings.update {
+                UpdateState::RestartRequested => self
+                    .session
+                    .update_handoff_version()
+                    .map(|version| copy.update_restart_requested_for(version))
+                    .unwrap_or_else(|| copy.update_state(&state.settings.update)),
+                _ => copy.update_state(&state.settings.update),
+            }
         } else {
             copy.update_unavailable_guidance().to_owned()
         };
@@ -3073,6 +3172,10 @@ impl Render for AllotoApp {
         if !self.startup_key_load_started {
             self.startup_key_load_started = true;
             self.start_startup_key_load(cx);
+            // The one automatic update check after launch. The session allows
+            // it only with a supported backend and a saved opt-in; the
+            // ordinary launch has neither, so nothing starts there.
+            self.start_automatic_update_check(cx);
         }
         let copy = self.session.copy();
         let theme = Theme::from_appearance(window_appearance(window));

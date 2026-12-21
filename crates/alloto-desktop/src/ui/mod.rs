@@ -44,8 +44,8 @@ pub use copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
 pub use mock::{DEMO_TOKEN, FakeCore, Scenario};
 #[allow(unused_imports)]
 pub use model::{
-    KeyState, Screen, UiSession, UiState, UpdateCheckJob, UpdateDownloadJob, UpdateJob,
-    UpdateOutcome, UpdateRestartJob, UpdateState,
+    KeyState, Screen, UiSession, UiState, UpdateAttempt, UpdateCheckJob, UpdateDownloadJob,
+    UpdateGate, UpdateJob, UpdateOutcome, UpdateRestartJob, UpdateState, UpdateStep,
 };
 #[allow(unused_imports)]
 pub use ordinary::{OrdinaryCore, ordinary_session};

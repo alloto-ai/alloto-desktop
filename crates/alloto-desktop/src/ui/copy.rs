@@ -151,6 +151,7 @@ button_labels! {
     SyncNow => "Sync now", "立即同步";
     CheckForUpdates => "Check for updates", "检查更新";
     DownloadUpdate => "Download update", "下载更新";
+    UpdateLater => "Later", "稍后";
     RestartToUpdate => "Restart to update", "重启以更新";
     GetApiKey => "Get API key", "获取密钥";
     Done => "Done", "完成";
@@ -1341,6 +1342,7 @@ impl Copy {
             UpdateState::Restarting => self
                 .text("正在请求重启以应用更新…", "Requesting a restart to apply the update…")
                 .to_owned(),
+            UpdateState::RestartRequested => self.update_restart_succeeded().to_owned(),
             UpdateState::Failed(issue) => self.error(issue).combined(),
         }
     }
@@ -1358,7 +1360,9 @@ impl Copy {
         }
         let downloaded = progress.downloaded();
         let total = progress.total();
-        let percent = (progress.fraction() * 100.0).round() as u32;
+        // Truncate: a rounded 99.6% must not paint as a completed 100% before
+        // the verified staged handoff lands.
+        let percent = ((progress.fraction() * 100.0) as u32).min(100);
         match self.language {
             Language::Chinese => {
                 format!("正在下载 {version}：{downloaded}/{total} 字节（{percent}%）。")
@@ -1393,11 +1397,49 @@ impl Copy {
         )
     }
 
+    /// Text for a restart request the backend accepted for `version`. This
+    /// never claims the app is already on that release.
+    pub fn update_restart_requested_for(self, version: &str) -> String {
+        match self.language {
+            Language::Chinese => {
+                format!("已请求重启：{version} 会在应用重新启动后应用。")
+            }
+            Language::English => {
+                format!("Restart requested; version {version} applies after the app starts again.")
+            }
+        }
+    }
+
     /// Shown after a requested restart is accepted by the backend.
     pub fn update_restart_succeeded(self) -> &'static str {
         self.text(
             "重启请求已发出；更新会在应用重新启动后应用。",
             "The restart was requested; the update applies after the app starts again.",
+        )
+    }
+
+    /// Shown when Restart or Retry is pressed while a credential write is pending.
+    pub fn update_wait_for_key_write(self) -> &'static str {
+        self.text(
+            "正在写入密钥，完成后才能重启更新或重试。",
+            "A key write is still in progress; restart or retry once it finishes.",
+        )
+    }
+
+    /// Shown when Restart or Retry is pressed while a setup/rollback request is pending.
+    pub fn update_wait_for_configure(self) -> &'static str {
+        self.text(
+            "配置或回滚仍在进行，完成后才能重启更新或重试。",
+            "A setup or rollback request is still in progress; restart or retry once it finishes.",
+        )
+    }
+
+    /// Shown when a new way, rollback, or preference write is attempted after a
+    /// restart request was accepted.
+    pub fn wait_for_pending_request(self) -> &'static str {
+        self.text(
+            "已有请求正在进行，请稍候。",
+            "A request is already in progress; wait for it to finish.",
         )
     }
 
