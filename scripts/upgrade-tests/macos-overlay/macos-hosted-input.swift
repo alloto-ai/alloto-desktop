@@ -1,4 +1,6 @@
-// Hosted Settings only. Never post a session-wide event or focus click.
+// Hosted Settings only. Never post a session-wide event or focus click. A
+// scroll may try another interior point of the same captured window, but only
+// after a foreign-at-point refusal that posted nothing.
 // A refusal exits 3 with the exact non-sensitive reason code at the predicate
 // that failed; an unsafe verdict is revalidated at most once, with no event
 // posted, before the helper stops.
@@ -75,7 +77,7 @@ func postIfUnobstructed(pid: pid_t, windowID: CGWindowID, bounds: CGRect, point:
 /// Every attempt re-reads the live window list and foreground state, so the
 /// retry either proves the same exact thing or reports the second reason.
 func postOnceProven(_ reason: () -> UnsafeReason?, pause: () -> Void,
-                    post: () -> Void) -> (first: UnsafeReason, second: UnsafeReason)? {
+                    post: () -> Void) -> Refusal? {
     guard let first = reason() else {
         post()
         return nil
@@ -93,6 +95,38 @@ func stop(_ message: String) -> Never {
     exit(3)
 }
 
+typealias Refusal = (first: UnsafeReason, second: UnsafeReason)
+
+/// The centre first, so an unblocked window keeps the same write, then a small
+/// fixed interior set of the same captured window.
+// ponytail: offsets stay inside the captured window; a candidate that is not on
+// a display aborts the probe rather than falling back to a global event.
+func scrollPoints(around point: CGPoint, in bounds: CGRect) -> [CGPoint] {
+    let dx = bounds.width / 4, dy = bounds.height / 4
+    return [CGPoint.zero, CGPoint(x: -dx, y: 0), CGPoint(x: dx, y: 0), CGPoint(x: 0, y: dy)]
+        .map { CGPoint(x: point.x + $0.x, y: point.y + $0.y) }
+        .filter { bounds.contains($0) }
+}
+
+/// Writes a scroll only at a point the unchanged guard proves unobstructed. A
+/// foreign window at one point is never ignored: nothing is posted there and the
+/// next point of the same window is tried. Any other refusal, or any refusal
+/// after an event was already posted, stops probing.
+func postScrollProbed(points: [CGPoint],
+                      attempt: (CGPoint) -> (refused: Refusal?, posted: Bool))
+    -> (posted: CGPoint?, blocked: Int, failed: (point: CGPoint, refused: Refusal)?) {
+    var blocked = 0
+    for point in points {
+        let result = attempt(point)
+        guard let refused = result.refused else { return (point, blocked, nil) }
+        if result.posted || refused.second != .foreignWindowAtPoint {
+            return (nil, blocked, (point, refused))
+        }
+        blocked += 1
+    }
+    return (nil, blocked, points.last.map { ($0, (.foreignWindowAtPoint, .foreignWindowAtPoint)) })
+}
+
 func runHostedInput() {
     let args = CommandLine.arguments
     guard (args.count == 10 && args[1] == "click") || (args.count == 11 && args[1] == "scroll"),
@@ -107,55 +141,72 @@ func runHostedInput() {
     let lines = args.count == 11 ? Int32(args[10]) : 0
     guard let lines, (-120...120).contains(lines) else { stop("invalid scroll distance") }
 
-    func send(_ event: CGEvent?) {
+    func send(_ event: CGEvent?, at location: CGPoint) -> Refusal? {
         guard let event, CGPreflightPostEventAccess() else { stop("event posting access unavailable") }
         var displayCount: UInt32 = 0
-        guard CGGetDisplaysWithPoint(point, 0, nil, &displayCount) == .success, displayCount > 0
+        guard CGGetDisplaysWithPoint(location, 0, nil, &displayCount) == .success, displayCount > 0
         else { stop("event point is not on a display") }
-        event.location = point
+        event.location = location
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
         func currentReason() -> UnsafeReason? {
             let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
             let foreground = NSRunningApplication(processIdentifier: pid)?.isActive == true
                 && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
-            return obstructionReason(pid: pid, windowID: windowID, bounds: bounds, point: point,
+            return obstructionReason(pid: pid, windowID: windowID, bounds: bounds, point: location,
                                      windows: windows, foreground: foreground)
         }
         // ponytail: WindowServer offers no atomic check-and-post here; keep them in-process and PID-scoped.
-        let refused = postOnceProven(currentReason, pause: { usleep(300_000) },
-                                     post: { event.postToPid(pid) })
-        if let refused {
-            let detail = refused.first == refused.second
-                ? "reason=\(refused.second.rawValue)"
-                : "reason=\(refused.second.rawValue) first=\(refused.first.rawValue)"
-            stop("pid \(pid) window \(windowID) not proven foreground and unobstructed at \(point); "
-                 + detail)
-        }
+        return postOnceProven(currentReason, pause: { usleep(300_000) },
+                              post: { event.postToPid(pid) })
     }
 
-    func mouse(_ type: CGEventType) {
-        send(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left))
+    func stopRefused(_ refused: Refusal, at location: CGPoint, coverage: String = "") -> Never {
+        let detail = refused.first == refused.second
+            ? "reason=\(refused.second.rawValue)"
+            : "reason=\(refused.second.rawValue) first=\(refused.first.rawValue)"
+        stop("pid \(pid) window \(windowID) not proven foreground and unobstructed at \(location); "
+             + detail + coverage)
     }
 
-    mouse(.mouseMoved)
+    func mouse(_ type: CGEventType, at location: CGPoint) -> Refusal? {
+        send(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: location,
+                     mouseButton: .left), at: location)
+    }
+
+    var wrote = point
     if args[1] == "click" {
+        if let refused = mouse(.mouseMoved, at: point) { stopRefused(refused, at: point) }
         usleep(120_000)
-        mouse(.leftMouseDown)
-        mouse(.leftMouseUp)
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            if let refused = mouse(type, at: point) { stopRefused(refused, at: point) }
+        }
     } else {
-        // Let GPUI update its scroll hitbox before the first wheel event.
-        usleep(350_000)
-        for _ in 0..<4 {
-            let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                                wheel1: lines * 8, wheel2: 0, wheel3: 0)
-            event?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-            send(event)
-            usleep(50_000)
+        let candidates = scrollPoints(around: point, in: bounds)
+        guard !candidates.isEmpty else { stop("no interior scroll point in the captured window") }
+        let outcome = postScrollProbed(points: candidates) { candidate in
+            if let refused = mouse(.mouseMoved, at: candidate) { return (refused, false) }
+            // Let GPUI update its scroll hitbox before the first wheel event.
+            usleep(350_000)
+            for _ in 0..<4 {
+                let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                    wheel1: lines * 8, wheel2: 0, wheel3: 0)
+                event?.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                if let refused = send(event, at: candidate) { return (refused, true) }
+                usleep(50_000)
+            }
+            return (nil, true)
+        }
+        if let posted = outcome.posted {
+            wrote = posted
+        } else if let failed = outcome.failed {
+            let coverage = outcome.blocked == candidates.count
+                ? " points_blocked=\(outcome.blocked)/\(candidates.count)" : ""
+            stopRefused(failed.refused, at: failed.point, coverage: coverage)
         }
         usleep(500_000)
     }
-    print("posted \(args[1]) to pid=\(pid) window=\(windowID) at \(point)")
+    print("posted \(args[1]) to pid=\(pid) window=\(windowID) at \(wrote)")
 }
 
 #if !HOSTED_INPUT_FIXTURES
