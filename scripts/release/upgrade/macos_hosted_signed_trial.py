@@ -425,6 +425,9 @@ def _open_directory(path: Path, label: str, device: int) -> int:
     if info.st_dev != device:
         os.close(descriptor)
         fail(f"{label} is not on the account home's volume: {path}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        os.close(descriptor)
+        fail(f"{label} is group/world writable: {path}")
     return descriptor
 
 
@@ -443,6 +446,9 @@ def _open_child(parent_fd: int, name: str, label: str, device: int) -> int:
     if info.st_dev != device:
         os.close(descriptor)
         fail(f"{label} is not on the account home's volume")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        os.close(descriptor)
+        fail(f"{label} is group/world writable")
     return descriptor
 
 
