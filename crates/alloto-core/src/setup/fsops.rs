@@ -4082,7 +4082,13 @@ mod tests {
 
         let error = retain_opaque(&path, &retained, identity, &chain).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
-        assert_eq!(error.message, RETENTION_UNPROVEN);
+        // `rename_retained` now owns the retention proof, so its fixed refusal
+        // is surfaced through the move wrapper; the security text is intact.
+        assert!(
+            error.message.ends_with(RETENTION_UNPROVEN),
+            "unexpected message: {}",
+            error.message
+        );
         assert!(path.exists());
         assert!(!retained.exists());
     }
@@ -4292,6 +4298,13 @@ mod tests {
     fn postrename_io_failure_moves_back_the_captured_object() {
         use std::os::unix::fs::PermissionsExt;
         let dir = super::super::execute::test_tempdir();
+        // Legacy sibling retention proves the parent is owner-only; the tempdir
+        // inherits the runner umask and is typically group/other readable (0755).
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let parent = PinnedParent::open(dir.path()).unwrap();
         let live = dir.path().join("live");
         let displaced = dir.path().join("displaced");
@@ -4309,6 +4322,8 @@ mod tests {
         );
         assert_eq!(issue.code, ErrorCode::RecoveryRequired);
         assert_eq!(std::fs::read(&live).unwrap(), b"captured");
+        // Move-back must name the exact captured object, not a copy.
+        assert_eq!(object_identity(&live).unwrap(), identity);
         assert!(!displaced.exists());
     }
 

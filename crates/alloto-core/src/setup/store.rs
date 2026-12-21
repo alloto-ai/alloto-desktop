@@ -3527,7 +3527,15 @@ mod validation_tests {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn undo_recovery_waits_for_the_recorded_credential_sibling() {
+        use std::os::unix::fs::PermissionsExt;
         let temp = test_tempdir();
+        // `write_private_bytes` proves the fixture parent is exactly 0700; the
+        // tempdir inherits the runner umask and is typically 0755.
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fs::metadata(temp.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let store = Store::new(&temp.path().join("state"));
         let config = temp.path().join("config");
         let live = temp.path().join("credential");
