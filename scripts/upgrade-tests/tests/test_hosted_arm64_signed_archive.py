@@ -1,10 +1,10 @@
 """Offline contract and summary tests for the signed-archive acceptance lane.
 
-These run in the workflow's independent `signed-archive` job, not in the
-default Settings suite: the Settings contract step discovers only
-``test_hosted_arm64_acceptance.py``. Nothing here builds, installs, launches,
-signs, or uploads anything; the summary script is executed with temporary
-result documents and step outcomes.
+These run in the workflow's single `signed_archive` job; the former Settings
+clicking row and its `lane` dispatch choice are retired, so this is the only
+job left in ``desktop-hosted-arm64-acceptance.yml``. Nothing here builds,
+installs, launches, signs, or uploads anything; the summary script is executed
+with temporary result documents and step outcomes.
 """
 
 from __future__ import annotations
@@ -19,8 +19,7 @@ import textwrap
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-REPO_ROOT = HERE.parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-hosted-arm64-acceptance.yml"
 
 
@@ -44,12 +43,12 @@ class SignedArchiveLaneTests(unittest.TestCase):
             "- name: Verify checked-out HEAD is the reviewed commit")
         self.assertLess(guard, checkout)
         self.assertLess(checkout, verify)
-        # The same guard text appears once per independent job, byte for byte.
+        # The guard text appears exactly once: the retired Settings job is gone.
         self.assertEqual(self.text.count(
             '= "alloto-ai/alloto-desktop/.github/workflows/'
-            'desktop-hosted-arm64-acceptance.yml@refs/heads/main"'), 2)
+            'desktop-hosted-arm64-acceptance.yml@refs/heads/main"'), 1)
         self.assertEqual(self.text.count(
-            'fail "reviewed_sha must equal the main dispatch GITHUB_SHA"'), 2)
+            'fail "reviewed_sha must equal the main dispatch GITHUB_SHA"'), 1)
         self.assertIn("ref: ${{ github.sha }}", self.job)
         self.assertIn("fetch-depth: 0", self.job)
         self.assertIn("persist-credentials: false", self.job)
@@ -103,18 +102,23 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn("test_hosted_archive_input.py", self.job)
         self.assertNotIn("test_hosted_arm64_acceptance.py", self.job)
 
-    def test_the_default_settings_suite_stays_free_of_these_archive_tests(self) -> None:
-        settings_job = self.text.split("\n  acceptance:\n", 1)[1].split(
-            "\n  signed_archive:", 1)[0]
-        self.assertIn("-p 'test_hosted_arm64_acceptance.py'", settings_job)
-        self.assertNotIn("test_hosted_arm64_signed_archive.py", settings_job)
-        self.assertNotIn("test_macos_hosted_archive_trial.py", settings_job)
-        self.assertNotIn("test_hosted_archive_input.py", settings_job)
-        settings_tests = (HERE / "test_hosted_arm64_acceptance.py").read_text(
-            encoding="utf-8")
-        self.assertNotIn("class SignedArchive", settings_tests)
+    def test_the_retired_settings_clicking_row_is_not_wired_anywhere(self) -> None:
+        # Header prose may name the retired files; the job must not invoke them.
+        self.assertNotIn("hosted_settings.py", self.job)
+        self.assertNotIn("macos-hosted-input.swift", self.job)
+        self.assertNotIn("test_hosted_arm64_acceptance.py", self.job)
+        self.assertNotIn("settings_retention", self.text)
+        self.assertNotIn("\n  acceptance:\n", self.text)
+        self.assertNotIn("if: inputs.lane", self.text)
 
     def test_it_keeps_the_read_only_manual_contract(self) -> None:
+        self.assertRegex(self.text, r"(?m)^on:\n  workflow_dispatch:\n")
+        self.assertNotRegex(
+            self.text, r"(?m)^  (pull_request|pull_request_target|push|schedule):")
+        self.assertIn("permissions:\n  contents: read", self.text)
+        self.assertIn("runs-on: macos-15", self.text)
+        self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
+        self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
         for forbidden in ("secrets.", "environment:", "actions/upload",
                           "gh release", "aws s3", "notarize",
                           "loopback_server", "127.0.0.1", "test-endpoint",
