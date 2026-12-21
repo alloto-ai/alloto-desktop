@@ -41,8 +41,8 @@ const MAX_RECEIPT_ANCESTRY: usize = 256;
 
 /// Test-only real-disk round trip over the fixed synthetic tree. It is
 /// compiled only for the private nondefault `d-disk-trial` feature on macOS,
-/// has no production call site and fails closed at runtime outside the
-/// harness-created working directory.
+/// has no production call site and fails closed at runtime outside a
+/// GitHub-hosted runner with a synthetic `HOME`.
 #[cfg(all(test, feature = "d-disk-trial", target_os = "macos"))]
 mod disk_trial;
 
