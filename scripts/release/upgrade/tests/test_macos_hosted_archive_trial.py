@@ -14,10 +14,12 @@ import importlib.util
 import io
 import json
 import os
+import plistlib
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -329,14 +331,16 @@ class OrchestrationTests(unittest.TestCase):
         self.old_size = old_size
         self.calls: list[dict] = []
 
-    def native_result(self, phase: str, kind: str, path: Path, sha: str,
+    def native_result(self, phase: str, path: Path, sha: str,
                       size: int, version: str, workspace: Path) -> dict:
+        kind = "dmg" if phase == "bootstrap" else "archive"
         result = {
             "schema": MODULE.HOSTED.SIGNED.SCHEMA,
             "kind": MODULE.HOSTED.KIND,
             "phase": phase,
             "status": "restored" if phase == "fail" else "ready",
-            "verified_version": version,
+            "expected_version": version,
+            "verified_version": "0.1.64" if phase == "fail" else version,
             "executable_sha256": "b" * 64 if phase == "fail" else "c" * 64,
             "installed_path": str(workspace / "scratch" / "Applications" / "Alloto.app"),
             "artifact_kind": kind,
@@ -359,7 +363,7 @@ class OrchestrationTests(unittest.TestCase):
                 "installed_app": {"executable_sha256": "c" * 64}
             }
         if phase == "fail":
-            result["attempted_version"] = "0.1.72"
+            result["attempted_version"] = version
             result["controlled_failure"] = {
                 "exit_code": 23, "window_after_failure": "absent"
             }
@@ -380,7 +384,7 @@ class OrchestrationTests(unittest.TestCase):
             "executable_sha256": executable_sha256,
         })
         return self.native_result(
-            phase, artifact_kind, path, sha256, size, version, workspace
+            phase, path, sha256, size, version, workspace
         )
 
     def fake_staging(self, lane, facts, staging, environ):
@@ -404,22 +408,54 @@ class OrchestrationTests(unittest.TestCase):
             "synthetic_catalog_rollback": True,
         }
 
-    def run_main(self, staging=None, native=None):
+    def volume_probe(self, parent: Path, *, separate_volume: bool):
+        parent = parent.resolve()
+        mount = str(parent) if separate_volume else "/System/Volumes/Data"
+        device, container = ("disk9s1", "disk9") if separate_volume else ("disk3s5", "disk3")
+        diskutil = str(MODULE.HOSTED.SIGNED.HELPERS.DISKUTIL)
+
+        def must(command, **_kwargs):
+            if command == ["/bin/df", "-P", str(parent)]:
+                self.assertEqual(list(parent.iterdir()), [], "scratch was written before preflight")
+                return SimpleNamespace(stdout=(
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    f"/dev/{device} 1000 700 300 70% {mount}\n"
+                ))
+            if command[:3] == [diskutil, "info", "-plist"]:
+                path = command[3]
+                found_device, found_container = {
+                    "/": ("disk3s1s1", "disk3"), mount: (device, container),
+                }[path]
+                return SimpleNamespace(stdout=plistlib.dumps({
+                    "FilesystemType": "apfs", "MountPoint": path,
+                    "DeviceNode": f"/dev/{found_device}",
+                    "APFSContainerReference": found_container,
+                }).decode())
+            self.fail(f"unexpected preflight command: {command}")
+
+        return must
+
+    def run_main(self, staging=None, native=None, *, scratch_parent=None,
+                 separate_volume=False):
         stdout = io.StringIO()
         stderr = io.StringIO()
         staging = staging or self.fake_staging
         native = native or self.fake_native
-        with mock.patch.dict(os.environ, self.environ, clear=True):
-            with mock.patch.object(MODULE, "stage_with_rust", side_effect=staging):
-                with mock.patch.object(MODULE, "run_native_phase", side_effect=native):
-                    with contextlib.redirect_stdout(stdout), \
-                            contextlib.redirect_stderr(stderr):
-                        code = MODULE.main([
-                            "--input", str(self.input_path),
-                            "--old-dmg", str(self.old_dmg),
-                            "--archive", str(self.archive),
-                            "--scratch-parent", str(self.runner_temp),
-                        ])
+        parent = scratch_parent or Path(self.environ["RUNNER_TEMP"])
+        probe = self.volume_probe(parent, separate_volume=separate_volume)
+        argv = [
+            "--input", str(self.input_path),
+            "--old-dmg", str(self.old_dmg),
+            "--archive", str(self.archive),
+        ]
+        if scratch_parent is not None:
+            argv.extend(["--scratch-parent", str(scratch_parent)])
+        with mock.patch.dict(os.environ, self.environ, clear=True), \
+                mock.patch.object(MODULE.HOSTED.SIGNED.HELPERS, "must", side_effect=probe), \
+                mock.patch.object(MODULE, "stage_with_rust", side_effect=staging), \
+                mock.patch.object(MODULE, "run_native_phase", side_effect=native), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = MODULE.main(argv)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_the_run_root_must_be_runner_temp_scratch_and_is_not_written_on_refusal(self):
@@ -430,9 +466,31 @@ class OrchestrationTests(unittest.TestCase):
                 MODULE.prepare_run(outside, self.environ)
         self.assertEqual([entry.name for entry in outside.iterdir()], [])
 
+    def test_a_separate_apfs_mount_under_runner_temp_gets_no_writes(self):
+        mounted = self.runner_temp / "mount"
+        mounted.mkdir()
+        code, output, _ = self.run_main(scratch_parent=mounted, separate_volume=True)
+        self.assertEqual(list(mounted.iterdir()), [])
+        self.assertEqual(code, 1)
+        self.assertIn("APFS container", json.loads(output)["error"])
+        self.assertEqual(self.calls, [])
+
+    def test_a_symlink_runner_temp_leaf_is_refused_before_writes(self):
+        alias = self.runner_temp.with_name("temp-alias")
+        alias.symlink_to(self.runner_temp, target_is_directory=True)
+        self.environ["RUNNER_TEMP"] = str(alias)
+        code, output, _ = self.run_main(scratch_parent=self.runner_temp)
+        self.assertEqual(list(self.runner_temp.iterdir()), [])
+        self.assertEqual(code, 1)
+        self.assertIn("RUNNER_TEMP must not be a symlink", json.loads(output)["error"])
+
     def test_two_independent_lanes_stage_then_install_from_the_fresh_receipt(self):
-        code, output, _ = self.run_main()
-        self.assertEqual(code, 0)
+        # Like /var -> /private/var, an alias above RUNNER_TEMP is legitimate.
+        alias = self.runner_temp.parent.with_name("work-alias")
+        alias.symlink_to(self.runner_temp.parent, target_is_directory=True)
+        self.environ["RUNNER_TEMP"] = str(alias / self.runner_temp.name)
+        code, output, stderr = self.run_main()
+        self.assertEqual(code, 0, stderr)
         result = json.loads(output)
         self.assertEqual(result["kind"], MODULE.KIND)
         self.assertEqual(result["status"], "ready")
@@ -463,9 +521,12 @@ class OrchestrationTests(unittest.TestCase):
         self.assertNotEqual(success["workspace"], failure["workspace"])
         self.assertEqual(success["apply"]["status"], "ready")
         self.assertEqual(failure["fail"]["status"], "restored")
+        self.assertEqual(failure["fail"]["attempted_version"], "0.1.72")
+        self.assertEqual(result["native_evidence"]["failure"]["restored_version"], "0.1.64")
         native_calls = [call for call in self.calls if call["phase"] != "bootstrap"]
         for call in native_calls:
             lane = success if call["phase"] == "apply" else failure
+            self.assertEqual(call["artifact_kind"], "archive")
             self.assertEqual(str(call["path"]), lane["staging"]["archive"])
             self.assertEqual(call["sha256"], self.new_sha)
             self.assertEqual(call["size"], self.new_size)
@@ -496,9 +557,8 @@ class OrchestrationTests(unittest.TestCase):
     def test_native_evidence_must_name_the_receipt_path_size_and_hash(self):
         def wrong_native(**kwargs):
             result = self.native_result(
-                kwargs["phase"], kwargs["artifact_kind"], kwargs["path"],
-                kwargs["sha256"], kwargs["size"], kwargs["version"],
-                kwargs["workspace"],
+                kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
+                kwargs["version"], kwargs["workspace"],
             )
             if kwargs["phase"] != "bootstrap":
                 result["staged"]["path"] = str(self.archive)

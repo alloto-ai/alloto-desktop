@@ -284,6 +284,7 @@ def prepare_run(scratch_parent, environ) -> Path:
         fail(f"--scratch-parent is not owned by the current user: {parent}")
     run_root = parent / f"alloto-hosted-archive-{os.getpid()}-{time.time_ns()}"
     HOSTED.hosted_scratch_proof(run_root, environ)
+    HOSTED.SIGNED.prove_local_apfs_volume(parent)
     return _private_dir(run_root, "run root")
 
 
@@ -514,7 +515,7 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
         "phase": phase,
         "status": expected_status,
         "artifact_kind": kind,
-        "verified_version": version,
+        "verified_version": facts["old"]["version"] if phase == "fail" else version,
         "staged": {
             "kind": kind, "path": str(path), "sha256": sha256, "size": size,
         },
@@ -624,13 +625,13 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         version=old["version"], executable=None, facts=facts,
     )
     staged = run_native_phase(
-        phase=phase, workspace=lane, artifact_kind="app.tar.gz",
+        phase=phase, workspace=lane, artifact_kind="archive",
         path=Path(receipt["archive"]), sha256=receipt["sha256"],
         size=receipt["size"], version=new["version"],
         executable_sha256=new["archive"]["executable_sha256"],
     )
     _require_native(
-        staged, phase=phase, workspace=lane, kind="app.tar.gz",
+        staged, phase=phase, workspace=lane, kind="archive",
         path=Path(receipt["archive"]), sha256=receipt["sha256"],
         size=receipt["size"], version=new["version"],
         executable=new["archive"]["executable_sha256"], facts=facts,

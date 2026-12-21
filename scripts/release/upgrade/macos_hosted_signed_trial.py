@@ -168,7 +168,8 @@ def hosted_scratch_proof(workspace, environ) -> dict:
     creates a path.
     """
     workspace = Path(workspace).resolve()
-    runner_temp = _absolute(environ, "RUNNER_TEMP").resolve()
+    raw_temp = _absolute(environ, "RUNNER_TEMP")
+    runner_temp = raw_temp.resolve()
     source = _absolute(environ, "GITHUB_WORKSPACE").resolve()
     if workspace == runner_temp or runner_temp not in workspace.parents:
         fail(f"--workspace must be a strict descendant of RUNNER_TEMP: {workspace}")
@@ -178,6 +179,12 @@ def hosted_scratch_proof(workspace, environ) -> dict:
         or workspace in source.parents
     ):
         fail(f"--workspace must be outside the checked-out GITHUB_WORKSPACE: {workspace}")
+    if raw_temp.is_symlink():
+        fail(f"RUNNER_TEMP must not be a symlink: {raw_temp}")
+    if not raw_temp.is_dir():
+        fail(f"RUNNER_TEMP is missing: {raw_temp}")
+    if raw_temp.stat().st_uid != os.getuid():
+        fail(f"RUNNER_TEMP is not owned by the current user: {raw_temp}")
     return {
         "workspace": str(workspace),
         "runner_temp": str(runner_temp),
@@ -211,13 +218,6 @@ def verify_hosted_runner(workspace, environ=None) -> dict:
     environ = os.environ if environ is None else environ
     markers = hosted_marker_proof(environ)
     scratch = hosted_scratch_proof(workspace, environ)
-    raw_temp = Path(environ["RUNNER_TEMP"])
-    if raw_temp.is_symlink():
-        fail(f"RUNNER_TEMP must not be a symlink: {raw_temp}")
-    if not raw_temp.is_dir():
-        fail(f"RUNNER_TEMP is missing: {raw_temp}")
-    if raw_temp.stat().st_uid != os.getuid():
-        fail(f"RUNNER_TEMP is not owned by the current user: {raw_temp}")
     os_version = SIGNED.HELPERS.must(["sw_vers", "-productVersion"]).stdout.strip()
     os_build = SIGNED.HELPERS.must(["sw_vers", "-buildVersion"]).stdout.strip()
     gui = SIGNED.HELPERS.result(
