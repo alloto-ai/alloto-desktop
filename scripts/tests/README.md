@@ -1,6 +1,6 @@
 # Config-write tests — hosted runner standard (Round 5)
 
-The 21 ignored config-write cases run only in the `hosted-writes` job in
+The 25 ignored config-write cases run only in the `hosted-writes` job in
 `.github/workflows/ci.yml`, on a GitHub-hosted `macos-15` runner. A hosted
 runner is a disposable virtual machine; that is the isolation standard for
 these tests. Tart, throwaway accounts, cold or offline builds, pinned source
@@ -28,7 +28,7 @@ not used by this standard.
   There is no offline flag, cold build, pinned archive, trusted pin or
   temporary account.
 - The job summary lists every case with executed/pass/fail/not-run, grouped
-  Execute 16, File operations 3, Recovery record 2. A build failure, a missing
+  Execute 20, File operations 3, Recovery record 2. A build failure, a missing
   case, an extra or duplicate case, or an `ignored` result fails the job
   instead of passing.
 - The job reaches the required `ci` gate through `ci-gate` on same-repo pull
@@ -39,9 +39,11 @@ not used by this standard.
   the two markers to make it run. Production write gates stay closed in this
   change.
 
-macOS 15 runs all 21 cases. Windows is intentionally absent: three cases are
-`#[cfg(unix)]`, so a Windows job would only compile and run 18. Add it later
-only as a complete matrix.
+macOS 15 runs all 25 cases. Windows is intentionally absent: seven cases are
+`#[cfg(unix)]`, so a Windows job would only compile and run 18. The four new
+round trips preserve the existing 0644 and 0600 modes of a config inside a
+0755 directory; they are Unix-only (Linux/macOS), and macOS 15 remains the
+required hosted run. Add Windows later only as a complete matrix.
 
 ## Obsolete and dormant paths (retained, not run)
 

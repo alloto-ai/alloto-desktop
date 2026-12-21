@@ -15,13 +15,13 @@
 #                 `alloto-desktop-ui-harness` crate on a hosted macOS image, so
 #                 scroll, focus, layout, and honest-state regressions fail the
 #                 pull request.
-#   * `hosted-writes` runs the 21 ignored config-write cases on a disposable
+#   * `hosted-writes` runs the 25 ignored config-write cases on a disposable
 #                 GitHub-hosted `macos-15` runner (the Round 5 isolation
 #                 standard). It verifies GITHUB_ACTIONS=true and
 #                 RUNNER_ENVIRONMENT=github-hosted, redirects every synthetic
 #                 config/temp root below RUNNER_TEMP, hashes the original
-#                 runner home before and after, and accounts for all 21 cases
-#                 (16 execute, 3 file operations, 2 recovery record) in the job
+#                 runner home before and after, and accounts for all 25 cases
+#                 (20 execute, 3 file operations, 2 recovery record) in the job
 #                 summary. ci-gate requires it to succeed.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
@@ -375,7 +375,7 @@ jobs:
       screenshot_required: false
       native_platform_tests: true
 
-  # The 21 config-write cases are ignored everywhere except this dedicated
+  # The 25 config-write cases are ignored everywhere except this dedicated
   # GitHub-hosted macOS job. A hosted runner is a disposable virtual machine
   # with no user configuration, so it is the isolation boundary. The helper
   # `isolated_mutation_test_tempdir` refuses to run unless GITHUB_ACTIONS=true
@@ -388,7 +388,7 @@ jobs:
   # contents are printed. Cargo stays online with its ordinary cache and
   # `--locked`; there is no offline/pinned/archive/temp-account requirement.
   #
-  # Windows is intentionally not added yet: three of the 21 cases are
+  # Windows is intentionally not added yet: seven of the 25 cases are
   # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15 is
   # the complete suite and the required run for this standard.
   hosted-writes:
@@ -586,7 +586,7 @@ jobs:
           echo "hosted runner verified; synthetic roots under RUNNER_TEMP"
           echo "original home pre-hash: $pre_hash"
 
-      - name: Run the 21 config-write cases
+      - name: Run the 25 config-write cases
         shell: bash
         run: |
           set +e
@@ -652,6 +652,10 @@ jobs:
           setup::execute::tests::recovery_drops_only_an_incomplete_trailing_append
           setup::execute::tests::a_symlinked_config_file_is_rejected_without_touching_outside_bytes
           setup::execute::tests::a_wsl_target_is_a_structured_error_without_native_fallback
+          setup::execute::tests::claude_code_existing_0644_config_in_0755_directory_round_trips
+          setup::execute::tests::claude_code_existing_0600_config_in_0755_directory_round_trips
+          setup::execute::tests::codex_existing_0644_config_in_0755_directory_round_trips
+          setup::execute::tests::codex_existing_0600_config_in_0755_directory_round_trips
           setup::fsops::tests::displacement_preserves_and_verifies_bytes_without_overwrite
           setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash
           setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle
@@ -699,7 +703,7 @@ jobs:
           not_run_total=0
           ignored_total=0
 
-          for spec in "execute|Execute|16" "fsops|File operations|3" "store|Recovery record|2"; do
+          for spec in "execute|Execute|20" "fsops|File operations|3" "store|Recovery record|2"; do
             prefix=${spec%%|*}
             rest=${spec#*|}
             label=${rest%%|*}
@@ -783,13 +787,13 @@ jobs:
             } >> "$summary"
           done
 
-          if [ "$expected_total" -ne 21 ]; then
-            echo "::error::expected 21 cases, found $expected_total"
+          if [ "$expected_total" -ne 25 ]; then
+            echo "::error::expected 25 cases, found $expected_total"
             problems=1
           fi
 
           {
-            echo "Overall: $passed_total/21 passed, $executed_total/21 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
+            echo "Overall: $passed_total/25 passed, $executed_total/25 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
           } >> "$summary"
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
 
