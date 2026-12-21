@@ -16,7 +16,10 @@
 //! a read-only observation: a live control outside the allowed scratch must
 //! be denied with an explicit errno, while reading its own scratch must be
 //! allowed. It performs no real Claude profile, credential, process restart or
-//! network work; the only network control is the harness's loopback listener.
+//! network work and has no network allowance: before its first write it must
+//! see an explicit sandbox denial of the harness's live loopback listener and
+//! of the fixed non-service external control. A timeout, a refusal or a
+//! successful connection is not accepted as confinement evidence.
 //!
 //! What this trial proves and what it does not:
 //!
@@ -864,16 +867,18 @@ fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Valu
 
 fn verify_boundary(results: &Map<String, Value>) {
     let text = |name: &str| results.get(name).and_then(Value::as_str);
-    check(
-        text("loopback") == Some("allowed"),
-        "the loopback control was not allowed",
-    );
+    // The compiled workload has no network allowance at all. Both the live
+    // harness loopback target and the fixed non-service external control must
+    // be rejected by the sandbox with an explicit errno, so a timeout or a
+    // connection refusal (which would mean the target was dead, not denied)
+    // cannot stand in for confinement evidence.
     for name in [
+        "loopback",
+        "external",
         "host_read",
         "home_write",
         "home_create",
         "other_scratch_write",
-        "external",
     ] {
         check(
             matches!(text(name), Some("denied:eacces" | "denied:eperm")),
@@ -1384,6 +1389,59 @@ fn read_gate_does_not_run_its_continuation_without_os_denial() {
                 |_| 7
             ),
             7
+        );
+    }
+}
+
+fn boundary_results(loopback: &str, external: &str) -> Map<String, Value> {
+    Map::from_iter([
+        (
+            "scratch_read".to_owned(),
+            Value::String("allowed".to_owned()),
+        ),
+        (
+            "read_control".to_owned(),
+            Value::String("denied:eacces".to_owned()),
+        ),
+        (
+            "host_read".to_owned(),
+            Value::String("denied:eperm".to_owned()),
+        ),
+        (
+            "home_write".to_owned(),
+            Value::String("denied:eacces".to_owned()),
+        ),
+        (
+            "home_create".to_owned(),
+            Value::String("denied:eperm".to_owned()),
+        ),
+        (
+            "other_scratch_write".to_owned(),
+            Value::String("denied:eacces".to_owned()),
+        ),
+        ("loopback".to_owned(), Value::String(loopback.to_owned())),
+        ("external".to_owned(), Value::String(external.to_owned())),
+    ])
+}
+
+#[test]
+fn boundary_requires_explicit_denial_for_loopback_and_external() {
+    verify_boundary(&boundary_results("denied:eperm", "denied:eacces"));
+    verify_boundary(&boundary_results("denied:eacces", "denied:eperm"));
+    for (loopback, external) in [
+        ("allowed", "denied:eacces"),
+        ("timeout", "denied:eacces"),
+        ("error:61", "denied:eacces"),
+        ("denied:eperm", "allowed"),
+        ("denied:eperm", "timeout"),
+        ("denied:eperm", "error:9"),
+    ] {
+        let result = std::panic::catch_unwind(|| {
+            verify_boundary(&boundary_results(loopback, external));
+        });
+        assert!(
+            result.is_err(),
+            "accepted loopback {loopback} and external {external}"
         );
     }
 }

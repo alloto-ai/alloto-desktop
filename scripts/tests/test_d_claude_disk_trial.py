@@ -81,7 +81,7 @@ def valid_boundary() -> dict:
         "home_write": "denied:eperm",
         "home_create": "denied:eacces",
         "other_scratch_write": "denied:eacces",
-        "loopback": "allowed",
+        "loopback": "denied:eperm",
         "external": "denied:eacces",
     }
 
@@ -189,7 +189,7 @@ class ManifestTests(unittest.TestCase):
             home_read_deny_dirs=[".config"]))
         changed(lambda document: document["protected"].update(home_canaries=[]))
         changed(lambda document: document["protected"].update(host_canaries=[]))
-        changed(lambda document: document["network"].update(loopback="denied"))
+        changed(lambda document: document["network"].update(loopback="allowed"))
         changed(lambda document: document["network"].update(external="allowed"))
         changed(lambda document: document["network"].update(
             external_host="203.0.113.1"))
@@ -407,6 +407,9 @@ class MarkerTests(unittest.TestCase):
             lambda marker: marker["boundary"].update(read_control="allowed"),
             lambda marker: marker["boundary"].update(read_control="timeout"),
             lambda marker: marker["boundary"].update(scratch_read="denied"),
+            lambda marker: marker["boundary"].update(loopback="allowed"),
+            lambda marker: marker["boundary"].update(loopback="timeout"),
+            lambda marker: marker["boundary"].update(loopback="error:61"),
             lambda marker: marker["boundary"].update(external="denied"),
             lambda marker: marker["boundary"].update(extra="denied"),
             lambda marker: marker["checks"].pop("rejected_receipt_field_mismatch_refused"),
@@ -454,7 +457,6 @@ class ReadProfileTests(unittest.TestCase):
                 scratch / "home/.ssh",
                 scratch / "home/.claude",
             ],
-            loopback_port=8080,
         )
 
     def test_read_allowlist_has_only_scratch_and_exact_runtime_files(self):
@@ -493,7 +495,6 @@ class ReadProfileTests(unittest.TestCase):
                 synthetic_host_home=scratch / "host",
                 read_control=scratch / "read-control/canary",
                 home_read_deny_dirs=[],
-                loopback_port=8080,
             )
 
     def test_writes_are_only_the_two_manifest_roots(self):
@@ -513,11 +514,13 @@ class ReadProfileTests(unittest.TestCase):
         self.assertNotIn("other-scratch", writes)
         self.assertNotIn("/System", writes)
 
-    def test_network_is_denied_except_the_live_loopback_control(self):
+    def test_profile_has_zero_network_allowances(self):
         profile = self.profile()
         self.assertIn("(deny network*)", profile)
-        self.assertIn('(allow network-outbound (remote ip "localhost:8080"))', profile)
-        self.assertNotIn("localhost:*", profile)
+        self.assertNotIn("(allow network", profile)
+        self.assertNotIn("network-outbound", profile)
+        self.assertNotIn("localhost", profile)
+        self.assertTrue(profile.endswith("(deny network*)\n"))
 
     def test_profile_is_deterministic_and_quotes_paths(self):
         self.assertEqual(self.profile(), self.profile())
@@ -530,7 +533,6 @@ class ReadProfileTests(unittest.TestCase):
             synthetic_host_home=scratch / "synthetic-host-home",
             read_control=base / "read-control/canary",
             home_read_deny_dirs=[],
-            loopback_port=8081,
         )
         self.assertIn(r'/private/var/tmp/alloto-d-claude-quo\"te', quoted)
 
