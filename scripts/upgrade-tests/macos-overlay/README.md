@@ -297,21 +297,30 @@ root.
 
 `desktop-hosted-arm64-acceptance.yml` is the disposable GitHub-hosted
 `macos-15` companion. It builds the old pinned commit (`0a8c74b`) and the
-reviewed `origin/main` commit with `hosted_pair.py` into two unsigned app
-bundles, then drives the installed ordinary window with the same bounded
-window-only screenshot, Vision OCR, and synthetic click helpers used above.
-No Tart guest, DMG mount, artifact upload, release, or real endpoint is used.
+reviewed merged `origin/main` commit with the trusted, tracked `build_pair.py`
+and the pinned `cargo-packager` `0.11.8` into two real unsigned DMGs, then
+installs the old DMG read-only into a throwaway Applications root and drives the
+installed ordinary window with the same bounded window-only screenshot, Vision
+OCR, and synthetic input helpers used above. No Tart guest, artifact upload,
+release, test endpoint, loopback worker, or Key action is used.
 
-The pair is built with the stable `alloto-desktop/test-endpoint` feature. The
-acceptance starts the existing synthetic loopback worker and launches the app
-with `ALLOTO_TEST_ENDPOINT_PORT=<nonzero bare decimal>`; the sandbox allows
-only that literal localhost port and denies every other network destination.
-The regular native GUI input and Settings-retention lanes are independent of
-that contract. A build that does not yet consume the contract is recorded as
-`pending-key-save`, not as silent or authorization-needed Key retention.
-Session-only credential success is never reported as persistence.
+The pair uses the ordinary (non-test) Cargo feature set. The acceptance proves
+only the ordinary Settings language choice: it verifies the DMG, mounted and
+installed executable digests, PID, path, and version, makes one real language
+change, then checks the same visible value and preference digest across a
+PID-scoped normal quit+reopen and the same-path new-version overlay, and one
+more explicit change plus quit+reopen in the new build.
 
-The workflow prints separate `gui_input`, `settings_retention`, and
-`key_retention` outcomes. It never edits TCC, automates a SecurityAgent
-dialog, stops unrelated processes, or implements the signed invocation driver
-that is still pending.
+Input is required, not assumed. Immediately before every synthetic event the
+exact installed PID must be the frontmost/active application with exactly one
+on-screen layer-0 window (`foreground=true`), and the target must be present in
+the window-only capture taken just before the event. If Accessibility trust or
+that foreground/unobstructed proof is unavailable, the run exits non-zero with
+`result=pending-input`; it never claims a Settings result. Every quit and
+cleanup is scoped to the exact launched PID.
+
+The workflow prints the separate `settings_retention` outcome and states that
+Key is out of scope, so an unavailable Key or signing cannot affect the result.
+It never edits TCC, automates a SecurityAgent dialog, changes the Dock, stops
+unrelated processes, or implements the signed invocation driver that is still
+pending.

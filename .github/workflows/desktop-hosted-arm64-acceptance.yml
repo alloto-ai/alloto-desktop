@@ -1,35 +1,42 @@
-# Manual ARM64 first-row acceptance on a disposable GitHub-hosted runner.
+# Manual ARM64 ordinary-Settings acceptance on a disposable GitHub-hosted runner.
 #
 # This is not a release workflow and it is not part of ci.yml. The hosted
-# macos-15 runner is the Round 5 isolation boundary. The job builds two reviewed
-# tracked app bundles, installs them at the same throwaway Applications path,
-# and drives the installed ordinary window with window-only screenshots, Vision
-# OCR, and synthetic CoreGraphics input.
+# macos-15 runner is the isolation boundary. The job uses the trusted, tracked
+# #72 `build_pair.py` inputs to build the old pinned commit (`0a8c74b`) and the
+# reviewed merged main commit into two real unsigned DMGs, then installs the
+# old DMG read-only into a throwaway Applications root and drives the installed
+# ordinary window with the bounded window-only screenshot, Vision OCR, and
+# synthetic CoreGraphics helpers.
 #
-# It proves, independently and in separate output sections:
-#   * the regular native GUI input lane: a real Settings change through the
-#     installed window, and a synthetic API key pasted into the Key field;
-#   * Settings retention across the same-path overlay;
-#   * Key retention as silent / missing / authorization-needed, never inferred
-#     from a session-only success.
+# It proves one thing only, in separate output lines:
+#   * the old DMG mounts read-only and its mounted and installed executable
+#     digests, PID, path, and bundle version are verified;
+#   * a real Settings language change is made through the installed window and
+#     the native preferences file changes;
+#   * the same visible value and the same preference digest survive a
+#     PID-scoped normal quit+reopen and the same-path new-version overlay;
+#   * a second explicit language change in the new build survives another
+#     PID-scoped quit+reopen.
 #
-# The only Key Test destination is the in-process synthetic loopback worker from
-# scripts/client-verification/loopback_server.py. The pair is built with the
-# stable `alloto-desktop/test-endpoint` feature and the app receives
-# `ALLOTO_TEST_ENDPOINT_PORT=<nonzero bare decimal>`. The launch sandbox denies
-# every network destination except that literal localhost port, so an inspected
-# build that does not consume the contract cannot reach a real endpoint. In that
-# case Test/Save is recorded as pending rather than claimed.
+# The pair is built with the ordinary (non-test) Cargo feature set. There is no
+# test endpoint, loopback worker, Key/Test/Save action, signing, or notarization
+# in this job, so an unavailable Key or signing cannot influence its result.
 #
-# A runner that needs a human SecurityAgent or TCC decision records
-# authorization-needed and leaves the dialog alone. This workflow never edits
-# TCC, automates a dialog, stops unrelated processes, or supplies a real
-# credential, client config, release, deployment, or signed invocation driver.
+# Input is required, not assumed: immediately before every synthetic event the
+# exact installed PID must be the frontmost/active application with exactly one
+# on-screen layer-0 window, and the target must be present in the window-only
+# capture taken just before the event. If Accessibility trust or that
+# foreground/unobstructed proof cannot be established, the run exits non-zero
+# with `result=pending-input`; it never claims a Settings result. Every quit and
+# cleanup is scoped to the exact launched PID. This workflow never edits TCC,
+# automates a SecurityAgent dialog, stops unrelated processes, changes the Dock,
+# or supplies a real credential, client config, release, deployment, or signed
+# invocation driver.
 #
 # Every job starts with a case-sensitive guard before checkout and before any
 # repository code: exact workflow name/ref, repository, manual main dispatch,
 # and a reviewed lowercase 40- or 64-hex SHA equal to the dispatch SHA. Only
-# then does it check out that exact SHA and verify HEAD.
+# then does it check out that exact SHA and verify HEAD and origin/main.
 #
 # workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
 # no environment, no write token, no self-hosted or paid runner, no upload, and
@@ -50,7 +57,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_TARGET_DIR: ${{ github.workspace }}/target
   CARGO_PROFILE_RELEASE_DEBUG: 0
   CARGO_PROFILE_DEV_DEBUG: 0
 
@@ -60,7 +66,7 @@ concurrency:
 
 jobs:
   acceptance:
-    name: hosted ARM64 GUI, Settings, and Key acceptance (macos-15)
+    name: hosted ARM64 installed ordinary Settings retention (macos-15)
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -148,37 +154,42 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
             -p 'test_hosted_arm64_acceptance.py' -v
-          python3 -B scripts/upgrade-tests/macos-overlay/hosted_pair.py --help >/dev/null
-          python3 -B scripts/upgrade-tests/macos-overlay/hosted_key_settings.py --help >/dev/null
+          python3 -B scripts/upgrade-tests/macos-overlay/hosted_settings.py --help >/dev/null
 
-      - name: Build the two reviewed tracked app bundles
+      - name: Install the pinned cargo-packager
+        id: packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Build the two trusted DMGs (old 0a8c74b to reviewed main)
         id: pair
         shell: bash
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
         run: |
           set -euo pipefail
-          pair="$RUNNER_TEMP/alloto-hosted-pair"
-          work="$RUNNER_TEMP/alloto-hosted-pair-work"
-          python3 scripts/upgrade-tests/macos-overlay/hosted_pair.py \
+          pair="$RUNNER_TEMP/alloto-hosted-settings-pair"
+          work="$RUNNER_TEMP/alloto-hosted-settings-pair-work"
+          python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
             --output "$pair" \
             --work "$work" \
+            --cargo-packager-bin "$(command -v cargo-packager)" \
+            --preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json \
             --old-commit 0a8c74b \
             --old-version 0.1.0 \
             --new-commit "$REVIEWED_SHA" \
-            --new-version 0.1.1 \
-            --features alloto-desktop/test-endpoint
+            --new-version 0.1.1
 
-      - name: Run the installed GUI, Settings, and Key acceptance
+      - name: Run the installed ordinary Settings retention flow
         id: acceptance
         shell: bash
         run: |
           set -euo pipefail
-          python3 scripts/upgrade-tests/macos-overlay/hosted_key_settings.py \
-            --manifest "$RUNNER_TEMP/alloto-hosted-pair/manifest.json" \
-            --evidence "$RUNNER_TEMP/alloto-hosted-acceptance"
+          python3 scripts/upgrade-tests/macos-overlay/hosted_settings.py \
+            --manifest "$RUNNER_TEMP/alloto-hosted-settings-pair/manifest.json" \
+            --evidence "$RUNNER_TEMP/alloto-hosted-settings-evidence"
 
-      - name: Record separate outcomes and non-claims
+      - name: Record the separate outcome and non-claims
         if: always()
         shell: bash
         env:
@@ -186,29 +197,35 @@ jobs:
           CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
           VERIFY_OUTCOME: ${{ steps.verify.outcome }}
           CONTRACT_OUTCOME: ${{ steps.contract.outcome }}
+          PACKAGER_OUTCOME: ${{ steps.packager.outcome }}
           PAIR_OUTCOME: ${{ steps.pair.outcome }}
           ACCEPTANCE_OUTCOME: ${{ steps.acceptance.outcome }}
         run: |
           set -euo pipefail
-          evidence="$RUNNER_TEMP/alloto-hosted-acceptance/evidence.json"
+          evidence="$RUNNER_TEMP/alloto-hosted-settings-evidence/evidence.json"
           {
-            echo "### Hosted ARM64 acceptance outcomes"
+            echo "### Hosted ARM64 Settings retention outcome"
             echo ""
             if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
-              echo "- Not attempted: the exact main-dispatch reviewed-SHA guard or HEAD verification did not pass. No build, install, GUI input, Settings, or Key result is claimed."
-            elif [ "$CONTRACT_OUTCOME" != "success" ] || [ "$PAIR_OUTCOME" != "success" ]; then
-              echo "- Not attempted: the offline contract tests or the two tracked app bundles did not complete. Nothing was installed or launched and no retention result is claimed."
-            elif [ "$ACCEPTANCE_OUTCOME" != "success" ]; then
-              echo "- Not proven: the pair built, but the installed GUI acceptance did not complete. No Settings or Key retention result is claimed."
+              echo "- Not attempted: the exact main-dispatch reviewed-SHA guard or HEAD verification did not pass. No build, install, GUI input, or Settings result is claimed."
+            elif [ "$CONTRACT_OUTCOME" != "success" ] || [ "$PACKAGER_OUTCOME" != "success" ] || [ "$PAIR_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the offline contract tests, the pinned cargo-packager, or the two trusted DMGs did not complete. Nothing was installed or launched and no Settings retention result is claimed."
             elif [ -f "$evidence" ]; then
-              if ! python3 scripts/upgrade-tests/macos-overlay/hosted_key_settings.py --summary "$evidence"; then
-                echo "- Not proven: evidence.json exists but its separate outcome lines could not be parsed. No retention result is claimed."
+              if ! python3 scripts/upgrade-tests/macos-overlay/hosted_settings.py --summary "$evidence"; then
+                echo "- Not proven: evidence.json exists but its separate outcome lines could not be parsed. No Settings retention result is claimed."
               fi
+              if [ "$ACCEPTANCE_OUTCOME" != "success" ]; then
+                echo "- The installed Settings step exited non-zero; the result line above is the honest outcome. A pending-input result means no Settings result is claimed."
+              fi
+            elif [ "$ACCEPTANCE_OUTCOME" != "success" ]; then
+              echo "- Not proven: the DMGs built, but the installed ordinary Settings flow did not complete and left no evidence. No Settings retention result is claimed."
             else
-              echo "- Not proven: the acceptance step completed but no evidence.json was found. No retention result is claimed."
+              echo "- Not proven: the acceptance step completed but no evidence.json was found. No Settings retention result is claimed."
             fi
-            echo "- The regular native GUI lane and the Key/Settings outputs are separate; a session-only credential success is never reported as persistence."
-            echo "- No TCC setting was edited, no SecurityAgent dialog was automated, and no unrelated process was stopped."
+            echo "- Key is out of scope for this job: no Key/Test/Save action, loopback worker, test endpoint, signing, or notarization runs here, so an unavailable Key or signing cannot affect this result."
+            echo "- The Settings result is separate from any Key retention result; a session-only credential success is never reported as persistence."
+            echo "- No TCC setting was edited, no SecurityAgent dialog was automated, no unrelated process was stopped, and the Dock was not changed."
+            echo "- Quit and cleanup are scoped to the exact launched PIDs; no global quit fallback is used."
             echo "- Not attempted: any real endpoint, credential, client config, artifact upload, release, publication, or signed invocation driver."
             echo ""
           } >>"$GITHUB_STEP_SUMMARY"

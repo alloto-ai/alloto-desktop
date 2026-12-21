@@ -16,52 +16,101 @@ REPO_ROOT = HERE.parents[2]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-hosted-arm64-acceptance.yml"
 sys.path.insert(0, str(OVERLAY))
 
-import hosted_key_settings as keyed  # noqa: E402
-import hosted_pair as pair  # noqa: E402
+import hosted_settings as settings  # noqa: E402
+
+REAL_PLAN = json.loads((OVERLAY / "preferences-plan.json").read_text(encoding="utf-8"))
 
 
-class FeatureParsingTests(unittest.TestCase):
-    def test_package_feature_path_is_accepted(self) -> None:
-        self.assertEqual(pair.parse_features("alloto-desktop/test-endpoint"),
-                         ["alloto-desktop/test-endpoint"])
-        self.assertEqual(pair.parse_features("a b,c"), ["a", "b", "c"])
-        self.assertEqual(pair.parse_features(""), [])
+def sample_manifest() -> dict:
+    return {
+        "kind": "alloto-macos-overlay-inputs",
+        "schema": 1,
+        "preferences": REAL_PLAN,
+        "preferences_plan_sha256": "a" * 64,
+        "old": {
+            "commit": "b" * 64,
+            "version": "0.1.0",
+            "dmg": "Alloto-old-0.1.0-bbbbbbbbbbbb-aarch64.dmg",
+            "dmg_sha256": "1" * 64,
+            "app_executable_sha256": "2" * 64,
+            "preferences_support": REAL_PLAN["support"],
+        },
+        "new": {
+            "commit": "c" * 64,
+            "version": "0.1.1",
+            "dmg": "Alloto-new-0.1.1-cccccccccccc-aarch64.dmg",
+            "dmg_sha256": "3" * 64,
+            "app_executable_sha256": "4" * 64,
+            "preferences_support": REAL_PLAN["support"],
+        },
+    }
 
-    def test_duplicates_and_invalid_names_are_refused(self) -> None:
-        for value in ("a a", "a;b", "a/", "/b", "a/b/c"):
-            with self.subTest(value=value):
-                with self.assertRaises(SystemExit):
-                    pair.parse_features(value)
 
+class ManifestValidationTests(unittest.TestCase):
+    def test_a_valid_tracked_pair_is_accepted(self) -> None:
+        settings.validate_manifest(sample_manifest())
 
-class BundleTests(unittest.TestCase):
-    def test_info_plist_is_the_fixed_native_identity(self) -> None:
-        info = pair.info_plist("0.1.1")
-        self.assertEqual(info["CFBundleIdentifier"], "ai.alloto.desktop")
-        self.assertEqual(info["CFBundleExecutable"], "alloto-desktop")
-        self.assertEqual(info["CFBundleShortVersionString"], "0.1.1")
-        self.assertEqual(info["CFBundleVersion"], "0.1.1")
-        self.assertEqual(info["LSMinimumSystemVersion"], "12.0")
-        self.assertEqual(info["CFBundlePackageType"], "APPL")
+    def test_kind_and_schema_are_enforced(self) -> None:
+        bad = sample_manifest()
+        bad["kind"] = "alloto-macos-hosted-pair-inputs"
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
+        bad = sample_manifest()
+        bad["schema"] = 2
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
 
-    def test_distinct_pair_validation(self) -> None:
-        old = {"commit": "a" * 40, "version": "0.1.0", "app_executable_sha256": "1" * 64}
-        new = {"commit": "b" * 40, "version": "0.1.1", "app_executable_sha256": "2" * 64}
-        pair.validate_distinct(old, new)
-        for changed in (
-            {"commit": old["commit"]},
-            {"version": old["version"]},
-            {"app_executable_sha256": old["app_executable_sha256"]},
+    def test_the_pair_must_be_distinct(self) -> None:
+        bad = sample_manifest()
+        bad["new"]["commit"] = bad["old"]["commit"]
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
+        bad = sample_manifest()
+        bad["new"]["version"] = bad["old"]["version"]
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
+        bad = sample_manifest()
+        bad["new"]["dmg_sha256"] = bad["old"]["dmg_sha256"]
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
+
+    def test_only_full_lowercase_digests_and_commits_are_accepted(self) -> None:
+        for side, key, value in (
+            ("old", "commit", "A" * 64),
+            ("old", "commit", "b" * 39),
+            ("old", "dmg_sha256", "1" * 63),
+            ("new", "app_executable_sha256", "Z" * 64),
         ):
-            with self.subTest(changed=changed), self.assertRaises(SystemExit):
-                pair.validate_distinct(old, {**new, **changed})
+            with self.subTest(side=side, key=key):
+                bad = sample_manifest()
+                bad[side][key] = value
+                with self.assertRaises(settings.HostedError):
+                    settings.validate_manifest(bad)
+
+    def test_the_dmg_name_must_be_a_plain_filename(self) -> None:
+        for name in ("../Alloto.dmg", "/tmp/Alloto.dmg", "", "a/b.dmg"):
+            with self.subTest(name=name):
+                bad = sample_manifest()
+                bad["old"]["dmg"] = name
+                with self.assertRaises(settings.HostedError):
+                    settings.validate_manifest(bad)
+
+    def test_both_sides_must_declare_the_plans_preferences_support(self) -> None:
+        bad = sample_manifest()
+        bad["new"]["preferences_support"] = "some-other-contract"
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
+        bad = sample_manifest()
+        bad["preferences"] = None
+        with self.assertRaises(settings.HostedError):
+            settings.validate_manifest(bad)
 
 
 class PreferencesTests(unittest.TestCase):
-    def _payload(self) -> str:
+    def _payload(self, language: str = "system") -> str:
         return "\n".join([
             "version = 1",
-            "language = system",
+            f"language = {language}",
             "sync_new_models = false",
             "auto_update = false",
             "remember_key = true",
@@ -71,31 +120,32 @@ class PreferencesTests(unittest.TestCase):
         ])
 
     def test_payload_parses_only_the_approved_keys(self) -> None:
-        values = keyed.parse_preferences_payload(self._payload())
+        values = settings.parse_preferences_payload(self._payload("chinese"))
         self.assertEqual(values["version"], 1)
-        self.assertEqual(values["language"], "system")
+        self.assertEqual(values["language"], "chinese")
         self.assertTrue(values["remember_key"])
         self.assertFalse(values["auto_update"])
         self.assertEqual(values["selected_model"], "")
 
-    def test_payload_refuses_missing_and_unknown_keys(self) -> None:
-        with self.assertRaises(keyed.HostedError):
-            keyed.parse_preferences_payload(self._payload().replace("remember_key = true\n", ""))
-        with self.assertRaises(keyed.HostedError):
-            keyed.parse_preferences_payload(self._payload() + "unexpected = yes\n")
-        with self.assertRaises(keyed.HostedError):
-            keyed.parse_preferences_payload(self._payload().replace("false", "maybe"))
+    def test_payload_refuses_missing_unknown_and_bad_values(self) -> None:
+        with self.assertRaises(settings.HostedError):
+            settings.parse_preferences_payload(self._payload().replace("remember_key = true\n", ""))
+        with self.assertRaises(settings.HostedError):
+            settings.parse_preferences_payload(self._payload() + "unexpected = yes\n")
+        with self.assertRaises(settings.HostedError):
+            settings.parse_preferences_payload(self._payload().replace("false", "maybe"))
+        with self.assertRaises(settings.HostedError):
+            settings.parse_preferences_payload(self._payload("klingon"))
 
     def test_read_preferences_file_records_mode_and_digest(self) -> None:
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "preferences"
-            path.write_text(self._payload(), encoding="utf-8")
+            path.write_text(self._payload("chinese"), encoding="utf-8")
             path.chmod(0o600)
-            record = keyed.read_preferences_file(path, "unit")
+            record = settings.read_preferences_file(path, "unit")
             self.assertIsNotNone(record)
             self.assertEqual(record["mode"], "0600")
-            self.assertEqual(record["values"]["version"], 1)
-            self.assertTrue(record["values"]["remember_key"])
+            self.assertEqual(record["values"]["language"], "chinese")
             self.assertEqual(len(record["sha256"]), 64)
 
     def test_read_preferences_file_refuses_other_access_and_symlinks(self) -> None:
@@ -103,94 +153,69 @@ class PreferencesTests(unittest.TestCase):
             path = Path(root) / "preferences"
             path.write_text(self._payload(), encoding="utf-8")
             path.chmod(0o644)
-            with self.assertRaises(keyed.HostedError):
-                keyed.read_preferences_file(path, "unit")
+            with self.assertRaises(settings.HostedError):
+                settings.read_preferences_file(path, "unit")
             path.chmod(0o600)
             link = Path(root) / "link"
             link.symlink_to(path)
-            with self.assertRaises(keyed.HostedError):
-                keyed.read_preferences_file(link, "unit")
+            with self.assertRaises(settings.HostedError):
+                settings.read_preferences_file(link, "unit")
 
     def test_absent_file_is_not_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as root:
-            self.assertIsNone(keyed.read_preferences_file(Path(root) / "missing", "unit"))
+            self.assertIsNone(settings.read_preferences_file(Path(root) / "missing", "unit"))
 
 
-class ClassificationTests(unittest.TestCase):
-    def test_startup_markers_are_separate(self) -> None:
-        self.assertEqual(keyed.classify_startup_status(
-            ["The saved key was read from the system store and is available for this run."]
-        )["classification"], "silent")
-        self.assertEqual(keyed.classify_startup_status(
-            ["No Alloto key is stored. You can enter one and save it."]
-        )["classification"], "missing")
-        self.assertEqual(keyed.classify_startup_status(
-            ["Reading the saved key needs one more step in the operating system. "
-             "Choose Load saved key to retry, or enter the key again."]
-        )["classification"], "authorization-needed")
-        self.assertEqual(keyed.classify_startup_status(
-            ["已从系统凭据读取已保存的 Key，本次运行可以使用。"]
-        )["classification"], "silent")
-        self.assertEqual(keyed.classify_startup_status(
-            ["系统凭据中没有 Alloto 的 Key。输入后可以保存。"]
-        )["classification"], "missing")
-        self.assertEqual(keyed.classify_startup_status(
-            ["读取已保存的 Key 还需要你在系统中完成一步操作。"]
-        )["classification"], "authorization-needed")
-        self.assertEqual(keyed.classify_startup_status(["Settings"])["classification"],
-                         "not-observed")
-
-    def test_test_and_save_progress_are_classified_without_claims(self) -> None:
-        self.assertEqual(keyed.classify_test_status(
-            ["Validated successfully; 1 models returned."])["classification"], "validated")
-        self.assertEqual(keyed.classify_test_status(["Key test failed"])["classification"],
-                         "failed")
-        self.assertEqual(keyed.classify_test_status(["Settings"])["classification"],
-                         "not-observed")
-        self.assertEqual(keyed.classify_save_status(
-            ["Saved to the system credential; the masked retry draft was cleared."]
-        )["classification"], "saved")
-        self.assertEqual(keyed.classify_save_status(
-            ["Moved into this run and the input draft was cleared; after a restart you "
-             "must re-enter it, and nothing was persisted."]
-        )["classification"], "session-only")
-        self.assertEqual(keyed.classify_save_status(["Settings"])["classification"],
-                         "not-observed")
-
-    def test_remember_plan_requests_true_without_mutating_the_committed_plan(self) -> None:
-        committed = json.loads((OVERLAY / "preferences-plan.json").read_text(encoding="utf-8"))
-        updated = keyed.remember_plan(committed)
-        self.assertTrue(updated["remember_choice"]["value"])
-        self.assertFalse(committed["remember_choice"]["value"])
-        self.assertEqual(updated["remember_choice"]["row_labels"],
-                         committed["remember_choice"]["row_labels"])
-
-    def test_loopback_profile_allows_exactly_one_literal_port(self) -> None:
-        profile = keyed.loopback_profile(43123)
+class ReportingTests(unittest.TestCase):
+    def test_the_network_profile_denies_every_destination(self) -> None:
+        profile = settings.network_deny_profile()
         self.assertIn("(deny network*)", profile)
-        self.assertIn('(allow network-outbound (remote ip "localhost:43123"))', profile)
-        self.assertNotIn("localhost:*", profile)
-        with self.assertRaises(keyed.HostedError):
-            keyed.loopback_profile(0)
+        self.assertIn("(allow default)", profile)
+        self.assertNotIn("allow network", profile)
+
+    def test_the_summary_keeps_settings_and_key_separate(self) -> None:
+        report = {
+            "result": "pending-input",
+            "install": {"old": {"verified": True}, "new": {"verified": True, "same_path": True}},
+            "settings": {
+                "changed": True,
+                "visible_value": "chinese",
+                "old_reopen_digest_unchanged": True,
+                "overlay_digest_unchanged": True,
+                "new_reopen_digest_unchanged": True,
+            },
+        }
+        summary = "\n".join(settings.format_summary(report))
+        self.assertIn("result: pending-input", summary)
+        self.assertIn("installed executable verified: True", summary)
+        self.assertIn("installed at the same path: True", summary)
+        self.assertIn("visible value: chinese", summary)
+        self.assertIn("after old quit/reopen unchanged: True", summary)
+        self.assertIn("after same-path overlay unchanged: True", summary)
+        self.assertIn("after new quit/reopen unchanged: True", summary)
+        self.assertIn("Key: not attempted", summary)
+        self.assertNotIn("key_saved", summary)
 
 
-class NoAutomationTests(unittest.TestCase):
-    def test_key_settings_never_edits_tcc_or_drives_a_dialog(self) -> None:
-        text = (OVERLAY / "hosted_key_settings.py").read_text(encoding="utf-8")
-        for forbidden in ("osascript", "tccutil", "System Settings",
-                          "System Events", "killall", "delete-generic-password",
-                          '"-w"'):
-            self.assertNotIn(forbidden, text)
-        self.assertIn("find-generic-password", text)
-        self.assertIn("authorization-needed", text)
-        self.assertIn('"settings_retention"', text)
-        self.assertIn('"key_retention"', text)
+class NoForbiddenActionTests(unittest.TestCase):
+    def test_the_settings_driver_has_no_key_loopback_or_global_actions(self) -> None:
+        text = (OVERLAY / "hosted_settings.py").read_text(encoding="utf-8")
+        for forbidden in (
+            "osascript", "tccutil", "System Settings", "System Events", "killall",
+            "delete-generic-password", "find-generic-password", "security",
+            "loopback_server", "127.0.0.1", "test-endpoint", "ALLOTO_TEST_ENDPOINT_PORT",
+            "pbcopy", "pbpaste", "cmd-q", "pkill", "kill(-1",
+        ):
+            self.assertNotIn(forbidden, text, forbidden)
+        self.assertIn("foreground=true", text)
+        self.assertIn("pending-input", text)
+        self.assertIn("terminate", text)
+        self.assertIn("PID-scoped", text)
+        self.assertIn("settings_retention", text)
 
-    def test_pair_script_only_builds(self) -> None:
-        text = (OVERLAY / "hosted_pair.py").read_text(encoding="utf-8")
-        self.assertNotIn("hdiutil attach", text)
-        self.assertNotIn("subprocess.Popen", text)
-        self.assertNotIn("gh release", text)
+    def test_the_unsafe_key_and_bundle_paths_are_gone(self) -> None:
+        self.assertFalse((OVERLAY / "hosted_pair.py").exists())
+        self.assertFalse((OVERLAY / "hosted_key_settings.py").exists())
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -207,7 +232,10 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("actions/upload-artifact", self.text)
         self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
         self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
-        for forbidden in ("gh release", "aws s3", "r2.cloudflarestorage", "notarize"):
+        for forbidden in ("gh release", "aws s3", "r2.cloudflarestorage", "notarize",
+                          "loopback_server", "127.0.0.1", "test-endpoint",
+                          "ALLOTO_TEST_ENDPOINT_PORT", "hosted_pair.py",
+                          "hosted_key_settings.py"):
             self.assertNotIn(forbidden, self.text)
 
     def test_guard_is_first_and_reviewed_sha_must_match_dispatch(self) -> None:
@@ -250,7 +278,7 @@ class WorkflowContractTests(unittest.TestCase):
                    GITHUB_EVENT_NAME="workflow_dispatch",
                    GITHUB_REF="refs/heads/main",
                    GITHUB_WORKFLOW_REF="alloto-ai/alloto-desktop/.github/workflows/"
-                                         "desktop-hosted-arm64-acceptance.yml@refs/heads/main")
+                                        "desktop-hosted-arm64-acceptance.yml@refs/heads/main")
         for reviewed, dispatched, valid in (
             (sha1, sha1, True),
             (sha256, sha256, True),
@@ -269,36 +297,45 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(completed.returncode == 0, valid,
                                  completed.stdout + completed.stderr)
 
-    def test_commands_and_separate_summary_sections_are_present(self) -> None:
-        self.assertIn("hosted_pair.py", self.text)
-        self.assertIn("hosted_key_settings.py", self.text)
-        self.assertIn("hosted_key_settings.py --summary", self.text)
-        self.assertIn("--features alloto-desktop/test-endpoint", self.text)
-        self.assertIn("ALLOTO_TEST_ENDPOINT_PORT", self.text)
-        report = {
-            "result": "pending-key-save",
-            "gui_input": {"input_trust": {"trusted": False},
-                          "paste": {"draft_observed": True},
-                          "test": {"result": {"classification": "failed"}},
-                          "save": {"classification": "not-attempted"}},
-            "settings_retention": {"write_observed": True, "overlay_observed": True},
-            "key_retention": {
-                "same_build_reopen": {"classification": "missing"},
-                "same_path_overlay": {"classification": "missing"},
-                "silent": "not-observed", "missing": ["same_build_reopen"],
-                "authorization-needed": "not-observed", "key_saved": False,
-            },
-            "test_endpoint": {"contract": "ALLOTO_TEST_ENDPOINT_PORT",
-                              "port": 1234, "requests": []},
-        }
-        summary = "\n".join(keyed.format_summary(report))
-        for outcome in ("same_build_reopen", "same_path_overlay"):
-            self.assertIn(outcome, summary)
-        for classification in ("silent", "missing", "authorization-needed"):
-            self.assertIn(classification, summary)
-        self.assertIn("session-only", self.text)
-        self.assertIn("session-only credential success is never reported as persistence",
+    def test_the_job_builds_real_dmgs_with_the_trusted_inputs(self) -> None:
+        self.assertIn("build_pair.py", self.text)
+        self.assertIn("--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json",
                       self.text)
+        self.assertIn("--old-commit 0a8c74b", self.text)
+        self.assertIn("--old-version 0.1.0", self.text)
+        self.assertIn('--new-commit "$REVIEWED_SHA"', self.text)
+        self.assertIn("--new-version 0.1.1", self.text)
+        self.assertIn("cargo install cargo-packager --version =0.11.8 --locked", self.text)
+        self.assertIn("hosted_settings.py", self.text)
+        self.assertIn("hosted_settings.py --summary", self.text)
+        # No test-only Cargo feature may be compiled into the default pair.
+        self.assertNotIn("--features", self.text)
+
+    def test_the_always_summary_never_claims_from_a_failed_step(self) -> None:
+        tail = self.text.split("Record the separate outcome", 1)[1]
+        self.assertIn("Not attempted", tail)
+        self.assertIn("No Settings retention result is claimed", tail)
+        self.assertIn("Key is out of scope", tail)
+        self.assertIn("No TCC setting was edited", tail)
+
+
+class CliTests(unittest.TestCase):
+    def test_the_driver_help_is_offline_and_clean(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, "-B", str(OVERLAY / "hosted_settings.py"), "--help"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("--manifest", completed.stdout)
+        self.assertIn("--evidence", completed.stdout)
+
+    def test_the_module_compiles(self) -> None:
+        completed = subprocess.run(
+            [sys.executable, "-B", "-m", "py_compile",
+             str(OVERLAY / "hosted_settings.py")],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
 
 
 if __name__ == "__main__":
