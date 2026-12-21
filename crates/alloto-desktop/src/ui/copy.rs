@@ -872,6 +872,42 @@ impl Copy {
         )
     }
 
+    /// Shown when a language or remember-key choice could not be stored.
+    pub fn settings_preference_failed(self) -> &'static str {
+        self.text(
+            "偏好没有保存，已保持原来的值。",
+            "The preference was not saved; the previous value is unchanged.",
+        )
+    }
+
+    /// Shown when the replacement may have landed but its durability could not
+    /// be confirmed. The screen then re-reads the record instead of guessing.
+    pub fn settings_preferences_uncertain(self) -> &'static str {
+        self.text(
+            "写入结果不确定，已重新读取存储中的实际值。",
+            "The write result was uncertain, so the stored values were re-read.",
+        )
+    }
+
+    /// Shown when an uncertain write could not even be re-read. The value may
+    /// or may not be on disk, so the screen neither claims it was saved nor
+    /// that it was unchanged, and disables further writes.
+    pub fn settings_preferences_unconfirmed(self) -> &'static str {
+        self.text(
+            "写入结果不确定，且无法重新读取存储确认；已停用设置写入，避免覆盖磁盘上的值。",
+            "The write result is unconfirmed and the stored values could not be re-read; settings writes are disabled so they cannot overwrite what is on disk.",
+        )
+    }
+
+    /// Shown when this platform or build cannot persist the remember-key
+    /// choice. The switch stays disabled instead of claiming the key returns.
+    pub fn settings_remember_unavailable(self) -> &'static str {
+        self.text(
+            "这个平台或构建还不能保存记住选择，开关已停用。",
+            "This platform or build cannot persist the remember choice, so the switch is disabled.",
+        )
+    }
+
     /// Shown after a manual sync fails. The last successful time is retained.
     pub fn settings_sync_failed(self) -> &'static str {
         self.text(
@@ -1159,6 +1195,17 @@ impl Copy {
         self.text("API Key", "API key")
     }
 
+    pub fn settings_remember_heading(self) -> &'static str {
+        self.text("在此设备上记住 API Key", "Remember API key on this device")
+    }
+
+    pub fn settings_remember_note(self) -> &'static str {
+        self.text(
+            "这个选择会随重启和覆盖升级保留；保存 Key 仍只在连接页明确操作。",
+            "This choice survives restarts and installer upgrades; saving a key still takes the explicit connect-screen action.",
+        )
+    }
+
     pub fn settings_key_present(self) -> &'static str {
         self.text("本次运行已使用 Key。", "Key in use for this run.")
     }
@@ -1178,6 +1225,15 @@ impl Copy {
         self.text(
             "启动时检查新模型并更新清单。",
             "Check for new models at launch and update the list.",
+        )
+    }
+
+    /// Shown when automatic sync at launch is not implemented yet. The manual
+    /// sync action next to it is still available.
+    pub fn settings_sync_automatic_unavailable(self) -> &'static str {
+        self.text(
+            "启动时自动同步尚未实现；手动同步仍可使用。",
+            "Automatic sync at launch is not implemented yet; manual sync is still available.",
         )
     }
 
@@ -1245,7 +1301,7 @@ impl Copy {
     }
 
     pub fn about_version(self) -> &'static str {
-        "0.1.0"
+        env!("CARGO_PKG_VERSION")
     }
 
     pub fn about_lines(self) -> [&'static str; 3] {

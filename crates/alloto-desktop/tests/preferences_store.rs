@@ -20,7 +20,7 @@ use alloto_desktop::ui::copy::LanguageSetting;
 use alloto_desktop::ui::preferences::{
     FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, PreferenceApi, PreferenceChanges,
     PreferenceError, SelectedModelChange, SettingsChanges, SettingsPreferences, StoreError,
-    StoredPreferences,
+    StoredPreferences, platform_preferences,
 };
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -79,6 +79,7 @@ fn all_fields(record: &StoredPreferences) -> PreferenceChanges {
         sync_new_models: Some(record.sync_new_models),
         auto_update: Some(record.auto_update),
         remember_key: Some(record.remember_key),
+        seed_remember_key: None,
         selected_model: match &record.selected_model {
             Some(model) => SelectedModelChange::Select(model.clone()),
             None => SelectedModelChange::Clear,
@@ -244,10 +245,13 @@ fn save_changes_updates_only_the_submitted_switch() {
     .expect("write record");
 
     FilePreferences::new(&path)
-        .save_changes(SettingsChanges {
-            sync_new_models: Some(true),
-            auto_update: None,
-        })
+        .save_changes(
+            SettingsChanges {
+                sync_new_models: Some(true),
+                auto_update: None,
+            },
+            None,
+        )
         .expect("save one switch");
 
     let record = FilePreferences::new(&path)
@@ -903,4 +907,139 @@ fn the_record_never_mentions_key_material_or_catalog_payloads() {
             "the preferences record must not contain {forbidden:?}: {contents:?}"
         );
     }
+}
+
+#[test]
+fn the_full_snapshot_reports_an_absent_record_without_writing_one() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+
+    let loaded = store.load_full().expect("missing file is a first launch");
+    assert_eq!(loaded.settings, SettingsPreferences::default());
+    assert_eq!(loaded.language, LanguageSetting::System);
+    assert_eq!(
+        loaded.remember_key, None,
+        "an absent record is not an explicit false"
+    );
+    assert!(!path.exists(), "loading the full snapshot must not write");
+}
+
+#[test]
+fn the_full_snapshot_roundtrips_language_and_the_remember_choice() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+
+    let mut changes = PreferenceChanges::default();
+    changes.language = Some(LanguageSetting::Chinese);
+    changes.remember_key = Some(false);
+    store
+        .update(changes)
+        .expect("write language and remember choice");
+
+    let loaded = store.load_full().expect("load full snapshot");
+    assert_eq!(loaded.language, LanguageSetting::Chinese);
+    assert_eq!(loaded.remember_key, Some(false));
+    assert_eq!(loaded.settings, SettingsPreferences::default());
+}
+
+#[test]
+fn a_genuinely_absent_remember_field_is_not_an_explicit_false() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(&path, "version = 1\nlanguage = english\n").expect("write older record");
+
+    let store = FilePreferences::new(&path);
+    let loaded = store.load_full().expect("load older record");
+    assert_eq!(
+        loaded.remember_key, None,
+        "a missing line is absent, not an explicit false"
+    );
+
+    let record = store.load_record().expect("load full record");
+    assert!(!record.remember_key);
+    assert!(
+        !record.has_remember_key(),
+        "the record knows the remember line was genuinely absent"
+    );
+}
+
+#[test]
+fn first_change_seeds_a_genuinely_absent_remember_field() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(&path, "version = 1\nlanguage = system\n").expect("write older record");
+
+    let store = FilePreferences::new(&path);
+    store
+        .update(PreferenceChanges {
+            language: Some(LanguageSetting::English),
+            seed_remember_key: Some(true),
+            ..PreferenceChanges::default()
+        })
+        .expect("seed the effective default with the first change");
+
+    let loaded = store.load_full().expect("reload seeded record");
+    assert_eq!(loaded.language, LanguageSetting::English);
+    assert_eq!(
+        loaded.remember_key,
+        Some(true),
+        "the first change records the effective default"
+    );
+}
+
+#[test]
+fn a_stale_first_launch_seed_never_overwrites_an_explicit_false() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+    fs::write(
+        &path,
+        "version = 1\nlanguage = system\nremember_key = false\n",
+    )
+    .expect("another window already stored an explicit off");
+
+    // This writer still believes the first-launch default (on) and supplies a
+    // seed with its language change. The store must keep the explicit false.
+    let store = FilePreferences::new(&path);
+    let remember_key = store
+        .save_language(LanguageSetting::Chinese, Some(true))
+        .expect("save the language with a stale seed");
+    assert!(
+        !remember_key,
+        "the save returns the explicit off to this window"
+    );
+    let remember_key = store
+        .save_changes(
+            SettingsChanges {
+                auto_update: Some(true),
+                ..SettingsChanges::default()
+            },
+            Some(true),
+        )
+        .expect("save a switch with a stale seed");
+    assert!(
+        !remember_key,
+        "the switch save also returns the explicit off"
+    );
+
+    let loaded = store.load_full().expect("reload merged record");
+    assert_eq!(loaded.language, LanguageSetting::Chinese);
+    assert!(loaded.settings.auto_update);
+    assert_eq!(
+        loaded.remember_key,
+        Some(false),
+        "an explicit off from another window must win over the stale default"
+    );
+}
+
+#[test]
+fn the_platform_binding_is_present_only_on_macos() {
+    // Constructing the provider resolves the account path but does not read or
+    // create the record; the dedicated platform-path test checks the exact
+    // components without touching this account.
+    assert!(platform_preferences().is_some());
 }

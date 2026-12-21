@@ -1716,7 +1716,7 @@ async fn ordinary_settings_show_wired_sync_but_disable_unwired_controls(cx: &mut
             assert!(
                 snapshot
                     .iter()
-                    .any(|line| line.as_str() == app.session().copy().settings_sync_note())
+                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
             );
             assert!(
                 snapshot
@@ -1759,7 +1759,13 @@ async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_veri
         port,
     )
     .expect("literal loopback endpoint");
-    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api.clone());
+    let preferences = Arc::new(ui::preferences::SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(core), Language::Chinese)
+        .with_key_entry(api.clone())
+        .with_preferences(preferences.clone());
+    preferences.fail_next_save_uncertain();
+    preferences.fail_next_load();
+    session.toggle_remember_key();
 
     // The explicit load is a user action before the window; launch itself still
     // touches nothing. Sync then uses this active key.
@@ -1803,6 +1809,12 @@ async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_veri
         .expect("window read");
     assert!(first.ends_with(" UTC"), "unexpected sync label: {first}");
     assert_eq!(count.load(Ordering::SeqCst), 1, "one click, one GET");
+    #[cfg(target_os = "macos")]
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "settings-preferences-warning"
+    ));
 
     // The second request fails. The ordinary window keeps the previously
     // verified time and never paints a new successful sync.
@@ -1823,8 +1835,28 @@ async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_veri
                     .is_some_and(|notice| notice.contains("同步失败"))
             );
             assert!(!app.session().key_entry_is_syncing());
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == &format!("上次同步：{first}"))
+            );
+            assert!(
+                snapshot
+                    .iter()
+                    .any(|line| line == "启动时自动同步尚未实现；手动同步仍可使用。")
+            );
         })
         .expect("window read");
+    #[cfg(target_os = "macos")]
+    {
+        assert!(has_debug_bounds(
+            cx,
+            &window,
+            "settings-preferences-warning"
+        ));
+        assert!(has_debug_bounds(cx, &window, "settings-manual-sync-time"));
+    }
 
     let requests = handle.join().expect("loopback server");
     assert_eq!(count.load(Ordering::SeqCst), 2);
@@ -1832,12 +1864,10 @@ async fn ordinary_settings_sync_click_requests_the_active_key_and_keeps_the_veri
     for request in &requests {
         assert!(request.starts_with("GET /v1/models HTTP/1.1"), "{request}");
         assert!(
-            request
-                .to_ascii_lowercase()
-                .contains(&format!(
-                    "authorization: bearer {}",
-                    HARNESS_LOOPBACK_KEY.to_ascii_lowercase()
-                )),
+            request.to_ascii_lowercase().contains(&format!(
+                "authorization: bearer {}",
+                HARNESS_LOOPBACK_KEY.to_ascii_lowercase()
+            )),
             "{request}"
         );
     }

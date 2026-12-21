@@ -31,6 +31,8 @@ use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
+#[cfg(target_os = "macos")]
+use ui::preferences::FilePreferences;
 use ui::preferences::{SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
@@ -1114,7 +1116,11 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             auto_update: true,
         }
     );
-    assert_eq!(preferences.calls(), vec!["load", "save", "save"]);
+    assert_eq!(
+        preferences.calls(),
+        vec!["load", "save_changes", "save_changes"],
+        "the first change carries the remember seed inside the same save"
+    );
 
     let restarted = make_session(preferences.clone());
     assert!(restarted.sync_new_models_on());
@@ -1191,6 +1197,111 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
 }
 
 #[test]
+fn first_change_seeds_a_missing_remember_choice_exactly_once() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+
+    assert!(
+        session.remember_key_on(),
+        "first launch shows the platform default"
+    );
+    assert_eq!(preferences.current_remember_key(), None);
+
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(true),
+        "the first language change records the effective default"
+    );
+
+    // A later change carries no seed, so it cannot revive a value another
+    // writer may have changed in between.
+    session.toggle_remember_key();
+    assert_eq!(preferences.current_remember_key(), Some(false));
+    session.set_language_setting(LanguageSetting::Chinese);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(false),
+        "an explicit off must survive a later language change"
+    );
+    assert_eq!(preferences.current_language(), LanguageSetting::Chinese);
+}
+
+#[test]
+fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
+    let make = |preferences: Arc<SyntheticPreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(preferences)
+    };
+
+    for change_language in [true, false] {
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut first = make(preferences.clone());
+        assert!(first.remember_key_on(), "window A starts with the default");
+        make(preferences.clone()).toggle_remember_key();
+
+        // Neither unrelated save in A should revive B's explicit off.
+        if change_language {
+            first.set_language_setting(LanguageSetting::English);
+            assert_eq!(preferences.current_language(), LanguageSetting::English);
+        } else {
+            first.toggle_auto_update();
+            assert!(first.auto_update_on());
+        }
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(first.remember_key_available());
+        assert!(!first.remember_key_on(), "window A must now show B's Off");
+    }
+}
+
+#[test]
+fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+    session.set_screen(Screen::Settings);
+
+    // The write may have landed (uncertain), and the follow-up read fails too.
+    preferences.fail_next_save_uncertain();
+    preferences.fail_next_load();
+    session.set_language_setting(LanguageSetting::English);
+
+    assert_eq!(
+        session.state.language_setting,
+        LanguageSetting::English,
+        "an unconfirmed write must not be reported as an unchanged value"
+    );
+    assert!(!session.sync_toggle_available());
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.remember_key_available());
+
+    let calls_after_failure = preferences.calls();
+    session.toggle_auto_update();
+    session.toggle_remember_key();
+    assert_eq!(
+        preferences.calls(),
+        calls_after_failure,
+        "an unconfirmed store must accept no further writes"
+    );
+    assert!(session.sync_models_now().is_none());
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_sync_needs_key()),
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("could not be re-read")),
+        "the unconfirmed-write warning is visible alongside the manual sync status"
+    );
+}
+
+#[test]
 fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::NoNetwork, stats.clone());
@@ -1250,8 +1361,14 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     assert!(
         settings
             .iter()
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "automatic sync stays disabled while the manual action remains available"
+    );
+    assert!(
+        !settings
+            .iter()
             .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "a wired manual sync describes itself instead of saying it is missing"
+        "the ordinary launch must not describe an automatic sync it cannot enable"
     );
 
     // Sync is wired, but the active-Key authority only exists after an explicit
@@ -2132,8 +2249,8 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         settings
             .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "ordinary sync is wired for an explicit active key"
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "manual sync is wired, but automatic sync stays disabled"
     );
     let no_sync = session.copy().settings_sync_last(None);
     assert!(
@@ -3356,4 +3473,120 @@ fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch()
     handle.join().expect("held loopback server");
     assert!(!session.apply_sync_outcome(late));
     assert!(session.state.settings.last_sync.is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn temporary_preferences_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temporary directory")
+        .join(format!(
+            "alloto-ui-preferences-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+    let path = root.join("desktop").join("preferences");
+    (root, path)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_file_preferences_restore_language_remember_and_independent_switches() {
+    use std::fs;
+
+    let (root, path) = temporary_preferences_path("restore");
+    let store = Arc::new(FilePreferences::new(&path));
+    let make = |store: Arc<FilePreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store)
+    };
+
+    let mut first = make(store.clone());
+    assert_eq!(first.state.language_setting, LanguageSetting::System);
+    assert!(first.remember_key_available());
+    assert!(
+        first.remember_key_on(),
+        "first launch defaults to remembering when the platform persists keys"
+    );
+    assert!(
+        !path.exists(),
+        "showing the default must not write a record"
+    );
+
+    // Changing the language seeds the effective remember choice in the same
+    // first write, so a later launch cannot read it back as an explicit false.
+    first.set_language_setting(LanguageSetting::English);
+    assert_eq!(first.state.language, Language::English);
+    let saved = store.load_record().expect("read the written record");
+    assert_eq!(saved.language, LanguageSetting::English);
+    assert!(
+        saved.remember_key,
+        "the first change records the effective remember default"
+    );
+    assert!(!saved.sync_new_models);
+    assert!(!saved.auto_update);
+
+    // Each switch saves only its own field.
+    first.toggle_sync_new_models();
+    assert!(first.sync_new_models_on());
+    let saved = store.load_record().expect("read the switch record");
+    assert!(saved.sync_new_models);
+    assert!(!saved.auto_update, "the other switch stays off");
+    assert!(saved.remember_key);
+
+    first.toggle_remember_key();
+    assert!(!first.remember_key_on());
+    let saved = store.load_record().expect("read the remember record");
+    assert!(!saved.remember_key, "an explicit off must survive");
+    assert!(saved.sync_new_models);
+    assert_eq!(saved.language, LanguageSetting::English);
+
+    drop(first);
+    let restarted = make(store.clone());
+    assert_eq!(restarted.state.language_setting, LanguageSetting::English);
+    assert!(restarted.state.settings.sync_new_models);
+    assert!(!restarted.state.settings.auto_update);
+    assert!(!restarted.state.settings.remember_key);
+    assert!(!restarted.remember_key_on());
+
+    fs::remove_dir_all(&root).expect("clean temporary preferences tree");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_test_action_never_writes_saved_preferences() {
+    let (root, path) = temporary_preferences_path("test-key");
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let store = Arc::new(FilePreferences::new(&path));
+    let mut session =
+        ordinary_loopback_session(port, Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store);
+    assert!(!path.exists());
+
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("unsaved private draft");
+    let job = session.begin_key_test().expect("one explicit Test starts");
+    assert!(session.apply_key_test(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+
+    assert!(
+        !path.exists(),
+        "Test must never save a preference or create the record"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn about_version_is_the_built_package_version() {
+    let copy = Copy::new(Language::English);
+    assert_eq!(copy.about_version(), env!("CARGO_PKG_VERSION"));
+    assert!(!copy.about_version().is_empty());
 }
