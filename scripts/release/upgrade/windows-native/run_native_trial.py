@@ -107,8 +107,7 @@ def is_windows_host() -> bool:
 def hosted_runner_errors() -> list[str]:
     """Return why this process is not the approved hosted lane, if anything.
 
-    Shared by this write-capable trial and the read-only preflight so neither can
-    look up real account state on a developer machine or self-hosted runner.
+    Shared by the install, NSIS rebuild and read-only preflight entry points.
     """
     errors = []
     if os.environ.get("GITHUB_ACTIONS") != "true":
@@ -122,7 +121,7 @@ def hosted_runner_errors() -> list[str]:
             "self-hosted runners are not the approved disposable lane"
         )
     if not os.environ.get("RUNNER_TEMP"):
-        errors.append("RUNNER_TEMP is required for the observation output")
+        errors.append("RUNNER_TEMP is required for trial scratch")
     return errors
 
 
@@ -158,61 +157,69 @@ def _is_strictly_inside(child: str | Path, parent: str | Path) -> bool:
         return False
 
 
-def prepare_observation_path(
-    path: Path, temp_root: Path | None = None, *, create: bool = True
-) -> Path:
-    """Confine and exclusively prepare the observation output before any write.
+def _is_redirected(info: os.stat_result) -> bool:
+    return bool(
+        stat.S_ISLNK(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
+        or getattr(info, "st_reparse_tag", 0)
+    )
 
-    A caller-supplied path must stay under the runner-owned temp root, in a fresh
-    directory, and must not already exist. Every component is canonicalized so a
-    symlink or junction cannot redirect the write, including on a refusal path.
-    With ``create=False`` the same checks run without creating the directory, so a
-    refusal can still precede every filesystem change.
-    """
-    candidate = Path(path)
-    if not candidate.is_absolute():
-        raise TrialRefused(f"observation path must be absolute: {candidate}")
-    lexical_root = Path(os.path.abspath(temp_root or _observation_temp_root()))
+
+def confined_scratch_path(path: Path, temp_root: Path) -> tuple[Path, Path]:
+    """Return (canonical temp root, canonical descendant) without creating either."""
+    if not path.is_absolute():
+        raise TrialRefused(f"scratch path must be absolute: {path}")
+    if not temp_root.is_absolute():
+        raise TrialRefused(f"runner temp root must be absolute: {temp_root}")
+    lexical_root = Path(os.path.abspath(temp_root))
+    try:
+        info = lexical_root.lstat()
+    except OSError as exc:
+        raise TrialRefused(f"cannot inspect runner temp root {lexical_root}: {exc}") from exc
+    if not stat.S_ISDIR(info.st_mode) or _is_redirected(info):
+        raise TrialRefused(f"runner temp root must be a non-redirected directory: {lexical_root}")
     root = Path(os.path.realpath(lexical_root))
-    if not root.is_dir():
-        raise TrialRefused(f"observation temp root is not a directory: {root}")
-    lexical_parent = Path(os.path.abspath(candidate.parent))
-    real_parent = Path(os.path.realpath(lexical_parent))
-    if not _is_strictly_inside(real_parent, root):
+    lexical_path = Path(os.path.abspath(path))
+    real_path = Path(os.path.realpath(lexical_path))
+    if not _is_strictly_inside(real_path, root):
         raise TrialRefused(
-            "observation path must be inside the fresh runner-owned temp directory "
-            f"{root}: {candidate}"
+            f"scratch path must be inside the runner-owned temp directory {root}: {path}"
         )
 
     # Reject a redirected component on the caller's lexical path as well, even
     # when it resolves to another directory below the same temp root.
     for anchor in dict.fromkeys((lexical_root, root)):
-        if not _is_strictly_inside(lexical_parent, anchor):
+        if not _is_strictly_inside(lexical_path, anchor):
             continue
         current = anchor
-        for part in Path(os.path.relpath(lexical_parent, anchor)).parts:
+        for part in Path(os.path.relpath(lexical_path, anchor)).parts:
             current = current / part
             try:
                 info = current.lstat()
             except FileNotFoundError:
                 break
             except OSError as exc:
+                raise TrialRefused(f"cannot inspect scratch path {current}: {exc}") from exc
+            if _is_redirected(info):
                 raise TrialRefused(
-                    f"cannot inspect observation directory {current}: {exc}"
-                ) from exc
-            if (
-                stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
-                or getattr(info, "st_reparse_tag", 0)
-            ):
-                raise TrialRefused(
-                    f"observation directory must not be a symlink or reparse point: {current}"
+                    f"scratch path must not be a symlink or reparse point: {current}"
                 )
-        break
-    else:
-        raise TrialRefused(
-            f"observation path is not relative to the runner temp root: {candidate}"
-        )
+        return root, real_path
+    raise TrialRefused(f"scratch path is not relative to the runner temp root: {path}")
+
+
+def prepare_observation_path(
+    path: Path, temp_root: Path | None = None, *, create: bool = True
+) -> Path:
+    """Confine the observation output to a fresh directory before any write.
+
+    With ``create=False`` the same checks run without creating the directory, so a
+    refusal can still precede every filesystem change.
+    """
+    candidate = Path(path)
+    root, real_parent = confined_scratch_path(
+        candidate.parent, temp_root or _observation_temp_root()
+    )
 
     current = root
     for part in real_parent.relative_to(root).parts:
@@ -233,11 +240,7 @@ def prepare_observation_path(
             raise TrialRefused(
                 f"cannot inspect observation directory {current}: {exc}"
             ) from exc
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or getattr(info, "st_file_attributes", 0) & REPARSE_POINT_FLAG
-            or getattr(info, "st_reparse_tag", 0)
-        ):
+        if _is_redirected(info):
             raise TrialRefused(
                 f"observation directory must not be a symlink or reparse point: {current}"
             )

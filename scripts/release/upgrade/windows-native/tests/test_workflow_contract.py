@@ -94,6 +94,23 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertLess(self.text.index(package), self.text.index(rebuild))
         self.assertLess(self.text.index(rebuild), self.text.index(trial))
 
+    def test_packages_rebuilds_and_installs_from_the_same_runner_temp_checkout(self) -> None:
+        package, rebuild, trial = [
+            step for step in self.text.split("      - name: ")
+            if any(command in step for command in (
+                "pwsh -NoProfile -File scripts/release/package-windows.ps1",
+                "python -B scripts/release/upgrade/windows-native/external_nsis.py",
+                "python -B scripts/release/upgrade/windows-native/run_native_trial.py",
+            ))
+        ]
+        checkout = r"${{ runner.temp }}\alloto-windows-native-src"
+        self.assertIn(f"TRIAL_CHECKOUT: {checkout}", package)
+        self.assertIn('git worktree add --detach "$env:TRIAL_CHECKOUT" HEAD', package)
+        self.assertLess(package.index('Set-Location -LiteralPath $env:TRIAL_CHECKOUT'),
+                        package.index("pwsh -NoProfile -File"))
+        self.assertIn(f"working-directory: {checkout}", rebuild)
+        self.assertIn(f"working-directory: {checkout}", trial)
+
     def test_never_sets_localappdata_or_reuses_other_slices(self) -> None:
         self.assertNotRegex(self.text, r"(?i)\$env:LOCALAPPDATA\s*=")
         self.assertNotRegex(self.text, r"(?i)\bLOCALAPPDATA\s*=")

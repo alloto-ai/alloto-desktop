@@ -39,6 +39,9 @@
 #   * the observation file is confined to a fresh empty directory below the
 #     runner temp root and created exclusively, so a refusal cannot follow a
 #     symlink and overwrite a caller-supplied path.
+#   * the trial's guarded package, external rebuild and evidence use a separate
+#     checkout under runner temp; the rebuild verifies confinement before any
+#     account lookup or compiler invocation.
 #   * the read-only native host preflight is a separate input-free workflow,
 #     desktop-windows-native-preflight. This package lane neither runs it nor
 #     sets up its host.
@@ -219,8 +222,16 @@ jobs:
 
       - name: Build the guarded Windows package
         shell: pwsh
+        env:
+          TRIAL_CHECKOUT: ${{ runner.temp }}\alloto-windows-native-src
         run: |
           $ErrorActionPreference = "Stop"
+          # The unchanged packager stages relative to its checkout.
+          git worktree add --detach "$env:TRIAL_CHECKOUT" HEAD
+          if ($LASTEXITCODE -ne 0) {
+            throw "cannot create runner-temp trial checkout"
+          }
+          Set-Location -LiteralPath $env:TRIAL_CHECKOUT
           pwsh -NoProfile -File scripts/release/package-windows.ps1
           if ($LASTEXITCODE -ne 0) {
             throw "guarded Windows packaging failed"
@@ -229,6 +240,7 @@ jobs:
       - name: Rebuild the pinned rendered installer with the selected makensis
         id: rebuild
         shell: pwsh
+        working-directory: ${{ runner.temp }}\alloto-windows-native-src
         run: |
           $ErrorActionPreference = "Stop"
           $report = python -B scripts/release/upgrade/windows-native/external_nsis.py `
@@ -241,6 +253,7 @@ jobs:
       - name: Run native default/custom install-layout trial
         id: trial
         shell: pwsh
+        working-directory: ${{ runner.temp }}\alloto-windows-native-src
         env:
           OBSERVATION: ${{ runner.temp }}\alloto-windows-native\observation.json
         run: |

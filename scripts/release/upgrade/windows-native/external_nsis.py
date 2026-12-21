@@ -54,17 +54,19 @@ def expected_installer_name(repo_root: Path, target: str) -> tuple[str, str]:
     return f"alloto-desktop_{config['version']}_{arch}-setup.exe", arch
 
 
-def locate_attempt(repo_root: Path, target: str) -> tuple[Path, Path, str, str]:
+def locate_attempt(repo_root: Path, target: str, temp_root: Path) -> tuple[Path, Path, str, str]:
     """Return (attempt, installer, installer name, arch) for exactly one attempt."""
+    _, packaging_root = trial.confined_scratch_path(repo_root / "target" / "packager", temp_root)
     name, arch = expected_installer_name(repo_root, target)
-    matches = sorted((repo_root / "target" / "packager").glob(f"windows-*/out/{name}"))
+    matches = sorted(packaging_root.glob(f"windows-*/out/{name}"))
     if len(matches) != 1:
         raise BuildRefused(
             f"expected exactly one fresh packaging attempt with {name} under "
-            f"{repo_root / 'target' / 'packager'}, found {len(matches)}; run the guarded "
+            f"{packaging_root}, found {len(matches)}; run the guarded "
             "package-windows.ps1 once on this runner"
         )
     installer = matches[0]
+    trial.confined_scratch_path(installer, temp_root)
     if installer.is_symlink() or not installer.is_file():
         raise BuildRefused(f"packaged installer is not a regular file: {installer}")
     return installer.parents[1], installer, name, arch
@@ -91,7 +93,9 @@ def read_rendered_template(path: Path) -> str:
     return text
 
 
-def locate_rendered_template(attempt: Path, arch: str, product_name: str) -> tuple[Path, str]:
+def locate_rendered_template(
+    attempt: Path, arch: str, product_name: str, temp_root: Path
+) -> tuple[Path, str]:
     intermediates = attempt.joinpath(*contract.PACKAGER_INTERMEDIATES_PARTS, "nsis", arch)
     matches = sorted(intermediates.glob(contract.RENDERED_TEMPLATE_NAME))
     if len(matches) != 1:
@@ -100,6 +104,7 @@ def locate_rendered_template(attempt: Path, arch: str, product_name: str) -> tup
             f"found {len(matches)}"
         )
     path = matches[0]
+    trial.confined_scratch_path(path, temp_root)
     text = read_rendered_template(path)
     expected = f'!define PRODUCTNAME "{product_name}"'
     if expected not in text or "Unicode true" not in text:
@@ -207,14 +212,27 @@ def _write_evidence(path: Path, evidence: dict[str, Any]) -> None:
 def rebuild(
     repo_root: Path,
     target: str,
-    local_app_data: str,
     compiler: Any = None,
 ) -> dict[str, Any]:
     """Compile the pinned rendered script with the selected compiler, then swap it in."""
-    attempt, installer, name, arch = locate_attempt(repo_root, target)
+    temp_root = Path(os.environ.get("RUNNER_TEMP", ""))
+    attempt, installer, name, arch = locate_attempt(repo_root, target, temp_root)
+    trial.confined_scratch_path(attempt / "bin" / "alloto-desktop.exe", temp_root)
     config = trial.read_config(repo_root)
-    script, text = locate_rendered_template(attempt, arch, config["productName"])
-    out_name = rendered_out_file(text)
+    script, text = locate_rendered_template(attempt, arch, config["productName"], temp_root)
+    produced = script.parent / rendered_out_file(text)
+    quarantined = script.parent / contract.CARGO_PACKAGER_BUILT_DIR / name
+    evidence_path = attempt.joinpath(
+        *contract.PACKAGER_INTERMEDIATES_PARTS, contract.EXTERNAL_BUILD_EVIDENCE_NAME
+    )
+    for path in (produced, quarantined, evidence_path):
+        trial.confined_scratch_path(path, temp_root)
+        if os.path.lexists(path):
+            raise BuildRefused(f"refusing to overwrite existing rebuild path: {path}")
+    if os.path.lexists(quarantined.parent):
+        raise BuildRefused(f"quarantine directory already exists: {quarantined.parent}")
+
+    local_app_data = trial.WindowsBackend().resolve_known_folder()
     plugin_dir, plugin_digests = locate_plugins(local_app_data)
     makensis = compiler or Makensis(contract.NSIS_IMAGE_MAKENSIS)
     probe = makensis.probe()
@@ -237,11 +255,6 @@ def rebuild(
             f"makensis {pinned_path}"
         )
 
-    produced = script.parent / out_name
-    if os.path.lexists(produced):
-        raise BuildRefused(
-            f"refusing to overwrite existing compiler output {produced}; move it aside"
-        )
     rendered_sha256 = trial.sha256_file(script)
     makensis.compile(script, plugin_dir)
     if produced.is_symlink() or not produced.is_file() or produced.stat().st_size == 0:
@@ -249,9 +262,6 @@ def rebuild(
 
     original_sha256 = trial.sha256_file(installer)
     original_bytes = installer.stat().st_size
-    quarantined = script.parent / contract.CARGO_PACKAGER_BUILT_DIR / name
-    if os.path.lexists(quarantined):
-        raise BuildRefused(f"refusing to overwrite a previous quarantine: {quarantined}")
     quarantined.parent.mkdir(mode=0o700)
     os.replace(installer, quarantined)
     os.replace(produced, installer)
@@ -288,12 +298,7 @@ def rebuild(
     errors = contract.external_build_errors(evidence, name)
     if errors:
         raise BuildRefused("; ".join(errors))
-    _write_evidence(
-        attempt.joinpath(
-            *contract.PACKAGER_INTERMEDIATES_PARTS, contract.EXTERNAL_BUILD_EVIDENCE_NAME
-        ),
-        evidence,
-    )
+    _write_evidence(evidence_path, evidence)
     return evidence
 
 
@@ -322,8 +327,7 @@ def main(argv: list[str]) -> int:
         print(f"BLOCKED  {'; '.join(runner_errors)}", file=sys.stderr)
         return 1
     try:
-        local_app_data = trial.WindowsBackend().resolve_known_folder()
-        evidence = rebuild(REPO_ROOT, args.target, local_app_data)
+        evidence = rebuild(REPO_ROOT, args.target)
     except (BuildRefused, trial.TrialRefused, contract.ContractError, OSError) as exc:
         print(f"BLOCKED  {exc}", file=sys.stderr)
         return 1

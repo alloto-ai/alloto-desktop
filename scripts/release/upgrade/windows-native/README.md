@@ -114,10 +114,12 @@ SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再
 钉死的 `cargo-packager 0.11.8` 没有外部 NSIS 输入：它总是把工具链和插件下载到
 `<LocalAppData>\.cargo-packager\NSIS`，再用自己的 `makensis.exe` 编译。因此：
 
-- 打包仍走未改动的 `scripts/release/package-windows.ps1`，它用钉死模板渲染出
+- 托管 workflow 在 `RUNNER_TEMP` 下创建独立工作树，打包仍走未改动的
+  `scripts/release/package-windows.ps1`，它用钉死模板渲染出
   `<attempt>\out\.cargo-packager\nsis\x64\installer.nsi`，并用 cargo-packager 自己的编译器
   产出一个构建；
-- 随后 `external_nsis.py`（仅托管试验）用镜像优先、其次钉死 Chocolatey `nsis 3.10.0`
+- 随后 `external_nsis.py`（仅托管试验）先确认暂存与证据路径位于现有 `RUNNER_TEMP` 下，
+  才查询原生账户路径并使用镜像优先、其次钉死 Chocolatey `nsis 3.10.0`
   的 `C:\Program Files (x86)\NSIS\makensis.exe`，对**同一份已渲染脚本**重新编译，
   用 `!addplugindir` 指向 cargo-packager 已下载的独立插件；
 - cargo-packager 自己的构建被移动到 `cargo-packager-built\` 隔离，**从不安装**；

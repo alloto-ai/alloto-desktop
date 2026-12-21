@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -81,7 +82,9 @@ class Fixture:
         self.installer.write_bytes(CARGO_PACKAGER_BYTES)
         (self.attempt / "bin").mkdir()
         (self.attempt / "bin" / "alloto-desktop.exe").write_bytes(b"staged binary")
-        self.rendered = self.attempt / "out" / ".cargo-packager" / "nsis" / "x64" / "installer.nsi"
+        intermediates = self.attempt / "out" / ".cargo-packager"
+        self.rendered = intermediates / "nsis" / "x64" / "installer.nsi"
+        self.evidence = intermediates / contract.EXTERNAL_BUILD_EVIDENCE_NAME
         write_rendered(self.rendered)
         self.local_app_data = root / "Local"
         for relative in PLUGIN_DIGESTS:
@@ -92,10 +95,15 @@ class Fixture:
 
 class RebuildTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.root = Path(tempfile.mkdtemp(prefix="alloto-external-nsis-"))
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-external-nsis-")).resolve()
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.fixture = Fixture(self.root)
         self.compiler = FakeMakensis()
+        self.enterContext(patch.dict(os.environ, RUNNER_TEMP=str(self.root)))
+        self.enterContext(patch.object(
+            external.trial.WindowsBackend, "resolve_known_folder",
+            return_value=str(self.fixture.local_app_data),
+        ))
         # The evidence records native Windows paths; these fixtures are POSIX
         # temp directories, so compare path text without the Windows grammar.
         parse = patch.object(
@@ -115,9 +123,76 @@ class RebuildTests(unittest.TestCase):
         return external.rebuild(
             self.fixture.repo,
             "windows-x64",
-            str(self.fixture.local_app_data),
             self.compiler,
         )
+
+    def run_entry(self, fixture: Fixture, runner_temp: str | None, expected: int) -> None:
+        env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
+        if runner_temp is not None:
+            env["RUNNER_TEMP"] = runner_temp
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(external, "REPO_ROOT", fixture.repo),
+            patch.object(external.trial, "is_windows_host", return_value=True),
+            patch.object(
+                external.trial.WindowsBackend, "resolve_known_folder",
+                return_value=str(fixture.local_app_data),
+            ) as known_folder,
+            patch.object(external, "Makensis", return_value=self.compiler) as compiler,
+        ):
+            self.assertEqual(external.main(["--target", "windows-x64"]), expected)
+        if expected:
+            known_folder.assert_not_called()
+            compiler.assert_not_called()
+            self.assertEqual(self.compiler.calls, [])
+
+    def assert_no_rebuild(self, fixture: Fixture) -> None:
+        self.assertEqual(fixture.installer.read_bytes(), CARGO_PACKAGER_BYTES)
+        self.assertFalse((fixture.rendered.parent / "nsis-output.exe").exists())
+        self.assertFalse((fixture.rendered.parent / contract.CARGO_PACKAGER_BUILT_DIR).exists())
+        self.assertFalse(os.path.lexists(fixture.evidence))
+
+    def test_entry_refuses_invalid_runner_temp_before_account_lookup_or_rebuild(self) -> None:
+        separate = self.root / "separate"
+        separate.mkdir()
+        for case, runner_temp in (
+            ("missing-variable", None),
+            ("missing-directory", str(self.root / "absent")),
+            ("file", str(self.fixture.installer)),
+            ("relative", "."),
+            ("outside-scratch", str(separate)),
+        ):
+            with self.subTest(case=case):
+                fixture = Fixture(self.root / case)
+                self.run_entry(fixture, runner_temp, expected=1)
+                self.assert_no_rebuild(fixture)
+
+    @unittest.skipIf(sys.platform == "win32", "symlink fixtures require Windows privileges")
+    def test_entry_refuses_redirected_staging_before_account_lookup_or_rebuild(self) -> None:
+        scratch = self.root / "runner"
+        for name in ("out", "bin"):
+            with self.subTest(name=name):
+                fixture = Fixture(scratch / name)
+                staged = fixture.attempt / name
+                outside = staged.rename(self.root / name)
+                staged.symlink_to(outside, target_is_directory=True)
+                self.run_entry(fixture, str(scratch), expected=1)
+                self.assert_no_rebuild(fixture)
+
+    @unittest.skipIf(sys.platform == "win32", "symlink fixtures require Windows privileges")
+    def test_entry_refuses_redirected_evidence_before_account_lookup_or_rebuild(self) -> None:
+        destination = self.root / "sentinel.json"
+        destination.write_text("keep")
+        self.fixture.evidence.symlink_to(destination)
+        self.run_entry(self.fixture, str(self.root), expected=1)
+        self.assertEqual(self.fixture.installer.read_bytes(), CARGO_PACKAGER_BYTES)
+        self.assertEqual(destination.read_text(), "keep")
+        self.assertTrue(self.fixture.evidence.is_symlink())
+
+    def test_entry_rebuilds_from_the_trial_checkout_under_runner_temp(self) -> None:
+        self.run_entry(self.fixture, str(self.root), expected=0)
+        self.assertEqual(self.fixture.installer.read_bytes(), REBUILT_BYTES)
+        self.assertEqual(len(self.compiler.calls), 1)
 
     def test_rebuild_records_the_external_compiler_and_quarantines_the_other_build(self) -> None:
         evidence = self.rebuild()
@@ -151,14 +226,7 @@ class RebuildTests(unittest.TestCase):
         )
         self.assertEqual(len(self.compiler.calls), 1)
         self.assertEqual(contract.external_build_errors(evidence, NAME), [])
-        written = json.loads(
-            (
-                self.fixture.attempt
-                / "out"
-                / ".cargo-packager"
-                / contract.EXTERNAL_BUILD_EVIDENCE_NAME
-            ).read_text(encoding="utf-8")
-        )
+        written = json.loads(self.fixture.evidence.read_text(encoding="utf-8"))
         self.assertEqual(written["rebuilt"]["sha256"], evidence["rebuilt"]["sha256"])
 
     def test_refuses_an_unknown_compiler_version(self) -> None:
