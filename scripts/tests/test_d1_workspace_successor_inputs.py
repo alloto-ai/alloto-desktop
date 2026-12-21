@@ -72,7 +72,6 @@ intake = load_module(
     "d1_workspace_successor_inputs",
     HERE / "d1_workspace_successor_inputs.py",
 )
-dependency_inputs = intake.inventory
 
 INPUT_IDS = list(intake.INPUT_IDS)
 
@@ -178,6 +177,7 @@ class SuccessorInputTests(unittest.TestCase):
         self.assertEqual(manifest["historical"]["counts"], REVIEWED_COUNTS)
 
     def test_manifest_reuses_the_42_ledger_constants(self):
+        dependency_inputs = intake.load_inventory()
         self.assertEqual(
             intake.load_manifest()["historical"]["ledger_sha256"],
             dependency_inputs.REVIEWED_LEDGER_SHA256,
@@ -290,6 +290,46 @@ class SuccessorInputTests(unittest.TestCase):
         self.assertEqual(report["counts"], REVIEWED_COUNTS)
         self.assertEqual(report["reviewed_edges"], REVIEWED_EDGES)
         self.assertEqual(snapshot(watched), before)
+
+    def test_legacy_module_loader_rejects_symlink_before_exec(self):
+        link = self.root / "d1_dependency_inputs.py"
+        os.symlink(HERE / "d1_dependency_inputs.py", link)
+        with self.assertRaises(intake.SuccessorInputRejected) as caught:
+            intake.load_verified_module(
+                "d1_dependency_inputs_symlink",
+                link,
+                intake.INVENTORY_MODULE_SHA256,
+            )
+        self.assertIn("not an ordinary file", str(caught.exception))
+
+    def test_legacy_module_loader_rejects_oversize_before_hash_or_exec(self):
+        body = b"x = 1\n" + b"# padding\n" * (intake.MAX_INPUT_BYTES // 10 + 2)
+        self.assertGreater(len(body), intake.MAX_INPUT_BYTES)
+        path = self.root / "oversize_module.py"
+        path.write_bytes(body)
+        with self.assertRaises(intake.SuccessorInputRejected) as caught:
+            intake.load_verified_module(
+                "d1_dependency_inputs_oversize",
+                path,
+                sha256(body),
+            )
+        self.assertIn("too large", str(caught.exception))
+
+    def test_import_and_argument_guard_do_not_load_legacy_module(self):
+        fresh = load_module(
+            "d1_workspace_successor_inputs_lazy",
+            HERE / "d1_workspace_successor_inputs.py",
+        )
+        self.assertIsNone(fresh._inventory_module)
+        with mock.patch.object(
+            fresh, "load_verified_module", side_effect=AssertionError("module read")
+        ):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                code = fresh.main(["--accept"])
+        self.assertEqual(code, fresh.EXIT_FAILED)
+        self.assertIsNone(fresh._inventory_module)
+        self.assertIs(fresh.load_inventory(), fresh._inventory_module)
 
     def test_each_changed_input_is_rejected(self):
         self.write_inputs()

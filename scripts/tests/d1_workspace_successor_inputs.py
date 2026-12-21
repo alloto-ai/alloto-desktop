@@ -18,13 +18,16 @@ verifier reconstructs the #42 ledger by rolling back exactly those reviewed
 edges and requires the result to match the pinned #42 ledger digest.  Any other
 record, count, identity or edge change fails closed.
 
-Only the fixed files are opened, each as an ordinary non-symlink file through
-``O_NOFOLLOW`` with a bounded read and an opened-descriptor identity check.
-Nothing is fetched, built, executed or retained, no candidate input or CLI
-argument is accepted, and the report contains fixed relative identifiers only.
-The commit and tree are provenance labels from the pinned manifest; this
-verifier does not rehash Git objects and does not prove the rest of the source
-tree, dependency resolution, a cold offline build or concurrent-writer safety.
+The pinned #42 inventory module is read only when verification needs it, with
+the same ordinary-file ``O_NOFOLLOW``, bounded-read and opened-descriptor
+identity check, and it is executed only after its exact SHA-256 matches.  The
+CLI argument guard runs first, so an unexpected argument reads nothing.  The
+five fixed inputs are opened the same way.  Nothing is fetched, built or
+retained, no candidate input is accepted, and the report contains fixed
+relative identifiers only.  The commit and tree are provenance labels from the
+pinned manifest; this verifier does not rehash Git objects and does not prove
+the rest of the source tree, dependency resolution, a cold offline build or
+concurrent-writer safety.
 """
 
 from __future__ import annotations
@@ -56,6 +59,7 @@ CHECK = "d1-workspace-successor-inputs"
 INVENTORY_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
 )
+INVENTORY_MODULE_PATH = HERE / "d1_dependency_inputs.py"
 MANIFEST_PATH = HERE / "d1_workspace_successor_inputs_manifest.json"
 PIN_MANIFEST_SHA256 = "d592116dc5b2697cf70bb8073a82cf2aa4c1f4819b61112cb03af52faec8344f"
 
@@ -93,28 +97,6 @@ def require(condition: bool, message: str) -> None:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
-
-
-def load_verified_module(name: str, path: Path, expected_sha256: str):
-    """Load only bytes whose SHA-256 is checked before compilation/execution."""
-    data = path.read_bytes()
-    require(
-        sha256_bytes(data) == expected_sha256,
-        f"pinned module bytes changed: {path.name}",
-    )
-    module = types.ModuleType(name)
-    module.__file__ = str(path)
-    module.__package__ = ""
-    sys.modules[name] = module
-    exec(compile(data, str(path), "exec"), module.__dict__)
-    return module
-
-
-inventory = load_verified_module(
-    "d1_dependency_inputs",
-    HERE / "d1_dependency_inputs.py",
-    INVENTORY_MODULE_SHA256,
-)
 
 
 def _strict_object(pairs):
@@ -160,6 +142,41 @@ def _read_regular(path: Path, label: str, max_bytes: int) -> bytes:
     if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
         raise SuccessorInputRejected(f"{label} changed while opening")
     return b"".join(blocks)
+
+
+def load_verified_module(name: str, path: Path, expected_sha256: str):
+    """Load a fixed module only after a bounded, no-follow read and exact hash.
+
+    ``_read_regular`` rejects a symlink, a special file, an oversize file or a
+    descriptor whose identity changed before any bytes are compiled or
+    executed.  The SHA-256 is checked over the bounded bytes before execution.
+    """
+    data = _read_regular(path, path.name, MAX_INPUT_BYTES)
+    require(
+        sha256_bytes(data) == expected_sha256,
+        f"pinned module bytes changed: {path.name}",
+    )
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__package__ = ""
+    sys.modules[name] = module
+    exec(compile(data, str(path), "exec"), module.__dict__)
+    return module
+
+
+_inventory_module = None
+
+
+def load_inventory():
+    """Load the pinned #42 inventory on first use, never at import time."""
+    global _inventory_module
+    if _inventory_module is None:
+        _inventory_module = load_verified_module(
+            "d1_dependency_inputs",
+            INVENTORY_MODULE_PATH,
+            INVENTORY_MODULE_SHA256,
+        )
+    return _inventory_module
 
 
 def _relative_parts(relative: str) -> list[str]:
@@ -223,7 +240,7 @@ def _require_counts(value, label: str) -> None:
 
 
 def validate_manifest(document: dict) -> dict:
-    """Validate one already-parsed manifest without reading any other input."""
+    """Validate one manifest, loading the pinned inventory after its shape is fixed."""
     require(isinstance(document, dict), "manifest is not an object")
     require(
         set(document) == {"schema", "check", "historical", "successor"},
@@ -264,6 +281,7 @@ def validate_manifest(document: dict) -> dict:
         "historical registry/Git records",
     )
     _require_counts(historical["counts"], "historical counts")
+    inventory = load_inventory()
     require(
         historical["lock_sha256"] == inventory.REVIEWED_LOCK_SHA256,
         "historical lock does not reuse the #42 pin",
@@ -361,12 +379,15 @@ def load_manifest(path: Path | None = None) -> dict:
 
 
 def _records_digest(entries: list[dict]) -> str:
-    return sha256_bytes(inventory.canonical_ledger_bytes({"records": entries}))
+    return sha256_bytes(
+        load_inventory().canonical_ledger_bytes({"records": entries})
+    )
 
 
 def verify_document(root: Path, document: dict) -> dict:
     """Verify the fixed inputs and unchanged #42 record proof under ``root``."""
     manifest = validate_manifest(document)
+    inventory = load_inventory()
     _require_root(root)
     _require_directories(root)
 
