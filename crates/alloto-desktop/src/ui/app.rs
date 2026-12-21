@@ -2641,8 +2641,10 @@ impl AllotoApp {
         } else {
             Some(switch_disabled("toggle-sync-models-disabled", false, theme).into_any_element())
         };
-        let sync_subtitle = if capabilities.sync_models {
+        let sync_subtitle = if sync_toggle_available {
             copy.settings_sync_last(state.settings.last_sync.as_deref())
+        } else if capabilities.sync_models {
+            copy.settings_sync_automatic_unavailable().to_owned()
         } else {
             copy.sync_unavailable_guidance().to_owned()
         };

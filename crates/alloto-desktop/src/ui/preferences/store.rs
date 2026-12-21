@@ -150,6 +150,12 @@ pub struct PreferenceChanges {
     /// Remember the API key on this device. This is the user's choice only;
     /// no key material is part of this record.
     pub remember_key: Option<bool>,
+    /// Fill a genuinely absent remember-key field with this effective
+    /// first-launch default. The store applies it only when the latest record
+    /// (read under the same lock) has no `remember_key` line, so an explicit
+    /// value written by another window, including an explicit `false`, always
+    /// wins.
+    pub seed_remember_key: Option<bool>,
     /// How to treat the explicitly selected model ID.
     pub selected_model: SelectedModelChange,
     /// Where configuration is applied; the distribution name is part of a WSL
@@ -170,6 +176,7 @@ impl PreferenceChanges {
         }
         if let Some(remember_key) = self.remember_key {
             record.remember_key = remember_key;
+            record.remember_key_present = true;
         }
         match &self.selected_model {
             SelectedModelChange::Keep => {}
@@ -210,7 +217,7 @@ pub enum SelectedModelChange {
 /// [`SettingsPreferences`]; keeping the full record here lets a field-level
 /// update preserve the language, model, scope, and unknown fields it did not
 /// change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StoredPreferences {
     /// The user's language choice; the system locale is the default.
     pub language: LanguageSetting,
@@ -227,8 +234,28 @@ pub struct StoredPreferences {
     /// Where configuration is applied; the distribution name is part of a WSL
     /// target's identity.
     pub scope: Scope,
+    /// True when the parsed record actually carried a `remember_key` line.
+    /// A genuinely absent field is not an explicit `false`, so a first-launch
+    /// default may still fill it once. Rendering always emits the line, so
+    /// this is deliberately excluded from equality: two records with the same
+    /// values are the same record whether or not the field was present.
+    remember_key_present: bool,
     unknown: Vec<String>,
 }
+
+impl PartialEq for StoredPreferences {
+    fn eq(&self, other: &Self) -> bool {
+        self.language == other.language
+            && self.sync_new_models == other.sync_new_models
+            && self.auto_update == other.auto_update
+            && self.remember_key == other.remember_key
+            && self.selected_model == other.selected_model
+            && self.scope == other.scope
+            && self.unknown == other.unknown
+    }
+}
+
+impl Eq for StoredPreferences {}
 
 impl Default for StoredPreferences {
     fn default() -> Self {
@@ -239,6 +266,7 @@ impl Default for StoredPreferences {
             remember_key: false,
             selected_model: None,
             scope: Scope::Native,
+            remember_key_present: false,
             unknown: Vec::new(),
         }
     }
@@ -257,6 +285,14 @@ impl StoredPreferences {
     /// order, without line terminators.
     pub fn unknown_fields(&self) -> &[String] {
         &self.unknown
+    }
+
+    /// True when the parsed record carried an explicit remember-key line.
+    /// A genuinely absent field (an older record) is not the same as an
+    /// explicit `false`, so the first launch may still seed the effective
+    /// default once.
+    pub fn has_remember_key(&self) -> bool {
+        self.remember_key_present
     }
 }
 
@@ -336,6 +372,17 @@ impl FilePreferences {
         };
         after_read();
         changes.apply_to(&mut record);
+        // Fill the remember-key default only into a genuinely missing field.
+        // This runs on the latest record read under the same lock, so an
+        // explicit value another window already wrote (including an explicit
+        // `false`) is present here and wins over this stale first-launch
+        // default.
+        if !record.remember_key_present
+            && let Some(seed) = changes.seed_remember_key
+        {
+            record.remember_key = seed;
+            record.remember_key_present = true;
+        }
         validate_record(&record)?;
         let rendered = render_checked(&record)?;
         write_atomic_with(
@@ -406,7 +453,10 @@ impl PreferenceApi for FilePreferences {
                     Ok(LoadedPreferences {
                         settings: record.settings(),
                         language: record.language,
-                        remember_key: Some(record.remember_key),
+                        // A genuinely absent field is `None`, not an explicit
+                        // `false`, so the first change can seed the effective
+                        // first-launch default.
+                        remember_key: record.remember_key_present.then_some(record.remember_key),
                     })
                 }
                 None => Ok(LoadedPreferences::default()),
@@ -430,18 +480,28 @@ impl PreferenceApi for FilePreferences {
         self.update(update).map_err(preference_error)
     }
 
-    fn save_changes(&self, changes: SettingsChanges) -> Result<(), PreferenceError> {
+    fn save_changes(
+        &self,
+        changes: SettingsChanges,
+        remember_key_seed: Option<bool>,
+    ) -> Result<(), PreferenceError> {
         let update = PreferenceChanges {
             sync_new_models: changes.sync_new_models,
             auto_update: changes.auto_update,
+            seed_remember_key: remember_key_seed,
             ..PreferenceChanges::default()
         };
         self.update(update).map_err(preference_error)
     }
 
-    fn save_language(&self, language: LanguageSetting) -> Result<(), PreferenceError> {
+    fn save_language(
+        &self,
+        language: LanguageSetting,
+        remember_key_seed: Option<bool>,
+    ) -> Result<(), PreferenceError> {
         let update = PreferenceChanges {
             language: Some(language),
+            seed_remember_key: remember_key_seed,
             ..PreferenceChanges::default()
         };
         self.update(update).map_err(preference_error)
@@ -563,6 +623,7 @@ fn parse(contents: &str) -> Result<StoredPreferences, StoreError> {
             }
             KEY_REMEMBER_KEY => {
                 record.remember_key = parse_bool(value, line_number)?;
+                record.remember_key_present = true;
                 true
             }
             KEY_SELECTED_MODEL => {

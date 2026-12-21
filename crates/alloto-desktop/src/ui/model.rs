@@ -166,18 +166,6 @@ pub enum ManualCopyUnavailable {
     KeyNotCopyable,
 }
 
-/// Outcome of recording the effective remember-key default before the first
-/// change that does not carry it.
-enum RememberSeed {
-    /// The record now carries the choice, so the caller may write its change.
-    Recorded,
-    /// The write result was uncertain and the record was re-read; the actual
-    /// values are already applied and the caller must not write a stale change.
-    Recovered,
-    /// Nothing was recorded; the caller keeps its previous value.
-    Failed,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     pub screen: Screen,
@@ -347,29 +335,25 @@ impl UiSession {
         let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
             return;
         };
-        match self.ensure_remember_recorded(&api) {
-            RememberSeed::Recorded => {}
-            RememberSeed::Recovered => {
-                // The uncertain write was re-read; the record's actual values
-                // are already applied, so the new language was not stored.
-                return;
+        // A first launch shows the effective remember default without writing
+        // it. Pass that default with this language change so the store fills a
+        // genuinely missing field under its own lock; if another window already
+        // stored an explicit choice, the store keeps it instead.
+        let seed = (!self.remember_key_recorded).then_some(self.state.settings.remember_key);
+        match api.save_language(setting, seed) {
+            Ok(()) => {
+                // The record now carries a remember-key line, whether it came
+                // from this seed or from an explicit value already on disk.
+                self.remember_key_recorded = true;
             }
-            RememberSeed::Failed => {
-                self.state.language_setting = previous;
-                self.state.language = previous.resolve(self.state.system_language);
-                return;
-            }
-        }
-        match api.save_language(setting) {
-            Ok(()) => {}
             Err(PreferenceError::WriteUncertain) => {
                 self.state.settings.notice =
                     Some(self.copy().settings_preferences_uncertain().to_owned());
                 // Re-read what is actually on disk; the rename may have landed.
-                if !self.reread_preferences() {
-                    self.state.language_setting = previous;
-                    self.state.language = previous.resolve(self.state.system_language);
-                }
+                // If that read also fails, `reread_preferences` disables writes
+                // and says the value could not be confirmed. Keep the attempted
+                // language visible rather than claiming it was unchanged.
+                let _ = self.reread_preferences();
             }
             Err(_) => {
                 self.state.language_setting = previous;
@@ -1176,11 +1160,14 @@ impl UiSession {
         true
     }
 
-    /// Whether the automatic-sync switch can be changed and persisted. A store
-    /// whose saved values could not be read does not qualify: saving over it
-    /// would replace values this run never saw.
+    /// Whether the automatic-sync switch can be changed and persisted.
+    ///
+    /// Automatic sync at launch is not implemented yet, so it stays disabled
+    /// even though the manual [`UiSession::sync_models_now`] action is wired.
+    /// A store whose saved values could not be read also does not qualify:
+    /// saving over it would replace values this run never saw.
     pub fn sync_toggle_available(&self) -> bool {
-        self.capabilities().sync_models && self.preferences_loaded
+        self.capabilities().automatic_sync_models && self.preferences_loaded
     }
 
     /// Whether the automatic-update switch can be changed and persisted. A
@@ -1204,8 +1191,9 @@ impl UiSession {
     }
 
     pub fn toggle_sync_new_models(&mut self) {
-        if !self.capabilities().sync_models {
-            self.state.settings.notice = Some(self.copy().sync_unavailable_guidance().to_owned());
+        if !self.capabilities().automatic_sync_models {
+            self.state.settings.notice =
+                Some(self.copy().settings_sync_automatic_unavailable().to_owned());
             return;
         }
         if !self.sync_toggle_available() {
@@ -1287,42 +1275,10 @@ impl UiSession {
         }
     }
 
-    /// Record the effective remember choice before the first change that does
-    /// not carry it, so an older record without the field is not persisted as
-    /// an explicit `false`.
-    fn ensure_remember_recorded(
-        &mut self,
-        api: &std::sync::Arc<dyn PreferenceApi>,
-    ) -> RememberSeed {
-        if self.remember_key_recorded {
-            return RememberSeed::Recorded;
-        }
-        let remember_key = self.state.settings.remember_key;
-        match api.save_remember_key(remember_key) {
-            Ok(()) => {
-                self.remember_key_recorded = true;
-                RememberSeed::Recorded
-            }
-            Err(PreferenceError::WriteUncertain) => {
-                self.state.settings.notice =
-                    Some(self.copy().settings_preferences_uncertain().to_owned());
-                if self.reread_preferences() {
-                    RememberSeed::Recovered
-                } else {
-                    RememberSeed::Failed
-                }
-            }
-            Err(_) => {
-                self.state.settings.notice =
-                    Some(self.copy().settings_preference_failed().to_owned());
-                RememberSeed::Failed
-            }
-        }
-    }
-
     /// Re-read the record after an uncertain write. Returns false when the
-    /// read also failed; the caller then keeps its previous value and the
-    /// switches stay non-interactive.
+    /// read also failed. The caller then disables every write and says the
+    /// value could not be confirmed, instead of guessing whether the rename
+    /// landed or claiming the previous value is still in place.
     fn reread_preferences(&mut self) -> bool {
         let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
             return false;
@@ -1335,7 +1291,7 @@ impl UiSession {
             Err(_) => {
                 self.preferences_loaded = false;
                 self.state.settings.notice =
-                    Some(self.copy().settings_preferences_failed().to_owned());
+                    Some(self.copy().settings_preferences_unconfirmed().to_owned());
                 false
             }
         }
@@ -1343,7 +1299,9 @@ impl UiSession {
 
     /// Persist only the switches that changed. A failed write leaves both
     /// switches at their previous values and says so; an uncertain write
-    /// re-reads the record instead of guessing.
+    /// re-reads the record instead of guessing. The first-change remember
+    /// default travels in the same locked update, so it cannot overwrite an
+    /// explicit choice another window already stored.
     fn save_settings_changes(&mut self, changes: SettingsChanges) -> bool {
         if !self.preferences_loaded {
             self.state.settings.notice =
@@ -1355,11 +1313,12 @@ impl UiSession {
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return false;
         };
-        if !matches!(self.ensure_remember_recorded(&api), RememberSeed::Recorded) {
-            return false;
-        }
-        match api.save_changes(changes) {
-            Ok(()) => true,
+        let seed = (!self.remember_key_recorded).then_some(self.state.settings.remember_key);
+        match api.save_changes(changes, seed) {
+            Ok(()) => {
+                self.remember_key_recorded = true;
+                true
+            }
             Err(PreferenceError::WriteUncertain) => {
                 self.state.settings.notice =
                     Some(self.copy().settings_preferences_uncertain().to_owned());
@@ -1629,8 +1588,10 @@ impl UiSession {
                     .to_owned(),
                 );
                 lines.push(copy.settings_sync_heading().to_owned());
-                lines.push(if capabilities.sync_models {
+                lines.push(if self.sync_toggle_available() {
                     copy.settings_sync_note().to_owned()
+                } else if capabilities.sync_models {
+                    copy.settings_sync_automatic_unavailable().to_owned()
                 } else {
                     copy.sync_unavailable_guidance().to_owned()
                 });

@@ -75,16 +75,19 @@ fn the_file_store_refuses_to_touch_anything() {
     );
     assert_eq!(
         store
-            .save_changes(SettingsChanges {
-                sync_new_models: Some(true),
-                auto_update: None,
-            })
+            .save_changes(
+                SettingsChanges {
+                    sync_new_models: Some(true),
+                    auto_update: None,
+                },
+                None,
+            )
             .expect_err("field-level saving is unsupported"),
         PreferenceError::Unavailable
     );
     assert_eq!(
         store
-            .save_language(LanguageSetting::Chinese)
+            .save_language(LanguageSetting::Chinese, None)
             .expect_err("saving the language is unsupported"),
         PreferenceError::Unavailable
     );

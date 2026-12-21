@@ -31,7 +31,9 @@ use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
-use ui::preferences::{FilePreferences, SettingsPreferences, SyntheticPreferences};
+#[cfg(target_os = "macos")]
+use ui::preferences::FilePreferences;
+use ui::preferences::{SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -1116,7 +1118,8 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
     );
     assert_eq!(
         preferences.calls(),
-        vec!["load", "save_remember_key", "save_changes", "save_changes"]
+        vec!["load", "save_changes", "save_changes"],
+        "the first change carries the remember seed inside the same save"
     );
 
     let restarted = make_session(preferences.clone());
@@ -1194,6 +1197,105 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
 }
 
 #[test]
+fn first_change_seeds_a_missing_remember_choice_exactly_once() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+
+    assert!(
+        session.remember_key_on(),
+        "first launch shows the platform default"
+    );
+    assert_eq!(preferences.current_remember_key(), None);
+
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(true),
+        "the first language change records the effective default"
+    );
+
+    // A later change carries no seed, so it cannot revive a value another
+    // writer may have changed in between.
+    session.toggle_remember_key();
+    assert_eq!(preferences.current_remember_key(), Some(false));
+    session.set_language_setting(LanguageSetting::Chinese);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(false),
+        "an explicit off must survive a later language change"
+    );
+    assert_eq!(preferences.current_language(), LanguageSetting::Chinese);
+}
+
+#[test]
+fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let make = |preferences: Arc<SyntheticPreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(preferences)
+    };
+
+    // Window A still shows the unwritten first-launch default (on).
+    let mut first = make(preferences.clone());
+    assert!(first.remember_key_on());
+    assert_eq!(preferences.current_remember_key(), None);
+
+    // Window B stores an explicit off first.
+    let mut second = make(preferences.clone());
+    second.toggle_remember_key();
+    assert_eq!(preferences.current_remember_key(), Some(false));
+
+    // Window A now saves a language change using its stale default seed. The
+    // store must keep B's explicit off instead of reviving the stale value.
+    first.set_language_setting(LanguageSetting::English);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(false),
+        "a separate window's explicit off must never be overwritten"
+    );
+    assert_eq!(preferences.current_language(), LanguageSetting::English);
+}
+
+#[test]
+fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+
+    // The write may have landed (uncertain), and the follow-up read fails too.
+    preferences.fail_next_save_uncertain();
+    preferences.fail_next_load();
+    session.set_language_setting(LanguageSetting::English);
+
+    assert_eq!(
+        session.state.language_setting,
+        LanguageSetting::English,
+        "an unconfirmed write must not be reported as an unchanged value"
+    );
+    assert_eq!(
+        session.state.settings.notice.as_deref(),
+        Some(session.copy().settings_preferences_unconfirmed()),
+        "the screen must say the value could not be confirmed"
+    );
+    assert!(!session.sync_toggle_available());
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.remember_key_available());
+
+    let calls_after_failure = preferences.calls();
+    session.toggle_auto_update();
+    session.toggle_remember_key();
+    assert_eq!(
+        preferences.calls(),
+        calls_after_failure,
+        "an unconfirmed store must accept no further writes"
+    );
+}
+
+#[test]
 fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::NoNetwork, stats.clone());
@@ -1253,8 +1355,14 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     assert!(
         settings
             .iter()
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "automatic sync stays disabled while the manual action remains available"
+    );
+    assert!(
+        !settings
+            .iter()
             .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "a wired manual sync describes itself instead of saying it is missing"
+        "the ordinary launch must not describe an automatic sync it cannot enable"
     );
 
     // Sync is wired, but the active-Key authority only exists after an explicit
@@ -2135,8 +2243,8 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         settings
             .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "ordinary sync is wired for an explicit active key"
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "manual sync is wired, but automatic sync stays disabled"
     );
     let no_sync = session.copy().settings_sync_last(None);
     assert!(

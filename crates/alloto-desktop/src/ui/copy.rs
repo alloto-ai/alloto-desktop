@@ -889,6 +889,16 @@ impl Copy {
         )
     }
 
+    /// Shown when an uncertain write could not even be re-read. The value may
+    /// or may not be on disk, so the screen neither claims it was saved nor
+    /// that it was unchanged, and disables further writes.
+    pub fn settings_preferences_unconfirmed(self) -> &'static str {
+        self.text(
+            "写入结果不确定，且无法重新读取存储确认；已停用设置写入，避免覆盖磁盘上的值。",
+            "The write result is unconfirmed and the stored values could not be re-read; settings writes are disabled so they cannot overwrite what is on disk.",
+        )
+    }
+
     /// Shown when this platform or build cannot persist the remember-key
     /// choice. The switch stays disabled instead of claiming the key returns.
     pub fn settings_remember_unavailable(self) -> &'static str {
@@ -1215,6 +1225,15 @@ impl Copy {
         self.text(
             "启动时检查新模型并更新清单。",
             "Check for new models at launch and update the list.",
+        )
+    }
+
+    /// Shown when automatic sync at launch is not implemented yet. The manual
+    /// sync action next to it is still available.
+    pub fn settings_sync_automatic_unavailable(self) -> &'static str {
+        self.text(
+            "启动时自动同步尚未实现；手动同步仍可使用。",
+            "Automatic sync at launch is not implemented yet; manual sync is still available.",
         )
     }
 

@@ -10,7 +10,9 @@
 mod platform_path;
 
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,6 +23,7 @@ use platform_path::{
 
 const FIXTURE_HOME: &str = "/Users/alloto-fixture";
 
+#[cfg(unix)]
 fn expected_fixture_path() -> PathBuf {
     PathBuf::from(FIXTURE_HOME)
         .join("Library")
