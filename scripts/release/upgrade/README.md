@@ -173,6 +173,37 @@ python3 scripts/release/upgrade/macos_archive_stage.py \
    配置或凭据，不联网，不调用子进程，不验证 Ed25519 签名，也不改变信任或更新策略。
    stdout 只有一个 JSON 证据文档，失败时退出码非 0。
 
+`extract_archive_to_candidate()` 是同一验证器给 #68 应用驱动的扩展：它仍在
+`O_NOFOLLOW` 快照上重验大小和 SHA-256，解压到 `--workspace` 同卷的全新 0700 目录，
+只把已核验的 `Alloto.app` 重命名到调用方指定且尚不存在的同卷 candidate 路径，然后
+删除暂存目录。它不交换、不保留、不启动、不激活应用。
+
+签名归档试验使用的 `.app.tar.gz` 必须从**已批准的新 bundle**按受信 recipe 在隔离
+scratch 或一次性 guest 里生成：`COPYFILE_DISABLE=1 /usr/bin/tar -czf - Alloto.app`。
+对 #64/#72 已评审 pair 的新侧（0.1.72 @ `0a8c74b`，新 DMG 中的
+`Alloto.app`）生成 `Alloto_0.1.72_aarch64.app.tar.gz`，记录为
+sha256 `3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009`、
+size `6401259`、可执行文件 sha256
+`2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d`。它不是已发布
+产物；试验只用本地 loopback fixture 签名，不声明任何其他 main 版本或发布包。
+
+复核时只在隔离 scratch 只读挂载已批准 DMG、复制 `Alloto.app`，不安装、不启动：
+
+```sh
+S=$(mktemp -d /private/var/folders/.../T/opencode/archive-repro.XXXXXX)
+mkdir -p "$S/mnt" "$S/out"
+hdiutil attach -nobrowse -readonly -mountpoint "$S/mnt" <approved-new.dmg>
+ditto "$S/mnt/Alloto.app" "$S/out/Alloto.app"
+COPYFILE_DISABLE=1 /usr/bin/tar -czf "$S/out/Alloto_0.1.72_aarch64.app.tar.gz" \
+  -C "$S/out" Alloto.app
+hdiutil detach "$S/mnt"
+python3 -B scripts/release/upgrade/macos_archive_stage.py \
+  --archive "$S/out/Alloto_0.1.72_aarch64.app.tar.gz" \
+  --archive-sha256 3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009 \
+  --archive-size 6401259 --expected-version 0.1.72 \
+  --expected-executable-sha256 2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d
+```
+
 复用 `rehearse-replace.py` 的受信临时根、0700 暂存校验、containment、摘要和删除辅助
 函数；不复制也不修改它们。测试：
 `python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。

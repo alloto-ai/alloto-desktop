@@ -627,6 +627,15 @@ Coverage includes:
   a fresh private child of the approved scratch parent, never chmods that
   parent, never mounts or executes the DMG, and writes no host application or
   user data;
+- the opt-in real-archive staging trial (ignored,
+  `ALLOTO_MACOS_SIGNED_ARCHIVE_TRIAL` and `TART_CI=1`, macOS ARM64): it consumes
+  only the pinned `.app.tar.gz` produced in isolated scratch from the approved
+  new #64/#72 bundle with the trusted `tar -czf - Alloto.app` recipe, proves the
+  same check/download/`VerifiedUpdate`/stage ordering, re-verifies the staged
+  archive bytes, keeps the exact catalog acceptance record through a failed
+  startup and restoration, and publishes a separate ready handoff JSON once.
+  The unrelated 0.1.0 archive is refused by the file-name, size, digest, and
+  version pins; no published artifact or production trust is claimed;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
   same-generation retry re-writing the record (proved with a read-only directory
   so a skipped write would fail the test), older generation rejected and never

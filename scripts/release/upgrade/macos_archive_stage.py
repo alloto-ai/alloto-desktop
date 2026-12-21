@@ -46,6 +46,12 @@ Ed25519 artifact signature, or change trust or updater policy. Stdout is one
 machine JSON document; human status and tracebacks go to stderr. Exit status is
 non-zero when the archive is not the supported, self-contained shape.
 
+``extract_archive_to_candidate`` reuses the same snapshot, gzip/tar checks, and
+bundle verification for the #68 apply driver: it extracts into a fresh 0700
+directory on the workspace's own volume and renames only the verified
+``Alloto.app`` tree to the caller's absent candidate path. It still does not
+swap, retain, launch, or activate anything.
+
 Usage:
 
     python3 scripts/release/upgrade/macos_archive_stage.py \
@@ -89,6 +95,7 @@ MINIMUM_SYSTEM_VERSION = "12.0"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 PREFIX = "alloto-archive-stage-"
+CANDIDATE_PREFIX = "alloto-archive-candidate-"
 COPY_CHUNK = 1024 * 1024
 GZIP_RECORD_BYTES = 10240  # BSD tar's compressed output blocking factor.
 
@@ -718,6 +725,216 @@ def _verify_expected_app(extracted: Path, expected_version: str,
         },
         "entries": entries,
     }
+
+
+def _normalized_absolute(value: str, label: str) -> Path:
+    raw = Path(value)
+    if not raw.is_absolute():
+        fail(f"{label} must be absolute: {value!r}")
+    if raw.anchor != "/" or not raw.name or value != str(raw) or ".." in raw.parts:
+        fail(f"{label} must be a normalized absolute path: {value!r}")
+    return raw
+
+
+def _validate_workspace(value: str) -> Path:
+    """Accept only the driver's existing, user-owned, non-writable workspace."""
+    raw = _normalized_absolute(value, "--workspace")
+    if raw.is_symlink() or not raw.is_dir():
+        fail(f"--workspace must be an existing plain directory: {raw}")
+    workspace = raw.resolve(strict=True)
+    info = workspace.stat()
+    if info.st_uid != os.getuid():
+        fail(f"--workspace is not owned by the current user: {workspace}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        fail(f"--workspace is group/world writable: {workspace}")
+    if workspace == Path("/") or len(workspace.parts) < 3:
+        fail(f"--workspace is too broad: {workspace}")
+    return workspace
+
+
+def _validate_candidate(value: str, workspace: Path) -> Path:
+    """Require an absent bundle destination on the workspace's own volume."""
+    raw = _normalized_absolute(value, "--extract-to")
+    _contained(workspace, raw, "candidate bundle")
+    if raw.is_symlink() or raw.exists():
+        fail(f"the candidate bundle path must not exist: {raw}")
+    parent = raw.parent
+    if parent.is_symlink() or not parent.is_dir():
+        fail(f"the candidate bundle parent must be an existing plain directory: {parent}")
+    resolved_parent = parent.resolve(strict=True)
+    if resolved_parent != workspace and workspace not in resolved_parent.parents:
+        fail(f"the candidate bundle parent escapes --workspace: {resolved_parent}")
+    info = resolved_parent.stat()
+    if info.st_uid != os.getuid():
+        fail(f"the candidate bundle parent is not owned by the current user: {resolved_parent}")
+    if stat.S_IMODE(info.st_mode) & 0o022:
+        fail(f"the candidate bundle parent is group/world writable: {resolved_parent}")
+    if not _same_volume(workspace, resolved_parent):
+        fail(
+            "the candidate bundle must be on the same volume as --workspace: "
+            f"{resolved_parent}"
+        )
+    return resolved_parent / raw.name
+
+
+def _same_volume(workspace: Path, candidate_parent: Path) -> bool:
+    return os.stat(workspace).st_dev == os.stat(candidate_parent).st_dev
+
+
+def _prepare_workspace_scratch(workspace: Path) -> Path:
+    """Create an empty 0700 extraction directory on the workspace volume."""
+    try:
+        scratch = Path(tempfile.mkdtemp(prefix=CANDIDATE_PREFIX, dir=workspace))
+    except OSError as exc:
+        fail(f"could not create the private workspace scratch directory: {exc}")
+    try:
+        if scratch.is_symlink() or not scratch.is_dir():
+            fail(f"the private workspace scratch is not a plain directory: {scratch}")
+        info = scratch.stat()
+        if info.st_uid != os.getuid():
+            fail(f"the private workspace scratch is not owned by the current user: {scratch}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            fail(f"the private workspace scratch is not owner-only: {scratch}")
+        _contained(workspace, scratch, "private workspace scratch")
+        return scratch
+    except BaseException:
+        shutil.rmtree(scratch, ignore_errors=True)
+        raise
+
+
+def _remove_workspace_scratch(scratch: Path, workspace: Path) -> None:
+    scratch = Path(scratch)
+    if (scratch.is_symlink() or scratch.parent != workspace
+            or not scratch.name.startswith(CANDIDATE_PREFIX)):
+        fail(f"refusing to remove an unrecognized workspace scratch: {scratch}")
+    try:
+        REHEARSAL.remove_path(workspace, scratch)
+    except (OSError, REHEARSAL.RehearsalError) as exc:
+        fail(f"could not remove the workspace scratch {scratch}: {exc}")
+
+
+def _remove_workspace_scratch_quietly(scratch: Path, workspace: Path) -> None:
+    try:
+        _remove_workspace_scratch(scratch, workspace)
+    except Exception:
+        pass
+
+
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def extract_archive_to_candidate(
+    archive_value: str,
+    expected_sha256: str,
+    expected_size: int,
+    expected_version: str,
+    candidate_value: str,
+    workspace_value: str,
+    expected_executable_sha256: str | None = None,
+) -> dict:
+    """Validate one archive and extract its verified bundle to an apply candidate.
+
+    The archive digest and size are proven again on a bounded ``O_NOFOLLOW``
+    snapshot. Extraction happens in a fresh 0700 directory on the workspace's
+    own volume, and only the verified ``Alloto.app`` tree is renamed to the
+    candidate path. The caller owns the candidate after success; on any failure
+    the candidate and extraction scratch are removed and the workspace is left
+    as it was.
+    """
+    if SHA256.fullmatch(expected_sha256) is None:
+        fail("--archive-sha256 must be 64 lowercase hexadecimal characters")
+    if expected_executable_sha256 is not None and (
+        SHA256.fullmatch(expected_executable_sha256) is None
+    ):
+        fail("--expected-executable-sha256 must be 64 lowercase hexadecimal characters")
+    if VERSION.fullmatch(expected_version) is None:
+        fail("--expected-version must be a stable X.Y.Z version")
+
+    source = validate_archive(archive_value)
+    workspace = _validate_workspace(workspace_value)
+    candidate = _validate_candidate(candidate_value, workspace)
+    scratch = _prepare_workspace_scratch(workspace)
+    published = False
+    try:
+        snapshot = scratch / "payload.app.tar.gz"
+        snapshot_record = _copy_verified(
+            source, snapshot, expected_size, expected_sha256
+        )
+        extracted = scratch / "extracted"
+        extracted.mkdir(mode=0o700)
+        shape = _extract(snapshot, extracted)
+        app = _verify_expected_app(
+            extracted, expected_version, expected_executable_sha256
+        )
+        app_path = extracted / APP_NAME
+        _contained(extracted, app_path, "verified app bundle")
+        if candidate.exists() or candidate.is_symlink():
+            fail(f"the candidate bundle path appeared before publication: {candidate}")
+        try:
+            os.rename(app_path, candidate)
+        except OSError as exc:
+            fail(f"could not publish the verified app bundle at {candidate}: {exc}")
+        published = True
+        _fsync_directory(candidate.parent)
+        info = candidate.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            fail(f"the published candidate bundle is not an owned directory: {candidate}")
+        evidence = {
+            "schema": SCHEMA,
+            "kind": KIND,
+            "status": "extracted",
+            "source": {
+                "path": str(source),
+                "sha256": expected_sha256,
+                "size": expected_size,
+            },
+            "verified_snapshot": snapshot_record,
+            "supported_shape": shape,
+            "app": app,
+            "candidate": {
+                "path": str(candidate),
+                "relative_path": APP_NAME,
+                "workspace": str(workspace),
+                "same_volume": True,
+                "published_by_rename": True,
+            },
+            "limits": {
+                "archive_bytes": MAX_ARCHIVE_BYTES,
+                "expanded_bytes": MAX_EXPANDED_BYTES,
+                "members": MAX_MEMBERS,
+                "file_bytes": MAX_FILE_BYTES,
+                "path_bytes": MAX_PATH_BYTES,
+                "depth": MAX_DEPTH,
+                "tar_padding_bytes": MAX_TAR_PADDING_BYTES,
+            },
+            "scratch": {"path": str(scratch), "removed": False},
+            "writes": {
+                "confined_to_workspace": True,
+                "real_install_path": False,
+                "real_user_data": False,
+            },
+            "network": {"used": False},
+            "trust": {"changed": False},
+            "non_claims": [
+                "not installed, mounted, launched, replaced, or activated",
+                "not an Ed25519 artifact signature or updater transport check",
+                "not macOS code signing, notarization, Gatekeeper, or startup evidence",
+                "not a claim about a real /Applications installation or user data",
+            ],
+        }
+    except BaseException:
+        if published:
+            shutil.rmtree(candidate, ignore_errors=True)
+        _remove_workspace_scratch_quietly(scratch, workspace)
+        raise
+    _remove_workspace_scratch(scratch, workspace)
+    evidence["scratch"]["removed"] = True
+    return evidence
 
 
 def stage_archive(archive_value: str, expected_sha256: str, expected_size: int,
