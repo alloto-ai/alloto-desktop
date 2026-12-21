@@ -287,16 +287,19 @@ with its own `CARGO_TARGET_DIR` under its directory.
 `ALLOTO_NATIVE_CREDENTIAL_TEST=1` and the same per-run Tart guard as the macOS
 overlay trial. It runs from the verified job source tree. Its only lifecycle
 check is add, match, remove, and verify absence for one unique synthetic item
-in a new temporary file keychain. It pins the actual Keychain handle in-process,
-does not change the default keychain, and confines file data access to its
-private directory. The JSON report goes to stdout and contains no item data.
+in a new temporary file keychain. The private scratch directory is the only
+writable path. Reads outside it are limited to two exact read-only rules:
+Security.framework Resources and the current interpreter's `.app` bundle when
+present. It pins the actual Keychain handle in-process and does not change the
+default keychain. The JSON report goes to stdout and contains no item data.
 
 The fixture does **not** run either app build or verify cross-build denial,
 reauthorization, or ordinary-window save/reopen. It reports reauthorization as
 `blocked` even if the fixture lifecycle succeeds: it cannot bind the system
 dialog and secure field to the exact pending read. It neither opens nor
 captures a dialog and performs no GUI input. Ordinary-window save/test also
-remains unverified; it needs an approved isolated endpoint.
+remains unverified; it needs an approved isolated endpoint. The real application
+path and reauthorization remain unproven.
 
 The Windows test checks that `CredentialStore::native()` returns
 `CredentialError::Unavailable` and does not touch Credential Manager.
