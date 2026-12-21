@@ -29,9 +29,18 @@
 //! `fetch_models_at`. The address is the literal, nonzero `127.0.0.1:<port>`;
 //! no other test endpoint can be constructed.
 //!
-//! `plan_inference_models` is the pure Claude Desktop `inferenceModels` base
-//! mapping. It performs no I/O and reports no eligible Claude ids separately
-//! so a transaction writer never clears an existing list.
+//! `plan_inference_models` is the pure Claude Desktop `inferenceModels` mapping.
+//! It performs no I/O. A successful catalog is unannotated - and must never
+//! write the existing list - when it has no eligible canonical `claude-` row
+//! with a valid, explicit `behaves_as` anywhere, including when it has zero
+//! eligible Claude rows. With at least one such annotation it scans all
+//! eligible rows before a stable, deduplicated 200-row selection (reserving one
+//! slot for the first late annotated row when no annotated row is in the first
+//! 200). The gateway's optional `behaves_as` turns that row into an object
+//! whose label comes only from the exact gateway `display_name` (never the
+//! generic `name`). A non-prefix alias is parsed but never published. Errors
+//! never produce a `Catalog`, so transport, invalid, and empty responses cannot
+//! authorize any cleanup or write.
 
 mod http;
 mod inference;
@@ -44,4 +53,6 @@ pub use inference::{
     INFERENCE_MODELS_LIMIT, InferenceModels, InferenceModelsUpdate, eligible_inference_model_ids,
     inference_models_match, plan_inference_models,
 };
+#[cfg(test)]
+pub(crate) use types::RowMetadata;
 pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};

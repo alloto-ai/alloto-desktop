@@ -11,8 +11,10 @@
 //! session separately attaches the explicit Key lifecycle in
 //! [`super::credentials`]; after a user saves or loads a key, the session runs
 //! exactly one read-only model-list request through
-//! [`KeyValidator`] to validate that key. That module touches the platform
-//! store only after a user reads or saves the key.
+//! [`KeyValidator`] to validate that key. An explicit Settings sync reuses the
+//! same transport and the active key, one request at a time, and never reads
+//! the store by itself. That module touches the platform store only after a
+//! user reads or saves the key.
 
 use std::sync::Arc;
 
@@ -285,7 +287,7 @@ impl CoreApi for OrdinaryCore {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::UNWIRED
+        Capabilities::ORDINARY
     }
 
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
@@ -520,8 +522,8 @@ mod tests {
         assert_eq!(session.state.settings.update, UpdateState::Idle);
         assert_eq!(
             session.capabilities(),
-            Capabilities::UNWIRED,
-            "the ordinary launch must not inherit the preview seams"
+            Capabilities::ORDINARY,
+            "the ordinary launch may only add the read-only model sync"
         );
 
         // Neither the demo token nor a write/undo/restore can run.
@@ -531,5 +533,18 @@ mod tests {
         assert!(session.state.results.is_none());
         session.undo_all();
         assert!(session.state.results.is_none());
+
+        // Sync exists only behind the explicit active-Key authority. Without a
+        // loaded/saved key it starts no request and records no time.
+        assert!(session.sync_models_now().is_none());
+        assert!(session.state.settings.last_sync.is_none());
+        assert!(
+            session
+                .state
+                .settings
+                .notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("载入或保存 Key"))
+        );
     }
 }
