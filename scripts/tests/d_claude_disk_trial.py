@@ -207,8 +207,9 @@ FIXED_BINDING = {
     "key_revision": 11,
     "account_revision": 13,
 }
-EXECUTABLE_NAME = re.compile(r"^alloto_core-[0-9a-f]{16}$")
-BUILD_DIR_NAME = re.compile(r"^alloto-core-[0-9a-f]{16}$")
+EXECUTABLE_NAME = re.compile(r"^alloto_core-([0-9a-f]{16})$")
+BUILD_CRATE_NAME = "alloto-core"
+BUILD_DIR_NAME = re.compile(r"^[0-9a-f]{16}$")
 RECEIPT_NAME = re.compile(r"^receipt-(\d+)\.json$")
 FIXED_SEALED_PATH = Path("sealed/workload")
 FIXED_READ_CONTROL = Path("read-control/canary")
@@ -795,16 +796,19 @@ def select_compiled_workload(
     if not isinstance(executable, str) or not executable:
         raise GuardFailed("the compiler artifact has no executable")
     path = hosted.lexical_under(executable, target_dir)
-    if not EXECUTABLE_NAME.fullmatch(path.name):
+    name_match = EXECUTABLE_NAME.fullmatch(path.name)
+    if name_match is None:
         raise GuardFailed("the compiler artifact is not the expected workload executable name")
     parent = path.parent
-    in_deps = parent == target_dir / "debug" / "deps"
+    metadata_dir = parent.parent
     in_layout = (
         parent.name == "out"
-        and BUILD_DIR_NAME.fullmatch(parent.parent.name) is not None
-        and parent.parent.parent == target_dir / "debug" / "build"
+        and BUILD_DIR_NAME.fullmatch(metadata_dir.name) is not None
+        and metadata_dir.parent.name == BUILD_CRATE_NAME
+        and metadata_dir.parent.parent == target_dir / "debug" / "build"
+        and name_match.group(1) == metadata_dir.name
     )
-    if not (in_deps or in_layout):
+    if not in_layout:
         raise GuardFailed("the compiler artifact is not under the fixed cargo output layout")
     info = _require_regular_owned(
         path, label="the fixed workload executable", max_bytes=MAX_EXECUTABLE_BYTES
