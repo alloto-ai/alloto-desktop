@@ -834,7 +834,7 @@ impl AllotoApp {
     ) -> AnyElement {
         let state = &self.session.state;
         let error = match &state.key_state {
-            KeyState::Invalid(issue) => Some(self.session.key_entry_error_text(issue)),
+            KeyState::Invalid(issue) => Some(self.session.error_text(issue)),
             _ => None,
         };
         let offline = state.status.network == NetworkState::Offline;
@@ -1225,7 +1225,7 @@ impl AllotoApp {
                     );
                 }
                 KeyState::Invalid(issue) => {
-                    let error = self.session.error_text(issue);
+                    let error = self.session.key_entry_error_text(issue);
                     content = content.child(error_panel(theme, copy, &error)).child(
                         div()
                             .px(px(4.))
@@ -3537,7 +3537,8 @@ fn guidance_panel(theme: Theme, title: &str, body: &str, tone: u32) -> Div {
 }
 
 fn error_panel(theme: Theme, copy: Copy, error: &ErrorText) -> AnyElement {
-    let mut panel = guidance_panel(theme, &error.title, &error.guidance, theme.danger);
+    let mut panel = guidance_panel(theme, &error.title, &error.guidance, theme.danger)
+        .debug_selector(|| format!("error-panel: {} — {}", error.title, error.guidance));
     if let Some(original) = &error.original {
         panel = panel.child(
             div()

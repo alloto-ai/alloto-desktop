@@ -272,16 +272,6 @@ impl SecretBuffer {
         }
     }
 
-    fn from(value: &str) -> Self {
-        Self {
-            value: value.to_owned(),
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        &self.value
-    }
-
     fn is_empty(&self) -> bool {
         self.value.is_empty()
     }
@@ -302,12 +292,9 @@ impl SecretBuffer {
         self.value.zeroize();
     }
 
-    fn duplicate(&self) -> Self {
-        Self::from(&self.value)
-    }
-
-    fn into_string(mut self) -> String {
-        std::mem::take(&mut self.value)
+    fn candidate(&self) -> String {
+        // Match the model request parser so Save stores exactly what Test sent.
+        self.value.trim().to_owned()
     }
 }
 
@@ -649,8 +636,7 @@ impl KeyEntry {
 
         // A real save attempt supersedes Test evidence even if parsing rejects it.
         self.invalidate_validation();
-        let draft = self.draft.duplicate();
-        let key = match ApiKey::parse(draft.into_string()) {
+        let key = match ApiKey::parse(self.draft.candidate()) {
             Ok(key) => key,
             Err(CredentialError::InvalidKey(issue)) => {
                 self.status = KeyEntryStatus::Invalid(issue);
@@ -733,8 +719,7 @@ impl KeyEntry {
                         // Keep the same secret that was sent, without asking
                         // the store to hand it back. The draft remains until
                         // this point so a failure can retain it.
-                        let draft = self.draft.duplicate();
-                        match ApiKey::parse(draft.into_string()) {
+                        match ApiKey::parse(self.draft.candidate()) {
                             Ok(key) => {
                                 self.draft.clear();
                                 self.active = Some(key);
@@ -769,8 +754,7 @@ impl KeyEntry {
             return None;
         }
         let key = if self.has_draft() {
-            let draft = self.draft.duplicate();
-            UiApiKey::new(draft.into_string())
+            UiApiKey::new(self.draft.candidate())
         } else {
             UiApiKey::new(self.active.as_ref()?.expose().to_owned())
         };
@@ -1581,6 +1565,7 @@ mod tests {
         );
         assert!(entry.begin_save().is_none());
         assert!(!api.calls().contains(&"store"));
+        assert!(api.stored_matches("stored-old-key"));
     }
 
     #[test]

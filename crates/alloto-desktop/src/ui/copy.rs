@@ -420,8 +420,8 @@ impl Copy {
     /// Shown beside a key that belongs to the credential lifecycle.
     pub fn key_not_copyable_note(self) -> &'static str {
         self.text(
-            "Key 只在系统凭据中保存，不会在这里显示或复制。",
-            "The key stays in the system credential store and is never shown or copied here.",
+            "Key 不会在这里显示或复制。",
+            "The key is never shown or copied here.",
         )
     }
 
@@ -605,7 +605,6 @@ impl Copy {
         if availability != CredentialAvailability::SessionOnly {
             return self.error(issue);
         }
-        let base = self.error(issue);
         let guidance = match issue.code {
             ErrorCode::InvalidKey => self.text(
                 "Key 没有被接受。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
@@ -625,9 +624,9 @@ impl Copy {
             ),
         };
         ErrorText {
-            title: base.title,
+            title: self.text("Key 未能通过测试", "Key test failed").to_owned(),
             guidance: guidance.to_owned(),
-            original: base.original,
+            original: None,
         }
     }
 

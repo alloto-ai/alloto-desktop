@@ -1728,6 +1728,48 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
 }
 
 #[gpui::test]
+async fn ordinary_key_save_stores_exactly_the_bytes_sent_by_test(cx: &mut TestAppContext) {
+    let (port, count, server) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = loopback_key_session(port, api.clone());
+    session
+        .paste_key_text(" \u{a0}synthetic-replacement-key \u{a0}")
+        .expect("single-line padded draft");
+    assert!(session.begin_key_save().is_none(), "the draft is untested");
+    assert!(api.stored_matches("stored-secret-old"));
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    window
+        .update(cx, |app, _, cx| app.start_key_test_for_test(cx))
+        .expect("window update");
+    drain_background(cx, &window);
+    assert!(api.calls().is_empty(), "Test never touches the store");
+    assert!(api.stored_matches("stored-secret-old"));
+
+    window
+        .update(cx, |app, _, cx| app.start_key_save_for_test(cx))
+        .expect("window update");
+    drain_background(cx, &window);
+    assert_eq!(api.calls(), ["store"]);
+    let requests = server.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1, "only Test sends a GET");
+    let wire_key = requests[0]
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .and_then(|(_, value)| value.strip_prefix(" Bearer "))
+        .expect("Test sent the authorization header");
+    assert_eq!(wire_key, "synthetic-replacement-key");
+    assert!(
+        api.stored_matches(wire_key),
+        "Save must write the tested bytes"
+    );
+}
+
+#[gpui::test]
 async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_the_interactive_one(
     cx: &mut TestAppContext,
 ) {
@@ -1821,6 +1863,35 @@ async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestApp
             );
         })
         .expect("window update/read");
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[gpui::test]
+async fn ordinary_key_windows_session_only_renders_neutral_test_failure(cx: &mut TestAppContext) {
+    let (port, _, server) = harness_loopback(vec![harness_response("401 Unauthorized", "")]);
+    let api = Arc::new(SyntheticCredentials::session_only());
+    let mut session = loopback_key_session(port, api.clone());
+    session
+        .paste_key_text("synthetic-rejected-key")
+        .expect("single-line draft");
+    assert!(session.begin_key_save().is_none(), "use for this run only");
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::SessionOnly)
+    );
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+
+    window
+        .update(cx, |app, _, cx| app.start_key_test_for_test(cx))
+        .expect("window update");
+    drain_background(cx, &window);
+    assert!(api.calls().is_empty(), "session-only never touches a store");
+    server.join().expect("loopback server");
+    assert!(has_debug_bounds(
+        cx,
+        &window,
+        "error-panel: Key 未能通过测试 — Key 没有被接受。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
+    ));
 }
 
 #[gpui::test]
@@ -2490,6 +2561,18 @@ fn harness_response(status: &str, body: &str) -> Vec<u8> {
     .into_bytes();
     response.extend_from_slice(body.as_bytes());
     response
+}
+
+fn loopback_key_session(port: u16, api: Arc<SyntheticCredentials>) -> UiSession {
+    let core = ui::ordinary::OrdinaryCore::with_test_endpoint(
+        Detection {
+            rows: Vec::new(),
+            issues: Vec::new(),
+        },
+        port,
+    )
+    .expect("literal loopback endpoint");
+    UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api)
 }
 
 fn harness_loopback(replies: Vec<Vec<u8>>) -> (u16, Arc<AtomicUsize>, JoinHandle<Vec<String>>) {
