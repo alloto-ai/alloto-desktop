@@ -38,6 +38,7 @@ use super::types::{ErrorCode, Issue};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 #[cfg(windows)]
+#[allow(dead_code)]
 mod private_win32;
 
 #[cfg(target_os = "macos")]
@@ -1044,7 +1045,7 @@ impl PinnedParent {
         let root_stat = rustix::fs::fstat(&root).map_err(|error| io_issue(path, error))?;
         let mut chain = vec![DirectoryIdentity {
             path: "/".to_owned(),
-            device: root_stat.st_dev as u64,
+            device: device_from_stat(&root_stat),
             inode: root_stat.st_ino,
         }];
         let mut dir = root;
@@ -1067,7 +1068,7 @@ impl PinnedParent {
             current.push(name);
             chain.push(DirectoryIdentity {
                 path: current.display().to_string(),
-                device: stat.st_dev as u64,
+                device: device_from_stat(&stat),
                 inode: stat.st_ino,
             });
             dir = next;
@@ -1093,7 +1094,7 @@ impl PinnedParent {
             &self.dir,
             name,
             OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(mode as u16),
+            Mode::from_bits_truncate(mode as _),
         )
         .map_err(|error| {
             if error == rustix::io::Errno::EXIST {
@@ -1205,7 +1206,7 @@ impl PinnedParent {
 
     fn set_mode(&self, file: &File, mode: u32) -> std::io::Result<()> {
         use rustix::fs::Mode;
-        rustix::fs::fchmod(file, Mode::from_bits_truncate(mode as u16))
+        rustix::fs::fchmod(file, Mode::from_bits_truncate(mode as _))
             .map_err(|error| std::io::Error::from_raw_os_error(error.raw_os_error()))
     }
 
@@ -1217,7 +1218,7 @@ impl PinnedParent {
                     return Err(Issue::code(ErrorCode::UnsafePath));
                 }
                 Ok(Some(ObjectIdentity {
-                    device: stat.st_dev as u64,
+                    device: device_from_stat(&stat),
                     inode: stat.st_ino,
                 }))
             }
@@ -1237,7 +1238,7 @@ impl PinnedParent {
                 }
                 let modified = stat.st_mtime as i128 * 1_000_000_000 + stat.st_mtime_nsec as i128;
                 Ok(Some(FileIdentity {
-                    device: stat.st_dev as u64,
+                    device: device_from_stat(&stat),
                     inode: stat.st_ino,
                     size: stat.st_size as u64,
                     modified_nanos: u128::try_from(modified).unwrap_or(0),
@@ -1339,6 +1340,7 @@ impl PinnedParent {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
 
+    #[allow(dead_code)]
     fn file_identity(&self, _name: &std::ffi::OsStr) -> Result<Option<FileIdentity>, Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
     }
@@ -1381,6 +1383,16 @@ fn object_identity_from_metadata(metadata: &fs::Metadata) -> ObjectIdentity {
         device: metadata.dev(),
         inode: metadata.ino(),
     }
+}
+
+#[cfg(target_os = "macos")]
+fn device_from_stat(stat: &rustix::fs::Stat) -> u64 {
+    stat.st_dev as u64
+}
+
+#[cfg(target_os = "linux")]
+fn device_from_stat(stat: &rustix::fs::Stat) -> u64 {
+    stat.st_dev
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1777,6 +1789,7 @@ fn postrename_moveback(
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 fn opaque_postrename_moveback(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
@@ -1991,6 +2004,11 @@ fn desired_mode(target: &Path, private: bool) -> u32 {
             .map(|metadata| metadata.permissions().mode() & 0o777)
             .unwrap_or(0o644)
     }
+}
+
+#[cfg(not(unix))]
+fn desired_mode(_target: &Path, _private: bool) -> u32 {
+    0
 }
 
 fn write_new(path: &Path, target: &Path, bytes: &[u8], private: bool) -> Result<(), Issue> {
@@ -2317,7 +2335,7 @@ pub fn verify_opaque_absent(source: &Path, chain: &[DirectoryIdentity]) -> Resul
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = chain;
+        let _ = (chain, parent_path);
         if source
             .try_exists()
             .map_err(|error| Issue::io(source, &error))?
