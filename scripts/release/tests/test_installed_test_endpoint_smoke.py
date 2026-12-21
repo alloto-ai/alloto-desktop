@@ -7,7 +7,11 @@ and only read repository text.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -85,14 +89,58 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("default release binary has no ALLOTO_TEST_ENDPOINT_PORT", text)
         self.assertIn("deny", text)
 
-    def test_standalone_workflow_is_labeled_an_invalid_port_launch_smoke_only(self) -> None:
+    def test_invalid_port_job_stays_an_invalid_port_launch_smoke_only(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("invalid-port/no-network launch smoke only", text)
-        self.assertIn("No GUI action, no Test click, and no Save/reopen step is attempted", text)
-        self.assertIn("owned by another worker", text)
-        # The hosted pair workflow and its GUI action belong to another worker.
-        self.assertNotRegex(text, r"(?m)^jobs:\n  [a-z-]*(pair|gui)[a-z-]*:")
-        self.assertIn("--test-endpoint-port 0", text)
+        invalid = text.split("  window-setup:\n", 1)[0]
+        self.assertIn("invalid-port/no-network installed launch smoke only", invalid)
+        self.assertIn("This job performs no GUI action", invalid)
+        self.assertIn("no GUI action, no Test click, and no Save/reopen step", invalid)
+        self.assertIn("--test-endpoint-port 0", invalid)
+        self.assertNotIn("macos-hosted-input", invalid)
+        self.assertNotIn("--mode window-setup", invalid)
+
+    def test_window_setup_job_is_bounded_manual_and_read_only(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("  window-setup:\n", text)
+        job = text.split("  window-setup:\n", 1)[1]
+        self.assertIn("runs-on: macos-15", job)
+        self.assertIn("--mode window-setup", job)
+        self.assertIn("--github-summary", job)
+        self.assertNotIn("actions/upload-artifact", job)
+        self.assertNotIn("secrets.", job)
+        self.assertNotRegex(job, r"(?m)^\s*environment:\s*$")
+        self.assertNotIn("self-hosted", job.lower())
+        self.assertNotIn("--mode test-endpoint", job)
+        # The unchanged exact-main guard is repeated verbatim in this job.
+        self.assertEqual(text.count("- name: Guard exact workflow, repository, main dispatch, and reviewed SHA"), 2)
+        guard = job.index("- name: Guard exact workflow, repository, main dispatch, and reviewed SHA")
+        checkout = job.index("- name: Checkout the reviewed commit")
+        verify = job.index("- name: Verify checked-out HEAD is the reviewed commit")
+        self.assertLess(guard, checkout)
+        self.assertLess(checkout, verify)
+        self.assertIn("ref: ${{ github.sha }}", job)
+        self.assertIn("git rev-parse --verify 'HEAD^{commit}'", job)
+        self.assertIn("git status --porcelain", job)
+
+    def test_window_setup_hashes_real_client_config_before_and_after(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        job = text.split("  window-setup:\n", 1)[1]
+        before = job.index("Hash the runner real client configuration before the launch")
+        smoke = job.index("Drive the installed ordinary window through Test key, Configure, and Undo")
+        after = job.index("Compare the runner real client configuration after the launch")
+        self.assertLess(before, smoke)
+        self.assertLess(smoke, after)
+        self.assertIn('"$HOME/.claude"', job)
+        self.assertIn('"$HOME/.codex"', job)
+        self.assertIn('"$HOME/Library/Application Support/Claude"*', job)
+        self.assertIn('"$HOME/Library/Application Support/Alloto"', job)
+        self.assertIn("BEFORE_DIGEST", job)
+        self.assertIn("BEFORE_COUNT", job)
+        self.assertIn("if: always()", job[after:])
+        self.assertIn("changed during the window-setup lane", job)
+        # Only the hash reads the real paths; there is no copy, delete, or write.
+        for forbidden in ("rm -rf \"$HOME/.claude", "cp -R \"$HOME/.claude", ">\"$HOME/.claude"):
+            self.assertNotIn(forbidden, job)
 
     def test_workflow_never_pipes_strings_into_grep(self) -> None:
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -100,6 +148,99 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("ALLOTO_TEST_ENDPOINT_PORT", text)
         self.assertIn('strings', text)
         self.assertIn('grep -qF', text)
+
+    def test_window_setup_mode_reuses_only_approved_pid_bound_mechanisms(self) -> None:
+        text = SMOKE.read_text(encoding="utf-8")
+        self.assertIn("--mode window-setup", text)
+        self.assertIn("client-verification", text)
+        self.assertIn("LoopbackServer", text)
+        self.assertIn(".fixture_config()", text)
+        self.assertIn("write_loopback_sandbox", text)
+        self.assertIn('(allow network-outbound (remote ip \\"localhost:$port\\"))', text)
+        self.assertIn("prove_sandbox_allows_only_fixture_loopback", text)
+        # The approved hosted input/OCR/bounds helpers are reused, not copied.
+        self.assertIn("macos-hosted-input.swift", text)
+        self.assertIn("macos-ocr-text.swift", text)
+        self.assertIn("macos-window-bounds.swift", text)
+        for label in ("Paste", "Test key", "Clients", "Select all", "Configure selected", "Undo"):
+            self.assertIn(label, text)
+        self.assertIn("assert_configured_settings", text)
+        self.assertIn("assert_restored_settings", text)
+        self.assertIn("assert_fixture_requests", text)
+        self.assertIn("expected 600", text)
+        self.assertIn("backup file is not private", text)
+        self.assertIn("backup directory is not private", text)
+        self.assertIn("Undo did not restore the exact original settings bytes", text)
+        self.assertIn("authenticated", text)
+        self.assertIn("visual record only", text)
+        # The synthetic key must never be printed or read back into a log.
+        self.assertNotRegex(text, r"echo[^\n]*\$key")
+        self.assertNotRegex(text, r"cat[^\n]*\$key")
+        self.assertNotRegex(text, r"cat[^\n]*loopback-fixture")
+        self.assertIn('printf \'%s\' "$key" | "$PBCOPY"', text)
+        # The layout is one owned private direct child of RUNNER_TEMP.
+        self.assertIn("require_owned_private_layout", text)
+        self.assertIn('"HOME=$home_root"', text)
+        self.assertIn('"CFFIXED_USER_HOME=$home_root"', text)
+        self.assertIn('"TMPDIR=$tmp_root/"', text)
+        self.assertIn('"XDG_CONFIG_HOME=$state_root/config"', text)
+        self.assertIn('"XDG_CACHE_HOME=$state_root/cache"', text)
+        self.assertIn('"XDG_DATA_HOME=$state_root/data"', text)
+        self.assertIn('"XDG_STATE_HOME=$state_root/state"', text)
+        self.assertIn("env -u CLAUDE_CONFIG_DIR -u CODEX_HOME", text)
+        self.assertIn('"PATH=$stub_root:$PATH"', text)
+        self.assertIn("must not contain a symlink", text)
+        self.assertIn("must not carry an ACL", text)
+        self.assertIn("not a direct child of RUNNER_TEMP", text)
+
+    def test_window_setup_never_relaxes_the_deny_all_ordinary_profile(self) -> None:
+        text = SMOKE.read_text(encoding="utf-8")
+        write_network = text.split("write_network_sandbox()", 1)[1].split("\n}", 1)[0]
+        self.assertIn("(deny network-outbound)", write_network)
+        self.assertIn("(deny network-inbound)", write_network)
+        self.assertNotIn("allow network-outbound", write_network)
+        self.assertIn("--test-endpoint-port is only valid with --mode test-endpoint", text)
+        self.assertIn("run_window_setup", text)
+
+    @unittest.skipUnless(
+        sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
+        "needs the actual macOS sandbox; do not synthesize a denial",
+    )
+    def test_bounded_loopback_profile_allows_only_the_fixture_port(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "client-verification"))
+        import loopback_server  # noqa: PLC0415
+
+        server = loopback_server.LoopbackServer().start()
+        try:
+            with tempfile.TemporaryDirectory() as root:
+                driver = r'''
+set -euo pipefail
+. "$1"
+write_loopback_sandbox "$2/profile.sb" "$3"
+prove_sandbox_allows_only_fixture_loopback "$2" "$2/profile.sb" "$3"
+'''
+                env = dict(os.environ, SANDBOX_EXEC="/usr/bin/sandbox-exec", PYTHON=sys.executable)
+                accepted = subprocess.run(
+                    ["bash", "-c", driver, "_", str(SMOKE), root, str(server.port)],
+                    capture_output=True, text=True, env=env, timeout=60)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                self.assertIn(f"fixture4=connected", accepted.stdout)
+                profile = (Path(root) / "profile.sb").read_text(encoding="utf-8")
+                self.assertIn(
+                    f'(allow network-outbound (remote ip "localhost:{server.port}"))', profile)
+                self.assertIn("(deny network-outbound)", profile)
+                self.assertIn("(deny network-inbound)", profile)
+                self.assertNotIn("localhost:*", profile)
+                # Connect-only controls never reach the fixture's request recorder.
+                self.assertEqual(server.evidence, [])
+                wrong = server.port + 1 if server.port < 65535 else server.port - 1
+                denied = subprocess.run(
+                    ["bash", "-c", driver, "_", str(SMOKE), root, str(wrong)],
+                    capture_output=True, text=True, env=env, timeout=60)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(denied.stdout, "")
+        finally:
+            server.stop()
 
     def test_packaging_switch_builds_only_the_feature_package(self) -> None:
         checker = CHECKER.read_text(encoding="utf-8")
@@ -114,7 +255,7 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
     def test_smoke_mode_accepts_only_a_bare_decimal_port(self) -> None:
         text = SMOKE.read_text(encoding="utf-8")
         self.assertIn("--test-endpoint-port", text)
-        self.assertIn("--mode must be probe, ordinary, or test-endpoint", text)
+        self.assertIn("--mode must be probe, ordinary, test-endpoint, or window-setup", text)
         self.assertIn("--test-endpoint-port must be a bare decimal port", text)
         self.assertIn("ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port", text)
         # The ordinary and test-endpoint launches share the deny-all profile.
