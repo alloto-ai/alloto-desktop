@@ -1,0 +1,93 @@
+{
+  "kind": "alloto-macos-overlay-preferences-plan",
+  "schema": 1,
+  "support": "native-desktop-preferences-v1",
+  "path_from_account_home": [
+    "Library",
+    "Application Support",
+    "Alloto",
+    "desktop",
+    "preferences"
+  ],
+  "file_format": "key-value-v1",
+  "expected_keys": [
+    "version",
+    "language",
+    "sync_new_models",
+    "auto_update",
+    "remember_key",
+    "selected_model",
+    "target_scope"
+  ],
+  "language": {
+    "field": "language",
+    "system_value": "english",
+    "selected_value": "chinese",
+    "anchor_labels": [
+      "English",
+      "System"
+    ],
+    "system_markers": [
+      "Settings",
+      "Language",
+      "Currently using: English"
+    ],
+    "selected_markers": [
+      "设置",
+      "语言",
+      "当前使用：中文"
+    ]
+  },
+  "remember_choice": {
+    "field": "remember_key",
+    "value": false,
+    "screen": "settings",
+    "row_labels": [
+      "在此设备上记住 API Key",
+      "Remember API key on this device"
+    ],
+    "control_position": "rightmost",
+    "control_anchor_labels": [
+      "Change key",
+      "更换密钥"
+    ],
+    "control_offsets": [
+      -24,
+      -40,
+      -8
+    ]
+  },
+  "second_change": {
+    "field": "auto_update",
+    "value": true,
+    "screen": "settings",
+    "row_labels": [
+      "更新",
+      "Updates"
+    ],
+    "control_position": "rightmost",
+    "control_anchor_labels": [
+      "Check for updates",
+      "检查更新"
+    ],
+    "control_offsets": [
+      36,
+      52,
+      20
+    ]
+  },
+  "ui": {
+    "settings_nav_labels": [
+      "Settings",
+      "设置"
+    ],
+    "language_page_labels": [
+      "Language",
+      "语言"
+    ],
+    "key_nav_labels": [
+      "Connect",
+      "连接"
+    ]
+  }
+}

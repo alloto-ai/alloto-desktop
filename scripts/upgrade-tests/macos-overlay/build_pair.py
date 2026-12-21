@@ -7,6 +7,11 @@ copy, using the pair already recorded by the V matrix (old 0.1.0, new 0.1.1).
 The repository's existing guarded ``scripts/release/package-macos.sh`` is called
 read-only; the committed packaging scripts and matrix are not edited.
 
+When both snapshots support the ordinary preference provider, pass
+``--preferences-plan`` with the approved file/UI plan. The plan is copied into
+``manifest.json`` (and its digest recorded) so the guest trial can prove the
+native path and drive the real Settings controls; it is not evidence by itself.
+
 This script only builds. It never installs, mounts, launches, upgrades,
 rolls back, signs, uploads, or publishes a package, and it never reads a real
 client config, credential, or keychain item. Output is one DMG per side, a
@@ -18,6 +23,7 @@ Usage:
       --cargo-packager-bin /path/to/bin \
       [--old-commit 9beb297...] [--old-version 0.1.0] \
       [--new-commit 4bf2daa...] [--new-version 0.1.1] \
+      [--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json] \
       [--work /path/to/disposable/work]
 
 If the guest image has no Rust toolchain and no package-registry network (as
@@ -74,6 +80,10 @@ def digest_file(path: Path) -> str:
         while chunk := stream.read(CHUNK):
             value.update(chunk)
     return value.hexdigest()
+
+
+def digest_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
 
 
 def git(repo: Path, *args: str) -> str:
@@ -351,12 +361,35 @@ def main() -> int:
     parser.add_argument("--old-version", default="0.1.0")
     parser.add_argument("--new-commit", default="4bf2daa")
     parser.add_argument("--new-version", default="0.1.1")
+    parser.add_argument("--preferences-plan", type=Path,
+                        help="approved native-preferences UI/file plan for packages that both "
+                             "persist ordinary settings; copied into the manifest")
     args = parser.parse_args()
 
     if args.old_version == args.new_version:
         fail("the two versions must differ")
     if not SEMVER.fullmatch(args.old_version) or not SEMVER.fullmatch(args.new_version):
         fail("both versions must be semver")
+
+    preferences_plan = None
+    preferences_support = None
+    preferences_plan_sha256 = None
+    if args.preferences_plan is not None:
+        plan_path = args.preferences_plan.resolve()
+        if plan_path.is_symlink() or not plan_path.is_file():
+            fail(f"--preferences-plan must be a regular file: {plan_path}")
+        plan_bytes = plan_path.read_bytes()
+        preferences_plan = json.loads(plan_bytes)
+        if not isinstance(preferences_plan, dict):
+            fail("--preferences-plan must contain a JSON object")
+        if preferences_plan.get("kind") != "alloto-macos-overlay-preferences-plan":
+            fail(f"unexpected preferences plan kind: {preferences_plan.get('kind')!r}")
+        if preferences_plan.get("schema") != 1:
+            fail("the preferences plan schema must be 1")
+        preferences_support = preferences_plan.get("support")
+        if not isinstance(preferences_support, str) or not preferences_support:
+            fail("the preferences plan has no support identifier")
+        preferences_plan_sha256 = digest_bytes(plan_bytes)
 
     output = args.output.resolve()
     if output.exists() or output.is_symlink():
@@ -406,6 +439,9 @@ def main() -> int:
         fail("old and new DMG digests are identical")
     if old["app_executable_sha256"] == new["app_executable_sha256"]:
         fail("old and new app executable digests are identical")
+    if preferences_plan is not None:
+        old["preferences_support"] = preferences_support
+        new["preferences_support"] = preferences_support
 
     manifest = {
         "schema": 1,
@@ -414,6 +450,8 @@ def main() -> int:
         "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "origin_main": git(REPO_ROOT, "rev-parse", "origin/main"),
         "build_pair_sha256": digest_file(Path(__file__).resolve()),
+        "preferences": preferences_plan,
+        "preferences_plan_sha256": preferences_plan_sha256,
         "host": {
             "os": f"{platform.system()} {platform.release()}",
             "macos": run(["sw_vers", "-productVersion"], stdout=subprocess.PIPE).strip(),
@@ -438,6 +476,8 @@ def main() -> int:
             "No package was installed, mounted, launched, or upgraded by this build.",
             "The installed-upgrade matrix cells remain unpassed until the guest trial succeeds; "
             "persisted settings and Key retention remain unproven until P/K/J land.",
+            "A preferences plan describes the intended UI and file witness; it is not evidence "
+            "that the guest trial passed.",
         ],
     }
     manifest_path = output / "manifest.json"

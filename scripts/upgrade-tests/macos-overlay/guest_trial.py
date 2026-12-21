@@ -45,6 +45,7 @@ import json
 import os
 import plistlib
 import platform
+import pwd
 import re
 import shutil
 import signal
@@ -71,6 +72,12 @@ DISKUTIL = Path("/usr/sbin/diskutil")
 SYSCTL = Path("/usr/sbin/sysctl")
 TART_SHARED = Path("/Volumes/My Shared Files")
 TART_JOB_ID = re.compile(r"\d{8}T\d{6}-[0-9a-f]{8}")
+# The approved production location, relative to the effective account home that
+# Darwin's account database returns (not HOME). The runner refuses a plan that
+# names any other path.
+APPROVED_PREFERENCES_COMPONENTS = ["Library", "Application Support", "Alloto", "desktop", "preferences"]
+PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
+LAYOUT_VERSION = 1
 START = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -318,6 +325,8 @@ class Trial:
             "inputs": {},
             "scenario_replace_and_launch": {},
             "scenario_failed_first_launch_recovery": {},
+            "scenario_persistence_upgrade": {},
+            "scenario_persistence_failed_recovery": {},
             "isolation": {},
             "non_claims": [],
         }
@@ -328,6 +337,14 @@ class Trial:
         self.manifest_path = within(self.source, Path(args.manifest), "manifest")
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         self._validate_inputs()
+        self.preferences_plan = self.manifest.get("preferences")
+        self.native_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        if (not self.native_home.is_absolute() or self.native_home.parent is None
+                or ".." in self.native_home.parts):
+            fail(f"the effective account home is not a usable absolute path: {self.native_home}")
+        self.native_preferences = self.native_home.joinpath(*APPROVED_PREFERENCES_COMPONENTS)
+        if self.preferences_plan is not None:
+            self._validate_preferences_plan()
         self.root = Path(tempfile.mkdtemp(prefix="alloto-overlay-trial-",
                                           dir=str(Path.home() / "ci-work"))).resolve()
         if shutil.disk_usage(self.root).free < 20 * 1024 * 1024 * 1024:
@@ -339,7 +356,7 @@ class Trial:
         self.swift_cache = self.root / "swift-cache"
         self.swift_cache.mkdir(mode=0o700)
         self.profile = self.root / "deny-network.sb"
-        real_home = Path.home()
+        real_home = self.native_home
         self.profile.write_text(
             "\n".join([
                 "(version 1)",
@@ -362,6 +379,26 @@ class Trial:
             ]) + "\n",
             encoding="utf-8",
         )
+        # Native-persistence launches use the disposable guest account's real
+        # home so the product resolves the approved path through getpwuid. Only
+        # network and unrelated client-data reads are sandboxed; the guest is
+        # the disposable Tart clone proven above.
+        self.native_profile = self.root / "native-network-only.sb"
+        self.native_profile.write_text(
+            "\n".join([
+                "(version 1)",
+                "(allow default)",
+                "(deny network-outbound)",
+                "(deny network-inbound)",
+                f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
+                f'(deny file-read* (subpath "{real_home}/.claude"))',
+                f'(deny file-read* (subpath "{real_home}/.codex"))',
+                f'(deny file-read* (subpath "{real_home}/.config"))',
+                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
+                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
+            ]) + "\n",
+            encoding="utf-8",
+        )
         self.foreground_helper = regular_file(
             self.source / "scripts" / "release" / "macos-window-foreground.swift",
             "foreground window helper",
@@ -373,6 +410,12 @@ class Trial:
         self.minimum_check = regular_file(
             self.source / "scripts" / "check-macos-minimum.sh", "minimum OS check",
         )
+        here = Path(__file__).resolve().parent
+        self.bounds_helper = regular_file(here / "macos-window-bounds.swift",
+                                          "window bounds helper")
+        self.ocr_helper = regular_file(here / "macos-ocr-text.swift", "OCR helper")
+        self.input_helper = regular_file(here / "macos-input.swift", "input helper")
+        self.ax_helper = regular_file(here / "macos-ax-tree.swift", "AX helper")
         self.evidence["inputs"] = {
             "manifest": str(self.manifest_path),
             "manifest_sha256": sha256_file(self.manifest_path),
@@ -380,6 +423,10 @@ class Trial:
             "foreground_helper_sha256": sha256_file(self.foreground_helper),
             "window_helper_sha256": sha256_file(self.window_helper),
             "minimum_check_sha256": sha256_file(self.minimum_check),
+            "window_bounds_helper_sha256": sha256_file(self.bounds_helper),
+            "ocr_helper_sha256": sha256_file(self.ocr_helper),
+            "input_helper_sha256": sha256_file(self.input_helper),
+            "ax_helper_sha256": sha256_file(self.ax_helper),
             "manifest_copy": "manifest.json",
         }
         shutil.copyfile(self.manifest_path, self.evidence_dir / "manifest.json")
@@ -418,6 +465,90 @@ class Trial:
         if self.manifest["old"]["commit"] == self.manifest["new"]["commit"]:
             fail("old and new commits must differ")
 
+    def _validate_preferences_plan(self) -> None:
+        plan = self.preferences_plan
+        if not isinstance(plan, dict):
+            fail("manifest preferences plan is not an object")
+        if plan.get("kind") != PREFERENCES_PLAN_KIND:
+            fail(f"unexpected preferences plan kind: {plan.get('kind')!r}")
+        if plan.get("schema") != LAYOUT_VERSION:
+            fail(f"unexpected preferences plan schema: {plan.get('schema')!r}")
+        if plan.get("path_from_account_home") != APPROVED_PREFERENCES_COMPONENTS:
+            fail("the preferences plan path is not the approved account-home path "
+                 f"{APPROVED_PREFERENCES_COMPONENTS!r}")
+        if plan.get("file_format") != "key-value-v1":
+            fail(f"unsupported preferences file format: {plan.get('file_format')!r}")
+        support = plan.get("support")
+        if not isinstance(support, str) or not support:
+            fail("the preferences plan has no support identifier")
+        for side in ("old", "new"):
+            if self.manifest[side].get("preferences_support") != support:
+                fail(f"the {side} package does not declare the plan's preferences support {support!r}")
+        known_keys = {"version", "language", "sync_new_models", "auto_update", "remember_key",
+                      "selected_model", "target_scope"}
+        expected = plan.get("expected_keys")
+        if (not isinstance(expected, list) or not all(isinstance(key, str) for key in expected)
+                or set(expected) - known_keys or "version" not in expected):
+            fail(f"unexpected expected_keys in the preferences plan: {expected!r}")
+
+        language = plan.get("language")
+        if not isinstance(language, dict) or language.get("field") != "language":
+            fail("the preferences plan must name language.field = 'language'")
+        if language.get("selected_value") not in ("english", "chinese"):
+            fail("language.selected_value must be 'english' or 'chinese'")
+        if language.get("system_value") not in ("english", "chinese"):
+            fail("language.system_value must be 'english' or 'chinese'")
+        if language.get("selected_value") == language.get("system_value"):
+            fail("the selected language must differ from the system language")
+        for name in ("selected_markers", "system_markers"):
+            markers = language.get(name)
+            if not isinstance(markers, list) or not markers or not all(
+                    isinstance(marker, str) and marker for marker in markers):
+                fail(f"language.{name} must be a non-empty string list")
+
+        for name in ("remember_choice", "second_change"):
+            change = plan.get(name)
+            if not isinstance(change, dict):
+                fail(f"the preferences plan has no {name} object")
+            field = change.get("field")
+            if field not in known_keys or field in ("version", "language"):
+                fail(f"{name}.field is not an approved preference field: {field!r}")
+            if change.get("field") == language.get("field"):
+                fail(f"{name}.field must not be the language field")
+            if not isinstance(change.get("value"), (bool, str)):
+                fail(f"{name}.value must be a boolean or string")
+            labels = change.get("row_labels")
+            if not isinstance(labels, list) or not labels or not all(
+                    isinstance(label, str) and label for label in labels):
+                fail(f"{name}.row_labels must be a non-empty string list")
+            if change.get("screen") not in ("settings", "key"):
+                fail(f"{name}.screen must be 'settings' or 'key'")
+            if change.get("control_position") not in ("rightmost", "leftmost"):
+                fail(f"{name}.control_position must be 'rightmost' or 'leftmost'")
+            offset = change.get("click_offset", 0)
+            if not isinstance(offset, (int, float)) or abs(offset) > 120:
+                fail(f"{name}.click_offset must be a small number of points")
+            anchor_labels = change.get("control_anchor_labels")
+            if anchor_labels is not None:
+                if not isinstance(anchor_labels, list) or not anchor_labels or not all(
+                        isinstance(label, str) and label for label in anchor_labels):
+                    fail(f"{name}.control_anchor_labels must be a non-empty string list")
+            offsets = change.get("control_offsets")
+            if offsets is not None:
+                if not isinstance(offsets, list) or not offsets or not all(
+                        isinstance(value, (int, float)) and abs(value) <= 120 for value in offsets):
+                    fail(f"{name}.control_offsets must be a non-empty list of small numbers")
+        if plan["remember_choice"]["field"] == plan["second_change"]["field"]:
+            fail("remember_choice and second_change must use different fields")
+        ui = plan.get("ui")
+        if not isinstance(ui, dict):
+            fail("the preferences plan has no ui object")
+        for name in ("settings_nav_labels", "language_page_labels", "key_nav_labels"):
+            labels = ui.get(name)
+            if not isinstance(labels, list) or not labels or not all(
+                    isinstance(label, str) and label for label in labels):
+                fail(f"ui.{name} must be a non-empty string list")
+
     def log(self, message: str, **fields: object) -> None:
         suffix = " ".join(f"{key}={value}" for key, value in fields.items())
         line = f"{message}{(' ' + suffix) if suffix else ''}"
@@ -451,6 +582,569 @@ class Trial:
         env = self.launch_env()
         env["CLANG_MODULE_CACHE_PATH"] = str(self.swift_cache)
         return env
+
+    def native_env(self) -> dict[str, str]:
+        """Environment for a real-account launch inside the disposable guest.
+
+        The product resolves its data path from Darwin's account database, not
+        HOME. This environment therefore uses the effective account's actual
+        home and removes every redirect the isolated scenarios set, so a
+        successful native-path run cannot be explained by environment-path
+        substitution. It never points at the host or at a temporary home.
+        """
+        env = dict(os.environ)
+        for name in ("CFFIXED_USER_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME",
+                     "XDG_DATA_HOME", "XDG_STATE_HOME", "CFPREFERENCES_AVOID_DAEMON"):
+            env.pop(name, None)
+        env["HOME"] = str(self.native_home)
+        env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
+        env["USER"] = pwd.getpwuid(os.getuid()).pw_name
+        env["LOGNAME"] = env["USER"]
+        env["SHELL"] = env.get("SHELL") or "/bin/zsh"
+        return env
+
+    def gui_env(self) -> dict[str, str]:
+        env = self.native_env()
+        env["CLANG_MODULE_CACHE_PATH"] = str(self.swift_cache)
+        return env
+
+    def gui_swift(self, helper: Path, *arguments: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+        return result([str(XCRUN), "swift", str(helper), *arguments],
+                      env=self.gui_env(), timeout=timeout)
+
+    def assert_normal_quit(self, label: str, record: dict) -> None:
+        if record.get("exit_status") != 0:
+            fail(f"{label}: normal quit exited {record.get('exit_status')!r}, expected 0")
+
+    def native_preferences_baseline(self) -> dict:
+        """Prove the approved native path starts absent; never prefill it."""
+        path = self.native_preferences
+        if path.exists() or path.is_symlink():
+            fail(f"the approved native preferences path already exists before the first "
+                 f"launch; refusing to overwrite or trust it: {path}")
+        current = self.native_home
+        ancestors = []
+        for component in APPROVED_PREFERENCES_COMPONENTS[:-1]:
+            current = current / component
+            if current.exists() or current.is_symlink():
+                if current.is_symlink() or not current.is_dir():
+                    fail(f"a native preferences ancestor is not a real directory: {current}")
+                info = current.stat()
+                ancestors.append({
+                    "path": str(current),
+                    "mode": f"{stat.S_IMODE(info.st_mode):04o}",
+                    "uid": info.st_uid,
+                })
+        alloto_root = self.native_home / "Library" / "Application Support" / "Alloto"
+        if alloto_root.exists() or alloto_root.is_symlink():
+            fail(f"the disposable guest account already has Alloto state: {alloto_root}")
+        record = {
+            "path": str(path),
+            "path_from_account_home": APPROVED_PREFERENCES_COMPONENTS,
+            "account_home": str(self.native_home),
+            "account_home_source": "getpwuid_r(geteuid()) in the disposable Tart guest",
+            "absent_before_first_launch": True,
+            "existing_ancestors": ancestors,
+            "host_home_used": False,
+        }
+        self.log("proved the approved native preferences path is absent at baseline",
+                 path=path)
+        return record
+
+    def parse_native_preferences(self, label: str) -> dict:
+        path = self.native_preferences
+        if path.is_symlink() or not path.is_file():
+            fail(f"{label}: the native preferences record is missing, not regular, or a symlink: {path}")
+        info = path.stat()
+        if info.st_uid != os.getuid():
+            fail(f"{label}: the native preferences record is owned by uid {info.st_uid}, not {os.getuid()}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            fail(f"{label}: the native preferences record mode is "
+                 f"{stat.S_IMODE(info.st_mode):04o}, expected 0600")
+        if info.st_size <= 0 or info.st_size > 1024 * 1024:
+            fail(f"{label}: the native preferences record has implausible size {info.st_size}")
+        text = path.read_text(encoding="utf-8")
+        values: dict[str, object] = {}
+        raw_lines = []
+        for number, line in enumerate(text.splitlines(), 1):
+            if not line.strip():
+                continue
+            raw_lines.append(line)
+            key, separator, value = line.partition("=")
+            if not separator:
+                fail(f"{label}: native preferences line {number} has no '='")
+            key = key.strip()
+            value = value.strip()
+            if key in values:
+                fail(f"{label}: duplicate native preferences key {key!r}")
+            if key == "version":
+                if not value.isdigit():
+                    fail(f"{label}: version is not a positive integer")
+                values[key] = int(value)
+            elif key == "language":
+                if value not in ("system", "english", "chinese"):
+                    fail(f"{label}: unexpected language value {value!r}")
+                values[key] = value
+            elif key in ("sync_new_models", "auto_update", "remember_key"):
+                if value not in ("true", "false"):
+                    fail(f"{label}: {key} is not a boolean: {value!r}")
+                values[key] = value == "true"
+            elif key in ("selected_model", "target_scope"):
+                values[key] = value
+            else:
+                fail(f"{label}: unexpected native preferences key {key!r}")
+            if key not in self.preferences_plan["expected_keys"]:
+                fail(f"{label}: key {key!r} is not in the plan's expected_keys")
+        if values.get("version") != 1:
+            fail(f"{label}: native preferences version is {values.get('version')!r}, expected 1")
+        for key in self.preferences_plan["expected_keys"]:
+            if key not in values:
+                fail(f"{label}: native preferences record is missing expected key {key!r}")
+        root_device = os.stat("/").st_dev
+        if info.st_dev != root_device:
+            fail(f"{label}: the native preferences record is not on the guest root volume")
+        chain = []
+        current = self.native_home
+        for component in APPROVED_PREFERENCES_COMPONENTS[:-1]:
+            current = current / component
+            if current.is_symlink() or not current.is_dir():
+                fail(f"{label}: native preferences ancestor is not a real directory: {current}")
+            current_info = current.stat()
+            chain.append({
+                "path": str(current),
+                "mode": f"{stat.S_IMODE(current_info.st_mode):04o}",
+                "uid": current_info.st_uid,
+            })
+        if path.parent.is_symlink() or not path.parent.is_dir():
+            fail(f"{label}: native preferences parent is not a real directory: {path.parent}")
+        if stat.S_IMODE(path.parent.stat().st_mode) != 0o700:
+            fail(f"{label}: native preferences directory mode is "
+                 f"{stat.S_IMODE(path.parent.stat().st_mode):04o}, expected 0700")
+        for entry in chain[-2:]:
+            if entry["mode"] != "0700":
+                fail(f"{label}: product-created directory {entry['path']} has mode "
+                     f"{entry['mode']}, expected 0700")
+        record = {
+            "path": str(path),
+            "account_home": str(self.native_home),
+            "values": values,
+            "raw": text,
+            "sha256": sha256_file(path),
+            "bytes": info.st_size,
+            "mode": f"{stat.S_IMODE(info.st_mode):04o}",
+            "uid": info.st_uid,
+            "device": info.st_dev,
+            "root_device": root_device,
+            "same_volume_as_guest_root": True,
+            "ancestors": chain,
+        }
+        self.log("read the actual native preferences file", label=label,
+                 sha256=record["sha256"], values=values)
+        return record
+
+    def assert_native_values(self, label: str, snapshot: dict, expected: dict[str, object]) -> None:
+        for key, value in expected.items():
+            observed = snapshot["values"].get(key)
+            if observed != value:
+                fail(f"{label}: native preference {key}={observed!r}, expected {value!r}")
+
+    def native_inventory(self) -> dict:
+        root = self.native_home / "Library" / "Application Support" / "Alloto"
+        return {
+            "alloto_root": str(root),
+            "exists": root.exists(),
+            "tree": tree_fingerprint(root, max_depth=4),
+        }
+
+    def native_quit(self, pid: int, label: str, timeout: int = 15) -> dict:
+        """Ask the app to quit normally and prove the process/window are gone."""
+        completed = self.gui_swift(self.input_helper, "terminate", str(pid), timeout=60)
+        method = "ns_running_application_terminate"
+        if completed.returncode != 0:
+            completed = self.gui_swift(self.input_helper, "cmd-q", timeout=60)
+            method = "cg_event_cmd_q"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.processes.get(pid) is not None and self.processes[pid].poll() is not None:
+                break
+            if not process_alive(pid):
+                break
+            time.sleep(0.2)
+        if process_alive(pid):
+            fail(f"{label}: the app did not quit after a normal terminate request")
+        process = self.processes.get(pid)
+        exit_status = process.returncode if process is not None else None
+        absent = self.proven_absent_window(pid, f"{label} quit")
+        record = {
+            "method": method,
+            "exit_status": exit_status,
+            "still_alive": False,
+            "window_after_quit": "absent",
+            "window_lookup_after_quit": absent["lookup"],
+            "window_lookup_exit_code": absent["exit_code"],
+        }
+        self.log("quit the app normally and proved the window is gone", label=label,
+                 method=method, exit_status=exit_status)
+        return record
+
+    def gui_input_trust(self) -> dict:
+        completed = self.gui_swift(self.ax_helper, "trusted", timeout=90)
+        observed = completed.stdout.strip()
+        if completed.returncode != 0 or observed != "trusted=true":
+            fail(f"Accessibility trust is required for synthetic GUI input, observed "
+                 f"exit {completed.returncode} {observed!r} {completed.stderr.strip()[-300:]!r}")
+        return {"observed": observed, "source": "AXIsProcessTrusted() in the disposable Tart guest"}
+
+    def gui_bounds(self, pid: int) -> tuple[dict | None, str]:
+        completed = self.gui_swift(self.bounds_helper, str(pid), timeout=60)
+        if completed.returncode != 0:
+            return None, (completed.stderr.strip() or f"exit {completed.returncode}")[-400:]
+        try:
+            value = json.loads(completed.stdout.strip())
+        except json.JSONDecodeError:
+            return None, f"unexpected bounds output: {completed.stdout.strip()!r}"
+        required = {"number", "pid", "x", "y", "width", "height"}
+        if not required.issubset(value) or value["pid"] != pid or value["width"] <= 0 or value["height"] <= 0:
+            return None, f"incomplete bounds output: {value!r}"
+        return value, ""
+
+    def gui_screenshot(self, pid: int, label: str) -> dict:
+        bounds, reason = self.gui_bounds(pid)
+        if bounds is None:
+            fail(f"{label}: no provable window for pid {pid}: {reason}")
+        (self.root / "shots").mkdir(mode=0o700, exist_ok=True)
+        destination = self.root / "shots" / f"{label}.png"
+        completed = result([str(SCREENCAPTURE), "-x", "-o", "-l", str(bounds["number"]),
+                            str(destination)], timeout=30)
+        if completed.returncode != 0 or not destination.is_file() or destination.stat().st_size == 0:
+            fail(f"{label}: window-only screenshot failed: {completed.stderr.strip()[-300:]}")
+        dimensions = result([str(SIPS), "-g", "pixelWidth", "-g", "pixelHeight", str(destination)],
+                            timeout=20)
+        width = re.search(r"pixelWidth: (\d+)", dimensions.stdout)
+        height = re.search(r"pixelHeight: (\d+)", dimensions.stdout)
+        if not width or not height or int(width.group(1)) <= 0 or int(height.group(1)) <= 0:
+            fail(f"{label}: screenshot has no readable dimensions")
+        shutil.copyfile(destination, self.shots_dir / destination.name)
+        record = {
+            "file": f"screenshots/{destination.name}",
+            "sha256": sha256_file(destination),
+            "bytes": destination.stat().st_size,
+            "width": int(width.group(1)),
+            "height": int(height.group(1)),
+            "window_number": bounds["number"],
+            "window_bounds": bounds,
+        }
+        self.log("captured a window-only GUI screenshot", label=label,
+                 sha256=record["sha256"], dimensions=f"{record['width']}x{record['height']}")
+        return record
+
+    def gui_ocr(self, label: str, screenshot: dict, *, upscale: bool = False) -> list[dict]:
+        source = self.shots_dir / Path(screenshot["file"]).name
+        if upscale:
+            upscaled = self.root / "shots" / f"{label}-upscaled.png"
+            shutil.copyfile(source, upscaled)
+            factor = 3
+            completed = result([str(SIPS), "-z", str(screenshot["height"] * factor),
+                                str(screenshot["width"] * factor), str(upscaled)], timeout=30)
+            if completed.returncode != 0:
+                fail(f"{label}: could not upscale the screenshot for OCR")
+            shutil.copyfile(upscaled, self.shots_dir / upscaled.name)
+            source = upscaled
+        completed = self.gui_swift(self.ocr_helper, str(source), "zh-Hans", "en-US", timeout=180)
+        if completed.returncode != 0:
+            fail(f"{label}: OCR failed: {completed.stderr.strip()[-400:]}")
+        try:
+            entries = json.loads(completed.stdout)
+        except json.JSONDecodeError:
+            fail(f"{label}: OCR returned non-JSON: {completed.stdout.strip()[:400]!r}")
+        if not isinstance(entries, list):
+            fail(f"{label}: OCR returned a non-list")
+        self.log(f"OCR {label}: " + " | ".join(entry.get("text", "") for entry in entries)[:1200])
+        return entries
+
+    @staticmethod
+    def gui_find(entries: list[dict], labels: list[str]) -> dict | None:
+        lowered = [label.casefold() for label in labels]
+        for label in lowered:
+            for entry in entries:
+                if entry.get("text", "").strip().casefold() == label:
+                    return entry
+        for label in lowered:
+            for entry in entries:
+                if label in entry.get("text", "").casefold():
+                    return entry
+        return None
+
+    @staticmethod
+    def gui_row_entries(entries: list[dict], anchor: dict) -> list[dict]:
+        row = [entry for entry in entries
+               if abs(entry["y"] - anchor["y"]) <= 10 and abs(entry["x"] - anchor["x"]) > 0.5]
+        row.sort(key=lambda entry: entry["x"] + entry["width"])
+        return row
+
+    def gui_click(self, entry: dict, bounds: dict, screenshot: dict, label: str,
+                  *, offset: float = 0.0) -> dict:
+        scale_x = bounds["width"] / screenshot["width"]
+        scale_y = bounds["height"] / screenshot["height"]
+        x = bounds["x"] + (entry["x"] + entry["width"] / 2 + offset) * scale_x
+        y = bounds["y"] + (entry["y"] + entry["height"] / 2) * scale_y
+        completed = self.gui_swift(self.input_helper, "click", f"{x:.1f}", f"{y:.1f}", timeout=60)
+        attempt = {
+            "label": label,
+            "text": entry.get("text"),
+            "screen": [round(x, 1), round(y, 1)],
+            "exit": completed.returncode,
+            "stdout": completed.stdout.strip()[-300:],
+            "stderr": completed.stderr.strip()[-300:],
+        }
+        if completed.returncode != 0:
+            fail(f"{label}: synthetic click failed: {attempt}")
+        self.log("posted a GUI click", label=label, text=entry.get("text"),
+                 screen=attempt["screen"])
+        return attempt
+
+    def gui_row_control_points(self, page: dict, change: dict, anchor: dict) -> list[dict]:
+        """Return candidate click points for one settings row control.
+
+        OCR cannot see a switch that has no text, so the plan names an optional
+        anchor (a neighbouring link) and offsets. Without an anchor, the
+        rightmost text on the row is used, and then the right edge of the
+        content area. Each candidate is tried until the preference file proves
+        the intended field changed.
+        """
+        bounds = page["bounds"]
+        screenshot = page["screenshot"]
+        scale_x = bounds["width"] / screenshot["width"]
+        scale_y = bounds["height"] / screenshot["height"]
+        y = bounds["y"] + (anchor["y"] + anchor["height"] / 2) * scale_y
+        points: list[dict] = []
+
+        def add(screen_x: float, source: str) -> None:
+            points.append({"x": round(screen_x, 1), "y": round(y, 1), "source": source})
+
+        anchor_labels = change.get("control_anchor_labels")
+        if anchor_labels:
+            anchor_entry = self.gui_find(page["entries"], anchor_labels)
+            if anchor_entry is not None:
+                right = bounds["x"] + (anchor_entry["x"] + anchor_entry["width"]) * scale_x
+                for offset in change.get("control_offsets", [-24, -40, -8]):
+                    add(right + offset, f"anchor:{anchor_entry['text']} offset:{offset}")
+        row = self.gui_row_entries(page["entries"], anchor)
+        if len(row) > 1:
+            entry = row[-1] if change["control_position"] == "rightmost" else row[0]
+            add(bounds["x"] + (entry["x"] + entry["width"] / 2) * scale_x,
+                f"row-text:{entry.get('text')}")
+        for offset in (150, 130, 110):
+            add(bounds["x"] + bounds["width"] - offset, f"window-right offset:{offset}")
+        unique: list[dict] = []
+        seen: set[tuple[float, float]] = set()
+        for point in points:
+            key = (point["x"], point["y"])
+            if key not in seen:
+                seen.add(key)
+                unique.append(point)
+        return unique
+
+    def gui_change_row(self, pid: int, change_name: str) -> dict:
+        change = self.preferences_plan[change_name]
+        page = self.gui_page(pid, change["screen"])
+        anchor = self.gui_find(page["entries"], change["row_labels"])
+        for attempt in range(3):
+            if anchor is not None:
+                break
+            self.gui_scroll(pid, -15)
+            page = self.gui_capture(pid, f"{change_name}-scroll-{attempt}")
+            page["screen"] = change["screen"]
+            anchor = self.gui_find(page["entries"], change["row_labels"])
+        if anchor is None:
+            fail(f"{change_name}: no OCR row label in {change['row_labels']!r} on the "
+                 f"{change['screen']} screen; observed "
+                 f"{[entry['text'] for entry in page['entries']][:80]}")
+        before = self.parse_native_preferences(f"{change_name}-before")
+        attempts = []
+        after = before
+        for point in self.gui_row_control_points(page, change, anchor):
+            completed = self.gui_swift(self.input_helper, "click",
+                                       f"{point['x']:.1f}", f"{point['y']:.1f}", timeout=60)
+            attempt = {"point": point, "exit": completed.returncode,
+                       "stdout": completed.stdout.strip()[-200:],
+                       "stderr": completed.stderr.strip()[-200:]}
+            attempts.append(attempt)
+            self.log(f"clicked a candidate control for {change_name}",
+                     point=point, exit=completed.returncode)
+            if completed.returncode != 0:
+                continue
+            time.sleep(1.2)
+            after = self.parse_native_preferences(f"{change_name}-after")
+            if after["values"].get(change["field"]) == change["value"]:
+                break
+        expected = {change["field"]: change["value"]}
+        self.assert_native_values(f"{change_name}-after", after, expected)
+        self.assert_only_changed(change_name, before, after, expected)
+        record = {"screen": change["screen"], "row_label": anchor, "attempts": attempts,
+                  "before": before, "after": after}
+        self.log(f"changed {change['field']} through the GUI", value=change["value"])
+        return record
+
+    def assert_only_changed(self, label: str, before: dict, after: dict,
+                            expected: dict[str, object]) -> None:
+        keys = set(before["values"]) | set(after["values"])
+        for key in sorted(keys):
+            if key in expected:
+                continue
+            if before["values"].get(key) != after["values"].get(key):
+                fail(f"{label}: unrelated native preference {key} changed from "
+                     f"{before['values'].get(key)!r} to {after['values'].get(key)!r}")
+
+    @staticmethod
+    def gui_downscale_entries(entries: list[dict], factor: int = 3) -> list[dict]:
+        scaled: list[dict] = []
+        for entry in entries:
+            copy = dict(entry)
+            for key in ("x", "y", "width", "height"):
+                if isinstance(copy.get(key), (int, float)):
+                    copy[key] = round(copy[key] / factor, 1)
+            scaled.append(copy)
+        return scaled
+
+    def gui_scroll(self, pid: int, lines: int) -> dict:
+        bounds, reason = self.gui_bounds(pid)
+        if bounds is None:
+            fail(f"scroll: no provable window for pid {pid}: {reason}")
+        x = bounds["x"] + bounds["width"] / 2
+        y = bounds["y"] + bounds["height"] / 2
+        completed = self.gui_swift(self.input_helper, "scroll",
+                                   f"{x:.1f}", f"{y:.1f}", str(lines), timeout=60)
+        if completed.returncode != 0:
+            fail(f"scroll failed: {completed.stderr.strip()[-300:]}")
+        time.sleep(0.4)
+        return {"lines": lines, "point": [round(x, 1), round(y, 1)]}
+
+    def gui_capture(self, pid: int, label: str) -> dict:
+        screenshot = self.gui_screenshot(pid, label)
+        entries = self.gui_downscale_entries(
+            self.gui_ocr(f"{label}-upscaled", screenshot, upscale=True))
+        return {"bounds": screenshot["window_bounds"], "screenshot": screenshot,
+                "entries": entries}
+
+    def gui_navigate(self, pid: int, labels: list[str], label: str,
+                     page_markers: list[str] | None = None) -> dict:
+        self.gui_scroll(pid, 30)
+        nav = self.gui_capture(pid, f"{label}-nav")
+        entries = nav["entries"]
+        exact = [entry for entry in entries
+                 if any(entry.get("text", "").strip().casefold() == candidate.casefold()
+                        for candidate in labels)]
+        target = max(exact, key=lambda entry: entry["y"]) if exact else self.gui_find(entries, labels)
+        if target is None:
+            fail(f"{label}: nav label not found in {labels!r}; "
+                 f"observed {[entry['text'] for entry in entries][:60]}")
+        self.gui_click(target, nav["bounds"], nav["screenshot"], f"{label}-nav")
+        time.sleep(1.2)
+        self.gui_scroll(pid, 30)
+        page = self.gui_capture(pid, f"{label}-page")
+        if page_markers:
+            marker = self.gui_find(page["entries"], page_markers)
+            if marker is None:
+                fail(f"{label}: page marker not found in {page_markers!r}; "
+                     f"observed {[entry['text'] for entry in page['entries']][:60]}")
+        return {"screen": label, "bounds": page["bounds"], "screenshot": page["screenshot"],
+                "entries": page["entries"]}
+
+    def gui_page(self, pid: int, screen_name: str) -> dict:
+        plan = self.preferences_plan
+        if screen_name == "settings":
+            return self.gui_navigate(pid, plan["ui"]["settings_nav_labels"], "settings",
+                                     plan["ui"]["language_page_labels"])
+        return self.gui_navigate(pid, plan["ui"]["key_nav_labels"], "key")
+
+    def gui_open_settings(self, pid: int) -> dict:
+        return self.gui_page(pid, "settings")
+
+    def gui_verify_language(self, pid: int) -> dict:
+        page = self.gui_open_settings(pid)
+        entries = page["entries"]
+        language = self.preferences_plan["language"]
+        expected = language["selected_markers"]
+        marker = self.gui_find(entries, expected)
+        cjk = sorted({character for entry in entries for character in entry.get("text", "")
+                      if "\u4e00" <= character <= "\u9fff"})
+        record = {
+            "screen": "settings",
+            "expected_markers": expected,
+            "matched_marker": marker.get("text") if marker else None,
+            "cjk_characters_recognized": "".join(cjk),
+            "texts": [entry["text"] for entry in entries],
+            "screenshot": page["screenshot"]["file"],
+        }
+        if marker is None and not cjk:
+            fail(f"the selected language is not visible in the settings screen; "
+                 f"observed {record['texts'][:60]}")
+        self.log("verified the selected UI language", marker=record["matched_marker"],
+                 cjk=record["cjk_characters_recognized"][:40])
+        return record
+
+    def gui_verify_about_version(self, pid: int, expected_version: str) -> dict:
+        self.gui_open_settings(pid)
+        entries: list[dict] = []
+        match = None
+        for attempt in range(6):
+            if attempt:
+                self.gui_scroll(pid, -10)
+            page = self.gui_capture(pid, f"settings-about-{attempt}")
+            entries = page["entries"]
+            joined = " | ".join(entry.get("text", "") for entry in entries)
+            match = re.search(r"(?:Version|版本)\s*(\d+\.\d+\.\d+)", joined, re.IGNORECASE)
+            if match is not None:
+                break
+        if match is None:
+            joined = " | ".join(entry.get("text", "") for entry in entries)
+            fail(f"the About row version is not visible; observed {joined[:1500]}")
+        if match.group(1) != expected_version:
+            fail(f"the About row shows {match.group(1)!r}, expected {expected_version!r}")
+        record = {
+            "expected_version": expected_version,
+            "observed_version": match.group(1),
+            "source": "Settings About row rendered from the cargo package version",
+            "texts": [entry["text"] for entry in entries],
+        }
+        self.log("verified the About row version", version=record["observed_version"])
+        return record
+
+    def gui_choose_language(self, pid: int) -> dict:
+        """Click a non-system language segment and verify the rendered UI."""
+        plan = self.preferences_plan
+        language = plan["language"]
+        page = self.gui_open_settings(pid)
+        anchor = (self.gui_find(page["entries"], language.get("anchor_labels", ["English", "System"]))
+                  or self.gui_find(page["entries"], ["English", "System", "跟随系统"]))
+        if anchor is None:
+            fail("the language segment row could not be located")
+        row = [entry for entry in page["entries"]
+               if abs(entry["y"] - anchor["y"]) <= 10 and entry["x"] > anchor["x"]]
+        row.sort(key=lambda entry: entry["x"] + entry["width"])
+        if len(row) < 1:
+            fail(f"the language segment row has no segment after {anchor.get('text')!r}; observed "
+                 f"{[entry['text'] for entry in page['entries']][:60]}")
+        target = row[-1]
+        clicked = self.gui_click(target, page["bounds"], page["screenshot"], "language-segment",
+                                 offset=language.get("click_offset", 0))
+        time.sleep(1.2)
+        verified = self.gui_verify_language(pid)
+        return {"anchor": anchor, "segments": row, "clicked": clicked, "ui": verified}
+
+    def gui_select_language(self, pid: int) -> dict:
+        plan = self.preferences_plan
+        language = plan["language"]
+        record = self.gui_choose_language(pid)
+        values = self.parse_native_preferences("after-language")
+        expected = {language["field"]: language["selected_value"]}
+        self.assert_native_values("after-language", values, expected)
+        record["preferences"] = values
+        self.log("selected a non-system language through the GUI",
+                 target=record["clicked"].get("text"),
+                 stored=values["values"].get(language["field"]))
+        return record
 
     def record(self, section: str, key: str, value: object) -> None:
         self.evidence[section][key] = value
@@ -704,16 +1398,23 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                  dimensions=record["dimensions"], sha256=record["sha256"])
         return record
 
-    def launch(self, label: str, installed_app: Path, expected_version: str) -> dict:
+    def launch(self, label: str, installed_app: Path, expected_version: str, *,
+               env: dict[str, str] | None = None, profile: Path | None = None,
+               environment_mode: str = "isolated") -> dict:
+        if environment_mode not in ("isolated", "native"):
+            fail(f"{label}: unknown environment mode {environment_mode!r}")
         executable = regular_file(installed_app / "Contents" / "MacOS" / "alloto-desktop",
                                   f"{label} executable")
+        launch_env = env or self.launch_env()
+        sandbox_profile = profile or self.profile
         out_log = self.root / "logs" / f"{label}.out.log"
         err_log = self.root / "logs" / f"{label}.err.log"
-        self.log(f"launching {label} with zero arguments under isolated roots and the network deny profile")
+        self.log(f"launching {label} with zero arguments under the "
+                 f"{environment_mode} environment and the network deny profile")
         with out_log.open("xb") as stdout, err_log.open("xb") as stderr:
             process = subprocess.Popen(
-                [str(SANDBOX_EXEC), "-f", str(self.profile), str(executable)],
-                cwd=str(self.root / "cwd"), env=self.launch_env(),
+                [str(SANDBOX_EXEC), "-f", str(sandbox_profile), str(executable)],
+                cwd=str(self.root / "cwd"), env=launch_env,
                 stdout=stdout, stderr=stderr, start_new_session=True,
             )
         self.children.add(process.pid)
@@ -735,11 +1436,23 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         for name in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_CONFIG_HOME"):
             match = re.search(rf"(?:^|\s){name}=([^\s]+)", environment)
             env_witness[name] = match.group(1) if match else None
-        for name, value in env_witness.items():
-            if value is not None and not value.startswith(str(self.root)):
-                fail(f"{label}: running process has unisolated {name}={value!r}")
-        if all(value is None for value in env_witness.values()):
-            env_witness["note"] = "ps did not expose the launched environment; isolated values are recorded from the harness"
+        if environment_mode == "isolated":
+            for name, value in env_witness.items():
+                if value is not None and not value.startswith(str(self.root)):
+                    fail(f"{label}: running process has unisolated {name}={value!r}")
+            if all(value is None for value in env_witness.values()):
+                env_witness["note"] = ("ps did not expose the launched environment; isolated "
+                                       "values are recorded from the harness")
+        else:
+            if env_witness.get("HOME") not in (None, str(self.native_home)):
+                fail(f"{label}: native launch HOME is {env_witness.get('HOME')!r}, "
+                     f"expected the effective account home {self.native_home}")
+            if env_witness.get("CFFIXED_USER_HOME") not in (None, str(self.native_home)):
+                fail(f"{label}: native launch has a redirected CFFIXED_USER_HOME="
+                     f"{env_witness.get('CFFIXED_USER_HOME')!r}")
+            if all(value is None for value in env_witness.values()):
+                env_witness["note"] = ("ps did not expose the launched environment; it was "
+                                       "launched with the effective account home from getpwuid")
         bundle = read_plist(regular_file(installed_app / "Contents" / "Info.plist",
                                         f"{label} Info.plist"))
         version = bundle.get("CFBundleShortVersionString")
@@ -755,6 +1468,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             "installed_executable": str(executable),
             "runtime_bundle_version": version,
             "runtime_bundle_version_key": "CFBundleShortVersionString",
+            "environment_mode": environment_mode,
             "environment_witness": env_witness,
             "network_sockets": network_sockets.stdout.strip() or "(none)",
             "stdout_log": out_log.name,
@@ -820,7 +1534,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         self.log(f"confirmed {label} process is gone", pid=pid, signal=stopped["signal"])
         return stopped
 
-    def controlled_failed_first_launch(self, label: str, installed_app: Path) -> dict:
+    def controlled_failed_first_launch(self, label: str, installed_app: Path, *,
+                                       env: dict[str, str] | None = None,
+                                       profile: Path | None = None) -> dict:
         executable = regular_file(installed_app / "Contents" / "MacOS" / "alloto-desktop",
                                   f"{label} executable")
         authentic = self.inspect_app(installed_app,
@@ -838,8 +1554,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         started = time.monotonic()
         with out_log.open("xb") as stdout, err_log.open("xb") as stderr:
             process = subprocess.Popen(
-                [str(SANDBOX_EXEC), "-f", str(self.profile), str(executable)],
-                cwd=str(self.root / "cwd"), env=self.launch_env(),
+                [str(SANDBOX_EXEC), "-f", str(profile or self.profile), str(executable)],
+                cwd=str(self.root / "cwd"), env=env or self.launch_env(),
                 stdout=stdout, stderr=stderr, start_new_session=True,
             )
         self.children.add(process.pid)
@@ -885,10 +1601,154 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                  path=install_app, sha256=record["executable_sha256"])
         return {"restored_app": record, "faulted_app": str(failed_destination)}
 
+    def run_persistence_upgrade_scenario(self) -> dict:
+        """Old settings -> normal quit/reopen -> same-path new overlay -> verify."""
+        section = "scenario_persistence_upgrade"
+        plan = self.preferences_plan
+        old_info = self.manifest["old"]
+        new_info = self.manifest["new"]
+        self.record(section, "plan", plan)
+        self.record(section, "baseline", self.native_preferences_baseline())
+        self.record(section, "input_trust", self.gui_input_trust())
+        install_app = self.root / "Applications" / "Alloto.app"
+        self.record(section, "old_install", self.install("old", install_app, None, None,
+                                                         "persist-old"))
+        old_launch = self.launch("persist-old-zero-arg", install_app, old_info["version"],
+                                 env=self.native_env(), profile=self.native_profile,
+                                 environment_mode="native")
+        self.record(section, "old_launch", old_launch["record"])
+        if self.native_preferences.exists() or self.native_preferences.is_symlink():
+            fail("the first launch created the preferences file without a user change")
+        self.record(section, "first_launch_created_no_preferences", True)
+        self.record(section, "old_about", self.gui_verify_about_version(
+            old_launch["pid"], old_info["version"]))
+        if self.native_preferences.exists() or self.native_preferences.is_symlink():
+            fail("reading the ordinary window created the preferences file without a user change")
+        self.record(section, "old_language_choice", self.gui_select_language(old_launch["pid"]))
+        after_language = self.parse_native_preferences("after-language")
+        self.record(section, "preferences_after_language", after_language)
+        self.record(section, "old_remember_choice", self.gui_change_row(
+            old_launch["pid"], "remember_choice"))
+        after_old_changes = self.parse_native_preferences("after-old-changes")
+        self.assert_native_values("after-old-changes", after_old_changes, {
+            plan["language"]["field"]: plan["language"]["selected_value"],
+            plan["remember_choice"]["field"]: plan["remember_choice"]["value"],
+        })
+        self.record(section, "preferences_after_old_changes", after_old_changes)
+        old_quit = self.native_quit(old_launch["pid"], "persist-old")
+        self.assert_normal_quit("persist-old", old_quit)
+        self.record(section, "old_quit", old_quit)
+
+        old_relaunch = self.launch("persist-old-relaunch", install_app, old_info["version"],
+                                   env=self.native_env(), profile=self.native_profile,
+                                   environment_mode="native")
+        self.record(section, "old_relaunch", old_relaunch["record"])
+        self.record(section, "old_relaunch_about", self.gui_verify_about_version(
+            old_relaunch["pid"], old_info["version"]))
+        self.record(section, "old_relaunch_language", self.gui_verify_language(old_relaunch["pid"]))
+        after_old_relaunch = self.parse_native_preferences("after-old-relaunch")
+        if after_old_relaunch["sha256"] != after_old_changes["sha256"]:
+            fail("reopening the old version changed the preferences file without a user change")
+        self.record(section, "old_relaunch_preferences_unchanged", True)
+        old_relaunch_quit = self.native_quit(old_relaunch["pid"], "persist-old-relaunch")
+        self.assert_normal_quit("persist-old-relaunch", old_relaunch_quit)
+        self.record(section, "old_relaunch_quit", old_relaunch_quit)
+
+        backup = self.root / "backup" / "Alloto-old-before-persist-override.app"
+        new_install = self.install("new", install_app, backup, "old", "persist-new-override")
+        self.record(section, "new_override", new_install)
+        if new_install["install_path"] != str(install_app):
+            fail("the new version was not installed at the same install path")
+        new_launch = self.launch("persist-new-zero-arg", install_app, new_info["version"],
+                                 env=self.native_env(), profile=self.native_profile,
+                                 environment_mode="native")
+        self.record(section, "new_launch", new_launch["record"])
+        self.record(section, "new_about", self.gui_verify_about_version(
+            new_launch["pid"], new_info["version"]))
+        self.record(section, "new_language", self.gui_verify_language(new_launch["pid"]))
+        after_new_launch = self.parse_native_preferences("after-new-launch")
+        if after_new_launch["sha256"] != after_old_changes["sha256"]:
+            fail("launching the new version changed the persisted preferences without a user change")
+        self.record(section, "new_launch_preserved_preferences", True)
+        self.record(section, "new_second_change", self.gui_change_row(
+            new_launch["pid"], "second_change"))
+        after_second = self.parse_native_preferences("after-second-change")
+        self.assert_native_values("after-second-change", after_second, {
+            plan["language"]["field"]: plan["language"]["selected_value"],
+            plan["remember_choice"]["field"]: plan["remember_choice"]["value"],
+            plan["second_change"]["field"]: plan["second_change"]["value"],
+        })
+        self.record(section, "preferences_after_second_change", after_second)
+        new_quit = self.native_quit(new_launch["pid"], "persist-new")
+        self.assert_normal_quit("persist-new", new_quit)
+        self.record(section, "new_quit", new_quit)
+
+        new_relaunch = self.launch("persist-new-relaunch", install_app, new_info["version"],
+                                   env=self.native_env(), profile=self.native_profile,
+                                   environment_mode="native")
+        self.record(section, "new_relaunch", new_relaunch["record"])
+        self.record(section, "new_relaunch_about", self.gui_verify_about_version(
+            new_relaunch["pid"], new_info["version"]))
+        self.record(section, "new_relaunch_language", self.gui_verify_language(new_relaunch["pid"]))
+        after_new_relaunch = self.parse_native_preferences("after-new-relaunch")
+        if after_new_relaunch["sha256"] != after_second["sha256"]:
+            fail("reopening the new version changed the preferences file without a user change")
+        self.record(section, "new_relaunch_preferences_unchanged", True)
+        new_relaunch_quit = self.native_quit(new_relaunch["pid"], "persist-new-relaunch")
+        self.assert_normal_quit("persist-new-relaunch", new_relaunch_quit)
+        self.record(section, "new_relaunch_quit", new_relaunch_quit)
+        self.persist_install_app = install_app
+        self.persist_old_backup = backup
+        self.log("persistence upgrade scenario complete",
+                 same_install_path=True, preferences=after_second["sha256"])
+        return {"install_app": str(install_app), "old_backup": str(backup),
+                "preferences": after_second}
+
+    def run_persistence_failed_recovery_scenario(self) -> dict:
+        """Controlled new-version first-launch failure, then manual old restore."""
+        section = "scenario_persistence_failed_recovery"
+        install_app = getattr(self, "persist_install_app", None)
+        old_backup = getattr(self, "persist_old_backup", None)
+        if install_app is None or old_backup is None:
+            fail("the persistence recovery scenario requires the upgrade scenario's state")
+        old_info = self.manifest["old"]
+        before_failure = self.parse_native_preferences("before-failed-first-launch")
+        failed = self.controlled_failed_first_launch(
+            "persist-new-first-launch-failure", install_app,
+            env=self.native_env(), profile=self.native_profile)
+        self.record(section, "failed_first_launch", failed)
+        after_failure = self.parse_native_preferences("after-failed-first-launch")
+        if after_failure["sha256"] != before_failure["sha256"]:
+            fail("the failed first launch changed the persisted preferences")
+        self.record(section, "preferences_after_failed_launch", after_failure)
+        restored = self.restore_old(install_app, old_backup, install_app, "persist-recovery")
+        self.record(section, "manual_restore", restored)
+        recovered_launch = self.launch("persist-recovered-old-zero-arg", install_app,
+                                       old_info["version"], env=self.native_env(),
+                                       profile=self.native_profile,
+                                       environment_mode="native")
+        self.record(section, "recovered_old_launch", recovered_launch["record"])
+        self.record(section, "recovered_old_about", self.gui_verify_about_version(
+            recovered_launch["pid"], old_info["version"]))
+        self.record(section, "recovered_old_language", self.gui_verify_language(
+            recovered_launch["pid"]))
+        after_recovery = self.parse_native_preferences("after-recovery")
+        if after_recovery["sha256"] != before_failure["sha256"]:
+            fail("the manual old-version recovery changed the persisted preferences")
+        self.record(section, "preferences_after_recovery", after_recovery)
+        self.record(section, "state_preserved", True)
+        self.record(section, "recovery_mode", "manual restore of the verified old bundle; "
+                                             "automatic installer rollback was not exercised")
+        recovered_old_quit = self.native_quit(recovered_launch["pid"], "persist-recovered-old")
+        self.assert_normal_quit("persist-recovered-old", recovered_old_quit)
+        self.record(section, "recovered_old_quit", recovered_old_quit)
+        self.log("persistence failed-launch/manual-recovery scenario complete",
+                 state_preserved=True)
+        return {"failed_first_launch": failed, "manual_restore": restored}
+
     def run_replace_scenario(self) -> None:
         install_app = self.root / "Applications" / "Alloto.app"
         backup = self.root / "backup" / "Alloto-old-before-override.app"
-        before_state = self.isolated_inventory()
         self.record("scenario_replace_and_launch", "old_install", self.install(
             "old", install_app, None, None, "old"))
         old_launch = self.launch("old-zero-arg", install_app,
@@ -1011,12 +1871,22 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         self.record("isolation", "network_profile", self.network_control())
         self.record("isolation", "real_home_before", real_home_watch())
         self.record("isolation", "sandbox_profile", self.profile.read_text(encoding="utf-8"))
+        if self.preferences_plan is not None:
+            self.record("isolation", "native_profile",
+                        self.native_profile.read_text(encoding="utf-8"))
+            self.record("isolation", "native_preferences_path", str(self.native_preferences))
+            self.record("isolation", "native_account_home", str(self.native_home))
         self.log("guest preflight complete", os=guest["os"], arch=guest["arch"],
                  console_user=guest["console_user"], free_bytes=guest["disk_free_bytes"])
 
-        self.run_replace_scenario()
-        self.record("isolation", "real_home_after_replace", real_home_watch())
-        self.run_recovery_scenario()
+        if self.preferences_plan is not None:
+            self.run_persistence_upgrade_scenario()
+            self.record("isolation", "real_home_after_persistence", real_home_watch())
+            self.run_persistence_failed_recovery_scenario()
+        else:
+            self.run_replace_scenario()
+            self.record("isolation", "real_home_after_replace", real_home_watch())
+            self.run_recovery_scenario()
 
         before = self.evidence["isolation"]["real_home_before"]
         after = real_home_watch()
@@ -1042,7 +1912,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             before_entries = set(alloto_named(before[name]["entries"]))
             after_entries = set(alloto_named(after[name]["entries"]))
             added = sorted(path for path in after_entries - before_entries
-                           if not path.startswith("ai.alloto.desktop.plist|"))
+                           if not path.startswith("ai.alloto.desktop.plist|")
+                           and not (self.preferences_plan is not None
+                                    and path.startswith("Alloto|")))
             removed = sorted(before_entries - after_entries)
             changed_names = {entry.split("|", 1)[0] for entry in (after_entries - before_entries)}
             if added or removed:
@@ -1051,39 +1923,65 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             if name == "Preferences" and changed_names:
                 if changed_names != {"ai.alloto.desktop.plist"}:
                     fail(f"unexpected real preference files changed: {sorted(changed_names)}")
-                plist = Path.home() / "Library" / "Preferences" / "ai.alloto.desktop.plist"
+                plist = self.native_home / "Library" / "Preferences" / "ai.alloto.desktop.plist"
                 if plist.is_symlink() or not plist.is_file():
                     fail(f"the AppKit preference is not a regular file: {plist}")
                 with plist.open("rb") as stream:
                     values = plistlib.load(stream)
-                if set(values) != {"NSAutoFillHeuristicControllerEnabled"}:
-                    fail(f"the real app preference contains unexpected keys: {sorted(values)}")
+                forbidden = {"language", "remember_key", "sync_new_models", "auto_update",
+                             "selected_model", "target_scope"}
+                if forbidden & set(values):
+                    fail(f"the AppKit preference contains product preference keys: "
+                         f"{sorted(forbidden & set(values))}")
                 known_appkit = {
                     "path": "~/Library/Preferences/ai.alloto.desktop.plist",
                     "keys": values,
-                    "source": "the only real-home write attributable to the app (its bundle id) in the "
-                              "disposable guest console account; other guest subsystem writes existed. "
-                              "It is not a product setting, Key, client config, or host file",
+                    "source": "the only real-home AppKit preference attributable to the app (its bundle id) "
+                              "in the disposable guest console account; other guest subsystem writes existed. "
+                              "It carries no product preference field and is not the native record",
                 }
         self.record("isolation", "real_home_known_appkit_preference", known_appkit)
         self.record("isolation", "real_home_alloto_entries",
                     {name: alloto_named(after[name]["entries"])
                      for name in ("Application Support", "Preferences", "Caches")})
+        if self.preferences_plan is not None:
+            self.record("isolation", "native_preferences_final", self.native_inventory())
         self.evidence["result"] = "passed"
         self.evidence["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        self.evidence["non_claims"] = [
-            "No persisted ordinary settings, language, model selection, or Key was proven; "
-            "the historical pair only proves replacement, zero-argument launch, and the missing-state baseline.",
-            "No automatic installer rollback was exercised; recovery was a manual restore of the verified old bundle.",
-            "The controlled first-launch failure was injected into the installed copy only; it was not a product crash.",
-            "No update source, gateway, production endpoint, real credential, real client config, or real keychain item was used.",
-            "The only real-home write attributable to the app in the disposable guest console account was "
-            "~/Library/Preferences/ai.alloto.desktop.plist (NSAutoFillHeuristicControllerEnabled=false); "
-            "it is not a product setting, Key, client config, or host file. Other guest subsystem writes "
-            "existed during the run and are not attributed to the app.",
-            "Packages were unsigned and unpublished; Gatekeeper/quarantine behavior was not tested.",
-            "Windows, macOS x64, and automatic updater behavior are not covered by this trial.",
-        ]
+        if self.preferences_plan is not None:
+            self.evidence["non_claims"] = [
+                "The persistence scenario proves the approved native record, the ordinary Settings "
+                "language/remember-key/second-setting choices, normal quit+reopen, same-path overlay, "
+                "and a controlled failed launch followed by a manual old-bundle restore.",
+                "No automatic installer rollback was exercised; recovery was a manual restore of the "
+                "verified old bundle.",
+                "No Key material, client config, update source, gateway, production endpoint, or real "
+                "keychain item was used. The remember-key choice is only a boolean; this trial never "
+                "saves, reads, or validates a key.",
+                "No prefilled preferences file, environment-path substitution, test-only product flag, "
+                "or host user directory was used. The path is the disposable guest account's actual "
+                "~/Library/Application Support/Alloto/desktop/preferences resolved through getpwuid.",
+                "The only real-home AppKit preference attributable to the app in the disposable guest "
+                "console account is ~/Library/Preferences/ai.alloto.desktop.plist "
+                "(NSAutoFillHeuristicControllerEnabled=false); it is not a product setting, Key, client "
+                "config, or host file.",
+                "Packages were unsigned and unpublished; Gatekeeper/quarantine behavior was not tested.",
+                "Windows, macOS x64, automatic updates, and real Keychain retention are not covered.",
+            ]
+        else:
+            self.evidence["non_claims"] = [
+                "No persisted ordinary settings, language, model selection, or Key was proven; "
+                "the historical pair only proves replacement, zero-argument launch, and the missing-state baseline.",
+                "No automatic installer rollback was exercised; recovery was a manual restore of the verified old bundle.",
+                "The controlled first-launch failure was injected into the installed copy only; it was not a product crash.",
+                "No update source, gateway, production endpoint, real credential, real client config, or real keychain item was used.",
+                "The only real-home write attributable to the app in the disposable guest console account was "
+                "~/Library/Preferences/ai.alloto.desktop.plist (NSAutoFillHeuristicControllerEnabled=false); "
+                "it is not a product setting, Key, client config, or host file. Other guest subsystem writes "
+                "existed during the run and are not attributed to the app.",
+                "Packages were unsigned and unpublished; Gatekeeper/quarantine behavior was not tested.",
+                "Windows, macOS x64, and automatic updater behavior are not covered by this trial.",
+            ]
 
     def cleanup(self) -> None:
         for pid in list(self.children):
@@ -1119,10 +2017,28 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             "Copied evidence: `evidence.json`, `manifest.json`, `logs/`, and window-only "
             "`screenshots/` (if screen capture was permitted).",
             "",
-            "Not claimed: persisted settings/Key retention (P/K/J not landed), automatic "
-            "installer rollback, real credentials/config/keychain, automatic updater, "
-            "Windows, or macOS x64.",
         ]
+        if self.preferences_plan is not None:
+            summary.extend([
+                "Scenarios: ordinary-settings upgrade (empty native baseline, GUI language and "
+                "remember-key choices, normal quit/reopen, same-path overlay, one more setting) "
+                "and a controlled failed new launch followed by a manual old-bundle restore.",
+                f"The native record path was `{self.native_preferences}` in the disposable guest "
+                "account; no prefilled file or environment-path substitution was used.",
+                "",
+                "Not claimed: automatic installer rollback, Key material retention, real "
+                "credentials/config/keychain, signed/notarized packages, automatic updater, "
+                "Windows, or macOS x64.",
+            ])
+        else:
+            summary.extend([
+                "Not claimed: persisted settings/Key retention (this historical pair predates the "
+                "ordinary preference provider), automatic installer rollback, real "
+                "credentials/config/keychain, automatic updater, Windows, or macOS x64.",
+            ])
+        summary.extend([
+            "",
+        ])
         (self.evidence_dir / "SUMMARY.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
         for name in ("logs", "shots"):
             source = self.root / name

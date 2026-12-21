@@ -7,9 +7,21 @@ it, replaces the same path with the new DMG, launches the new version, then
 repeats with a controlled new-version first-launch failure and a manual restore
 of the verified old bundle.
 
+When both packages are approved persistence builds and the manifest carries a
+preferences plan, the trial instead runs the ordinary-settings scenario: it
+starts from an absent native preferences file, selects a different language and
+the remember-key choice through the actual GUI, quits normally, reopens, overlays
+the new version at the same path, verifies the native record and UI, changes one
+more setting, and finally injects a controlled new-version launch failure before
+restoring the verified old bundle. The historical missing-state pair in the
+original matrix is kept as a separate mode.
+
 This is **not** a release, updater, or automatic-rollback harness. It never
 touches `/Applications`, a real client config, a real credential, or a real
-keychain item, and it never contacts a production update source or gateway.
+keychain item, and it never contacts a production update source or gateway. In
+the persistence mode it uses only the disposable guest account's actual
+`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
+Darwin's account database (not `HOME`), and it never prepopulates that file.
 
 ## Inputs and version derivation
 
@@ -32,6 +44,16 @@ The old commit is the fixed V baseline whose ordinary window has no preference
 provider. The new commit is the dispatch base and includes #51's regular
 installed zero-argument startup. Both are ancestors of `origin/main`.
 
+For the persistence mode, pass two different merged commits that both contain
+the ordinary preference provider and a `--preferences-plan` describing the
+approved file path, fields, and OCR labels (`preferences-plan.json` in this
+directory is the plan for the known `System / English / 中文` and
+`Remember API key on this device` controls). `build_pair.py` copies that plan
+into `manifest.json` and records its SHA-256; the guest refuses a plan that
+names any path other than the approved account-home path. An unmerged branch is
+not a valid final input: the build already refuses commits that are not
+ancestors of `origin/main`.
+
 ## Build
 
 The disposable Tart guest image observed during this trial has no Rust
@@ -43,7 +65,10 @@ python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
   --output "$EVIDENCE/build-output" \
   --work "$DISPOSABLE_TMP/overlay-build" \
   --cargo-packager-bin /path/to/cargo-packager-0.11.8/bin/cargo-packager \
-  [--create-dmg /path/to/create-dmg]
+  [--create-dmg /path/to/create-dmg] \
+  [--old-commit <merged-old> --old-version <x.y.z>] \
+  [--new-commit <merged-new> --new-version <x.y.z>] \
+  [--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json]
 ```
 
 `cargo-packager` must be exactly `0.11.8`; the existing packaging guard checks
@@ -83,7 +108,37 @@ run to the transferred source. It writes only below a new
 `~/ci-work/alloto-overlay-trial-*` root and copies evidence to
 `TART_CI_ARTIFACTS_DIR` before the disposable VM is removed.
 
+## GUI observation and input in the disposable guest
+
+The guest has Accessibility trust for the Tart runner (`AXIsProcessTrusted()`
+returns true), but GPUI's application content is not exposed in the AX tree;
+only the window, close/minimize buttons, title, and menu bar are. AppleScript
+System Events automation is not usable: the first call raises an unattended
+Automation TCC prompt for `tart-guest-agent` ("wants access to control System
+Events") and waits forever. The trial therefore does not use System Events and
+does not grant or edit TCC.
+
+The proven method is:
+
+- window-only screenshots with `screencapture -x -o -l<windowNumber>` (screen
+  recording is already permitted in the disposable guest);
+- Vision OCR through `macos-ocr-text.swift`, with a 3x upscale for the Chinese
+  UI and for small labels;
+- synthetic clicks through `macos-input.swift` (CGEvents posted from the trusted
+  helper) at OCR-derived points;
+- normal quit through `NSRunningApplication.terminate` (observed exit status 0)
+  and a positive window-absent lookup afterwards.
+
+`gui_probe.py` is the isolated method probe. It installs the historical old
+app, opens Settings, changes the language to Chinese, OCRs the Chinese page,
+and quits normally. `gui-smoke-*` evidence in the report directory shows the
+same helpers exercising the historical app; it is a diagnostic, not product
+acceptance. The persistent settings scenario uses these helpers only when the
+manifest carries the preferences plan.
+
 ## What the trial proves
+
+### Historical missing-state pair (no preferences plan)
 
 1. SHA-256 verification of the DMG, mounted executable, and installed executable
    against the manifest, with the recorded bundle short version and native arm64
@@ -107,29 +162,57 @@ run to the transferred source. It writes only below a new
    old bundle to the same path yields a working old version with the same
    baseline state.
 
+### Ordinary-settings persistence pair (preferences plan present)
+
+7. The approved native path is absent before the first launch and remains
+   absent after the first launch and after reading the ordinary window. Its
+   parent is created only by the first real user change, on the guest APFS root,
+   with the actual account home from `getpwuid`; no test-only flag or
+   environment redirect is used.
+8. A plain screenshot+OCR+CGEvent flow selects a non-system language and then
+   the remember-key choice through the real GUI. The actual
+   `~/Library/Application Support/Alloto/desktop/preferences` file is parsed and
+   checked (version, language, remember_key, the two switches, model/scope
+   fields, mode 0600, owner, directory chain).
+9. The old version is quit normally (exit 0), reopened, and still shows the
+   selected language; the file is byte-identical. The new DMG replaces the same
+   installed path, runs with the new PID/version/About-row version, keeps the
+   same language and file, and a second GUI change updates only the intended
+   field while every other field is preserved across another normal reopen.
+10. A controlled exit-23 failure of the newly installed copy leaves the native
+    file byte-identical; restoring the verified old bundle to the same path
+    yields a working old version that still reads the same language and values.
+
 ## Explicit non-claims
 
-- No persisted ordinary settings, language, model choice, or Key retention.
-  Those need P/K/J before they can be accepted.
+- Historical missing-state pair: no persisted ordinary settings, language,
+  model choice, or Key retention. The persistence pair is the only mode that
+  claims the language, remember-key boolean, and the two ordinary switches; it
+  still does not save, read, or validate any Key material.
 - No automatic installer rollback; recovery here is a manual restore of the
-  verified old bundle.
-- The failed first launch is a controlled stub injection, not a product crash.
+  verified old bundle. The failed first launch is a controlled stub injection,
+  not a product crash.
 - No updater, signature, notarization, Gatekeeper/quarantine, Windows, or
   macOS x64 coverage.
-- The only real-home write attributable to the app in the disposable guest
-  console account is AppKit/cfprefsd's
+- The only real-home write attributable to the app in the historical disposable
+  guest console account is AppKit/cfprefsd's
   `~/Library/Preferences/ai.alloto.desktop.plist`
   (`NSAutoFillHeuristicControllerEnabled=false`). It is not a product setting,
-  Key, client config, or host file. Other guest subsystem writes existed during
-  the run (for example AddressBook and CloudKit WALs, `keychain-2.db-wal`,
+  Key, client config, or host file. In the persistence mode the product's
+  approved native preferences file and its `Alloto/desktop` directory are also
+  expected, and are recorded separately. Other guest subsystem writes existed
+  during the run (for example AddressBook and CloudKit WALs, `keychain-2.db-wal`,
   SharedFileList, and assorted `com.apple.*` preferences); none is attributed to
-  the product, and no Alloto-named real-home entry other than that plist
-  appeared. The host and the user's own data are never touched; the guest
+  the product. The host and the user's own data are never touched; the guest
   system writes above are confined to the disposable guest account.
 
 ## Evidence
 
 The guest writes `evidence.json`, `SUMMARY.md`, `manifest.json`, `logs/`, and
 window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
-Keep the build manifest next to it so DMG checksums, commit IDs, and installed
-witnesses can be re-checked independently.
+Persistence runs also record `*-upscaled.png` OCR inputs, the parsed native file
+and directory chain, and the selected-language/about-version screenshots. Keep
+the build manifest next to it so DMG checksums, commit IDs, and installed
+witnesses can be re-checked independently. The separate `gui-probe.py` method
+probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
+root.
