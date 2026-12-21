@@ -258,6 +258,61 @@ class CliTests(unittest.TestCase):
                              "--run-attempt", ATTEMPT, "--output", str(output))
 
 
+class ArchitectureNormalizationTests(unittest.TestCase):
+    def test_each_native_name_maps_to_one_macho_and_artifact_name(self) -> None:
+        self.assertEqual(
+            build_pair.hosted_architecture("arm64"),
+            {"native": "arm64", "macho": "arm64", "artifact": "aarch64"},
+        )
+        self.assertEqual(
+            build_pair.hosted_architecture("x86_64"),
+            {"native": "x86_64", "macho": "x86_64", "artifact": "x64"},
+        )
+        self.assertEqual(build_pair.hosted_architecture("aarch64")["native"], "arm64")
+
+    def test_an_unknown_host_architecture_is_refused(self) -> None:
+        for machine in ("powerpc", "i386", ""):
+            with self.subTest(machine=machine):
+                with self.assertRaises(SystemExit):
+                    build_pair.hosted_architecture(machine)
+
+    def test_the_artifact_suffix_must_be_a_known_native_name(self) -> None:
+        self.assertEqual(
+            build_pair.artifact_suffix("Alloto_0.1.1_aarch64.dmg", "0.1.1", ".dmg"),
+            "aarch64",
+        )
+        self.assertEqual(
+            build_pair.artifact_suffix("Alloto_0.1.1_x64.app.tar.gz", "0.1.1",
+                                       ".app.tar.gz"),
+            "x64",
+        )
+        for name, version, ending in (
+            ("Alloto_0.1.1_universal.dmg", "0.1.1", ".dmg"),
+            ("Alloto_0.1.1_aarch64.dmg", "0.1.1", ".app.tar.gz"),
+            ("Other_0.1.1_x64.dmg", "0.1.1", ".dmg"),
+            ("Alloto_0.1.1_x64.dmg", "0.1.0", ".dmg"),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(SystemExit):
+                    build_pair.artifact_suffix(name, version, ending)
+
+    def test_exactly_one_matching_artifact_is_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            out = Path(root)
+            (out / "Alloto_0.1.1_x64.dmg").write_bytes(b"dmg")
+            self.assertEqual(
+                build_pair.single_artifact(
+                    list(out.glob("Alloto_0.1.1_*.dmg")), "DMG"
+                ).name,
+                "Alloto_0.1.1_x64.dmg",
+            )
+            (out / "Alloto_0.1.1_aarch64.dmg").write_bytes(b"dmg")
+            with self.assertRaises(SystemExit):
+                build_pair.single_artifact(
+                    list(out.glob("Alloto_0.1.1_*.dmg")), "DMG"
+                )
+
+
 class RetainArchiveTests(unittest.TestCase):
     def test_the_packagers_actual_archive_is_copied_and_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as root:
@@ -299,6 +354,27 @@ class RetainArchiveTests(unittest.TestCase):
             (output / NEW_ARCHIVE).write_bytes(b"stale")
             with self.assertRaises(SystemExit):
                 build_pair.retain_updater_archive(out, "0.1.1", output, "e" * 64)
+
+    def test_the_retained_archive_must_match_the_native_artifact_suffix(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            out = directory / "out"
+            out.mkdir()
+            output = directory / "output"
+            output.mkdir()
+            x64 = "Alloto_0.1.1_x64.app.tar.gz"
+            (out / x64).write_bytes(b"payload")
+            record = build_pair.retain_updater_archive(
+                out, "0.1.1", output, "e" * 64, artifact_arch="x64"
+            )
+            self.assertEqual(record["archive"], x64)
+            self.assertEqual(record["archive_arch"], "x64")
+            (out / x64).unlink()
+            (out / NEW_ARCHIVE).write_bytes(b"payload")
+            with self.assertRaises(SystemExit):
+                build_pair.retain_updater_archive(
+                    out, "0.1.1", output, "e" * 64, artifact_arch="x64"
+                )
 
     def test_the_retain_flag_is_opt_in_and_defaults_off(self) -> None:
         self.assertFalse(build_pair.parse_args(["--output", "out"]).retain_archive)

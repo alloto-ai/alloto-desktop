@@ -297,20 +297,34 @@ witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
 root.
 
-## Hosted ARM64 signed-archive row (manual)
+## Hosted ARM64 / x86_64 signed-archive row (manual)
 
 `desktop-hosted-arm64-acceptance.yml` is the disposable GitHub-hosted
-`macos-15` companion for the signed-archive lane only. It builds the old pinned
-commit (`0a8c74b`) plus the pinned packager's actual new `.app.tar.gz`
-(`build_pair.py --retain-archive`) with the pinned `cargo-packager` `0.11.8`,
-turns that manifest into the archive-trial input facts with
-`archive_input.py --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`,
-and runs `scripts/release/upgrade/macos_hosted_archive_trial.py` unchanged. Its
-success (apply) and failure (exact exit-23 then old restore) lanes stay
-separate; the summary claims no Key or Settings retention and no live or
-production update. It also states that staging is the #90 signed-loopback
-path with in-process transient test signing only, so it is not a production
-key and not the Key test endpoint or a Key loopback.
+`macos-15` (ARM64) and `macos-15-intel` (x86_64) companion for the
+signed-archive lane only. Each matrix leg builds the old pinned commit
+(`0a8c74b`) plus the pinned packager's actual new `.app.tar.gz`
+(`build_pair.py --retain-archive`) natively for that runner with the pinned
+`cargo-packager` `0.11.8`; `build_pair.py` normalizes the runner, Mach-O slice
+and artifact suffix (`arm64`/`aarch64`, `x86_64`/`x64`) and refuses a bundle
+whose single native slice does not match. `archive_input.py` turns that manifest
+into the archive-trial input facts with `archive_input.py --run-id
+"$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`, and the workflow runs
+`scripts/release/upgrade/macos_hosted_archive_trial.py`. Its success (apply) and
+failure (exact exit-23 then old restore) lanes stay separate.
+
+The same job also runs the no-click retention witness: each native phase
+requires the account's `Library/Application Support/Alloto` tree to be absent,
+seeds the pinned Chinese v1 preferences there (0700 product directories, 0600
+record), launches the real installed app under an English locale, captures the
+proven PID's window and reads it with the system Vision OCR helper, then checks
+the exact file SHA-256 again after the process stops. A missing screenshot or
+OCR result is reported as not proven; an English window is a contradiction and
+fails. Only the seeded tree is removed again; no click, key input,
+Accessibility prompt, TCC change, or Settings automation is used. The summary
+claims no Settings edit or Key retention and no live or production update. It
+also states that staging is the #90 signed-loopback path with in-process
+transient test signing only, so it is not a production key and not the Key test
+endpoint or a Key loopback.
 
 The workflow is dispatched from `main` with only `reviewed_sha`; it has no
 `lane` choice and no Settings job. The former hosted Settings clicking row

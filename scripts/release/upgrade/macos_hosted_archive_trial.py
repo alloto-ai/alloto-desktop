@@ -49,6 +49,7 @@ RECEIPT_SOURCE = "signed-loopback-archive-facts"
 RECEIPT_SCHEMA = "alloto-macos-signed-trial/v1"
 RECEIPT_FILE = "signed-archive-facts-trial.json"
 LANES = (("success", "apply"), ("failure", "fail"))
+OCR_VERDICTS = ("proven", "unproven")
 CARGO_TEST = (
     "proxy_tests::signing_trial::"
     "signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer"
@@ -84,6 +85,10 @@ def load_hosted(path: Path = HOSTED_PATH):
 HOSTED = load_hosted()
 DriverError = HOSTED.DriverError
 fail = HOSTED.fail
+RETENTION_MODE = HOSTED.RETENTION_MODE
+RETENTION_ROLES = dict(HOSTED.ROLES)
+RETENTION_VALUES = HOSTED.RETENTION_VALUES
+PREFERENCES_SUFFIX = HOSTED.PREFERENCES_COMPONENTS
 
 
 def _mapping(value, label: str) -> dict:
@@ -482,6 +487,7 @@ def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
         "--staged-size", str(size),
         "--workspace", str(workspace),
         "--expected-version", version,
+        "--retention-seed",
     ]
     if executable_sha256 is not None:
         command.extend(["--expected-executable-sha256", executable_sha256])
@@ -562,6 +568,142 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
     return result
 
 
+def _require_retention(result: dict, *, phase: str, facts: dict) -> dict:
+    """Require the no-click seeded-preferences witness for this native phase."""
+    retention = _mapping(result.get("retention"), f"the native {phase} retention")
+    role = RETENTION_ROLES[phase]
+    expected_version = facts["old"]["version"] if phase in ("bootstrap", "fail") \
+        else facts["new"]["version"]
+    checks = {
+        "schema": 1,
+        "mode": RETENTION_MODE,
+        "enabled": True,
+        "phase": phase,
+        "role": role,
+        "root_absent_before": True,
+    }
+    for key, value in checks.items():
+        if retention.get(key) != value:
+            fail(
+                f"the native {phase} retention {key} must be {value!r}, "
+                f"got {retention.get(key)!r}"
+            )
+    if retention.get("status") not in OCR_VERDICTS:
+        fail(
+            f"the native {phase} retention status must be one of {OCR_VERDICTS}, "
+            f"got {retention.get('status')!r}"
+        )
+    home = _text(retention, "account_home", f"the native {phase} retention")
+    if not Path(home).is_absolute():
+        fail(f"the native {phase} retention account home is not absolute: {home!r}")
+    volume = _mapping(retention.get("volume"), f"the native {phase} retention volume")
+    if volume.get("filesystem") != "apfs" or not isinstance(
+        volume.get("apfs_container"), str
+    ):
+        fail(f"the native {phase} retention did not prove the account APFS volume")
+
+    seed = _mapping(retention.get("seed"), f"the native {phase} retention seed")
+    path = _text(seed, "path", f"the native {phase} retention seed")
+    if Path(path) != Path(home).joinpath(*PREFERENCES_SUFFIX):
+        fail(f"the native {phase} retention seed is not the approved account path: {path!r}")
+    _digest(seed, "sha256", f"the native {phase} retention seed")
+    if seed.get("file_mode") != "0600":
+        fail(f"the native {phase} retention seed mode is not 0600")
+    if isinstance(seed.get("uid"), bool) or not isinstance(seed.get("uid"), int):
+        fail(f"the native {phase} retention seed has no numeric owner")
+    if seed.get("values") != RETENTION_VALUES:
+        fail(f"the native {phase} retention seed values are not the pinned v1 record")
+    if not isinstance(seed.get("bytes"), int) or seed["bytes"] <= 0:
+        fail(f"the native {phase} retention seed has no byte count")
+
+    locale = _mapping(retention.get("locale"), f"the native {phase} retention locale")
+    if (
+        locale.get("LANG") != "en_US.UTF-8"
+        or locale.get("LC_ALL") != "en_US.UTF-8"
+        or locale.get("LC_MESSAGES") is not None
+        or locale.get("system_language") != "english"
+        or locale.get("selected_language") != "chinese"
+    ):
+        fail(f"the native {phase} retention locale is not English with a Chinese selection")
+
+    window = _mapping(retention.get("window"), f"the native {phase} retention window")
+    if (
+        window.get("role") != role
+        or window.get("phase") != phase
+        or window.get("version") != expected_version
+    ):
+        fail(f"the native {phase} retention window does not match this phase")
+    pid_proof = _mapping(result.get("pid_proof"), f"the native {phase} pid proof")
+    if window.get("pid") != pid_proof.get("pid"):
+        fail(f"the native {phase} retention window is not the proven PID")
+    if window.get("environment_mode") != "native":
+        fail(f"the native {phase} retention launch is not the native-account mode")
+    environment = _mapping(
+        window.get("environment_witness"),
+        f"the native {phase} retention environment witness",
+    )
+    if environment.get("HOME") not in (None, home):
+        fail(f"the native {phase} retention HOME is not the account home: "
+             f"{environment.get('HOME')!r}")
+    if environment.get("CFFIXED_USER_HOME") not in (None, home):
+        fail(f"the native {phase} retention redirected CFFIXED_USER_HOME: "
+             f"{environment.get('CFFIXED_USER_HOME')!r}")
+    ocr = _mapping(window.get("ocr"), f"the native {phase} retention OCR")
+    verdict = ocr.get("verdict")
+    if verdict not in OCR_VERDICTS:
+        fail(f"the native {phase} retention OCR verdict is {verdict!r}")
+    if verdict == "proven":
+        if not ocr.get("chinese") or ocr.get("english"):
+            fail(f"the native {phase} retention OCR is not a pure Chinese witness")
+    screenshot = _mapping(window.get("screenshot"), f"the native {phase} retention screenshot")
+    if verdict == "proven":
+        if screenshot.get("ok") is not True:
+            fail(f"the native {phase} retention claims OCR without a screenshot")
+        _digest(screenshot, "sha256", f"the native {phase} retention screenshot")
+        if not isinstance(screenshot.get("dimensions"), str):
+            fail(f"the native {phase} retention screenshot has no dimensions")
+
+    file_record = _mapping(retention.get("file"), f"the native {phase} retention file")
+    digest = _digest(file_record, "sha256", f"the native {phase} retention file")
+    if (
+        file_record.get("unchanged") is not True
+        or digest != seed["sha256"]
+        or file_record.get("mode") != "0600"
+    ):
+        fail(f"the native {phase} retention file is not byte-identical to the seed")
+    cleanup = _mapping(retention.get("cleanup"), f"the native {phase} retention cleanup")
+    if cleanup.get("paths_absent_after") is not True:
+        fail(f"the native {phase} retention seed was not removed from the account home")
+
+    return {
+        "role": role,
+        "status": retention["status"],
+        "version": window["version"],
+        "pid": window["pid"],
+        "state": "seeded-chinese-v1",
+        "seed_sha256": seed["sha256"],
+        "seed_bytes": seed["bytes"],
+        "seed_path": path,
+        "account_home": home,
+        "environment_mode": window["environment_mode"],
+        "home_env": environment.get("HOME"),
+        "file_sha256": digest,
+        "file_unchanged": True,
+        "screenshot": {
+            "sha256": screenshot.get("sha256") if screenshot.get("ok") is True else None,
+            "dimensions": screenshot.get("dimensions") if screenshot.get("ok") is True else None,
+        },
+        "ocr": {
+            "verdict": verdict,
+            "reason": ocr.get("reason"),
+            "chinese": ocr.get("chinese") or [],
+            "english": ocr.get("english") or [],
+            "observed": len(ocr.get("observed") or []),
+        },
+        "cleanup_absent": True,
+    }
+
+
 def _compact_native(result: dict, phase: str) -> dict:
     record = {
         "phase": result["phase"],
@@ -624,6 +766,7 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
         version=old["version"], executable=None, facts=facts,
     )
+    bootstrap_retention = _require_retention(bootstrap, phase="bootstrap", facts=facts)
     staged = run_native_phase(
         phase=phase, workspace=lane, artifact_kind="archive",
         path=Path(receipt["archive"]), sha256=receipt["sha256"],
@@ -636,11 +779,59 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         size=receipt["size"], version=new["version"],
         executable=new["archive"]["executable_sha256"], facts=facts,
     )
+    staged_retention = _require_retention(staged, phase=phase, facts=facts)
+    bootstrap_record = _compact_native(bootstrap, "bootstrap")
+    staged_record = _compact_native(staged, phase)
+    bootstrap_record["retention"] = bootstrap_retention
+    staged_record["retention"] = staged_retention
     return {
         "workspace": str(lane),
         "staging": receipt,
-        "bootstrap": _compact_native(bootstrap, "bootstrap"),
-        phase: _compact_native(staged, phase),
+        "bootstrap": bootstrap_record,
+        phase: staged_record,
+        "retention": {
+            bootstrap_retention["role"]: bootstrap_retention,
+            staged_retention["role"]: staged_retention,
+        },
+    }
+
+
+def aggregate_retention(lanes: dict) -> dict:
+    """Combine the four independent per-phase retention witnesses.
+
+    Each lane starts from an absent ``Alloto`` root and seeds its own identical
+    v1 record, so both lanes must report the same seed digest, and every phase
+    must leave the file byte-identical and remove only its own tree.
+    """
+    windows: dict[str, dict] = {}
+    for lane_name, phase in LANES:
+        records = _mapping(lanes[lane_name].get("retention"),
+                           f"the {lane_name} lane retention")
+        for record in records.values():
+            key = f"{lane_name}_{record['role'].replace('-', '_')}"
+            if key in windows:
+                fail(f"the {lane_name} lane duplicated the retention role {key}")
+            windows[key] = record
+    if set(windows) != {
+        "success_old_bootstrap", "success_new_apply",
+        "failure_old_bootstrap", "failure_restored_old",
+    }:
+        fail(f"the retention witnesses are incomplete: {sorted(windows)}")
+    seeds = {record["seed_sha256"] for record in windows.values()}
+    files = {record["file_sha256"] for record in windows.values()}
+    if len(seeds) != 1:
+        fail("the independently seeded lanes did not use the same v1 record")
+    if len(files) != 1 or files != seeds:
+        fail("a seeded preferences file was not byte-identical across the phases")
+    proven = all(record["ocr"]["verdict"] == "proven" for record in windows.values())
+    return {
+        "schema": 1,
+        "mode": RETENTION_MODE,
+        "status": "proven" if proven else "unproven",
+        "seed_sha256": next(iter(seeds)),
+        "seed_equal_across_phases": True,
+        "file_sha_unchanged": True,
+        "windows": windows,
     }
 
 
@@ -684,6 +875,7 @@ def main(argv: list[str] | None = None) -> int:
             lanes[name] = run_lane(
                 name, phase, run_root, facts, old_source, archive_source, environ
             )
+        retention = aggregate_retention(lanes)
         result = {
             "schema": SCHEMA,
             "kind": KIND,
@@ -702,6 +894,7 @@ def main(argv: list[str] | None = None) -> int:
             "input": facts,
             "run_root": str(run_root),
             "lanes": lanes,
+            "retention": retention,
             "native_evidence": {
                 "success": {
                     "installed_version": lanes["success"]["apply"]["verified_version"],

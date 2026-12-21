@@ -79,7 +79,22 @@ class SignedArchiveLaneTests(unittest.TestCase):
                           "--scratch-parent", "--skip", "--no-verify"):
             self.assertNotIn(forbidden, self.job)
 
-    def test_the_summary_reports_both_lanes_without_retention_or_prod_claims(self) -> None:
+    def test_the_matrix_covers_arm64_and_intel_with_one_no_click_job(self) -> None:
+        self.assertIn("strategy:", self.job)
+        self.assertIn("fail-fast: false", self.job)
+        self.assertIn("runner: macos-15", self.job)
+        self.assertIn("runner: macos-15-intel", self.job)
+        self.assertIn("arch: arm64", self.job)
+        self.assertIn("arch: x86_64", self.job)
+        self.assertIn("runner_arch: ARM64", self.job)
+        self.assertIn("runner_arch: X64", self.job)
+        self.assertIn("runs-on: ${{ matrix.runner }}", self.job)
+        self.assertIn('EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}', self.job)
+        self.assertEqual(self.text.count("\n  signed_archive:\n"), 1)
+        self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
+        self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
+
+    def test_the_summary_reports_both_lanes_and_the_seeded_retention_rows(self) -> None:
         tail = self.job.split(
             "Record the separate signed apply and failure outcomes and non-claims", 1
         )[1]
@@ -88,17 +103,24 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn("exit-23", tail)
         self.assertIn("signed-loopback", tail)
         self.assertIn("transient test signing", tail)
-        self.assertIn("no Settings or Key retention claim", tail)
+        self.assertIn("Retained settings lane", tail)
+        self.assertIn("success_old_bootstrap", tail)
+        self.assertIn("failure_restored_old", tail)
+        self.assertIn("no Settings-edit", tail)
+        self.assertIn("Key retention claim", tail)
+        self.assertIn("missing screenshot or OCR", tail)
         self.assertIn("Not a live or production update", tail)
         self.assertIn("reported separately and is not native evidence", tail)
         self.assertIn("Not attempted", tail)
         self.assertIn("not attempted", tail)
         self.assertIn("not proven", tail)
+        self.assertIn("ARCH: ${{ matrix.arch }}", tail)
 
     def test_the_contract_step_runs_these_offline_tests(self) -> None:
         self.assertIn("-p 'test_hosted_arm64_signed_archive.py'", self.job)
         self.assertIn("scripts/release/upgrade/tests", self.job)
         self.assertIn("test_macos_hosted_archive_trial.py", self.job)
+        self.assertIn("test_macos_hosted_signed_trial.py", self.job)
         self.assertIn("test_hosted_archive_input.py", self.job)
         self.assertNotIn("test_hosted_arm64_acceptance.py", self.job)
 
@@ -116,7 +138,9 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertNotRegex(
             self.text, r"(?m)^  (pull_request|pull_request_target|push|schedule):")
         self.assertIn("permissions:\n  contents: read", self.text)
-        self.assertIn("runs-on: macos-15", self.text)
+        self.assertIn("runner: macos-15", self.text)
+        self.assertIn("runner: macos-15-intel", self.text)
+        self.assertIn("runs-on: ${{ matrix.runner }}", self.text)
         self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
         self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
         for forbidden in ("secrets.", "environment:", "actions/upload",
@@ -151,6 +175,19 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         return completed.stdout
 
     def ready(self) -> dict:
+        window = {
+            "status": "proven",
+            "version": "0.1.0",
+            "pid": 101,
+            "file_unchanged": True,
+            "cleanup_absent": True,
+            "ocr": {
+                "verdict": "proven",
+                "chinese": ["连接你的 Alloto 账号", "继续"],
+                "english": [],
+                "reason": None,
+            },
+        }
         return {
             "status": "ready",
             "signed_evidence": True,
@@ -166,6 +203,18 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                                            "window_after_failure": "absent"},
                 }},
             },
+            "retention": {
+                "status": "proven",
+                "seed_sha256": "f" * 64,
+                "seed_equal_across_phases": True,
+                "file_sha_unchanged": True,
+                "windows": {
+                    "success_old_bootstrap": dict(window),
+                    "success_new_apply": dict(window, version="0.1.1", pid=102),
+                    "failure_old_bootstrap": dict(window, pid=201),
+                    "failure_restored_old": dict(window, pid=202),
+                },
+            },
         }
 
     def assert_lane_rows(self, summary: str, *, apply: bool, failure: bool) -> None:
@@ -179,8 +228,48 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("Failure lane", summary)
         self.assertIn("status=restored attempted=0.1.1 restored=0.1.0", summary)
         self.assertIn("exit=23 window_after_failure=absent", summary)
-        self.assertIn("no Settings or Key retention claim", summary)
+        self.assertIn("Retained settings lane", summary)
+        self.assertIn("seed=" + "f" * 64, summary)
+        self.assertIn("success_old_bootstrap: status=proven", summary)
+        self.assertIn("success_new_apply: status=proven", summary)
+        self.assertIn("failure_restored_old: status=proven", summary)
+        self.assertIn("ocr=proven", summary)
+        self.assertIn("no Settings-edit", summary)
         self.assertIn("Not a live or production update", summary)
+
+    def test_an_unproven_ocr_phase_is_reported_without_a_lane_pass(self) -> None:
+        report = self.ready()
+        report["retention"]["status"] = "unproven"
+        record = report["retention"]["windows"]["failure_restored_old"]
+        record["status"] = "unproven"
+        record["ocr"] = {"verdict": "unproven",
+                         "reason": "window screenshot unavailable",
+                         "chinese": [], "english": []}
+        summary = self.render(report)
+        self.assertIn("failure_restored_old: status=unproven", summary)
+        self.assertIn("reason=window screenshot unavailable", summary)
+        self.assertIn("status='unproven'", summary)
+
+    def test_missing_or_inconsistent_retention_records_are_not_proven(self) -> None:
+        mutations = (
+            lambda report: report.pop("retention"),
+            lambda report: report["retention"].pop("windows"),
+            lambda report: report["retention"]["windows"].pop("success_new_apply"),
+            lambda report: report["retention"].update(seed_equal_across_phases=False),
+            lambda report: report["retention"].update(file_sha_unchanged=False),
+            lambda report: report["retention"]["windows"]["success_old_bootstrap"].update(
+                cleanup_absent=False),
+            lambda report: report["retention"]["windows"]["success_old_bootstrap"].update(
+                pid="not-a-pid"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                report = self.ready()
+                mutate(report)
+                summary = self.render(report)
+                self.assertIn("Retained settings lane", summary)
+                self.assertIn("not proven", summary)
+                self.assertIn("no Settings-edit", summary)
 
     def test_a_failed_trial_claims_no_lane_result(self) -> None:
         failed = {"status": "failed", "error": "the hosted archive input is missing",
@@ -189,7 +278,7 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("Not proven", summary)
         self.assert_lane_rows(summary, apply=False, failure=False)
         self.assertIn("not proven", summary)
-        self.assertIn("no Settings or Key retention claim", summary)
+        self.assertIn("no Settings-edit", summary)
 
     def test_a_ready_document_from_a_failed_step_still_claims_no_lane(self) -> None:
         summary = self.render(self.ready(), trial="failure")
@@ -212,7 +301,7 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                 self.assertIn("Not attempted", summary)
                 self.assertNotIn("Not proven", summary)
                 self.assert_lane_rows(summary, apply=False, failure=False)
-                self.assertEqual(summary.count("not attempted"), 2)
+                self.assertEqual(summary.count("not attempted"), 3)
 
     def test_a_skipped_trial_step_marks_lanes_not_attempted(self) -> None:
         summary = self.render(None, trial="skipped")

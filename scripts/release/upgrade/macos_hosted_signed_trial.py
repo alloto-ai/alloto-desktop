@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test-only GitHub-hosted macOS ARM64 driver for a staged install/restore.
+"""Test-only GitHub-hosted macOS driver for a staged install/restore.
 
 This is the host-only sibling of ``macos_signed_trial.py``. It reuses that
 driver's verified staging, same-volume atomic bundle exchange, PID/window/version
@@ -9,23 +9,39 @@ Only the positive host contract differs:
 * the historical driver proves a disposable Tart guest (``TART_CI=1``,
   ``kern.hv_vmm_present``, a ``VirtualMac*`` model, and the Tart runner's shared
   input volume);
-* this driver proves a GitHub-hosted macOS ARM64 runner instead. It requires
-  every hosted marker to agree (``GITHUB_ACTIONS=true``,
-  ``RUNNER_ENVIRONMENT=github-hosted``, ``RUNNER_OS=macOS``,
-  ``RUNNER_ARCH=ARM64``, this repository's ``GITHUB_REPOSITORY``, a numeric run
-  id/attempt, and a job name) and refuses an environment that also carries the
-  Tart marker. ``--workspace`` must be a strict descendant of ``RUNNER_TEMP``
-  and outside ``GITHUB_WORKSPACE``, so both lanes write only to disposable
-  runner scratch on the local APFS container of ``/``.
+* this driver proves a GitHub-hosted macOS runner instead. It requires every
+  hosted marker to agree (``GITHUB_ACTIONS=true``,
+  ``RUNNER_ENVIRONMENT=github-hosted``, ``RUNNER_OS=macOS``, this repository's
+  ``GITHUB_REPOSITORY``, a numeric run id/attempt, and a job name) and refuses an
+  environment that also carries the Tart marker. ``RUNNER_ARCH`` is ``ARM64`` on
+  ``macos-15`` and ``X64`` on ``macos-15-intel``; both normalize to one native
+  Mach-O slice (``arm64`` or ``x86_64``) and to the artifact suffix
+  (``aarch64`` or ``x64``). A marker without the matching native machine is
+  refused. ``--workspace`` must be a strict descendant of ``RUNNER_TEMP`` and
+  outside ``GITHUB_WORKSPACE``, so both lanes write only to disposable runner
+  scratch on the local APFS container of ``/``.
 
-The reused checks still run: native arm64, a GUI session, adequate free space,
-and the workspace sharing the root APFS container. Two independent workspaces
-are required:
+The reused checks still run: the native GUI session, adequate free space, and
+the workspace sharing the root APFS container. Two independent workspaces are
+required:
 
 * success lane: ``bootstrap(old DMG)`` then ``apply(new .app.tar.gz)``;
 * failure lane: ``bootstrap(old DMG)`` then ``fail(new .app.tar.gz)`` in a
   second workspace, with the exact exit-23 first-launch fault, positively
   absent window, restored old bundle, and a proven relaunch of the old version.
+
+With ``--retention-seed`` each phase additionally proves the ordinary
+no-click settings path on the *actual* GitHub-hosted account home (Darwin's
+account database, never ``HOME``): the approved ``Alloto`` root must be absent,
+one independent v1 record is seeded at
+``~/Library/Application Support/Alloto/desktop/preferences`` with the pinned
+Chinese values, the real launched window is captured and read with the system
+Vision OCR helper, and the exact file SHA-256 is checked again after the
+process stops. The seed is removed again at the end of the phase, and only that
+owned tree is removed. A missing screenshot or OCR result is reported as
+``unproven``, never as a pass; an English window is a contradiction and fails.
+There is still no click, key input, Accessibility prompt, TCC change, or
+Settings automation of any kind.
 
 It does not run on a Tart guest, a local Mac, or a self-hosted runner, and it
 introduces no production key, environment, update source, install path, release,
@@ -36,11 +52,15 @@ is not established.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import platform
+import pwd
 import re
 import shutil
+import stat
+import subprocess
 import sys
 import traceback
 import types
@@ -50,12 +70,65 @@ KIND = "alloto-macos-hosted-signed-trial"
 REPOSITORY = "alloto-ai/alloto-desktop"
 HOSTED_ENVIRONMENT = "github-hosted"
 HOSTED_OS = "macOS"
-HOSTED_ARCH = "ARM64"
 TART_MARKER = "TART_CI"
 BASE_DRIVER_PATH = Path(__file__).resolve().with_name("macos_signed_trial.py")
 RUN_ID = re.compile(r"[1-9]\d{0,19}")
 JOB_NAME = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 OS_VERSION = re.compile(r"(\d+)(?:\.\d+)*")
+# Runner name -> one native Mach-O slice -> cargo-packager artifact suffix.
+# Only these two native slices are packaged by this trial.
+HOSTED_ARCHITECTURES = {
+    "ARM64": {"native": "arm64", "macho": "arm64", "artifact": "aarch64"},
+    "X64": {"native": "x86_64", "macho": "x86_64", "artifact": "x64"},
+}
+NATIVE_ARCHITECTURES = {
+    entry["native"]: entry for entry in HOSTED_ARCHITECTURES.values()
+}
+# The approved production location, relative to the effective account home.
+PREFERENCES_COMPONENTS = (
+    "Library", "Application Support", "Alloto", "desktop", "preferences",
+)
+PREFERENCES_FILE = "preferences"
+PREFERENCES_LOCK = ".preferences.lock"
+RETENTION_MODE = "seeded-native-preferences-no-click"
+RETENTION_SCHEMA = 1
+# Exactly the canonical v1 record this build writes: Chinese, both switches
+# false, no explicit model, native scope. It never contains a key or catalog.
+RETENTION_SEED = (
+    "version = 1\n"
+    "language = chinese\n"
+    "sync_new_models = false\n"
+    "auto_update = false\n"
+    "remember_key = false\n"
+    "selected_model =\n"
+    "target_scope = native\n"
+).encode("utf-8")
+RETENTION_VALUES = {
+    "version": 1,
+    "language": "chinese",
+    "sync_new_models": False,
+    "auto_update": False,
+    "remember_key": False,
+    "selected_model": "",
+    "target_scope": "native",
+}
+SEED_KEYS = tuple(RETENTION_VALUES)
+# The ordinary first screen at both the old (#72) and the reviewed new build.
+# Exact whole-entry OCR text only; Chinese and English labels are disjoint.
+CHINESE_TITLE = "连接你的 Alloto 账号"
+ENGLISH_TITLE = "Connect your Alloto account"
+CHINESE_MARKERS = (CHINESE_TITLE, "继续", "获取密钥", "连接", "客户端")
+ENGLISH_MARKERS = (
+    ENGLISH_TITLE, "Continue", "Get API key", "Connect", "Clients",
+)
+ROLES = {"bootstrap": "old-bootstrap", "apply": "new-apply", "fail": "restored-old"}
+OCR_HELPER = (
+    Path(__file__).resolve().parents[2]
+    / "upgrade-tests" / "macos-overlay" / "macos-ocr-text.swift"
+)
+OCR_LANGUAGES = ("zh-Hans", "en-US")
+OCR_UPSCALE = 3
+OBSERVED_LIMIT = 200
 
 
 def load_base_driver(path: Path = BASE_DRIVER_PATH):
@@ -128,7 +201,13 @@ def hosted_marker_proof(environ) -> dict:
     _exact_marker(environ, "GITHUB_ACTIONS", "true")
     _exact_marker(environ, "RUNNER_ENVIRONMENT", HOSTED_ENVIRONMENT)
     _exact_marker(environ, "RUNNER_OS", HOSTED_OS)
-    _exact_marker(environ, "RUNNER_ARCH", HOSTED_ARCH)
+    runner_arch = _marker(environ, "RUNNER_ARCH")
+    mapping = HOSTED_ARCHITECTURES.get(runner_arch)
+    if mapping is None:
+        fail(
+            f"RUNNER_ARCH must be one of {sorted(HOSTED_ARCHITECTURES)}, "
+            f"got {runner_arch!r}"
+        )
     _exact_marker(environ, "GITHUB_REPOSITORY", REPOSITORY)
     run_id = _marker(environ, "GITHUB_RUN_ID")
     if RUN_ID.fullmatch(run_id) is None:
@@ -151,10 +230,14 @@ def hosted_marker_proof(environ) -> dict:
         "runner_name": environ.get("RUNNER_NAME") or None,
         "runner_environment": HOSTED_ENVIRONMENT,
         "runner_os": HOSTED_OS,
-        "runner_arch": HOSTED_ARCH,
+        "runner_arch": runner_arch,
+        "native_arch": mapping["native"],
+        "macho_arch": mapping["macho"],
+        "artifact_arch": mapping["artifact"],
         "proof": (
             f"GITHUB_ACTIONS=true + RUNNER_ENVIRONMENT={HOSTED_ENVIRONMENT} + "
-            f"RUNNER_OS={HOSTED_OS} + RUNNER_ARCH={HOSTED_ARCH} + "
+            f"RUNNER_OS={HOSTED_OS} + RUNNER_ARCH={runner_arch} "
+            f"({mapping['native']}/{mapping['macho']}/{mapping['artifact']}) + "
             f"GITHUB_REPOSITORY={REPOSITORY} + numeric run id/attempt and job name"
         ),
     }
@@ -193,10 +276,23 @@ def hosted_scratch_proof(workspace, environ) -> dict:
 
 
 def hosted_local_proof(*, machine: str, os_version: str, os_build: str,
-                       gui_available: bool, free_bytes: int) -> dict:
-    """Prove the local host preconditions this adapter still needs."""
-    if machine != "arm64":
-        fail(f"this trial requires native macOS arm64, not {machine!r}")
+                       gui_available: bool, free_bytes: int,
+                       expected_machine: str | None = None) -> dict:
+    """Prove the local host preconditions this adapter still needs.
+
+    ``machine`` is the native ``platform.machine()`` value. When the caller has
+    already normalized ``RUNNER_ARCH``, ``expected_machine`` must agree with it;
+    a runner marker that disagrees with the machine is refused rather than
+    labelled with the wrong architecture.
+    """
+    mapping = NATIVE_ARCHITECTURES.get(machine)
+    if mapping is None:
+        fail(f"this trial requires a native arm64 or x86_64 macOS host, not {machine!r}")
+    if expected_machine is not None and machine != expected_machine:
+        fail(
+            f"the runner reports native {expected_machine!r}, but this host is "
+            f"{machine!r}"
+        )
     match = OS_VERSION.fullmatch(os_version)
     if match is None or int(match.group(1)) < 12:
         fail(f"the hosted runner macOS version is unusable: {os_version!r}")
@@ -208,6 +304,8 @@ def hosted_local_proof(*, machine: str, os_version: str, os_build: str,
         "os": os_version,
         "os_build": os_build,
         "arch": machine,
+        "macho_arch": mapping["macho"],
+        "artifact_arch": mapping["artifact"],
         "gui_session": True,
         "disk_free_bytes": free_bytes,
     }
@@ -230,6 +328,7 @@ def verify_hosted_runner(workspace, environ=None) -> dict:
         os_build=os_build,
         gui_available=gui.returncode == 0,
         free_bytes=free,
+        expected_machine=markers["native_arch"],
     )
     console_user = SIGNED.HELPERS.must(
         ["stat", "-f", "%Su", "/dev/console"]
@@ -237,25 +336,485 @@ def verify_hosted_runner(workspace, environ=None) -> dict:
     record = {**markers, **scratch, **local,
               "uid": os.getuid(), "console_user": console_user}
     record["proof"] = (
-        f"{markers['proof']} + a GUI session, {SIGNED.MIN_FREE_BYTES} free bytes, "
-        "and scratch under RUNNER_TEMP"
+        f"{markers['proof']} + {local['arch']}/{local['macho_arch']} + a GUI "
+        f"session, {SIGNED.MIN_FREE_BYTES} free bytes, and scratch under "
+        "RUNNER_TEMP"
     )
     return record
 
 
-def _filesystem(volume: dict) -> str:
-    return str(volume.get("FilesystemType", "")) or str(
-        volume.get("FilesystemName", "")
-    )
+def resolve_account_home() -> Path:
+    """Resolve the effective account home from Darwin's account database.
+
+    The product resolves this same way and never uses ``HOME``, so the seed and
+    the launched process must agree on this exact path.
+    """
+    try:
+        raw = pwd.getpwuid(os.geteuid()).pw_dir
+    except (KeyError, OSError) as exc:
+        fail(f"the effective account home could not be resolved: {exc}")
+    home = Path(raw)
+    if (
+        not home.is_absolute()
+        or home == Path("/")
+        or ".." in home.parts
+        or home.anchor != "/"
+    ):
+        fail(f"the effective account home is not a usable absolute path: {raw!r}")
+    if home.is_symlink() or not home.is_dir():
+        fail(f"the effective account home is not a real directory: {home}")
+    if home.stat().st_uid != os.geteuid():
+        fail(f"the effective account home is not owned by this user: {home}")
+    return home
+
+
+def preferences_path(home: Path) -> Path:
+    return Path(home).joinpath(*PREFERENCES_COMPONENTS)
+
+
+def parse_retention_seed(payload: bytes) -> dict:
+    """Return the pinned values only when the bytes are exactly the v1 record."""
+    try:
+        text = payload.decode("utf-8")
+    except UnicodeError as exc:
+        fail(f"the seeded preferences are not UTF-8: {exc}")
+    if not text.endswith("\n") or "\r" in text or "\r\n" in text:
+        fail("the seeded preferences must be LF-terminated without CR")
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if len(lines) != len(SEED_KEYS):
+        fail(f"the seeded preferences must have exactly {len(SEED_KEYS)} lines")
+    values: dict[str, object] = {}
+    for line, key in zip(lines, SEED_KEYS):
+        name, separator, raw = line.partition(" =")
+        if separator != " =" or name != key:
+            fail(f"the seeded preferences line {line!r} is not the pinned {key!r}")
+        raw = raw[1:] if raw.startswith(" ") else raw
+        if key in ("sync_new_models", "auto_update", "remember_key"):
+            if raw not in ("true", "false"):
+                fail(f"the seeded preferences {key} is not a boolean: {raw!r}")
+            values[key] = raw == "true"
+        elif key == "version":
+            if raw != "1":
+                fail(f"the seeded preferences version is not 1: {raw!r}")
+            values[key] = 1
+        else:
+            values[key] = raw
+    if values != RETENTION_VALUES:
+        fail(f"the seeded preferences values are not pinned: {values!r}")
+    return values
+
+
+def _dir_flags() -> int:
+    return os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _open_directory(path: Path, label: str, device: int) -> int:
+    try:
+        descriptor = os.open(path, _dir_flags())
+    except OSError as exc:
+        fail(f"{label} could not be opened without following symlinks: {exc}")
+    info = os.fstat(descriptor)
+    if not stat.S_ISDIR(info.st_mode):
+        os.close(descriptor)
+        fail(f"{label} is not a real directory: {path}")
+    if info.st_uid != os.geteuid():
+        os.close(descriptor)
+        fail(f"{label} is not owned by the current user: {path}")
+    if info.st_dev != device:
+        os.close(descriptor)
+        fail(f"{label} is not on the account home's volume: {path}")
+    return descriptor
+
+
+def _open_child(parent_fd: int, name: str, label: str, device: int) -> int:
+    try:
+        descriptor = os.open(name, _dir_flags(), dir_fd=parent_fd)
+    except OSError as exc:
+        fail(f"{label} could not be opened without following symlinks: {exc}")
+    info = os.fstat(descriptor)
+    if not stat.S_ISDIR(info.st_mode):
+        os.close(descriptor)
+        fail(f"{label} is not a real directory")
+    if info.st_uid != os.geteuid():
+        os.close(descriptor)
+        fail(f"{label} is not owned by the current user")
+    if info.st_dev != device:
+        os.close(descriptor)
+        fail(f"{label} is not on the account home's volume")
+    return descriptor
+
+
+def _descriptor_record(parent_fd: int, relative: str, descriptor: int) -> dict:
+    info = os.fstat(descriptor)
+    return {
+        "path": relative,
+        "mode": f"{stat.S_IMODE(info.st_mode):04o}",
+        "uid": info.st_uid,
+        "device": info.st_dev,
+    }
+
+
+def _fresh_preferences_descriptor(desktop_fd: int, action):
+    """Create ``preferences`` atomically and verify the exact seed descriptor."""
+
+    temporary = f".{PREFERENCES_FILE}.tmp-{os.getpid()}-{os.urandom(6).hex()}"
+    try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=desktop_fd,
+        )
+    except OSError as exc:
+        fail(f"the seeded preferences could not be created: {exc}")
+    try:
+        with os.fdopen(descriptor, "wb", closefd=False) as stream:
+            stream.write(RETENTION_SEED)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.rename(
+            temporary, PREFERENCES_FILE,
+            src_dir_fd=desktop_fd, dst_dir_fd=desktop_fd,
+        )
+        os.fsync(desktop_fd)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=desktop_fd)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(descriptor)
+    return action()
+
+
+def seed_native_preferences(home: Path) -> dict:
+    """Seed one independent v1 record at the approved real-account path.
+
+    The ``Alloto`` root must be absent before anything is created. Only the two
+    product directories are made (0700); the record is written through a fresh
+    0600 no-follow descriptor and renamed into place. Nothing else is read or
+    written. A failure removes only the exact partial tree this call made.
+    """
+    home = Path(home)
+    try:
+        return _seed_native_preferences(home)
+    except BaseException:
+        try:
+            cleanup_native_preferences(
+                home, hashlib.sha256(RETENTION_SEED).hexdigest(),
+                allow_missing_preferences=True,
+            )
+        except Exception:
+            pass
+        raise
+
+
+def _seed_native_preferences(home: Path) -> dict:
+    home = Path(home)
+    device = home.stat().st_dev
+    path = preferences_path(home)
+    if path != home.joinpath(*PREFERENCES_COMPONENTS):
+        fail(f"the seeded path is not the approved account-home path: {path}")
+    fd = _open_directory(home, "the account home", device)
+    chain: list[dict] = []
+    alloto_fd = desktop_fd = app_support_fd = -1
+    try:
+        library_fd = _open_child(fd, "Library", "~/Library", device)
+        chain.append(_descriptor_record(fd, "Library", library_fd))
+        try:
+            app_support_fd = _open_child(
+                library_fd, "Application Support", "~/Library/Application Support", device
+            )
+            chain.append(_descriptor_record(
+                library_fd, "Library/Application Support", app_support_fd
+            ))
+        finally:
+            os.close(library_fd)
+        try:
+            os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail(f"the Alloto root could not be inspected: {exc}")
+        else:
+            fail(
+                "the Alloto root must be absent before seeding: "
+                f"{path.parent.parent}"
+            )
+        os.mkdir("Alloto", 0o700, dir_fd=app_support_fd)
+        os.fsync(app_support_fd)
+        alloto_fd = _open_child(app_support_fd, "Alloto", "the seeded Alloto root", device)
+        if stat.S_IMODE(os.fstat(alloto_fd).st_mode) != 0o700:
+            fail("the seeded Alloto root is not 0700")
+        chain.append(_descriptor_record(app_support_fd, "Library/Application Support/Alloto",
+                                        alloto_fd))
+        os.mkdir("desktop", 0o700, dir_fd=alloto_fd)
+        os.fsync(alloto_fd)
+        desktop_fd = _open_child(alloto_fd, "desktop", "the seeded desktop root", device)
+        if stat.S_IMODE(os.fstat(desktop_fd).st_mode) != 0o700:
+            fail("the seeded desktop root is not 0700")
+        chain.append(_descriptor_record(alloto_fd, "Library/Application Support/Alloto/desktop",
+                                        desktop_fd))
+        record = _fresh_preferences_descriptor(
+            desktop_fd,
+            lambda: _read_seeded_preferences(desktop_fd, path),
+        )
+        os.fsync(app_support_fd)
+    finally:
+        for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
+            if descriptor >= 0:
+                os.close(descriptor)
+    record["dir_chain"] = chain
+    record["root_absent_before"] = True
+    record["created"] = ["Alloto", "desktop", PREFERENCES_FILE]
+    return record
+
+
+def _read_seeded_preferences(desktop_fd: int, path: Path) -> dict:
+    try:
+        descriptor = os.open(
+            PREFERENCES_FILE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=desktop_fd
+        )
+    except OSError as exc:
+        fail(f"the seeded preferences could not be read: {exc}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            fail("the seeded preferences is not a regular file")
+        if info.st_uid != os.geteuid():
+            fail("the seeded preferences is not owned by the current user")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            fail(f"the seeded preferences mode is not 0600: "
+                 f"{stat.S_IMODE(info.st_mode):04o}")
+        if info.st_size != len(RETENTION_SEED):
+            fail(f"the seeded preferences size is {info.st_size}, "
+                 f"expected {len(RETENTION_SEED)}")
+        payload = b""
+        digest = hashlib.sha256()
+        while chunk := os.read(descriptor, 65536):
+            payload += chunk
+            digest.update(chunk)
+    finally:
+        os.close(descriptor)
+    digest_hex = digest.hexdigest()
+    if digest_hex != hashlib.sha256(RETENTION_SEED).hexdigest():
+        fail("the seeded preferences digest does not match the pinned seed")
+    values = parse_retention_seed(payload)
+    return {
+        "schema": RETENTION_SCHEMA,
+        "mode": RETENTION_MODE,
+        "path": str(path),
+        "sha256": digest_hex,
+        "bytes": len(RETENTION_SEED),
+        "file_mode": "0600",
+        "uid": os.geteuid(),
+        "values": values,
+    }
+
+
+def recheck_native_preferences(home: Path, expected_sha256: str) -> dict:
+    """Prove the exact seeded file is still present and byte-identical."""
+    home = Path(home)
+    device = home.stat().st_dev
+    path = preferences_path(home)
+    fd = _open_directory(home, "the account home", device)
+    alloto_fd = desktop_fd = app_support_fd = library_fd = -1
+    try:
+        library_fd = _open_child(fd, "Library", "~/Library", device)
+        try:
+            app_support_fd = _open_child(
+                library_fd, "Application Support", "~/Library/Application Support", device
+            )
+        finally:
+            os.close(library_fd)
+        alloto_fd = _open_child(app_support_fd, "Alloto", "the seeded Alloto root", device)
+        desktop_fd = _open_child(alloto_fd, "desktop", "the seeded desktop root", device)
+        record = _read_seeded_preferences(desktop_fd, path)
+        if record["sha256"] != expected_sha256:
+            fail(
+                "the seeded preferences changed during the phase: "
+                f"{record['sha256']} != {expected_sha256}"
+            )
+    finally:
+        for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
+            if descriptor >= 0:
+                os.close(descriptor)
+    return {
+        "sha256": record["sha256"],
+        "bytes": record["bytes"],
+        "mode": record["file_mode"],
+        "uid": record["uid"],
+        "unchanged": True,
+    }
+
+
+def cleanup_native_preferences(home: Path, expected_sha256: str, *,
+                               allow_missing_preferences: bool = False) -> dict:
+    """Remove only the seeded ``Alloto`` tree; refuse anything else.
+
+    The record must still be byte-identical to the pinned seed. The only other
+    entry accepted is the product's documented sibling ``.preferences.lock``;
+    an unexpected file means the tree is not ours to delete. A failed seed may
+    remove a partial, pre-record tree when ``allow_missing_preferences`` is set.
+    """
+    home = Path(home)
+    device = home.stat().st_dev
+    path = preferences_path(home)
+    fd = _open_directory(home, "the account home", device)
+    library_fd = app_support_fd = alloto_fd = desktop_fd = -1
+    removed: list[str] = []
+    try:
+        library_fd = _open_child(fd, "Library", "~/Library", device)
+        try:
+            app_support_fd = _open_child(
+                library_fd, "Application Support", "~/Library/Application Support", device
+            )
+        finally:
+            os.close(library_fd)
+        try:
+            os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return {
+                "removed": [], "paths_absent_after": True, "refused": False,
+            }
+        alloto_fd = _open_child(app_support_fd, "Alloto", "the seeded Alloto root", device)
+        entries = sorted(os.listdir(alloto_fd))
+        if not entries:
+            os.rmdir("Alloto", dir_fd=app_support_fd)
+            os.fsync(app_support_fd)
+            return {
+                "removed": ["Alloto"],
+                "paths_absent_after": True,
+                "refused": False,
+            }
+        if entries != ["desktop"]:
+            fail(f"the seeded Alloto root contains unexpected entries: {entries}")
+        desktop_fd = _open_child(alloto_fd, "desktop", "the seeded desktop root", device)
+        entries = sorted(os.listdir(desktop_fd))
+        unexpected = [entry for entry in entries
+                      if entry not in (PREFERENCES_FILE, PREFERENCES_LOCK)]
+        if unexpected:
+            fail(f"the seeded desktop root contains unexpected entries: {unexpected}")
+        if PREFERENCES_FILE in entries:
+            record = _read_seeded_preferences(desktop_fd, path)
+            if record["sha256"] != expected_sha256:
+                fail("the preferences digest changed; refusing to delete data that "
+                     "this phase does not own")
+        elif not allow_missing_preferences:
+            fail("the seeded preferences is missing; refusing to delete a partial tree")
+        if PREFERENCES_LOCK in entries:
+            lock_info = os.stat(
+                PREFERENCES_LOCK, dir_fd=desktop_fd, follow_symlinks=False
+            )
+            if (
+                not stat.S_ISREG(lock_info.st_mode)
+                or lock_info.st_uid != os.geteuid()
+                or stat.S_IMODE(lock_info.st_mode) != 0o600
+            ):
+                fail("the sibling preferences lock is not an owned 0600 file")
+            os.unlink(PREFERENCES_LOCK, dir_fd=desktop_fd)
+            removed.append(PREFERENCES_LOCK)
+        if PREFERENCES_FILE in entries:
+            os.unlink(PREFERENCES_FILE, dir_fd=desktop_fd)
+            removed.insert(0, PREFERENCES_FILE)
+        os.fsync(desktop_fd)
+        os.rmdir("desktop", dir_fd=alloto_fd)
+        removed.append("desktop")
+        os.fsync(alloto_fd)
+        os.rmdir("Alloto", dir_fd=app_support_fd)
+        removed.append("Alloto")
+        os.fsync(app_support_fd)
+        try:
+            os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            absent = True
+        else:
+            absent = False
+        return {
+            "removed": removed,
+            "paths_absent_after": absent,
+            "refused": False,
+        }
+    finally:
+        for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
+            if descriptor >= 0:
+                os.close(descriptor)
+
+
+def normalize_ocr_text(text: str) -> str:
+    return " ".join(str(text).split()).casefold()
+
+
+def ocr_language_witness(entries) -> dict:
+    """Classify exact OCR text as Chinese, English, or not enough evidence."""
+    observed: list[str] = []
+    normalized: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        text = entry.get("text")
+        if isinstance(text, str) and text:
+            observed.append(text)
+            normalized.append(normalize_ocr_text(text))
+    localized = {
+        "title": normalize_ocr_text(CHINESE_TITLE),
+        "continue": normalize_ocr_text("继续"),
+        "get": normalize_ocr_text("获取密钥"),
+        "nav": normalize_ocr_text("连接"),
+        "clients": normalize_ocr_text("客户端"),
+    }
+    english_text = normalize_ocr_text(ENGLISH_TITLE)
+    chinese = [text for text in (CHINESE_TITLE,) if localized["title"] in normalized]
+    for marker in CHINESE_MARKERS[1:]:
+        if normalize_ocr_text(marker) in normalized:
+            chinese.append(marker)
+    english = [ENGLISH_TITLE] if english_text in normalized else []
+    for marker in ENGLISH_MARKERS[1:]:
+        if normalize_ocr_text(marker) in normalized:
+            english.append(marker)
+    if english:
+        verdict = "contradicted"
+        reason = f"English action text was visible: {english[0]!r}"
+    elif localized["title"] in normalized or len(chinese) >= 2:
+        verdict = "proven"
+        reason = None
+    elif not observed:
+        verdict = "unproven"
+        reason = "Vision OCR returned no text"
+    else:
+        verdict = "unproven"
+        reason = "OCR text did not contain enough exact Chinese labels"
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "chinese": chinese,
+        "english": english,
+        "observed": observed[:OBSERVED_LIMIT],
+    }
 
 
 class HostedTrial(SIGNED.MacSignedTrial):
     """The verified signed-trial phases behind a GitHub-hosted host contract.
 
     Every security-sensitive operation is inherited unchanged. This subclass
-    only replaces the Tart guest proof with the hosted marker/scratch proof and
-    labels the evidence as a hosted host.
+    only replaces the Tart guest proof with the hosted marker/scratch proof,
+    normalizes the hosted architecture names, and adds the opt-in no-click
+    retention witness.
     """
+
+    def __init__(self, args) -> None:
+        super().__init__(args)
+        self.retention_enabled = bool(getattr(args, "retention_seed", False))
+        self.native_home: Path | None = None
+        self.retention_seed: dict | None = None
+        self.retention_windows: dict[str, dict] = {}
+        self.retention_file: dict | None = None
+        self.retention_volume: dict | None = None
+        self.retention_cleanup_record: dict | None = None
+        self.retention_cleaned = False
 
     def verify_guest(self) -> None:
         host = verify_hosted_runner(self.workspace)
@@ -279,10 +838,12 @@ class HostedTrial(SIGNED.MacSignedTrial):
         )
         self.guest = host
         self.log(
-            "positive GitHub-hosted ARM64 runner verified",
+            "positive GitHub-hosted runner verified",
             run_id=host["run_id"],
             job=host["job"],
             arch=host["arch"],
+            macho=host.get("macho_arch"),
+            artifact=host.get("artifact_arch"),
         )
 
     def common(self, phase: str, status: str, version: str,
@@ -295,9 +856,284 @@ class HostedTrial(SIGNED.MacSignedTrial):
         result["host"] = host
         return result
 
+    def expected_executable_architectures(self) -> list[str]:
+        guest = getattr(self, "guest", None) or {}
+        macho = guest.get("macho_arch")
+        return [macho] if macho else ["arm64"]
+
+    def retention_home(self) -> Path:
+        if self.native_home is None:
+            self.native_home = resolve_account_home()
+        return self.native_home
+
+    def prepare_phase(self) -> None:
+        if not self.retention_enabled:
+            return
+        home = self.retention_home()
+        volume = SIGNED.prove_local_apfs_volume(home)
+        account_volume = volume["workspace"]
+        self.retention_volume = {
+            "filesystem": _filesystem(account_volume),
+            "mount_point": account_volume.get("MountPoint"),
+            "device": account_volume.get("DeviceIdentifier"),
+            "apfs_container": account_volume.get("APFSContainerReference"),
+        }
+        SIGNED.HELPERS.regular_file(OCR_HELPER, "the Vision OCR helper")
+        self.retention_seed = seed_native_preferences(home)
+        self.log(
+            "seeded the pinned Chinese v1 preferences on the account home",
+            path=self.retention_seed["path"],
+            sha256=self.retention_seed["sha256"],
+        )
+
+    def retention_launch_env(self) -> dict[str, str]:
+        env = self.native_env()
+        env["LANG"] = "en_US.UTF-8"
+        env["LC_ALL"] = "en_US.UTF-8"
+        env.pop("LC_MESSAGES", None)
+        return env
+
+    def try_screenshot(self, pid: int, window_id: str, label: str) -> dict:
+        """Treat an unavailable hosted capture as missing evidence, not a crash.
+
+        Screen Recording permission is the host's decision; a missing or timed
+        out capture is reported as unproven by the retention lane. It is never
+        turned into a pass, and no TCC setting is changed here.
+        """
+        try:
+            return super().try_screenshot(pid, window_id, label)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.log("window screenshot unavailable", label=label, error=str(exc)[-300:])
+            return {"ok": False, "returncode": None,
+                    "error": f"screenshot unavailable: {exc}"}
+
+    def _record_retention_window(self, role: str, version: str, record: dict,
+                                 screenshot, ocr: dict) -> None:
+        self.retention_windows[role] = {
+            "role": role,
+            "phase": self.phase,
+            "version": version,
+            "pid": record.get("pid"),
+            "window": record.get("window"),
+            "environment_mode": record.get("environment_mode"),
+            "environment_witness": record.get("environment_witness"),
+            "screenshot": screenshot,
+            "ocr": ocr,
+        }
+
+    def capture_retention_window(self, label: str, version: str,
+                                record: dict) -> None:
+        role = ROLES[self.phase]
+        if role in self.retention_windows:
+            fail(f"the retention window {role} was already witnessed")
+        screenshot = record.get("screenshot")
+        if not isinstance(screenshot, dict) or screenshot.get("ok") is not True:
+            reason = "the window-only screenshot was unavailable"
+            if isinstance(screenshot, dict) and screenshot.get("error"):
+                reason = f"{reason}: {screenshot['error']}"
+            self._record_retention_window(role, version, record, screenshot, {
+                "verdict": "unproven",
+                "reason": reason,
+                "chinese": [],
+                "english": [],
+                "observed": [],
+            })
+            self.log("retention OCR is unproven", role=role, reason=reason)
+            return
+        source = self.root / "shots" / f"{label}.png"
+        if source.is_symlink() or not source.is_file():
+            fail(f"the retention screenshot is missing: {source}")
+        upscaled = self.shots_dir / f"{label}-upscaled.png"
+        if upscaled.exists() or upscaled.is_symlink():
+            fail(f"the retention OCR input already exists: {upscaled}")
+        try:
+            shutil.copyfile(source, upscaled)
+            width, height = screenshot["dimensions"].split("x")
+            scaled = SIGNED.HELPERS.result(
+                [str(SIGNED.HELPERS.SIPS), "-z",
+                 str(int(height) * OCR_UPSCALE), str(int(width) * OCR_UPSCALE),
+                 str(upscaled)],
+                timeout=60,
+            )
+            if scaled.returncode != 0:
+                raise DriverError(
+                    f"the screenshot could not be upscaled: {scaled.stderr[-300:]}"
+                )
+            os.chmod(upscaled, 0o600)
+            completed = SIGNED.HELPERS.result(
+                [str(SIGNED.HELPERS.XCRUN), "swift", str(OCR_HELPER),
+                 str(upscaled), *OCR_LANGUAGES],
+                env=self.swift_env(), timeout=180,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired, DriverError) as exc:
+            reason = f"Vision OCR was unavailable: {exc}"
+            self._record_retention_window(role, version, record, screenshot, {
+                "verdict": "unproven",
+                "reason": reason,
+                "chinese": [],
+                "english": [],
+                "observed": [],
+            })
+            self.log("retention OCR is unproven", role=role, reason=reason)
+            return
+        output = self.shots_dir / f"{label}.ocr.json"
+        payload = completed.stdout.encode("utf-8")
+        with output.open("xb") as stream:
+            stream.write(payload)
+        os.chmod(output, 0o600)
+        if completed.returncode != 0:
+            witness = {
+                "verdict": "unproven",
+                "reason": f"Vision OCR failed: {completed.stderr.strip()[-400:]}",
+                "chinese": [], "english": [], "observed": [],
+            }
+        else:
+            try:
+                entries = json.loads(completed.stdout)
+            except json.JSONDecodeError:
+                entries = None
+            if not isinstance(entries, list):
+                witness = {
+                    "verdict": "unproven",
+                    "reason": "Vision OCR returned no JSON array",
+                    "chinese": [], "english": [], "observed": [],
+                }
+            else:
+                witness = ocr_language_witness(entries)
+        witness["input"] = {
+            "file": f"screenshots/{upscaled.name}",
+            "sha256": SIGNED.HELPERS.sha256_file(upscaled),
+        }
+        witness["output"] = {
+            "file": f"screenshots/{output.name}",
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+        self._record_retention_window(role, version, record, screenshot, witness)
+        if witness["verdict"] == "contradicted":
+            fail(
+                f"{label}: the seeded Chinese preferences did not reach the "
+                f"window: {witness['reason']}"
+            )
+        self.log(
+            "retention OCR witness",
+            role=role,
+            verdict=witness["verdict"],
+            chinese="|".join(witness["chinese"])[:200],
+            english="|".join(witness["english"])[:200],
+        )
+
+    def launch_prove(self, label: str, version: str) -> dict:
+        if not self.retention_enabled:
+            return super().launch_prove(label, version)
+        launch = self.launch(
+            label, self.install_app, version,
+            env=self.retention_launch_env(), environment_mode="native",
+        )
+        try:
+            self.capture_retention_window(label, version, launch["record"])
+        finally:
+            stopped = self.stop_and_verify(label, self.install_app, launch)
+        if self.retention_seed is None:
+            fail("the retention seed was not recorded before the launch")
+        self.retention_file = recheck_native_preferences(
+            self.retention_home(), self.retention_seed["sha256"]
+        )
+        record = dict(launch["record"])
+        record["stop"] = stopped
+        return record
+
+    def retention_cleanup(self) -> dict:
+        if self.retention_seed is None:
+            return {"removed": [], "paths_absent_after": True, "refused": False}
+        if self.retention_cleaned and self.retention_cleanup_record is not None:
+            return self.retention_cleanup_record
+        record = cleanup_native_preferences(
+            self.retention_home(), self.retention_seed["sha256"]
+        )
+        self.retention_cleanup_record = record
+        self.retention_cleaned = True
+        self.log(
+            "removed the seeded preferences tree",
+            removed=len(record["removed"]),
+            absent=record["paths_absent_after"],
+        )
+        return record
+
+    def finish_phase(self, result: dict) -> None:
+        if not self.retention_enabled:
+            return
+        if self.retention_seed is None or self.retention_file is None:
+            fail("the seeded retention phase left no file witness")
+        cleanup = self.retention_cleanup()
+        if not cleanup["paths_absent_after"]:
+            fail("the seeded preferences tree was not removed after the phase")
+        role = ROLES[self.phase]
+        window = self.retention_windows.get(role)
+        if window is None:
+            fail(f"the retention window {role} was not witnessed")
+        status = "proven" if window["ocr"]["verdict"] == "proven" else "unproven"
+        result["retention"] = {
+            "schema": RETENTION_SCHEMA,
+            "mode": RETENTION_MODE,
+            "enabled": True,
+            "role": role,
+            "phase": self.phase,
+            "status": status,
+            "account_home": str(self.retention_home()),
+            "volume": self.retention_volume,
+            "root_absent_before": self.retention_seed["root_absent_before"],
+            "seed": {
+                "path": self.retention_seed["path"],
+                "sha256": self.retention_seed["sha256"],
+                "bytes": self.retention_seed["bytes"],
+                "file_mode": self.retention_seed["file_mode"],
+                "uid": self.retention_seed["uid"],
+                "values": self.retention_seed["values"],
+                "dir_chain": self.retention_seed["dir_chain"],
+            },
+            "locale": {
+                "LANG": "en_US.UTF-8",
+                "LC_ALL": "en_US.UTF-8",
+                "LC_MESSAGES": None,
+                "system_language": "english",
+                "selected_language": "chinese",
+            },
+            "window": window,
+            "file": self.retention_file,
+            "cleanup": cleanup,
+        }
+        if self.retention_file["sha256"] != self.retention_seed["sha256"]:
+            fail("the seeded preferences file changed during the phase")
+        self.log("retention phase recorded", role=role, status=status)
+
+    def cleanup(self) -> None:
+        if self.retention_enabled and self.retention_seed is not None:
+            try:
+                self.retention_cleanup()
+            except Exception as exc:  # Never hide the original failure.
+                print(f"retention cleanup failed: {exc}", file=sys.stderr)
+        super().cleanup()
+
+
+def parse_hosted_args(argv: list[str] | None = None):
+    """Parse the base driver's arguments plus the opt-in retention witness."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    retention = "--retention-seed" in argv
+    if retention:
+        argv.remove("--retention-seed")
+    args = SIGNED.parse_args(argv)
+    args.retention_seed = retention
+    return args
+
+
+def _filesystem(volume: dict) -> str:
+    return str(volume.get("FilesystemType", "")) or str(
+        volume.get("FilesystemName", "")
+    )
+
 
 def main(argv: list[str] | None = None) -> int:
-    args = SIGNED.parse_args(sys.argv[1:] if argv is None else argv)
+    args = parse_hosted_args(sys.argv[1:] if argv is None else argv)
     trial: HostedTrial | None = None
     try:
         trial = HostedTrial(args)

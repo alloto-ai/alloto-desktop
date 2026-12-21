@@ -1,17 +1,28 @@
-# Manual ARM64 signed-archive acceptance on a disposable GitHub-hosted runner.
+# Manual signed-archive acceptance on a disposable GitHub-hosted runner.
 #
 # This is not a release workflow and it is not part of ci.yml. The hosted
-# macos-15 runner is the isolation boundary. The job uses the trusted, tracked
-# #72 `build_pair.py` inputs to build the old pinned commit (`0a8c74b`) into a
-# real unsigned DMG and the reviewed merged main commit into the pinned
-# packager's actual new `.app.tar.gz`.
+# `macos-15` (ARM64) and `macos-15-intel` (x86_64) runners are the isolation
+# boundary. Each matrix leg uses the trusted, tracked #72 `build_pair.py`
+# inputs to build the old pinned commit (`0a8c74b`) into a real unsigned DMG
+# and the reviewed merged main commit into the pinned packager's actual new
+# `.app.tar.gz`, natively for that runner.
 #
-# It proves only archive verification, installation, launch, and the exact
-# exit-23 failure with old-version restore, in separate output lines:
+# It proves archive verification, installation, launch, and the exact exit-23
+# failure with old-version restore, in separate output lines:
 #   * the apply lane installs the verified archive and reports the verified
 #     version and installed executable digest;
 #   * the failure lane reaches the exact exit-23 fault and restores the verified
 #     old bundle at the same path.
+#
+# It also proves the ordinary no-click settings path on the actual hosted
+# account home: each native phase requires the approved `Alloto` root to be
+# absent, seeds one independent Chinese v1 preferences record, captures the real
+# installed PID's window, reads it with the system Vision OCR helper, and checks
+# the exact file SHA-256 again after the process stops. There is no click, key
+# input, Accessibility prompt, TCC change, or Settings automation. A missing
+# screenshot or OCR result is reported as not proven; an English window is a
+# contradiction and fails. The seed is removed again at the end of each phase
+# and only that owned tree is removed.
 #
 # The pair is built with the ordinary (non-test) Cargo feature set. There is no
 # test endpoint, loopback worker, or Key/Test/Save action in this job, and the
@@ -20,27 +31,30 @@
 #
 # The installed ordinary-Settings clicking row is retired from production
 # acceptance: there is no longer a Settings job, a `lane` dispatch choice, or
-# any click, scroll, screenshot, or OCR input in this workflow. The retired
-# `hosted_settings.py` driver and `macos-hosted-input.swift` helper stay in the
-# tree as unrun historical tooling with local inert unit tests only.
+# any click, scroll, keyboard, or Accessibility input in this workflow.
+# Screenshots and Vision OCR are used only as read-only evidence for the seeded
+# window. The retired `hosted_settings.py` driver and `macos-hosted-input.swift`
+# helper stay in the tree as unrun historical tooling with local inert unit
+# tests only.
 #
 # Every job starts with a case-sensitive guard before checkout and before any
 # repository code: exact workflow name/ref, repository, manual main dispatch,
-# and a reviewed lowercase 40- or 64-hex SHA equal to the dispatch SHA. Only
-# then does it check out that exact SHA and verify HEAD and origin/main.
+# the matrix leg's exact runner architecture, and a reviewed lowercase 40- or
+# 64-hex SHA equal to the dispatch SHA. Only then does it check out that exact
+# SHA and verify HEAD and origin/main.
 #
 # The single `signed_archive` job builds the same old DMG plus the pinned
 # packager's actual new `.app.tar.gz`, derives the archive-trial input facts
 # from that manifest and this exact run/attempt, and runs the existing
-# `macos_hosted_archive_trial.py` unchanged. Its success (apply) and failure
-# (exact exit-23 fault then old-bundle restore) lanes stay independent. It
-# claims only archive verification, install, launch, and restore: no Key or
-# Settings retention, and no live, production, updater-driven, release, or
-# deployment update.
+# `macos_hosted_archive_trial.py`. Its success (apply) and failure (exact
+# exit-23 fault then old-bundle restore) lanes stay independent. It claims only
+# archive verification, install, launch, restore, and the seeded preferences
+# read-back described above: no Settings edit or Key retention, and no live,
+# production, updater-driven, release, or deployment update.
 #
-# workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
-# no environment, no write token, no self-hosted or paid runner, no upload, and
-# no release or publication.
+# workflow_dispatch only; contents: read; standard hosted macOS runners; no
+# secrets, no environment, no write token, no self-hosted or paid runner, no
+# upload, and no release or publication.
 
 name: desktop-hosted-arm64-acceptance
 
@@ -66,8 +80,18 @@ concurrency:
 
 jobs:
   signed_archive:
-    name: hosted ARM64 signed .app.tar.gz apply/failure (macos-15)
-    runs-on: macos-15
+    name: hosted ${{ matrix.arch }} signed .app.tar.gz apply/failure (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+            runner_arch: ARM64
+          - runner: macos-15-intel
+            arch: x86_64
+            runner_arch: X64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     steps:
       - name: Guard exact workflow, repository, main dispatch, and reviewed SHA
@@ -76,6 +100,7 @@ jobs:
         env:
           LC_ALL: C
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          EXPECTED_RUNNER_ARCH: ${{ matrix.runner_arch }}
         run: |
           set -euo pipefail
           fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -89,6 +114,8 @@ jobs:
             fail "this acceptance requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
           [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
             fail "this acceptance must be dispatched from main: ${GITHUB_REF:-unset}"
+          [ "${RUNNER_ARCH:-}" = "${EXPECTED_RUNNER_ARCH}" ] ||
+            fail "this matrix leg expects RUNNER_ARCH=${EXPECTED_RUNNER_ARCH}, got ${RUNNER_ARCH:-unset}"
           case "${REVIEWED_SHA:-}" in
             '' | *[!0-9a-f]*)
               fail "reviewed_sha must be a full lowercase hexadecimal commit SHA"
@@ -100,7 +127,7 @@ jobs:
           esac
           [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
             fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
-          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA arch=$RUNNER_ARCH"
 
       - name: Checkout the reviewed commit and full tracked history
         id: checkout
@@ -154,11 +181,14 @@ jobs:
           set -euo pipefail
           python3 -B -m unittest discover -s scripts/release/upgrade/tests \
             -p 'test_macos_hosted_archive_trial.py' -v
+          python3 -B -m unittest discover -s scripts/release/upgrade/tests \
+            -p 'test_macos_hosted_signed_trial.py' -v
           python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
             -p 'test_hosted_archive_input.py' -v
           python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
             -p 'test_hosted_arm64_signed_archive.py' -v
           python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py --help >/dev/null
+          python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --help >/dev/null
           python3 -B scripts/upgrade-tests/macos-overlay/archive_input.py --help >/dev/null
 
       - name: Install the pinned cargo-packager
@@ -223,6 +253,8 @@ jobs:
           PAIR_OUTCOME: ${{ steps.pair.outcome }}
           INPUT_OUTCOME: ${{ steps.input.outcome }}
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+          ARCH: ${{ matrix.arch }}
+          RUNNER_ARCH_MARKER: ${{ matrix.runner_arch }}
         run: |
           set -euo pipefail
           export RESULT_PATH="$RUNNER_TEMP/hosted-archive-result.json"
@@ -235,14 +267,15 @@ jobs:
               for name in ("guard", "verify", "contract", "packager", "pair",
                            "input", "trial")
           }
-          lines = ["### Hosted ARM64 signed archive apply/failure outcome", ""]
+          arch = os.environ.get("ARCH") or "unknown"
+          lines = [f"### Hosted {arch} signed archive apply/failure outcome", ""]
 
           blocked = None
           if outcomes["guard"] != "success" or outcomes["verify"] != "success":
               blocked = (
-                  "- Not attempted: the exact main-dispatch reviewed-SHA guard or "
-                  "HEAD verification did not pass. No build, install, apply, "
-                  "failure, or update result is claimed."
+                  "- Not attempted: the exact main-dispatch reviewed-SHA and runner-"
+                  "architecture guard or HEAD verification did not pass. No build, "
+                  "install, apply, failure, retention, or update result is claimed."
               )
           elif any(outcomes[name] != "success"
                    for name in ("contract", "packager", "pair", "input")):
@@ -250,7 +283,7 @@ jobs:
                   "- Not attempted: the offline tests, the pinned cargo-packager, "
                   "the old DMG and new .app.tar.gz pair, or the input facts did not "
                   "complete. Nothing was installed or launched and no apply, "
-                  "failure, or update result is claimed."
+                  "failure, retention, or update result is claimed."
               )
 
 
@@ -334,6 +367,74 @@ jobs:
                       f"window_after_failure={window}"]
 
 
+          def retention_lines(document):
+              label = ("Retained settings lane (seeded old v1 Chinese, no click/"
+                       "input)")
+              if blocked is not None:
+                  return [f"- {label}: not attempted: setup did not complete, so "
+                          "no retention result is claimed."]
+              retention = document.get("retention") if isinstance(document, dict) else None
+              if not isinstance(retention, dict):
+                  return [unproven(label, "this run left no retention record")]
+              if outcomes["trial"] != "success":
+                  return [unproven(label, "the trial step did not succeed")]
+              windows = retention.get("windows")
+              expected = (
+                  "success_old_bootstrap", "success_new_apply",
+                  "failure_old_bootstrap", "failure_restored_old",
+              )
+              if not isinstance(windows, dict) or any(
+                      not isinstance(windows.get(key), dict) for key in expected):
+                  return [unproven(label, "the four independent phase witnesses "
+                                          "are incomplete")]
+              if (
+                  retention.get("seed_equal_across_phases") is not True
+                  or retention.get("file_sha_unchanged") is not True
+              ):
+                  return [unproven(label, "the seeded file digest was not identical "
+                                          "across every phase")]
+              rows = [f"- {label}: status={retention.get('status')!r} "
+                      f"seed={retention.get('seed_sha256')}"]
+              for key in expected:
+                  record = windows[key]
+                  status = record.get("status")
+                  verdict = text_of(record.get("ocr"), "verdict")
+                  version = text_of(record, "version")
+                  pid = record.get("pid")
+                  if (
+                      status not in ("proven", "unproven")
+                      or verdict not in ("proven", "unproven")
+                      or version is None
+                      or isinstance(pid, bool)
+                      or not isinstance(pid, int)
+                      or record.get("file_unchanged") is not True
+                      or record.get("cleanup_absent") is not True
+                  ):
+                      rows.append(
+                          f"  - {key}: not proven: incomplete phase record"
+                      )
+                      continue
+                  if verdict == "proven":
+                      chinese = record.get("ocr", {}).get("chinese")
+                      if not isinstance(chinese, list) or not chinese:
+                          rows.append(
+                              f"  - {key}: not proven: OCR has no Chinese marker"
+                          )
+                          continue
+                      rows.append(
+                          f"  - {key}: status={status} version={version} "
+                          f"pid={pid} ocr={verdict} "
+                          f"chinese={'|'.join(chinese)[:160]}"
+                      )
+                  else:
+                      reason = text_of(record.get("ocr"), "reason") or "OCR unavailable"
+                      rows.append(
+                          f"  - {key}: status={status} version={version} "
+                          f"pid={pid} ocr={verdict} reason={reason}"
+                      )
+              return rows
+
+
           document = None
           if blocked is None:
               try:
@@ -367,6 +468,7 @@ jobs:
 
           lines.extend(apply_lines(document if blocked is None else None))
           lines.extend(failure_lines(document if blocked is None else None))
+          lines.extend(retention_lines(document))
 
           if (
               document is not None
@@ -381,10 +483,15 @@ jobs:
           lines.extend([
               "",
               "- Scope: this job proves only archive verification, installation, "
-              "launch, and the exact exit-23 failure with old-version restore, and "
-              "only for the lanes whose rows above are complete. It makes "
-              "no Settings or Key retention claim: no Settings edit, "
-              "Keychain write, Key/Test/Save action, or Key material is involved.",
+              "launch, the exact exit-23 failure with old-version restore, and the "
+              "seeded ordinary preferences read-back, and only for the rows above "
+              "that are complete. The retention lane seeds the pinned Chinese v1 "
+              "record on the actual hosted account home and reads the real "
+              "installed PID's window with Vision OCR; a missing screenshot or OCR "
+              "is reported as not proven, never as a pass. It makes no Settings-edit "
+              "or Key retention claim: no click, key input, Accessibility prompt, "
+              "TCC change, Keychain write, Key/Test/Save action, or Key material is "
+              "involved.",
               "- Staging is the #90 signed-loopback path with in-process "
               "transient test signing only: the locally built archive is signed by "
               "that test path, staged in a fresh lane workspace, and handed to the "

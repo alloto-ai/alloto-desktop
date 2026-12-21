@@ -331,6 +331,60 @@ class OrchestrationTests(unittest.TestCase):
         self.old_size = old_size
         self.calls: list[dict] = []
 
+    def retention_result(self, phase: str, version: str, workspace: Path) -> dict:
+        role = MODULE.RETENTION_ROLES[phase]
+        expected = "0.1.64" if phase in ("bootstrap", "fail") else version
+        seed_sha = hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest()
+        return {
+            "schema": 1,
+            "mode": MODULE.RETENTION_MODE,
+            "enabled": True,
+            "phase": phase,
+            "role": role,
+            "status": "proven",
+            "account_home": "/Users/runner",
+            "volume": {"filesystem": "apfs", "mount_point": "/System/Volumes/Data",
+                       "device": "disk3s5", "apfs_container": "disk3"},
+            "root_absent_before": True,
+            "seed": {
+                "path": "/Users/runner/Library/Application Support/Alloto/desktop/preferences",
+                "sha256": seed_sha,
+                "bytes": len(MODULE.HOSTED.RETENTION_SEED),
+                "file_mode": "0600",
+                "uid": 501,
+                "values": MODULE.RETENTION_VALUES,
+                "dir_chain": [],
+            },
+            "locale": {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8",
+                       "LC_MESSAGES": None, "system_language": "english",
+                       "selected_language": "chinese"},
+            "window": {
+                "role": role,
+                "phase": phase,
+                "version": expected,
+                "pid": 4242,
+                "environment_mode": "native",
+                "environment_witness": {"HOME": "/Users/runner",
+                                        "CFFIXED_USER_HOME": None},
+                "window": {"line": "7 4242 900 700 foreground=true",
+                           "window_id": "7", "foreground": True},
+                "screenshot": {"ok": True, "sha256": "a" * 64,
+                               "dimensions": "900x700",
+                               "file": "screenshots/retention.png"},
+                "ocr": {
+                    "verdict": "proven",
+                    "reason": None,
+                    "chinese": [MODULE.HOSTED.CHINESE_TITLE],
+                    "english": [],
+                    "observed": [MODULE.HOSTED.CHINESE_TITLE],
+                },
+            },
+            "file": {"sha256": seed_sha, "bytes": len(MODULE.HOSTED.RETENTION_SEED),
+                     "mode": "0600", "uid": 501, "unchanged": True},
+            "cleanup": {"removed": ["preferences", "desktop", "Alloto"],
+                        "paths_absent_after": True, "refused": False},
+        }
+
     def native_result(self, phase: str, path: Path, sha: str,
                       size: int, version: str, workspace: Path) -> dict:
         kind = "dmg" if phase == "bootstrap" else "archive"
@@ -344,6 +398,7 @@ class OrchestrationTests(unittest.TestCase):
             "executable_sha256": "b" * 64 if phase == "fail" else "c" * 64,
             "installed_path": str(workspace / "scratch" / "Applications" / "Alloto.app"),
             "artifact_kind": kind,
+            "pid_proof": {"pid": 4242, "window": {"window_id": "7"}},
             "staged": {
                 "kind": kind,
                 "path": str(path),
@@ -356,6 +411,7 @@ class OrchestrationTests(unittest.TestCase):
                 "run_attempt": "2",
                 "workspace": str(workspace),
             },
+            "retention": self.retention_result(phase, version, workspace),
         }
         if phase in ("apply", "fail"):
             result["old"] = {"version": "0.1.64"}
@@ -523,6 +579,23 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(failure["fail"]["status"], "restored")
         self.assertEqual(failure["fail"]["attempted_version"], "0.1.72")
         self.assertEqual(result["native_evidence"]["failure"]["restored_version"], "0.1.64")
+        self.assertEqual(result["retention"]["status"], "proven")
+        self.assertEqual(
+            set(result["retention"]["windows"]),
+            {"success_old_bootstrap", "success_new_apply",
+             "failure_old_bootstrap", "failure_restored_old"},
+        )
+        self.assertTrue(result["retention"]["seed_equal_across_phases"])
+        self.assertTrue(result["retention"]["file_sha_unchanged"])
+        self.assertEqual(
+            result["retention"]["seed_sha256"],
+            hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest(),
+        )
+        for lane in (success, failure):
+            self.assertEqual(
+                set(lane["retention"]), {"old-bootstrap", "new-apply"} if lane is success
+                else {"old-bootstrap", "restored-old"},
+            )
         native_calls = [call for call in self.calls if call["phase"] != "bootstrap"]
         for call in native_calls:
             lane = success if call["phase"] == "apply" else failure
@@ -568,6 +641,39 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(json.loads(output)["status"], "failed")
         self.assertFalse(json.loads(output)["signed_evidence"])
+
+    def test_a_missing_retention_witness_fails_the_trial(self) -> None:
+        def without_retention(**kwargs):
+            result = self.native_result(
+                kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
+                kwargs["version"], kwargs["workspace"],
+            )
+            if kwargs["phase"] != "bootstrap":
+                result.pop("retention")
+            return result
+
+        code, output, _ = self.run_main(native=without_retention)
+        self.assertEqual(code, 1)
+        result = json.loads(output)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["signed_evidence"])
+        self.assertIn("retention", result["error"])
+
+    def test_the_native_driver_is_invoked_with_the_retention_flag(self) -> None:
+        workspace = self.runner_temp / "lane-success"
+        workspace.mkdir(exist_ok=True)
+        completed = mock.Mock(returncode=0, stdout='{"ok": true}', stderr="")
+        with mock.patch.object(MODULE.subprocess, "run", return_value=completed) as run:
+            MODULE.run_native_phase(
+                phase="bootstrap", workspace=workspace, artifact_kind="dmg",
+                path=self.old_dmg, sha256=self.old_sha, size=self.old_size,
+                version="0.1.64",
+            )
+        command = run.call_args.args[0]
+        self.assertIn("--retention-seed", command)
+        self.assertTrue(
+            command[2].endswith("scripts/release/upgrade/macos_hosted_signed_trial.py")
+        )
 
     def test_the_cargo_staging_command_is_exact_and_must_exit_zero(self):
         lane = self.runner_temp / "lane-success"
