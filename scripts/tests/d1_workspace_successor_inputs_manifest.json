@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "check": "d1-workspace-successor-inputs",
+  "historical": {
+    "lock_sha256": "4773def655a0a67b3dd2ef7e14b1f54540ea3d027ea43f1492ee4e4859f3574f",
+    "ledger_sha256": "4800c3824a1c0eb1afe39827f0d35a63ad14dcc641d44b5b8989f7b3514cd482",
+    "registry_git_records_sha256": "39f83d91d53aae9705ae8355a531d0322e15074c5c731a39ddfa77c92512c8e4",
+    "counts": {
+      "packages": 659,
+      "registry": 638,
+      "git": 18,
+      "workspace": 3
+    }
+  },
+  "successor": {
+    "commit": "bb9962a18f78cb2f6d403462999df0e8fd1e878cbc613dd68ae4a697f6e5c02f",
+    "tree": "6dc9ba18ac33e875be419598b9a3e841c5799ade9d41b9244dba97f7e695acd3",
+    "lock_sha256": "bd65dc80f5a711f1ce96d48f14ec7c9a08cb2c32127b7ac22b668a6391614edd",
+    "counts": {
+      "packages": 659,
+      "registry": 638,
+      "git": 18,
+      "workspace": 3
+    },
+    "workspace_packages": [
+      {
+        "name": "alloto-core",
+        "version": "0.1.0"
+      },
+      {
+        "name": "alloto-credentials",
+        "version": "0.1.0"
+      },
+      {
+        "name": "alloto-desktop",
+        "version": "0.1.0"
+      }
+    ],
+    "reviewed_edges": {
+      "alloto-core": [
+        "tempfile",
+        "toml_edit 0.22.27"
+      ],
+      "alloto-desktop": [
+        "serde_json"
+      ]
+    },
+    "inputs": {
+      "Cargo.toml": "a94a2810abaa6768b684cd43977a3635b7b896325afda1e6b6608dfac006295d",
+      "Cargo.lock": "bd65dc80f5a711f1ce96d48f14ec7c9a08cb2c32127b7ac22b668a6391614edd",
+      "crates/alloto-core/Cargo.toml": "b64e794e313c39a60b99b3488ac6d0699dd9828523dc3a84bed467786e07b05d",
+      "crates/alloto-credentials/Cargo.toml": "3ee8f16d4dd2994575545b073ed28e148d822a308b618b9f3bd002b1e63fb1e5",
+      "crates/alloto-desktop/Cargo.toml": "f04816f973a6b4d34e0775c60f6096ae76699da39a93ec14f825aa92ee8c88d9"
+    }
+  }
+}
