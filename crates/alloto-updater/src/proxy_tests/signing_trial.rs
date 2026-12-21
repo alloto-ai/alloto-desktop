@@ -34,7 +34,7 @@ use std::{
     collections::BTreeMap,
     env, fs, io,
     net::{SocketAddr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -53,14 +53,28 @@ use super::{CertMaterial, READ_TIMEOUT, Response, parse_head, read_head, write_r
 use crate::{
     Arch, Artifact, CATALOG_SCHEMA, CATALOG_SIGNING_CONTEXT, CatalogPayload, CatalogStateStore,
     CheckError, CheckOutcome, CheckStatus, DownloadError, ENVELOPE_SCHEMA, Error as VerifyError,
-    HandoffOutcome, MACOS_MINIMUM, Os, PRODUCTION_UPDATE_PUBLIC_KEY, Release, ReleaseSources,
-    ReqwestTransport, Sha256Digest, Target, TransportConfig, UpdateKey, VerifiedUpdate,
-    check_and_download_update_persisted, check_update_persisted, verify_catalog,
+    HandoffOutcome, InstallTrial, MACOS_MINIMUM, Os, PRODUCTION_UPDATE_PUBLIC_KEY, Release,
+    ReleaseSources, ReqwestTransport, Sha256Digest, StageOutcome, TRIAL_MAX_IN_MEMORY_BYTES,
+    Target, TransportConfig, UpdateKey, VerifiedUpdate, check_and_download_update_persisted,
+    check_update_persisted, verify_catalog,
 };
 
 const TRIAL_RELEASE: &str = "0.2.0";
 const TRIAL_INSTALLED: &str = "0.1.0";
 const ARTIFACT_FILE: &str = "Alloto-0.2.0.dmg";
+
+/// Explicit opt-in for the real-DMG trial. Nothing runs without it, and it is
+/// additionally `#[ignore]` so the normal test suite never starts it.
+const REAL_DMG_OPT_IN_ENV: &str = "ALLOTO_MACOS_SIGNED_TRIAL";
+/// The disposable Tart guest marker used by the macOS overlay harness.
+const TART_GUEST_ENV: &str = "TART_CI";
+const REAL_DMG_PATH_ENV: &str = "ALLOTO_SIGNED_TRIAL_DMG";
+const REAL_DMG_SOURCE_ENV: &str = "ALLOTO_SIGNED_TRIAL_SOURCE_SHA256";
+const REAL_DMG_WORKSPACE_ENV: &str = "ALLOTO_SIGNED_TRIAL_WORKSPACE";
+const REAL_DMG_EXPECTED_ENV: &str = "ALLOTO_SIGNED_TRIAL_EXPECTED_VERSION";
+const REAL_DMG_INSTALLED_ENV: &str = "ALLOTO_SIGNED_TRIAL_INSTALLED_VERSION";
+const REAL_DMG_JSON_PREFIX: &str = "ALLOTO_SIGNED_TRIAL_JSON:";
+const REAL_DMG_REPORT_FILE: &str = "signed-trial.json";
 
 static NEXT_TRIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -289,10 +303,22 @@ struct SignedTrial {
     conflict_envelope: Vec<u8>,
     tampered_envelope: Vec<u8>,
     sources: ReleaseSources,
+    release: Version,
+    file_name: String,
 }
 
 impl SignedTrial {
     fn new() -> Self {
+        Self::with_artifact(
+            b"signed alloto loopback trial artifact bytes".to_vec(),
+            TRIAL_RELEASE,
+            ARTIFACT_FILE,
+        )
+    }
+
+    /// Build the same signed loopback world around an explicitly supplied
+    /// artifact. The caller owns the bytes; nothing is written outside `dir`.
+    fn with_artifact(artifact: Vec<u8>, release: &str, file_name: &str) -> Self {
         let dir = TrialDir::new();
 
         let signing_key = ephemeral_signing_key();
@@ -300,16 +326,15 @@ impl SignedTrial {
         let key = UpdateKey::from_base64(&public_key)
             .expect("the ephemeral trial key is a valid Ed25519 public key");
 
-        let artifact = b"signed alloto loopback trial artifact bytes".to_vec();
         let signature = sign_artifact(&signing_key, &artifact);
 
         let envelope = sign_catalog(
             &signing_key,
-            &catalog_payload(2, TRIAL_RELEASE, ARTIFACT_FILE, &artifact, &signature),
+            &catalog_payload(2, release, file_name, &artifact, &signature),
         );
         let stale_envelope = sign_catalog(
             &signing_key,
-            &catalog_payload(1, TRIAL_RELEASE, ARTIFACT_FILE, &artifact, &signature),
+            &catalog_payload(1, release, file_name, &artifact, &signature),
         );
         let conflict_envelope = sign_catalog(
             &signing_key,
@@ -317,7 +342,7 @@ impl SignedTrial {
         );
         let tampered_envelope = tamper_catalog_signature(&envelope);
 
-        let artifact_path = artifact_path_in_catalog(TRIAL_RELEASE, ARTIFACT_FILE);
+        let artifact_path = artifact_path_in_catalog(release, file_name);
         let origin = Arc::new(Mutex::new(OriginState::new(
             &artifact_path,
             envelope.clone(),
@@ -345,6 +370,8 @@ impl SignedTrial {
             tampered_envelope,
             sources: ReleaseSources::new("alloto-labs", "alloto-desktop")
                 .expect("valid trial release sources"),
+            release: Version::parse(release).expect("valid trial release version"),
+            file_name: file_name.to_owned(),
         }
     }
 
@@ -420,7 +447,8 @@ impl SignedTrial {
         Request {
             host: "github.com",
             path: format!(
-                "/alloto-labs/alloto-desktop/releases/download/v{TRIAL_RELEASE}/{ARTIFACT_FILE}"
+                "/alloto-labs/alloto-desktop/releases/download/v{}/{}",
+                self.release, self.file_name
             ),
         }
     }
@@ -484,6 +512,153 @@ fn installed() -> Version {
 
 fn release_version() -> Version {
     Version::parse(TRIAL_RELEASE).expect("valid trial release version")
+}
+
+/// Inputs for the explicitly opted-in, disposable real-DMG trial.
+struct RealDmgTrial {
+    dmg: PathBuf,
+    source_sha256: Option<Sha256Digest>,
+    workspace: PathBuf,
+    expected: Version,
+    installed: Version,
+}
+
+/// Parse the opt-in trial inputs without reading the DMG.
+///
+/// The test is `#[ignore]` and additionally returns `None` unless the explicit
+/// opt-in marker is set, so an ordinary `cargo test` never reaches this code.
+/// An explicitly opted-in run on the wrong host shape fails instead of silently
+/// skipping, because that run cannot produce disposable-guest evidence.
+fn real_dmg_trial_config() -> Option<RealDmgTrial> {
+    if env::var_os(REAL_DMG_OPT_IN_ENV).is_none() {
+        eprintln!("{REAL_DMG_OPT_IN_ENV} is not set; skipping the real-DMG signed trial");
+        return None;
+    }
+    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
+        panic!("the real-DMG signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest");
+    }
+    if std::env::consts::ARCH != "aarch64" {
+        panic!("the real-DMG signed trial requires an ARM64 host");
+    }
+
+    let dmg = require_absolute_regular_file(
+        Path::new(
+            &env::var_os(REAL_DMG_PATH_ENV)
+                .unwrap_or_else(|| panic!("{REAL_DMG_PATH_ENV} must name the approved DMG")),
+        ),
+        "staged DMG input",
+    );
+    let source_sha256 = env::var(REAL_DMG_SOURCE_ENV).ok().map(|value| {
+        Sha256Digest::from_hex(&value).unwrap_or_else(|_| {
+            panic!("{REAL_DMG_SOURCE_ENV} must be 64 lowercase hexadecimal characters")
+        })
+    });
+    let workspace = require_absolute_directory(
+        Path::new(&env::var_os(REAL_DMG_WORKSPACE_ENV).unwrap_or_else(|| {
+            panic!("{REAL_DMG_WORKSPACE_ENV} must name a disposable, owner-only workspace")
+        })),
+        "workspace",
+    );
+    let expected = parse_stable_version(
+        &env::var(REAL_DMG_EXPECTED_ENV)
+            .unwrap_or_else(|_| panic!("{REAL_DMG_EXPECTED_ENV} must name the DMG version")),
+        "expected version",
+    );
+    let installed = env::var(REAL_DMG_INSTALLED_ENV)
+        .map(|value| parse_stable_version(&value, "installed version"))
+        .unwrap_or_else(|_| {
+            Version::parse(TRIAL_INSTALLED).expect("valid trial installed version")
+        });
+    assert!(
+        installed < expected,
+        "the real-DMG trial requires installed {installed} to be older than expected {expected}"
+    );
+
+    Some(RealDmgTrial {
+        dmg,
+        source_sha256,
+        workspace,
+        expected,
+        installed,
+    })
+}
+
+fn parse_stable_version(value: &str, label: &str) -> Version {
+    let version =
+        Version::parse(value).unwrap_or_else(|_| panic!("{label} is not SemVer: {value}"));
+    assert!(
+        version.pre.is_empty() && version.build.is_empty(),
+        "{label} must be a stable SemVer release: {value}"
+    );
+    version
+}
+
+fn require_absolute_regular_file(path: &Path, label: &str) -> PathBuf {
+    assert!(
+        path.is_absolute(),
+        "{label} must be an absolute path: {path:?}"
+    );
+    let metadata = fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("{label} cannot be inspected: {error}"));
+    assert!(
+        metadata.file_type().is_file(),
+        "{label} must be a regular file, not a symlink or directory: {path:?}"
+    );
+    fs::canonicalize(path).unwrap_or_else(|error| panic!("{label} cannot be resolved: {error}"))
+}
+
+fn require_absolute_directory(path: &Path, label: &str) -> PathBuf {
+    assert!(
+        path.is_absolute(),
+        "{label} must be an absolute path: {path:?}"
+    );
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            assert!(
+                metadata.is_dir() && !metadata.file_type().is_symlink(),
+                "{label} must be a plain directory: {path:?}"
+            );
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir(path)
+                .unwrap_or_else(|error| panic!("{label} cannot be created: {error}"));
+        }
+        Err(error) => panic!("{label} cannot be inspected: {error}"),
+    }
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|error| panic!("{label} cannot be made owner-only: {error}"));
+    fs::canonicalize(path).unwrap_or_else(|error| panic!("{label} cannot be resolved: {error}"))
+}
+
+fn is_safe_trial_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+/// Write the ready report exactly once, owner-only and flushed. A prior report
+/// is never overwritten, so a reused workspace fails instead of acknowledging a
+/// stale result.
+fn write_trial_report(path: &Path, report: &serde_json::Value) {
+    use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true).mode(0o600);
+    let mut file = options
+        .open(path)
+        .unwrap_or_else(|error| panic!("cannot create the signed-trial report: {error}"));
+    let mut bytes = serde_json::to_vec_pretty(report).expect("serialize the signed-trial report");
+    bytes.push(b'\n');
+    file.write_all(&bytes)
+        .unwrap_or_else(|error| panic!("cannot write the signed-trial report: {error}"));
+    file.sync_all()
+        .unwrap_or_else(|error| panic!("cannot flush the signed-trial report: {error}"));
 }
 
 fn artifact_path_in_catalog(version: &str, file_name: &str) -> String {
@@ -767,6 +942,319 @@ fn manual_check_records_replay_state_and_only_the_confirmed_download_verifies() 
     assert_eq!(
         fs::read(store.path()).expect("read the recorded trial state"),
         recorded_state
+    );
+}
+
+#[test]
+fn verified_download_stages_exact_bytes_and_the_catalog_record_survives_rollback() {
+    let trial = SignedTrial::new();
+    let config = trial.config();
+    let target = trial.target();
+    let store = trial.store();
+    let staging_root = trial.dir.join("install-trial");
+
+    // This trial build still ships no production trust.
+    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
+
+    // The manual check records the accepted manifest and requests no artifact.
+    let check = check_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        target,
+        installed(),
+        &store,
+    )
+    .expect("the manual check completes");
+    let CheckStatus::Available(plan) = check else {
+        panic!("expected an available trial update, got {check:?}");
+    };
+    assert_eq!(plan.version(), &release_version());
+    assert_eq!(plan.generation(), 2);
+    assert_eq!(trial.requests(), vec![catalog_request()]);
+    assert!(
+        !staging_root.exists(),
+        "a check must not create an install-trial root or stage anything"
+    );
+
+    // Only the explicit confirmed download requests and verifies the artifact.
+    let outcome = check_and_download_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        &trial.sources,
+        target,
+        installed(),
+        &store,
+    )
+    .expect("the confirmed download completes");
+    let handoff = VerifiedUpdate::from_outcome(outcome, &trial.key)
+        .expect("the verified outcome is a handoff");
+    let HandoffOutcome::Verified(update) = handoff else {
+        panic!("expected a verified trial update, got {handoff:?}");
+    };
+    assert_eq!(update.bytes(), trial.artifact.as_slice());
+    assert_eq!(
+        trial.requests(),
+        vec![
+            catalog_request(),
+            catalog_request(),
+            trial.artifact_request()
+        ]
+    );
+    assert!(
+        !staging_root.exists(),
+        "the download verifies bytes but must not stage them by itself"
+    );
+
+    // The guarded handoff is the only input the install-trial seam accepts.
+    let mut install = InstallTrial::create(&staging_root).expect("create the staging root");
+    let StageOutcome::Staged(staged) = install.stage(&update).expect("stage the verified update")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert!(!staged.already_staged);
+    assert_eq!(staged.version, release_version());
+    assert_eq!(staged.generation, 2);
+    assert_eq!(staged.file_name, ARTIFACT_FILE);
+    assert_eq!(staged.size, trial.artifact.len() as u64);
+    assert_eq!(staged.sha256, Sha256Digest::of(&trial.artifact));
+    assert_eq!(
+        fs::read(&staged.payload_path).expect("read the staged payload"),
+        trial.artifact,
+        "staging must write the exact verified artifact bytes"
+    );
+    assert_eq!(install.state().active, None);
+    assert_eq!(
+        install
+            .state()
+            .pending
+            .as_ref()
+            .expect("the update is pending")
+            .version,
+        release_version()
+    );
+
+    let accepted = store
+        .load()
+        .expect("load the trial state")
+        .expect("the manifest is accepted")
+        .last_accepted();
+    assert_eq!(accepted.generation, 2);
+
+    // A synthetic failed startup rolls the install back without touching the
+    // catalog acceptance record, so a later catalog cannot be older than 2.
+    let rollback = install
+        .rollback_failed_startup()
+        .expect("a failed startup may be rolled back");
+    assert_eq!(rollback.restored, None);
+    assert_eq!(rollback.cleared_pending.version, release_version());
+    assert_eq!(install.state().pending, None);
+    assert_eq!(
+        store
+            .load()
+            .expect("load the trial state")
+            .expect("the acceptance record survives a rollback")
+            .last_accepted(),
+        accepted
+    );
+
+    // The same verified update can be staged again after the failure.
+    let StageOutcome::Staged(retried) = install.stage(&update).expect("retry the verified update")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(retried.version, staged.version);
+    assert_eq!(retried.sha256, staged.sha256);
+    assert_eq!(
+        fs::read(&retried.payload_path).expect("read the retried payload"),
+        trial.artifact
+    );
+}
+
+#[test]
+#[ignore = "opt-in macOS ARM64 disposable real-DMG trial; see README"]
+fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
+    let Some(inputs) = real_dmg_trial_config() else {
+        return;
+    };
+
+    let metadata = fs::symlink_metadata(&inputs.dmg).expect("inspect the DMG input");
+    let size = metadata.len();
+    assert!(size > 0, "the DMG input is empty");
+    assert!(
+        size <= TRIAL_MAX_IN_MEMORY_BYTES,
+        "the DMG input exceeds the trial in-memory budget"
+    );
+    let bytes = fs::read(&inputs.dmg).expect("read the approved DMG input");
+    assert_eq!(
+        bytes.len() as u64,
+        size,
+        "the DMG input changed while reading"
+    );
+    let file_name = inputs
+        .dmg
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the DMG file name is UTF-8");
+    assert!(
+        is_safe_trial_file_name(file_name),
+        "the DMG file name is not a safe immutable artifact name: {file_name:?}"
+    );
+    let sha256 = Sha256Digest::of(&bytes);
+    if let Some(approved) = inputs.source_sha256 {
+        assert_eq!(
+            sha256, approved,
+            "the DMG input does not match the pinned historical #63 digest"
+        );
+    }
+    let expected = inputs.expected.to_string();
+
+    // The ephemeral loopback key is minted in process. This build still ships
+    // no production trust, so production updates remain disabled.
+    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
+    let trial = SignedTrial::with_artifact(bytes.clone(), &expected, file_name);
+    let config = trial.config();
+    let target = trial.target();
+    let store = trial.store();
+    let staging_root = inputs.workspace.join("staged-trial");
+    assert!(
+        !staging_root.exists(),
+        "the disposable workspace must not already contain a staging root: {staging_root:?}"
+    );
+
+    // Step 1: the manual check records the accepted manifest and fetches no
+    // artifact. It must not create or stage anything.
+    let check = check_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the manual signed check completes");
+    let CheckStatus::Available(plan) = check else {
+        panic!("expected the real DMG release to be available, got {check:?}");
+    };
+    assert_eq!(plan.version(), &inputs.expected);
+    assert_eq!(trial.requests(), vec![catalog_request()]);
+    assert!(!staging_root.exists(), "a check must not stage anything");
+
+    // Step 2: only the explicit confirmed download requests and verifies the
+    // artifact. The bytes still do not become an installable file yet.
+    let outcome = check_and_download_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        &trial.sources,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the confirmed signed download completes");
+    let handoff = VerifiedUpdate::from_outcome(outcome, &trial.key)
+        .expect("the verified outcome is a handoff");
+    let HandoffOutcome::Verified(update) = handoff else {
+        panic!("expected the signed DMG to verify, got {handoff:?}");
+    };
+    assert_eq!(update.version(), &inputs.expected);
+    assert_eq!(update.bytes(), bytes.as_slice());
+    assert_eq!(
+        trial.requests(),
+        vec![
+            catalog_request(),
+            catalog_request(),
+            trial.artifact_request()
+        ]
+    );
+    assert!(
+        !staging_root.exists(),
+        "a verified download must not stage before the caller asks"
+    );
+
+    // Step 3: the guarded VerifiedUpdate is staged into the disposable root.
+    let mut install = InstallTrial::create(&staging_root).expect("create the staging root");
+    let StageOutcome::Staged(staged) = install.stage(&update).expect("stage the signed DMG") else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(staged.version, inputs.expected);
+    assert_eq!(staged.generation, 2);
+    assert_eq!(staged.file_name, file_name);
+    assert_eq!(staged.size, size);
+    assert_eq!(staged.sha256, sha256);
+    assert_eq!(
+        fs::read(&staged.payload_path).expect("read the staged DMG"),
+        bytes,
+        "the staged DMG must be byte-for-byte the approved input"
+    );
+
+    let accepted = store
+        .load()
+        .expect("load the durable catalog state")
+        .expect("the real signed catalog is accepted")
+        .last_accepted();
+    assert_eq!(accepted.generation, 2);
+    assert_eq!(
+        accepted.payload_sha256,
+        trial.acceptance().payload_sha256,
+        "the accepted manifest is the signed loopback catalog"
+    );
+
+    // Step 4: a synthetic failed startup must not lower or clear the accepted
+    // catalog generation; the same verified DMG can then be staged again.
+    install
+        .rollback_failed_startup()
+        .expect("a failed startup may be rolled back");
+    assert_eq!(install.state().pending, None);
+    assert_eq!(
+        store
+            .load()
+            .expect("load the durable catalog state")
+            .expect("the catalog record survives the rollback")
+            .last_accepted(),
+        accepted
+    );
+
+    let StageOutcome::Staged(ready) = install.stage(&update).expect("restage the signed DMG")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(ready.version, inputs.expected);
+    assert_eq!(ready.sha256, sha256);
+    assert_eq!(
+        fs::read(&ready.payload_path).expect("read the restaged DMG"),
+        bytes
+    );
+
+    // The helper handoff carries only staging evidence: no installer ran, no
+    // PID exists yet, and no host or user data was written.
+    let report = serde_json::json!({
+        "schema": "alloto-macos-signed-trial/v1",
+        "status": "ready",
+        "source": "signed-loopback-real-dmg",
+        "version": ready.version.to_string(),
+        "expected_version": ready.version.to_string(),
+        "generation": ready.generation,
+        "file_name": ready.file_name,
+        "staged_dmg": ready.payload_path.display().to_string(),
+        "staged_sha256": ready.sha256.to_hex(),
+        "staged_size": ready.size,
+        "workspace": inputs.workspace.display().to_string(),
+        "trial_root": staging_root.display().to_string(),
+        "installed_version": inputs.installed.to_string(),
+        "catalog_payload_sha256": accepted.payload_sha256.to_hex(),
+        "source_sha256": sha256.to_hex(),
+        "source_sha256_pinned": inputs.source_sha256.is_some(),
+        "payload_reverified": true,
+        "installer_executed": false,
+        "host_data_written": false
+    });
+    let report_path = inputs.workspace.join(REAL_DMG_REPORT_FILE);
+    write_trial_report(&report_path, &report);
+    println!(
+        "{REAL_DMG_JSON_PREFIX}{}",
+        serde_json::to_string(&report).expect("serialize the ready report")
     );
 }
 
