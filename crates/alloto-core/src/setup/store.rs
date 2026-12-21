@@ -2211,7 +2211,6 @@ mod validation_tests {
         );
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn rollback_recreates_a_missing_target_only_from_its_verified_backup() {
@@ -2243,7 +2242,6 @@ mod validation_tests {
         assert_eq!(fs::read(&reverse).unwrap(), b"after");
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn rollback_record_fixture(
         reverse: bool,
         forward: bool,
