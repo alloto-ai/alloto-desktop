@@ -112,8 +112,9 @@ impl UpdateBackend for HeadlessUpdateBackend {
         progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<StagedUpdate, Issue> {
         self.download_calls.fetch_add(1, Ordering::SeqCst);
-        progress(UpdateProgress::new(1, 2));
-        progress(UpdateProgress::new(2, 2));
+        for downloaded in 1..=4096 {
+            progress(UpdateProgress::new(downloaded, 4096));
+        }
         Ok(StagedUpdate {
             version: "9.9.9".to_owned(),
         })
@@ -2339,6 +2340,31 @@ async fn startup_update_check_needs_a_supported_backend_and_a_saved_opt_in(
         })
         .expect("window read");
 
+    // Even the preview's inline check is manual-only.
+    let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let mut preview = UiSession::new(
+        Box::new(FakeCore::with_stats(Scenario::Full, stats.clone())),
+        Language::Chinese,
+    )
+    .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::with_value(
+        ui::preferences::SettingsPreferences {
+            sync_new_models: false,
+            auto_update: true,
+        },
+    )));
+    preview.state.simulated = true;
+    assert!(preview.update_supported());
+    let window = cx.add_window(|_, _| AllotoApp::new(preview));
+    drain_background(cx, &window);
+    assert_eq!(stats.borrow().update_calls, 0);
+    window
+        .update(cx, |app, _, _| {
+            assert_eq!(app.session().state.settings.update, UpdateState::Idle);
+            assert!(app.session_mut().begin_update_check().is_none());
+        })
+        .expect("window update");
+    assert_eq!(stats.borrow().update_calls, 1);
+
     // A supported backend without the saved opt-in does not check either.
     let off_backend = Arc::new(HeadlessUpdateBackend::default());
     let off = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
@@ -2430,10 +2456,26 @@ async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext
         .read_with(cx, |app, _| {
             assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
             assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
-            assert!(
-                app.update_progress_notifications() >= 1,
-                "partial download progress reached the Downloading state"
+            assert_eq!(
+                app.update_progress_notifications(),
+                1,
+                "the worker's burst reached the UI as one coalesced update"
             );
+            assert_eq!(
+                app.session().state.settings.update,
+                UpdateState::Downloading {
+                    version: "9.9.9".to_owned(),
+                    progress: UpdateProgress::new(4096, 4096),
+                },
+                "the newest report is visible before the outcome is delivered"
+            );
+        })
+        .expect("window read");
+    cx.background_executor
+        .advance_clock(StdDuration::from_millis(16));
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
             assert_eq!(
                 app.session().state.settings.update,
                 UpdateState::Staged("9.9.9".to_owned())

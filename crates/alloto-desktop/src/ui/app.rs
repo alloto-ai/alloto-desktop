@@ -8,7 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::prelude::*;
@@ -23,13 +23,11 @@ use zeroize::Zeroizing;
 use super::assets;
 use super::contract::{
     ClientId, ClientStatus, ConfigureMethod, NetworkState, OutcomeStatus, Scope, Target,
-    TargetOutcome, UpdateProgress,
+    TargetOutcome,
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
 use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
-use super::model::{
-    KeyState, ManualField, Screen, UiSession, UpdateAttempt, UpdateJob, UpdateState,
-};
+use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateState};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
@@ -425,42 +423,40 @@ impl AllotoApp {
     /// Run one signed-update step on the background executor. A backend that is
     /// absent (the ordinary launch) returns no job, so nothing is spawned.
     ///
-    /// A download forwards each bounded progress report from the worker to the
-    /// UI thread tagged with its attempt, and every result carries the attempt
-    /// it belongs to; the session drops reports and results that no longer
-    /// match the attempt it is waiting for.
+    /// A download keeps only the latest report for its own attempt. The UI
+    /// samples it at most once per tick without draining a worker-side queue.
     fn start_update_job(&mut self, job: UpdateJob, cx: &mut Context<Self>) {
         match job {
             UpdateJob::Download(job) => {
-                let (sender, receiver) = mpsc::channel::<(UpdateAttempt, UpdateProgress)>();
+                let attempt = job.attempt();
+                let latest = Arc::new(Mutex::new(None));
+                let worker_latest = latest.clone();
                 let task = cx.background_spawn(async move {
-                    job.execute_with_attempt_progress(|attempt, progress| {
-                        let _ = sender.send((attempt, progress));
+                    job.execute_with_progress(|progress| {
+                        *worker_latest.lock().expect("update progress slot") = Some(progress);
                     })
                 });
                 cx.spawn(async move |this, cx| {
                     loop {
-                        match receiver.try_recv() {
-                            Ok((attempt, progress)) => {
-                                let _ = this.update(cx, |this, cx| {
-                                    if this.session.apply_update_progress(attempt, progress) {
-                                        #[cfg(test)]
-                                        this.update_progress_notifications
-                                            .set(this.update_progress_notifications.get() + 1);
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                            Err(mpsc::TryRecvError::Empty) => {
-                                // Wake soon without pinning the UI thread; the
-                                // reports are bounded and stop when the job's
-                                // sender is dropped.
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(16))
-                                    .await;
-                            }
-                            Err(mpsc::TryRecvError::Disconnected) => break,
+                        // Check completion first so the final report cannot race
+                        // past the last read of the slot.
+                        let finished = task.is_ready();
+                        let progress = latest.lock().expect("update progress slot").take();
+                        if let Some(progress) = progress {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.session.apply_update_progress(attempt, progress) {
+                                    #[cfg(test)]
+                                    this.update_progress_notifications
+                                        .set(this.update_progress_notifications.get() + 1);
+                                    cx.notify();
+                                }
+                            });
+                        } else if finished {
+                            break;
                         }
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
                     }
                     let outcome = task.await;
                     let _ = this.update(cx, |this, cx| {
@@ -2842,7 +2838,7 @@ impl AllotoApp {
         let update_busy =
             self.session.update_pending() || state.settings.update == UpdateState::Restarting;
         let update_locked = update_busy || update_restart_requested;
-        let update_trailing = if update_supported {
+        let update_trailing = if update_supported || update_locked {
             let mut trailing = div().flex().items_center().gap(px(12.));
             if update_busy {
                 trailing = trailing.child(loading_button(
@@ -2947,7 +2943,7 @@ impl AllotoApp {
         } else {
             Some(switch_disabled("toggle-auto-update-disabled", false, theme).into_any_element())
         };
-        let update_subtitle = if update_supported {
+        let update_subtitle = if update_supported || update_locked {
             match &state.settings.update {
                 UpdateState::RestartRequested => self
                     .session

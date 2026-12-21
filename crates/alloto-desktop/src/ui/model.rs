@@ -5,6 +5,7 @@
 //! without opening a window.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloto_core::models as model_api;
 
@@ -356,11 +357,12 @@ struct PendingUpdate {
 }
 
 /// Restart and retry wait while a credential write or a setup/rollback request
-/// is pending, and no new write starts after an accepted restart request.
+/// is pending. A dispatched restart in turn excludes new writes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateGate {
     KeyWrite,
     Configure,
+    RestartInProgress,
     RestartAlreadyRequested,
 }
 
@@ -436,8 +438,6 @@ pub struct UiSession {
     update_retry: Option<UpdateRetry>,
     /// The one background update attempt whose result may still be applied.
     update_pending: Option<PendingUpdate>,
-    /// Monotonic attempt identity handed to every accepted background job.
-    next_update_attempt: u64,
     /// True once the backend accepted a restart request. No later update or
     /// write step starts in this run; a new process is needed to apply it.
     update_handed_off: bool,
@@ -501,7 +501,6 @@ impl UiSession {
             update_staged: None,
             update_retry: None,
             update_pending: None,
-            next_update_attempt: 0,
             update_handed_off: false,
             update_handoff_version: None,
             setup_in_flight: false,
@@ -512,6 +511,9 @@ impl UiSession {
     /// Attach an explicit signed-update backend. Tests and a future trusted
     /// build use this; the ordinary session deliberately attaches none.
     pub fn with_update_backend(mut self, backend: std::sync::Arc<dyn UpdateBackend>) -> Self {
+        if self.restart_write_gate().is_some() {
+            return self;
+        }
         if backend.availability() != UpdateAvailability::Supported {
             self.state.settings.update = UpdateState::Unavailable;
         } else if self.state.settings.update == UpdateState::Unavailable {
@@ -599,8 +601,7 @@ impl UiSession {
     /// previous choice so the screen never claims a preference that was not
     /// stored.
     pub fn set_language_setting(&mut self, setting: LanguageSetting) {
-        if self.update_handed_off {
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
+        if self.refuse_restart_write() {
             return;
         }
         let previous = self.state.language_setting;
@@ -854,7 +855,8 @@ impl UiSession {
     /// persistent platform this needs a successful Test of the current draft
     /// revision; Session-only input is not gated on Test.
     pub fn key_entry_can_save(&self) -> bool {
-        self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
+        self.restart_write_gate().is_none()
+            && self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
     }
 
     pub fn key_entry_is_validating(&self) -> bool {
@@ -975,10 +977,7 @@ impl UiSession {
     }
 
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
-        if self.update_handed_off {
-            // An accepted restart is terminal for this run; do not start a new
-            // credential write that a restart could interrupt.
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
+        if self.refuse_restart_write() {
             return None;
         }
         let before = self.key_entry_revision();
@@ -1274,14 +1273,15 @@ impl UiSession {
         }
         if let Some(gate) = self.update_gate() {
             let notice = match gate {
-                UpdateGate::RestartAlreadyRequested => self.copy().update_restart_succeeded(),
+                UpdateGate::RestartInProgress | UpdateGate::RestartAlreadyRequested => {
+                    self.update_gate_notice(gate)
+                }
                 _ => self.copy().wait_for_pending_request(),
             };
             self.state.notice = Some(notice.to_owned());
             return false;
         }
         if !self.begin_setup_request() {
-            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
             return false;
         }
         let routed = self.configure_inner();
@@ -1356,14 +1356,15 @@ impl UiSession {
         }
         if let Some(gate) = self.update_gate() {
             let notice = match gate {
-                UpdateGate::RestartAlreadyRequested => self.copy().update_restart_succeeded(),
+                UpdateGate::RestartInProgress | UpdateGate::RestartAlreadyRequested => {
+                    self.update_gate_notice(gate)
+                }
                 _ => self.copy().wait_for_pending_request(),
             };
             self.state.notice = Some(notice.to_owned());
             return;
         }
         if !self.begin_setup_request() {
-            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
             return;
         }
         self.retry_target_inner(target);
@@ -1433,12 +1434,7 @@ impl UiSession {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
             return;
         }
-        if self.update_handed_off {
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
-            return;
-        }
         if !self.begin_setup_request() {
-            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
             return;
         }
         self.undo_target_inner(target);
@@ -1482,12 +1478,7 @@ impl UiSession {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
             return;
         }
-        if self.update_handed_off {
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
-            return;
-        }
         if !self.begin_setup_request() {
-            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
             return;
         }
         self.undo_all_inner();
@@ -1562,6 +1553,10 @@ impl UiSession {
     }
 
     fn mark_update_unavailable(&mut self) {
+        if let Some(gate) = self.restart_write_gate() {
+            self.refuse_update_gate(gate);
+            return;
+        }
         self.update_available = None;
         self.update_staged = None;
         self.update_retry = None;
@@ -1586,26 +1581,50 @@ impl UiSession {
             Some(UpdateGate::KeyWrite)
         } else if self.setup_in_flight {
             Some(UpdateGate::Configure)
-        } else if self.update_handed_off {
+        } else {
+            self.restart_write_gate()
+        }
+    }
+
+    fn restart_write_gate(&self) -> Option<UpdateGate> {
+        if self.update_handed_off {
             Some(UpdateGate::RestartAlreadyRequested)
+        } else if self
+            .update_pending
+            .as_ref()
+            .is_some_and(|pending| pending.step == UpdateStep::Restart)
+        {
+            Some(UpdateGate::RestartInProgress)
         } else {
             None
         }
     }
 
-    fn refuse_update_gate(&mut self, gate: UpdateGate) -> bool {
-        let notice = match gate {
+    fn update_gate_notice(&self, gate: UpdateGate) -> &'static str {
+        match gate {
             UpdateGate::KeyWrite => self.copy().update_wait_for_key_write(),
             UpdateGate::Configure => self.copy().update_wait_for_configure(),
+            UpdateGate::RestartInProgress => self.copy().update_busy(),
             UpdateGate::RestartAlreadyRequested => self.copy().update_restart_succeeded(),
+        }
+    }
+
+    fn refuse_restart_write(&mut self) -> bool {
+        let Some(gate) = self.restart_write_gate() else {
+            return false;
         };
-        self.state.settings.notice = Some(notice.to_owned());
+        self.state.notice = Some(self.update_gate_notice(gate).to_owned());
         true
     }
 
+    fn refuse_update_gate(&mut self, gate: UpdateGate) {
+        self.state.settings.notice = Some(self.update_gate_notice(gate).to_owned());
+    }
+
     fn next_update_attempt(&mut self, step: UpdateStep, version: Option<String>) -> UpdateAttempt {
-        self.next_update_attempt = self.next_update_attempt.wrapping_add(1);
-        let attempt = UpdateAttempt(self.next_update_attempt);
+        // Attempts remain distinct even across sessions.
+        static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+        let attempt = UpdateAttempt(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed));
         self.update_pending = Some(PendingUpdate {
             attempt,
             step,
@@ -1650,7 +1669,7 @@ impl UiSession {
     /// preferences were loaded from a durable store, and a supported backend
     /// exists. This is the only automatic update action.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
-        if !self.auto_update_on() || !self.update_supported() {
+        if self.update_backend.is_none() || !self.auto_update_on() {
             return None;
         }
         self.begin_update_check()
@@ -1767,11 +1786,6 @@ impl UiSession {
             return None;
         }
         if let Some(gate) = self.update_gate() {
-            if gate == UpdateGate::RestartAlreadyRequested {
-                self.state.settings.notice =
-                    Some(self.copy().update_restart_succeeded().to_owned());
-                return None;
-            }
             self.refuse_update_gate(gate);
             return None;
         }
@@ -1792,6 +1806,20 @@ impl UiSession {
             staged,
             attempt,
         })
+    }
+
+    /// Cancel only an unsubmitted restart. Consuming the job proves it cannot
+    /// still execute; a dispatched worker must return its own outcome.
+    pub fn cancel_update_restart(&mut self, job: UpdateRestartJob) -> bool {
+        if !self.update_pending.as_ref().is_some_and(|pending| {
+            pending.attempt == job.attempt && pending.step == UpdateStep::Restart
+        }) {
+            return false;
+        }
+        self.update_pending = None;
+        self.state.settings.update = UpdateState::Staged(job.staged.version);
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        true
     }
 
     /// Retry only the step that failed. A failed check never starts a download,
@@ -1966,7 +1994,11 @@ impl UiSession {
     /// Marks a setup or rollback request as in flight before it reaches the
     /// core, and clears it when the core returns (synchronously today).
     pub fn begin_setup_request(&mut self) -> bool {
+        if self.refuse_restart_write() {
+            return false;
+        }
         if self.setup_in_flight {
+            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
             return false;
         }
         self.setup_in_flight = true;
@@ -2115,12 +2147,6 @@ impl UiSession {
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return;
         }
-        if self.update_handed_off {
-            // An accepted restart is terminal for this run; do not write a new
-            // preference behind a pending restart.
-            self.state.settings.notice = Some(self.copy().update_restart_succeeded().to_owned());
-            return;
-        }
         let next = !self.state.settings.auto_update;
         let changes = SettingsChanges {
             sync_new_models: None,
@@ -2149,8 +2175,7 @@ impl UiSession {
     }
 
     pub fn toggle_remember_key(&mut self) {
-        if self.update_handed_off {
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
+        if self.refuse_restart_write() {
             return;
         }
         if !self.remember_key_available() {
@@ -2195,9 +2220,8 @@ impl UiSession {
     /// default travels in the same locked update, so it cannot overwrite an
     /// explicit choice another window already stored.
     fn save_settings_changes(&mut self, changes: SettingsChanges) -> bool {
-        if self.update_handed_off {
-            // No new preference write after the restart was accepted.
-            self.state.notice = Some(self.copy().update_restart_succeeded().to_owned());
+        if let Some(gate) = self.restart_write_gate() {
+            self.refuse_update_gate(gate);
             return false;
         }
         if !self.preferences_loaded {

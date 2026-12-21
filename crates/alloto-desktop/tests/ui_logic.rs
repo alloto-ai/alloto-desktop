@@ -1662,6 +1662,127 @@ fn update_restart_and_retry_wait_for_a_key_write_and_new_writes_stop_after_hando
 }
 
 #[test]
+fn restart_dispatch_blocks_setup_and_preferences_until_its_own_failure() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let backend = Arc::new(
+        SyntheticUpdateBackend::supported()
+            .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.4.0".to_owned(),
+            })))
+            .with_restart(Err(Issue::new(ErrorCode::PermissionDenied))),
+    );
+    let preferences = Arc::new(SyntheticPreferences::default());
+    session = session
+        .with_preferences(preferences.clone())
+        .with_update_backend(backend);
+    let target = Target::native(ClientId::from_static("claude-code"));
+    session.clear_selection();
+    session.toggle_scope(target.clone());
+    let check = session.begin_update_check().unwrap().execute();
+    assert!(session.apply_update_outcome(check.clone()));
+    let download = session.begin_update_download().unwrap();
+    assert!(session.apply_update_outcome(download.execute()));
+
+    let restart = session.begin_update_restart().unwrap();
+    assert!(!session.apply_update_outcome(check));
+    assert!(!session.begin_setup_request());
+    assert!(session.configure().is_none());
+    session.retry_target(target.clone());
+    session.undo_target(target.clone());
+    session.undo_all();
+    session.toggle_auto_update();
+    session.toggle_sync_new_models();
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(stats.borrow().configure_calls, 0);
+    assert_eq!(stats.borrow().undo_calls, 0);
+    let saved = preferences.load_full().unwrap();
+    assert!(!saved.settings.auto_update);
+    assert!(!saved.settings.sync_new_models);
+    assert_eq!(saved.language, LanguageSetting::System);
+
+    let failure = restart.execute();
+    assert!(session.apply_update_outcome(failure.clone()));
+    assert!(session.configure().is_some());
+    session.undo_target(target);
+    session.toggle_auto_update();
+    assert_eq!(stats.borrow().configure_calls, 1);
+    assert_eq!(stats.borrow().undo_calls, 1);
+    assert!(preferences.load_full().unwrap().settings.auto_update);
+
+    let Some(UpdateJob::Restart(retry)) = session.retry_update() else {
+        panic!("the failed restart can be retried");
+    };
+    assert!(!session.apply_update_outcome(failure));
+    assert!(!session.begin_setup_request());
+    assert!(session.apply_update_outcome(retry.execute()));
+    assert!(session.update_restart_requested());
+    assert!(!session.begin_setup_request());
+    session.undo_all();
+    session.toggle_sync_new_models();
+    assert_eq!(stats.borrow().undo_calls, 1);
+    assert!(!preferences.load_full().unwrap().settings.sync_new_models);
+}
+
+#[test]
+fn restart_dispatch_blocks_credential_save_and_remember_preference() {
+    let credentials = Arc::new(SyntheticCredentials::persistent(None));
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = key_entry_session(credentials.clone())
+        .with_preferences(preferences.clone())
+        .with_update_backend(Arc::new(
+            SyntheticUpdateBackend::supported()
+                .with_check(Ok(UpdateCheck::Available(AvailableUpdate {
+                    version: "1.4.0".to_owned(),
+                })))
+                .with_restart(Err(Issue::new(ErrorCode::PermissionDenied))),
+        ));
+    session.paste_key_text(ORDINARY_TEST_KEY).unwrap();
+    assert!(accept_key_draft(&mut session));
+    let check = session.begin_update_check().unwrap();
+    assert!(session.apply_update_outcome(check.execute()));
+    let download = session.begin_update_download().unwrap();
+    assert!(session.apply_update_outcome(download.execute()));
+    let restart = session.begin_update_restart().unwrap();
+
+    assert!(session.begin_key_save().is_none());
+    assert!(credentials.calls().is_empty());
+    session.toggle_remember_key();
+    assert!(preferences.load_full().unwrap().remember_key.is_none());
+
+    assert!(session.apply_update_outcome(restart.execute()));
+    session.toggle_remember_key();
+    assert_eq!(preferences.load_full().unwrap().remember_key, Some(false));
+    assert!(session.begin_key_save().is_some());
+}
+
+#[test]
+fn only_the_owning_session_can_cancel_an_unsubmitted_restart() {
+    let staged = || {
+        let mut session = update_session(Arc::new(SyntheticUpdateBackend::supported().with_check(
+            Ok(UpdateCheck::Available(AvailableUpdate {
+                version: "1.4.0".to_owned(),
+            })),
+        )));
+        let check = session.begin_update_check().unwrap();
+        assert!(session.apply_update_outcome(check.execute()));
+        let download = session.begin_update_download().unwrap();
+        assert!(session.apply_update_outcome(download.execute()));
+        session
+    };
+    let mut session = staged();
+    let restart = session.begin_update_restart().unwrap();
+    let foreign = staged().begin_update_restart().unwrap();
+    assert!(!session.cancel_update_restart(foreign));
+    assert!(!session.begin_setup_request());
+    assert!(session.cancel_update_restart(restart));
+    assert!(session.begin_setup_request());
+    assert_eq!(
+        session.state.settings.update,
+        UpdateState::Staged("1.4.0".to_owned())
+    );
+}
+
+#[test]
 fn stale_results_and_mismatched_versions_are_ignored() {
     let backend = Arc::new(
         SyntheticUpdateBackend::supported()
