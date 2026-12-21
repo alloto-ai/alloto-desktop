@@ -74,6 +74,19 @@ class TrialTests(unittest.TestCase):
         self.assertEqual(report["reauthorization"], "blocked")
         self.assertNotIn("do-not-echo", stdout.getvalue())
 
+    def test_private_sandbox_only_adds_runtime_and_security_resource_reads(self) -> None:
+        work = Path("/private/tmp/alloto-keychain-fixture-example")
+        self.assertEqual(
+            self.module["profile"](work, "/Applications/Example.app"),
+            '''(version 1)
+        (allow default)
+        (deny network*)
+        (deny file-read-data file-write*)
+        (allow file-read-data file-write* (subpath "/private/tmp/alloto-keychain-fixture-example"))
+        (allow file-read-data (subpath "/System/Library/Frameworks/Security.framework/Versions/A/Resources"))
+        (allow file-read-data (subpath "/Applications/Example.app"))''')
+        self.assertNotIn("Example.app", self.module["profile"](work))
+
     def test_rejects_an_item_belonging_to_a_different_handle(self) -> None:
         def copy_wrong_owner(_item, owner_out):
             c.cast(owner_out, c.POINTER(c.c_void_p))[0] = 123

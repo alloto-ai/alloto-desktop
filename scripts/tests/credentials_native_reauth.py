@@ -37,20 +37,52 @@ def check(operation: str, status: int) -> None:
         raise FixtureError(f"{operation} failed ({status})")
 
 
-def confine(work: Path) -> None:
+SECURITY_RESOURCES = "/System/Library/Frameworks/Security.framework/Versions/A/Resources"
+
+
+def runtime_bundle() -> str | None:
+    """Return the already-running interpreter's bundle, if it has one.
+
+    The legacy add call derives the caller's trusted-application identity from
+    its own bundle's code signature. Reading that bundle is not keychain data.
+    """
+    libc = c.CDLL("/usr/lib/libSystem.B.dylib")
+    size = c.c_uint32(4096)
+    buffer = c.create_string_buffer(4096)
+    getpath = api(libc, "_NSGetExecutablePath", c.c_int, c.c_char_p,
+                  c.POINTER(c.c_uint32))
+    if getpath(buffer, c.byref(size)) != 0:
+        return None
+    return next((str(parent) for parent in Path(os.fsdecode(buffer.value)).parents
+                 if parent.suffix == ".app"), None)
+
+
+def profile(work: Path, runtime: str | None = None) -> str:
     # The legacy add call can fall back if its handle stops resolving. Deny
     # reads of file contents and all filesystem writes outside this private root.
-    profile = f'''(version 1)
+    # SecKeychainCreate still initializes the legacy CSP from Security's own
+    # read-only module descriptors; denying those reads returns 100022
+    # (errSecErrnoBase + EINVAL) before any file is created. The add call then
+    # reads the running interpreter bundle to establish its trusted-application
+    # identity; both allowances are read-only and touch no keychain store.
+    runtime_rule = (f"\n        (allow file-read-data (subpath {json.dumps(runtime)}))"
+                    if runtime else "")
+    return f'''(version 1)
         (allow default)
         (deny network*)
         (deny file-read-data file-write*)
-        (allow file-read-data file-write* (subpath {json.dumps(str(work))}))'''
+        (allow file-read-data file-write* (subpath {json.dumps(str(work))}))
+        (allow file-read-data (subpath {json.dumps(SECURITY_RESOURCES)})){runtime_rule}'''
+
+
+def confine(work: Path) -> None:
     libc = c.CDLL("/usr/lib/libSystem.B.dylib")
     init = api(libc, "sandbox_init", c.c_int, c.c_char_p, c.c_uint64, c.POINTER(c.c_void_p))
     free = api(libc, "sandbox_free_error", None, c.c_void_p)
     error = c.c_void_p()
     try:
-        check("private file sandbox", init(profile.encode(), 0, c.byref(error)))
+        check("private file sandbox",
+              init(profile(work, runtime_bundle()).encode(), 0, c.byref(error)))
     finally:
         if error:
             free(error)
