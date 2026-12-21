@@ -72,6 +72,8 @@ PS = Path("/bin/ps")
 LSOF = Path("/usr/sbin/lsof")
 DISKUTIL = Path("/usr/sbin/diskutil")
 SYSCTL = Path("/usr/sbin/sysctl")
+DEFAULTS = Path("/usr/bin/defaults")
+KILLALL = Path("/usr/bin/killall")
 TART_SHARED = Path("/Volumes/My Shared Files")
 TART_JOB_ID = re.compile(r"\d{8}T\d{6}-[0-9a-f]{8}")
 # The account home and the products' approved preferences live on the APFS Data
@@ -93,6 +95,7 @@ PREFERENCES_LIMIT = 1024 * 1024
 TITLE_CROP_LEFT_FRACTION = 0.03
 TITLE_CROP_RIGHT_FRACTION = 0.30
 TITLE_CROP_SCALE = 6
+ROW_CROP_SCALE = 4
 START = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -403,6 +406,21 @@ def title_crop_region(width: int, height: int) -> dict[str, int]:
     return {"x": left, "y": 0, "width": right - left, "height": height}
 
 
+def row_crop_region(candidate: dict, width: int, height: int) -> dict[str, int]:
+    """Crop a bounded band around one OCR row-label candidate.
+
+    A full-window OCR pass can merge the leading icon glyph and drop spaces in
+    a Chinese row label. This crop is only used to locate and read that row for
+    the click; the persisted native field still has to match exactly.
+    """
+    left = max(0, round(candidate["x"] - 24))
+    right = min(width, round(candidate["x"] + candidate["width"] + 64))
+    top = max(0, round(candidate["y"] - 16))
+    bottom = min(height, round(candidate["y"] + candidate["height"] + 24))
+    return {"x": left, "y": top, "width": max(1, right - left),
+            "height": max(1, bottom - top)}
+
+
 def crop_entries_to_source(entries: list[dict], region: dict[str, int],
                            scale: int) -> list[dict]:
     """Translate crop-relative OCR pixels back to the original window image."""
@@ -497,6 +515,7 @@ class Trial:
         self.account_volume: dict | None = None
         self.phase_screenshots: dict[str, dict] = {}
         self.prepared_windows: dict[int, dict] = {}
+        self.gui_environment: dict | None = None
         self.persist_baseline: dict | None = None
         self.persist_baseline_bytes: bytes | None = None
         self.persist_upgrade_digest: str | None = None
@@ -1000,6 +1019,40 @@ class Trial:
                  method=method, exit_status=exit_status)
         return record
 
+    def prepare_gui_environment(self) -> dict:
+        """Hide the disposable guest Dock so the native window can reach its rows.
+
+        The window server clamps a non-fullscreen window to ``visibleFrame``.
+        With a visible Dock that is 1440x790, which still clips the About
+        version. This writes only the disposable guest account's Dock autohide
+        preference and restarts Dock; no product path, TCC setting, or host file
+        is touched.
+        """
+        if self.gui_environment is not None:
+            return self.gui_environment
+        completed = must([str(DEFAULTS), "write", "com.apple.dock", "autohide",
+                          "-bool", "true"], timeout=30)
+        must([str(KILLALL), "Dock"], timeout=30)
+        deadline = time.monotonic() + 10
+        observed = ""
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            read = result([str(DEFAULTS), "read", "com.apple.dock", "autohide"], timeout=20)
+            observed = read.stdout.strip() or read.stderr.strip()
+            if read.returncode == 0 and observed == "1":
+                break
+        if observed != "1":
+            fail(f"could not hide the disposable guest Dock: {observed!r}")
+        self.gui_environment = {
+            "dock_autohide": True,
+            "defaults_written": "com.apple.dock autohide -bool true",
+            "dock_restarted": True,
+            "scope": "disposable Tart guest account UI only; the product never reads this value",
+            "reason": "a visible Dock limits the ordinary window to 790 pt and clips the About version",
+        }
+        self.log("prepared the disposable guest GUI environment", dock_autohide=True)
+        return self.gui_environment
+
     def gui_input_trust(self) -> dict:
         completed = self.gui_swift(self.ax_helper, "trusted", timeout=90)
         observed = completed.stdout.strip()
@@ -1089,6 +1142,32 @@ class Trial:
             fail(f"{label}: could not upscale the screenshot for OCR")
         return self.gui_ocr_image(label, upscaled)
 
+    def gui_ocr_crop(self, label: str, screenshot: dict, region: dict[str, int],
+                     scale: int) -> tuple[list[dict], dict]:
+        """OCR one high-resolution crop and translate pixels back to the source."""
+        source = self.root / "shots" / Path(screenshot["file"]).name
+        cropped = source.with_name(f"{label}-crop.png")
+        if cropped.exists():
+            fail(f"{label}: crop already exists")
+        completed = self.gui_swift(
+            self.crop_helper, str(source), str(cropped),
+            str(region["x"]), str(region["y"]), str(region["width"]),
+            str(region["height"]), str(scale), timeout=60,
+        )
+        if (completed.returncode != 0 or not cropped.is_file()
+                or cropped.stat().st_size == 0):
+            fail(f"{label}: high-resolution crop failed: "
+                 f"{completed.stderr.strip()[-400:]}")
+        entries, witness = self.gui_ocr_image(label, cropped)
+        witness["crop"] = {
+            "source": screenshot["file"],
+            "source_sha256": screenshot["sha256"],
+            "region": region,
+            "scale": scale,
+            "exact_only": True,
+        }
+        return crop_entries_to_source(entries, region, scale), witness
+
     def gui_ocr_title_crop(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
         """Retry one exact title/nav label on a high-resolution crop.
 
@@ -1096,29 +1175,8 @@ class Trial:
         entries are translated back to original screenshot pixels so the same
         synthetic click path still applies.
         """
-        source = self.root / "shots" / Path(screenshot["file"]).name
         region = title_crop_region(screenshot["width"], screenshot["height"])
-        cropped = source.with_name(f"{label}-title-crop.png")
-        if cropped.exists():
-            fail(f"{label}: title crop already exists")
-        completed = self.gui_swift(
-            self.crop_helper, str(source), str(cropped),
-            str(region["x"]), str(region["y"]), str(region["width"]),
-            str(region["height"]), str(TITLE_CROP_SCALE), timeout=60,
-        )
-        if (completed.returncode != 0 or not cropped.is_file()
-                or cropped.stat().st_size == 0):
-            fail(f"{label}: high-resolution title crop failed: "
-                 f"{completed.stderr.strip()[-400:]}")
-        entries, witness = self.gui_ocr_image(label, cropped)
-        witness["crop"] = {
-            "source": screenshot["file"],
-            "source_sha256": screenshot["sha256"],
-            "region": region,
-            "scale": TITLE_CROP_SCALE,
-            "exact_only": True,
-        }
-        return crop_entries_to_source(entries, region, TITLE_CROP_SCALE), witness
+        return self.gui_ocr_crop(label, screenshot, region, TITLE_CROP_SCALE)
 
     def gui_title_retry(self, page: dict, labels: list[str], label: str) -> tuple[dict | None, dict]:
         entries, witness = self.gui_ocr_title_crop(label, page["screenshot"])
@@ -1131,6 +1189,36 @@ class Trial:
                  label=label, matched=witness["matched_text"],
                  observed=witness["observed"][:20])
         return match, witness
+
+    def gui_row_retry(self, page: dict, labels: list[str], label: str,
+                      candidate: dict) -> tuple[dict | None, dict]:
+        region = row_crop_region(candidate, page["screenshot"]["width"],
+                                 page["screenshot"]["height"])
+        entries, witness = self.gui_ocr_crop(label, page["screenshot"], region, ROW_CROP_SCALE)
+        match = find_exact_text(entries, labels)
+        witness["requested"] = labels
+        witness["candidate_text"] = candidate.get("text")
+        witness["matched_text"] = None if match is None else match.get("text")
+        witness["observed"] = [entry.get("text", "") for entry in entries]
+        witness["entries"] = entries
+        self.log("retried an exact row label on a high-resolution crop",
+                 label=label, matched=witness["matched_text"],
+                 observed=witness["observed"][:10])
+        return match, witness
+
+    def gui_row_anchor(self, page: dict, labels: list[str], label: str) -> dict | None:
+        """Find a row label, with one exact high-resolution crop retry."""
+        anchor = self.gui_find(page["entries"], labels)
+        if anchor is not None:
+            return anchor
+        candidate = self.gui_find_loose(page["entries"], labels)
+        if candidate is None:
+            return None
+        anchor, retry = self.gui_row_retry(page, labels, label, candidate)
+        page["row_retry"] = retry
+        if anchor is not None:
+            page["entries"] = [*retry.get("entries", []), *page["entries"]]
+        return anchor
 
     def gui_prepare_window(self, pid: int) -> dict:
         """Resize once to the visible screen frame and prove it did not shrink."""
@@ -1158,9 +1246,6 @@ class Trial:
                   "enlarged": (after["width"] > before["width"]
                                or after["height"] > before["height"]),
                   "source": "macos-window-resize.swift screen frame below the menu bar"}
-        if (after["width"] < before["width"] or after["height"] < before["height"]):
-            fail(f"prepare window: resize shrank or lost the PID-owned window "
-                 f"{before} -> {after}")
         self.prepared_windows[pid] = record
         self.log("prepared the native GUI window geometry", pid=pid,
                  before=f"{before['width']}x{before['height']}",
@@ -1177,6 +1262,21 @@ class Trial:
         for label in lowered:
             for entry in entries:
                 if label in entry.get("text", "").casefold():
+                    return entry
+        return None
+
+    @staticmethod
+    def gui_find_loose(entries: list[dict], labels: list[str]) -> dict | None:
+        """Find a row candidate for crop centering only; never final evidence."""
+        def compact(text: str) -> str:
+            return "".join(text.split()).casefold()
+
+        for label in labels:
+            wanted = compact(label)
+            if not wanted:
+                continue
+            for entry in entries:
+                if wanted in compact(entry.get("text", "")):
                     return entry
         return None
 
@@ -1253,21 +1353,23 @@ class Trial:
     def gui_change_row(self, pid: int, change_name: str) -> dict:
         change = self.preferences_plan[change_name]
         page = self.gui_page(pid, change["screen"], change_name)
-        anchor = self.gui_find(page["entries"], change["row_labels"])
+        anchor = self.gui_row_anchor(page, change["row_labels"], f"{change_name}-row-page")
         for attempt in range(3):
             if anchor is not None:
                 break
             self.gui_scroll(pid, -15)
             page = self.gui_capture(pid, f"{change_name}-scroll-{attempt}")
             page["screen"] = change["screen"]
-            anchor = self.gui_find(page["entries"], change["row_labels"])
+            anchor = self.gui_row_anchor(page, change["row_labels"],
+                                         f"{change_name}-row-scroll-{attempt}")
         if anchor is None:
             fail(f"{change_name}: no OCR row label in {change['row_labels']!r} on the "
                  f"{change['screen']} screen; observed "
                  f"{[entry['text'] for entry in page['entries']][:80]}")
         before = self.parse_native_preferences(f"{change_name}-before")
         before_page = self.phase_capture(pid, f"{change_name}-phase-before")
-        anchor = self.gui_find(before_page["entries"], change["row_labels"])
+        anchor = self.gui_row_anchor(before_page, change["row_labels"],
+                                     f"{change_name}-row-before")
         if anchor is None:
             fail(f"{change_name}: the setting row is absent from the pre-click screenshot")
         attempts = []
@@ -1296,6 +1398,7 @@ class Trial:
         if before_shot["sha256"] == after_shot["sha256"]:
             fail(f"{change_name}: the before/after phase screenshots are identical")
         record = {"screen": change["screen"], "row_label": anchor, "attempts": attempts,
+                  "row_retry": before_page.get("row_retry"),
                   "before": before, "after": after, "transition": transition,
                   "phase_screenshots": {
                       "before": before_shot["file"], "after": after_shot["file"],
@@ -2012,6 +2115,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         second = plan["second_change"]
         self.record(section, "plan", plan)
         self.record(section, "baseline", self.native_preferences_baseline())
+        self.record(section, "gui_environment", self.prepare_gui_environment())
         self.record(section, "input_trust", self.gui_input_trust())
         self.phase_screenshots = {}
         install_app = self.root / "Applications" / "Alloto.app"

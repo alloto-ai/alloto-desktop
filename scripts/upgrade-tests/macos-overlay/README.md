@@ -114,7 +114,10 @@ mounted `/Volumes/My Shared Files` volume, and that volume's runner
 run to the transferred source. It writes only below a new
 `~/ci-work/alloto-overlay-trial-*` root and copies evidence to
 `TART_CI_ARTIFACTS_DIR` before the disposable VM is removed, apart from the
-documented guest-account preference writes.
+documented guest-account preference writes. In persistence mode it hides the
+disposable guest's Dock (`com.apple.dock autohide=true`, then restarts Dock) so
+the ordinary window can grow past the visible-frame clamp and show the language
+and About rows; that preference is guest UI only and the product never reads it.
 
 ## GUI observation and input in the disposable guest
 
@@ -235,7 +238,9 @@ manifest carries the preferences plan.
   (`NSAutoFillHeuristicControllerEnabled=false`). It is not a product setting,
   Key, client config, or host file. In the persistence mode the product's
   approved native preferences file and its `Alloto/desktop` directory are also
-  expected, and are recorded separately. Other guest subsystem writes existed
+  expected, and are recorded separately. The harness also hides the disposable
+  guest Dock through `com.apple.dock` and restarts Dock for geometry only; that
+  is not product state. Other guest subsystem writes existed
   during the run (for example AddressBook and CloudKit WALs, `keychain-2.db-wal`,
   SharedFileList, and assorted `com.apple.*` preferences); none is attributed to
   the product. The host and the user's own data are never touched; the guest

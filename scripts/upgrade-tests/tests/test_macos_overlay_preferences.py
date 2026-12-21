@@ -366,6 +366,24 @@ class TitleRetryTests(unittest.TestCase):
         self.assertEqual(witness["observed"], ["Settinas"])
 
 
+class RowRetryTests(unittest.TestCase):
+    def test_row_crop_stays_inside_the_screenshot(self) -> None:
+        region = guest_trial.row_crop_region(
+            {"x": 5, "y": 2, "width": 80, "height": 12}, 200, 100)
+        self.assertEqual(region["x"], 0)
+        self.assertEqual(region["y"], 0)
+        self.assertLessEqual(region["x"] + region["width"], 200)
+        self.assertLessEqual(region["y"] + region["height"], 100)
+
+    def test_loose_matcher_only_centers_a_crop(self) -> None:
+        entries = [{"text": "a 在此设备上记住APIKey", "x": 500, "y": 280,
+                    "width": 200, "height": 20}]
+        found = guest_trial.Trial.gui_find_loose(entries, ["在此设备上记住 API Key"])
+        self.assertEqual(found["text"], "a 在此设备上记住APIKey")
+        self.assertIsNone(guest_trial.find_exact_text(
+            entries, ["在此设备上记住 API Key"]))
+
+
 class SettingsWitnessTests(unittest.TestCase):
     def test_repeated_language_and_about_witnesses_retain_each_exact_ocr_pair(self) -> None:
         trial = validator_for(load_plan())
