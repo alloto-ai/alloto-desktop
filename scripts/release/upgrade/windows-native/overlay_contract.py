@@ -21,15 +21,24 @@ update, signing, upload, release, or production request here.
 
 Usage:
     python3 scripts/release/upgrade/windows-native/overlay_contract.py \
+        --reviewed-sha "$REVIEWED_SHA" \
         --observation observation.json \
         --github-summary "$GITHUB_STEP_SUMMARY"
+
+The explicit reviewed SHA must equal the runner ``GITHUB_SHA``, the repository
+must be ``alloto-ai/alloto-desktop``, ``GITHUB_REF`` must be trusted main or the
+approved parallel branch, and the checked-out HEAD must be that same commit.
+The manifest's own ``ref`` values are never enough to call a build reviewed.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -54,6 +63,17 @@ OLD_REF = "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3"
 OLD_VERSION = "0.1.0"
 NEW_VERSION = "0.1.1"
 
+# The dispatch may only come from this repository, on trusted main or the one
+# approved parallel branch, and the explicit reviewed SHA must be the runner's
+# checked-out commit. Self-reported refs in a manifest or observation are never
+# enough to call a build "reviewed".
+TRUSTED_REPOSITORY = "alloto-ai/alloto-desktop"
+TRUSTED_REFS = (
+    "refs/heads/main",
+    "refs/heads/desktop-retention/round6-windows-overlay",
+)
+FULL_COMMIT_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+
 # The planned Windows native data layout, mirroring the macOS
 # ``.../Alloto/desktop/preferences`` record. Different root, same shape.
 DATA_ROOT_PARTS = ("AllotoData", "desktop")
@@ -72,6 +92,10 @@ SETTINGS_SCHEMA_LINES = (
 # The ordinary zero-argument window title in crates/alloto-desktop/src/main.rs.
 ORDINARY_WINDOW_TITLE = "Alloto Desktop"
 PROBE_WINDOW_TITLE = "Alloto Desktop — D0 probe"
+# The NSIS template may terminate a running instance by executable image name,
+# so any pre-existing or surviving process with this image name is refused
+# before either silent install instead of being killed by this harness.
+DESKTOP_EXECUTABLE_NAME = "alloto-desktop.exe"
 
 STEP_ORDER = ("old_install", "old_launch", "new_overlay", "new_launch")
 REQUIRED_PRECONDITIONS = (
@@ -81,6 +105,7 @@ REQUIRED_PRECONDITIONS = (
     "alloto_uninstall_key_absent",
     "start_menu_destinations_absent",
     "install_paths_not_redirected",
+    "no_matching_alloto_process",
 )
 
 # PE machine values for the installed executable. The NSIS stub itself is a
@@ -114,6 +139,84 @@ class OverlayContractError(ValueError):
 
 def arch_for_target(target: Any) -> str | None:
     return {"windows-x64": "x64", "windows-arm64": "arm64"}.get(target)
+
+
+def process_image_matches(image_name: Any) -> bool:
+    """True when a running image is the packaged desktop executable."""
+    return (
+        isinstance(image_name, str)
+        and image_name.casefold() == DESKTOP_EXECUTABLE_NAME.casefold()
+    )
+
+
+def plugin_digest_lines(label: str, side: Any) -> list[str]:
+    """Publish observed plugin SHA-256 bytes; never a readiness or match gate."""
+    entry = side if isinstance(side, dict) else {}
+    evidence = entry.get("external_build") if isinstance(entry.get("external_build"), dict) else {}
+    search = evidence.get("plugin_search") if isinstance(evidence.get("plugin_search"), dict) else {}
+    digests = search.get("sha256")
+    if not isinstance(digests, dict):
+        return []
+    lines: list[str] = []
+    for relative in sorted(digests):
+        digest = digests[relative]
+        if isinstance(relative, str) and base.is_sha256(digest):
+            lines.append(
+                f"{label} plugin {relative} sha256 {digest} (observed, not a pass gate)"
+            )
+    return lines
+
+
+def is_full_commit(value: Any) -> bool:
+    return isinstance(value, str) and FULL_COMMIT_RE.fullmatch(value) is not None
+
+
+def git_head(repo_root: Path) -> str | None:
+    """Return the checked-out commit, or None when it cannot be read."""
+    result = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    head = result.stdout.strip()
+    return head if result.returncode == 0 and is_full_commit(head) else None
+
+
+def dispatch_binding_errors(
+    reviewed_sha: Any, environ: dict[str, str], head: str | None = None
+) -> list[str]:
+    """Bind the reviewed SHA to the runner identity and the checked-out HEAD."""
+    if not is_full_commit(reviewed_sha):
+        return [
+            "reviewed dispatch SHA must be a full lowercase 40 or 64 character commit, "
+            f"got {reviewed_sha!r}"
+        ]
+    errors: list[str] = []
+    if environ.get("GITHUB_SHA") != reviewed_sha:
+        errors.append(
+            f"reviewed dispatch SHA {reviewed_sha!r} is not the runner GITHUB_SHA "
+            f"{environ.get('GITHUB_SHA')!r}; the reviewed input must equal the dispatched commit"
+        )
+    if environ.get("GITHUB_REPOSITORY") != TRUSTED_REPOSITORY:
+        errors.append(
+            f"GITHUB_REPOSITORY {environ.get('GITHUB_REPOSITORY')!r} is not the trusted "
+            f"{TRUSTED_REPOSITORY!r}"
+        )
+    if environ.get("GITHUB_REF") not in TRUSTED_REFS:
+        errors.append(
+            f"GITHUB_REF {environ.get('GITHUB_REF')!r} is not trusted main or the approved "
+            f"parallel branch {list(TRUSTED_REFS)}"
+        )
+    if not is_full_commit(head):
+        errors.append(
+            "cannot confirm the checked-out HEAD; refusing to claim a reviewed commit"
+        )
+    elif head != reviewed_sha:
+        errors.append(
+            f"checked-out HEAD {head!r} is not the reviewed dispatch SHA {reviewed_sha!r}"
+        )
+    return errors
 
 
 def expected_installer_name(version: str, arch: str) -> str:
@@ -178,7 +281,11 @@ def _mapping(value: Any, label: str, errors: list[str]) -> dict[str, Any]:
 
 
 def _side_errors(
-    side: Any, label: str, arch: str | None, versions: dict[str, str]
+    side: Any,
+    label: str,
+    arch: str | None,
+    versions: dict[str, str],
+    expected_ref: str,
 ) -> list[str]:
     errors: list[str] = []
     entry = _mapping(side, label, errors)
@@ -188,8 +295,12 @@ def _side_errors(
             f"{versions[label]!r}"
         )
     ref = entry.get("ref")
-    if not isinstance(ref, str) or not ref:
-        errors.append(f"{label}.ref must be a non-empty commit identifier")
+    if ref != expected_ref:
+        errors.append(
+            f"{label}.ref {ref!r} is not the "
+            f"{'pinned reviewed old commit' if label == 'old' else 'reviewed dispatch SHA'} "
+            f"{expected_ref!r}"
+        )
     if arch is not None:
         expected = expected_installer_name(versions[label], arch)
         installer = _mapping(entry.get("installer"), f"{label}.installer", errors)
@@ -245,7 +356,12 @@ def _side_errors(
 
 
 def build_errors(
-    manifest: Any, target: Any, old_version: str = OLD_VERSION, new_version: str = NEW_VERSION
+    manifest: Any,
+    target: Any,
+    old_version: str = OLD_VERSION,
+    new_version: str = NEW_VERSION,
+    *,
+    reviewed_sha: str,
 ) -> list[str]:
     """Validate the two-version build manifest before any install runs."""
     errors: list[str] = []
@@ -257,6 +373,13 @@ def build_errors(
     arch = arch_for_target(target)
     if arch is None:
         return [*errors, f"target {target!r} is not windows-x64 or windows-arm64"]
+    if not is_full_commit(reviewed_sha):
+        errors.append(f"a full reviewed dispatch SHA is required, got {reviewed_sha!r}")
+    if entry.get("reviewed_sha") != reviewed_sha:
+        errors.append(
+            f"build.reviewed_sha {entry.get('reviewed_sha')!r} is not the reviewed "
+            f"dispatch SHA {reviewed_sha!r}"
+        )
     if entry.get("target") != target:
         errors.append(f"build.target {entry.get('target')!r} is not the requested {target!r}")
     if entry.get("arch") != arch:
@@ -264,8 +387,8 @@ def build_errors(
     versions = {"old": old_version, "new": new_version}
     if old_version == new_version:
         errors.append("the two reviewed versions must differ")
-    errors.extend(_side_errors(entry.get("old"), "old", arch, versions))
-    errors.extend(_side_errors(entry.get("new"), "new", arch, versions))
+    errors.extend(_side_errors(entry.get("old"), "old", arch, versions, OLD_REF))
+    errors.extend(_side_errors(entry.get("new"), "new", arch, versions, reviewed_sha))
     old = entry.get("old") if isinstance(entry.get("old"), dict) else {}
     new = entry.get("new") if isinstance(entry.get("new"), dict) else {}
     if isinstance(old, dict) and isinstance(new, dict):
@@ -339,6 +462,8 @@ def _launch_errors(
 def evaluate(
     observation: Any,
     config: dict[str, Any],
+    *,
+    reviewed_sha: str,
     old_version: str = OLD_VERSION,
     new_version: str = NEW_VERSION,
 ) -> tuple[list[str], list[str], list[str]]:
@@ -376,7 +501,7 @@ def evaluate(
             )
 
     build = obs.get("build")
-    build_errors_list = build_errors(build, target, old_version, new_version)
+    build_errors_list = build_errors(build, target, old_version, new_version, reviewed_sha=reviewed_sha)
     errors.extend(build_errors_list)
     build_entry = build if isinstance(build, dict) else {}
     old_side = build_entry.get("old") if isinstance(build_entry.get("old"), dict) else {}
@@ -610,6 +735,7 @@ def evaluate(
     if known is not None:
         facts.insert(0, f"native FOLDERID_LocalAppData: {known}")
     if not build_errors_list:
+        facts.append(f"reviewed dispatch SHA: {reviewed_sha}")
         facts.append(
             f"two reviewed builds: old {old_version} @ {old_side.get('ref')} and new "
             f"{new_version} @ {new_side.get('ref')}"
@@ -623,6 +749,8 @@ def evaluate(
             f"both staged executables matched target architecture {arch} and the "
             "witnessed external-compiler rebuild"
         )
+    for label, side in (("old", old_side), ("new", new_side)):
+        facts.extend(plugin_digest_lines(label, side))
     notes.append(
         "The synthetic settings file is the planned native Windows data-layout file, "
         "not app-level settings. Neither build has an ordinary Windows preferences "
@@ -667,7 +795,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "it never installs, launches, downloads, signs, uploads, or publishes."
         )
     )
-    parser.add_argument("--observation", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--observation", type=Path)
+    mode.add_argument(
+        "--bind-dispatch",
+        action="store_true",
+        help="only verify the reviewed SHA, runner identity and checked-out HEAD",
+    )
+    parser.add_argument("--reviewed-sha", required=True)
     parser.add_argument("--github-summary", type=Path)
     parser.add_argument("--old-version", default=OLD_VERSION)
     parser.add_argument("--new-version", default=NEW_VERSION)
@@ -676,6 +811,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
+    binding = dispatch_binding_errors(
+        args.reviewed_sha, os.environ, head=git_head(REPO_ROOT)
+    )
+    if binding:
+        for error in binding:
+            print(f"FAIL  {error}", file=sys.stderr)
+        return 1
+    if args.bind_dispatch:
+        print(
+            f"ok    reviewed dispatch {args.reviewed_sha} on "
+            f"{os.environ.get('GITHUB_REPOSITORY')}@{os.environ.get('GITHUB_REF')}"
+        )
+        return 0
     try:
         observation = json.loads(args.observation.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -683,7 +831,11 @@ def main(argv: list[str]) -> int:
         return 1
     config = base.load_config(WINDOWS_CONFIG, WORKSPACE_MANIFEST)
     errors, facts, notes = evaluate(
-        observation, config, args.old_version, args.new_version
+        observation,
+        config,
+        reviewed_sha=args.reviewed_sha,
+        old_version=args.old_version,
+        new_version=args.new_version,
     )
     summary = render_summary(observation.get("target"), facts, notes, errors)
     print(summary)

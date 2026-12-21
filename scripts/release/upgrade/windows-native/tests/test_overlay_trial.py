@@ -28,6 +28,8 @@ from test_overlay_contract import (  # noqa: E402
     CONFIG,
     DEFAULT_ROOT,
     KNOWN,
+    REVIEWED_SHA,
+    TRUSTED_ENV,
     make_external_build,
 )
 
@@ -56,6 +58,9 @@ class FakeOverlayBackend:
         terminated: bool = True,
         fail_step: str | None = None,
         nonzero_step: str | None = None,
+        matching: list[dict] | None = None,
+        matching_after_launch: list[dict] | None = None,
+        process_enumeration_failed: bool = False,
     ) -> None:
         self.manifest = manifest
         self.data_parent_exists = data_parent_exists
@@ -69,6 +74,10 @@ class FakeOverlayBackend:
         self.terminated = terminated
         self.fail_step = fail_step
         self.nonzero_step = nonzero_step
+        self.matching = list(matching or [])
+        self.matching_after_launch = matching_after_launch
+        self.process_enumeration_failed = process_enumeration_failed
+        self.launched = False
         self.saved_root: str | None = None
         self.current_side: str | None = None
         self.install_calls: list[tuple[str, list[str]]] = []
@@ -77,6 +86,13 @@ class FakeOverlayBackend:
         self.stopped: list[int] = []
         self.next_pid = 1000
         self.clock = 1.0
+
+    def matching_processes(self) -> list[dict] | None:
+        if self.launched and self.matching_after_launch is not None:
+            return [dict(entry) for entry in self.matching_after_launch]
+        if self.process_enumeration_failed:
+            return None
+        return [dict(entry) for entry in self.matching]
 
     def os_info(self) -> dict:
         return {
@@ -198,6 +214,7 @@ class FakeOverlayBackend:
 
     def start_ordinary(self, exe_path: str) -> dict:
         self.started.append((exe_path, self.current_side or ""))
+        self.launched = True
         self.next_pid += 1
         return {"pid": self.next_pid}
 
@@ -240,7 +257,7 @@ def make_real_manifest(root: Path, arch: str = "x64", target: str = "windows-x64
     sides = {}
     for side, version, ref in (
         ("old", overlay.OLD_VERSION, overlay.OLD_REF),
-        ("new", overlay.NEW_VERSION, "b" * 40),
+        ("new", overlay.NEW_VERSION, REVIEWED_SHA),
     ):
         directory = scratch / side
         directory.mkdir()
@@ -273,6 +290,7 @@ def make_real_manifest(root: Path, arch: str = "x64", target: str = "windows-x64
         "target": target,
         "arch": arch,
         "tool": {"path": r"C:\tool\cargo-packager.exe", "version": contract.PINNED_TOOL_VERSION},
+        "reviewed_sha": REVIEWED_SHA,
         "old": sides["old"],
         "new": sides["new"],
         "old_cache_moved_to": None,
@@ -307,6 +325,7 @@ class HostedGuardTests(unittest.TestCase):
                             root / "scratch" / "manifest.json",
                             observation,
                             Refusing(manifest),
+                            reviewed_sha=REVIEWED_SHA,
                         )
                     self.assertFalse(observation.parent.exists())
 
@@ -321,6 +340,7 @@ class OverlayRunTests(unittest.TestCase):
                 "GITHUB_ACTIONS": "true",
                 "RUNNER_ENVIRONMENT": "github-hosted",
                 "RUNNER_TEMP": str(self.directory),
+                **TRUSTED_ENV,
             },
         )
         environ.start()
@@ -336,6 +356,7 @@ class OverlayRunTests(unittest.TestCase):
             self.manifest_path,
             self.observation_path,
             backend,
+            reviewed_sha=REVIEWED_SHA,
         )
 
     def test_complete_overlay_passes_the_contract(self) -> None:
@@ -346,7 +367,7 @@ class OverlayRunTests(unittest.TestCase):
         self.assertEqual(backend.install_calls, [("old_install", ["/S", "/NS"]), ("new_overlay", ["/S", "/NS"])])
         self.assertEqual(len(backend.started), 2)
         self.assertEqual(len(backend.stopped), 2)
-        errors, _facts, _notes = overlay.evaluate(observation, CONFIG)
+        errors, _facts, _notes = overlay.evaluate(observation, CONFIG, reviewed_sha=REVIEWED_SHA)
         self.assertEqual(errors, [])
 
     def test_arm64_overlay_passes(self) -> None:
@@ -357,10 +378,15 @@ class OverlayRunTests(unittest.TestCase):
         observation_path = arm_root / "fresh" / "observation.json"
         backend = FakeOverlayBackend(manifest)
         observation, run_errors = trial.run_overlay(
-            REPO_ROOT, "windows-arm64", manifest_path, observation_path, backend
+            REPO_ROOT,
+            "windows-arm64",
+            manifest_path,
+            observation_path,
+            backend,
+            reviewed_sha=REVIEWED_SHA,
         )
         self.assertEqual(run_errors, [])
-        errors, _facts, _notes = overlay.evaluate(observation, CONFIG)
+        errors, _facts, _notes = overlay.evaluate(observation, CONFIG, reviewed_sha=REVIEWED_SHA)
         self.assertEqual(errors, [])
 
     def test_existing_data_root_refuses_before_writes(self) -> None:
@@ -388,6 +414,57 @@ class OverlayRunTests(unittest.TestCase):
         with self.assertRaises(trial.TrialRefused):
             self.run_fake(FakeOverlayBackend(self.manifest, redirected=[DEFAULT_ROOT]))
 
+    def test_preexisting_matching_process_refuses_before_any_install(self) -> None:
+        backend = FakeOverlayBackend(
+            self.manifest,
+            matching=[
+                {
+                    "pid": 4321,
+                    "image": "alloto-desktop.exe",
+                    "path": DEFAULT_ROOT + r"\alloto-desktop.exe",
+                }
+            ],
+        )
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(backend)
+        self.assertEqual(backend.install_calls, [])
+        self.assertEqual(backend.started, [])
+        written = json.loads(self.observation_path.read_text(encoding="utf-8"))
+        self.assertIn("no_matching_alloto_process", written["aborted"])
+
+    def test_uncertain_process_enumeration_refuses_before_any_install(self) -> None:
+        backend = FakeOverlayBackend(self.manifest, process_enumeration_failed=True)
+        with self.assertRaises(trial.TrialRefused):
+            self.run_fake(backend)
+        self.assertEqual(backend.install_calls, [])
+        self.assertEqual(backend.started, [])
+        written = json.loads(self.observation_path.read_text(encoding="utf-8"))
+        self.assertIn("no_matching_alloto_process", written["aborted"])
+
+    def test_unconfirmed_old_stop_blocks_the_overlay(self) -> None:
+        backend = FakeOverlayBackend(self.manifest, terminated=False)
+        observation, run_errors = self.run_fake(backend)
+        self.assertTrue(any("not terminated" in error for error in run_errors), run_errors)
+        self.assertEqual([step["name"] for step in observation["steps"]], ["old_install", "old_launch"])
+        self.assertEqual(backend.install_calls, [("old_install", ["/S", "/NS"])])
+        self.assertEqual(len(backend.started), 1)
+
+    def test_a_process_appearing_after_launch_blocks_the_overlay(self) -> None:
+        backend = FakeOverlayBackend(
+            self.manifest,
+            matching_after_launch=[
+                {
+                    "pid": 5555,
+                    "image": "alloto-desktop.exe",
+                    "path": DEFAULT_ROOT + r"\alloto-desktop.exe",
+                }
+            ],
+        )
+        observation, run_errors = self.run_fake(backend)
+        self.assertTrue(any("new_overlay" in error for error in run_errors), run_errors)
+        self.assertEqual([step["name"] for step in observation["steps"]], ["old_install", "old_launch"])
+        self.assertEqual(backend.install_calls, [("old_install", ["/S", "/NS"])])
+
     def test_manifest_digest_mismatch_refuses_before_install(self) -> None:
         installer = Path(self.manifest["old"]["installer"]["path"])
         installer.write_bytes(b"tampered")
@@ -402,7 +479,7 @@ class OverlayRunTests(unittest.TestCase):
         self.assertTrue(any("visible window" in error for error in run_errors), run_errors)
         written = json.loads(self.observation_path.read_text(encoding="utf-8"))
         self.assertEqual(len(written["steps"]), 4)
-        errors, _facts, _notes = overlay.evaluate(written, CONFIG)
+        errors, _facts, _notes = overlay.evaluate(written, CONFIG, reviewed_sha=REVIEWED_SHA)
         self.assertTrue(any("no ordinary visible window" in error for error in errors), errors)
 
     def test_nonzero_old_install_stops_before_launch(self) -> None:
@@ -432,6 +509,8 @@ class OverlayRunTests(unittest.TestCase):
                     str(self.manifest_path),
                     "--observation",
                     str(self.observation_path),
+                    "--reviewed-sha",
+                    REVIEWED_SHA,
                 ]
             )
         self.assertEqual(code, 1)
@@ -444,6 +523,11 @@ class OverlayRunTests(unittest.TestCase):
         self.assertIn("EnumWindows", source)
         self.assertIn("GetWindowThreadProcessId", source)
         self.assertIn("IsWindowVisible", source)
+        self.assertIn("CreateToolhelp32Snapshot", source)
+        self.assertIn("matching_processes", source)
+        # Only the owned Popen handle may be stopped; no arbitrary process mutation.
+        for forbidden in ("TerminateProcess", "taskkill", "os.kill", "psutil"):
+            self.assertNotIn(forbidden, source)
         self.assertNotRegex(source, r"(?i)\bLOCALAPPDATA\b\s*=")
         self.assertIn("trial.hosted_runner_errors()", source)
         self.assertLess(

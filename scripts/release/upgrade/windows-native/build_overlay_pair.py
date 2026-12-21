@@ -4,15 +4,21 @@
 The pinned old commit and the checked-out new commit are snapshotted into two
 separate directories below the runner temp root. Version strings are injected
 only into the disposable snapshot copies (old 0.1.0, new 0.1.1, matching the V
-matrix pair). Each side is packaged with the unchanged guarded
-``scripts/release/package-windows.ps1`` and then rebuilt with the selected image
-or pinned Chocolatey ``makensis`` through ``external_nsis.py``.
+matrix pair) in the workspace manifest/lock and both ``Packager.toml`` files,
+because the unchanged guarded Windows packager validates both configs against
+the workspace version. Each side is then packaged with the unchanged guarded
+``scripts/release/package-windows.ps1`` and rebuilt with the selected image or
+pinned Chocolatey ``makensis`` through ``external_nsis.py``.
 
 This script only builds. It never installs, launches, upgrades, signs, uploads,
 or publishes. It never reads a real client config or credential. Windows and the
 approved disposable hosted lane only: ``GITHUB_ACTIONS=true``,
 ``RUNNER_ENVIRONMENT=github-hosted`` and ``RUNNER_TEMP`` are required before any
 packaging runs.
+
+The explicit ``--reviewed-sha`` must equal the runner ``GITHUB_SHA``, the
+repository ``alloto-ai/alloto-desktop``, trusted main or the approved parallel
+branch, and the checked-out HEAD. The pinned old ref is never overridable.
 
 Separate scratch is required because the packaging validator reserves
 ``%LOCALAPPDATA%\\.cargo-packager`` and refuses a second native run in the same
@@ -22,7 +28,8 @@ cache is moved aside, so the new side packages with a fresh cache.
 Usage (hosted Windows only):
     python -B scripts/release/upgrade/windows-native/build_overlay_pair.py \
       --target windows-x64 --work "$RUNNER_TEMP/alloto-overlay" \
-      --output "$RUNNER_TEMP/alloto-overlay/manifest.json"
+      --output "$RUNNER_TEMP/alloto-overlay/manifest.json" \
+      --reviewed-sha "$GITHUB_SHA"
 """
 
 from __future__ import annotations
@@ -219,7 +226,7 @@ def inject_version(source: Path, version: str) -> dict[str, Any]:
         )
     lock_path.write_text(lock, encoding="utf-8")
 
-    for relative in ("packaging/windows/Packager.toml",):
+    for relative in ("packaging/windows/Packager.toml", "packaging/macos/Packager.toml"):
         path = source / relative
         text, changed = _replace_top_level_version(path.read_text(encoding="utf-8"), version)
         if not changed:
@@ -233,7 +240,12 @@ def inject_version(source: Path, version: str) -> dict[str, Any]:
         "tracked_base_version": old_version,
         "injected_version": version,
         "lock_packages_patched": count,
-        "patched": ["Cargo.toml", "Cargo.lock", "packaging/windows/Packager.toml"],
+        "patched": [
+            "Cargo.toml",
+            "Cargo.lock",
+            "packaging/windows/Packager.toml",
+            "packaging/macos/Packager.toml",
+        ],
     }
 
 
@@ -355,14 +367,18 @@ def build_pair(
     work: Path,
     output: Path,
     *,
-    old_ref: str = overlay.OLD_REF,
+    reviewed_sha: str,
     old_version: str = overlay.OLD_VERSION,
-    new_ref: str = "HEAD",
     new_version: str = overlay.NEW_VERSION,
 ) -> dict[str, Any]:
     runner_errors = trial.hosted_runner_errors()
     if runner_errors:
         raise BuildRefused("; ".join(runner_errors))
+    binding = overlay.dispatch_binding_errors(
+        reviewed_sha, os.environ, head=overlay.git_head(repo)
+    )
+    if binding:
+        raise BuildRefused("; ".join(binding))
     if target not in TARGETS:
         raise BuildRefused(f"target must be one of {TARGETS}, got {target!r}")
     if old_version == new_version:
@@ -376,9 +392,9 @@ def build_pair(
     logs = root / "logs"
     logs.mkdir(mode=0o700, exist_ok=True)
 
-    old = build_side(repo, old_ref, old_version, target, root, logs, "old")
+    old = build_side(repo, overlay.OLD_REF, old_version, target, root, logs, "old")
     moved = move_packager_cache_aside(root, "old")
-    new = build_side(repo, new_ref, new_version, target, root, logs, "new")
+    new = build_side(repo, reviewed_sha, new_version, target, root, logs, "new")
 
     probe = trial.WindowsBackend().packager_probe()
     probe_errors = contract.packager_probe_errors(probe)
@@ -388,6 +404,7 @@ def build_pair(
         "schema": overlay.BUILD_SCHEMA,
         "target": target,
         "arch": overlay.arch_for_target(target),
+        "reviewed_sha": reviewed_sha,
         "tool": {
             "path": probe.get("tool_path"),
             "version": probe.get("tool_version"),
@@ -400,7 +417,9 @@ def build_pair(
             "No real client/user config, credential, or production endpoint was read.",
         ],
     }
-    errors = overlay.build_errors(manifest, target, old_version, new_version)
+    errors = overlay.build_errors(
+        manifest, target, old_version, new_version, reviewed_sha=reviewed_sha
+    )
     if errors:
         raise BuildRefused("; ".join(errors))
     output.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -419,9 +438,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--work", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--old-ref", default=overlay.OLD_REF)
+    parser.add_argument("--reviewed-sha", required=True)
+    parser.add_argument("--github-summary", type=Path)
     parser.add_argument("--old-version", default=overlay.OLD_VERSION)
-    parser.add_argument("--new-ref", default="HEAD")
     parser.add_argument("--new-version", default=overlay.NEW_VERSION)
     return parser.parse_args(argv)
 
@@ -441,9 +460,8 @@ def main(argv: list[str]) -> int:
             args.target,
             args.work,
             args.output,
-            old_ref=args.old_ref,
+            reviewed_sha=args.reviewed_sha,
             old_version=args.old_version,
-            new_ref=args.new_ref,
             new_version=args.new_version,
         )
     except (BuildRefused, trial.TrialRefused, contract.ContractError, OSError) as exc:
@@ -460,6 +478,24 @@ def main(argv: list[str]) -> int:
         f"{new['installer']['sha256']} ({new['staged_binary']['pe_machine']})"
     )
     print(f"manifest {args.output}")
+    plugin_lines = [
+        line
+        for label in ("old", "new")
+        for line in overlay.plugin_digest_lines(label, manifest[label])
+    ]
+    for line in plugin_lines:
+        print(f"plugin {line}")
+    if args.github_summary is not None:
+        lines = [
+            "",
+            f"### Observed NSIS plugin digests: {manifest['target']}",
+            "",
+            "- these are observed bytes for this hosted run only; they are not a reviewed pin or a pass gate",
+            *[f"- {line}" for line in plugin_lines],
+            "",
+        ]
+        with args.github_summary.open("a", encoding="utf-8") as stream:
+            stream.write("\n".join(lines) + "\n")
     return 0
 
 

@@ -39,9 +39,25 @@ class WorkflowContractTests(unittest.TestCase):
         self.text = WORKFLOW.read_text(encoding="utf-8")
 
     def test_manual_dispatch_only(self) -> None:
-        self.assertRegex(self.text, r"(?m)^on:\n  workflow_dispatch:\n")
+        self.assertRegex(
+            self.text,
+            r"(?m)^on:\n  workflow_dispatch:\n    inputs:\n      reviewed_sha:\n"
+            r"        description: .*\n        required: true\n        type: string\n",
+        )
         for forbidden in ("pull_request:", "push:", "schedule:", "workflow_run:"):
             self.assertNotIn(forbidden, self.text)
+
+    def test_binds_the_dispatch_to_the_reviewed_commit(self) -> None:
+        self.assertEqual(self.text.count("--reviewed-sha"), 4)
+        self.assertIn("REVIEWED_SHA: ${{ inputs.reviewed_sha }}", self.text)
+        self.assertIn("ref: ${{ inputs.reviewed_sha }}", self.text)
+        self.assertIn("--bind-dispatch", self.text)
+        self.assertIn("--github-summary \"$env:GITHUB_STEP_SUMMARY\"", self.text)
+        binding = self.text.index("--bind-dispatch")
+        provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
+        self.assertLess(binding, self.text.index(provision))
+        self.assertIn("$($manifest.old.ref)", self.text)
+        self.assertIn("$($manifest.new.ref)", self.text)
 
     def test_read_only_standard_hosted_windows_runners(self) -> None:
         self.assertIn("permissions:\n  contents: read", self.text)
@@ -95,8 +111,11 @@ class WorkflowContractTests(unittest.TestCase):
         build = "scripts/release/upgrade/windows-native/build_overlay_pair.py"
         trial = "scripts/release/upgrade/windows-native/run_overlay_trial.py"
         verdict = "scripts/release/upgrade/windows-native/overlay_contract.py"
-        self.assertLess(self.text.index(build), self.text.index(trial))
-        self.assertLess(self.text.index(trial), self.text.index(verdict))
+        build_index = self.text.index(build)
+        trial_index = self.text.index(trial, build_index)
+        verdict_index = self.text.index(verdict, trial_index)
+        self.assertLess(build_index, trial_index)
+        self.assertLess(trial_index, verdict_index)
 
     def test_build_and_trial_share_the_runner_temp_scratch(self) -> None:
         self.assertIn(
@@ -130,7 +149,7 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("Hosted acceptance policy keeps the earlier NSIS adaptation", self.text)
         self.assertIn("prefer the image", self.text)
         self.assertIn("pinned Chocolatey nsis 3.10.0", self.text)
-        self.assertIn("observed plugin digests are logged only", self.text)
+        self.assertIn("observed plugin digests are logged and published", self.text)
         self.assertIn("no reviewed upstream SHA-256 pin is required", self.text)
         # The old hard gate must be gone, including from the package path.
         self.assertNotIn("Check native trial readiness before packaging", self.text)

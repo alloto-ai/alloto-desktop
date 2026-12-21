@@ -20,9 +20,18 @@ Safety rules enforced before any write:
 * both installers and the manifest must stay below the runner temp root, and
   their digests/PE architecture must match the two-version manifest before any
   install;
+* the explicit reviewed SHA must equal the runner ``GITHUB_SHA``, come from
+  ``alloto-ai/alloto-desktop`` on trusted main or the approved parallel branch,
+  and be the checked-out HEAD; a manifest's self-reported refs are never enough;
 * refuse if ``AllotoData``, the default install root, either Alloto HKCU key, a
   native Start Menu destination, or a redirected component already exists. The
   NSIS template writes a Start Menu shortcut even with ``/NS``;
+* refuse if any running process image is the packaged ``alloto-desktop.exe``, or
+  the process list cannot be read, before the old install and again before the
+  overlay. The NSIS template may terminate a matching image by executable name,
+  so the harness observes and refuses; it never kills an arbitrary process;
+* require the exact old launched PID to be confirmed stopped before the overlay
+  runs, and refuse the overlay when that stop is uncertain;
 * never set ``LOCALAPPDATA`` to fake isolation. The native known folder is read
   with ``SHGetKnownFolderPath(FOLDERID_LocalAppData)``;
 * never pass ``/R`` or ``/D=`` to either installer; the overlay is a same-path
@@ -181,14 +190,67 @@ class WindowsOverlayBackend(trial.WindowsBackend):
             terminated = True
         return {"terminated": terminated, "exit_code": exit_code}
 
+    def matching_processes(self) -> list[dict[str, Any]] | None:
+        """Observe, never mutate: running images named like the packaged app.
 
-def _load_manifest(path: Path, target: str, temp_root: Path) -> dict[str, Any]:
+        Returns ``None`` when the process list cannot be read, which the trial
+        treats as an uncertain host and refuses, because the NSIS template may
+        terminate a matching instance by executable name on its own.
+        """
+        if os.name != "nt":  # pragma: no cover - main() refuses non-Windows first
+            raise TrialRefused("process enumeration requires native Windows")
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snapshot or snapshot == wintypes.HANDLE(-1).value:
+            return None
+        matches: list[dict[str, Any]] = []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            present = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
+            while present:
+                image = entry.szExeFile
+                if overlay.process_image_matches(image):
+                    matches.append({"pid": int(entry.th32ProcessID), "image": image})
+                present = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+        except OSError:
+            return None
+        finally:
+            kernel32.CloseHandle(snapshot)
+        return matches
+
+
+def _load_manifest(
+    path: Path, target: str, temp_root: Path, reviewed_sha: str
+) -> dict[str, Any]:
     trial.confined_scratch_path(path, temp_root)
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise TrialRefused(f"cannot read the two-version manifest {path}: {exc}") from exc
-    errors = overlay.build_errors(manifest, target)
+    errors = overlay.build_errors(manifest, target, reviewed_sha=reviewed_sha)
     if errors:
         raise TrialRefused("; ".join(errors))
     return manifest
@@ -243,19 +305,26 @@ def run_overlay(
     manifest_path: Path,
     observation_path: Path,
     backend: Any,
+    *,
+    reviewed_sha: str,
 ) -> tuple[dict[str, Any], list[str]]:
     if target not in TARGETS:
         raise TrialRefused(f"target must be one of {TARGETS}, got {target!r}")
     runner_errors = trial.hosted_runner_errors()
     if runner_errors:
         raise TrialRefused("; ".join(runner_errors))
+    binding = overlay.dispatch_binding_errors(
+        reviewed_sha, os.environ, head=overlay.git_head(repo_root)
+    )
+    if binding:
+        raise TrialRefused("; ".join(binding))
     observation_path = trial.prepare_observation_path(Path(observation_path), create=False)
     temp_root = trial._observation_temp_root()
 
     config = trial.read_config(repo_root)
     known_raw = backend.resolve_known_folder()
     known = contract.parse_windows_path(known_raw, "native FOLDERID_LocalAppData")
-    manifest = _load_manifest(Path(manifest_path), target, temp_root)
+    manifest = _load_manifest(Path(manifest_path), target, temp_root, reviewed_sha)
     _verify_side_files(manifest, temp_root)
     env_raw = backend.env_local_appdata()
     observation_path = trial.prepare_observation_path(Path(observation_path))
@@ -271,6 +340,7 @@ def run_overlay(
     keys = backend.registry_keys()
     start_menu = backend.start_menu_destinations(config["productName"])
     redirected = backend.redirected_install_paths([str(data_parent), str(default_root)])
+    running = backend.matching_processes()
     preconditions = {
         "data_parent_absent": not backend.path_lexists(str(data_parent)),
         "default_install_root_absent": not backend.path_lexists(str(default_root)),
@@ -278,6 +348,7 @@ def run_overlay(
         "alloto_uninstall_key_absent": not keys.get("uninstall_key_exists", True),
         "start_menu_destinations_absent": not start_menu,
         "install_paths_not_redirected": not redirected,
+        "no_matching_alloto_process": running == [],
     }
 
     observation: dict[str, Any] = {
@@ -298,6 +369,7 @@ def run_overlay(
             "initial_bytes": None,
         },
         "preconditions": preconditions,
+        "matching_processes": running,
         "redirected_paths": redirected,
         "steps": [],
     }
@@ -308,8 +380,8 @@ def run_overlay(
         )
         trial._write_observation(observation_path, observation)
         raise TrialRefused(
-            "refusing to touch a host that already has an Alloto install, data or "
-            "Start Menu entry, or a redirected path: "
+            "refusing to touch a host that already has an Alloto install, data, "
+            "Start Menu entry or matching running process, or a redirected path: "
             + ", ".join(name for name, passed in preconditions.items() if not passed)
         )
 
@@ -340,6 +412,24 @@ def run_overlay(
         for name, side_key in sequence:
             side = manifest[side_key]
             if name.endswith("_install") or name == "new_overlay":
+                if name == "new_overlay":
+                    # Re-observe immediately before the second silent installer:
+                    # the NSIS template may terminate a matching image by name,
+                    # so a surviving process must refuse the overlay instead.
+                    leftover = backend.matching_processes()
+                    if leftover is None:
+                        run_errors.append(
+                            "new_overlay: could not confirm that no Alloto executable "
+                            "is running; refusing the silent overlay"
+                        )
+                        break
+                    if leftover:
+                        run_errors.append(
+                            "new_overlay: refusing the silent overlay while a matching "
+                            "Alloto process is running: "
+                            + ", ".join(str(entry.get("pid")) for entry in leftover)
+                        )
+                        break
                 started = backend.now()
                 exit_code, error = backend.run_installer(
                     side["installer"]["path"], ["/S", "/NS"]
@@ -398,6 +488,7 @@ def run_overlay(
                     run_errors.append(f"{name}: no ordinary visible window was observed")
                 if launch.get("stop", {}).get("terminated") is not True:
                     run_errors.append(f"{name}: the launched pid was not terminated")
+                    break
     except TrialRefused:
         raise
     except Exception as exc:  # keep a diagnostic observation without hiding the failure
@@ -425,6 +516,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--target", required=True, choices=TARGETS)
     parser.add_argument("--manifest", required=True, type=Path)
     parser.add_argument("--observation", required=True, type=Path)
+    parser.add_argument("--reviewed-sha", required=True)
     return parser.parse_args(argv)
 
 
@@ -444,6 +536,7 @@ def main(argv: list[str]) -> int:
             args.manifest,
             args.observation,
             WindowsOverlayBackend(),
+            reviewed_sha=args.reviewed_sha,
         )
     except (TrialRefused, trial.TrialRefused, contract.ContractError, OSError) as exc:
         print(f"REFUSED  {exc}", file=sys.stderr)
