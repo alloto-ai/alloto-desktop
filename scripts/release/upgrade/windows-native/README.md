@@ -29,8 +29,10 @@ scripts/release/upgrade/windows-native/
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
   tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
+.github/workflows/desktop-windows-native-preflight.yml
+                          手动、无输入、只读、仅 windows-2022 的原生主机预检 lane（默认手动预检）
 .github/workflows/desktop-windows-native-install-layout.yml
-                          只能手动触发、仅 windows-2022、只读权限、无上传/发布
+                          只能手动触发、仅 windows-2022、只读权限、无上传/发布；安装试验与打包路径
 ```
 
 ## 事实来源：钉死的 NSIS 模板
@@ -73,13 +75,19 @@ scripts/release/upgrade/windows-native/
 - **不读取任何安装包或 cargo-packager 缓存字节，不探测 packager，不运行安装器，不启动
   应用，不创建 `AllotoData` 或 synthetic 见证文件**；唯一写入是 runner 临时根下一个全新
   空目录中的 preflight observation（独占创建，拒绝覆盖/跟随 symlink）；
-- 非 Windows、非 `GITHUB_ACTIONS=true` 或没有 `RUNNER_TEMP` 时拒绝，因此这条 lane 只用于
-  手动托管的一次性 `windows-2022` 作业，不在开发机或真实用户账户上跑。
+- 非 Windows、非 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT` 不是 `github-hosted` 或没有
+  `RUNNER_TEMP` 时拒绝，因此这条 lane 只用于手动托管的一次性 `windows-2022` 作业，不在自
+  托管 runner、开发机或真实用户账户上跑；
+- 报告只打印到 stdout，由 workflow 追加到 step summary；脚本不接受调用方提供的任意
+  summary 文件路径，也不写任何调用方指定的输出文件。
 
-workflow 在草稿闸门之前运行这条 lane；即使后面的完整试验仍因 NSIS 上游摘要缺口而拒绝，
-CLEAN 的 preflight 也能独立留下“该次运行的原生 LocalAppData 路径 + 默认/自定义位置为空”
-的只读观测。它**不能**证明 NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径、
-卸载/升级或真实用户数据安全；这些仍只由后续完整试验和 separate slices 负责。
+这条 lane 是独立的、无输入的 `desktop-windows-native-preflight` workflow，与安装/打包
+workflow（`desktop-windows-native-install-layout`）完全分开：默认手动预检不安装 Rust、不
+安装 cargo-packager、不构建安装包、不运行安装器，也不接受任何安装器输入，在干净主机上
+正常完成并留下“该次运行的原生 LocalAppData 路径 + 默认/自定义位置为空”的只读观测。
+即使完整试验仍因 NSIS 上游摘要缺口而保持草稿，这条预检也不经过该闸门。它**不能**证明
+NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径、卸载/升级或真实用户数据安全；
+这些仍只由后续完整试验和 separate slices 负责。
 
 ## NSIS 插件与打包输入：上游可追溯性已核对，仍无可用 SHA-256，试验保持草稿
 
@@ -166,10 +174,11 @@ python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests 
 python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 当前应拒绝（退出码 1）
 ```
 
-`preflight_windows.py` 在非 Windows 或非托管 GitHub Actions 环境会拒绝；本地只能跑离线
-测试，不能伪造 native witness。需要真实的只读 preflight 观测时，只能在一次性托管的
-Windows 环境里手动触发 `desktop-windows-native-install-layout`：它先记录 preflight，随后
-必须在草稿闸门处拒绝，绝不进入打包或安装步骤。
+`preflight_windows.py` 在非 Windows、非托管 GitHub Actions、`RUNNER_ENVIRONMENT` 不是
+`github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；本地只能跑离线测试，不能伪造 native
+witness。需要真实的只读 preflight 观测时，只能在一次性托管的 Windows 环境里手动触发无
+输入的 `desktop-windows-native-preflight` workflow：它不安装 Rust、不打包、不运行安装器，
+在干净主机上正常完成。
 
 **完整安装试验仍处草稿：不要用共享打包入口尝试手动复现，也不要在真实在用账户上运行。**
 该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准

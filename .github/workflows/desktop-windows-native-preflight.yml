@@ -1,0 +1,61 @@
+# Manual, hosted-only, read-only Windows native host preflight (I slice #62).
+#
+# This is the default manual preflight lane and is deliberately separate from
+# desktop-windows-native-install-layout. A preflight run never sets up Rust,
+# installs cargo-packager, builds a package, or runs an installer. It is
+# input-free (workflow_dispatch with no inputs), manual-only, uses only the
+# standard free hosted windows-2022 image, and holds contents: read.
+
+# It records the native FOLDERID_LocalAppData known folder, derives the expected
+# default install root and private data root from the committed product name,
+# and records whether this fresh host already has any Alloto location. It reads
+# no package bytes, probes no packager, runs no installer, launches no app, and
+# creates no install/data directory. The only write is one synthetic observation
+# below a fresh, exclusively created directory in the runner temp root.
+#
+# This is not install-layout or runtime evidence. The full trial remains a draft
+# behind the unresolved NSIS plugin/toolchain SHA-256 provenance gate in
+# desktop-windows-native-install-layout.
+
+name: desktop-windows-native-preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-windows-native-preflight-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  windows-native-preflight:
+    name: read-only native host preflight
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Record read-only native host preflight
+        id: preflight
+        shell: pwsh
+        env:
+          PREFLIGHT_OBSERVATION: ${{ runner.temp }}\alloto-windows-native-preflight\observation.json
+        run: |
+          $ErrorActionPreference = "Stop"
+          $report = python -B scripts/release/upgrade/windows-native/preflight_windows.py `
+            --observation "$env:PREFLIGHT_OBSERVATION"
+          $preflightExit = $LASTEXITCODE
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($preflightExit -ne 0) {
+            throw "read-only native host preflight did not pass"
+          }

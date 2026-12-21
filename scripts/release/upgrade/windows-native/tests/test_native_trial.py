@@ -9,7 +9,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -517,7 +517,11 @@ class PreflightTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         environ = patch.dict(
             os.environ,
-            {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": str(self.root)},
+            {
+                "GITHUB_ACTIONS": "true",
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "RUNNER_TEMP": str(self.root),
+            },
         )
         environ.start()
         self.addCleanup(environ.stop)
@@ -558,6 +562,7 @@ class PreflightTests(unittest.TestCase):
         self.assertIs(observation["install_or_data_created"], False)
         self.assertIs(observation["clean"], True)
         self.assertEqual(observation["known_folder"]["path"], KNOWN)
+        self.assertEqual(observation["runner"]["runner_environment"], "github-hosted")
         self.assertEqual(observation["derived"]["default_install_root"], DEFAULT_ROOT)
         self.assertEqual(observation["derived"]["data_root"], DATA_ROOT)
         self.assertEqual(observation["paths"]["data_parent"]["exists"], False)
@@ -617,6 +622,39 @@ class PreflightTests(unittest.TestCase):
                     REPO_ROOT, self.output, FakeBackend(), require_hosted_runner=True
                 )
         self.assertFalse(self.output.parent.exists())
+
+    def test_hosted_lane_requires_github_hosted_runner_environment(self) -> None:
+        for value in (None, "", "self-hosted"):
+            with self.subTest(value=value):
+                env = {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": str(self.root)}
+                if value is not None:
+                    env["RUNNER_ENVIRONMENT"] = value
+                with patch.dict(os.environ, env, clear=True):
+                    with self.assertRaisesRegex(
+                        preflight.PreflightRefused, "github-hosted"
+                    ):
+                        preflight.run_preflight(
+                            REPO_ROOT, self.output, FakeBackend(), require_hosted_runner=True
+                        )
+                self.assertFalse(self.output.parent.exists())
+
+    def test_caller_cannot_supply_a_summary_path(self) -> None:
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+            preflight.parse_args(
+                ["--observation", "x", "--github-summary", "somewhere.json"]
+            )
+
+    def test_main_emits_the_report_for_the_workflow_step_summary(self) -> None:
+        with patch.object(preflight, "is_windows_host", return_value=True), patch.object(
+            preflight, "run_preflight", return_value=({}, [])
+        ):
+            out = StringIO()
+            with redirect_stdout(out):
+                code = preflight.main(["--observation", str(self.output)])
+        self.assertEqual(code, 0)
+        self.assertIn("### Windows native host preflight", out.getvalue())
+        self.assertIn("Verdict: CLEAN", out.getvalue())
+        self.assertFalse(self.output.exists())
 
     def test_direct_platform_guard_refuses_on_non_windows(self) -> None:
         if sys.platform == "win32":

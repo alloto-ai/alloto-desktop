@@ -34,10 +34,9 @@
 #   * the observation file is confined to a fresh empty directory below the
 #     runner temp root and created exclusively, so a refusal cannot follow a
 #     symlink and overwrite a caller-supplied path.
-#   * before the draft gate, a separate read-only preflight records the native
-#     FOLDERID_LocalAppData path, the derived default/custom roots, and whether
-#     this fresh host already has an Alloto location. It reads no package bytes,
-#     runs no installer, and writes only its own synthetic observation.
+#   * the read-only native host preflight is a separate input-free workflow,
+#     desktop-windows-native-preflight. This package lane neither runs it nor
+#     sets up its host.
 #
 # Draft status: upstream provenance was checked against the pinned
 # cargo-packager 0.11.8 source and public release metadata. The
@@ -46,10 +45,11 @@
 # all, and the other package inputs publish only SHA-1
 # (nsis_tauri_utils.dll 53A7CFAE...; nsis-3.09.zip 586855A7...). No reviewed
 # SHA-256 plugin/toolchain pin exists, and bytes fetched here are never treated
-# as trust. The install trial, the guarded packaging step, and the installer
-# steps refuse before running. The read-only preflight deliberately runs before
-# that gate and records host facts only; it is not install-layout evidence. The
-# existing packaging entry point and workflows are unaffected.
+# as trust. This package lane refuses at the readiness gate before installing
+# cargo-packager, building a package, writing an observation, or running an
+# installer. The read-only preflight lane is separate and does not cross this
+# gate; it is not install-layout evidence. The existing packaging entry point
+# and workflows are unaffected.
 #
 # Not claimed even on a green run: the app's runtime data root (#17), uninstall
 # cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
@@ -132,20 +132,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-
-      - name: Record read-only native host preflight
-        id: preflight
-        shell: pwsh
-        env:
-          PREFLIGHT_OBSERVATION: ${{ runner.temp }}\alloto-windows-native-preflight\observation.json
-        run: |
-          $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/preflight_windows.py `
-            --observation "$env:PREFLIGHT_OBSERVATION" `
-            --github-summary "$env:GITHUB_STEP_SUMMARY"
-          if ($LASTEXITCODE -ne 0) {
-            throw "read-only native host preflight did not pass"
-          }
 
       - name: Run offline helper and contract tests
         shell: pwsh
@@ -233,7 +219,7 @@ jobs:
             $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 facts, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
             $lines += "Not claimed: app launch, runtime data-root adoption by the app or #17, uninstaller behavior, cross-version upgrade, updater integration, Windows 11 ARM64 native installation, signing, upload, or any real user data."
           } else {
-            $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. A read-only preflight may still have recorded native known-folder and clean-host facts above, but that is not install-layout evidence. Helper tests or packaging may also have passed without proving an installed layout."
+            $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. Helper tests or packaging may also have passed without proving an installed layout. The separate read-only preflight workflow is not install-layout evidence."
           }
           $lines += "This workflow is manual, runs only on a fresh hosted windows-2022 runner, uses no secrets, uploads nothing, and does not change the required merge gate."
           $lines += ""

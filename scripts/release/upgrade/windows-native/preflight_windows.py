@@ -16,8 +16,10 @@ not install-layout or runtime evidence.
 
 Usage (manual hosted Windows lane only):
     python -B scripts/release/upgrade/windows-native/preflight_windows.py \
-        --observation "$env:RUNNER_TEMP\alloto-windows-native-preflight\observation.json" \
-        --github-summary "$env:GITHUB_STEP_SUMMARY"
+        --observation "$env:RUNNER_TEMP\alloto-windows-native-preflight\observation.json"
+
+The report is printed to stdout for the workflow to append to the step summary;
+this helper never accepts or writes a caller-supplied summary path.
 """
 
 from __future__ import annotations
@@ -54,6 +56,11 @@ class PreflightRefused(RuntimeError):
     """A precondition or host check failed; no package or install action is allowed."""
 
 
+def is_windows_host() -> bool:
+    """The native known-folder lane is only valid on a Windows host."""
+    return os.name == "nt" and sys.platform == "win32"
+
+
 def hosted_runner_errors() -> list[str]:
     """Return why this process is not the approved hosted lane, if anything."""
     errors = []
@@ -61,6 +68,11 @@ def hosted_runner_errors() -> list[str]:
         errors.append(
             "this read-only lane must run on a disposable GitHub Actions runner; "
             "set GITHUB_ACTIONS=true only on that runner"
+        )
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        errors.append(
+            "this read-only lane requires RUNNER_ENVIRONMENT=github-hosted; "
+            "self-hosted runners are not the approved disposable lane"
         )
     if not os.environ.get("RUNNER_TEMP"):
         errors.append("RUNNER_TEMP is required for the observation output")
@@ -162,6 +174,7 @@ def collect_preflight(repo_root: Path, backend: Any) -> dict[str, Any]:
         "host": backend.os_info(),
         "runner": {
             "github_actions": os.environ.get("GITHUB_ACTIONS") == "true",
+            "runner_environment": os.environ.get("RUNNER_ENVIRONMENT"),
             "runner_temp_present": bool(os.environ.get("RUNNER_TEMP")),
         },
         "product_name": product_name,
@@ -314,13 +327,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         )
     )
     parser.add_argument("--observation", required=True, type=Path)
-    parser.add_argument("--github-summary", type=Path)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
-    if os.name != "nt" or sys.platform != "win32":
+    if not is_windows_host():
         print(
             "FAIL  this preflight reads native Windows Known Folders and must run on a "
             "fresh disposable Windows host; refusing on this platform",
@@ -332,9 +344,7 @@ def main(argv: list[str]) -> int:
     except (PreflightRefused, trial.TrialRefused) as exc:
         print(f"REFUSED  {exc}", file=sys.stderr)
         return 1
-    if args.github_summary is not None:
-        with args.github_summary.open("a", encoding="utf-8") as stream:
-            stream.write(render_summary(observation, errors))
+    print(render_summary(observation, errors))
     print(f"observation written: {args.observation}")
     if errors:
         for error in errors:
