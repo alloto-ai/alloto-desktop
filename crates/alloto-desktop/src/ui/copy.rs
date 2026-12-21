@@ -396,8 +396,8 @@ impl Copy {
     /// with one model-list request. Writes and undo stay unavailable.
     pub fn key_entry_guidance(self) -> &'static str {
         self.text(
-            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单。配置写入和撤销还没有接通。",
-            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request. Configuration writes and undo are not wired yet.",
+            "可以输入并保存这份 Key。保存不会联网；点“测试 Key”会用当前输入或已载入的 Key 请求一次模型清单；在会保存 Key 的平台上，当前输入测试成功后保存才会替换已保存的 Key。配置写入和撤销还没有接通。",
+            "You can enter and save this key. Saving makes no network request; Test key validates the current draft or loaded key with one model-list request; on a platform that saves the key, Save replaces the stored key only after the current draft has tested successfully. Configuration writes and undo are not wired yet.",
         )
     }
 
@@ -420,8 +420,8 @@ impl Copy {
     /// Shown beside a key that belongs to the credential lifecycle.
     pub fn key_not_copyable_note(self) -> &'static str {
         self.text(
-            "Key 只在系统凭据中保存，不会在这里显示或复制。",
-            "The key stays in the system credential store and is never shown or copied here.",
+            "Key 不会在这里显示或复制。",
+            "The key is never shown or copied here.",
         )
     }
 
@@ -477,8 +477,8 @@ impl Copy {
                 .to_owned(),
             KeyEntryStatus::Idle if has_draft => self
                 .text(
-                    "输入完成后保存。",
-                    "Finish entering the key, then save it.",
+                    "输入后先测试当前 Key；测试成功后才能保存。",
+                    "Test the current draft first; Save becomes available after a successful Test.",
                 )
                 .to_owned(),
             KeyEntryStatus::Idle => self
@@ -501,8 +501,8 @@ impl Copy {
                 .to_owned(),
             KeyEntryStatus::Loaded => self
                 .text(
-                    "已授权读取已保存的 Key，本次运行可以使用。",
-                    "The saved key was read with authorization and is available for this run.",
+                    "已从系统凭据读取已保存的 Key，本次运行可以使用。",
+                    "The saved key was read from the system store and is available for this run.",
                 )
                 .to_owned(),
             KeyEntryStatus::Saved => self
@@ -523,10 +523,10 @@ impl Copy {
                     "The system refused access, or its prompt was not approved. The native API cannot tell a refusal from a cancelled prompt; retry. After a build change you may need to authorize it again or re-enter the key.",
                 )
                 .to_owned(),
-            KeyEntryStatus::Locked => self
+            KeyEntryStatus::InteractionRequired => self
                 .text(
-                    "系统凭据已锁定。请先在系统中解锁，再选择载入已保存的 Key。",
-                    "The system store is locked. Unlock it in the operating system, then choose Load saved key again.",
+                    "读取已保存的 Key 还需要你在系统中完成一步操作。请选择“载入已保存的 Key”重试，或重新输入 Key。",
+                    "Reading the saved key needs one more step in the operating system. Choose Load saved key to retry, or enter the key again.",
                 )
                 .to_owned(),
             KeyEntryStatus::Unavailable => self
@@ -556,8 +556,8 @@ impl Copy {
                         "Save failed and the result is unconfirmed: the system refused access, or its prompt was not approved. ",
                     ),
                     CredentialError::InteractionRequired => self.text(
-                        "保存失败，保存结果未确认：系统凭据已锁定。",
-                        "Save failed and the result is unconfirmed: the system store is locked. ",
+                        "保存失败，保存结果未确认：系统还需要一步操作才能完成这次保存。",
+                        "Save failed and the result is unconfirmed: the system needs one more step before this save can complete. ",
                     ),
                     _ => self.text(
                         "保存失败，保存结果未确认。",
@@ -566,13 +566,13 @@ impl Copy {
                 };
                 let consequence = if has_active {
                     self.text(
-                        "已保留遮罩后的重试输入，原来保存或载入的 Key 仍在使用。",
-                        "The masked retry input is kept and the previously saved or loaded key is still in use.",
+                        "已保留遮罩后的重试输入，原来保存或载入的 Key 仍在使用；请重新测试后再保存。",
+                        "The masked retry input is kept and the previously saved or loaded key is still in use; test it again before retrying the save.",
                     )
                 } else {
                     self.text(
-                        "已保留遮罩后的重试输入；本次会话没有已载入的旧 Key。",
-                        "The masked retry input is kept; this session has no previously loaded key.",
+                        "已保留遮罩后的重试输入；本次会话没有已载入的旧 Key，请重新测试后再保存。",
+                        "The masked retry input is kept; this session has no previously loaded key. Test it again before retrying the save.",
                     )
                 };
                 format!("{reason}{consequence}")
@@ -589,6 +589,44 @@ impl Copy {
                     "The system credential operation failed. Retry; there is no file or alternate-store fallback.",
                 )
                 .to_owned(),
+        }
+    }
+
+    /// Guidance after an explicit Test fails in the ordinary Key lifecycle.
+    ///
+    /// On a session-only platform there is no stored key to load, so the next
+    /// step is to check or re-enter the key and test it again. The wording is
+    /// neutral: a failed Test says nothing about a lock or an authorization.
+    pub fn key_entry_test_failure(
+        self,
+        issue: &Issue,
+        availability: CredentialAvailability,
+    ) -> ErrorText {
+        if availability != CredentialAvailability::SessionOnly {
+            return self.error(issue);
+        }
+        let guidance = match issue.code {
+            ErrorCode::InvalidKey => self.text(
+                "Key 没有被接受。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
+                "The key was not accepted. Re-enter the key and choose Test key again; nothing is persisted in this run.",
+            ),
+            ErrorCode::Network => self.text(
+                "没能验证这个 Key。检查网络或代理后，再点“测试 Key”；本次运行不会写入持久存储。",
+                "The key could not be validated. Check the connection or proxy and choose Test key again; nothing is persisted in this run.",
+            ),
+            ErrorCode::NoModels => self.text(
+                "这个 Key 没有返回可用模型。确认套餐后重试，必要时重新输入 Key；本次运行不会写入持久存储。",
+                "The key returned no models. Confirm the plan and retry, re-entering the key if needed; nothing is persisted in this run.",
+            ),
+            _ => self.text(
+                "Key 没能验证。请重新输入 Key 后再点“测试 Key”；本次运行不会写入持久存储。",
+                "The key could not be validated. Re-enter it and choose Test key again; nothing is persisted in this run.",
+            ),
+        };
+        ErrorText {
+            title: self.text("Key 未能通过测试", "Key test failed").to_owned(),
+            guidance: guidance.to_owned(),
+            original: None,
         }
     }
 
@@ -869,6 +907,42 @@ impl Copy {
         self.text(
             "偏好没有保存，开关保持原状。",
             "The preference was not saved; the switches are unchanged.",
+        )
+    }
+
+    /// Shown when a language or remember-key choice could not be stored.
+    pub fn settings_preference_failed(self) -> &'static str {
+        self.text(
+            "偏好没有保存，已保持原来的值。",
+            "The preference was not saved; the previous value is unchanged.",
+        )
+    }
+
+    /// Shown when the replacement may have landed but its durability could not
+    /// be confirmed. The screen then re-reads the record instead of guessing.
+    pub fn settings_preferences_uncertain(self) -> &'static str {
+        self.text(
+            "写入结果不确定，已重新读取存储中的实际值。",
+            "The write result was uncertain, so the stored values were re-read.",
+        )
+    }
+
+    /// Shown when an uncertain write could not even be re-read. The value may
+    /// or may not be on disk, so the screen neither claims it was saved nor
+    /// that it was unchanged, and disables further writes.
+    pub fn settings_preferences_unconfirmed(self) -> &'static str {
+        self.text(
+            "写入结果不确定，且无法重新读取存储确认；已停用设置写入，避免覆盖磁盘上的值。",
+            "The write result is unconfirmed and the stored values could not be re-read; settings writes are disabled so they cannot overwrite what is on disk.",
+        )
+    }
+
+    /// Shown when this platform or build cannot persist the remember-key
+    /// choice. The switch stays disabled instead of claiming the key returns.
+    pub fn settings_remember_unavailable(self) -> &'static str {
+        self.text(
+            "这个平台或构建还不能保存记住选择，开关已停用。",
+            "This platform or build cannot persist the remember choice, so the switch is disabled.",
         )
     }
 
@@ -1159,6 +1233,17 @@ impl Copy {
         self.text("API Key", "API key")
     }
 
+    pub fn settings_remember_heading(self) -> &'static str {
+        self.text("在此设备上记住 API Key", "Remember API key on this device")
+    }
+
+    pub fn settings_remember_note(self) -> &'static str {
+        self.text(
+            "这个选择会随重启和覆盖升级保留；保存 Key 仍只在连接页明确操作。",
+            "This choice survives restarts and installer upgrades; saving a key still takes the explicit connect-screen action.",
+        )
+    }
+
     pub fn settings_key_present(self) -> &'static str {
         self.text("本次运行已使用 Key。", "Key in use for this run.")
     }
@@ -1178,6 +1263,15 @@ impl Copy {
         self.text(
             "启动时检查新模型并更新清单。",
             "Check for new models at launch and update the list.",
+        )
+    }
+
+    /// Shown when automatic sync at launch is not implemented yet. The manual
+    /// sync action next to it is still available.
+    pub fn settings_sync_automatic_unavailable(self) -> &'static str {
+        self.text(
+            "启动时自动同步尚未实现；手动同步仍可使用。",
+            "Automatic sync at launch is not implemented yet; manual sync is still available.",
         )
     }
 
@@ -1245,7 +1339,7 @@ impl Copy {
     }
 
     pub fn about_version(self) -> &'static str {
-        "0.1.0"
+        env!("CARGO_PKG_VERSION")
     }
 
     pub fn about_lines(self) -> [&'static str; 3] {

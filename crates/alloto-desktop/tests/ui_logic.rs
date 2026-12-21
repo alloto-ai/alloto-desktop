@@ -20,18 +20,22 @@ use alloto_core::install::{
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
-    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope,
-    Selection, Target, TargetOutcome, ValidatedEndpoint,
+    Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus, Report, ReportStats,
+    Scope, Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
+use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
-    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEntryStatus, SyntheticCredentials,
+    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
+    KeyEntryStatus, SyntheticCredentials,
 };
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
-use ui::preferences::{SettingsPreferences, SyntheticPreferences};
+#[cfg(target_os = "macos")]
+use ui::preferences::FilePreferences;
+use ui::preferences::{PreferenceApi, SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -1114,7 +1118,11 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             auto_update: true,
         }
     );
-    assert_eq!(preferences.calls(), vec!["load", "save", "save"]);
+    assert_eq!(
+        preferences.calls(),
+        vec!["load", "save_changes", "save_changes"],
+        "the first change carries the remember seed inside the same save"
+    );
 
     let restarted = make_session(preferences.clone());
     assert!(restarted.sync_new_models_on());
@@ -1191,6 +1199,111 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
 }
 
 #[test]
+fn first_change_seeds_a_missing_remember_choice_exactly_once() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+
+    assert!(
+        session.remember_key_on(),
+        "first launch shows the platform default"
+    );
+    assert_eq!(preferences.current_remember_key(), None);
+
+    session.set_language_setting(LanguageSetting::English);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(true),
+        "the first language change records the effective default"
+    );
+
+    // A later change carries no seed, so it cannot revive a value another
+    // writer may have changed in between.
+    session.toggle_remember_key();
+    assert_eq!(preferences.current_remember_key(), Some(false));
+    session.set_language_setting(LanguageSetting::Chinese);
+    assert_eq!(
+        preferences.current_remember_key(),
+        Some(false),
+        "an explicit off must survive a later language change"
+    );
+    assert_eq!(preferences.current_language(), LanguageSetting::Chinese);
+}
+
+#[test]
+fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
+    let make = |preferences: Arc<SyntheticPreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(preferences)
+    };
+
+    for change_language in [true, false] {
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut first = make(preferences.clone());
+        assert!(first.remember_key_on(), "window A starts with the default");
+        make(preferences.clone()).toggle_remember_key();
+
+        // Neither unrelated save in A should revive B's explicit off.
+        if change_language {
+            first.set_language_setting(LanguageSetting::English);
+            assert_eq!(preferences.current_language(), LanguageSetting::English);
+        } else {
+            first.toggle_auto_update();
+            assert!(first.auto_update_on());
+        }
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(first.remember_key_available());
+        assert!(!first.remember_key_on(), "window A must now show B's Off");
+    }
+}
+
+#[test]
+fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes() {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+        .with_preferences(preferences.clone());
+    session.set_screen(Screen::Settings);
+
+    // The write may have landed (uncertain), and the follow-up read fails too.
+    preferences.fail_next_save_uncertain();
+    preferences.fail_next_load();
+    session.set_language_setting(LanguageSetting::English);
+
+    assert_eq!(
+        session.state.language_setting,
+        LanguageSetting::English,
+        "an unconfirmed write must not be reported as an unchanged value"
+    );
+    assert!(!session.sync_toggle_available());
+    assert!(!session.auto_update_toggle_available());
+    assert!(!session.remember_key_available());
+
+    let calls_after_failure = preferences.calls();
+    session.toggle_auto_update();
+    session.toggle_remember_key();
+    assert_eq!(
+        preferences.calls(),
+        calls_after_failure,
+        "an unconfirmed store must accept no further writes"
+    );
+    assert!(session.sync_models_now().is_none());
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_sync_needs_key()),
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("could not be re-read")),
+        "the unconfirmed-write warning is visible alongside the manual sync status"
+    );
+}
+
+#[test]
 fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
     let core = FakeCore::with_stats(Scenario::NoNetwork, stats.clone());
@@ -1250,8 +1363,14 @@ fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     assert!(
         settings
             .iter()
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "automatic sync stays disabled while the manual action remains available"
+    );
+    assert!(
+        !settings
+            .iter()
             .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "a wired manual sync describes itself instead of saying it is missing"
+        "the ordinary launch must not describe an automatic sync it cannot enable"
     );
 
     // Sync is wired, but the active-Key authority only exists after an explicit
@@ -2132,8 +2251,8 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         settings
             .iter()
-            .any(|line| line.as_str() == session.copy().settings_sync_note()),
-        "ordinary sync is wired for an explicit active key"
+            .any(|line| line.as_str() == session.copy().settings_sync_automatic_unavailable()),
+        "manual sync is wired, but automatic sync stays disabled"
     );
     let no_sync = session.copy().settings_sync_last(None);
     assert!(
@@ -2153,10 +2272,69 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
 }
 
+/// An ordinary core whose explicit Test succeeds without network I/O. The
+/// synthetic Key lifecycle tests use it to prove that only a successful Test
+/// unlocks a persistent Save.
+struct KeyEntryCore {
+    inner: ui::ordinary::OrdinaryCore,
+}
+
+impl CoreApi for KeyEntryCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(KeyValidation {
+            catalog: Catalog {
+                models: vec![Model {
+                    id: "test-model".to_owned(),
+                    display_name: "Test Model".to_owned(),
+                }],
+            },
+            endpoint: None,
+        })
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(AcceptingKeyValidator))
+    }
+}
+
+struct AcceptingKeyValidator;
+
+impl KeyValidator for AcceptingKeyValidator {
+    fn validate(&self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(KeyValidation {
+            catalog: Catalog {
+                models: vec![Model {
+                    id: "test-model".to_owned(),
+                    display_name: "Test Model".to_owned(),
+                }],
+            },
+            endpoint: None,
+        })
+    }
+}
+
 fn key_entry_session(api: Arc<SyntheticCredentials>) -> UiSession {
     let detection = native_inventory(&["claude-code"]);
     UiSession::new(
-        Box::new(ui::ordinary::OrdinaryCore::with_detection(detection)),
+        Box::new(KeyEntryCore {
+            inner: ui::ordinary::OrdinaryCore::with_detection(detection),
+        }),
         Language::Chinese,
     )
     .with_key_entry(api)
@@ -2173,6 +2351,11 @@ fn apply_load(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
     })
 }
 
+fn accept_key_draft(session: &mut UiSession) -> bool {
+    let job = session.begin_key_test().expect("Test starts");
+    session.apply_key_test(job.execute())
+}
+
 fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &str) -> bool {
     let job = session.begin_key_save().expect("save starts");
     let CredentialJob::Save { generation, .. } = job else {
@@ -2182,6 +2365,171 @@ fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &s
         generation,
         result: api.store(&StoredApiKey::parse(candidate).expect("candidate key")),
     })
+}
+
+/// A Key lifecycle with the ordinary durable-preference gate attached.
+///
+/// `None` models a first launch (remember shows the platform default); `Some`
+/// models an already recorded explicit choice.
+fn recovery_session(api: Arc<SyntheticCredentials>, remember: Option<bool>) -> UiSession {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    if let Some(remember) = remember {
+        preferences
+            .save_remember_key(remember)
+            .expect("store the remember choice");
+    }
+    key_entry_session(api).with_preferences(preferences)
+}
+
+#[test]
+fn remember_off_prevents_the_startup_read_but_explicit_load_still_works() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), Some(false));
+
+    assert!(!session.remember_key_on(), "the explicit off is loaded");
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "remember off must prevent the automatic read"
+    );
+    assert!(api.calls().is_empty(), "the store was not touched");
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(
+        api.calls(),
+        ["read"],
+        "an explicit user action may still use the interactive read"
+    );
+}
+
+#[test]
+fn startup_recovery_reads_without_prompt_and_test_never_touches_the_store() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    assert!(
+        session.remember_key_on(),
+        "a first launch defaults to remembering on a persistent platform"
+    );
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load {
+        generation, read, ..
+    } = job
+    else {
+        panic!("expected a load job");
+    };
+    assert_eq!(read, RecoveryReadKind::WithoutPrompt);
+    assert!(
+        session.begin_key_load().is_none(),
+        "an explicit read cannot overlap the startup read"
+    );
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "a completed startup read is never repeated"
+    );
+
+    let calls = api.calls();
+    let job = session.begin_key_test().expect("Test uses the active key");
+    let _ = session.apply_key_test(job.execute());
+    assert_eq!(
+        api.calls(),
+        calls,
+        "Test Key is read-only and never touches the credential store"
+    );
+}
+
+#[test]
+fn startup_denial_keeps_the_stored_key_and_explicit_retry_is_interactive() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    api.fail_next(CredentialError::AccessDenied);
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Denied));
+    assert!(api.stored_matches("stored-secret-old"));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "denial must not loop on the automatic read"
+    );
+
+    // Entering a new key is the existing explicit draft/save path. It keeps the
+    // old stored item until a real save, and this recovery path writes nothing.
+    session
+        .paste_key_text("replacement-new-key")
+        .expect("new key draft");
+    assert!(session.key_entry_has_draft());
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
+    assert!(api.stored_matches("stored-secret-old"));
+    session.clear_key_draft();
+    assert!(!session.key_entry_has_draft());
+
+    let job = session.begin_key_load().expect("explicit retry starts");
+    let CredentialJob::Load {
+        generation, read, ..
+    } = job
+    else {
+        panic!("expected a load job");
+    };
+    assert_eq!(read, RecoveryReadKind::UserAction);
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(api.calls(), ["read_noninteractive", "read"]);
+    assert!(api.stored_matches("stored-secret-old"));
+}
+
+#[test]
+fn an_edit_during_the_startup_read_releases_only_when_its_result_arrives() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    session.append_key_text("replacement-draft");
+    assert!(session.key_entry_has_draft());
+    assert!(
+        session.key_entry_is_pending(),
+        "the native read still occupies the store"
+    );
+    assert!(session.begin_startup_key_load().is_none());
+    assert!(session.begin_key_load().is_none());
+
+    assert!(!session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert!(!session.key_entry_is_pending());
+    assert!(session.key_entry_has_draft());
+    assert!(api.stored_matches("stored-secret-old"));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
 }
 
 #[test]
@@ -2242,6 +2590,12 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     session
         .paste_key_text("replacement-secret")
         .expect("replacement draft");
+    assert!(
+        !session.key_entry_can_save(),
+        "an untested draft cannot replace the saved key"
+    );
+    assert!(accept_key_draft(&mut session));
+    assert!(session.key_entry_can_save());
     api.fail_next(CredentialError::AccessDenied);
     assert!(
         apply_save(&mut session, &api, "replacement-secret"),
@@ -2275,6 +2629,7 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
         assert!(!failed.iter().any(|line| line.contains(plaintext)));
     }
 
+    assert!(accept_key_draft(&mut session));
     assert!(apply_save(&mut session, &api, "replacement-secret"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert!(api.stored_matches("replacement-secret"));
@@ -2291,6 +2646,7 @@ fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let mut session = key_entry_session(api.clone());
     session.paste_key_text("first-secret").expect("first draft");
+    assert!(accept_key_draft(&mut session));
     api.fail_next(CredentialError::AccessDenied);
     assert!(apply_save(&mut session, &api, "first-secret"));
 
@@ -2373,6 +2729,76 @@ fn denied_access_is_not_reported_as_a_fine_grained_cancel() {
             .iter()
             .any(|line| line.contains("已取消") || line.contains("cancelled"))
     );
+}
+
+#[test]
+fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    api.fail_next(CredentialError::InteractionRequired);
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::InteractionRequired)
+    );
+
+    let text = session.copy().key_entry_status_text(
+        &KeyEntryStatus::InteractionRequired,
+        false,
+        false,
+        CredentialAvailability::Persistent,
+    );
+    for next_step in ["载入已保存的 Key", "重新输入 Key"] {
+        assert!(
+            text.contains(next_step),
+            "the neutral status must offer {next_step}: {text}"
+        );
+    }
+    for overclaim in ["锁定", "解锁", "已授权", "授权成功", "locked", "unlocked"] {
+        assert!(
+            !text.contains(overclaim),
+            "the status must not claim {overclaim}: {text}"
+        );
+    }
+    assert!(
+        !snapshot_contains(&session, "stored-secret-old"),
+        "the stored value never reaches the visible snapshot"
+    );
+}
+
+#[test]
+fn windows_session_only_test_failure_is_neutral_and_asks_for_reentry() {
+    for language in [Language::English, Language::Chinese] {
+        let copy = Copy::new(language);
+        let error = copy.key_entry_test_failure(
+            &Issue::new(ErrorCode::InvalidKey),
+            CredentialAvailability::SessionOnly,
+        );
+        let lower = error.guidance.to_ascii_lowercase();
+        for forbidden in ["locked", "unlock", "authoriz", "continue", "system store"] {
+            assert!(
+                !lower.contains(forbidden),
+                "{language:?} guidance must not claim {forbidden}: {}",
+                error.guidance
+            );
+        }
+        if language == Language::English {
+            assert!(error.guidance.contains("Re-enter the key"));
+            assert!(error.guidance.contains("Test key again"));
+            assert!(error.guidance.contains("nothing is persisted"));
+        } else {
+            assert!(error.guidance.contains("重新输入 Key"));
+            assert!(error.guidance.contains("测试 Key"));
+            assert!(error.guidance.contains("不会写入持久存储"));
+        }
+    }
+}
+
+fn snapshot_contains(session: &UiSession, value: &str) -> bool {
+    session
+        .text_snapshot()
+        .iter()
+        .any(|line| line.contains(value))
 }
 
 fn native_inventory(installed: &[&str]) -> Detection {
@@ -2971,6 +3397,7 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     let (port, count, handle) = loopback_sequence(vec![
         json_reply(r#"{"data":[{"id":"alpha"}]}"#),
         json_reply(r#"{"data":[{"id":"beta"}]}"#),
+        json_reply(r#"{"data":[{"id":"gamma"}]}"#),
     ]);
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
     let mut session = ordinary_loopback_session(port, api.clone());
@@ -2989,13 +3416,19 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(session.manual_config().is_ok());
 
-    // Saving a replacement is a new key revision. Its result must not start a
-    // GET and must drop the earlier Test evidence.
+    // A replacement draft needs its own explicit Test before Save. The Test
+    // result then belongs to that revision; the save result must not start a
+    // GET and must drop the evidence.
     session
         .paste_key_text("replacement-key")
         .expect("replacement draft");
     assert_eq!(session.manual_config(), Err(ManualCopyUnavailable::NoKey));
+    assert!(!session.key_entry_can_save());
+    let replacement = session.begin_key_test().expect("replacement Test");
+    assert!(session.apply_key_test(replacement.execute()));
+    assert!(session.key_entry_can_save());
     let before_save = count.load(Ordering::SeqCst);
+    assert_eq!(before_save, 2);
     assert!(apply_save(&mut session, &api, "replacement-key"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert_eq!(
@@ -3010,8 +3443,8 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     let second = session.begin_key_test().expect("active key test");
     assert!(session.apply_key_test(second.execute()));
     let requests = handle.join().expect("loopback server");
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-    assert_eq!(requests.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(requests.len(), 3);
     for request in &requests {
         assert!(request.starts_with("GET /v1/models HTTP/1.1"));
         assert!(
@@ -3343,10 +3776,7 @@ fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch()
         .recv_timeout(StdDuration::from_secs(5))
         .expect("sync request in flight");
 
-    session
-        .paste_key_text("replacement-key")
-        .expect("replacement draft");
-    assert!(apply_save(&mut session, &api, "replacement-key"));
+    session.change_key();
     assert!(
         !session.key_entry_is_syncing(),
         "a key switch abandons the old sync request"
@@ -3356,4 +3786,120 @@ fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch()
     handle.join().expect("held loopback server");
     assert!(!session.apply_sync_outcome(late));
     assert!(session.state.settings.last_sync.is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn temporary_preferences_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temporary directory")
+        .join(format!(
+            "alloto-ui-preferences-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+    let path = root.join("desktop").join("preferences");
+    (root, path)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_file_preferences_restore_language_remember_and_independent_switches() {
+    use std::fs;
+
+    let (root, path) = temporary_preferences_path("restore");
+    let store = Arc::new(FilePreferences::new(&path));
+    let make = |store: Arc<FilePreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store)
+    };
+
+    let mut first = make(store.clone());
+    assert_eq!(first.state.language_setting, LanguageSetting::System);
+    assert!(first.remember_key_available());
+    assert!(
+        first.remember_key_on(),
+        "first launch defaults to remembering when the platform persists keys"
+    );
+    assert!(
+        !path.exists(),
+        "showing the default must not write a record"
+    );
+
+    // Changing the language seeds the effective remember choice in the same
+    // first write, so a later launch cannot read it back as an explicit false.
+    first.set_language_setting(LanguageSetting::English);
+    assert_eq!(first.state.language, Language::English);
+    let saved = store.load_record().expect("read the written record");
+    assert_eq!(saved.language, LanguageSetting::English);
+    assert!(
+        saved.remember_key,
+        "the first change records the effective remember default"
+    );
+    assert!(!saved.sync_new_models);
+    assert!(!saved.auto_update);
+
+    // Each switch saves only its own field.
+    first.toggle_sync_new_models();
+    assert!(first.sync_new_models_on());
+    let saved = store.load_record().expect("read the switch record");
+    assert!(saved.sync_new_models);
+    assert!(!saved.auto_update, "the other switch stays off");
+    assert!(saved.remember_key);
+
+    first.toggle_remember_key();
+    assert!(!first.remember_key_on());
+    let saved = store.load_record().expect("read the remember record");
+    assert!(!saved.remember_key, "an explicit off must survive");
+    assert!(saved.sync_new_models);
+    assert_eq!(saved.language, LanguageSetting::English);
+
+    drop(first);
+    let restarted = make(store.clone());
+    assert_eq!(restarted.state.language_setting, LanguageSetting::English);
+    assert!(restarted.state.settings.sync_new_models);
+    assert!(!restarted.state.settings.auto_update);
+    assert!(!restarted.state.settings.remember_key);
+    assert!(!restarted.remember_key_on());
+
+    fs::remove_dir_all(&root).expect("clean temporary preferences tree");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_test_action_never_writes_saved_preferences() {
+    let (root, path) = temporary_preferences_path("test-key");
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let store = Arc::new(FilePreferences::new(&path));
+    let mut session =
+        ordinary_loopback_session(port, Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store);
+    assert!(!path.exists());
+
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("unsaved private draft");
+    let job = session.begin_key_test().expect("one explicit Test starts");
+    assert!(session.apply_key_test(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+
+    assert!(
+        !path.exists(),
+        "Test must never save a preference or create the record"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn about_version_is_the_built_package_version() {
+    let copy = Copy::new(Language::English);
+    assert_eq!(copy.about_version(), env!("CARGO_PKG_VERSION"));
+    assert!(!copy.about_version().is_empty());
 }

@@ -82,17 +82,19 @@ EXPECTED_TESTS = (
     "setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash",
     "setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle",
     "setup::store::tests::undo_recovers_on_both_sides_of_archiving_the_active_record",
-    "setup::store::tests::rollback_recreates_a_missing_target_only_from_its_verified_backup",
+    "setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup",
 )
 EXPECTED_COUNTS = {"execute": 16, "fsops": 3, "store": 2}
 
 # This repository uses SHA-256 object names, so a full commit is 64 hex chars.
 PINNED_CANDIDATE_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 TEST_NAME_PATTERN = re.compile(
-    r"^setup::(execute|fsops|store)::tests::[a-z0-9_]+$"
+    r"^setup::(?:execute|fsops)::tests::[a-z0-9_]+$"
+    r"|^setup::store::(?:tests|validation_tests)::[a-z0-9_]+$"
 )
 LIST_LINE_PATTERN = re.compile(
-    r"^setup::(execute|fsops|store)::tests::[a-z0-9_]+: test$"
+    r"^setup::(?:execute|fsops)::tests::[a-z0-9_]+: test$"
+    r"|^setup::store::(?:tests|validation_tests)::[a-z0-9_]+: test$"
 )
 RESULT_LINE_PATTERN = re.compile(
     r"^test (setup::[a-z0-9_:]+) \.\.\. (ok|FAILED|ignored)$"

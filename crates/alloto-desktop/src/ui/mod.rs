@@ -21,6 +21,7 @@ pub mod app;
 pub mod assets;
 pub mod contract;
 pub mod copy;
+pub mod credential_recovery;
 pub mod credentials;
 pub mod mock;
 pub mod model;
@@ -46,5 +47,6 @@ pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
 pub use ordinary::{OrdinaryCore, ordinary_session};
 #[allow(unused_imports)]
 pub use preferences::{
-    PreferenceApi, PreferenceError, SettingsPreferences, SyntheticPreferences, platform_preferences,
+    LoadedPreferences, PreferenceApi, PreferenceError, SettingsPreferences, SyntheticPreferences,
+    platform_preferences,
 };

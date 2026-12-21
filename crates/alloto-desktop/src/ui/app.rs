@@ -113,6 +113,7 @@ pub struct AllotoApp {
     keys_bound: Cell<bool>,
     last_screen: Cell<Option<Screen>>,
     page_animation_enabled: Cell<bool>,
+    startup_key_load_started: bool,
     #[cfg(test)]
     rendered_result_scopes: RefCell<Vec<String>>,
     #[cfg(test)]
@@ -136,6 +137,7 @@ impl AllotoApp {
             keys_bound: Cell::new(false),
             last_screen: Cell::new(None),
             page_animation_enabled: Cell::new(false),
+            startup_key_load_started: false,
             #[cfg(test)]
             rendered_result_scopes: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -350,9 +352,9 @@ impl AllotoApp {
         });
     }
 
-    /// Run one explicit credential request on the background executor and
-    /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
-    /// requests, and a stale read result is ignored when it arrives.
+    /// Run one credential request on the background executor and deliver its
+    /// secret-free outcome back to the view. `KeyEntry` serializes requests,
+    /// and a stale read result is released and ignored when it arrives.
     ///
     /// The detached task may finish after the window closes. Process exit can
     /// leave the save unconfirmed.
@@ -410,6 +412,15 @@ impl AllotoApp {
             self.run_key_job(job, cx);
         }
         cx.notify();
+    }
+
+    /// Attempt the one non-interactive saved-key read after the first frame.
+    /// The session refuses this unless the loaded remember-key preference is
+    /// on; a denial or required interaction is shown and never retried here.
+    fn start_startup_key_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_startup_key_load() {
+            self.run_key_job(job, cx);
+        }
     }
 
     fn start_key_save(&mut self, cx: &mut Context<Self>) {
@@ -849,11 +860,7 @@ impl AllotoApp {
         let key_accepts_edits = self.session.key_entry_accepts_edits();
         let key_validating = self.session.key_entry_is_validating();
         let can_test = self.session.key_entry_can_test();
-        let can_save = key_entry
-            && key_accepts_edits
-            && self.session.key_entry_has_draft()
-            && !key_pending
-            && availability != CredentialAvailability::Unavailable;
+        let can_save = self.session.key_entry_can_save();
 
         // A click sets a view-local pending flag and paints one loading frame
         // before the synchronous demo dispatch runs, so the spinner is real
@@ -891,7 +898,7 @@ impl AllotoApp {
                     text,
                     theme.danger,
                 ),
-                KeyEntryStatus::Locked => {
+                KeyEntryStatus::InteractionRequired => {
                     (theme.warn, Some(assets::ICON_WARNING), text, theme.warn)
                 }
                 KeyEntryStatus::SessionOnly => {
@@ -1218,7 +1225,7 @@ impl AllotoApp {
                     );
                 }
                 KeyState::Invalid(issue) => {
-                    let error = self.session.error_text(issue);
+                    let error = self.session.key_entry_error_text(issue);
                     content = content.child(error_panel(theme, copy, &error)).child(
                         div()
                             .px(px(4.))
@@ -2641,11 +2648,51 @@ impl AllotoApp {
         } else {
             Some(switch_disabled("toggle-sync-models-disabled", false, theme).into_any_element())
         };
-        let sync_subtitle = if capabilities.sync_models {
+        let sync_subtitle = if sync_toggle_available {
             copy.settings_sync_last(state.settings.last_sync.as_deref())
+        } else if capabilities.sync_models {
+            copy.settings_sync_automatic_unavailable().to_owned()
         } else {
             copy.sync_unavailable_guidance().to_owned()
         };
+        let sync_subtitle = div().child(sync_subtitle).when(
+            capabilities.sync_models && !sync_toggle_available,
+            |this| {
+                this.when_some(state.settings.last_sync.as_deref(), |this, last_sync| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "settings-manual-sync-time".to_owned())
+                            .child(copy.settings_sync_last(Some(last_sync))),
+                    )
+                })
+            },
+        );
+        // The remember-key choice is saved only when both a durable store is
+        // loaded and the platform can persist the key. Otherwise this build
+        // cannot make the promise, so the switch stays off and disabled.
+        let remember_available = self.session.remember_key_available();
+        let remember_trailing = if remember_available {
+            switch(
+                "toggle-remember-key".to_owned(),
+                self.focus_for("toggle-remember-key", cx),
+                self.focus_probe("toggle-remember-key"),
+                self.session.remember_key_on(),
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.toggle_remember_key();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
+        };
+        let remember_subtitle = if remember_available {
+            copy.settings_remember_note()
+        } else {
+            copy.settings_remember_unavailable()
+        }
+        .to_owned();
         let account = list_card(theme)
             .child(settings_row(
                 theme,
@@ -2653,6 +2700,14 @@ impl AllotoApp {
                 copy.settings_key_heading(),
                 key_subtitle,
                 Some(change_key),
+            ))
+            .child(divider(theme))
+            .child(settings_row(
+                theme,
+                assets::ICON_KEY,
+                copy.settings_remember_heading(),
+                remember_subtitle,
+                Some(remember_trailing),
             ))
             .child(divider(theme))
             .child(settings_row(
@@ -2843,6 +2898,15 @@ impl AllotoApp {
             .flex_col()
             .gap(px(12.))
             .child(self.page_header(copy, theme, Screen::Settings, None))
+            .when_some(
+                self.session.settings_preferences_warning(),
+                |this, warning| {
+                    this.child(
+                        guidance_panel(theme, copy.text("提示", "Notice"), warning, theme.warn)
+                            .debug_selector(|| "settings-preferences-warning".to_owned()),
+                    )
+                },
+            )
             .child(section_label(
                 theme,
                 copy.text("账号与模型", "Account and models"),
@@ -2903,6 +2967,10 @@ impl Render for AllotoApp {
         self.focus_tracking.begin_frame();
         #[cfg(test)]
         self.rendered_result_scopes.borrow_mut().clear();
+        if !self.startup_key_load_started {
+            self.startup_key_load_started = true;
+            self.start_startup_key_load(cx);
+        }
         let copy = self.session.copy();
         let theme = Theme::from_appearance(window_appearance(window));
         let root_focus = self.root_focus(cx);
@@ -3469,7 +3537,8 @@ fn guidance_panel(theme: Theme, title: &str, body: &str, tone: u32) -> Div {
 }
 
 fn error_panel(theme: Theme, copy: Copy, error: &ErrorText) -> AnyElement {
-    let mut panel = guidance_panel(theme, &error.title, &error.guidance, theme.danger);
+    let mut panel = guidance_panel(theme, &error.title, &error.guidance, theme.danger)
+        .debug_selector(|| format!("error-panel: {} — {}", error.title, error.guidance));
     if let Some(original) = &error.original {
         panel = panel.child(
             div()
@@ -3496,7 +3565,7 @@ fn settings_row(
     theme: Theme,
     icon_path: &'static str,
     title: impl Into<String>,
-    subtitle: String,
+    subtitle: impl IntoElement,
     trailing: Option<AnyElement>,
 ) -> AnyElement {
     let title = title.into();
