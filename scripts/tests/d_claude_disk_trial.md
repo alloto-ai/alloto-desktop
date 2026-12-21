@@ -3,7 +3,8 @@
 `d_claude_disk_trial.py` is a dormant follow-up to the established D Claude-3p
 synthetic boundary proof. It is not the D write suite, not a candidate runner
 and not a native writer. It accepts no candidate, no arbitrary command and no
-caller-supplied path, and it is a hosted input-free trial only. It touches no
+caller-supplied path, and it is a hosted trial only. Its sole optional input is
+the explicit diagnostic-only boolean described below. It touches no
 real Claude profile, no real credential, no CLI and no restart.
 
 `d_claude_disk_trial_manifest.json` is the fixed approved manifest. It pins the
@@ -139,9 +140,11 @@ user-home work.
 
 ## Hosted wiring
 
-`.github/workflows/d-claude-disk-trial.yml` is dispatch-only, no inputs, no
-secrets, main-only, `macos-15`, `contents: read`, with no `sudo`, account
-provisioning, candidate fetch or external service. Its first step is the same
+`.github/workflows/d-claude-disk-trial.yml` is dispatch-only, main-only,
+`macos-15`, `contents: read`, with no `sudo`, account provisioning, candidate
+fetch or external service. Its only input is the optional `probe_startup`
+boolean, default `false`, which selects the diagnostic-only list mode instead
+of the ordinary disk round trip. Its first step is the same
 case-sensitive shell trust guard, then the pinned
 `actions/checkout` checkout of the exact `github.sha`, then a
 `git rev-parse HEAD` and clean-tree check before any repository code runs. It
@@ -152,6 +155,39 @@ confined round trip. It uses no mutable toolchain action.
 The workflow is staged for review and is **not dispatched by this branch**, and
 the disk test is **not run on a developer Mac**. The script refuses outside the
 exact GitHub-hosted main context.
+
+## Diagnostic-only startup probe
+
+`--probe-startup` is an explicit diagnostic-only mode, not a second write path.
+It reuses the exact same hosted gate, boundary proof, reviewed #40 toolchain,
+locked build, seal and stage sequence. It additionally requires
+`ALLOTO_D_CLAUDE_DISK_PROBE=1`; the existing isolation and disk opt-ins still
+apply unchanged. The workflow exposes this only through its single optional
+`probe_startup` boolean input, which defaults to `false`; when false the
+existing disk round-trip step runs exactly as before. The probe step and the
+disk step are mutually exclusive, and the probe never chains into the disk
+round trip.
+
+The probe runs the exact reviewed sealed binary with only the fixed libtest
+selection `--list --exact claude_desktop::transition::disk_trial::d_disk_round_trip`.
+`--list` does not execute the test body, the child environment omits both the
+disk opt-in and the live loopback port, and the sandbox profile reuses the same
+read allowlist while denying every file write and all network with no write
+allowance at all. It performs an independent full private-tree snapshot before
+launch (including the fixture roots, read control and sealed artifact) and
+rechecks the same snapshot plus the sealed identity, live read control and
+empty fixture roots afterwards. Output is capped and redacted: only
+`termination` (`signal:N`/`exit:N`/`timeout`/`launch-error`), `test_listed`
+yes/no, `snapshot_match` yes/no and the postcondition outcome are reported.
+Raw stdout, stderr, libc values, host paths and logs are never echoed. A
+non-clean exit, a missing or extra listed test, a changed snapshot or a failed
+postcondition fails closed with that bounded diagnostic and never writes a
+fixture.
+
+This probe proves only whether the sealed libtest harness can start, load and
+list its one fixed test under the strict sandbox. It does not prove the test
+body, the transaction writes, a live Claude process, a native writer or any D
+write-suite capability.
 
 ## Local verification only
 

@@ -1,4 +1,4 @@
-# Input-free, main-only trial for the dormant D Claude-3p real-disk round trip.
+# Main-only trial for the dormant D Claude-3p real-disk round trip.
 #
 # It first runs the established synthetic boundary proof, then installs the
 # reviewed #40 pinned Rust toolchain from its verified archive, builds the fixed
@@ -9,10 +9,22 @@
 # no D write suite and no external service for the confined workload. The
 # scripts refuse unless this exact GitHub-hosted main context is present. This
 # workflow is staged for review and is not dispatched by this branch.
+#
+# The single optional boolean input is diagnostic-only and defaults to false.
+# When true, the same build, seal and read-allowlist apply, but the exact sealed
+# binary runs only the fixed libtest --list --exact selection with every file
+# write and all network denied. It runs no test body and never chains into the
+# ordinary disk write round trip.
 name: d-claude-disk-trial
 
 on:
   workflow_dispatch:
+    inputs:
+      probe_startup:
+        description: "Diagnostic only: list the fixed test under the sealed read-only sandbox; never the test body or fixture writes"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -71,7 +83,20 @@ jobs:
           python3 -B -m unittest discover -s scripts/tests \
             -p 'test_d1_toolchain_preflight.py' -v
 
+      - name: Probe the sealed libtest startup (diagnostic only, no test body or writes)
+        if: ${{ inputs.probe_startup }}
+        shell: bash
+        env:
+          ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"
+          ALLOTO_D_CLAUDE_DISK_TRIAL: "1"
+          ALLOTO_D_CLAUDE_DISK_PROBE: "1"
+        run: |
+          set -euo pipefail
+          python3 -B scripts/tests/d_claude_disk_trial.py --check-manifest
+          python3 -B scripts/tests/d_claude_disk_trial.py --probe-startup
+
       - name: Prove the boundary, install #40 pins, build, seal and round trip
+        if: ${{ !inputs.probe_startup }}
         shell: bash
         env:
           ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"
