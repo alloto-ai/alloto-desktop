@@ -2648,6 +2648,18 @@ impl AllotoApp {
         } else {
             copy.sync_unavailable_guidance().to_owned()
         };
+        let sync_subtitle = div().child(sync_subtitle).when(
+            capabilities.sync_models && !sync_toggle_available,
+            |this| {
+                this.when_some(state.settings.last_sync.as_deref(), |this, last_sync| {
+                    this.child(
+                        div()
+                            .debug_selector(|| "settings-manual-sync-time".to_owned())
+                            .child(copy.settings_sync_last(Some(last_sync))),
+                    )
+                })
+            },
+        );
         // The remember-key choice is saved only when both a durable store is
         // loaded and the platform can persist the key. Otherwise this build
         // cannot make the promise, so the switch stays off and disabled.
@@ -2879,6 +2891,15 @@ impl AllotoApp {
             .flex_col()
             .gap(px(12.))
             .child(self.page_header(copy, theme, Screen::Settings, None))
+            .when_some(
+                self.session.settings_preferences_warning(),
+                |this, warning| {
+                    this.child(
+                        guidance_panel(theme, copy.text("提示", "Notice"), warning, theme.warn)
+                            .debug_selector(|| "settings-preferences-warning".to_owned()),
+                    )
+                },
+            )
             .child(section_label(
                 theme,
                 copy.text("账号与模型", "Account and models"),
@@ -3532,7 +3553,7 @@ fn settings_row(
     theme: Theme,
     icon_path: &'static str,
     title: impl Into<String>,
-    subtitle: String,
+    subtitle: impl IntoElement,
     trailing: Option<AnyElement>,
 ) -> AnyElement {
     let title = title.into();

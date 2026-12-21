@@ -203,6 +203,7 @@ pub struct UiSession {
     /// attached but leaves every switch non-interactive, so a blank default can
     /// never be written over the values that are still on disk.
     preferences_loaded: bool,
+    preferences_write_uncertain: bool,
     /// True once the record carries an explicit remember-key choice. A first
     /// launch shows the platform default but does not write it; the first real
     /// change stores the effective choice together with that change.
@@ -243,6 +244,7 @@ impl UiSession {
             evidence_request: 0,
             preferences: None,
             preferences_loaded: false,
+            preferences_write_uncertain: false,
             remember_key_recorded: false,
             core,
         }
@@ -341,20 +343,8 @@ impl UiSession {
         // stored an explicit choice, the store keeps it instead.
         let seed = (!self.remember_key_recorded).then_some(self.state.settings.remember_key);
         match api.save_language(setting, seed) {
-            Ok(()) => {
-                // The record now carries a remember-key line, whether it came
-                // from this seed or from an explicit value already on disk.
-                self.remember_key_recorded = true;
-            }
-            Err(PreferenceError::WriteUncertain) => {
-                self.state.settings.notice =
-                    Some(self.copy().settings_preferences_uncertain().to_owned());
-                // Re-read what is actually on disk; the rename may have landed.
-                // If that read also fails, `reread_preferences` disables writes
-                // and says the value could not be confirmed. Keep the attempted
-                // language visible rather than claiming it was unchanged.
-                let _ = self.reread_preferences();
-            }
+            Ok(remember_key) => self.confirm_preference_write(remember_key),
+            Err(PreferenceError::WriteUncertain) => self.reread_preferences(),
             Err(_) => {
                 self.state.language_setting = previous;
                 self.state.language = previous.resolve(self.state.system_language);
@@ -592,6 +582,17 @@ impl UiSession {
         } else {
             self.state.settings.notice.as_deref()
         }
+    }
+
+    /// An uncertain write is independent of sync progress or results.
+    pub fn settings_preferences_warning(&self) -> Option<&'static str> {
+        self.preferences_write_uncertain.then(|| {
+            if self.preferences_loaded {
+                self.copy().settings_preferences_uncertain()
+            } else {
+                self.copy().settings_preferences_unconfirmed()
+            }
+        })
     }
 
     /// Whether the explicit Test action is active. It does not depend on a
@@ -1259,15 +1260,8 @@ impl UiSession {
             return;
         };
         match api.save_remember_key(next) {
-            Ok(()) => {
-                self.state.settings.remember_key = next;
-                self.remember_key_recorded = true;
-            }
-            Err(PreferenceError::WriteUncertain) => {
-                self.state.settings.notice =
-                    Some(self.copy().settings_preferences_uncertain().to_owned());
-                let _ = self.reread_preferences();
-            }
+            Ok(()) => self.confirm_preference_write(next),
+            Err(PreferenceError::WriteUncertain) => self.reread_preferences(),
             Err(_) => {
                 self.state.settings.notice =
                     Some(self.copy().settings_preference_failed().to_owned());
@@ -1275,25 +1269,20 @@ impl UiSession {
         }
     }
 
-    /// Re-read the record after an uncertain write. Returns false when the
-    /// read also failed. The caller then disables every write and says the
-    /// value could not be confirmed, instead of guessing whether the rename
-    /// landed or claiming the previous value is still in place.
-    fn reread_preferences(&mut self) -> bool {
-        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
-            return false;
-        };
-        match api.load_full() {
-            Ok(saved) => {
-                self.apply_loaded_preferences(saved);
-                true
-            }
-            Err(_) => {
-                self.preferences_loaded = false;
-                self.state.settings.notice =
-                    Some(self.copy().settings_preferences_unconfirmed().to_owned());
-                false
-            }
+    fn confirm_preference_write(&mut self, remember_key: bool) {
+        self.state.settings.remember_key = remember_key;
+        self.remember_key_recorded = true;
+        self.preferences_write_uncertain = false;
+    }
+
+    /// Re-read after an uncertain write. A failed read disables further
+    /// writes without guessing which values landed.
+    fn reread_preferences(&mut self) {
+        self.preferences_write_uncertain = true;
+        if let Some(Ok(saved)) = self.preferences.as_ref().map(|api| api.load_full()) {
+            self.apply_loaded_preferences(saved);
+        } else {
+            self.preferences_loaded = false;
         }
     }
 
@@ -1315,14 +1304,12 @@ impl UiSession {
         };
         let seed = (!self.remember_key_recorded).then_some(self.state.settings.remember_key);
         match api.save_changes(changes, seed) {
-            Ok(()) => {
-                self.remember_key_recorded = true;
+            Ok(remember_key) => {
+                self.confirm_preference_write(remember_key);
                 true
             }
             Err(PreferenceError::WriteUncertain) => {
-                self.state.settings.notice =
-                    Some(self.copy().settings_preferences_uncertain().to_owned());
-                let _ = self.reread_preferences();
+                self.reread_preferences();
                 false
             }
             Err(_) => {
@@ -1570,6 +1557,9 @@ impl UiSession {
                 }
             }
             Screen::Settings => {
+                if let Some(warning) = self.settings_preferences_warning() {
+                    lines.push(warning.to_owned());
+                }
                 lines.push(copy.settings_key_heading().to_owned());
                 lines.push(if self.masked_key().is_some() {
                     copy.settings_key_present().to_owned()

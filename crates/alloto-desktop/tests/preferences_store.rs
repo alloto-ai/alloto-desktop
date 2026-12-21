@@ -1004,18 +1004,31 @@ fn a_stale_first_launch_seed_never_overwrites_an_explicit_false() {
 
     // This writer still believes the first-launch default (on) and supplies a
     // seed with its language change. The store must keep the explicit false.
-    FilePreferences::new(&path)
-        .update(PreferenceChanges {
-            language: Some(LanguageSetting::Chinese),
-            seed_remember_key: Some(true),
-            ..PreferenceChanges::default()
-        })
+    let store = FilePreferences::new(&path);
+    let remember_key = store
+        .save_language(LanguageSetting::Chinese, Some(true))
         .expect("save the language with a stale seed");
+    assert!(
+        !remember_key,
+        "the save returns the explicit off to this window"
+    );
+    let remember_key = store
+        .save_changes(
+            SettingsChanges {
+                auto_update: Some(true),
+                ..SettingsChanges::default()
+            },
+            Some(true),
+        )
+        .expect("save a switch with a stale seed");
+    assert!(
+        !remember_key,
+        "the switch save also returns the explicit off"
+    );
 
-    let loaded = FilePreferences::new(&path)
-        .load_full()
-        .expect("reload merged record");
+    let loaded = store.load_full().expect("reload merged record");
     assert_eq!(loaded.language, LanguageSetting::Chinese);
+    assert!(loaded.settings.auto_update);
     assert_eq!(
         loaded.remember_key,
         Some(false),

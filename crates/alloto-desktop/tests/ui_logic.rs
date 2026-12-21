@@ -1231,32 +1231,30 @@ fn first_change_seeds_a_missing_remember_choice_exactly_once() {
 
 #[test]
 fn stale_first_launch_default_never_overwrites_another_windows_explicit_off() {
-    let preferences = Arc::new(SyntheticPreferences::default());
     let make = |preferences: Arc<SyntheticPreferences>| {
         UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
             .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
             .with_preferences(preferences)
     };
 
-    // Window A still shows the unwritten first-launch default (on).
-    let mut first = make(preferences.clone());
-    assert!(first.remember_key_on());
-    assert_eq!(preferences.current_remember_key(), None);
+    for change_language in [true, false] {
+        let preferences = Arc::new(SyntheticPreferences::default());
+        let mut first = make(preferences.clone());
+        assert!(first.remember_key_on(), "window A starts with the default");
+        make(preferences.clone()).toggle_remember_key();
 
-    // Window B stores an explicit off first.
-    let mut second = make(preferences.clone());
-    second.toggle_remember_key();
-    assert_eq!(preferences.current_remember_key(), Some(false));
-
-    // Window A now saves a language change using its stale default seed. The
-    // store must keep B's explicit off instead of reviving the stale value.
-    first.set_language_setting(LanguageSetting::English);
-    assert_eq!(
-        preferences.current_remember_key(),
-        Some(false),
-        "a separate window's explicit off must never be overwritten"
-    );
-    assert_eq!(preferences.current_language(), LanguageSetting::English);
+        // Neither unrelated save in A should revive B's explicit off.
+        if change_language {
+            first.set_language_setting(LanguageSetting::English);
+            assert_eq!(preferences.current_language(), LanguageSetting::English);
+        } else {
+            first.toggle_auto_update();
+            assert!(first.auto_update_on());
+        }
+        assert_eq!(preferences.current_remember_key(), Some(false));
+        assert!(first.remember_key_available());
+        assert!(!first.remember_key_on(), "window A must now show B's Off");
+    }
 }
 
 #[test]
@@ -1265,6 +1263,7 @@ fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes()
     let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
         .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
         .with_preferences(preferences.clone());
+    session.set_screen(Screen::Settings);
 
     // The write may have landed (uncertain), and the follow-up read fails too.
     preferences.fail_next_save_uncertain();
@@ -1275,11 +1274,6 @@ fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes()
         session.state.language_setting,
         LanguageSetting::English,
         "an unconfirmed write must not be reported as an unchanged value"
-    );
-    assert_eq!(
-        session.state.settings.notice.as_deref(),
-        Some(session.copy().settings_preferences_unconfirmed()),
-        "the screen must say the value could not be confirmed"
     );
     assert!(!session.sync_toggle_available());
     assert!(!session.auto_update_toggle_available());
@@ -1292,6 +1286,18 @@ fn uncertain_write_with_unreadable_reread_says_unconfirmed_and_disables_writes()
         preferences.calls(),
         calls_after_failure,
         "an unconfirmed store must accept no further writes"
+    );
+    assert!(session.sync_models_now().is_none());
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_sync_needs_key()),
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("could not be re-read")),
+        "the unconfirmed-write warning is visible alongside the manual sync status"
     );
 }
 

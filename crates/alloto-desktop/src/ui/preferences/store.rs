@@ -347,6 +347,13 @@ impl FilePreferences {
     /// newer-format file is returned as an error and is left byte-for-byte
     /// untouched; this call never repairs or resets it silently.
     pub fn update(&self, changes: PreferenceChanges) -> Result<(), StoreError> {
+        self.update_returning_remember_key(changes).map(drop)
+    }
+
+    fn update_returning_remember_key(
+        &self,
+        changes: PreferenceChanges,
+    ) -> Result<bool, StoreError> {
         self.update_with(changes, |_, directory| directory.sync_all(), || {})
     }
 
@@ -355,7 +362,7 @@ impl FilePreferences {
         changes: PreferenceChanges,
         sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
         after_read: impl FnOnce(),
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         if !cfg!(target_os = "macos") {
             return Err(StoreError::UnsupportedPlatform);
         }
@@ -391,7 +398,8 @@ impl FilePreferences {
             &rendered,
             |temporary, destination| fs::rename(temporary, destination),
             |_| directory.sync_all(),
-        )
+        )?;
+        Ok(record.remember_key)
     }
 
     #[cfg(target_os = "macos")]
@@ -484,27 +492,29 @@ impl PreferenceApi for FilePreferences {
         &self,
         changes: SettingsChanges,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError> {
+    ) -> Result<bool, PreferenceError> {
         let update = PreferenceChanges {
             sync_new_models: changes.sync_new_models,
             auto_update: changes.auto_update,
             seed_remember_key: remember_key_seed,
             ..PreferenceChanges::default()
         };
-        self.update(update).map_err(preference_error)
+        self.update_returning_remember_key(update)
+            .map_err(preference_error)
     }
 
     fn save_language(
         &self,
         language: LanguageSetting,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError> {
+    ) -> Result<bool, PreferenceError> {
         let update = PreferenceChanges {
             language: Some(language),
             seed_remember_key: remember_key_seed,
             ..PreferenceChanges::default()
         };
-        self.update(update).map_err(preference_error)
+        self.update_returning_remember_key(update)
+            .map_err(preference_error)
     }
 
     fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError> {

@@ -72,7 +72,7 @@ pub struct SettingsChanges {
 
 /// Every UI-facing value restored at launch from the durable record.
 ///
-/// `remember_key` is `None` only when no record exists yet. The UI can then
+/// `remember_key` is `None` when no choice has been recorded yet. The UI can then
 /// show the platform default without turning an explicit `false` back on, and
 /// the first change writes the effective choice together with the change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,7 +81,7 @@ pub struct LoadedPreferences {
     pub settings: SettingsPreferences,
     /// The user's language choice.
     pub language: LanguageSetting,
-    /// The remember-key choice, or `None` before the first record exists.
+    /// The remember-key choice, or `None` if the field is absent.
     pub remember_key: Option<bool>,
 }
 
@@ -94,8 +94,7 @@ pub trait PreferenceApi: Send + Sync {
     ///
     /// The default is for a store that only keeps the two switches. The durable
     /// file store overrides it to return the language and the remember-key
-    /// choice from the same record, and to report `None` before the first
-    /// record exists.
+    /// choice from the same record, and to report `None` if the field is absent.
     fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
         Ok(LoadedPreferences {
             settings: self.load()?,
@@ -116,37 +115,22 @@ pub trait PreferenceApi: Send + Sync {
     /// record under its cross-process lock, so a stale first-launch default can
     /// never overwrite another window's explicit choice.
     ///
-    /// The default implementation is for in-memory stores, which are not
-    /// shared across processes.
+    /// Returns the remember-key choice committed by the same update.
     fn save_changes(
         &self,
         changes: SettingsChanges,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError> {
-        if let Some(seed) = remember_key_seed
-            && self.load_full()?.remember_key.is_none()
-        {
-            self.save_remember_key(seed)?;
-        }
-        let mut preferences = self.load()?;
-        if let Some(sync_new_models) = changes.sync_new_models {
-            preferences.sync_new_models = sync_new_models;
-        }
-        if let Some(auto_update) = changes.auto_update {
-            preferences.auto_update = auto_update;
-        }
-        self.save(preferences)
-    }
+    ) -> Result<bool, PreferenceError>;
 
     /// Save only the language choice, preserving every other field.
     ///
-    /// `remember_key_seed` has the same conditional, locked meaning as in
+    /// The seed and returned remember-key choice have the same meaning as in
     /// [`PreferenceApi::save_changes`].
     fn save_language(
         &self,
         language: LanguageSetting,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError>;
+    ) -> Result<bool, PreferenceError>;
 
     /// Save only the remember-key choice, preserving every other field.
     fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError>;
@@ -246,14 +230,9 @@ impl SyntheticPreferences {
 
     /// Mirror the durable store's conditional seed: fill only a genuinely
     /// absent choice, so an explicit `false` another session wrote wins.
-    fn seed_remember(&self, seed: Option<bool>) {
-        let Some(seed) = seed else {
-            return;
-        };
+    fn seed_remember(&self, seed: Option<bool>) -> bool {
         let mut remember = self.remember.lock().expect("synthetic remember choice");
-        if remember.is_none() {
-            *remember = Some(seed);
-        }
+        *remember.get_or_insert(seed.unwrap_or_default())
     }
 }
 
@@ -285,13 +264,12 @@ impl PreferenceApi for SyntheticPreferences {
         &self,
         changes: SettingsChanges,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError> {
+    ) -> Result<bool, PreferenceError> {
         self.calls
             .lock()
             .expect("synthetic calls")
             .push("save_changes");
         self.record_save()?;
-        self.seed_remember(remember_key_seed);
         let mut preferences = self.current();
         if let Some(sync_new_models) = changes.sync_new_models {
             preferences.sync_new_models = sync_new_models;
@@ -300,22 +278,21 @@ impl PreferenceApi for SyntheticPreferences {
             preferences.auto_update = auto_update;
         }
         *self.state.lock().expect("synthetic preferences") = preferences;
-        Ok(())
+        Ok(self.seed_remember(remember_key_seed))
     }
 
     fn save_language(
         &self,
         language: LanguageSetting,
         remember_key_seed: Option<bool>,
-    ) -> Result<(), PreferenceError> {
+    ) -> Result<bool, PreferenceError> {
         self.calls
             .lock()
             .expect("synthetic calls")
             .push("save_language");
         self.record_save()?;
-        self.seed_remember(remember_key_seed);
         *self.language.lock().expect("synthetic language") = language;
-        Ok(())
+        Ok(self.seed_remember(remember_key_seed))
     }
 
     fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError> {
