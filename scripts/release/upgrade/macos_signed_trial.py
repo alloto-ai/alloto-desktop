@@ -7,11 +7,11 @@ This is the I-side macOS trial seam for the update contract agreed with U:
   workspace, launches it with zero arguments, proves the live PID, installed
   executable, bundle version, and PID-owned window, stops it, and records the
   verified old bundle for the later phases.
-* ``--phase apply`` stops any old process, retains the verified old bundle,
-  mounts a private re-verified snapshot of the staged new DMG, installs it
-  through a verified sibling candidate at the SAME installed path, launches it
-  with zero arguments, and proves the real bundle version, installed path, and
-  PID-owned window.
+* ``--phase apply`` stops any old process and stages a verified sibling candidate
+  from a private re-verified snapshot of the new DMG. It atomically exchanges
+  the installed bundle for the candidate, retaining the old bundle, then launches
+  with zero arguments and proves the bundle version, installed path, and PID-owned
+  window.
 * ``--phase fail`` performs the same replacement, injects one exact controlled
   first-launch failure (exit 23 with a positively proven absent window) into the
   installed copy only, then automatically restores the verified old bundle to
@@ -54,6 +54,7 @@ whenever readiness or restoration is not proven.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import os
@@ -86,6 +87,20 @@ class DriverError(Exception):
 
 def fail(message: str) -> None:
     raise DriverError(message)
+
+
+def exchange_directories(candidate: Path, installed: Path) -> None:
+    if sys.platform != "darwin":
+        fail("atomic directory exchange requires macOS renamex_np")
+    try:
+        rename = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True).renamex_np
+    except (OSError, AttributeError) as exc:
+        fail(f"atomic directory exchange is unavailable: {exc}")
+    rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    rename_swap = 0x00000002  # RENAME_SWAP from macOS <stdio.h>.
+    if rename(os.fsencode(candidate), os.fsencode(installed), rename_swap) != 0:
+        fail(f"atomic directory exchange failed: {os.strerror(ctypes.get_errno())}")
 
 
 def load_helpers(path: Path = HELPERS_PATH):
@@ -405,7 +420,7 @@ class MacSignedTrial(HELPERS.Trial):
             [str(HELPERS.DISKUTIL), "info", "-plist", str(path)], timeout=30
         ).stdout
         volume = plistlib.loads(raw.encode())
-        if not isinstance(volume, dict):
+        if not isinstance(volume, dict) or volume.get("MountPoint") != str(path):
             fail(f"diskutil did not describe the volume for {path}")
         filesystem = str(volume.get("FilesystemType", "")) or str(
             volume.get("FilesystemName", "")
@@ -421,11 +436,21 @@ class MacSignedTrial(HELPERS.Trial):
         APFS at all), so sharing the root APFS container is the positive proof
         that every workspace write lands on the disposable guest's own disk.
         """
+        # df resolves the containing mount, including the Data volume behind
+        # APFS firmlinks. diskutil accepts mount points, not arbitrary directories.
+        lines = HELPERS.must(["/bin/df", "-P", str(self.workspace)], timeout=30).stdout.splitlines()
+        fields = lines[1].split(maxsplit=5) if len(lines) == 2 else []
+        if (len(fields) != 6 or not fields[5].startswith("/")
+                or re.fullmatch(r"/dev/disk\d+(?:s\d+)+", fields[0]) is None):
+            fail(f"could not identify a local disk mount for --workspace: {self.workspace}")
+        device, mount = fields[0], Path(fields[5])
         root = self._volume(Path("/"))
-        workspace = self._volume(self.workspace)
-        root_container = str(root.get("APFSContainerReference") or "")
-        workspace_container = str(workspace.get("APFSContainerReference") or "")
-        if not root_container:
+        workspace = self._volume(mount)
+        if workspace.get("DeviceNode") != device:
+            fail(f"diskutil did not confirm the workspace mount device: {device}")
+        root_container = root.get("APFSContainerReference")
+        workspace_container = workspace.get("APFSContainerReference")
+        if not isinstance(root_container, str) or not re.fullmatch(r"disk\d+", root_container):
             fail("the disposable root volume does not report an APFS container")
         if workspace_container != root_container:
             fail(
@@ -597,12 +622,12 @@ class MacSignedTrial(HELPERS.Trial):
         self.log("checked for running old processes", stopped=len(stopped))
         return stopped
 
-    def retain_old(self, old: dict) -> dict:
+    def replace_old(self, label: str, old: dict) -> tuple[dict, dict]:
+        self.require_installed_old(old)
         if self.retained_app.exists() or self.retained_app.is_symlink():
             fail(f"the retained old bundle already exists: {self.retained_app}")
-        self.require_installed_old(old)
-        _private_directory(self.retained_app.parent, self.workspace)
-        os.replace(self.install_app, self.retained_app)
+        self.stop_installed(self.install_app)
+        installation = self.install_staged(label, self.expected_version, replacing=True)
         record = self.inspect_app(
             self.retained_app,
             old["executable_sha256"],
@@ -610,7 +635,7 @@ class MacSignedTrial(HELPERS.Trial):
             "retained old bundle",
         )
         self.log("retained the verified old bundle", path=self.retained_app)
-        return {
+        return installation, {
             "path": str(self.retained_app),
             "version": record["bundle_short_version"],
             "executable_sha256": record["executable_sha256"],
@@ -666,6 +691,25 @@ class MacSignedTrial(HELPERS.Trial):
         elif path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
 
+    def _publish_candidate(self, candidate: Path, archive: Path | None) -> None:
+        if archive is None:
+            if self.install_app.exists() or self.install_app.is_symlink():
+                fail("the install target appeared before the verified rename")
+            os.replace(candidate, self.install_app)
+            return
+        if self.install_app.is_symlink() or not self.install_app.is_dir():
+            fail(f"the bundle to exchange is missing or a symlink: {self.install_app}")
+        if archive.exists() or archive.is_symlink():
+            fail(f"the displaced bundle destination already exists: {archive}")
+        # Put the candidate at the empty archive path first, so one successful
+        # swap publishes the candidate and saves the displaced bundle together.
+        os.replace(candidate, archive)
+        try:
+            exchange_directories(archive, self.install_app)
+        except DriverError:  # A failed swap did not change either directory.
+            self._discard(archive)
+            raise
+
     def _snapshot_staged(self, label: str) -> Path:
         """Copy the staged DMG into a private, re-verified snapshot to mount.
 
@@ -715,8 +759,8 @@ class MacSignedTrial(HELPERS.Trial):
         HELPERS.regular_file(destination, f"{label} private staged snapshot")
         return destination
 
-    def install_staged(self, label: str, version: str) -> dict:
-        if self.install_app.exists() or self.install_app.is_symlink():
+    def install_staged(self, label: str, version: str, *, replacing: bool = False) -> dict:
+        if not replacing and (self.install_app.exists() or self.install_app.is_symlink()):
             fail(f"{label}: the install target already exists")
         snapshot = self._snapshot_staged(label)
         mount = self.root / "mnt" / label
@@ -743,9 +787,7 @@ class MacSignedTrial(HELPERS.Trial):
             candidate_record = self.inspect_app(
                 candidate, mounted_sha256, version, f"{label} staged candidate"
             )
-            if self.install_app.exists() or self.install_app.is_symlink():
-                fail(f"{label}: the install target appeared before the verified rename")
-            os.replace(candidate, self.install_app)
+            self._publish_candidate(candidate, self.retained_app if replacing else None)
             installed_record = self.inspect_app(
                 self.install_app, mounted_sha256, version, f"{label} installed"
             )
@@ -785,9 +827,10 @@ class MacSignedTrial(HELPERS.Trial):
         return record
 
     def restore_old(self, old: dict, failed_version: str) -> dict:
-        # Re-verify the retained copy immediately before restoring; the copy is
-        # staged as a verified sibling candidate and only then renamed into
-        # place, so the retained backup survives any restore or relaunch error.
+        # Stage a verified copy; the retained backup survives any restore or
+        # relaunch error.
+        if self.retained_app.is_symlink() or not self.retained_app.is_dir():
+            fail(f"the retained old bundle is missing or a symlink: {self.retained_app}")
         retained = self.inspect_app(
             self.retained_app,
             old["executable_sha256"],
@@ -812,11 +855,8 @@ class MacSignedTrial(HELPERS.Trial):
                 old["version"],
                 "restored old staged candidate",
             )
-            if self.install_app.exists() or self.install_app.is_symlink():
-                os.replace(self.install_app, failed)
-            if self.install_app.exists() or self.install_app.is_symlink():
-                fail("the install path did not become free for the verified restore")
-            os.replace(candidate, self.install_app)
+            occupied = self.install_app.exists() or self.install_app.is_symlink()
+            self._publish_candidate(candidate, failed if occupied else None)
             restored = self.inspect_app(
                 self.install_app,
                 old["executable_sha256"],
@@ -984,16 +1024,7 @@ class MacSignedTrial(HELPERS.Trial):
         state = self.load_state()
         old = state["old"]
         self.require_newer(old["version"])
-        self.require_installed_old(old)
-        self.stop_installed(self.install_app)
-        retained = self.retain_old(old)
-        try:
-            installation = self.install_staged("apply-new", self.expected_version)
-        except Exception as exc:
-            raise DriverError(
-                "the staged install was not applied; the verified old bundle is "
-                f"retained at {self.retained_app}: {exc}"
-            ) from exc
+        installation, retained = self.replace_old("apply-new", old)
         try:
             proof = self.launch_prove("apply-new-zero-arg", self.expected_version)
         except Exception as exc:
@@ -1017,16 +1048,7 @@ class MacSignedTrial(HELPERS.Trial):
         state = self.load_state()
         old = state["old"]
         self.require_newer(old["version"])
-        self.require_installed_old(old)
-        self.stop_installed(self.install_app)
-        retained = self.retain_old(old)
-        try:
-            installation = self.install_staged("fail-new", self.expected_version)
-        except Exception as exc:
-            raise DriverError(
-                "the staged install was not applied; the verified old bundle is "
-                f"retained at {self.retained_app}: {exc}"
-            ) from exc
+        installation, retained = self.replace_old("fail-new", old)
         try:
             failure = self.controlled_failure("fail-new-first-launch")
         except Exception as exc:

@@ -10,6 +10,8 @@ without the positive Tart markers is refused before writing.
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import errno
 import hashlib
 import importlib.util
 import io
@@ -18,6 +20,7 @@ import os
 import plistlib
 import shutil
 import stat
+import sys
 import tempfile
 import types
 import unittest
@@ -65,13 +68,14 @@ def write_bundle(app: Path, version: str) -> None:
 
 
 def volume_plist(container: str, filesystem: str = "apfs",
-                 mount: str = "/") -> str:
+                 mount: str = "/", device: str = "disk3s1s1") -> str:
     return plistlib.dumps({
         "FilesystemType": filesystem if filesystem == "apfs" else "",
         "FilesystemName": filesystem,
         "APFSContainerReference": container,
         "MountPoint": mount,
-        "DeviceIdentifier": f"{container}s1",
+        "DeviceIdentifier": device,
+        "DeviceNode": f"/dev/{device}",
     }).decode()
 
 
@@ -112,9 +116,11 @@ class FakeTrial(MODULE.MacSignedTrial):
     def check_isolation(self, before, after, home=None) -> dict:
         return {}
 
-    def install_staged(self, label: str, version: str) -> dict:
+    def install_staged(self, label: str, version: str, *, replacing: bool = False) -> dict:
         self.calls.append(("install", label, version))
-        if self.install_app.exists():
+        if replacing:
+            os.replace(self.install_app, self.retained_app)
+        elif self.install_app.exists():
             MODULE.fail(f"{label}: install target already exists")
         self.install_app.mkdir(parents=True, exist_ok=True)
         (self.install_app / "bundle.json").write_text(
@@ -142,14 +148,6 @@ class FakeTrial(MODULE.MacSignedTrial):
     def stop_installed(self, app):
         self.calls.append(("stop",))
         return []
-
-    def retain_old(self, old):
-        self.calls.append(("retain", old["version"]))
-        self.require_installed_old(old)
-        self.retained_app.parent.mkdir(parents=True, exist_ok=True)
-        os.replace(self.install_app, self.retained_app)
-        return {"path": str(self.retained_app), "version": old["version"],
-                "executable_sha256": old["executable_sha256"]}
 
     def launch_prove(self, label: str, version: str) -> dict:
         self.calls.append(("launch", label, version))
@@ -191,12 +189,15 @@ class FakeTrial(MODULE.MacSignedTrial):
         }
 
 
-def seed_old(trial: FakeTrial, version: str = "0.1.0") -> dict:
+def seed_old(trial: MODULE.MacSignedTrial, version: str = "0.1.0") -> dict:
     trial.ensure_dirs()
-    trial.install_app.mkdir(parents=True, exist_ok=True)
-    (trial.install_app / "bundle.json").write_text(
-        json.dumps({"version": version, "sha256": sha_for(version)}), encoding="utf-8"
-    )
+    if isinstance(trial, FakeTrial):
+        trial.install_app.mkdir(parents=True, exist_ok=True)
+        (trial.install_app / "bundle.json").write_text(
+            json.dumps({"version": version, "sha256": sha_for(version)}), encoding="utf-8"
+        )
+    else:
+        write_bundle(trial.install_app, version)
     state = {
         "schema": MODULE.SCHEMA,
         "kind": MODULE.STATE_KIND,
@@ -428,6 +429,8 @@ class WorkspaceTests(unittest.TestCase):
 
 
 class VolumeTests(unittest.TestCase):
+    mount = "/System/Volumes/Guest Data"
+
     def trial(self) -> MODULE.MacSignedTrial:
         workspace = make_workspace(self)
         staged = stage_file(workspace)
@@ -435,31 +438,51 @@ class VolumeTests(unittest.TestCase):
 
     def must_with(self, trial, root_plist, workspace_plist):
         def must(command, **_kwargs):
-            target = Path(command[-1])
-            value = root_plist if str(target) == "/" else workspace_plist
-            return types.SimpleNamespace(stdout=value)
+            if command == ["/bin/df", "-P", str(trial.workspace)]:
+                return types.SimpleNamespace(stdout=(
+                    "Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                    f"/dev/disk3s5 1000 700 300 70% {self.mount}\n"
+                ))
+            if command[:3] == [str(MODULE.HELPERS.DISKUTIL), "info", "-plist"]:
+                return types.SimpleNamespace(stdout={
+                    "/": root_plist, self.mount: workspace_plist,
+                }[command[-1]])
+            self.fail(f"unexpected command: {command}")
         return must
 
     def test_workspace_must_share_the_guest_local_apfs_container(self):
         trial = self.trial()
-        must = self.must_with(trial, volume_plist("disk3"), volume_plist("disk3"))
+        must = self.must_with(trial, volume_plist("disk3"),
+                              volume_plist("disk3", mount=self.mount, device="disk3s5"))
         with mock.patch.object(MODULE.HELPERS, "must", side_effect=must):
             proof = trial.prove_workspace_volume()
         self.assertEqual(proof["workspace"]["APFSContainerReference"], "disk3")
+        self.assertEqual(proof["workspace"]["MountPoint"], self.mount)
 
-    def test_a_non_apfs_or_foreign_workspace_container_is_refused(self):
+    def test_workspace_mount_must_match_the_reported_apfs_device_and_container(self):
         trial = self.trial()
         cases = (
-            ("foreign", volume_plist("disk3"), volume_plist("disk9")),
-            ("non-apfs", volume_plist("disk3"),
-             volume_plist("disk3", filesystem="virtiofs")),
+            ("foreign", volume_plist("disk9", mount=self.mount, device="disk3s5")),
+            ("non-apfs", volume_plist("disk3", filesystem="virtiofs",
+                                      mount=self.mount, device="disk3s5")),
+            ("wrong mount", volume_plist("disk3", device="disk3s5")),
+            ("wrong device", volume_plist("disk3", mount=self.mount, device="disk3s6")),
         )
-        for label, root_plist, workspace_plist in cases:
+        for label, workspace_plist in cases:
             with self.subTest(label=label):
-                must = self.must_with(trial, root_plist, workspace_plist)
+                must = self.must_with(trial, volume_plist("disk3"), workspace_plist)
                 with mock.patch.object(MODULE.HELPERS, "must", side_effect=must):
                     with self.assertRaises(MODULE.DriverError):
                         trial.prove_workspace_volume()
+
+    def test_a_non_disk_workspace_mount_is_refused(self):
+        trial = self.trial()
+        stdout = ("Filesystem 512-blocks Used Available Capacity Mounted on\n"
+                  "tart source 1000 700 300 70% /Volumes/share\n")
+        with mock.patch.object(MODULE.HELPERS, "must", return_value=types.SimpleNamespace(
+                stdout=stdout)):
+            with self.assertRaisesRegex(MODULE.DriverError, "mount"):
+                trial.prove_workspace_volume()
 
     def test_a_workspace_on_the_tart_share_is_refused_before_any_volume_query(self):
         trial = self.trial()
@@ -533,6 +556,36 @@ class StateTests(unittest.TestCase):
 
 
 class SnapshotsAndCandidatesTests(unittest.TestCase):
+    def assert_version(self, app: Path, version: str) -> None:
+        marker = app / "version.txt"
+        self.assertTrue(marker.is_file(), f"no installed bundle at {app}")
+        self.assertEqual(marker.read_text(encoding="utf-8"), version)
+
+    @contextlib.contextmanager
+    def keep_installed_during_stage(self, trial, version):
+        copy = ditto_result(trial)
+        inspect = trial.inspect_app
+        replace = os.replace
+
+        def check_copy(command, **kwargs):
+            if Path(command[0]).name == "ditto":
+                self.assert_version(trial.install_app, version)
+            return copy(command, **kwargs)
+
+        def check_inspect(app, sha, expected_version, label, **kwargs):
+            if "staged candidate" in label:
+                self.assert_version(trial.install_app, version)
+            return inspect(app, sha, expected_version, label, **kwargs)
+
+        def refuse_move_aside(source, destination):
+            self.assertNotEqual(Path(source), trial.install_app, "installed path would disappear")
+            return replace(source, destination)
+
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=check_copy), \
+                mock.patch.object(trial, "inspect_app", side_effect=check_inspect), \
+                mock.patch.object(os, "replace", side_effect=refuse_move_aside):
+            yield
+
     def test_install_mounts_a_private_verified_snapshot_then_renames_a_candidate(self):
         trial = candidate_trial(self)
         trial.ensure_dirs()
@@ -556,6 +609,63 @@ class SnapshotsAndCandidatesTests(unittest.TestCase):
         self.assertFalse(trial.install_app.exists())
         self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
 
+    def test_apply_keeps_installed_old_when_candidate_verification_fails(self):
+        trial = candidate_trial(self, version="0.1.1")
+        seed_old(trial)
+        trial.corrupt_stage = True
+        with mock.patch.object(trial, "stop_installed"), \
+                mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            with self.assertRaisesRegex(MODULE.DriverError, "staged candidate.*bundle version"):
+                trial.apply()
+        self.assert_version(trial.install_app, "0.1.0")
+        self.assertFalse(trial.retained_app.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS directory exchange")
+    def test_apply_exchanges_the_verified_candidate_and_retains_the_previous_directory(self):
+        trial = candidate_trial(self, version="0.1.1")
+        seed_old(trial)
+        original_inode = trial.install_app.stat().st_ino
+        with mock.patch.object(trial, "stop_installed"), \
+                mock.patch.object(trial, "launch_prove", return_value={"runtime_bundle_version": "0.1.1"}), \
+                self.keep_installed_during_stage(trial, "0.1.0"):
+            record = trial.apply()
+        self.assertEqual(record["retained_old"]["version"], "0.1.0")
+        self.assert_version(trial.install_app, "0.1.1")
+        self.assert_version(trial.retained_app, "0.1.0")
+        self.assertEqual(trial.retained_app.stat().st_ino, original_inode)
+
+    @unittest.skipUnless(sys.platform == "darwin", "injects macOS directory exchange errors")
+    def test_apply_and_restore_do_not_fall_back_if_atomic_swap_fails(self):
+        def unsupported(*_args):
+            ctypes.set_errno(errno.ENOTSUP)
+            return -1
+
+        for operation in ("apply", "restore"):
+            with self.subTest(operation=operation):
+                trial = candidate_trial(self, version="0.1.1")
+                old = seed_old(trial)["old"]
+                installed_version = "0.1.0"
+                if operation == "restore":
+                    installed_version = "0.1.1"
+                    write_bundle(trial.install_app, installed_version)
+                    write_bundle(trial.retained_app, "0.1.0")
+                with mock.patch.object(trial, "stop_installed"), \
+                        self.keep_installed_during_stage(trial, installed_version), \
+                        mock.patch.object(ctypes, "CDLL", return_value=types.SimpleNamespace(
+                            renamex_np=unsupported)):
+                    with self.assertRaisesRegex(MODULE.DriverError, "atomic.*not supported"):
+                        if operation == "apply":
+                            trial.apply()
+                        else:
+                            trial.restore_old(old, "0.1.1")
+                self.assert_version(trial.install_app, installed_version)
+                if operation == "restore":
+                    self.assert_version(trial.retained_app, "0.1.0")
+                else:
+                    self.assertFalse(trial.retained_app.exists())
+                self.assertEqual(list((trial.root / "failed").iterdir()), [])
+                self.assertEqual(list(trial.install_app.parent.iterdir()), [trial.install_app])
+
     def test_a_symlinked_bundle_or_internal_symlink_escape_is_refused(self):
         trial = candidate_trial(self)
         trial.ensure_dirs()
@@ -573,6 +683,7 @@ class SnapshotsAndCandidatesTests(unittest.TestCase):
         with self.assertRaises(MODULE.DriverError):
             trial._verified_mounted_app(mount2, "internal symlink")
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS directory exchange")
     def test_restore_stages_a_verified_candidate_and_keeps_the_old_backup(self):
         trial = candidate_trial(self)
         trial.ensure_dirs()
@@ -581,13 +692,18 @@ class SnapshotsAndCandidatesTests(unittest.TestCase):
         trial.install_app.parent.mkdir(parents=True, exist_ok=True)
         write_bundle(trial.install_app, "0.1.1")
         old = {"version": "0.1.0", "executable_sha256": sha_for("0.1.0")}
-        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+        original_inode = trial.install_app.stat().st_ino
+        retained_inode = trial.retained_app.stat().st_ino
+        with self.keep_installed_during_stage(trial, "0.1.1"):
             record = trial.restore_old(old, "0.1.1")
         self.assertEqual(record["restored"]["version"], "0.1.0")
         self.assertEqual(record["staged_candidate"]["bundle_short_version"], "0.1.0")
         self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.0")
         self.assertEqual((trial.retained_app / "version.txt").read_text().strip(), "0.1.0")
-        self.assertTrue((trial.root / "failed" / "Alloto-failed-0.1.1.app").is_dir())
+        failed = trial.root / "failed" / "Alloto-failed-0.1.1.app"
+        self.assert_version(failed, "0.1.1")
+        self.assertEqual(failed.stat().st_ino, original_inode)
+        self.assertEqual(trial.retained_app.stat().st_ino, retained_inode)
         self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
 
     def test_restore_keeps_the_backup_and_failed_bundle_when_candidate_staging_fails(self):
@@ -638,7 +754,7 @@ class PhaseTests(unittest.TestCase):
         self.assertFalse(trial.state_file.exists())
         self.assertIsNotNone(trial.pending_state)
 
-    def test_apply_stops_retains_replaces_and_reports_ready(self):
+    def test_apply_stops_replaces_retains_and_reports_ready(self):
         trial = fake_trial(self, phase="apply", version="0.1.1")
         seed_old(trial, "0.1.0")
         result = trial.apply()
@@ -653,7 +769,7 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(retained["version"], "0.1.0")
         self.assertEqual(installed["version"], "0.1.1")
         self.assertEqual([call[0] for call in trial.calls],
-                         ["stop", "retain", "install", "launch"])
+                         ["stop", "install", "launch"])
         self.assertEqual(result["pid_proof"]["pid"], 4242)
 
     def test_apply_refuses_a_version_that_is_not_newer(self):
@@ -661,7 +777,7 @@ class PhaseTests(unittest.TestCase):
         seed_old(trial, "0.2.0")
         with self.assertRaises(MODULE.DriverError):
             trial.apply()
-        self.assertNotIn("retain", [call[0] for call in trial.calls])
+        self.assertEqual(trial.calls, [])
 
     def test_apply_refuses_an_installed_bundle_that_does_not_match_the_record(self):
         trial = fake_trial(self, phase="apply", version="0.1.1")
@@ -670,7 +786,7 @@ class PhaseTests(unittest.TestCase):
         trial.save_state(state)
         with self.assertRaises(MODULE.DriverError):
             trial.apply()
-        self.assertNotIn("retain", [call[0] for call in trial.calls])
+        self.assertEqual(trial.calls, [])
 
     def test_apply_launch_failure_keeps_the_verified_old_bundle(self):
         trial = fake_trial(self, phase="apply", version="0.1.1")
