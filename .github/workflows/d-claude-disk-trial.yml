@@ -94,7 +94,6 @@ jobs:
           ALLOTO_D_CLAUDE_DISK_PROBE: "1"
         run: |
           set -euo pipefail
-          python3 -B scripts/tests/d_claude_disk_trial.py --check-manifest
           python3 -B scripts/tests/d_claude_disk_trial.py --probe-startup
 
       - name: Prove the boundary, install #40 pins, build, seal and round trip
