@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import plistlib
+import struct
 import sys
 from pathlib import Path
 
@@ -20,7 +22,17 @@ if str(SIGNING_DIR) not in sys.path:
 
 import signing_contract as contract  # noqa: E402
 
-EXECUTABLE_BYTES = b"#!/bin/sh\n# inert fixture executable\n"
+
+def _macho(cputype: int) -> bytes:
+    """A minimal 64-bit little-endian Mach-O executable header."""
+    header = struct.pack("<IiiIIIII", 0xFEEDFACF, cputype, 0, 2, 0, 0, 0, 0)
+    return header + b"\0" * 64
+
+
+MACHO_ARM64 = _macho(0x0100000C)
+MACHO_X86_64 = _macho(0x01000007)
+EXECUTABLE_BYTES = MACHO_ARM64
+
 OLD_COMMIT = "1" * 40
 NEW_COMMIT = "2" * 40
 ORIGIN_MAIN = "3" * 40
@@ -50,13 +62,14 @@ def make_bins(bin_dir: Path) -> dict[str, Path]:
     paths: dict[str, Path] = {}
     for index, name in enumerate(contract.BIN_NAMES):
         path = bin_dir / name
-        path.write_bytes(f"#!/bin/sh\n# inert {name} {index}\n".encode())
+        path.write_bytes(EXECUTABLE_BYTES + f"# inert {name} {index}\n".encode())
         os.chmod(path, 0o755)
         paths[name] = path
     return paths
 
 
-def _side_record(side: str, app: Path, version: str, commit: str) -> dict:
+def _side_record(side: str, app: Path, version: str, commit: str,
+                 arch: str) -> dict:
     executable = app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
     tree = contract.tree_digest(app)
     return {
@@ -65,7 +78,7 @@ def _side_record(side: str, app: Path, version: str, commit: str) -> dict:
         "app": f"{side}/Alloto.app",
         "executable": f"{side}/{contract.EXECUTABLE_REL}",
         "app_bundle_identifier": contract.APP_IDENTIFIER,
-        "app_executable_architectures": contract.ARCH,
+        "app_executable_architectures": arch,
         "app_executable_sha256": contract.digest_file(executable),
         "app_executable_bytes": executable.stat().st_size,
         "app_tree_sha256": tree["sha256"],
@@ -76,7 +89,7 @@ def _side_record(side: str, app: Path, version: str, commit: str) -> dict:
 def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False,
                 old_version: str = "0.1.0", new_version: str = "0.1.1",
                 old_commit: str = OLD_COMMIT, new_commit: str = NEW_COMMIT,
-                write_manifest: bool = True) -> dict:
+                arch: str = contract.ARCH, write_manifest: bool = True) -> dict:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     old_app = root / "old" / "Alloto.app"
@@ -90,9 +103,9 @@ def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False
         "regular": regular,
         "test_endpoint": test_endpoint,
         "run": {"repository": contract.REPOSITORY, "id": "1234567890",
-                "attempt": "1", "arch": contract.ARCH},
-        "old": _side_record("old", old_app, old_version, old_commit),
-        "new": _side_record("new", new_app, new_version, new_commit),
+                "attempt": "1", "arch": arch},
+        "old": _side_record("old", old_app, old_version, old_commit, arch),
+        "new": _side_record("new", new_app, new_version, new_commit, arch),
         "bins": {name: {"file_name": f"bin/{name}",
                          "sha256": contract.digest_file(path),
                          "bytes": path.stat().st_size}
@@ -154,7 +167,31 @@ def clean_env() -> dict[str, str]:
     for name in contract.SECRET_ENV + contract.FORBIDDEN_BUILD_ENV:
         env.pop(name, None)
     env.pop("ALLOTO_TEST_ENDPOINT", None)
+    env.pop("ALLOTO_TEST_ENDPOINT_PORT", None)
     env.pop("GITHUB_ACTIONS", None)
     env.pop("RUNNER_TEMP", None)
     env.pop("GITHUB_WORKSPACE", None)
+    return env
+
+
+RUNNER_ARCH = {"arm64": "ARM64", "x86_64": "X64"}.get(platform.machine(), "ARM64")
+
+
+def hosted_env(runner_temp: Path, *, run_id: str = "1234567890",
+               attempt: str = "1", sha: str = NEW_COMMIT,
+               workspace: Path | None = None) -> dict[str, str]:
+    env = clean_env()
+    env.update({
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "macOS",
+        "RUNNER_ARCH": RUNNER_ARCH,
+        "GITHUB_REPOSITORY": contract.REPOSITORY,
+        "GITHUB_RUN_ID": run_id,
+        "GITHUB_RUN_ATTEMPT": attempt,
+        "GITHUB_SHA": sha,
+        "RUNNER_TEMP": str(runner_temp),
+    })
+    if workspace is not None:
+        env["GITHUB_WORKSPACE"] = str(workspace)
     return env

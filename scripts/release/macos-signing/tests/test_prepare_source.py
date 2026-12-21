@@ -273,6 +273,14 @@ class ManifestValidationTests(unittest.TestCase):
             with self.assertRaises(contract.GuardError):
                 contract.validate_source_manifest(manifest, source)
 
+    def test_contract_requires_secret_free_build_provenance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source"
+            manifest = support.make_source(source)
+            manifest["build"]["secret_free"] = False
+            with self.assertRaises(contract.GuardError):
+                contract.validate_source_manifest(manifest, source)
+
 
 if __name__ == "__main__":
     unittest.main()

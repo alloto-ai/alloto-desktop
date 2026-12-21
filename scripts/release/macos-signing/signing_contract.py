@@ -42,7 +42,13 @@ REPOSITORY = "alloto-ai/alloto-desktop"
 APP_IDENTIFIER = "ai.alloto.desktop"
 # Standalone probes are signed only under this identifier, never the app's.
 PROBE_IDENTIFIER = "ai.alloto.desktop.keychain-test"
+# The build side currently produces arm64; the seal side accepts either hosted
+# macOS architecture as long as the manifest, the runner and the Mach-O agree.
 ARCH = "arm64"
+ARCHES = ("arm64", "x86_64")
+ARCH_TAG = {"arm64": "aarch64", "x86_64": "x86_64"}
+# A regular release executable must not contain the opt-in test-endpoint seam.
+TEST_ENDPOINT_MARKER = b"ALLOTO_TEST_ENDPOINT_PORT"
 EXECUTABLE_NAME = "alloto-desktop"
 EXECUTABLE_REL = "Contents/MacOS/alloto-desktop"
 INFO_PLIST_REL = "Contents/Info.plist"
@@ -105,6 +111,21 @@ def digest_file(path: Path) -> str:
 
 def digest_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
+
+
+def stream_contains(path: Path, needle: bytes) -> bool:
+    """Return whether the regular file at ``path`` contains ``needle``."""
+    if not needle:
+        return False
+    overlap = len(needle) - 1
+    tail = b""
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(CHUNK):
+            window = tail + chunk
+            if needle in window:
+                return True
+            tail = window[-overlap:] if overlap else b""
+    return False
 
 
 def semver_key(value: str) -> tuple[int, int, int]:
@@ -288,11 +309,18 @@ def validate_source_manifest(data: dict, root: Path, *, verify_files: bool = Tru
     if data.get("test_endpoint") is not False:
         fail("the source artifact is a test-endpoint build; refusing")
 
+    build = mapping(data.get("build"), "build")
+    if build.get("secret_free") is not True:
+        fail("the source manifest does not prove a secret-free build")
+    digest_value(build, "source_pair_manifest_sha256", "build")
+    commit_value(build, "origin_main", "build")
+
     run = mapping(data.get("run"), "run")
     if text_value(run, "repository", "run") != REPOSITORY:
         fail(f"run.repository must be {REPOSITORY!r}")
-    if text_value(run, "arch", "run") != ARCH:
-        fail(f"run.arch must be {ARCH!r}")
+    run_arch = text_value(run, "arch", "run")
+    if run_arch not in ARCHES:
+        fail(f"run.arch must be one of {sorted(ARCHES)!r}, got {run_arch!r}")
     run_marker(run, "id", "run")
     run_marker(run, "attempt", "run")
 
@@ -312,8 +340,8 @@ def validate_source_manifest(data: dict, root: Path, *, verify_files: bool = Tru
             fail(f"{side}.executable must be {side}/{EXECUTABLE_REL}")
         if text_value(record, "app_bundle_identifier", side) != APP_IDENTIFIER:
             fail(f"{side} bundle identifier must be {APP_IDENTIFIER!r}")
-        if text_value(record, "app_executable_architectures", side) != ARCH:
-            fail(f"{side} executable architectures must be {ARCH!r}")
+        if text_value(record, "app_executable_architectures", side) != run_arch:
+            fail(f"{side} executable architectures must match run.arch {run_arch!r}")
         digest_value(record, "app_executable_sha256", side)
         size_value(record, "app_executable_bytes", side)
         digest_value(record, "app_tree_sha256", side)
