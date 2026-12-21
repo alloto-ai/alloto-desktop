@@ -16,6 +16,7 @@ import io
 import json
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -443,6 +444,78 @@ class MarkerTests(unittest.TestCase):
             disk.parse_workload_output(stdout)
 
 
+class WorkloadFailureTests(unittest.TestCase):
+    def run_fixture(self, result, *, snapshot=None, state=None):
+        check_protected = mock.Mock(side_effect=snapshot)
+        check_state = mock.Mock(return_value={}, side_effect=state)
+        with (
+            mock.patch.object(disk.subprocess, "run", **result),
+            self.assertRaises(disk.GuardFailed) as caught,
+        ):
+            disk._run_confined_workload(
+                ["synthetic-command"], env={}, cwd="synthetic-cwd",
+                check_protected=check_protected, check_state=check_state,
+            )
+        check_protected.assert_called_once_with()
+        if snapshot is None:
+            check_state.assert_called_once_with()
+        else:
+            check_state.assert_not_called()
+        return str(caught.exception)
+
+    def test_abort_preserves_allowlisted_progress_and_independent_postchecks(self):
+        result = subprocess.CompletedProcess(
+            [], -6,
+            b"\xffprivate-stdout\nALLOTO_D_CLAUDE_DISK_PHASE entered\n"
+            b"ALLOTO_D_CLAUDE_DISK_PHASE startup-verified\n",
+            b"private-stderr",
+        )
+        message = self.run_fixture({"return_value": result})
+        self.assertIn("termination=signal:6", message)
+        self.assertIn("phase=startup-verified", message)
+        self.assertIn("snapshot=unchanged; postcondition=verified", message)
+        self.assertNotIn("private-", message)
+
+    def test_timeout_rejects_unordered_progress_and_redacts_snapshot_failure(self):
+        timeout = subprocess.TimeoutExpired(
+            ["/private/command"], 90,
+            output=b"ALLOTO_D_CLAUDE_DISK_PHASE boundary-verified\n",
+        )
+        message = self.run_fixture(
+            {"side_effect": timeout}, snapshot=disk.GuardFailed("/private/snapshot"),
+        )
+        self.assertIn("termination=timeout; phase=invalid-sequence", message)
+        self.assertIn("snapshot=not-verified; postcondition=not-checked", message)
+        self.assertNotIn("/private/", message)
+
+    def test_nonzero_without_marker_does_not_claim_entry_or_restored_state(self):
+        result = subprocess.CompletedProcess([], 1, b"", b"")
+        message = self.run_fixture(
+            {"return_value": result}, state=FileNotFoundError("/private/postcondition"),
+        )
+        self.assertIn("termination=exit:1; phase=not-observed", message)
+        self.assertIn("snapshot=unchanged; postcondition=not-verified", message)
+        self.assertNotIn("/private/", message)
+
+    def test_zero_exit_with_malformed_report_is_not_a_pass(self):
+        stdout = workload_stdout().replace(
+            disk.RESULT_MARKER + "{", disk.RESULT_MARKER + '{"private-key":1, "private-key":2, ',
+        )
+        message = self.run_fixture({
+            "return_value": subprocess.CompletedProcess([], 0, stdout.encode(), b""),
+        })
+        self.assertIn("termination=exit:0", message)
+        self.assertIn("output=invalid", message)
+        self.assertNotIn("private-key", message)
+
+    def test_success_marker_never_substitutes_for_independent_postconditions(self):
+        result = subprocess.CompletedProcess([], 0, workload_stdout().encode(), b"")
+        message = self.run_fixture(
+            {"return_value": result}, state=disk.GuardFailed("unexpected state"),
+        )
+        self.assertIn("output=valid; snapshot=unchanged; postcondition=not-verified", message)
+
+
 class ReadProfileTests(unittest.TestCase):
     def profile(self):
         base = Path("/private/var/tmp/alloto-d-claude-abc")
@@ -549,10 +622,20 @@ class ArtifactSelectionTests(unittest.TestCase):
             "", encoding="utf-8"
         )
         self.target = self.root / "target"
-        self.executable = self.target / "debug/deps/alloto_core-0123456789abcdef"
-        self.executable.parent.mkdir(parents=True)
-        self.executable.write_bytes(b"synthetic executable")
-        self.executable.chmod(0o755)
+        self.metadata = "0123456789abcdef"
+        self.executable = self.materialize(self.pinned_layout(self.metadata))
+
+    def pinned_layout(self, metadata: str, *, crate: str = "alloto-core") -> Path:
+        return (
+            self.target
+            / f"debug/build/{crate}/{metadata}/out/alloto_core-{metadata}"
+        )
+
+    def materialize(self, executable: Path) -> Path:
+        executable.parent.mkdir(parents=True, exist_ok=True)
+        executable.write_bytes(b"synthetic executable")
+        executable.chmod(0o755)
+        return executable
 
     def row(
         self,
@@ -590,13 +673,43 @@ class ArtifactSelectionTests(unittest.TestCase):
     def test_selects_the_single_feature_gated_artifact(self):
         self.assertEqual(self.select([self.row()]), self.executable)
 
-    def test_accepts_the_cargo_1_100_build_directory_layout(self):
-        layout = self.target / "debug/build/alloto-core-0123456789abcdef/out"
-        layout.mkdir(parents=True)
-        executable = layout / "alloto_core-0123456789abcdef"
-        executable.write_bytes(b"synthetic executable")
-        executable.chmod(0o755)
-        self.assertEqual(self.select([self.row(executable=executable)]), executable)
+    def test_accepts_the_pinned_cargo_build_directory_layout(self):
+        self.assertEqual(self.select([self.row()]), self.executable)
+        self.assertEqual(self.executable.parent.name, "out")
+        self.assertEqual(self.executable.parent.parent.name, self.metadata)
+        self.assertEqual(self.executable.parent.parent.parent.name, "alloto-core")
+
+    def test_refuses_other_cargo_output_layouts(self):
+        cases = [
+            self.target / f"debug/deps/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core-{self.metadata}/out/alloto_core-{self.metadata}",
+            self.pinned_layout(self.metadata, crate="other-crate"),
+            self.target
+            / f"debug/build/alloto-core/{self.metadata}/nested/out/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core/{self.metadata[:-2]}/out/alloto_core-{self.metadata}",
+            self.target
+            / f"debug/build/alloto-core/{self.metadata}/out/alloto_core-fedcba9876543210",
+            self.target
+            / "debug/build/alloto-core/AABBCCDDEEFF0011/out/alloto_core-aabbccddeeff0011",
+        ]
+        for executable in cases:
+            with self.subTest(executable=executable):
+                self.materialize(executable)
+                with self.assertRaises(disk.GuardFailed):
+                    self.select([self.row(executable=executable)])
+
+    def test_refuses_a_redirected_cargo_build_directory(self):
+        outside = self.root / "outside"
+        redirected = outside / "out/alloto_core-fedcba9876543210"
+        self.materialize(redirected)
+        metadata = self.target / "debug/build/alloto-core/fedcba9876543210"
+        metadata.parent.mkdir(parents=True, exist_ok=True)
+        metadata.symlink_to(outside, target_is_directory=True)
+        executable = metadata / "out/alloto_core-fedcba9876543210"
+        with self.assertRaises(disk.GuardFailed):
+            self.select([self.row(executable=executable)])
 
     def test_refuses_an_ambiguous_foreign_or_unfeatured_artifact(self):
         cases = [

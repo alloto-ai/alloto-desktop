@@ -422,6 +422,16 @@ impl UiSession {
         self.submit_key()
     }
 
+    /// The error shown after an explicit Test in the ordinary Key lifecycle.
+    /// A session-only platform gets neutral re-enter guidance because it has
+    /// no stored key to load.
+    pub fn key_entry_error_text(&self, issue: &Issue) -> ErrorText {
+        let availability = self
+            .key_entry_availability()
+            .unwrap_or(CredentialAvailability::Unavailable);
+        self.copy().key_entry_test_failure(issue, availability)
+    }
+
     pub fn error_text(&self, issue: &Issue) -> ErrorText {
         if self.state.simulated {
             match issue.code {
@@ -571,6 +581,13 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
     }
 
+    /// Whether the explicit Save action may replace the stored key. On a
+    /// persistent platform this needs a successful Test of the current draft
+    /// revision; Session-only input is not gated on Test.
+    pub fn key_entry_can_save(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
+    }
+
     pub fn key_entry_is_validating(&self) -> bool {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_validating)
     }
@@ -663,6 +680,27 @@ impl UiSession {
     pub fn begin_key_load(&mut self) -> Option<CredentialJob> {
         let before = self.key_entry_revision();
         let job = self.key_entry.as_mut().and_then(KeyEntry::begin_load);
+        self.sync_key_entry_revision(before);
+        job
+    }
+
+    /// Start the one startup read of a saved key without allowing an operating
+    /// system prompt.
+    ///
+    /// This is allowed only when the loaded remember-key preference is on and
+    /// the platform persists keys. A missing or unreadable preference record,
+    /// an explicit off, and Windows session-only all prevent the read. The
+    /// caller runs it on the background executor; a failure never retries by
+    /// itself.
+    pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
+        if !self.remember_key_on() {
+            return None;
+        }
+        let before = self.key_entry_revision();
+        let job = self
+            .key_entry
+            .as_mut()
+            .and_then(KeyEntry::begin_startup_load);
         self.sync_key_entry_revision(before);
         job
     }
@@ -1512,7 +1550,11 @@ impl UiSession {
                     });
                 }
                 if let KeyState::Invalid(issue) = &self.state.key_state {
-                    let error = self.error_text(issue);
+                    let error = if self.key_entry_enabled() {
+                        self.key_entry_error_text(issue)
+                    } else {
+                        self.error_text(issue)
+                    };
                     lines.push(error.title);
                     lines.push(error.guidance);
                 }

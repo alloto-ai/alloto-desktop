@@ -23,6 +23,10 @@
 //!   enforced on the bytes actually read, and a separate 128 MiB trial
 //!   in-memory budget below the 4 GiB wire maximum;
 //! * verification of downloaded artifact bytes before they are handed on;
+//! * bounded per-attempt byte progress for the actual artifact download. It
+//!   resets on a mirror retry, never exceeds the signed size, is silent for the
+//!   catalog and check-only paths, and reports verification only after the
+//!   independent size, SHA-256, and signature checks pass;
 //! * distinct check results for a current install, a newer-but-incompatible
 //!   release, and a selected artifact missing from both trusted hosts, with
 //!   offline/transport failures kept as errors instead of folded into any of
@@ -111,11 +115,13 @@ pub use state::{
     CatalogState, CatalogStateStore, MAX_STATE_BYTES, RecordedState, STATE_SCHEMA, StateError,
 };
 pub use transport::{
-    AcceptanceError, ArtifactDownload, CheckError, CheckOutcome, CheckStatus, DownloadError,
-    HttpRequest, HttpResponse, HttpTransport, MAX_REDIRECTS, ReqwestTransport,
-    TRIAL_MAX_IN_MEMORY_BYTES, TransportConfig, TransportFailure, TransportSetupError,
-    check_and_download_update, check_and_download_update_persisted, check_update_persisted,
-    download_catalog_bytes, fetch_verified_artifact, fetch_verified_catalog,
+    AcceptanceError, ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CheckError,
+    CheckOutcome, CheckStatus, DownloadError, HttpRequest, HttpResponse, HttpTransport,
+    MAX_REDIRECTS, ReqwestTransport, TRIAL_MAX_IN_MEMORY_BYTES, TransportConfig, TransportFailure,
+    TransportSetupError, check_and_download_update, check_and_download_update_persisted,
+    check_and_download_update_persisted_with_progress, check_and_download_update_with_progress,
+    check_update_persisted, download_catalog_bytes, fetch_verified_artifact,
+    fetch_verified_artifact_with_progress, fetch_verified_catalog,
 };
 pub use trust::{
     PRODUCTION_UPDATE_PUBLIC_KEY, UnavailableReason, UpdateAvailability, trusted_update_key,

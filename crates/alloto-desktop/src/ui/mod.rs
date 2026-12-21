@@ -21,6 +21,7 @@ pub mod app;
 pub mod assets;
 pub mod contract;
 pub mod copy;
+pub mod credential_recovery;
 pub mod credentials;
 pub mod mock;
 pub mod model;
