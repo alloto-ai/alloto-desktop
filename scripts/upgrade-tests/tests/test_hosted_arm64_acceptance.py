@@ -1,19 +1,24 @@
+"""Inert unit tests for the retired hosted Settings clicking driver.
+
+These tests never build, install, launch, click, screenshot, or OCR anything:
+they exercise hostless parsing, manifest validation, summary formatting, and
+fake-helper wiring for ``hosted_settings.py``. The driver's production
+acceptance row and its ``lane`` dispatch choice were retired from
+``desktop-hosted-arm64-acceptance.yml``; no workflow runs this file, and its
+former workflow-contract and lane-selection tests are gone with that row.
+"""
+
 from __future__ import annotations
 
 import json
-import os
-import re
 import subprocess
 import sys
 import tempfile
-import textwrap
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 OVERLAY = HERE.parent / "macos-overlay"
-REPO_ROOT = HERE.parents[2]
-WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-hosted-arm64-acceptance.yml"
 sys.path.insert(0, str(OVERLAY))
 
 import hosted_settings as settings  # noqa: E402
@@ -296,129 +301,6 @@ class NoForbiddenActionTests(unittest.TestCase):
     def test_the_unsafe_key_and_bundle_paths_are_gone(self) -> None:
         self.assertFalse((OVERLAY / "hosted_pair.py").exists())
         self.assertFalse((OVERLAY / "hosted_key_settings.py").exists())
-
-
-class WorkflowContractTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.text = WORKFLOW.read_text(encoding="utf-8")
-
-    def test_manual_read_only_without_uploads_or_secrets(self) -> None:
-        self.assertRegex(self.text, r"(?m)^on:\n  workflow_dispatch:\n")
-        self.assertNotRegex(self.text, r"(?m)^  (pull_request|pull_request_target|push|schedule):")
-        self.assertIn("permissions:\n  contents: read", self.text)
-        self.assertIn("runs-on: macos-15", self.text)
-        self.assertNotIn("secrets.", self.text)
-        self.assertNotIn("environment:", self.text)
-        self.assertNotIn("actions/upload-artifact", self.text)
-        self.assertNotRegex(self.text, r"runs-on:\s*self-hosted")
-        self.assertNotRegex(self.text, r"runs-on:\s*\S*xlarge")
-        for forbidden in ("gh release", "aws s3", "r2.cloudflarestorage", "notarize",
-                          "loopback_server", "127.0.0.1", "test-endpoint",
-                          "ALLOTO_TEST_ENDPOINT_PORT", "hosted_pair.py",
-                          "hosted_key_settings.py"):
-            self.assertNotIn(forbidden, self.text)
-
-    def test_guard_is_first_and_reviewed_sha_must_match_dispatch(self) -> None:
-        steps = self.text.split("    steps:\n", 1)[1]
-        first = re.search(r"(?m)^\s*- name: (.+)$", steps)
-        self.assertIsNotNone(first)
-        self.assertEqual(first.group(1),
-                         "Guard exact workflow, repository, main dispatch, and reviewed SHA")
-        guard = self.text.index(
-            "- name: Guard exact workflow, repository, main dispatch, and reviewed SHA")
-        checkout_index = self.text.index("- name: Checkout the reviewed commit and full tracked history")
-        verify = self.text.index("- name: Verify checked-out HEAD is the reviewed commit")
-        self.assertLess(guard, checkout_index)
-        self.assertLess(checkout_index, verify)
-        for exact in (
-            '= "desktop-hosted-arm64-acceptance"',
-            '= "alloto-ai/alloto-desktop/.github/workflows/'
-            'desktop-hosted-arm64-acceptance.yml@refs/heads/main"',
-            '= "alloto-ai/alloto-desktop"',
-            '= "workflow_dispatch"',
-            '= "refs/heads/main"',
-        ):
-            self.assertIn(exact, self.text)
-        self.assertIn("reviewed_sha:", self.text)
-        self.assertIn("required: true", self.text)
-        self.assertIn("*[!0-9a-f]*", self.text)
-        self.assertIn("ref: ${{ github.sha }}", self.text)
-        self.assertIn("fetch-depth: 0", self.text)
-        self.assertIn("git rev-parse --verify 'HEAD^{commit}'", self.text)
-        self.assertIn("git status --porcelain", self.text)
-
-    def test_guard_accepts_only_the_matching_lowercase_hex(self) -> None:
-        guard = self.text.split("id: guard\n", 1)[1].split("\n      - name:", 1)[0]
-        script = textwrap.dedent(guard.split("run: |\n", 1)[1])
-        sha1 = "a1" * 20
-        sha256 = "b2" * 32
-        env = dict(os.environ, LC_ALL="C",
-                   GITHUB_WORKFLOW="desktop-hosted-arm64-acceptance",
-                   GITHUB_REPOSITORY="alloto-ai/alloto-desktop",
-                   GITHUB_EVENT_NAME="workflow_dispatch",
-                   GITHUB_REF="refs/heads/main",
-                   GITHUB_WORKFLOW_REF="alloto-ai/alloto-desktop/.github/workflows/"
-                                        "desktop-hosted-arm64-acceptance.yml@refs/heads/main")
-        for reviewed, dispatched, valid in (
-            (sha1, sha1, True),
-            (sha256, sha256, True),
-            (sha1, "c3" * 20, False),
-            (sha1, "", False),
-            ("a1" * 19, "a1" * 19, False),
-            (sha1.upper(), sha1.upper(), False),
-            ("g1" * 20, "g1" * 20, False),
-            (sha1[:-1] + "\n", sha1[:-1] + "\n", False),
-        ):
-            with self.subTest(reviewed=reviewed, dispatched=dispatched):
-                completed = subprocess.run(["bash", "-c", script], capture_output=True,
-                                           text=True,
-                                           env=dict(env, REVIEWED_SHA=reviewed,
-                                                    GITHUB_SHA=dispatched))
-                self.assertEqual(completed.returncode == 0, valid,
-                                 completed.stdout + completed.stderr)
-
-    def test_the_job_builds_real_dmgs_with_the_trusted_inputs(self) -> None:
-        self.assertIn("build_pair.py", self.text)
-        self.assertIn("--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json",
-                      self.text)
-        self.assertIn("--old-commit 0a8c74b", self.text)
-        self.assertIn("--old-version 0.1.0", self.text)
-        self.assertIn('--new-commit "$REVIEWED_SHA"', self.text)
-        self.assertIn("--new-version 0.1.1", self.text)
-        self.assertIn("cargo install cargo-packager --version =0.11.8 --locked", self.text)
-        self.assertIn("hosted_settings.py", self.text)
-        self.assertIn("hosted_settings.py --summary", self.text)
-        # No test-only Cargo feature may be compiled into the default pair.
-        self.assertNotIn("--features", self.text)
-
-    def test_the_always_summary_never_claims_from_a_failed_step(self) -> None:
-        tail = self.text.split("Record the separate outcome", 1)[1]
-        self.assertIn("Not attempted", tail)
-        self.assertIn("No Settings retention result is claimed", tail)
-        self.assertIn("Key is out of scope", tail)
-        self.assertIn("No TCC setting was edited", tail)
-
-
-class LaneSelectionTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.text = WORKFLOW.read_text(encoding="utf-8")
-
-    def test_the_manual_lane_choice_defaults_to_the_settings_trial(self) -> None:
-        inputs = self.text.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
-        self.assertIn("      lane:\n", inputs)
-        self.assertIn("        required: true\n        default: settings\n", inputs)
-        self.assertIn("        type: choice\n", inputs)
-        self.assertIn("          - settings\n", inputs)
-        self.assertIn("          - signed-archive\n", inputs)
-
-    def test_exactly_one_lane_job_can_run(self) -> None:
-        self.assertIn("if: inputs.lane != 'signed-archive'", self.text)
-        self.assertIn("if: inputs.lane == 'signed-archive'", self.text)
-        self.assertEqual(self.text.count("runs-on: macos-15"), 2)
-        jobs = self.text.split("\njobs:\n", 1)[1]
-        first = re.search(r"(?m)^  ([a-z0-9_-]+):$", jobs)
-        self.assertIsNotNone(first)
-        self.assertEqual(first.group(1), "acceptance")
 
 
 class CliTests(unittest.TestCase):
