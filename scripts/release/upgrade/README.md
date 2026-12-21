@@ -260,8 +260,10 @@ marker」；原 Tart 路径与 #85 行为不变，两套 marker 同时出现时�
 
 `macos_hosted_archive_input.example.json` 是可信 workflow 交给
 `macos_hosted_archive_trial.py` 的调用方示例：只有摘要/大小/版本事实，没有测试端点、
-签名信任层或生产 key。workflow 与 pair builder 由另一个在飞任务负责；本目录不编辑
-它们，只消费它们产出的 manifest。
+签名信任层或生产 key。`.github/workflows/desktop-hosted-arm64-acceptance.yml` 的
+`lane: signed-archive` job 用 `build_pair.py --retain-archive` 保留钉死打包器实际产出的
+新 `.app.tar.gz`，再由 `scripts/upgrade-tests/macos-overlay/archive_input.py` 依据本次
+run/attempt 和 manifest 生成这份输入；本 CLI 只消费它，不自行生成事实。
 
 事实要求：`source` 固定为 `reviewed-regular-build-pair`；`run.id`/`run.attempt`
 必须等于本次 `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT`；`old`/`new` 的 `commit` 与
