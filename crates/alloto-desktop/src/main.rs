@@ -2,9 +2,11 @@
 //!
 //! The default mode opens one real GPUI window and stays until it is closed.
 //! `status` prints a read-only JSON install report and exits without opening a
-//! window. `configure` and `undo` parse a setup request and report that setup
-//! writes are unavailable in this build; they never read standard input, a
-//! real configuration file, or the network. `--probe-ready-file` and
+//! window or reading a key. `configure` and `undo` apply a setup request
+//! through the reviewed, compile-time-gated core; `configure` reads the key
+//! only from standard input after target preflight. A `test-endpoint` build
+//! instead requires the shared hosted loopback guard before any IO.
+//! `--probe-ready-file` and
 //! `--probe-hold-seconds` let a hosted CI job capture the desktop while the
 //! app runs. The marker file only gates when to capture. The probe window
 //! also paints a product-owned three-color marker
@@ -176,7 +178,8 @@ fn print_help() {
          \x20      alloto-desktop [--probe-ready-file PATH] [--probe-hold-seconds N]\n\
          \n\
          status                   Print one read-only JSON install report and exit; no window.\n\
-         configure, undo          Parse a setup request and report that setup writes are unavailable; no window.\n\
+         configure, undo          Configure or undo a supported native client; no window.\n\
+         configure --key-stdin    Read the key only from standard input after target preflight.\n\
          --probe-ready-file PATH  Write a marker after the frame callback (gates the screenshot; the captured PNG is still validated).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help.\n\
@@ -185,8 +188,8 @@ fn print_help() {
     );
 }
 
-/// Setup commands own a JSON contract even while writes are unavailable, so
-/// they are routed before the window and the probe parser.
+/// Setup commands own a JSON contract, so they are routed before the window
+/// and the probe parser.
 fn is_setup_command(arguments: &[OsString]) -> bool {
     arguments.first().is_some_and(|argument| {
         argument.as_os_str() == OsStr::new("configure")

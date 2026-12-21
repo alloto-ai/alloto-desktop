@@ -23,13 +23,14 @@
 //! command-line value. Any other input fails closed to Disabled instead of
 //! Production. Neither test launch attaches preferences or a credential store.
 //!
-//! The setup handoff is prepared but still closed: a direct
-//! `configure`, `configure_validated`, or `undo` call returns the known
+//! The production launch opens the setup handoff: a validated
+//! `configure_validated` or `undo` call routes the key-bound catalog and the
+//! validated native target set to the public
+//! `alloto_core::setup::{configure, undo}` entry points. Only the regular
+//! launch enables those capability flags. Injected detection fixtures and the
+//! closed test-endpoint launch keep the gate shut, so they return the known
 //! unavailable report before parsing a key, reading inventory, validating a
-//! native target, or calling a route. The production route is the public
-//! `alloto_core::setup::{configure, undo}`, whose own compile-time gate and the
-//! window's capability flags stay disabled, so no configuration or credential
-//! is touched and no request is started.
+//! native target, or calling a route.
 
 use std::sync::Arc;
 
@@ -365,9 +366,10 @@ pub struct OrdinaryCore {
     /// The gated setup routes. Production always uses [`PublicSetupRoutes`];
     /// only tests substitute a recording implementation.
     routes: Arc<dyn SetupRoutes>,
-    /// Whether the setup routes may be reached. Always false in production;
-    /// only the test-only recording constructor opens it so routing content can
-    /// be exercised without enabling any shipped write path.
+    /// Whether the setup routes may be reached. The regular production launch
+    /// and the valid hosted test-endpoint launch open it; injected fixtures,
+    /// the closed test-endpoint launch, and the test-only recording helper keep
+    /// it shut so they can never write a user configuration.
     setup_writes_enabled: bool,
 }
 
@@ -377,7 +379,7 @@ impl OrdinaryCore {
             detection: None,
             validator: Arc::new(ModelValidator::production()),
             routes: Arc::new(PublicSetupRoutes),
-            setup_writes_enabled: false,
+            setup_writes_enabled: true,
         }
     }
 
@@ -396,7 +398,8 @@ impl OrdinaryCore {
 
     /// The test-only literal loopback endpoint. This constructor is compiled
     /// only for tests and the explicit `test-endpoint` feature; production has
-    /// no endpoint override at all.
+    /// no endpoint override at all. An injected fixture keeps setup write
+    /// capability closed.
     #[cfg(any(test, feature = "test-endpoint"))]
     pub fn with_test_endpoint(detection: Detection, port: u16) -> Result<Self, Issue> {
         let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
@@ -405,6 +408,21 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::loopback(endpoint)),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: false,
+        })
+    }
+
+    /// The valid hosted test-endpoint launch. It uses the same literal loopback
+    /// model route and opens the setup routes for the guarded acceptance
+    /// window; the caller supplies a detection read from the runner-provided
+    /// synthetic home, and the public setup core confines writes to that home.
+    #[cfg(any(test, feature = "test-endpoint"))]
+    fn with_hosted_test_endpoint(detection: Detection, port: u16) -> Result<Self, Issue> {
+        let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::loopback(endpoint)),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: true,
         })
     }
 
@@ -652,7 +670,18 @@ impl CoreApi for OrdinaryCore {
     }
 
     fn capabilities(&self) -> Capabilities {
-        Capabilities::ORDINARY
+        if self.setup_writes_enabled {
+            Capabilities {
+                demo_token: false,
+                configure: true,
+                undo: true,
+                sync_models: true,
+                automatic_sync_models: false,
+                check_updates: false,
+            }
+        } else {
+            Capabilities::ORDINARY
+        }
     }
 
     fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
@@ -682,12 +711,13 @@ fn parse_test_endpoint_port(value: Option<&std::ffi::OsStr>) -> Option<u16> {
 }
 
 /// Build the test core for an optional port. `Some(port)` uses the literal
-/// loopback endpoint; anything else is Disabled. Production is unreachable
-/// here by construction.
+/// loopback endpoint and opens the guarded setup routes; anything else is
+/// Disabled with no setup capability. Production is unreachable here by
+/// construction.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn test_endpoint_core(port: Option<u16>) -> OrdinaryCore {
     match port {
-        Some(port) => OrdinaryCore::with_test_endpoint(empty_detection(), port)
+        Some(port) => OrdinaryCore::with_hosted_test_endpoint(empty_detection(), port)
             .unwrap_or_else(|_| OrdinaryCore::test_endpoint_disabled()),
         None => OrdinaryCore::test_endpoint_disabled(),
     }
@@ -721,6 +751,22 @@ fn hosted_acceptance() -> bool {
     hosted_acceptance_from(|name| std::env::var(name).ok())
 }
 
+/// The one compiled guard shared by the ordinary window and the setup CLI.
+///
+/// Only the four exact GitHub-hosted macOS ARM64 markers plus a bare nonzero
+/// `ALLOTO_TEST_ENDPOINT_PORT` return a loopback port. Every other launch is
+/// `None`, so a test build never falls back to production or an arbitrary URL.
+#[cfg(feature = "test-endpoint")]
+pub fn hosted_test_endpoint_port() -> Option<u16> {
+    match test_endpoint_launch(
+        std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
+        hosted_acceptance(),
+    ) {
+        TestEndpointLaunch::Hosted(port) => Some(port),
+        TestEndpointLaunch::Closed => None,
+    }
+}
+
 /// Only a valid port on the hosted acceptance runner selects the loopback
 /// route. Every other input is [`TestEndpointLaunch::Closed`].
 #[cfg(any(test, feature = "test-endpoint"))]
@@ -732,26 +778,39 @@ fn test_endpoint_launch(value: Option<&std::ffi::OsStr>, hosted: bool) -> TestEn
 }
 
 /// The compiled acceptance start can exercise Test without persistent stores.
+///
+/// A valid hosted launch reads the runner-provided synthetic home for its
+/// deterministic install rows; the public setup core then confines its state
+/// and writes to that same home. The closed launch reads no home at all.
 #[cfg(feature = "test-endpoint")]
 fn test_endpoint_session() -> UiSession {
-    test_endpoint_session_for_launch(
-        test_endpoint_launch(
-            std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
-            hosted_acceptance(),
-        ),
-        detect_system_language(),
-    )
+    let launch = test_endpoint_launch(
+        std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
+        hosted_acceptance(),
+    );
+    let detection = match launch {
+        TestEndpointLaunch::Hosted(_) => current_detection(),
+        TestEndpointLaunch::Closed => empty_detection(),
+    };
+    test_endpoint_session_for_launch(launch, detection, detect_system_language())
 }
 
 #[cfg(any(test, feature = "test-endpoint"))]
-fn test_endpoint_session_for_launch(launch: TestEndpointLaunch, language: Language) -> UiSession {
-    let port = match launch {
-        TestEndpointLaunch::Hosted(port) => Some(port),
-        TestEndpointLaunch::Closed => None,
+fn test_endpoint_session_for_launch(
+    launch: TestEndpointLaunch,
+    detection: Detection,
+    language: Language,
+) -> UiSession {
+    let core = match launch {
+        TestEndpointLaunch::Hosted(port) => {
+            OrdinaryCore::with_hosted_test_endpoint(detection, port)
+                .unwrap_or_else(|_| OrdinaryCore::test_endpoint_disabled())
+        }
+        TestEndpointLaunch::Closed => OrdinaryCore::test_endpoint_disabled(),
     };
     // Legacy Keychain item creation can fall back to the default when an
     // explicit handle stops resolving. Leave both durable stores detached.
-    UiSession::new(Box::new(test_endpoint_core(port)), language)
+    UiSession::new(Box::new(core), language)
         .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
 }
 
@@ -989,7 +1048,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_launch_has_no_fake_success_surface() {
+    fn ordinary_injected_fixture_has_no_fake_success_surface() {
         let mut session = ordinary_session_with_language(Language::Chinese);
         assert!(!session.state.simulated);
         assert!(session.state.key_state == KeyState::Missing);
@@ -1008,7 +1067,8 @@ mod tests {
         assert!(session.begin_automatic_update_check().is_none());
         assert!(session.state.settings.update == UpdateState::Idle);
 
-        // Neither the demo token nor a write/undo/restore can run.
+        // An injected detection fixture keeps writes closed: neither the demo
+        // token nor a write/undo/restore can run through it.
         assert!(session.use_demo_token().is_err());
         assert!(session.masked_key().is_none());
         assert!(session.configure().is_none());
@@ -1357,22 +1417,22 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_public_setup_route_stays_disabled() {
-        // The production route is the public, gated setup entry point: it
-        // returns the disabled report without rows and without I/O.
-        let report = PublicSetupRoutes.undo(setup::Selection::All);
-        assert_eq!(report.command, "undo");
-        assert!(report.results.is_empty());
-        assert_eq!(
-            report.error.expect("disabled report").code,
-            setup::ErrorCode::PermissionDenied
-        );
+    fn ordinary_production_core_opens_only_the_setup_capabilities() {
+        // The real launch may now write client configuration and undo it. The
+        // read-only sync stays wired and every fake, automatic, or update
+        // action stays unavailable.
+        let capabilities = OrdinaryCore::new().capabilities();
+        assert!(capabilities.configure);
+        assert!(capabilities.undo);
+        assert!(capabilities.sync_models);
+        assert!(!capabilities.demo_token);
+        assert!(!capabilities.automatic_sync_models);
+        assert!(!capabilities.check_updates);
     }
 
     #[test]
-    fn ordinary_capabilities_keep_setup_actions_disabled() {
-        let core = OrdinaryCore::new();
-        let capabilities = core.capabilities();
+    fn ordinary_injected_fixture_keeps_setup_actions_disabled() {
+        let capabilities = OrdinaryCore::with_detection(empty_detection()).capabilities();
         assert_eq!(capabilities, Capabilities::ORDINARY);
         assert!(!capabilities.configure);
         assert!(!capabilities.undo);
@@ -1380,13 +1440,12 @@ mod tests {
 
     #[test]
     fn ordinary_disabled_setup_gate_reports_unavailable_without_inventory() {
-        // `OrdinaryCore::new()` has no injected detection, so any status call
-        // would read the real host inventory. The closed gate must answer
-        // before that: the default report has no client rows.
-        let core = OrdinaryCore::new();
+        // An injected fixture has a detection snapshot, but the closed gate
+        // must answer before it reads that snapshot: the report has no rows.
+        let core = OrdinaryCore::with_detection(empty_detection());
         let report = core
             .disabled_setup_report()
-            .expect("the production gate is closed");
+            .expect("the injected fixture keeps the gate closed");
         assert_eq!(
             report.issue.expect("unavailable issue").code,
             ErrorCode::UnsupportedReplace
@@ -1622,8 +1681,11 @@ mod tests {
     fn closed_session_binds_no_platform_preferences_or_store() {
         use crate::ui::credentials::CredentialAvailability;
 
-        let session =
-            test_endpoint_session_for_launch(TestEndpointLaunch::Closed, Language::English);
+        let session = test_endpoint_session_for_launch(
+            TestEndpointLaunch::Closed,
+            empty_detection(),
+            Language::English,
+        );
         assert_eq!(
             session.key_entry_availability(),
             Some(CredentialAvailability::SessionOnly),
@@ -1636,6 +1698,65 @@ mod tests {
         assert!(
             !session.remember_key_available(),
             "the closed test build must not claim a saved key choice"
+        );
+        assert!(
+            !session.capabilities().configure && !session.capabilities().undo,
+            "the closed test launch cannot write setup"
+        );
+    }
+
+    #[test]
+    fn valid_hosted_launch_uses_synthetic_rows_and_opens_only_guarded_writes() {
+        use crate::ui::credentials::CredentialAvailability;
+
+        // The runner replaces HOME with its synthetic tree before launching.
+        // This fixture is the same shape an installed Claude Code/Codex pair
+        // would produce, so rows are deterministic and no host scan runs.
+        let detection = Detection {
+            rows: native_rows(&["claude-code", "codex"]),
+            issues: Vec::new(),
+        };
+        let session = test_endpoint_session_for_launch(
+            TestEndpointLaunch::Hosted(47831),
+            detection,
+            Language::English,
+        );
+
+        assert_eq!(
+            session.state.status.install_detection,
+            InstallDetection::Supported
+        );
+        assert_eq!(
+            session.state.status.clients.len(),
+            alloto_core::CLIENTS.len()
+        );
+        for (status, client) in session
+            .state
+            .status
+            .clients
+            .iter()
+            .zip(alloto_core::CLIENTS)
+        {
+            assert_eq!(status.client.as_str(), client.id);
+            assert_eq!(
+                status.installed,
+                matches!(client.id, "claude-code" | "codex")
+            );
+            assert_eq!(status.scopes, vec![Scope::Native]);
+        }
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::SessionOnly),
+            "the hosted window must not bind the platform credential store"
+        );
+        assert!(!session.preferences_available());
+        assert!(!session.remember_key_available());
+        assert!(session.capabilities().configure);
+        assert!(session.capabilities().undo);
+        assert!(!session.capabilities().demo_token);
+        assert!(
+            session.state.results.is_none(),
+            "no write happened at launch"
         );
     }
 
@@ -1655,7 +1776,8 @@ mod tests {
         });
         let launch = test_endpoint_launch(Some(OsStr::new("47831")), hosted);
         assert_eq!(launch, TestEndpointLaunch::Hosted(47831));
-        let mut session = test_endpoint_session_for_launch(launch, Language::English);
+        let mut session =
+            test_endpoint_session_for_launch(launch, empty_detection(), Language::English);
 
         assert_eq!(
             session.key_entry_availability(),
@@ -1663,6 +1785,7 @@ mod tests {
         );
         assert!(!session.preferences_available());
         assert!(!session.remember_key_available());
+        assert!(session.capabilities().configure);
         assert!(session.begin_startup_key_load().is_none());
         session
             .paste_key_text("synthetic-smoke-draft")
