@@ -23,6 +23,16 @@ enum UnsafeReason: String, Equatable {
     case foreignWindowAtPoint = "foreign_window_at_point"
 }
 
+/// The only thing the read-only AppKit hit test may report about the refused
+/// point: the guard's own window, a window the guard already saw in front of it,
+/// or nothing provable. No window numbers, names, titles, or captures cross this
+/// boundary, and no category can authorize input or claim the Settings pass.
+enum HitCategory: String, Equatable {
+    case expectedWindow = "expected_alloto_window"
+    case earlierOverlap = "earlier_cgwindow_overlap"
+    case inconclusive = "inconclusive"
+}
+
 func windowRect(_ window: [String: Any]) -> CGRect? {
     guard let raw = window[kCGWindowBounds as String] as? NSDictionary,
           let rect = CGRect(dictionaryRepresentation: raw as CFDictionary),
@@ -127,6 +137,79 @@ func postScrollProbed(points: [CGPoint],
     return (nil, blocked, points.last.map { ($0, (.foreignWindowAtPoint, .foreignWindowAtPoint)) })
 }
 
+/// Flip a Quartz top-left display point (as carried by a CGEvent) into AppKit's
+/// bottom-left screen space. Accepted only when exactly one screen contains the
+/// result, so a missing or overlapping display mapping stays inconclusive.
+func appKitScreenPoint(quartz point: CGPoint, primaryFrame: CGRect,
+                       screens: [CGRect]) -> CGPoint? {
+    let converted = CGPoint(x: point.x, y: primaryFrame.maxY - point.y)
+    return screens.filter { $0.contains(converted) }.count == 1 ? converted : nil
+}
+
+/// Classify the one window number AppKit reports. Zero or a window the guard did
+/// not already see in front of the target proves nothing, so it stays inconclusive.
+func classifyHitCategory(hit: Int, expected: CGWindowID,
+                         earlierOverlaps: Set<CGWindowID>) -> HitCategory {
+    if hit > 0, hit == Int(expected) { return .expectedWindow }
+    if hit > 0, earlierOverlaps.contains(CGWindowID(hit)) { return .earlierOverlap }
+    return .inconclusive
+}
+
+/// One read-only mouse-down hit test at the converted point. The native query
+/// runs only after the point is proven on a display (0 excludes no window, so it
+/// answers the guard's front-to-back question), and only once.
+func appKitHitCategory(quartzPoint: CGPoint, expected: CGWindowID,
+                       earlierOverlaps: Set<CGWindowID>, primaryFrame: CGRect,
+                       screens: [CGRect],
+                       windowNumberAt: (CGPoint, Int) -> Int) -> HitCategory {
+    guard let point = appKitScreenPoint(quartz: quartzPoint, primaryFrame: primaryFrame,
+                                        screens: screens)
+    else { return .inconclusive }
+    return classifyHitCategory(hit: windowNumberAt(point, 0), expected: expected,
+                               earlierOverlaps: earlierOverlaps)
+}
+
+/// Front-to-back window numbers in front of the exact target that cover `point`,
+/// read-only. nil when the list cannot prove the same target the guard proved.
+func occludingWindowNumbers(pid: pid_t, windowID: CGWindowID, bounds: CGRect, point: CGPoint,
+                            windows: [[String: Any]]?) -> Set<CGWindowID>? {
+    guard let windows else { return nil }
+    var occluders = Set<CGWindowID>()
+    for window in windows {
+        guard let owner = window[kCGWindowOwnerPID as String] as? pid_t,
+              let layer = window[kCGWindowLayer as String] as? Int,
+              let number = window[kCGWindowNumber as String] as? CGWindowID,
+              let rect = windowRect(window)
+        else { return nil }
+        if owner == pid, layer == 0, number == windowID, rect == bounds { return occluders }
+        if rect.contains(point) { occluders.insert(number) }
+    }
+    return nil
+}
+
+/// The complete diagnostic: category plus the mouse-down label, and nothing else
+/// from the refusal point. It is not proof of scroll delivery.
+func hitCategoryLine(_ category: HitCategory) -> String {
+    "mouse-down hit test at the initially refused point: category=\(category.rawValue); "
+        + "read-only AppKit NSWindow.windowNumber(at:belowWindowWithWindowNumber:), "
+        + "not proof of scroll delivery"
+}
+
+/// Live wiring for the refused scroll: re-read the same front-to-back list, then
+/// ask AppKit once at the same point. Any missing or unstable proof is inconclusive.
+func appKitScrollHitCategory(pid: pid_t, windowID: CGWindowID, bounds: CGRect,
+                             point: CGPoint) -> HitCategory {
+    guard let primary = NSScreen.screens.first else { return .inconclusive }
+    let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+    guard let overlaps = occludingWindowNumbers(pid: pid, windowID: windowID, bounds: bounds,
+                                                point: point, windows: windows)
+    else { return .inconclusive }
+    return appKitHitCategory(quartzPoint: point, expected: windowID, earlierOverlaps: overlaps,
+                             primaryFrame: primary.frame,
+                             screens: NSScreen.screens.map(\.frame),
+                             windowNumberAt: { NSWindow.windowNumber(at: $0, belowWindowWithWindowNumber: $1) })
+}
+
 func runHostedInput() {
     let args = CommandLine.arguments
     guard (args.count == 10 && args[1] == "click") || (args.count == 11 && args[1] == "scroll"),
@@ -202,6 +285,12 @@ func runHostedInput() {
         } else if let failed = outcome.failed {
             let coverage = outcome.blocked == candidates.count
                 ? " points_blocked=\(outcome.blocked)/\(candidates.count)" : ""
+            // One read-only mouse-down hit test at the point that was refused
+            // first. It runs after all posting stopped and can never authorize
+            // input; the unchanged guard and refusal below still decide.
+            let category = appKitScrollHitCategory(pid: pid, windowID: windowID,
+                                                   bounds: bounds, point: candidates[0])
+            FileHandle.standardError.write(Data((hitCategoryLine(category) + "\n").utf8))
             stopRefused(failed.refused, at: failed.point, coverage: coverage)
         }
         usleep(500_000)
