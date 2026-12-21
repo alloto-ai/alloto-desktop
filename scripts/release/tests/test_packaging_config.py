@@ -414,6 +414,7 @@ class RunnerTests(unittest.TestCase):
                 runner.package("macos", test_endpoint=True)
             dmg = list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64-test-endpoint.dmg"))
             self.assertEqual(len(dmg), 1)
+            self.assertFalse(list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64.dmg")))
             self.assertFalse(list(stage.glob("macos-*/out/*.app.tar.gz")))
             self.assertEqual(
                 [argv[0] for argv in commands if argv[0] in (cargo, packager)],

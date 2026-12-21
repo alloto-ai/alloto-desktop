@@ -38,6 +38,8 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 # Explicit opt-in for hosted isolation/integration builds. The ordinary UI
 # tests get the same endpoint through the dev-dependency above. Production never
 # enables this feature. When it is enabled, the zero-argument installed launch
-# reads only the port in ALLOTO_TEST_ENDPOINT_PORT and never binds platform
-# preferences or credentials; a malformed or zero port remains Disabled.
+# reads only the port in ALLOTO_TEST_ENDPOINT_PORT plus the four GitHub-hosted
+# macOS ARM64 runner markers: a valid port on that runner uses the literal
+# loopback route with the ordinary platform providers, and every other input
+# (including absent, malformed, or zero) stays Disabled with in-memory providers.
 test-endpoint = ["alloto-core/test-endpoint"]

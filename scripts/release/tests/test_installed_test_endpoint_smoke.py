@@ -85,11 +85,28 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("default release binary has no ALLOTO_TEST_ENDPOINT_PORT", text)
         self.assertIn("deny", text)
 
+    def test_standalone_workflow_is_labeled_an_invalid_port_launch_smoke_only(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertIn("invalid-port/no-network launch smoke only", text)
+        self.assertIn("No GUI action, no Test click, and no Save/reopen step is attempted", text)
+        self.assertIn("owned by another worker", text)
+        # The hosted pair workflow and its GUI action belong to another worker.
+        self.assertNotRegex(text, r"(?m)^jobs:\n  [a-z-]*(pair|gui)[a-z-]*:")
+        self.assertIn("--test-endpoint-port 0", text)
+
+    def test_workflow_never_pipes_strings_into_grep(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"\|\s*grep\s+-q")
+        self.assertIn("ALLOTO_TEST_ENDPOINT_PORT", text)
+        self.assertIn('strings', text)
+        self.assertIn('grep -qF', text)
+
     def test_packaging_switch_builds_only_the_feature_package(self) -> None:
         checker = CHECKER.read_text(encoding="utf-8")
         self.assertIn('"alloto-desktop/test-endpoint"', checker)
         self.assertIn("--test-endpoint is macOS-only", checker)
         self.assertIn("no updater archive was produced", checker)
+        self.assertIn("-test-endpoint.dmg", checker)
         package = PACKAGE.read_text(encoding="utf-8")
         self.assertIn("1:--test-endpoint)", package)
         self.assertIn("--package macos --test-endpoint", package)
@@ -104,6 +121,18 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("deny network-outbound", text)
         self.assertIn("deny network-inbound", text)
 
+    def test_smoke_selects_only_its_named_variant_and_checks_the_launch_binary(self) -> None:
+        text = SMOKE.read_text(encoding="utf-8")
+        self.assertIn("TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT", text)
+        self.assertIn("require_dmg_variant", text)
+        self.assertIn("Alloto_*_aarch64-test-endpoint.dmg", text)
+        self.assertIn("Alloto_*_aarch64.dmg", text)
+        self.assertIn("require_test_endpoint_marker", text)
+        self.assertIn("require_no_test_endpoint_marker", text)
+        # Listing first keeps strings from dying of SIGPIPE under pipefail.
+        self.assertIn('"$STRINGS" "$path" >"$listing"', text)
+        self.assertNotRegex(text, r"(?m)^[^#\n]*strings[^\n]*\|\s*grep")
+
     def test_seam_reads_the_environment_only_under_the_feature(self) -> None:
         text = ORDINARY.read_text(encoding="utf-8")
         self.assertRegex(
@@ -111,10 +140,41 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
             r"#\[cfg\(feature = \"test-endpoint\"\)\]\n"
             r"pub const TEST_ENDPOINT_PORT_ENV: &str = \"ALLOTO_TEST_ENDPOINT_PORT\";",
         )
+        # A compiled seam has two outcomes only; Production is unreachable.
+        self.assertIn("enum TestEndpointLaunch", text)
+        self.assertIn("Hosted(u16)", text)
+        self.assertIn("Closed", text)
+        self.assertIn("fn test_endpoint_launch(", text)
+        self.assertIn("fn test_endpoint_session()", text)
+        self.assertIn("return test_endpoint_session();", text)
+        self.assertIn("fn closed_test_session()", text)
+        self.assertIn("fn production_session(", text)
         self.assertIn("Endpoint::test_loopback", text)
-        self.assertIn("test_endpoint_session_from_value", text)
         self.assertIn("test_endpoint_disabled", text)
+        # The hosted branch uses the same platform providers as a normal launch;
+        # the closed branch stays in memory.
+        self.assertIn("TestEndpointLaunch::Hosted(port) =>", text)
+        self.assertIn("production_session(Box::new(test_endpoint_core(Some(port))))", text)
         self.assertIn("SyntheticCredentials::session_only()", text)
+        self.assertIn("std::env::var(name).ok()", text)
+        for marker in (
+            '"GITHUB_ACTIONS"',
+            '"RUNNER_ENVIRONMENT"',
+            '"github-hosted"',
+            '"RUNNER_OS"',
+            '"macOS"',
+            '"RUNNER_ARCH"',
+            '"ARM64"',
+        ):
+            self.assertIn(marker, text)
+        # The feature build never falls through to the production core.
+        feature_start = text.index('#[cfg(feature = "test-endpoint")]\nfn test_endpoint_session')
+        default_start = text.index('#[cfg(not(feature = "test-endpoint"))]')
+        self.assertLess(feature_start, default_start)
+        self.assertIn(
+            '#[cfg(not(feature = "test-endpoint"))]\n    production_session(Box::new(OrdinaryCore::new()))',
+            text,
+        )
         # No CLI parsing and no unconditional environment read in this file.
         self.assertNotIn("std::env::args", text)
         self.assertLess(

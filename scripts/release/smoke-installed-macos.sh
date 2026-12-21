@@ -40,11 +40,13 @@ HDIUTIL=${HDIUTIL:-/usr/bin/hdiutil}
 DITTO=${DITTO:-/usr/bin/ditto}
 SCREENCAPTURE=${SCREENCAPTURE:-/usr/sbin/screencapture}
 SIPS=${SIPS:-/usr/bin/sips}
+STRINGS=${STRINGS:-/usr/bin/strings}
 XCRUN=${XCRUN:-xcrun}
 WINDOW_LOOKUP=${WINDOW_LOOKUP:-}
 FOREGROUND_LOOKUP=${FOREGROUND_LOOKUP:-}
 PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
+TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
@@ -72,10 +74,16 @@ Modes:
             verify outbound IPv4 and IPv6 loopback connect denials.
   test-endpoint
             Launch an installed alloto-desktop/test-endpoint build with
-            ALLOTO_TEST_ENDPOINT_PORT set to PORT. The same deny-all network
-            profile proves the seam makes no production or loopback request on
-            its own. PORT is a bare decimal; 0 is the explicit malformed case
-            that must fail closed to Disabled.
+            ALLOTO_TEST_ENDPOINT_PORT set to PORT. A valid port on this hosted
+            runner selects the literal loopback route with the ordinary platform
+            providers; 0 is the explicit malformed case that must fail closed to
+            Disabled with in-memory providers. The same deny-all network profile
+            proves the seam makes no request on its own.
+
+Only the DMG variant a mode launches is accepted (the regular
+Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
+the installed executable that will launch must contain ALLOTO_TEST_ENDPOINT_PORT
+for test-endpoint and must not contain it for probe or ordinary.
 
 The test-only interaction/rendered-model/OCR trial remains pending. The strict
 IPv4-only loopback boundary has not been demonstrated and is not relaxed.
@@ -195,6 +203,54 @@ find_dmg() {
   [ "$count" -eq 1 ] ||
     { echo "FAIL: expected exactly one packaged DMG under $out, found $count" >&2; return 1; }
   printf '%s\n' "$dmg"
+}
+
+# The DMG name states which build it contains. Accept only the variant the mode
+# launches, so the regular and test-endpoint packages cannot be mixed up.
+require_dmg_variant() {
+  local mode=$1 dmg=$2 name expected
+  name=$(basename "$dmg")
+  if [ "$mode" = "test-endpoint" ]; then
+    expected="test-endpoint"
+    case "$name" in
+      Alloto_*_aarch64-test-endpoint.dmg) return 0 ;;
+    esac
+  else
+    expected="regular"
+    case "$name" in
+      Alloto_*_aarch64.dmg) return 0 ;;
+    esac
+  fi
+  echo "FAIL: --mode $mode requires the $expected aarch64 DMG variant, got: $name" >&2
+  return 1
+}
+
+# Listing first avoids `strings | grep -q`: grep exiting on the first match can
+# leave strings with SIGPIPE, which under pipefail turns a present marker into a
+# passing check.
+list_binary_strings() {
+  local path=$1 listing=$2
+  require_regular_file "$path" "installed executable" || return 1
+  "$STRINGS" "$path" >"$listing" ||
+    { echo "FAIL: could not list strings for $path" >&2; return 1; }
+}
+
+require_test_endpoint_marker() {
+  local path=$1 listing=$2
+  list_binary_strings "$path" "$listing" || return 1
+  grep -qF "$TEST_ENDPOINT_MARKER" "$listing" ||
+    { echo "FAIL: the installed executable lacks $TEST_ENDPOINT_MARKER: $path" >&2; return 1; }
+  echo "ok    installed test-endpoint build contains the explicit seam variable"
+}
+
+require_no_test_endpoint_marker() {
+  local path=$1 listing=$2
+  list_binary_strings "$path" "$listing" || return 1
+  if grep -qF "$TEST_ENDPOINT_MARKER" "$listing"; then
+    echo "FAIL: the installed executable unexpectedly contains $TEST_ENDPOINT_MARKER: $path" >&2
+    return 1
+  fi
+  echo "ok    installed regular build has no $TEST_ENDPOINT_MARKER"
 }
 
 lookup_window() {
@@ -475,7 +531,11 @@ run_ordinary_window() {
       echo ""
       if [ "$variant" = "test-endpoint" ]; then
         echo "Variant: installed alloto-desktop/test-endpoint package, zero arguments, ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port, no synthetic input."
-        echo "The seam selected a literal 127.0.0.1 loopback route (or Disabled for a malformed port) and bound no platform preferences or credential store. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
+        if [ "$endpoint_port" = "0" ]; then
+          echo "The zero port is rejected as malformed, so the route stays Disabled with in-memory providers. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
+        else
+          echo "A valid port on this hosted runner selects the literal 127.0.0.1 loopback route with the ordinary platform providers. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
+        fi
       else
         echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
       fi
@@ -648,6 +708,7 @@ main() {
   require_regular_file "$packaged_exe" "packaged app executable"
   [ -x "$packaged_exe" ] || fail "packaged app executable is not executable: $packaged_exe"
   dmg=$(find_dmg "$out")
+  require_dmg_variant "$mode" "$dmg" || fail "packaged DMG is not the variant this mode launches"
 
   local packaged_digest dmg_digest dmg_bytes
   packaged_digest=$(digest_file "$packaged_exe")
@@ -706,6 +767,15 @@ main() {
     fail "installed executable must contain only the native arm64 slice, got '$architectures'"
   bash "$repo_root/scripts/check-macos-minimum.sh" "$installed_path" ||
     fail "installed executable did not pass the D0 macOS 12.0.0 minimum check"
+
+  local marker_listing="$root/$TEST_ENDPOINT_MARKER.txt"
+  if [ "$mode" = "test-endpoint" ]; then
+    require_test_endpoint_marker "$installed_path" "$marker_listing" ||
+      fail "the installed test-endpoint build lacks $TEST_ENDPOINT_MARKER"
+  else
+    require_no_test_endpoint_marker "$installed_path" "$marker_listing" ||
+      fail "the installed regular build unexpectedly contains $TEST_ENDPOINT_MARKER"
+  fi
 
   if [ "$mode" = "ordinary" ] || [ "$mode" = "test-endpoint" ]; then
     local window_variant=regular

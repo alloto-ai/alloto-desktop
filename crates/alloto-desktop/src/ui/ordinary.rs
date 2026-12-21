@@ -18,9 +18,11 @@
 //!
 //! An installed build compiled with the explicit `test-endpoint` feature can
 //! point the same Key Test at the existing `Endpoint::test_loopback` through
-//! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port,
-//! reads no other environment or command-line value, binds no platform
-//! preferences or credential store, and fails closed to Disabled.
+//! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port on
+//! a GitHub-hosted macOS ARM64 runner, reads no other environment or
+//! command-line value, and uses the same platform preferences and credential
+//! providers as the ordinary window. Any other input, including an absent value
+//! or missing hosted markers, fails closed to Disabled instead of Production.
 //!
 //! The setup handoff is prepared but still closed: a direct
 //! `configure`, `configure_validated`, or `undo` call returns the known
@@ -692,55 +694,100 @@ fn test_endpoint_core(port: Option<u16>) -> OrdinaryCore {
     }
 }
 
-/// The installed acceptance session.
-///
-/// It never probes the host inventory and never binds the platform preferences
-/// or credential store: those are production I/O. The Key screen still works
-/// through the explicit Test action because the session-only credential entry
-/// keeps the draft in memory, and a successful Test uses the same
-/// [`ModelValidator`] route as the ordinary window.
+/// The two outcomes of the compiled acceptance start. Production is not a
+/// variant, so the zero-argument launch of a test-endpoint build cannot reach
+/// it, even when the environment value is absent.
 #[cfg(any(test, feature = "test-endpoint"))]
-fn test_endpoint_session(port: Option<u16>) -> UiSession {
-    UiSession::new(Box::new(test_endpoint_core(port)), detect_system_language()).with_key_entry(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestEndpointLaunch {
+    /// Hosted acceptance markers plus a valid port: the literal loopback route
+    /// with the ordinary platform providers.
+    Hosted(u16),
+    /// Everything else, including an absent, malformed, or zero port, and any
+    /// launch without the hosted runner markers: the Disabled route with
+    /// in-memory providers only.
+    Closed,
+}
+
+/// Read the individual hosted markers. All four must match exactly, so a local
+/// shell, a self-hosted runner, or another architecture cannot bind the
+/// platform providers.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+    value("GITHUB_ACTIONS").as_deref() == Some("true")
+        && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
+        && value("RUNNER_OS").as_deref() == Some("macOS")
+        && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+}
+
+#[cfg(feature = "test-endpoint")]
+fn hosted_acceptance() -> bool {
+    hosted_acceptance_from(|name| std::env::var(name).ok())
+}
+
+/// Only a valid port on the hosted acceptance runner selects the loopback
+/// route. Every other input is [`TestEndpointLaunch::Closed`].
+#[cfg(any(test, feature = "test-endpoint"))]
+fn test_endpoint_launch(value: Option<&std::ffi::OsStr>, hosted: bool) -> TestEndpointLaunch {
+    match (hosted, parse_test_endpoint_port(value)) {
+        (true, Some(port)) => TestEndpointLaunch::Hosted(port),
+        _ => TestEndpointLaunch::Closed,
+    }
+}
+
+/// A fail-closed acceptance session. It never probes the host inventory and
+/// never binds the platform preferences or credential store: the Key screen
+/// keeps the draft in memory and no model request exists.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn closed_test_session() -> UiSession {
+    UiSession::new(Box::new(test_endpoint_core(None)), detect_system_language()).with_key_entry(
         Arc::new(super::credentials::SyntheticCredentials::session_only()),
     )
 }
 
-/// Translate one present-or-absent environment value into an optional test
-/// session. `None` means "no test endpoint requested"; a present but malformed
-/// value still returns a Disabled session rather than falling through to
-/// production.
-#[cfg(any(test, feature = "test-endpoint"))]
-fn test_endpoint_session_from_value(value: Option<&std::ffi::OsStr>) -> Option<UiSession> {
-    let value = value?;
-    Some(test_endpoint_session(parse_test_endpoint_port(Some(value))))
+/// The compiled acceptance start. A valid port on the hosted acceptance runner
+/// gets the literal loopback route and the same platform preferences and
+/// credential store as the ordinary window; anything else is fail-closed.
+#[cfg(feature = "test-endpoint")]
+fn test_endpoint_session() -> UiSession {
+    match test_endpoint_launch(
+        std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
+        hosted_acceptance(),
+    ) {
+        TestEndpointLaunch::Hosted(port) => {
+            production_session(Box::new(test_endpoint_core(Some(port))))
+        }
+        TestEndpointLaunch::Closed => closed_test_session(),
+    }
+}
+
+/// The ordinary window wiring: the platform preferences store and credential
+/// store. The production launch and the hosted acceptance launch both use it,
+/// so the acceptance window is the same UI.
+fn production_session(core: Box<dyn CoreApi>) -> UiSession {
+    attach_platform_preferences(
+        UiSession::new(core, detect_system_language())
+            .with_key_entry(super::credentials::platform_credentials()),
+    )
 }
 
 /// Build the session the ordinary window starts on.
 ///
-/// This zero-argument production start is the only caller that binds the
-/// platform preferences store: on macOS it resolves the effective account's
+/// This zero-argument start is the only caller that binds the platform
+/// preferences store: on macOS it resolves the effective account's
 /// `Library/Application Support/Alloto/desktop/preferences`. The builders below
 /// are explicit test/acceptance entry points and never resolve that path; a
 /// caller that needs persisted values injects its own temporary store with
 /// [`UiSession::with_preferences`].
 ///
-/// An installed build compiled with the explicit `test-endpoint` feature may
-/// instead select the existing `alloto-core` literal loopback endpoint with
-/// `ALLOTO_TEST_ENDPOINT_PORT`. That branch does not bind preferences or the
-/// platform credential store, and a malformed value fails closed to Disabled.
-/// A default release build compiles no environment read at all.
+/// An installed build compiled with the explicit `test-endpoint` feature instead
+/// reads only `ALLOTO_TEST_ENDPOINT_PORT` and the four hosted runner markers. A
+/// default release build compiles no environment read at all.
 pub fn ordinary_session() -> UiSession {
     #[cfg(feature = "test-endpoint")]
-    if let Some(session) =
-        test_endpoint_session_from_value(std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref())
-    {
-        return session;
-    }
-    attach_platform_preferences(
-        UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
-            .with_key_entry(super::credentials::platform_credentials()),
-    )
+    return test_endpoint_session();
+    #[cfg(not(feature = "test-endpoint"))]
+    production_session(Box::new(OrdinaryCore::new()))
 }
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests. It
@@ -762,8 +809,9 @@ pub fn ordinary_session_with_detection(detection: Detection, language: Language)
         .with_key_entry(super::credentials::platform_credentials())
 }
 
-/// The single production wiring point for the durable preferences provider.
-/// The test/acceptance builders deliberately do not call it.
+/// The single wiring point for the durable preferences provider, used by the
+/// ordinary launch and by the hosted acceptance launch. The other test builders
+/// deliberately do not call it.
 fn attach_platform_preferences(session: UiSession) -> UiSession {
     match super::preferences::platform_preferences() {
         Some(api) => session.with_preferences(api),
@@ -1504,22 +1552,97 @@ mod tests {
     }
 
     #[test]
-    fn test_endpoint_session_binds_no_platform_preferences_or_store() {
-        use crate::ui::credentials::CredentialAvailability;
-
-        assert!(test_endpoint_session_from_value(None).is_none());
-        for value in ["0", "abc", "47831"] {
-            let session = test_endpoint_session_from_value(Some(OsStr::new(value)))
-                .expect("a present value selects a test session");
+    fn the_compiled_seam_never_selects_production() {
+        // Only a valid port on a hosted runner reaches the literal loopback
+        // route; every other input, including an absent value, stays Disabled.
+        for (value, hosted) in [
+            (None, true),
+            (None, false),
+            (Some("0"), true),
+            (Some("00"), true),
+            (Some("abc"), true),
+            (Some(" 47831"), true),
+            (Some("65536"), true),
+            (Some("47831"), false),
+        ] {
             assert_eq!(
-                session.key_entry_availability(),
-                Some(CredentialAvailability::SessionOnly),
-                "{value:?} must not bind the platform credential store"
-            );
-            assert!(
-                !session.remember_key_available(),
-                "{value:?} must not load the platform preferences"
+                test_endpoint_launch(value.map(OsStr::new), hosted),
+                TestEndpointLaunch::Closed,
+                "{value:?} hosted={hosted} must fail closed"
             );
         }
+        assert_eq!(
+            test_endpoint_launch(Some(OsStr::new("47831")), true),
+            TestEndpointLaunch::Hosted(47831)
+        );
+    }
+
+    #[test]
+    fn hosted_markers_must_all_be_present_exactly() {
+        let complete = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "ARM64"),
+        ];
+        let lookup = |values: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = values
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            move |name: &str| {
+                owned
+                    .iter()
+                    .find(|(candidate, _)| candidate == name)
+                    .map(|(_, value)| value.clone())
+            }
+        };
+        assert!(hosted_acceptance_from(lookup(&complete)));
+        for index in 0..complete.len() {
+            let mut missing = complete.to_vec();
+            missing.remove(index);
+            assert!(
+                !hosted_acceptance_from(lookup(&missing)),
+                "a missing {} must not be accepted",
+                complete[index].0
+            );
+        }
+        for wrong in [
+            ("GITHUB_ACTIONS", "false"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "macos"),
+            ("RUNNER_ARCH", "X64"),
+        ] {
+            let mut values = complete.to_vec();
+            for entry in &mut values {
+                if entry.0 == wrong.0 {
+                    entry.1 = wrong.1;
+                }
+            }
+            assert!(
+                !hosted_acceptance_from(lookup(&values)),
+                "{wrong:?} must not be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_session_binds_no_platform_preferences_or_store() {
+        use crate::ui::credentials::CredentialAvailability;
+
+        let session = closed_test_session();
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::SessionOnly),
+            "the closed test build must not bind the platform credential store"
+        );
+        assert!(
+            !session.preferences_available(),
+            "the closed test build must not bind the platform preferences"
+        );
+        assert!(
+            !session.remember_key_available(),
+            "the closed test build must not claim a saved key choice"
+        );
     }
 }

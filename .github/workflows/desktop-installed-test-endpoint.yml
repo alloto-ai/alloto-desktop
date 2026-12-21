@@ -1,18 +1,19 @@
 # Manual, non-release acceptance for the installed ordinary test-endpoint seam.
 #
-# This workflow proves only the narrow seam that lets an installed ordinary
-# build send the explicit Test Key action to the existing alloto-core
-# `Endpoint::test_loopback`. It builds the package with the explicit
-# `alloto-desktop/test-endpoint` feature and the port-only
-# `ALLOTO_TEST_ENDPOINT_PORT` environment binding.
-#
-# Evidence:
+# This workflow is the invalid-port/no-network launch smoke only. It builds the
+# package with the explicit `alloto-desktop/test-endpoint` feature and launches
+# the installed app with the malformed port `ALLOTO_TEST_ENDPOINT_PORT=0` under
+# a deny-all network profile. It proves only:
 #   * the default release binary does not contain the endpoint variable,
 #   * the test-endpoint package does,
 #   * the installed test-endpoint app launches with a malformed port (0) under
-#     a deny-all network profile, fails closed without production I/O, and
-#     still paints its owned window twice,
-#   * the existing Test Key loopback test runs against the literal endpoint.
+#     a deny-all network profile, fails closed to Disabled without production or
+#     loopback I/O, and still paints its owned window twice.
+#
+# The literal-loopback Test Key path is exercised by the existing Rust UI test,
+# not by this workflow. A valid-port hosted pair launch, a GUI action, and any
+# Save/reopen evidence belong to a separate workflow owned by another worker.
+# No GUI action, no Test click, and no Save/reopen step is attempted here.
 #
 # It never uses a real credential or the production endpoint, never uploads,
 # never signs, notarizes, releases, or publishes, and never uses a paid runner.
@@ -144,8 +145,9 @@ jobs:
         run: |
           set -euo pipefail
           cargo build --locked --release -p alloto-desktop --bin alloto-desktop
-          if /usr/bin/strings "$CARGO_TARGET_DIR/release/alloto-desktop" |
-              grep -qF 'ALLOTO_TEST_ENDPOINT_PORT'; then
+          listing="$RUNNER_TEMP/default-release-strings.txt"
+          /usr/bin/strings "$CARGO_TARGET_DIR/release/alloto-desktop" >"$listing"
+          if grep -qF 'ALLOTO_TEST_ENDPOINT_PORT' "$listing"; then
             echo "FAIL: the default release binary contains the test endpoint variable" >&2
             exit 1
           fi
@@ -177,7 +179,9 @@ jobs:
             { echo "FAIL: expected exactly one packaged app" >&2; exit 1; }
           exe="$app/Contents/MacOS/alloto-desktop"
           [ -x "$exe" ] || { echo "FAIL: packaged executable is missing" >&2; exit 1; }
-          /usr/bin/strings "$exe" | grep -qF 'ALLOTO_TEST_ENDPOINT_PORT' ||
+          listing="$RUNNER_TEMP/test-endpoint-package-strings.txt"
+          /usr/bin/strings "$exe" >"$listing"
+          grep -qF 'ALLOTO_TEST_ENDPOINT_PORT' "$listing" ||
             { echo "FAIL: the test-endpoint package lacks the seam variable" >&2; exit 1; }
           echo "ok    packaged test-endpoint app contains ALLOTO_TEST_ENDPOINT_PORT"
 
@@ -203,8 +207,9 @@ jobs:
           SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
         run: |
           {
-            echo "### Installed test-endpoint seam: capability record"
+            echo "### Installed test-endpoint invalid-port launch smoke: capability record"
             echo ""
+            echo "- Scope: invalid-port/no-network installed launch smoke only (\`--mode test-endpoint --test-endpoint-port 0\`). This workflow performs no GUI action, no Test click, and no Save/reopen step."
             if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
               echo "- Not attempted: the exact main-dispatch SHA guard or the reviewed-HEAD verification did not pass. No installed launch or success is claimed."
             elif [ "$SMOKE_OUTCOME" = "success" ]; then
@@ -213,6 +218,7 @@ jobs:
               echo "- Not proven: the guard and HEAD verification passed, but the installed test-endpoint smoke did not pass or did not run. No installed launch or success is claimed."
             fi
             echo "- The Test Key against the literal loopback endpoint is exercised by the existing Rust UI test, not by synthetic input into the installed window."
+            echo "- No valid-port hosted pair launch, GUI action, Test click, or Save/reopen evidence is attempted or claimed here; that workflow is owned separately."
             echo "- No synthetic GPUI input, rendered-model observation, OCR, native keyboard/mouse, accessibility, production endpoint, real credential, updater, signing, notarization, upload, release, or publication is claimed."
             echo "- Windows is not attempted in this workflow."
             echo "- This workflow is manual and is not referenced by ci.yml; it does not change the required merge gate."
