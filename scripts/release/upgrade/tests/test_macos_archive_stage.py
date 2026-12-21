@@ -21,6 +21,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -88,7 +89,7 @@ sys.addaudithook(_record)
 
 
 def make_workspace(case: unittest.TestCase) -> Path:
-    workspace = Path(tempfile.mkdtemp(prefix="alloto-archive-stage-test-"))
+    workspace = Path(tempfile.mkdtemp(prefix="alloto-archive-stage-test-")).resolve()
     case.addCleanup(shutil.rmtree, workspace, True)
     return workspace
 
@@ -150,9 +151,7 @@ def build_archive(case: unittest.TestCase, entries: list[tuple], *,
                   format: int = tarfile.USTAR_FORMAT) -> Path:
     workspace = make_workspace(case)
     path = workspace / name
-    with tarfile.open(path, "w:gz", format=format) as archive:
-        for info, data in entries:
-            archive.addfile(info, io.BytesIO(data) if data is not None else None)
+    path.write_bytes(gzip.compress(tar_bytes(entries, format=format)))
     if pad:
         pad_like_bsd_tar(path)
     return path
@@ -212,6 +211,7 @@ class ValidArchiveTests(unittest.TestCase):
         expected_executable = hashlib.sha256(executable_bytes()).hexdigest()
         evidence = stage(archive, executable_sha256=expected_executable)
         self.assertEqual(evidence["status"], "ready")
+        self.assertEqual(evidence["source"]["path"], str(archive))
         self.assertEqual(evidence["supported_shape"]["top_level"], "Alloto.app")
         self.assertEqual(evidence["supported_shape"]["file_count"], 2)
         self.assertEqual(evidence["supported_shape"]["directory_count"], 3)
@@ -275,6 +275,31 @@ class ValidArchiveTests(unittest.TestCase):
 
 
 class InputVerificationTests(unittest.TestCase):
+    def test_archive_argument_is_passed_on_without_resolving_it(self):
+        archive = valid_archive(self)
+        with mock.patch.object(Path, "resolve", side_effect=AssertionError(
+            "input validation must not resolve the source"
+        )):
+            self.assertEqual(MODULE.validate_archive(str(archive)), archive)
+
+    def test_symlinked_parent_is_refused_before_opening_the_file(self):
+        workspace = make_workspace(self)
+        target = workspace / "empty"
+        target.mkdir()
+        alias = workspace / "alias"
+        alias.symlink_to(target, target_is_directory=True)
+        source = alias / "absent.app.tar.gz"
+        real_open = os.open
+
+        def refuse_unanchored_open(path, flags, *args, **kwargs):
+            if path == source:
+                raise AssertionError("must check parent components before opening the file")
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch.object(os, "open", side_effect=refuse_unanchored_open):
+            with self.assertRaisesRegex(MODULE.ArchiveStageError, "symlinks"):
+                MODULE._open_regular(source)
+
     def test_wrong_digest_size_and_bounds_are_rejected_after_the_safe_open(self):
         archive = valid_archive(self)
         digest, size = archive_identity(archive)
@@ -296,8 +321,9 @@ class InputVerificationTests(unittest.TestCase):
         directory = workspace / "directory.app.tar.gz"
         directory.mkdir()
         missing = workspace / "missing.app.tar.gz"
+        digest, size = archive_identity(archive)
         with self.assertRaisesRegex(MODULE.ArchiveStageError, "symlink"):
-            MODULE.validate_archive(str(link))
+            MODULE.stage_archive(str(link), digest, size, "0.1.0")
         scratch = MODULE._prepare_scratch()
         self.addCleanup(MODULE._remove_scratch_quietly, scratch)
         destination = scratch / "snapshot.app.tar.gz"
@@ -499,7 +525,35 @@ class StreamIntegrityTests(unittest.TestCase):
                 self.assert_stream_rejected(candidate, "supported")
         trailing = workspace / "trailing-garbage.app.tar.gz"
         trailing.write_bytes(raw + b"trailing garbage")
+        pad_like_bsd_tar(trailing)
         self.assert_stream_rejected(trailing, "supported")
+
+    def test_optional_gzip_header_crc_is_outside_the_supported_profile(self):
+        archive = archive_from_decompressed(self, tar_bytes(app_entries()))
+        raw = archive.read_bytes()
+        # A valid optional header is still outside the producer's flagless profile.
+        header = raw[:3] + b"\x02" + raw[4:10]
+        checksum = (zlib.crc32(header) & 0xFFFF).to_bytes(2, "little")
+        archive.write_bytes(header + checksum + raw[10:])
+        self.assert_stream_rejected(archive, "gzip header")
+
+    def test_additional_gzip_member_is_outside_the_supported_profile(self):
+        archive = archive_from_decompressed(self, tar_bytes(app_entries()))
+        with archive.open("ab") as stream:
+            stream.write(gzip.compress(b""))
+        self.assert_stream_rejected(archive, "gzip.*padding")
+
+    def test_gzip_padding_must_end_at_the_producer_record_boundary(self):
+        archive = archive_from_decompressed(self, tar_bytes(app_entries()))
+        with archive.open("ab") as stream:
+            stream.write(b"\0")
+        self.assert_stream_rejected(archive, "gzip.*padding")
+
+    def test_gzip_padding_cannot_include_an_extra_record(self):
+        archive = valid_archive(self)
+        with archive.open("ab") as stream:
+            stream.write(bytes(10240))
+        self.assert_stream_rejected(archive, "gzip.*padding")
 
     def test_nonzero_bytes_after_the_tar_terminator_are_rejected(self):
         data = tar_bytes(app_entries()) + b"trailing garbage"
@@ -538,6 +592,24 @@ class StreamIntegrityTests(unittest.TestCase):
         entries.append((tarinfo(long_name, size=1), b"x"))
         archive = build_archive(self, entries, format=tarfile.GNU_FORMAT)
         self.assert_stream_rejected(archive, "extended metadata")
+
+    def test_gnu_sparse_header_is_rejected_before_tar_parser(self):
+        header = tarinfo("Alloto.app/sparse", kind=tarfile.GNUTYPE_SPARSE)
+        archive = archive_from_decompressed(
+            self, tar_bytes([(header, None)], format=tarfile.GNU_FORMAT)
+        )
+        with mock.patch.object(tarfile.TarInfo, "frombuf", side_effect=AssertionError(
+            "unsupported sparse header reached the tar parser"
+        )):
+            self.assert_stream_rejected(archive, "sparse member")
+
+    def test_directory_with_a_body_is_rejected_before_tar_iteration(self):
+        header = tarinfo("Alloto.app", kind=tarfile.DIRTYPE, size=1)
+        archive = archive_from_decompressed(self, tar_bytes([(header, b"x")]))
+        with mock.patch.object(tarfile, "open", side_effect=AssertionError(
+            "tar iteration must not start with a different block layout"
+        )):
+            self.assert_stream_rejected(archive, "directory.*size")
 
 
 class ExpectedAppTests(unittest.TestCase):

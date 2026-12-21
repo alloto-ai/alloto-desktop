@@ -17,13 +17,14 @@ self-contained app bundle cannot contain.
 
 The tool is deliberately narrow and inactive:
 
-* the input archive is opened exactly once, without following symlinks and
-  without blocking on a FIFO, and must prove to be a regular file after that
-  open; size and SHA-256 are proven on the bounded copy into a fresh private
-  scratch directory, never by a separate hash of the path;
+* the original absolute input path is opened component by component without
+  following symlinks; the archive is opened once without blocking on a FIFO,
+  and must prove to be a regular file after that open. Size and SHA-256 are
+  proven on the bounded copy into a fresh private scratch directory;
 * the whole decompressed stream, including tar headers, terminator, and
-  permitted zero padding, is bounded before any tar parsing; the gzip CRC,
-  length, and end-of-stream marker must all verify;
+  permitted zero padding, is bounded before any tar parsing; only one gzip
+  member with no optional header fields is accepted, with verified CRC,
+  length, end-of-stream marker, and optional BSD tar record padding;
 * the tar stream must have contiguous headers and a canonical terminator of at
   least two zero blocks followed only by bounded zero padding; pax and GNU
   extended metadata are rejected so a valid member prefix cannot hide or skip
@@ -58,7 +59,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import gzip
 import hashlib
 import json
 import os
@@ -90,6 +90,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 PREFIX = "alloto-archive-stage-"
 COPY_CHUNK = 1024 * 1024
+GZIP_RECORD_BYTES = 10240  # BSD tar's compressed output blocking factor.
 
 # The updater trial transport's configured in-memory ceiling, mirrored here for
 # the same reason the packaging checker keeps its own copy: observed bytes are
@@ -109,6 +110,7 @@ MAX_PLIST_BYTES = 1024 * 1024
 # with two 512-byte zero blocks and may then pad the uncompressed stream to a
 # 20-block record, so only that much zero padding is accepted.
 TAR_BLOCK_BYTES = 512
+TAR_TYPE_OFFSET = 156
 TAR_TERMINATOR_BYTES = 2 * TAR_BLOCK_BYTES
 MAX_TAR_PADDING_BYTES = TAR_TERMINATOR_BYTES + 20 * TAR_BLOCK_BYTES
 TAR_ZERO_BLOCK = bytes(TAR_BLOCK_BYTES)
@@ -213,27 +215,28 @@ def _remove_scratch_quietly(scratch: Path) -> None:
 
 
 def validate_archive(value: str) -> Path:
-    """Reject an unusable archive argument before the single safe open.
-
-    The authoritative regular-file, size, and digest checks happen on the
-    descriptor opened for the bounded snapshot copy; no hash is taken here.
-    """
+    """Check path syntax without looking up or rewriting the source."""
     raw = Path(value)
     if not raw.is_absolute():
         fail(f"--archive must be absolute: {value!r}")
-    if raw.is_symlink():
-        fail(f"--archive must not be a symlink: {raw}")
-    try:
-        return raw.resolve()
-    except OSError as exc:
-        fail(f"could not resolve --archive {raw}: {exc}")
+    if raw.anchor != "/" or not raw.name or value != str(raw) or ".." in raw.parts:
+        fail(f"--archive must be a normalized absolute file path: {value!r}")
+    return raw
 
 
 def _open_regular(source: Path) -> tuple[int, os.stat_result]:
-    """Open exactly once without following symlinks or blocking on a FIFO."""
+    """Open the original source relative to non-following directory descriptors."""
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        descriptor = os.open(source, flags)
+        parent_fd = os.open(source.anchor, flags | os.O_DIRECTORY)
+        try:
+            for part in source.parts[1:-1]:
+                child_fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=parent_fd)
+                os.close(parent_fd)
+                parent_fd = child_fd
+            descriptor = os.open(source.name, flags, dir_fd=parent_fd)
+        finally:
+            os.close(parent_fd)
     except OSError as exc:
         fail(f"could not open the archive without following symlinks: {exc}")
     try:
@@ -251,7 +254,7 @@ def _copy_verified(source: Path, destination: Path, expected_size: int,
                    expected_sha256: str) -> dict:
     """Copy the archive into scratch and prove the copied bytes exactly.
 
-    One ``O_NOFOLLOW|O_NONBLOCK`` open is the only access to the source path.
+    The source file is opened once with ``O_NOFOLLOW|O_NONBLOCK``.
     The regular-file check, the size, and the SHA-256 are proven on that
     descriptor and on the bounded copy; there is no earlier whole-file hash.
     """
@@ -379,9 +382,8 @@ def _decompress(snapshot: Path, expanded: Path) -> int:
     """Decompress the verified snapshot into scratch, bounded end to end.
 
     The bound counts every decompressed byte, so tar headers, terminator, and
-    padding cannot buy extra room. Reading to EOF makes gzip verify each
-    member's CRC and length and reject a truncated stream, so a valid tar
-    prefix cannot pass on its own.
+    padding cannot buy extra room. Verify one flagless gzip member through its
+    checksum and length trailer, followed only by optional BSD tar padding.
     """
     _contained(expanded.parent, expanded, "expanded archive")
     try:
@@ -403,13 +405,27 @@ def _decompress(snapshot: Path, expanded: Path) -> int:
         with os.fdopen(source_fd, "rb", closefd=False) as source, \
                 os.fdopen(target_fd, "wb") as target:
             target_fd = -1
-            with gzip.GzipFile(fileobj=source, mode="rb") as stream:
-                while chunk := stream.read(COPY_CHUNK):
-                    total += len(chunk)
-                    if total > MAX_EXPANDED_BYTES:
-                        fail(f"the archive expands beyond the "
-                             f"{MAX_EXPANDED_BYTES}-byte bound")
-                    target.write(chunk)
+            pending = source.read(10)
+            if len(pending) != 10 or pending[:4] != b"\x1f\x8b\x08\x00":
+                fail("the archive is not a supported gzip header: expected no optional fields")
+            gzip_stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while not gzip_stream.eof:
+                pending = pending or source.read(COPY_CHUNK)
+                if not pending:
+                    fail("the archive is not a supported gzip stream: truncated member")
+                chunk = gzip_stream.decompress(
+                    pending, min(COPY_CHUNK, MAX_EXPANDED_BYTES - total + 1)
+                )
+                total += len(chunk)
+                if total > MAX_EXPANDED_BYTES:
+                    fail(f"the archive expands beyond the {MAX_EXPANDED_BYTES}-byte bound")
+                target.write(chunk)
+                pending = gzip_stream.unconsumed_tail
+            padding = gzip_stream.unused_data + source.read(GZIP_RECORD_BYTES)
+            if padding and (len(padding) >= GZIP_RECORD_BYTES
+                            or info.st_size % GZIP_RECORD_BYTES
+                            or padding.strip(b"\0")):
+                fail("the archive is not a supported gzip stream: invalid record padding")
             target.flush()
             os.fsync(target.fileno())
     finally:
@@ -425,10 +441,9 @@ def _scan_tar_blocks(expanded: Path, size: int) -> int:
     """Prove the canonical USTAR block layout before any tar parsing.
 
     Every header must start exactly where the previous member's data ends, so
-    no hidden metadata block can sit between members. pax and GNU extended
-    headers are rejected outright because the trusted packaging command emits
-    only USTAR headers for this bundle. The member list must end with at least
-    two zero blocks followed only by bounded zero padding.
+    no hidden metadata block can sit between members. Reject pax/GNU extended
+    and sparse headers before giving a block to tarfile. The member list must
+    end with at least two zero blocks followed only by bounded zero padding.
     """
     _contained(expanded.parent, expanded, "expanded archive")
     try:
@@ -449,6 +464,13 @@ def _scan_tar_blocks(expanded: Path, size: int) -> int:
                 fail("the archive is truncated before the tar terminator")
             if block == TAR_ZERO_BLOCK:
                 break
+            kind = block[TAR_TYPE_OFFSET:TAR_TYPE_OFFSET + 1]
+            if kind == tarfile.GNUTYPE_SPARSE:
+                fail("the archive contains a sparse member")
+            if kind in TAR_METADATA_TYPES:
+                fail(f"the archive contains unsupported extended metadata: {kind!r}")
+            if kind not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE):
+                fail(f"the archive has an unsupported member type: {kind!r}")
             try:
                 header = tarfile.TarInfo.frombuf(
                     block, "utf-8", "surrogateescape"
@@ -458,11 +480,11 @@ def _scan_tar_blocks(expanded: Path, size: int) -> int:
             members += 1
             if members > MAX_MEMBERS:
                 fail(f"the archive has more than {MAX_MEMBERS} members")
-            if header.type in TAR_METADATA_TYPES:
-                fail(f"the archive contains unsupported extended metadata: "
-                     f"{header.type!r}")
             if header.size < 0:
                 fail(f"the archive member has a negative size: {header.name!r}")
+            # tarfile ignores a directory's size when moving to the next header.
+            if header.isdir() and header.size != 0:
+                fail(f"the archive directory must have zero size: {header.name!r}")
             if header.isfile() and header.size > MAX_FILE_BYTES:
                 fail(f"archive file size is out of bounds: {header.name!r}")
             offset += TAR_BLOCK_BYTES + (
@@ -568,8 +590,7 @@ def _extract(snapshot: Path, extracted: Path) -> dict:
             fail("the archive member layout does not match its tar terminator")
     except (ArchiveStageError,):
         raise
-    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError, ValueError,
-            zlib.error) as exc:
+    except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error) as exc:
         fail(f"the archive is not a supported .app.tar.gz stream: {exc}")
 
     if files == 0:
