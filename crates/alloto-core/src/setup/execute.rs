@@ -381,6 +381,8 @@ fn execute_plan_locked(
     lock.add_paths(lock_paths)?;
 
     let mutation_id = new_mutation_id();
+    let rollback_dir = store.prepare_rollback_dir(&context.key(), &mutation_id)?;
+    let displacement_parents = fsops::capture_parent_chain(&rollback_dir)?;
     let mut files = Vec::new();
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(plan.writes.len());
     let opaque_sources: HashSet<PathBuf> = plan.opaque_moves.iter().cloned().collect();
@@ -433,7 +435,7 @@ fn execute_plan_locked(
                 rollback_existed = true;
                 rollback_backup = Some(
                     store
-                        .opaque_rollback_path(&write.path, &mutation_id, index)
+                        .displacement_path(&context.key(), &mutation_id, "prior", index)
                         .display()
                         .to_string(),
                 );
@@ -504,6 +506,37 @@ fn execute_plan_locked(
                 rollback_identity = None;
             }
         }
+        let pre_mode = if write.opaque {
+            None
+        } else {
+            match (&write.source, write.expected_identity) {
+                (Some(source), Some(expected)) => {
+                    if fsops::descriptor_identity(source, &write.path)? != expected {
+                        return Err(Issue::new(
+                            ErrorCode::Conflict,
+                            "The file object changed after Alloto read it; nothing was changed.",
+                        )
+                        .at_path(write.path.display().to_string()));
+                    }
+                    Some(fsops::descriptor_mode(source, &write.path)?)
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        "The adapter's captured source descriptor and identity disagree.",
+                    )
+                    .at_path(write.path.display().to_string()));
+                }
+            }
+        };
+        let baseline_mode = if write.opaque {
+            None
+        } else {
+            existing_file
+                .and_then(|file| file.baseline_mode)
+                .or(pre_mode)
+        };
         let staged_file = fsops::stage_empty(&write.path, write.private)?;
         let parents = staged_file.parent_chain().to_vec();
         let credential = write.opaque;
@@ -562,11 +595,12 @@ fn execute_plan_locked(
             parents,
             backup_identity: baseline_identity,
             rollback_backup_identity,
-            mode: if write.opaque {
-                None
-            } else {
-                file_mode(&write.path)
-            },
+            mode: None,
+            baseline_mode,
+            pre_mode,
+            rollback_mode: pre_mode,
+            after_mode: if write.opaque { None } else { Some(0o600) },
+            displacement_parents: displacement_parents.clone(),
             managed_format: write.format,
             managed: write.managed.clone(),
         });
@@ -595,13 +629,14 @@ fn execute_plan_locked(
                 continue;
             }
             let identity = fsops::identity(path)?;
-            let backup = store.opaque_backup_path(path, &mutation_id, index);
+            let backup = store.displacement_path(&context.key(), &mutation_id, "official", index);
             opaque.push(OpaqueRecord {
                 path: path.display().to_string(),
                 backup: backup.display().to_string(),
                 identity: identity.to_json(),
                 restored: false,
                 parents: fsops::capture_parent_chain(path)?,
+                backup_parents: displacement_parents.clone(),
             });
         }
     } else {
@@ -617,7 +652,7 @@ fn execute_plan_locked(
     }
 
     let mut record = Record {
-        schema_version: 1,
+        schema_version: 2,
         target_key: context.key(),
         client_id: context.client.as_str().to_owned(),
         scope: context.scope.as_string(),
@@ -627,6 +662,7 @@ fn execute_plan_locked(
         status: "pending".to_owned(),
         phase: "staged".to_owned(),
         created_at: now_nanos(),
+        rollback_dir: Some(rollback_dir.display().to_string()),
         files,
         opaque,
     };
@@ -724,12 +760,13 @@ fn commit_transaction(
         if existing_opaque.contains(&item.path()) {
             continue;
         }
-        fsops::retain_opaque(
+        fsops::retain_opaque_between(
             &item.path(),
+            &item.parents,
             &item.backup_path(),
+            record.opaque_backup_parents(item),
             item.identity()
                 .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?,
-            &item.parents,
         )?;
     }
     for (index, write) in plan.writes.iter().enumerate() {
@@ -740,11 +777,12 @@ fn commit_transaction(
                 let Some(rollback_path) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::retain_opaque(
+                fsops::retain_opaque_between(
                     &write.path,
-                    &rollback_path,
-                    rollback_identity,
                     &file.parents,
+                    &rollback_path,
+                    record.displacement_parents(file),
+                    rollback_identity,
                 )?;
             }
             let staged_file = staged[index]
@@ -768,17 +806,19 @@ fn commit_transaction(
             if staged_file.parent_chain() != file.parents.as_slice() {
                 return Err(Issue::code(ErrorCode::RecoveryRequired));
             }
-            fsops::write_atomic_prepared(
+            fsops::write_atomic_prepared_at(
                 &StagedWrite {
                     path: write.path.clone(),
                     bytes: write.bytes.clone(),
                     private: write.private,
                     expected: write.expected,
                     expected_identity: file.before_identity_value(),
+                    expected_mode: file.pre_mode,
                     source_file: write.source.clone(),
                 },
                 staged_file,
                 &record.displaced_path(file),
+                record.displacement_parents(file),
             )?;
         }
     }
@@ -982,12 +1022,15 @@ fn undo_record_locked(record: &Record, context: &TargetContext, store: &Store) -
     }
 }
 
-/// What undo writes for one file. `Bytes` is the exact baseline or a
-/// field-level merge of it with the user's later edits.
+/// What undo writes for one file. `Exact` is the exact baseline or bytes
+/// already restored to it and may return to the proven original mode; `Merged`
+/// is a field-level merge of the baseline with later user edits and stays at
+/// the private `0600` mode.
 #[derive(Debug, PartialEq, Eq)]
 enum Restore {
     Opaque,
-    Bytes(Vec<u8>),
+    Exact(Vec<u8>),
+    Merged(Vec<u8>),
     Absent,
 }
 
@@ -1007,11 +1050,11 @@ fn decide_restore(
 ) -> Result<Restore, Issue> {
     if Some(current) == applied || Some(current) == before {
         return Ok(match baseline {
-            Some(bytes) => Restore::Bytes(bytes.to_vec()),
+            Some(bytes) => Restore::Exact(bytes.to_vec()),
             None => Restore::Absent,
         });
     }
-    super::adapters::restore_managed(format, current_bytes, baseline, managed).map(Restore::Bytes)
+    super::adapters::restore_managed(format, current_bytes, baseline, managed).map(Restore::Merged)
 }
 
 fn undo_record_inner(
@@ -1039,11 +1082,17 @@ fn undo_record_inner(
         let Some(identity) = opaque.identity() else {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         };
-        if !fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity)? {
+        if !fsops::verify_pinned_opaque_file(
+            &opaque.backup_path(),
+            record.opaque_backup_parents(opaque),
+            identity,
+        )? {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         }
     }
     let mutation_id = new_mutation_id();
+    let rollback_dir = store.prepare_rollback_dir(&context.key(), &mutation_id)?;
+    let displacement_parents = fsops::capture_parent_chain(&rollback_dir)?;
     let mut files = Vec::new();
     let mut restores = Vec::with_capacity(record.files.len());
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
@@ -1067,7 +1116,7 @@ fn undo_record_inner(
                 rollback_existed: true,
                 rollback_backup: Some(
                     store
-                        .opaque_rollback_path(&file.path(), &mutation_id, files.len())
+                        .displacement_path(&context.key(), &mutation_id, "new", files.len())
                         .display()
                         .to_string(),
                 ),
@@ -1084,6 +1133,11 @@ fn undo_record_inner(
                 backup_identity: file.backup_identity.clone(),
                 rollback_backup_identity: None,
                 mode: file.mode,
+                baseline_mode: file.baseline_mode,
+                pre_mode: None,
+                rollback_mode: None,
+                after_mode: None,
+                displacement_parents: displacement_parents.clone(),
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
             });
@@ -1091,10 +1145,15 @@ fn undo_record_inner(
             staged.push(None);
             continue;
         }
-        let Some((current, current_object)) = fsops::read_optional_with_identity(&file.path())?
-        else {
+        let Some(captured) = fsops::read_optional_captured(&file.path())? else {
             return Ok(conflict_row(None));
         };
+        let fsops::CapturedRead {
+            file: _source,
+            bytes: current,
+            identity: current_object,
+            mode: pre_mode,
+        } = captured;
         let current_hash = fsops::hash_bytes(&current);
         if Some(current_hash) == file.after() && Some(current_object) != file.stage_identity_value()
         {
@@ -1148,7 +1207,7 @@ fn undo_record_inner(
             }
         };
         let rollback = store.write_rollback(&context.key(), &mutation_id, files.len(), &current)?;
-        let mut staged_file = if matches!(restored, Restore::Bytes(_)) {
+        let mut staged_file = if matches!(restored, Restore::Exact(_) | Restore::Merged(_)) {
             Some(fsops::stage_empty(&file.path(), file.private)?)
         } else {
             None
@@ -1163,9 +1222,24 @@ fn undo_record_inner(
         // baseline hash: a field-level merge differs from the original file,
         // and recovery must recognize the completed state.
         let after_hash = match &restored {
-            Restore::Bytes(bytes) => Some(fsops::hash_bytes(bytes).hex()),
+            Restore::Exact(bytes) | Restore::Merged(bytes) => Some(fsops::hash_bytes(bytes).hex()),
             Restore::Absent => None,
             Restore::Opaque => unreachable!("handled above"),
+        };
+        // A v1 active record lacks a descriptor-proven baseline mode. Restoring
+        // owner-only is safe; a v2 record carries the immutable original mode.
+        let baseline_mode = if file.existed {
+            file.baseline_mode.or(Some(0o600))
+        } else {
+            None
+        };
+        let after_mode = match &restored {
+            // An exact return uses the original proven mode. A later edit was
+            // never covered by that proof, so the explicit product assumption
+            // is that a merged file stays private.
+            Restore::Exact(_) => Some(baseline_mode.unwrap_or(0o600)),
+            Restore::Merged(_) => Some(0o600),
+            Restore::Absent | Restore::Opaque => None,
         };
         files.push(FileRecord {
             path: file.path.clone(),
@@ -1189,7 +1263,12 @@ fn undo_record_inner(
             parents: fsops::capture_parent_chain(&file.path())?,
             backup_identity: file.backup_identity.clone(),
             rollback_backup_identity: Some(fsops::object_identity(&rollback)?.to_json()),
-            mode: file.mode,
+            mode: None,
+            baseline_mode,
+            pre_mode: Some(pre_mode),
+            rollback_mode: Some(pre_mode),
+            after_mode,
+            displacement_parents: displacement_parents.clone(),
             managed_format: ManagedFormat::None,
             managed: Vec::new(),
         });
@@ -1197,7 +1276,7 @@ fn undo_record_inner(
         staged.push(staged_file.take());
     }
     let mut undo_record = Record {
-        schema_version: 1,
+        schema_version: 2,
         target_key: record.target_key.clone(),
         client_id: record.client_id.clone(),
         scope: record.scope.clone(),
@@ -1207,6 +1286,7 @@ fn undo_record_inner(
         status: "pending".to_owned(),
         phase: "staged".to_owned(),
         created_at: now_nanos(),
+        rollback_dir: Some(rollback_dir.display().to_string()),
         files,
         opaque: record.opaque.clone(),
     };
@@ -1215,7 +1295,7 @@ fn undo_record_inner(
     }
     let fill_result = (|| -> Result<(), Issue> {
         for (index, restore) in restores.iter().enumerate() {
-            let Restore::Bytes(bytes) = restore else {
+            let (Restore::Exact(bytes) | Restore::Merged(bytes)) = restore else {
                 continue;
             };
             let Some(staged_file) = staged[index].as_mut() else {
@@ -1271,6 +1351,14 @@ fn commit_undo_transaction(
 ) -> Result<(), Issue> {
     for (index, (file, restore)) in undo_record.files.iter().zip(restores).enumerate() {
         fsops::verify_parent_chain(&file.parents)?;
+        let restore_mode = match &restore {
+            // An exact return uses the original proven mode. A later edit was
+            // never covered by that proof, so the explicit product assumption
+            // is that a merged file stays private.
+            Restore::Exact(_) => file.baseline_mode.unwrap_or(0o600),
+            Restore::Merged(_) => 0o600,
+            Restore::Opaque | Restore::Absent => 0o600,
+        };
         match restore {
             Restore::Opaque => {
                 let Some(identity) = file.rollback_identity_value() else {
@@ -1279,39 +1367,52 @@ fn commit_undo_transaction(
                 let Some(rollback) = file.rollback_backup_path() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::retain_opaque(&file.path(), &rollback, identity, &file.parents)?;
+                fsops::retain_opaque_between(
+                    &file.path(),
+                    &file.parents,
+                    &rollback,
+                    undo_record.displacement_parents(file),
+                    identity,
+                )?;
             }
-            Restore::Bytes(bytes) => {
+            Restore::Exact(bytes) | Restore::Merged(bytes) => {
                 let Some(staged_file) = staged[index].as_ref() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
                 if staged_file.parent_chain() != file.parents.as_slice() {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 }
-                fsops::write_atomic_prepared(
+                fsops::write_atomic_prepared_at(
                     &StagedWrite {
                         path: file.path(),
                         bytes,
                         private: file.private,
                         expected: file.rollback_hash_value(),
                         expected_identity: file.before_identity_value(),
+                        expected_mode: file.pre_mode,
                         source_file: None,
                     },
                     staged_file,
                     &undo_record.displaced_path(file),
+                    undo_record.displacement_parents(file),
                 )?;
-                apply_mode(&file.path(), file.mode);
+                // Exact undo returns the original descriptor-proven mode; a
+                // merge of later user edits keeps the private mode. Both are
+                // applied through the still-open published descriptor.
+                staged_file.set_published_mode(restore_mode)?;
             }
             Restore::Absent => {
                 let Some(expected) = file.rollback_hash_value() else {
                     return Err(Issue::code(ErrorCode::RecoveryRequired));
                 };
-                fsops::preserve_owned_verified(
+                fsops::preserve_owned_between(
                     &file.path(),
+                    &file.parents,
                     &undo_record.displaced_path(file),
+                    undo_record.displacement_parents(file),
                     expected,
                     file.before_identity_value(),
-                    &file.parents,
+                    file.pre_mode,
                 )?;
             }
         }
@@ -1320,32 +1421,6 @@ fn commit_undo_transaction(
     // rollback above only moves our own auth back if this step fails.
     super::store::restore_official_auth(undo_record)?;
     Ok(())
-}
-
-fn file_mode(path: &Path) -> Option<u32> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .ok()
-            .map(|metadata| metadata.permissions().mode() & 0o777)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        None
-    }
-}
-
-fn apply_mode(path: &Path, mode: Option<u32>) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Some(mode) = mode {
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-        }
-    }
-    let _ = (path, mode);
 }
 
 #[cfg(test)]
@@ -1462,6 +1537,157 @@ mod tests {
         adapters::plan(context, &wire(key, &catalog)).unwrap()
     }
 
+    /// One configured existing file in an owned `0755` client directory. Both
+    /// modes travel through the private rollback directory and return exactly.
+    #[cfg(unix)]
+    fn existing_config_mode_round_trip(client: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = isolated_mutation_test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let (directory, config_name, original, auth) = match client {
+            "claude-code" => (
+                home.join(".claude"),
+                "settings.json",
+                b"{\n  // keep\n  \"other\": 1\n}\n".to_vec(),
+                None,
+            ),
+            _ => (
+                home.join(".codex"),
+                "config.toml",
+                b"model = \"old-model\"\n".to_vec(),
+                Some(b"\x00synthetic-official-auth\xff".to_vec()),
+            ),
+        };
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let config = directory.join(config_name);
+        std::fs::write(&config, &original).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode)).unwrap();
+        if let Some(bytes) = &auth {
+            let path = directory.join("auth.json");
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let context = test_context(client, &home, &state, Platform::MacOs);
+        let key = ApiKey::parse("sk-test").unwrap();
+        let catalog = catalog(&key);
+        let row = configure_one_at(&key, &catalog, &context);
+        assert!(matches!(row.state, RowState::Configured), "{row:?}");
+        let record = Store::for_context(&context)
+            .load_record(&context.key())
+            .unwrap()
+            .expect("active record");
+        assert!(record.is_v2());
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o755,
+            "configure must never chmod a client directory"
+        );
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "configure publishes owner-only"
+        );
+        let live = std::fs::read_to_string(&config).unwrap();
+        if client == "claude-code" {
+            assert!(live.contains("sk-test"), "{live}");
+        } else {
+            assert!(live.contains("openai_base_url"), "{live}");
+        }
+        assert!(live.contains("alloto"), "{live}");
+
+        let directory_state = record.rollback_dir.as_ref().expect("v2 rollback dir");
+        assert_eq!(
+            std::fs::metadata(directory_state)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700,
+            "displacements live in an owner-only directory"
+        );
+        let forward = Path::new(directory_state).join("forward-0");
+        assert_eq!(std::fs::read(&forward).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&forward).unwrap().permissions().mode() & 0o777,
+            mode,
+            "the retained original keeps its exact mode"
+        );
+        if let Some(expected) = &auth {
+            let official = Path::new(directory_state).join("official-0");
+            assert_eq!(&std::fs::read(&official).unwrap(), expected);
+            assert_eq!(
+                std::fs::metadata(&official).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "an opaque credential is moved, never chmodded"
+            );
+        }
+        let public: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".alloto-"))
+            .collect();
+        assert!(
+            public.is_empty(),
+            "no displacement or stage is left in the client directory: {public:?}"
+        );
+
+        let undo = undo_one_with_context(&record, &context);
+        assert!(matches!(undo.state, RowState::NotConfigured), "{undo:?}");
+        assert_eq!(std::fs::read(&config).unwrap(), original);
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            mode,
+            "exact undo returns the original proven mode"
+        );
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        if auth.is_some() {
+            let auth_path = directory.join("auth.json");
+            assert_eq!(
+                std::fs::read(&auth_path).unwrap(),
+                b"\x00synthetic-official-auth\xff"
+            );
+            assert_eq!(
+                std::fs::metadata(&auth_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(!Path::new(directory_state).join("official-0").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn claude_code_existing_0644_config_in_0755_directory_round_trips() {
+        existing_config_mode_round_trip("claude-code", 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn claude_code_existing_0600_config_in_0755_directory_round_trips() {
+        existing_config_mode_round_trip("claude-code", 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn codex_existing_0644_config_in_0755_directory_round_trips() {
+        existing_config_mode_round_trip("codex", 0o644);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
+    fn codex_existing_0600_config_in_0755_directory_round_trips() {
+        existing_config_mode_round_trip("codex", 0o600);
+    }
+
     #[test]
     #[ignore = "writes client configuration; runs only with proven OS-level isolation"]
     fn configure_and_undo_claude_code_preserves_other_keys() {
@@ -1507,7 +1733,14 @@ mod tests {
         // The user edits an unrelated setting after Alloto wrote the file.
         let path = home.join(".claude/settings.json");
         let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("ANTHROPIC_BASE_URL"),
+            "configure must add the env object to a fixture without one: {text}"
+        );
         let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        // The fixture has no editor object; create the container first rather
+        // than changing the lossless parser to invent parents.
+        doc.set(&["editor"], &json!({})).unwrap();
         doc.set(&["editor", "fontSize"], &json!(14)).unwrap();
         std::fs::write(&path, doc.source()).unwrap();
 
@@ -1752,7 +1985,12 @@ mod tests {
 
         // A later unrelated edit, then exactly the bytes undo would write.
         let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("ANTHROPIC_BASE_URL"),
+            "configure must add the env object to a fixture without one: {text}"
+        );
         let mut doc = crate::setup::jsonc::Doc::parse(&text).unwrap();
+        doc.set(&["editor"], &json!({})).unwrap();
         doc.set(&["editor", "fontSize"], &json!(16)).unwrap();
         std::fs::write(&path, doc.source()).unwrap();
         let current = std::fs::read(&path).unwrap();
@@ -1786,6 +2024,7 @@ mod tests {
             status: "pending".to_owned(),
             phase: "written".to_owned(),
             created_at: now_nanos(),
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -1827,6 +2066,7 @@ mod tests {
                 mode: None,
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                ..Default::default()
             }],
             opaque: Vec::new(),
         };
@@ -1880,6 +2120,7 @@ mod tests {
             status: "pending".to_owned(),
             phase: "written".to_owned(),
             created_at: now_nanos(),
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -1921,6 +2162,7 @@ mod tests {
                 mode: None,
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                ..Default::default()
             }],
             opaque: Vec::new(),
         };
@@ -2065,7 +2307,7 @@ mod tests {
             &fields,
         )
         .unwrap();
-        assert_eq!(restored, Restore::Bytes(baseline.to_vec()));
+        assert_eq!(restored, Restore::Exact(baseline.to_vec()));
 
         // Already restored by the user: idempotent.
         let restored = decide_restore(
@@ -2078,7 +2320,7 @@ mod tests {
             &fields,
         )
         .unwrap();
-        assert_eq!(restored, Restore::Bytes(baseline.to_vec()));
+        assert_eq!(restored, Restore::Exact(baseline.to_vec()));
 
         // A file Alloto created: untouched undo removes it.
         let applied_only = fsops::hash_bytes(b"{\"env\":{\"K\":\"v\"}}\n");
@@ -2107,7 +2349,7 @@ mod tests {
         )
         .unwrap();
         match restored {
-            Restore::Bytes(bytes) => {
+            Restore::Merged(bytes) => {
                 let text = String::from_utf8(bytes).unwrap();
                 assert!(text.contains("\"editor\":1"), "{text}");
                 assert!(!text.contains("\"K\""), "{text}");
@@ -2262,6 +2504,7 @@ mod tests {
             status: "pending".to_owned(),
             phase: "written".to_owned(),
             created_at: now_nanos(),
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -2291,6 +2534,7 @@ mod tests {
                 mode: None,
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                ..Default::default()
             }],
             opaque: Vec::new(),
         }

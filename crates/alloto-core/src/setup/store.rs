@@ -132,6 +132,24 @@ pub struct FileRecord {
     pub rollback_backup_identity: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
+    /// V2 only: exact mode of the immutable pre-Alloto baseline, captured from
+    /// the descriptor whose bytes and identity were recorded. It never changes
+    /// across a reconfigure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_mode: Option<u32>,
+    /// V2 only: exact mode immediately before this transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_mode: Option<u32>,
+    /// V2 only: mode a rollback must restore (the immediate pre-mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_mode: Option<u32>,
+    /// V2 only: exact mode this transaction published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_mode: Option<u32>,
+    /// V2 only: pinned chain of the private rollback directory holding this
+    /// file's forward and reverse displacements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displacement_parents: Vec<fsops::DirectoryIdentity>,
     #[serde(default)]
     pub managed_format: ManagedFormat,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -240,6 +258,10 @@ pub struct OpaqueRecord {
     pub restored: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parents: Vec<fsops::DirectoryIdentity>,
+    /// V2 only: pinned chain of the private rollback directory that retains the
+    /// official credential.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_parents: Vec<fsops::DirectoryIdentity>,
 }
 
 impl OpaqueRecord {
@@ -272,6 +294,10 @@ pub struct Record {
     #[serde(default)]
     pub phase: String,
     pub created_at: u128,
+    /// V2 only: the private `backups/<target>/<mutation>/rollback` directory
+    /// that holds this transaction's forward, reverse and auth displacements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_dir: Option<String>,
     pub files: Vec<FileRecord>,
     #[serde(default)]
     pub opaque: Vec<OpaqueRecord>,
@@ -282,22 +308,64 @@ impl Record {
         self.operation == "configure" && self.status == "applied" && self.phase == "applied"
     }
 
+    pub fn is_v2(&self) -> bool {
+        self.schema_version >= 2
+    }
+
     pub fn displaced_path(&self, file: &FileRecord) -> PathBuf {
         self.displacement_sibling(file, "forward")
     }
 
     fn rollback_displaced_path(&self, file: &FileRecord) -> PathBuf {
-        self.displacement_sibling(file, "rollback")
+        self.displacement_sibling(file, "reverse")
     }
 
-    fn displacement_sibling(&self, file: &FileRecord, phase: &str) -> PathBuf {
+    fn displacement_sibling(&self, file: &FileRecord, role: &str) -> PathBuf {
+        if let Some(directory) = &self.rollback_dir {
+            let index = self
+                .files
+                .iter()
+                .position(|candidate| candidate.path == file.path)
+                .unwrap_or(0);
+            return PathBuf::from(directory).join(format!("{role}-{index}"));
+        }
         let path = file.path();
         let name = path.file_name().expect("validated target path");
+        let phase = if role == "forward" {
+            "forward"
+        } else {
+            "rollback"
+        };
         path.with_file_name(format!(
             ".alloto-displaced-{}-{phase}-{}",
             self.mutation_id,
             name.to_string_lossy()
         ))
+    }
+
+    /// The pinned chain that contains this file's displacement. V1 records used
+    /// a sibling beside the client file; v2 records use the private rollback
+    /// directory chain captured with the transaction.
+    pub(crate) fn displacement_parents<'a>(
+        &'a self,
+        file: &'a FileRecord,
+    ) -> &'a [fsops::DirectoryIdentity] {
+        if self.is_v2() {
+            &file.displacement_parents
+        } else {
+            &file.parents
+        }
+    }
+
+    pub(crate) fn opaque_backup_parents<'a>(
+        &'a self,
+        opaque: &'a OpaqueRecord,
+    ) -> &'a [fsops::DirectoryIdentity] {
+        if self.is_v2() {
+            &opaque.backup_parents
+        } else {
+            &opaque.parents
+        }
     }
 }
 
@@ -326,7 +394,7 @@ impl Store {
     }
 
     pub fn validate_record(&self, context: &TargetContext, record: &Record) -> Result<(), Issue> {
-        if record.schema_version != 1
+        if !matches!(record.schema_version, 1 | 2)
             || record.target_key != context.key()
             || context.state_root != self.root
             || record.client_id != context.client.as_str()
@@ -340,6 +408,34 @@ impl Store {
                 || record.status == "pending"
                     && matches!(record.phase.as_str(), "staged" | "written"))
         {
+            return Err(recovery());
+        }
+        if record.is_v2() {
+            let Some(directory) = record.rollback_dir.as_deref() else {
+                return Err(recovery());
+            };
+            let expected = self
+                .backup_dir(&record.target_key, &record.mutation_id)
+                .join("rollback");
+            if Path::new(directory) != expected {
+                return Err(recovery());
+            }
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &expected)?;
+        } else if record.rollback_dir.is_some()
+            || record.files.iter().any(|file| {
+                file.baseline_mode.is_some()
+                    || file.pre_mode.is_some()
+                    || file.rollback_mode.is_some()
+                    || file.after_mode.is_some()
+                    || !file.displacement_parents.is_empty()
+            })
+            || record
+                .opaque
+                .iter()
+                .any(|opaque| !opaque.backup_parents.is_empty())
+        {
+            // A v1 record keeps strict sibling semantics; v2 metadata is never
+            // grafted onto it during read or recovery.
             return Err(recovery());
         }
         let allowed = super::adapters::potential_paths(context);
@@ -441,11 +537,16 @@ impl Store {
                 }
                 let backup = file.rollback_backup_path();
                 if rollback.is_some() {
-                    let expected = self.opaque_rollback_path(&path, &record.mutation_id, index);
-                    if backup.as_ref() != Some(&expected) {
-                        return Err(recovery());
+                    if record.is_v2() {
+                        // V2 auth roles are validated against the private
+                        // rollback directory in `validate_v2_file`.
+                    } else {
+                        let expected = self.opaque_rollback_path(&path, &record.mutation_id, index);
+                        if backup.as_ref() != Some(&expected) {
+                            return Err(recovery());
+                        }
+                        super::paths::ensure_safe_path(&roots, &expected)?;
                     }
-                    super::paths::ensure_safe_path(&roots, &expected)?;
                 } else if backup.is_some() {
                     return Err(recovery());
                 }
@@ -522,6 +623,9 @@ impl Store {
                     super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &backup)?;
                 }
             }
+            if record.is_v2() {
+                self.validate_v2_file(record, file, index, source_existed)?;
+            }
         }
         if record.opaque.len() > 1 {
             return Err(recovery());
@@ -535,16 +639,117 @@ impl Store {
                 .and_then(|n| n.strip_prefix(".alloto-opaque-"))
                 .and_then(|n| n.strip_suffix("-0-auth.json"))
                 .is_some_and(valid_id);
+            let v2_valid = if record.is_v2() {
+                let name = backup.file_name().and_then(|n| n.to_str());
+                name.is_some_and(|name| name.strip_prefix("official-").is_some_and(valid_id))
+                    && item.backup_parents.last().is_some_and(|last| {
+                        Path::new(&last.path) == backup.parent().unwrap_or(Path::new(""))
+                    })
+                    && backup_components_valid(
+                        &self.backups_dir(),
+                        &record.target_key,
+                        &backup,
+                        "official",
+                    )
+            } else {
+                true
+            };
             if auth.as_ref() != Some(&path)
                 || !paths.contains(&path)
                 || item.identity().is_none()
                 || item.parents.is_empty()
-                || backup.parent() != path.parent()
-                || !valid_name
+                || (if record.is_v2() {
+                    !v2_valid || item.backup_parents.is_empty()
+                } else {
+                    backup.parent() != path.parent() || !valid_name
+                })
             {
                 return Err(recovery());
             }
-            super::paths::ensure_safe_path(&roots, &backup)?;
+            if record.is_v2() {
+                super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &backup)?;
+            } else {
+                super::paths::ensure_safe_path(&roots, &backup)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// V2 metadata is versioned and explicit. A missing or inconsistent mode,
+    /// a non-private displacement directory, or a mode that could not have
+    /// passed retention makes the record recovery-only rather than guessed at.
+    fn validate_v2_file(
+        &self,
+        record: &Record,
+        file: &FileRecord,
+        index: usize,
+        source_existed: bool,
+    ) -> Result<(), Issue> {
+        let Some(directory) = record.rollback_dir.as_deref() else {
+            return Err(recovery());
+        };
+        let directory = Path::new(directory);
+        if file.displacement_parents.is_empty()
+            || file
+                .displacement_parents
+                .last()
+                .is_none_or(|last| Path::new(&last.path) != directory)
+        {
+            return Err(recovery());
+        }
+        for path in [
+            record.displaced_path(file),
+            record.rollback_displaced_path(file),
+        ] {
+            if path.parent() != Some(directory) {
+                return Err(recovery());
+            }
+            super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &path)?;
+        }
+        if file.mode.is_some() {
+            return Err(recovery());
+        }
+        let safe_mode = |mode: u32| mode & 0o022 == 0 && mode & 0o7000 == 0;
+        if file.credential {
+            if file.baseline_mode.is_some()
+                || file.pre_mode.is_some()
+                || file.rollback_mode.is_some()
+                || file.after_mode.is_some()
+            {
+                return Err(recovery());
+            }
+            if let Some(backup) = file.rollback_backup_path() {
+                let name = backup.file_name().and_then(|name| name.to_str());
+                let valid_role = name.is_some_and(|name| {
+                    (name.starts_with("prior-") || name.starts_with("new-"))
+                        && name.ends_with(&format!("-{index}"))
+                });
+                if backup.parent() != Some(directory) || !valid_role {
+                    return Err(recovery());
+                }
+            }
+            return Ok(());
+        }
+        let baseline_ok = match file.baseline_mode {
+            Some(mode) => file.existed && safe_mode(mode),
+            None => !file.existed,
+        };
+        let pre_ok = match file.pre_mode {
+            Some(mode) => source_existed && safe_mode(mode),
+            None => !source_existed,
+        };
+        if !baseline_ok
+            || !pre_ok
+            || file.rollback_mode != file.pre_mode
+            || file.rollback_mode.is_some_and(|mode| !safe_mode(mode))
+            || if record.operation == "configure" {
+                file.after_mode != Some(0o600)
+            } else {
+                file.after_hash.is_some() != file.after_mode.is_some()
+                    || file.after_mode.is_some_and(|mode| !safe_mode(mode))
+            }
+        {
+            return Err(recovery());
         }
         Ok(())
     }
@@ -687,6 +892,33 @@ impl Store {
             .join(mutation_id)
     }
 
+    /// The owner-only directory that holds every v2 displacement for one
+    /// transaction. It is created and protected before any client file moves.
+    pub fn prepare_rollback_dir(
+        &self,
+        target_key: &str,
+        mutation_id: &str,
+    ) -> Result<PathBuf, Issue> {
+        let directory = self.backup_dir(target_key, mutation_id).join("rollback");
+        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
+        fsops::ensure_private_dirs(&directory)?;
+        fsops::protect_directory(&directory);
+        Ok(directory)
+    }
+
+    /// Deterministic private displacement name for one transaction role.
+    pub fn displacement_path(
+        &self,
+        target_key: &str,
+        mutation_id: &str,
+        role: &str,
+        index: usize,
+    ) -> PathBuf {
+        self.backup_dir(target_key, mutation_id)
+            .join("rollback")
+            .join(format!("{role}-{index}"))
+    }
+
     pub fn write_baseline(
         &self,
         target_key: &str,
@@ -712,10 +944,7 @@ impl Store {
         index: usize,
         bytes: &[u8],
     ) -> Result<PathBuf, Issue> {
-        let directory = self.backup_dir(target_key, mutation_id).join("rollback");
-        super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
-        fsops::ensure_private_dirs(&directory)?;
-        fsops::protect_directory(&directory);
+        let directory = self.prepare_rollback_dir(target_key, mutation_id)?;
         let path = directory.join(format!("{index}.rollback"));
         fsops::write_private_bytes(&path, bytes)?;
         fsops::protect_private_file(&path);
@@ -731,6 +960,7 @@ impl Store {
         source.with_file_name(format!(".alloto-rollback-{mutation_id}-{index}-{name}"))
     }
 
+    #[allow(dead_code)]
     pub fn opaque_backup_path(&self, source: &Path, mutation_id: &str, index: usize) -> PathBuf {
         let name = source
             .file_name()
@@ -946,6 +1176,17 @@ impl Store {
                 return Err(recovery());
             }
             fsops::verify_parent_chain(&file.parents)?;
+            if record.is_v2() {
+                if file.displacement_parents.is_empty() {
+                    return Err(recovery());
+                }
+                fsops::verify_parent_chain(&file.displacement_parents)?;
+            }
+        }
+        for opaque in &record.opaque {
+            if record.is_v2() {
+                fsops::verify_parent_chain(&opaque.backup_parents)?;
+            }
         }
         if record.operation == "undo"
             && !self
@@ -956,6 +1197,27 @@ impl Store {
         }
         let mut all_after = true;
         for file in &record.files {
+            if record.is_v2()
+                && !is_credential_for(file, credential)
+                && let (Some(identity), Some(hash), Some(mode)) =
+                    (file.stage_identity_value(), file.after(), file.after_mode)
+                && matches!(
+                    fsops::read_pinned_verified(&file.path(), &file.parents)?,
+                    Some((current, current_hash))
+                        if current == identity && current_hash == hash
+                )
+            {
+                // Bytes and inode may already be committed when a crash landed
+                // between publication and the mode application. Repair only
+                // that missing mode; a changed object is left for rollback.
+                fsops::ensure_verified_file_mode(
+                    &file.path(),
+                    &file.parents,
+                    identity,
+                    hash,
+                    mode,
+                )?;
+            }
             all_after &= file_matches_after(record, file, credential)?;
         }
         // Non-credential files already at their terminal state must not be
@@ -1022,6 +1284,32 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
+/// A v2 private displacement path: backups/<digest>/<mutation>/rollback/<role>-<index>.
+fn backup_components_valid(backups: &Path, target_key: &str, path: &Path, role: &str) -> bool {
+    let directory = backups.join(digest(target_key));
+    let Some(components) = path
+        .strip_prefix(directory)
+        .ok()
+        .map(|path| path.components().collect::<Vec<_>>())
+    else {
+        return false;
+    };
+    matches!(
+        components.as_slice(),
+        [
+            std::path::Component::Normal(mutation),
+            std::path::Component::Normal(kind),
+            std::path::Component::Normal(name)
+        ] if mutation.to_str().is_some_and(valid_id)
+            && *kind == "rollback"
+            && name
+                .to_str()
+                .and_then(|name| name.strip_prefix(role))
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(|index| index.parse::<usize>().is_ok())
+    )
+}
+
 fn recovery() -> Issue {
     Issue::code(ErrorCode::RecoveryRequired)
 }
@@ -1047,27 +1335,39 @@ fn file_matches_after(
             .iter()
             .find(|opaque| opaque.path() == file.path)
             .and_then(OpaqueRecord::identity);
-        return fsops::verify_pinned_opaque_pair(
+        return fsops::verify_pinned_opaque_pair_between(
             &backup,
+            record.displacement_parents(file),
             rollback,
             &file.path(),
-            official,
             &file.parents,
+            official,
         );
     }
     if file.expects_absent() {
         // Absence alone does not prove that the undo moved the expected bytes.
         let identity = file.before_identity_value().ok_or_else(recovery)?;
         let hash = file.rollback_hash_value().ok_or_else(recovery)?;
-        return fsops::verify_pinned_absent_and_file(
+        return fsops::verify_pinned_absent_and_file_between(
             &file.path(),
-            &record.displaced_path(file),
             &file.parents,
+            &record.displaced_path(file),
+            record.displacement_parents(file),
             identity,
             hash,
         );
     }
     if let (Some(identity), Some(hash)) = (file.stage_identity_value(), file.after()) {
+        if record.is_v2() {
+            let mode = file.after_mode.ok_or_else(recovery)?;
+            return fsops::verify_pinned_file_mode(
+                &file.path(),
+                &file.parents,
+                identity,
+                hash,
+                mode,
+            );
+        }
         return fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash);
     }
     Err(recovery())
@@ -1104,7 +1404,11 @@ fn verify_configure_terminal(record: &Record, credential: Option<&Path>) -> Resu
     }
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
-        if !fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity)? {
+        if !fsops::verify_pinned_opaque_file(
+            &opaque.backup_path(),
+            record.opaque_backup_parents(opaque),
+            identity,
+        )? {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
                 "The retained official credential is not present with its recorded identity.",
@@ -1174,11 +1478,12 @@ fn verify_undo_terminal(record: &Record, credential: Option<&Path>) -> Result<()
 fn verify_official_restored(record: &Record) -> Result<(), Issue> {
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
-        fsops::verify_opaque_restored(
+        fsops::verify_opaque_restored_between(
             &opaque.path(),
-            &opaque.backup_path(),
-            identity,
             &opaque.parents,
+            &opaque.backup_path(),
+            record.opaque_backup_parents(opaque),
+            identity,
         )?;
     }
     if record.opaque.is_empty()
@@ -1226,7 +1531,21 @@ fn sync_record_parents(record: &Record) -> Result<(), Issue> {
         .files
         .iter()
         .map(|file| &file.parents)
+        .chain(record.files.iter().flat_map(|file| {
+            if record.is_v2() {
+                Some(&file.displacement_parents)
+            } else {
+                None
+            }
+        }))
         .chain(record.opaque.iter().map(|opaque| &opaque.parents))
+        .chain(record.opaque.iter().flat_map(|opaque| {
+            if record.is_v2() {
+                Some(&opaque.backup_parents)
+            } else {
+                None
+            }
+        }))
     {
         fsops::sync_parent_chain(chain)?;
     }
@@ -1259,7 +1578,8 @@ fn cleanup_stage(file: &FileRecord) -> Result<(), Issue> {
 /// displacement and publication.
 fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, Issue> {
     let forward = record.displaced_path(file);
-    if fsops::verify_pinned_absent(&forward, &file.parents)? {
+    let displacement_parents = record.displacement_parents(file);
+    if fsops::verify_pinned_absent(&forward, displacement_parents)? {
         return Ok(false);
     }
     let Some(identity) = file.before_identity_value() else {
@@ -1268,10 +1588,18 @@ fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, I
     let Some(hash) = file.rollback_hash_value() else {
         return Err(unknown_rollback(file));
     };
-    if !fsops::verify_pinned_file(&forward, &file.parents, identity, hash)? {
+    if !fsops::verify_pinned_file(&forward, displacement_parents, identity, hash)? {
         return Err(unknown_rollback(file));
     }
-    fsops::move_verified(&forward, &file.path(), identity, hash, &file.parents)?;
+    fsops::move_verified_between(
+        &forward,
+        displacement_parents,
+        &file.path(),
+        &file.parents,
+        identity,
+        hash,
+        file.rollback_mode,
+    )?;
     // Re-prove the restored name after the move; finding the expected sibling
     // is not itself proof that the live path now names the same object.
     if !fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash)? {
@@ -1304,11 +1632,12 @@ fn rollback_file(
         if let Some(after_identity) = file.after_identity()
             && current_matches_after
         {
-            fsops::retain_opaque(
+            fsops::retain_opaque_between(
                 &file.path(),
-                &record.rollback_displaced_path(file),
-                after_identity,
                 &file.parents,
+                &record.rollback_displaced_path(file),
+                record.displacement_parents(file),
+                after_identity,
             )?;
         }
         if let Some(rollback_identity) = file.rollback_identity_value() {
@@ -1320,7 +1649,7 @@ fn rollback_file(
                     )
                     .at_path(file.path.clone()));
                 };
-                if !fsops::verify_pinned_absent(&backup, &file.parents)? {
+                if !fsops::verify_pinned_absent(&backup, record.displacement_parents(file))? {
                     return Err(Issue::new(
                         ErrorCode::RecoveryRequired,
                         "The credential rollback backup still exists after the restore.",
@@ -1339,7 +1668,13 @@ fn rollback_file(
             let Some(backup) = file.rollback_backup_path() else {
                 return Err(Issue::code(ErrorCode::RecoveryRequired));
             };
-            fsops::restore_opaque(&file.path(), &backup, rollback_identity, &file.parents)?;
+            fsops::restore_opaque_between(
+                &file.path(),
+                &file.parents,
+                &backup,
+                record.displacement_parents(file),
+                rollback_identity,
+            )?;
         } else if !current_matches_after
             && !fsops::verify_pinned_absent(&file.path(), &file.parents)?
         {
@@ -1384,6 +1719,14 @@ fn rollback_file(
     let restore_hash = file.rollback_hash_value();
     let restore_identity = file.restore_stage_identity_value();
     let current = fsops::read_pinned_verified(&path, &file.parents)?;
+    let displacement_parents = record.displacement_parents(file);
+    let restore_mode = if record.is_v2() {
+        file.rollback_mode.ok_or_else(recovery)?
+    } else {
+        // A v1 record has no descriptor-proven mode. Restore owner-only rather
+        // than guessing a maybe-public historical mode.
+        0o600
+    };
 
     if file.rollback_existed {
         let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
@@ -1395,7 +1738,20 @@ fn rollback_file(
         ) {
             // The durable restore stage was already published.
             cleanup_restore_stage(file);
-            if !fsops::verify_pinned_file(&path, &file.parents, restore_identity, restore_hash)? {
+            if record.is_v2() {
+                fsops::ensure_verified_file_mode(
+                    &path,
+                    &file.parents,
+                    restore_identity,
+                    restore_hash,
+                    restore_mode,
+                )?;
+            } else if !fsops::verify_pinned_file(
+                &path,
+                &file.parents,
+                restore_identity,
+                restore_hash,
+            )? {
                 return Err(unknown_rollback(file));
             }
             return Ok(());
@@ -1410,7 +1766,15 @@ fn rollback_file(
             // source is still in place.
             cleanup_restore_stage(file);
             let identity = file.before_identity_value().ok_or_else(recovery)?;
-            if !fsops::verify_pinned_file(&path, &file.parents, identity, restore_hash)? {
+            if record.is_v2() {
+                fsops::ensure_verified_file_mode(
+                    &path,
+                    &file.parents,
+                    identity,
+                    restore_hash,
+                    restore_mode,
+                )?;
+            } else if !fsops::verify_pinned_file(&path, &file.parents, identity, restore_hash)? {
                 return Err(unknown_rollback(file));
             }
             return Ok(());
@@ -1419,12 +1783,19 @@ fn rollback_file(
 
     match current {
         Some((identity, hash)) if identity == source_identity && hash == source_hash => {
-            fsops::move_verified(
+            let live_source_mode = if record.operation == "configure" {
+                file.after_mode
+            } else {
+                file.pre_mode
+            };
+            fsops::move_verified_between(
                 &path,
+                &file.parents,
                 &record.rollback_displaced_path(file),
+                displacement_parents,
                 source_identity,
                 source_hash,
-                &file.parents,
+                live_source_mode,
             )?;
             if restore_forward_sibling(record, file)? {
                 cleanup_restore_stage(file);
@@ -1437,10 +1808,10 @@ fn rollback_file(
                 return Ok(());
             }
             let reverse = record.rollback_displaced_path(file);
-            if !fsops::verify_pinned_absent(&reverse, &file.parents)? {
+            if !fsops::verify_pinned_absent(&reverse, displacement_parents)? {
                 if !fsops::verify_pinned_file(
                     &reverse,
-                    &file.parents,
+                    displacement_parents,
                     source_identity,
                     source_hash,
                 )? {
@@ -1484,21 +1855,25 @@ fn rollback_file(
     let Some(stage_path) = file.restore_stage_path_path() else {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     };
-    let mode = file
-        .mode
-        .unwrap_or(if file.private { 0o600 } else { 0o644 });
     let mut stage = fsops::open_stage(
         &stage_path,
         restore_identity,
         &file.parents,
         file.private,
-        mode,
+        restore_mode,
     )?;
     // Keep the stage for the next recovery if publishing is interrupted.
     stage.disarm();
     fsops::fill_staged(&mut stage, &bytes)?;
     fsops::commit_staged(&stage, &path)?;
-    if !fsops::verify_pinned_file(&path, &file.parents, restore_identity, restore_hash)? {
+    stage.set_published_mode(restore_mode)?;
+    if !fsops::verify_pinned_file_mode(
+        &path,
+        &file.parents,
+        restore_identity,
+        restore_hash,
+        restore_mode,
+    )? {
         return Err(unknown_rollback(file));
     }
     Ok(())
@@ -1527,18 +1902,21 @@ pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
     }
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
-        match fsops::opaque_state(
+        let backup_parents = record.opaque_backup_parents(opaque);
+        match fsops::opaque_state_between(
             &opaque.path(),
-            &opaque.backup_path(),
             &opaque.parents,
+            &opaque.backup_path(),
+            backup_parents,
             identity,
         )? {
             fsops::OpaqueState::BackupPresent => {
-                fsops::restore_opaque(
+                fsops::restore_opaque_between(
                     &opaque.path(),
-                    &opaque.backup_path(),
-                    identity,
                     &opaque.parents,
+                    &opaque.backup_path(),
+                    backup_parents,
+                    identity,
                 )?;
             }
             fsops::OpaqueState::LivePresent => {
@@ -1624,6 +2002,7 @@ mod tests {
                 operation: "configure".into(),
                 phase: "applied".into(),
                 created_at: 0,
+                rollback_dir: None,
                 opaque: vec![],
                 files: vec![FileRecord {
                     path: path.display().to_string(),
@@ -1736,6 +2115,7 @@ mod journal_tests {
             status: "pending".to_owned(),
             phase: "written".to_owned(),
             created_at: 0,
+            rollback_dir: None,
             files: Vec::new(),
             opaque: Vec::new(),
         }
@@ -1866,6 +2246,7 @@ mod validation_tests {
             status: "pending".to_owned(),
             phase: "written".to_owned(),
             created_at: 0,
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -1936,9 +2317,248 @@ mod validation_tests {
                 mode: None,
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
+                ..Default::default()
             }],
             opaque: Vec::new(),
         }
+    }
+
+    #[test]
+    fn version_two_records_require_explicit_private_modes_and_displacements() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let mutation_id = "m-v2-test".to_owned();
+        let rollback_dir = store
+            .backup_dir(&context.key(), &mutation_id)
+            .join("rollback");
+        let baseline = store
+            .backup_dir(&context.key(), "m-configure")
+            .join("files")
+            .join("0.baseline");
+        let record = Record {
+            schema_version: 2,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: mutation_id.clone(),
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            rollback_dir: Some(rollback_dir.display().to_string()),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                backup: Some(baseline.display().to_string()),
+                before_hash: Some(hash_of(b"before")),
+                after_hash: Some(hash_of(b"after")),
+                after_identity: None,
+                rollback_existed: true,
+                rollback_backup: Some(rollback_dir.join("0.rollback").display().to_string()),
+                rollback_hash: Some(hash_of(b"before")),
+                rollback_identity: None,
+                credential: false,
+                source_absent: false,
+                before_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 1,
+                        inode: 2,
+                    }
+                    .to_json(),
+                ),
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 3,
+                        inode: 4,
+                    }
+                    .to_json(),
+                ),
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 5,
+                        inode: 6,
+                    }
+                    .to_json(),
+                ),
+                parents: vec![fsops::DirectoryIdentity {
+                    path: path
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default(),
+                    device: 7,
+                    inode: 8,
+                }],
+                backup_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 9,
+                        inode: 10,
+                    }
+                    .to_json(),
+                ),
+                rollback_backup_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 11,
+                        inode: 12,
+                    }
+                    .to_json(),
+                ),
+                mode: None,
+                baseline_mode: Some(0o644),
+                pre_mode: Some(0o644),
+                rollback_mode: Some(0o644),
+                after_mode: Some(0o600),
+                displacement_parents: vec![fsops::DirectoryIdentity {
+                    path: rollback_dir.display().to_string(),
+                    device: 13,
+                    inode: 14,
+                }],
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        store.validate_record(&context, &record).unwrap();
+
+        // A mode that could not have passed retention is never restored.
+        let mut unsafe_mode = record.clone();
+        unsafe_mode.files[0].baseline_mode = Some(0o666);
+        assert_eq!(
+            store
+                .validate_record(&context, &unsafe_mode)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+
+        // The published mode is explicit, not inferred from the mode field.
+        let mut missing_after = record;
+        missing_after.files[0].after_mode = None;
+        assert_eq!(
+            store
+                .validate_record(&context, &missing_after)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[test]
+    fn version_two_opaque_auth_uses_the_private_directory() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("codex", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let auth = super::super::adapters::credential_path(&context).unwrap();
+        let mutation_id = "m-v2-auth".to_owned();
+        let rollback_dir = store
+            .backup_dir(&context.key(), &mutation_id)
+            .join("rollback");
+        let after = fsops::ObjectIdentity {
+            device: 15,
+            inode: 16,
+        };
+        let record = Record {
+            schema_version: 2,
+            target_key: context.key(),
+            client_id: "codex".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            rollback_dir: Some(rollback_dir.display().to_string()),
+            files: vec![FileRecord {
+                path: auth.display().to_string(),
+                private: true,
+                existed: false,
+                after_identity: Some(
+                    fsops::FileIdentity {
+                        device: after.device,
+                        inode: after.inode,
+                        size: 17,
+                        modified_nanos: 18,
+                    }
+                    .to_json(),
+                ),
+                credential: true,
+                source_absent: false,
+                stage_path: Some(
+                    auth.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(after.to_json()),
+                parents: vec![fsops::DirectoryIdentity {
+                    path: auth
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default(),
+                    device: 19,
+                    inode: 20,
+                }],
+                displacement_parents: vec![fsops::DirectoryIdentity {
+                    path: rollback_dir.display().to_string(),
+                    device: 21,
+                    inode: 22,
+                }],
+                ..Default::default()
+            }],
+            opaque: vec![OpaqueRecord {
+                path: auth.display().to_string(),
+                backup: rollback_dir.join("official-0").display().to_string(),
+                identity: fsops::FileIdentity {
+                    device: 23,
+                    inode: 24,
+                    size: 25,
+                    modified_nanos: 26,
+                }
+                .to_json(),
+                restored: false,
+                parents: vec![fsops::DirectoryIdentity {
+                    path: auth
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default(),
+                    device: 27,
+                    inode: 28,
+                }],
+                backup_parents: vec![fsops::DirectoryIdentity {
+                    path: rollback_dir.display().to_string(),
+                    device: 29,
+                    inode: 30,
+                }],
+            }],
+            ..Default::default()
+        };
+        store.validate_record(&context, &record).unwrap();
+
+        let mut legacy_sibling = record;
+        legacy_sibling.opaque[0].backup = auth
+            .with_file_name(".alloto-opaque-legacy-0-auth.json")
+            .display()
+            .to_string();
+        assert_eq!(
+            store
+                .validate_record(&context, &legacy_sibling)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
     }
 
     #[test]
@@ -2464,6 +3084,7 @@ mod validation_tests {
             status: "applied".into(),
             phase: "applied".into(),
             created_at: 0,
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -2514,6 +3135,7 @@ mod validation_tests {
             status: "pending".into(),
             phase: "written".into(),
             created_at: 0,
+            rollback_dir: None,
             files: Vec::new(),
             opaque: vec![OpaqueRecord {
                 path: live.display().to_string(),
@@ -2521,6 +3143,7 @@ mod validation_tests {
                 identity: identity.to_json(),
                 restored: false,
                 parents: chain.clone(),
+                backup_parents: Vec::new(),
             }],
         };
         verify_official_restored(&record).unwrap();
@@ -2579,6 +3202,7 @@ mod validation_tests {
             status: "pending".into(),
             phase: "written".into(),
             created_at: 0,
+            rollback_dir: None,
             files: vec![FileRecord {
                 path: path.display().to_string(),
                 private: true,
@@ -2666,6 +3290,7 @@ mod validation_tests {
                 identity: official_identity.to_json(),
                 restored: false,
                 parents: chain,
+                backup_parents: Vec::new(),
             }],
             ..Default::default()
         };
@@ -2722,6 +3347,7 @@ mod validation_tests {
             status: "applied".into(),
             phase: "applied".into(),
             created_at: 0,
+            rollback_dir: None,
             files: vec![
                 FileRecord {
                     path: config.display().to_string(),
