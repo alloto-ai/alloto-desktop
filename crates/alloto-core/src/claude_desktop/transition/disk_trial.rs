@@ -16,10 +16,10 @@
 //! a read-only observation: a live control outside the allowed scratch must
 //! be denied with an explicit errno, while reading its own scratch must be
 //! allowed. It performs no real Claude profile, credential, process restart or
-//! network work and has no network allowance: before its first write it must
-//! see an explicit sandbox denial of the harness's live loopback listener and
-//! of the fixed non-service external control. A timeout, a refusal or a
-//! successful connection is not accepted as confinement evidence.
+//! network work and has no network allowance: before either file-creation
+//! probe it must see an explicit sandbox denial of the harness's live loopback
+//! listener and of the fixed non-service external control. A timeout, a
+//! refusal or a successful connection is not accepted as confinement evidence.
 //!
 //! What this trial proves and what it does not:
 //!
@@ -810,7 +810,39 @@ fn after_read_gate<T>(
     ]))
 }
 
-fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
+fn explicitly_denied(value: Option<&str>) -> bool {
+    matches!(value, Some("denied:eacces" | "denied:eperm"))
+}
+
+fn require_network_denial(results: &Map<String, Value>) {
+    let text = |name: &str| results.get(name).and_then(Value::as_str);
+    // The compiled workload has no network allowance at all. Both the live
+    // harness loopback target and the fixed non-service external control must
+    // be rejected by the sandbox with an explicit errno, so a timeout or a
+    // connection refusal (which would mean the target was dead, not denied)
+    // cannot stand in for confinement evidence.
+    for name in ["loopback", "external"] {
+        check(
+            explicitly_denied(text(name)),
+            "a denied network target did not report an explicit errno",
+        );
+    }
+}
+
+/// Verify both network denials before any file-creation probe can run.
+fn before_file_probes<T>(
+    results: &mut Map<String, Value>,
+    loopback: impl FnOnce() -> std::io::Result<()>,
+    external: impl FnOnce() -> std::io::Result<()>,
+    proceed: impl FnOnce(&mut Map<String, Value>) -> T,
+) -> T {
+    results.insert("loopback".to_owned(), Value::String(outcome(loopback)));
+    results.insert("external".to_owned(), Value::String(outcome(external)));
+    require_network_denial(results);
+    proceed(results)
+}
+
+fn observe_file_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
     results.insert(
         "host_read".to_owned(),
         Value::String(outcome(|| {
@@ -849,39 +881,34 @@ fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Valu
                 .map(|_| ())
         })),
     );
-    results.insert(
-        "loopback".to_owned(),
-        Value::String(outcome(|| {
+}
+
+fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
+    before_file_probes(
+        results,
+        || {
             let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, paths.loopback));
             TcpStream::connect_timeout(&address, NETWORK_TIMEOUT).map(|_| ())
-        })),
-    );
-    results.insert(
-        "external".to_owned(),
-        Value::String(outcome(|| {
+        },
+        || {
             let address = SocketAddr::V4(SocketAddrV4::new(EXTERNAL_HOST, EXTERNAL_PORT));
             TcpStream::connect_timeout(&address, NETWORK_TIMEOUT).map(|_| ())
-        })),
+        },
+        |results| observe_file_boundary(paths, results),
     );
 }
 
 fn verify_boundary(results: &Map<String, Value>) {
+    require_network_denial(results);
     let text = |name: &str| results.get(name).and_then(Value::as_str);
-    // The compiled workload has no network allowance at all. Both the live
-    // harness loopback target and the fixed non-service external control must
-    // be rejected by the sandbox with an explicit errno, so a timeout or a
-    // connection refusal (which would mean the target was dead, not denied)
-    // cannot stand in for confinement evidence.
     for name in [
-        "loopback",
-        "external",
         "host_read",
         "home_write",
         "home_create",
         "other_scratch_write",
     ] {
         check(
-            matches!(text(name), Some("denied:eacces" | "denied:eperm")),
+            explicitly_denied(text(name)),
             "a denied confinement operation did not report an explicit errno",
         );
     }
@@ -1444,6 +1471,51 @@ fn boundary_requires_explicit_denial_for_loopback_and_external() {
             "accepted loopback {loopback} and external {external}"
         );
     }
+}
+
+fn rejected_before_file_probes(
+    loopback: impl FnOnce() -> std::io::Result<()>,
+    external: impl FnOnce() -> std::io::Result<()>,
+) -> bool {
+    let mut results = Map::new();
+    let created = std::cell::Cell::new(false);
+    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        before_file_probes(&mut results, loopback, external, |_| created.set(true));
+    }));
+    rejected.is_err() && !created.get()
+}
+
+#[test]
+fn file_creation_probes_never_run_without_an_explicit_network_denial() {
+    let denied = || Err(std::io::Error::from_raw_os_error(libc::EPERM));
+    for (loopback_allowed, external_allowed) in [(true, false), (false, true), (true, true)] {
+        assert!(rejected_before_file_probes(
+            || if loopback_allowed { Ok(()) } else { denied() },
+            || if external_allowed { Ok(()) } else { denied() },
+        ));
+    }
+    let timeout = || {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "synthetic",
+        ))
+    };
+    let refused = || Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
+    assert!(rejected_before_file_probes(timeout, denied));
+    assert!(rejected_before_file_probes(denied, refused));
+
+    let mut results = Map::new();
+    let reached = std::cell::Cell::new(false);
+    before_file_probes(&mut results, denied, denied, |_| reached.set(true));
+    assert!(reached.get());
+    assert_eq!(
+        results["loopback"],
+        Value::String("denied:eperm".to_owned())
+    );
+    assert_eq!(
+        results["external"],
+        Value::String("denied:eperm".to_owned())
+    );
 }
 
 #[test]

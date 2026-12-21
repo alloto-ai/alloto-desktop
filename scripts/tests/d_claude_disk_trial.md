@@ -65,9 +65,10 @@ argument cannot replace any of them.
     `EACCES`/`EPERM` from a read-only `open` of the live control. An allowed
     open, missing file, or local validation failure is not a denial. It then
     probes the live loopback target and the external control and requires an
-    explicit sandbox errno from both; timeout, refusal and success are
-    rejected. If the runtime cannot load or this gate fails, the workload never
-    reaches its create or write step; there is no broader fallback.
+    explicit sandbox errno from both **before either file-creation probe runs**;
+    timeout, refusal and success are rejected. If the runtime cannot load or
+    this gate fails, the workload never reaches its create or write step; there
+    is no broader fallback.
 
 ## What the workload proves
 

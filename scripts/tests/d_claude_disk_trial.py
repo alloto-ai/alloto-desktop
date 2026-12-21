@@ -80,7 +80,7 @@ hosted = isolation.hosted
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
 # Pinned after review. The manifest pins the workload source, the fixture bytes,
 # the reused #40 toolchain pins and the established isolation manifest/fixture.
-APPROVED_MANIFEST_SHA256 = "fd1bf65c71f76b031b623f88774ff44e335b9771ff430deccec2ad784127dcfa"
+APPROVED_MANIFEST_SHA256 = "a57bb98483df48ba5e6760f141afcf41bc05eb32c8f9b9d25394de4863d3dd48"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
 TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
