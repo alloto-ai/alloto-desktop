@@ -85,6 +85,14 @@ APPROVED_PREFERENCES_COMPONENTS = ["Library", "Application Support", "Alloto", "
 PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
 LAYOUT_VERSION = 1
 PREFERENCES_LIMIT = 1024 * 1024
+# The old ordinary window opens at 1080x733, which clips the language row's
+# "Currently using" line at the bottom. Resize to the screen's visible frame
+# before reading Settings, and retry an exact sidebar/title label from a
+# high-resolution crop that excludes the leading icon glyph. The crop is only a
+# retry mechanism: evidence still requires the plan's exact text.
+TITLE_CROP_LEFT_FRACTION = 0.03
+TITLE_CROP_RIGHT_FRACTION = 0.30
+TITLE_CROP_SCALE = 6
 START = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -383,6 +391,33 @@ def missing_exact_markers(entries: list[dict], markers: list[str]) -> list[str]:
     return [marker for marker in markers if marker.strip().casefold() not in observed]
 
 
+def title_crop_region(width: int, height: int) -> dict[str, int]:
+    """Crop the sidebar text column without the leading icon glyph.
+
+    A full-window OCR pass can read ``Settings`` as ``Settinas`` when the text
+    is only a few pixels high. Cropping the left column and upscaling it is a
+    bounded retry; it does not change the exact label required below.
+    """
+    left = max(0, min(width - 1, round(width * TITLE_CROP_LEFT_FRACTION)))
+    right = max(left + 1, min(width, round(width * TITLE_CROP_RIGHT_FRACTION)))
+    return {"x": left, "y": 0, "width": right - left, "height": height}
+
+
+def crop_entries_to_source(entries: list[dict], region: dict[str, int],
+                           scale: int) -> list[dict]:
+    """Translate crop-relative OCR pixels back to the original window image."""
+    translated: list[dict] = []
+    for entry in entries:
+        copy = dict(entry)
+        for key in ("x", "y", "width", "height"):
+            if isinstance(copy.get(key), (int, float)):
+                copy[key] = round(copy[key] / scale, 1)
+        copy["x"] = round(copy["x"] + region["x"], 1)
+        copy["y"] = round(copy["y"] + region["y"], 1)
+        translated.append(copy)
+    return translated
+
+
 def preference_transition(before: dict | None, after: dict, field: str,
                           value: object) -> dict:
     """Require an actual persisted field transition, not just a final value."""
@@ -461,6 +496,7 @@ class Trial:
         self.mounts: list[Path] = []
         self.account_volume: dict | None = None
         self.phase_screenshots: dict[str, dict] = {}
+        self.prepared_windows: dict[int, dict] = {}
         self.persist_baseline: dict | None = None
         self.persist_baseline_bytes: bytes | None = None
         self.persist_upgrade_digest: str | None = None
@@ -543,6 +579,9 @@ class Trial:
         here = Path(__file__).resolve().parent
         self.bounds_helper = regular_file(here / "macos-window-bounds.swift",
                                           "window bounds helper")
+        self.resize_helper = regular_file(here / "macos-window-resize.swift",
+                                          "window resize helper")
+        self.crop_helper = regular_file(here / "macos-image-crop.swift", "image crop helper")
         self.ocr_helper = regular_file(here / "macos-ocr-text.swift", "OCR helper")
         self.input_helper = regular_file(here / "macos-input.swift", "input helper")
         self.ax_helper = regular_file(here / "macos-ax-tree.swift", "AX helper")
@@ -554,6 +593,8 @@ class Trial:
             "window_helper_sha256": sha256_file(self.window_helper),
             "minimum_check_sha256": sha256_file(self.minimum_check),
             "window_bounds_helper_sha256": sha256_file(self.bounds_helper),
+            "window_resize_helper_sha256": sha256_file(self.resize_helper),
+            "image_crop_helper_sha256": sha256_file(self.crop_helper),
             "ocr_helper_sha256": sha256_file(self.ocr_helper),
             "input_helper_sha256": sha256_file(self.input_helper),
             "ax_helper_sha256": sha256_file(self.ax_helper),
@@ -1013,18 +1054,12 @@ class Trial:
                  sha256=record["sha256"], dimensions=f"{record['width']}x{record['height']}")
         return record
 
-    def gui_ocr(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
-        source = self.root / "shots" / Path(screenshot["file"]).name
-        upscaled = source.with_name(f"{label}-upscaled.png")
-        shutil.copyfile(source, upscaled)
-        factor = 3
-        completed = result([str(SIPS), "-z", str(screenshot["height"] * factor),
-                            str(screenshot["width"] * factor), str(upscaled)], timeout=30)
-        if completed.returncode != 0:
-            fail(f"{label}: could not upscale the screenshot for OCR")
-        input_digest = sha256_file(upscaled)
-        shutil.copyfile(upscaled, self.shots_dir / upscaled.name)
-        completed = self.gui_swift(self.ocr_helper, str(upscaled), "zh-Hans", "en-US", timeout=180)
+    def gui_ocr_image(self, label: str, source: Path) -> tuple[list[dict], dict]:
+        input_digest = sha256_file(source)
+        exported = self.shots_dir / source.name
+        if not exported.exists():
+            shutil.copyfile(source, exported)
+        completed = self.gui_swift(self.ocr_helper, str(source), "zh-Hans", "en-US", timeout=180)
         output = self.shots_dir / f"{label}.ocr.json"
         with output.open("xb") as stream:
             payload = completed.stdout.encode("utf-8")
@@ -1039,9 +1074,95 @@ class Trial:
             fail(f"{label}: OCR returned a non-list")
         self.log(f"OCR {label}: " + " | ".join(entry.get("text", "") for entry in entries)[:1200])
         return entries, {
-            "input": {"file": f"screenshots/{upscaled.name}", "sha256": input_digest},
+            "input": {"file": f"screenshots/{source.name}", "sha256": input_digest},
             "output": {"file": f"screenshots/{output.name}", "sha256": sha256_file_bytes(payload)},
         }
+
+    def gui_ocr(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
+        source = self.root / "shots" / Path(screenshot["file"]).name
+        upscaled = source.with_name(f"{label}-upscaled.png")
+        shutil.copyfile(source, upscaled)
+        factor = 3
+        completed = result([str(SIPS), "-z", str(screenshot["height"] * factor),
+                            str(screenshot["width"] * factor), str(upscaled)], timeout=30)
+        if completed.returncode != 0:
+            fail(f"{label}: could not upscale the screenshot for OCR")
+        return self.gui_ocr_image(label, upscaled)
+
+    def gui_ocr_title_crop(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
+        """Retry one exact title/nav label on a high-resolution crop.
+
+        The crop excludes the leading icon so Vision reads the text alone. OCR
+        entries are translated back to original screenshot pixels so the same
+        synthetic click path still applies.
+        """
+        source = self.root / "shots" / Path(screenshot["file"]).name
+        region = title_crop_region(screenshot["width"], screenshot["height"])
+        cropped = source.with_name(f"{label}-title-crop.png")
+        if cropped.exists():
+            fail(f"{label}: title crop already exists")
+        completed = self.gui_swift(
+            self.crop_helper, str(source), str(cropped),
+            str(region["x"]), str(region["y"]), str(region["width"]),
+            str(region["height"]), str(TITLE_CROP_SCALE), timeout=60,
+        )
+        if (completed.returncode != 0 or not cropped.is_file()
+                or cropped.stat().st_size == 0):
+            fail(f"{label}: high-resolution title crop failed: "
+                 f"{completed.stderr.strip()[-400:]}")
+        entries, witness = self.gui_ocr_image(label, cropped)
+        witness["crop"] = {
+            "source": screenshot["file"],
+            "source_sha256": screenshot["sha256"],
+            "region": region,
+            "scale": TITLE_CROP_SCALE,
+            "exact_only": True,
+        }
+        return crop_entries_to_source(entries, region, TITLE_CROP_SCALE), witness
+
+    def gui_title_retry(self, page: dict, labels: list[str], label: str) -> tuple[dict | None, dict]:
+        entries, witness = self.gui_ocr_title_crop(label, page["screenshot"])
+        match = find_exact_text(entries, labels)
+        witness["requested"] = labels
+        witness["matched_text"] = None if match is None else match.get("text")
+        witness["observed"] = [entry.get("text", "") for entry in entries]
+        witness["entries"] = entries
+        self.log("retried an exact title label on a high-resolution crop",
+                 label=label, matched=witness["matched_text"],
+                 observed=witness["observed"][:20])
+        return match, witness
+
+    def gui_prepare_window(self, pid: int) -> dict:
+        """Resize once to the visible screen frame and prove it did not shrink."""
+        if pid in self.prepared_windows:
+            return self.prepared_windows[pid]
+        before, reason = self.gui_bounds(pid)
+        if before is None:
+            fail(f"prepare window: no provable window for pid {pid}: {reason}")
+        completed = self.gui_swift(self.resize_helper, str(pid), timeout=60)
+        if completed.returncode != 0:
+            fail(f"prepare window: native resize failed for pid {pid}: "
+                 f"{completed.stdout.strip()[-300:]} {completed.stderr.strip()[-300:]}")
+        after = None
+        for _ in range(10):
+            time.sleep(0.2)
+            after, _ = self.gui_bounds(pid)
+            if (after is not None and after["width"] >= before["width"]
+                    and after["height"] >= before["height"]):
+                break
+        if (after is None or after["width"] < before["width"]
+                or after["height"] < before["height"]):
+            fail(f"prepare window: resize shrank or lost the PID-owned window "
+                 f"{before} -> {after}")
+        record = {"before": before, "after": after,
+                  "enlarged": (after["width"] > before["width"]
+                               or after["height"] > before["height"]),
+                  "source": "macos-window-resize.swift visible-frame bounds"}
+        self.prepared_windows[pid] = record
+        self.log("prepared the native GUI window geometry", pid=pid,
+                 before=f"{before['width']}x{before['height']}",
+                 after=f"{after['width']}x{after['height']}")
+        return record
 
     @staticmethod
     def gui_find(entries: list[dict], labels: list[str]) -> dict | None:
@@ -1233,13 +1354,19 @@ class Trial:
 
     def gui_navigate(self, pid: int, labels: list[str], label: str,
                      page_markers: list[str] | None = None) -> dict:
+        self.gui_prepare_window(pid)
         self.gui_scroll(pid, 30)
         nav = self.gui_capture(pid, f"{label}-nav")
         entries = nav["entries"]
         exact = [entry for entry in entries
                  if any(entry.get("text", "").strip().casefold() == candidate.casefold()
                         for candidate in labels)]
-        target = max(exact, key=lambda entry: entry["y"]) if exact else self.gui_find(entries, labels)
+        target = max(exact, key=lambda entry: entry["y"]) if exact else None
+        if target is None:
+            target, retry = self.gui_title_retry(nav, labels, f"{label}-nav-title")
+            nav["title_retry"] = retry
+        if target is None:
+            target = self.gui_find(entries, labels)
         if target is None:
             fail(f"{label}: nav label not found in {labels!r}; "
                  f"observed {[entry['text'] for entry in entries][:60]}")
@@ -1250,8 +1377,14 @@ class Trial:
         if page_markers:
             marker = self.gui_find(page["entries"], page_markers)
             if marker is None:
+                marker, retry = self.gui_title_retry(page, page_markers, f"{label}-page-title")
+                page["title_retry"] = retry
+                if marker is not None:
+                    page["entries"] = [*retry.get("entries", []), *page["entries"]]
+            if marker is None:
                 fail(f"{label}: page marker not found in {page_markers!r}; "
                      f"observed {[entry['text'] for entry in page['entries']][:60]}")
+        page["window_geometry"] = self.prepared_windows[pid]
         return page
 
     def gui_page(self, pid: int, screen_name: str, label: str) -> dict:
@@ -1292,6 +1425,15 @@ class Trial:
                  else language["selected_markers"])
         entries = page["entries"]
         missing = missing_exact_markers(entries, markers)
+        title_retry = None
+        if missing:
+            label = Path(page["screenshot"]["file"]).stem
+            try:
+                _, title_retry = self.gui_title_retry(page, markers, f"{label}-title")
+                entries = [*title_retry.get("entries", []), *entries]
+                missing = missing_exact_markers(entries, markers)
+            except TrialError as exc:
+                title_retry = {"error": str(exc)}
         other_entry = find_exact_text(entries, other)
         record = {
             "screen": "settings",
@@ -1299,6 +1441,7 @@ class Trial:
             "expected_markers": markers,
             "missing_markers": missing,
             "other_language_marker_present": other_entry.get("text") if other_entry else None,
+            "title_retry": title_retry,
             "texts": [entry["text"] for entry in entries],
             **self.gui_witness(page),
         }

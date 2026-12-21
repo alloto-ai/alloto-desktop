@@ -336,6 +336,36 @@ class RecoverySeedTests(unittest.TestCase):
         self.assertEqual(Path(seed["replaced_upgrade_record"]["backup"]).read_bytes(), upgraded)
 
 
+class TitleRetryTests(unittest.TestCase):
+    def test_title_crop_excludes_the_leading_icon_column(self) -> None:
+        region = guest_trial.title_crop_region(1200, 800)
+        self.assertEqual(region["y"], 0)
+        self.assertEqual(region["height"], 800)
+        self.assertGreater(region["x"], 0)
+        self.assertLess(region["x"] + region["width"], 1200)
+
+    def test_crop_entries_are_translated_back_to_source_pixels(self) -> None:
+        entries = [{"text": "Settings", "x": 60, "y": 4800, "width": 300, "height": 84}]
+        translated = guest_trial.crop_entries_to_source(
+            entries, {"x": 40, "y": 0, "width": 260, "height": 790}, 6)
+        self.assertEqual(translated[0]["text"], "Settings")
+        self.assertEqual(translated[0]["x"], 50)
+        self.assertEqual(translated[0]["y"], 800)
+
+    def test_title_retry_matches_only_exact_text(self) -> None:
+        trial = validator_for(load_plan())
+        trial.log = lambda *args, **kwargs: None
+        page = {"screenshot": {"file": "screenshots/page.png", "sha256": "a" * 64}}
+        trial.gui_ocr_title_crop = lambda *args: (
+            [{"text": "Settinas", "x": 50, "y": 780, "width": 70, "height": 14}],
+            {"input": {"file": "screenshots/crop.png", "sha256": "b" * 64},
+             "output": {"file": "screenshots/crop.ocr.json", "sha256": "c" * 64}},
+        )
+        match, witness = trial.gui_title_retry(page, ["Settings", "设置"], "page-title")
+        self.assertIsNone(match)
+        self.assertEqual(witness["observed"], ["Settinas"])
+
+
 class SettingsWitnessTests(unittest.TestCase):
     def test_repeated_language_and_about_witnesses_retain_each_exact_ocr_pair(self) -> None:
         trial = validator_for(load_plan())
@@ -343,6 +373,11 @@ class SettingsWitnessTests(unittest.TestCase):
         trial.shots_dir = trial.root / "screenshots"
         trial.shots_dir.mkdir()
         trial.ocr_helper = Path("ocr.swift")
+        trial.resize_helper = Path("resize.swift")
+        trial.crop_helper = Path("crop.swift")
+        trial.prepared_windows = {}
+        trial.gui_prepare_window = lambda pid: trial.prepared_windows.setdefault(
+            pid, {"before": {}, "after": {}, "enlarged": False})
         trial.log = lambda *args, **kwargs: None
         trial.gui_scroll = lambda *args: None
         trial.gui_click = lambda *args: None

@@ -130,8 +130,15 @@ The proven method is:
 
 - window-only screenshots with `screencapture -x -o -l<windowNumber>` (screen
   recording is already permitted in the disposable guest);
+- one Accessibility resize to the screen's visible frame before reading
+  Settings, because the old ordinary window opens at `1080x733` and clips the
+  language row's `Currently using` line at the bottom;
 - Vision OCR through `macos-ocr-text.swift`, with a 3x upscale for the Chinese
   UI and for small labels;
+- one bounded high-resolution crop retry (`macos-image-crop.swift`) when an
+  exact sidebar/title label is not found, because a full-window pass can read
+  `Settings` as `Settinas`; the retry still accepts only the plan's exact text,
+  never a case-folded or substring substitute;
 - synthetic clicks through `macos-input.swift` (CGEvents posted from the trusted
   helper) at OCR-derived points;
 - normal quit through `NSRunningApplication.terminate` (observed exit status 0)
@@ -241,7 +248,9 @@ window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
 Persistence runs also record the parsed native file and directory chain. Each
 Settings witness (language, About version, and before/after edits) references
 its own window screenshot, upscaled OCR input, and OCR output JSON by path and
-SHA-256. Keep
+SHA-256. A title-crop retry records the source screenshot, crop rectangle,
+scale, crop image, and OCR output as a separate witness; only an exact match is
+used. Keep
 the build manifest next to it so DMG checksums, commit IDs, and installed
 witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
