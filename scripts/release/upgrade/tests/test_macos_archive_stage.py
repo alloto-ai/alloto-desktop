@@ -8,6 +8,7 @@ user profile, install path, credential, keychain item, or network is touched.
 from __future__ import annotations
 
 import contextlib
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -145,14 +146,42 @@ def pad_like_bsd_tar(path: Path, block: int = 10240) -> None:
 
 
 def build_archive(case: unittest.TestCase, entries: list[tuple], *,
-                  pad: bool = True, name: str = "payload.app.tar.gz") -> Path:
+                  pad: bool = True, name: str = "payload.app.tar.gz",
+                  format: int = tarfile.USTAR_FORMAT) -> Path:
     workspace = make_workspace(case)
     path = workspace / name
-    with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+    with tarfile.open(path, "w:gz", format=format) as archive:
         for info, data in entries:
             archive.addfile(info, io.BytesIO(data) if data is not None else None)
     if pad:
         pad_like_bsd_tar(path)
+    return path
+
+
+def tar_bytes(entries: list[tuple], *,
+              format: int = tarfile.USTAR_FORMAT) -> bytes:
+    """Return the uncompressed tar stream for these members."""
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=format) as archive:
+        for info, data in entries:
+            archive.addfile(info, io.BytesIO(data) if data is not None else None)
+    return buffer.getvalue()
+
+
+def member_end(data: bytes) -> int:
+    """Byte offset just past the last member's data, before any terminator."""
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+        members = list(archive)
+    last = members[-1]
+    block = MODULE.TAR_BLOCK_BYTES
+    return last.offset_data + ((last.size + block - 1) // block) * block
+
+
+def archive_from_decompressed(case: unittest.TestCase, data: bytes, *,
+                              name: str = "payload.app.tar.gz") -> Path:
+    workspace = make_workspace(case)
+    path = workspace / name
+    path.write_bytes(gzip.compress(data))
     return path
 
 
@@ -186,6 +215,10 @@ class ValidArchiveTests(unittest.TestCase):
         self.assertEqual(evidence["supported_shape"]["top_level"], "Alloto.app")
         self.assertEqual(evidence["supported_shape"]["file_count"], 2)
         self.assertEqual(evidence["supported_shape"]["directory_count"], 3)
+        self.assertEqual(
+            evidence["supported_shape"]["uncompressed_stream_bytes"],
+            len(gzip.decompress(archive.read_bytes())),
+        )
         self.assertEqual(
             [member["path"] for member in evidence["supported_shape"]["members"]],
             [
@@ -242,18 +275,18 @@ class ValidArchiveTests(unittest.TestCase):
 
 
 class InputVerificationTests(unittest.TestCase):
-    def test_wrong_digest_size_and_bounds_are_rejected_before_staging(self):
+    def test_wrong_digest_size_and_bounds_are_rejected_after_the_safe_open(self):
         archive = valid_archive(self)
         digest, size = archive_identity(archive)
         with self.assertRaisesRegex(MODULE.ArchiveStageError, "size"):
-            MODULE.validate_archive(str(archive), digest, size + 1)
+            stage(archive, expected_size=size + 1)
         with self.assertRaisesRegex(MODULE.ArchiveStageError, "sha256"):
-            MODULE.validate_archive(str(archive), "f" * 64, size)
+            stage(archive, expected_sha256="f" * 64)
         with self.assertRaisesRegex(MODULE.ArchiveStageError, "absolute"):
-            MODULE.validate_archive(archive.name, digest, size)
+            MODULE.validate_archive(archive.name)
         with mock.patch.object(MODULE, "MAX_ARCHIVE_BYTES", 10):
             with self.assertRaisesRegex(MODULE.ArchiveStageError, "out of bounds"):
-                MODULE.validate_archive(str(archive), digest, size)
+                stage(archive)
 
     def test_symlink_directory_and_missing_archive_are_rejected(self):
         workspace = make_workspace(self)
@@ -262,11 +295,58 @@ class InputVerificationTests(unittest.TestCase):
         link.symlink_to(archive)
         directory = workspace / "directory.app.tar.gz"
         directory.mkdir()
-        digest, size = archive_identity(archive)
-        for candidate in (link, directory, workspace / "missing.app.tar.gz"):
+        missing = workspace / "missing.app.tar.gz"
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, "symlink"):
+            MODULE.validate_archive(str(link))
+        scratch = MODULE._prepare_scratch()
+        self.addCleanup(MODULE._remove_scratch_quietly, scratch)
+        destination = scratch / "snapshot.app.tar.gz"
+        for candidate in (link, directory, missing):
             with self.subTest(candidate=candidate):
                 with self.assertRaises(MODULE.ArchiveStageError):
-                    MODULE.validate_archive(str(candidate), digest, size)
+                    MODULE._copy_verified(candidate, destination, 1, "0" * 64)
+                self.assertFalse(destination.exists())
+
+    def test_symlink_is_refused_at_the_single_safe_open(self):
+        workspace = make_workspace(self)
+        archive = valid_archive(self)
+        link = workspace / "linked.app.tar.gz"
+        link.symlink_to(archive)
+        scratch = MODULE._prepare_scratch()
+        self.addCleanup(MODULE._remove_scratch_quietly, scratch)
+        destination = scratch / "snapshot.app.tar.gz"
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, "symlink"):
+            MODULE._copy_verified(link, destination, archive.stat().st_size, "0" * 64)
+        self.assertFalse(destination.exists())
+
+    def test_fifo_source_is_refused_without_blocking(self):
+        workspace = make_workspace(self)
+        fifo = workspace / "fifo.app.tar.gz"
+        os.mkfifo(fifo)
+        scratch = MODULE._prepare_scratch()
+        self.addCleanup(MODULE._remove_scratch_quietly, scratch)
+        destination = scratch / "snapshot.app.tar.gz"
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, "not a regular file"):
+            MODULE._copy_verified(fifo, destination, 1, "0" * 64)
+        self.assertFalse(destination.exists())
+
+    def test_source_is_not_hashed_before_the_bounded_snapshot_copy(self):
+        archive = valid_archive(self)
+        hashed: list[Path] = []
+        real = MODULE._sha256_file
+
+        def record(path):
+            hashed.append(Path(path))
+            return real(path)
+
+        with mock.patch.object(MODULE, "_sha256_file", side_effect=record):
+            evidence = stage(archive)
+        self.assertEqual(evidence["status"], "ready")
+        self.assertNotIn(archive.resolve(), [path.resolve() for path in hashed])
+        self.assertEqual(
+            evidence["verified_snapshot"]["sha256"],
+            hashlib.sha256(archive.read_bytes()).hexdigest(),
+        )
 
     def test_private_snapshot_reverifies_the_copied_bytes(self):
         archive = valid_archive(self)
@@ -368,6 +448,16 @@ class BoundsTests(unittest.TestCase):
             with self.assertRaisesRegex(MODULE.ArchiveStageError, "expands beyond"):
                 stage(archive)
 
+    def test_decompressed_bound_counts_metadata_before_tar_parse(self):
+        archive = valid_archive(self)
+        with mock.patch.object(MODULE, "MAX_EXPANDED_BYTES", 2048):
+            with mock.patch.object(
+                MODULE.tarfile, "open",
+                side_effect=AssertionError("tar was parsed before the bound"),
+            ):
+                with self.assertRaisesRegex(MODULE.ArchiveStageError, "expands beyond"):
+                    stage(archive)
+
     def test_path_depth_and_length_are_bounded(self):
         deep = app_entries()
         deep.append((
@@ -379,6 +469,75 @@ class BoundsTests(unittest.TestCase):
         with mock.patch.object(MODULE, "MAX_PATH_BYTES", 4):
             with self.assertRaisesRegex(MODULE.ArchiveStageError, "too long"):
                 stage(valid_archive(self))
+
+
+class StreamIntegrityTests(unittest.TestCase):
+    def assert_stream_rejected(self, archive: Path, pattern: str) -> None:
+        with self.assertRaisesRegex(MODULE.ArchiveStageError, pattern):
+            stage(archive)
+
+    def test_truncated_gzip_is_rejected_even_with_a_valid_tar_prefix(self):
+        archive = valid_archive(self, pad=False)
+        raw = archive.read_bytes()
+        workspace = make_workspace(self)
+        for cut in (8, 4, 1):
+            with self.subTest(cut=cut):
+                truncated = workspace / f"truncated-{cut}.app.tar.gz"
+                truncated.write_bytes(raw[:-cut])
+                self.assert_stream_rejected(truncated, "supported")
+
+    def test_corrupt_gzip_checksum_or_length_is_rejected(self):
+        archive = valid_archive(self, pad=False)
+        raw = archive.read_bytes()
+        workspace = make_workspace(self)
+        for offset, label in ((-8, "crc"), (-1, "length")):
+            with self.subTest(offset=offset):
+                corrupt = bytearray(raw)
+                corrupt[offset] ^= 0xFF
+                candidate = workspace / f"corrupt-{label}.app.tar.gz"
+                candidate.write_bytes(bytes(corrupt))
+                self.assert_stream_rejected(candidate, "supported")
+        trailing = workspace / "trailing-garbage.app.tar.gz"
+        trailing.write_bytes(raw + b"trailing garbage")
+        self.assert_stream_rejected(trailing, "supported")
+
+    def test_nonzero_bytes_after_the_tar_terminator_are_rejected(self):
+        data = tar_bytes(app_entries()) + b"trailing garbage"
+        archive = archive_from_decompressed(self, data)
+        self.assert_stream_rejected(archive, "nonzero bytes after the tar terminator")
+
+    def test_single_zero_block_terminator_is_rejected(self):
+        data = tar_bytes(app_entries())
+        end = member_end(data)
+        archive = archive_from_decompressed(self, data[:end + MODULE.TAR_BLOCK_BYTES])
+        self.assert_stream_rejected(archive, "terminator")
+
+    def test_missing_tar_terminator_is_rejected(self):
+        data = tar_bytes(app_entries())
+        end = member_end(data)
+        archive = archive_from_decompressed(self, data[:end])
+        self.assert_stream_rejected(archive, "truncated before the tar terminator")
+
+    def test_oversized_zero_padding_is_rejected(self):
+        data = tar_bytes(app_entries())
+        end = member_end(data)
+        padding = b"\0" * (MODULE.MAX_TAR_PADDING_BYTES + MODULE.TAR_BLOCK_BYTES)
+        archive = archive_from_decompressed(self, data[:end] + padding)
+        self.assert_stream_rejected(archive, "oversized zero padding")
+
+    def test_pax_extended_metadata_is_rejected(self):
+        long_name = "Alloto.app/Contents/" + "x" * 160
+        entries = app_entries()
+        entries.append((tarinfo(long_name, size=1), b"x"))
+        archive = build_archive(self, entries, format=tarfile.PAX_FORMAT)
+        self.assert_stream_rejected(archive, "extended metadata")
+
+    def test_gnu_long_name_metadata_is_rejected(self):
+        long_name = "Alloto.app/Contents/" + "x" * 160
+        entries = app_entries()
+        entries.append((tarinfo(long_name, size=1), b"x"))
+        archive = build_archive(self, entries, format=tarfile.GNU_FORMAT)
+        self.assert_stream_rejected(archive, "extended metadata")
 
 
 class ExpectedAppTests(unittest.TestCase):

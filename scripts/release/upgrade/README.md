@@ -149,20 +149,25 @@ python3 scripts/release/upgrade/macos_archive_stage.py \
 
 步骤与顺序：
 
-1. 输入必须是绝对路径的普通文件（不是符号链接），大小和 SHA-256 与参数完全一致，
-   且不超过更新器试验的 128 MiB 内存预算；
-2. 以 `O_NOFOLLOW` 打开输入，复制到受信临时根下新建的 0700 私有目录，在复制后的字节
-   上重新核对大小和 SHA-256；只有这份已核验快照会被解压；
-3. 解压边界为解压流 512 MiB、成员 128 个、单文件 256 MiB、路径 1024 字节、深度 8；
-   只接受目录和普通文件，拒绝符号链接、硬链接、设备、FIFO、稀疏成员、绝对路径、
-   `..`、重复成员和额外顶层项；
-4. 解压后要求 `Alloto.app` 是真实目录，`Contents/Info.plist` 和
+1. 输入必须是绝对路径（不是符号链接）。真正的大小、普通文件检查和 SHA-256 全部在
+   唯一一次 `O_NOFOLLOW|O_NONBLOCK` 打开后的描述符上完成，不会先对路径做一次无边界
+   哈希；大小必须与参数一致且不超过更新器试验的 128 MiB 内存预算；
+2. 同一描述符按块复制到受信临时根下新建的 0700 私有目录，边复制边计算 SHA-256，并
+   在复制后的字节上再次核对大小和摘要；只有这份已核验快照会被解压；
+3. 解压前先把整个 gzip 流有界解压到暂存文件：解压总量（含 tar 头、终止块和零填充）
+   不超过 512 MiB，并读完到 EOF 以验证每个 gzip 成员的 CRC、长度和结束标记，截断或
+   校验和错误的“合法前缀”不能通过；随后按 512 字节块校验连续 tar 布局，拒绝 pax /
+   GNU 扩展元数据，要求至少两个零块的规范终止符，终止符后只允许有界零填充；
+4. 解压边界为成员 128 个、单文件 256 MiB、路径 1024 字节、深度 8；只接受目录和普通
+   文件，拒绝符号链接、硬链接、设备、FIFO、稀疏成员、绝对路径、`..`、重复成员和额外
+   顶层项；
+5. 解压后要求 `Alloto.app` 是真实目录，`Contents/Info.plist` 和
    `Contents/MacOS/alloto-desktop` 是普通文件，`Info.plist` 的
    `CFBundleIdentifier=ai.alloto.desktop`、`CFBundleExecutable=alloto-desktop`、
    `CFBundlePackageType=APPL`、`CFBundleShortVersionString=<期望版本>`、
    `LSMinimumSystemVersion=12.0`；可执行文件必须有 owner 执行位，并且若提供
    `--expected-executable-sha256` 则必须逐字节匹配；
-5. 成功返回前删除整个私有暂存目录。流程不写 `/Applications`、真实安装路径、真实用户
+6. 成功返回前删除整个私有暂存目录。流程不写 `/Applications`、真实安装路径、真实用户
    配置或凭据，不联网，不调用子进程，不验证 Ed25519 签名，也不改变信任或更新策略。
    stdout 只有一个 JSON 证据文档，失败时退出码非 0。
 
@@ -183,8 +188,10 @@ python3 scripts/release/upgrade/macos_archive_stage.py \
    （绝对路径）仍都在暂存根内；
 - `.app.tar.gz` 支持的归档形状由钉死打包源码的 `tar -czf - Alloto.app` 直接导出；
   合成归档测试覆盖 BSD tar 的 10240 字节零填充、真实五项形状、额外资源、路径穿越、
-  绝对路径、额外顶层项、重复成员、符号链接/硬链接/FIFO、各级边界和 Info.plist/可执行
-  文件校验；审计钩子证明所有写入都在私有暂存根内、没有联网或子进程；
+  绝对路径、额外顶层项、重复成员、符号链接/硬链接/FIFO 成员、各级边界和
+  Info.plist/可执行文件校验；新增回归覆盖截断 gzip、CRC/长度损坏、终止符后非零字节、
+  单零块/缺失终止符、超大零填充、pax/GNU 扩展元数据，以及用 `O_NOFOLLOW|O_NONBLOCK`
+  拒绝符号链接和 FIFO 输入；审计钩子证明所有写入都在私有暂存根内、没有联网或子进程；
 - 对一份本机已有的受信打包产出真实 `.app.tar.gz`（约 6.45 MB）做了一次只读验证并通过；
   没有安装、挂载或启动它；
 - 全部新测试：`python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。

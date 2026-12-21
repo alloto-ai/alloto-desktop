@@ -17,9 +17,17 @@ self-contained app bundle cannot contain.
 
 The tool is deliberately narrow and inactive:
 
-* the input archive is opened without following symlinks, copied into a fresh
-  private scratch directory, and its exact size and SHA-256 are proven again on
-  the copied bytes before anything is extracted;
+* the input archive is opened exactly once, without following symlinks and
+  without blocking on a FIFO, and must prove to be a regular file after that
+  open; size and SHA-256 are proven on the bounded copy into a fresh private
+  scratch directory, never by a separate hash of the path;
+* the whole decompressed stream, including tar headers, terminator, and
+  permitted zero padding, is bounded before any tar parsing; the gzip CRC,
+  length, and end-of-stream marker must all verify;
+* the tar stream must have contiguous headers and a canonical terminator of at
+  least two zero blocks followed only by bounded zero padding; pax and GNU
+  extended metadata are rejected so a valid member prefix cannot hide or skip
+  data;
 * extraction is bounded by archive size, decompressed-stream size, member count,
   per-file size, total file size, path length, and path depth;
 * only directories and regular files are accepted. Symlinks, hard links,
@@ -64,6 +72,7 @@ import tempfile
 import time
 import traceback
 import types
+import zlib
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -95,6 +104,23 @@ MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_PATH_BYTES = 1024
 MAX_DEPTH = 8
 MAX_PLIST_BYTES = 1024 * 1024
+
+# Tar structural bounds. BSD tar and Python's tarfile both end the member list
+# with two 512-byte zero blocks and may then pad the uncompressed stream to a
+# 20-block record, so only that much zero padding is accepted.
+TAR_BLOCK_BYTES = 512
+TAR_TERMINATOR_BYTES = 2 * TAR_BLOCK_BYTES
+MAX_TAR_PADDING_BYTES = TAR_TERMINATOR_BYTES + 20 * TAR_BLOCK_BYTES
+TAR_ZERO_BLOCK = bytes(TAR_BLOCK_BYTES)
+# The trusted packaging script emits USTAR headers for this short bundle path.
+# pax/GNU extended metadata would hide variable-length blocks between members.
+TAR_METADATA_TYPES = (
+    tarfile.XHDTYPE,
+    tarfile.XGLTYPE,
+    tarfile.GNUTYPE_LONGNAME,
+    tarfile.GNUTYPE_LONGLINK,
+    getattr(tarfile, "SOLARIS_XHDTYPE", b"X"),
+)
 
 
 class ArchiveStageError(Exception):
@@ -186,48 +212,64 @@ def _remove_scratch_quietly(scratch: Path) -> None:
         pass
 
 
-def validate_archive(value: str, expected_sha256: str, expected_size: int) -> Path:
-    """Require the input to be the one verified regular archive file."""
+def validate_archive(value: str) -> Path:
+    """Reject an unusable archive argument before the single safe open.
+
+    The authoritative regular-file, size, and digest checks happen on the
+    descriptor opened for the bounded snapshot copy; no hash is taken here.
+    """
     raw = Path(value)
     if not raw.is_absolute():
         fail(f"--archive must be absolute: {value!r}")
     if raw.is_symlink():
         fail(f"--archive must not be a symlink: {raw}")
-    archive = raw.resolve()
-    if not archive.is_file():
-        fail(f"--archive is missing or not a regular file: {archive}")
-    info = archive.lstat()
+    try:
+        return raw.resolve()
+    except OSError as exc:
+        fail(f"could not resolve --archive {raw}: {exc}")
+
+
+def _open_regular(source: Path) -> tuple[int, os.stat_result]:
+    """Open exactly once without following symlinks or blocking on a FIFO."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        descriptor = os.open(source, flags)
+    except OSError as exc:
+        fail(f"could not open the archive without following symlinks: {exc}")
+    try:
+        info = os.fstat(descriptor)
+    except OSError as exc:
+        os.close(descriptor)
+        fail(f"could not inspect the opened archive: {exc}")
     if not stat.S_ISREG(info.st_mode):
-        fail(f"--archive is not a regular file: {archive}")
-    if info.st_size != expected_size:
-        fail(f"--archive size {info.st_size} != --archive-size {expected_size}")
-    if info.st_size <= 0 or info.st_size > MAX_ARCHIVE_BYTES:
-        fail(f"--archive size is out of bounds: {info.st_size}")
-    digest = _sha256_file(archive)
-    if digest != expected_sha256:
-        fail(f"--archive sha256 {digest} != --archive-sha256 {expected_sha256}")
-    return archive
+        os.close(descriptor)
+        fail(f"--archive is not a regular file: {source}")
+    return descriptor, info
 
 
 def _copy_verified(source: Path, destination: Path, expected_size: int,
                    expected_sha256: str) -> dict:
-    """Copy the archive into scratch and prove the copied bytes exactly."""
+    """Copy the archive into scratch and prove the copied bytes exactly.
+
+    One ``O_NOFOLLOW|O_NONBLOCK`` open is the only access to the source path.
+    The regular-file check, the size, and the SHA-256 are proven on that
+    descriptor and on the bounded copy; there is no earlier whole-file hash.
+    """
     _contained(destination.parent, destination, "verified archive snapshot")
-    try:
-        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError as exc:
-        fail(f"could not open the archive without following symlinks: {exc}")
+    source_fd, info = _open_regular(source)
     target_fd = -1
     created = False
     try:
-        info = os.fstat(source_fd)
-        if not stat.S_ISREG(info.st_mode):
-            fail("the archive is no longer a regular file")
         if info.st_size != expected_size:
-            fail("the archive size changed before the private snapshot")
-        target_fd = os.open(
-            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
-        )
+            fail(f"--archive size {info.st_size} != --archive-size {expected_size}")
+        if info.st_size <= 0 or info.st_size > MAX_ARCHIVE_BYTES:
+            fail(f"--archive size is out of bounds: {info.st_size}")
+        try:
+            target_fd = os.open(
+                destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+        except OSError as exc:
+            fail(f"could not create the private archive snapshot: {exc}")
         created = True
         digest = hashlib.sha256()
         copied = 0
@@ -235,10 +277,12 @@ def _copy_verified(source: Path, destination: Path, expected_size: int,
                 os.fdopen(target_fd, "wb") as target_stream:
             target_fd = -1
             while chunk := source_stream.read(COPY_CHUNK):
-                digest.update(chunk)
                 copied += len(chunk)
                 if copied > MAX_ARCHIVE_BYTES:
                     fail("the archive exceeded the byte bound while copying")
+                if copied > expected_size:
+                    fail("the archive grew beyond --archive-size while copying")
+                digest.update(chunk)
                 target_stream.write(chunk)
             target_stream.flush()
             os.fsync(target_stream.fileno())
@@ -260,26 +304,6 @@ def _copy_verified(source: Path, destination: Path, expected_size: int,
         fail("the private archive snapshot does not match --archive-sha256")
     os.chmod(destination, 0o600)
     return {"path": str(destination), "sha256": value, "size": copied}
-
-
-class _BoundedReader:
-    """Limit the decompressed bytes a tar reader can request."""
-
-    def __init__(self, raw, limit: int) -> None:
-        self.raw = raw
-        self.limit = limit
-        self.count = 0
-
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0 or size > self.limit - self.count:
-            size = self.limit - self.count + 1
-        if size <= 0:
-            size = 1
-        chunk = self.raw.read(size)
-        self.count += len(chunk)
-        if self.count > self.limit:
-            fail(f"the archive expands beyond the {self.limit}-byte bound")
-        return chunk
 
 
 def _member_parts(member: tarfile.TarInfo) -> tuple[str, ...]:
@@ -351,6 +375,117 @@ def _write_member(target: Path, source, expected: int) -> int:
     return written
 
 
+def _decompress(snapshot: Path, expanded: Path) -> int:
+    """Decompress the verified snapshot into scratch, bounded end to end.
+
+    The bound counts every decompressed byte, so tar headers, terminator, and
+    padding cannot buy extra room. Reading to EOF makes gzip verify each
+    member's CRC and length and reject a truncated stream, so a valid tar
+    prefix cannot pass on its own.
+    """
+    _contained(expanded.parent, expanded, "expanded archive")
+    try:
+        source_fd = os.open(snapshot, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        fail(f"could not open the verified archive snapshot: {exc}")
+    target_fd = -1
+    try:
+        info = os.fstat(source_fd)
+        if not stat.S_ISREG(info.st_mode):
+            fail("the verified archive snapshot is not a regular file")
+        try:
+            target_fd = os.open(
+                expanded, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600
+            )
+        except OSError as exc:
+            fail(f"could not create the expanded archive: {exc}")
+        total = 0
+        with os.fdopen(source_fd, "rb", closefd=False) as source, \
+                os.fdopen(target_fd, "wb") as target:
+            target_fd = -1
+            with gzip.GzipFile(fileobj=source, mode="rb") as stream:
+                while chunk := stream.read(COPY_CHUNK):
+                    total += len(chunk)
+                    if total > MAX_EXPANDED_BYTES:
+                        fail(f"the archive expands beyond the "
+                             f"{MAX_EXPANDED_BYTES}-byte bound")
+                    target.write(chunk)
+            target.flush()
+            os.fsync(target.fileno())
+    finally:
+        if target_fd >= 0:
+            os.close(target_fd)
+        os.close(source_fd)
+    if total < TAR_TERMINATOR_BYTES:
+        fail("the archive has no tar terminator")
+    return total
+
+
+def _scan_tar_blocks(expanded: Path, size: int) -> int:
+    """Prove the canonical USTAR block layout before any tar parsing.
+
+    Every header must start exactly where the previous member's data ends, so
+    no hidden metadata block can sit between members. pax and GNU extended
+    headers are rejected outright because the trusted packaging command emits
+    only USTAR headers for this bundle. The member list must end with at least
+    two zero blocks followed only by bounded zero padding.
+    """
+    _contained(expanded.parent, expanded, "expanded archive")
+    try:
+        descriptor = os.open(expanded, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        fail(f"could not open the expanded archive: {exc}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            fail("the expanded archive is not a regular file")
+        offset = 0
+        members = 0
+        while True:
+            if offset + TAR_BLOCK_BYTES > size:
+                fail("the archive is truncated before the tar terminator")
+            block = os.pread(descriptor, TAR_BLOCK_BYTES, offset)
+            if len(block) != TAR_BLOCK_BYTES:
+                fail("the archive is truncated before the tar terminator")
+            if block == TAR_ZERO_BLOCK:
+                break
+            try:
+                header = tarfile.TarInfo.frombuf(
+                    block, "utf-8", "surrogateescape"
+                )
+            except (tarfile.HeaderError, ValueError) as exc:
+                fail(f"the archive has an invalid tar header: {exc}")
+            members += 1
+            if members > MAX_MEMBERS:
+                fail(f"the archive has more than {MAX_MEMBERS} members")
+            if header.type in TAR_METADATA_TYPES:
+                fail(f"the archive contains unsupported extended metadata: "
+                     f"{header.type!r}")
+            if header.size < 0:
+                fail(f"the archive member has a negative size: {header.name!r}")
+            if header.isfile() and header.size > MAX_FILE_BYTES:
+                fail(f"archive file size is out of bounds: {header.name!r}")
+            offset += TAR_BLOCK_BYTES + (
+                (header.size + TAR_BLOCK_BYTES - 1) // TAR_BLOCK_BYTES
+            ) * TAR_BLOCK_BYTES
+        padding = size - offset
+        if padding < TAR_TERMINATOR_BYTES:
+            fail("the archive tar terminator is truncated")
+        if padding > MAX_TAR_PADDING_BYTES:
+            fail("the archive has oversized zero padding after the tar terminator")
+        position = offset
+        while position < size:
+            chunk = os.pread(descriptor, min(COPY_CHUNK, size - position), position)
+            if not chunk:
+                fail("the archive ended while checking the tar terminator")
+            if chunk.strip(b"\0"):
+                fail("the archive has nonzero bytes after the tar terminator")
+            position += len(chunk)
+        return offset
+    finally:
+        os.close(descriptor)
+
+
 def _extract(snapshot: Path, extracted: Path) -> dict:
     """Extract the supported shape into an empty private directory, bounded."""
     _contained(extracted.parent, extracted, "extraction root")
@@ -359,75 +494,83 @@ def _extract(snapshot: Path, extracted: Path) -> dict:
     if any(extracted.iterdir()):
         fail(f"extraction root is not empty: {extracted}")
 
+    expanded = extracted.parent / "payload.tar"
     members: list[dict] = []
     seen: set[str] = set()
     files = 0
     directories = 0
     total_bytes = 0
     try:
-        raw = snapshot.open("rb")
-    except OSError as exc:
-        fail(f"could not open the verified archive snapshot: {exc}")
-    try:
-        bounded = _BoundedReader(raw, MAX_EXPANDED_BYTES)
-        with gzip.GzipFile(fileobj=bounded, mode="rb") as decompressed:
-            with tarfile.open(fileobj=decompressed, mode="r|") as archive:
-                for member in archive:
-                    if len(members) >= MAX_MEMBERS:
-                        fail(f"the archive has more than {MAX_MEMBERS} members")
-                    parts = _member_parts(member)
-                    if member.name in seen:
-                        fail(f"the archive repeats a member: {member.name!r}")
-                    seen.add(member.name)
-                    if member.issparse():
-                        fail(f"the archive contains a sparse member: {member.name!r}")
-                    target = extracted.joinpath(*parts)
-                    _contained(extracted, target, f"archive member {member.name!r}")
+        expanded_size = _decompress(snapshot, expanded)
+        terminator_offset = _scan_tar_blocks(expanded, expanded_size)
+        expected_offset = 0
+        with tarfile.open(expanded, mode="r:") as archive:
+            for member in archive:
+                if len(members) >= MAX_MEMBERS:
+                    fail(f"the archive has more than {MAX_MEMBERS} members")
+                if member.offset != expected_offset:
+                    fail(f"the archive has unrecognized blocks before "
+                         f"{member.name!r}")
+                if member.pax_headers:
+                    fail(f"the archive contains unsupported extended metadata: "
+                         f"{member.name!r}")
+                parts = _member_parts(member)
+                if member.name in seen:
+                    fail(f"the archive repeats a member: {member.name!r}")
+                seen.add(member.name)
+                if member.issparse():
+                    fail(f"the archive contains a sparse member: {member.name!r}")
+                target = extracted.joinpath(*parts)
+                _contained(extracted, target, f"archive member {member.name!r}")
 
-                    if member.isdir():
-                        _ensure_parents(extracted, target)
-                        if target.is_symlink() or target.exists():
-                            fail(f"archive directory is repeated or redirected: {target}")
-                        try:
-                            target.mkdir(mode=0o700)
-                        except OSError as exc:
-                            fail(f"could not create archive directory {target}: {exc}")
-                        directories += 1
-                        kind = "directory"
-                    elif member.isfile():
-                        if member.size < 0 or member.size > MAX_FILE_BYTES:
-                            fail(f"archive file size is out of bounds: {member.name!r}")
-                        total_bytes += member.size
-                        if total_bytes > MAX_EXPANDED_BYTES:
-                            fail("the archive files exceed the extracted byte bound")
-                        _ensure_parents(extracted, target)
-                        if target.is_symlink() or target.exists():
-                            fail(f"archive file is repeated or redirected: {target}")
-                        source = archive.extractfile(member)
-                        if source is None:
-                            fail(f"archive file has no readable body: {member.name!r}")
-                        try:
-                            written = _write_member(target, source, member.size)
-                        finally:
-                            source.close()
-                        os.chmod(target, 0o700 if member.mode & 0o100 else 0o600)
-                        files += 1
-                        kind = "file"
-                    else:
-                        fail(f"archive has an unsupported member type: {member.name!r}")
+                if member.isdir():
+                    _ensure_parents(extracted, target)
+                    if target.is_symlink() or target.exists():
+                        fail(f"archive directory is repeated or redirected: {target}")
+                    try:
+                        target.mkdir(mode=0o700)
+                    except OSError as exc:
+                        fail(f"could not create archive directory {target}: {exc}")
+                    directories += 1
+                    kind = "directory"
+                elif member.isfile():
+                    if member.size < 0 or member.size > MAX_FILE_BYTES:
+                        fail(f"archive file size is out of bounds: {member.name!r}")
+                    total_bytes += member.size
+                    if total_bytes > MAX_EXPANDED_BYTES:
+                        fail("the archive files exceed the extracted byte bound")
+                    _ensure_parents(extracted, target)
+                    if target.is_symlink() or target.exists():
+                        fail(f"archive file is repeated or redirected: {target}")
+                    source = archive.extractfile(member)
+                    if source is None:
+                        fail(f"archive file has no readable body: {member.name!r}")
+                    try:
+                        written = _write_member(target, source, member.size)
+                    finally:
+                        source.close()
+                    os.chmod(target, 0o700 if member.mode & 0o100 else 0o600)
+                    files += 1
+                    kind = "file"
+                else:
+                    fail(f"archive has an unsupported member type: {member.name!r}")
 
-                    members.append({
-                        "path": member.name,
-                        "kind": kind,
-                        "mode": f"{member.mode & 0o777:o}",
-                        "size": member.size,
-                    })
+                expected_offset = member.offset_data + (
+                    (member.size + TAR_BLOCK_BYTES - 1) // TAR_BLOCK_BYTES
+                ) * TAR_BLOCK_BYTES
+                members.append({
+                    "path": member.name,
+                    "kind": kind,
+                    "mode": f"{member.mode & 0o777:o}",
+                    "size": member.size,
+                })
+        if expected_offset != terminator_offset:
+            fail("the archive member layout does not match its tar terminator")
     except (ArchiveStageError,):
         raise
-    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError, ValueError) as exc:
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError, ValueError,
+            zlib.error) as exc:
         fail(f"the archive is not a supported .app.tar.gz stream: {exc}")
-    finally:
-        raw.close()
 
     if files == 0:
         fail("the archive contains no regular files")
@@ -437,6 +580,7 @@ def _extract(snapshot: Path, extracted: Path) -> dict:
         "file_count": files,
         "directory_count": directories,
         "uncompressed_file_bytes": total_bytes,
+        "uncompressed_stream_bytes": expanded_size,
     }
 
 
@@ -567,7 +711,7 @@ def stage_archive(archive_value: str, expected_sha256: str, expected_size: int,
         fail("--expected-executable-sha256 must be 64 lowercase hexadecimal characters")
     if VERSION.fullmatch(expected_version) is None:
         fail("--expected-version must be a stable X.Y.Z version")
-    source = validate_archive(archive_value, expected_sha256, expected_size)
+    source = validate_archive(archive_value)
     scratch = _prepare_scratch()
     try:
         snapshot = scratch / "payload.app.tar.gz"
@@ -599,6 +743,7 @@ def stage_archive(archive_value: str, expected_sha256: str, expected_size: int,
                 "file_bytes": MAX_FILE_BYTES,
                 "path_bytes": MAX_PATH_BYTES,
                 "depth": MAX_DEPTH,
+                "tar_padding_bytes": MAX_TAR_PADDING_BYTES,
             },
             "scratch": {"path": str(scratch), "removed": False},
             "writes": {
