@@ -1158,35 +1158,13 @@ class Trial:
                   "enlarged": (after["width"] > before["width"]
                                or after["height"] > before["height"]),
                   "source": "macos-window-resize.swift screen frame below the menu bar"}
-        fullscreen = {"attempted": True}
-        completed = self.gui_swift(self.resize_helper, str(pid), "--fullscreen", timeout=60)
-        if completed.returncode != 0:
-            fullscreen["attempted"] = False
-            fullscreen["error"] = (completed.stderr.strip()
-                                   or completed.stdout.strip())[-400:]
-        else:
-            for _ in range(20):
-                time.sleep(0.2)
-                current, _ = self.gui_bounds(pid)
-                if (current is not None
-                        and (current["width"] > after["width"]
-                             or current["height"] > after["height"])):
-                    fullscreen["after"] = current
-                    fullscreen["enlarged"] = True
-                    after = current
-                    break
-            else:
-                fullscreen["enlarged"] = False
-        record["after_fullscreen"] = after
-        record["fullscreen"] = fullscreen
         if (after["width"] < before["width"] or after["height"] < before["height"]):
             fail(f"prepare window: resize shrank or lost the PID-owned window "
                  f"{before} -> {after}")
         self.prepared_windows[pid] = record
         self.log("prepared the native GUI window geometry", pid=pid,
                  before=f"{before['width']}x{before['height']}",
-                 after=f"{after['width']}x{after['height']}",
-                 fullscreen=fullscreen.get("enlarged"))
+                 after=f"{after['width']}x{after['height']}")
         return record
 
     @staticmethod
@@ -1357,6 +1335,16 @@ class Trial:
         bounds, reason = self.gui_bounds(pid)
         if bounds is None:
             fail(f"scroll: no provable window for pid {pid}: {reason}")
+        # A synthetic mouse move alone does not reliably make the target the key
+        # window or establish GPUI's scroll hitbox in this guest. Click an empty
+        # right-margin point (outside the centered content column) first.
+        focus_x = bounds["x"] + bounds["width"] - 24
+        focus_y = bounds["y"] + 64
+        focused = self.gui_swift(self.input_helper, "click",
+                                 f"{focus_x:.1f}", f"{focus_y:.1f}", timeout=60)
+        if focused.returncode != 0:
+            fail(f"scroll focus click failed: {focused.stderr.strip()[-300:]}")
+        time.sleep(0.25)
         x = bounds["x"] + bounds["width"] / 2
         y = bounds["y"] + bounds["height"] / 2
         completed = self.gui_swift(self.input_helper, "scroll",
@@ -1364,7 +1352,8 @@ class Trial:
         if completed.returncode != 0:
             fail(f"scroll failed: {completed.stderr.strip()[-300:]}")
         time.sleep(0.4)
-        return {"lines": lines, "point": [round(x, 1), round(y, 1)]}
+        return {"lines": lines, "point": [round(x, 1), round(y, 1)],
+                "focus_point": [round(focus_x, 1), round(focus_y, 1)]}
 
     def gui_capture(self, pid: int, label: str) -> dict:
         screenshot = self.gui_screenshot(pid, label)

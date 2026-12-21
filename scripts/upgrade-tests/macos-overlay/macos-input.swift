@@ -8,7 +8,7 @@
 //
 // `click` moves the cursor to the global display point, then posts a left mouse
 // down/up pair. `scroll` moves the cursor and posts a continuous pixel wheel
-// event (30 px per requested line; negative lines scroll the content down).
+// event (32 px per requested line; negative lines scroll the content down).
 // `cmd-q` posts Command-Q to the current frontmost application. `terminate` asks
 // AppKit to terminate the process normally (a graceful quit request, not
 // SIGKILL). Posting input events requires the calling process to be allowed
@@ -60,16 +60,20 @@ case "scroll":
     let point = CGPoint(x: x, y: y)
     post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
     // GPUI updates its scroll hitbox from the mouse-move event. Give the window
-    // server a visible-session turn before posting the wheel event.
+    // server a visible-session turn before posting the wheel events.
     usleep(350_000)
-    if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
-                           wheel1: lines * 30, wheel2: 0, wheel3: 0) {
-        event.location = point
-        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-        event.post(tap: .cghidEventTap)
+    let step = lines * 8
+    for _ in 0..<4 {
+        if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                               wheel1: step, wheel2: 0, wheel3: 0) {
+            event.location = point
+            event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+            event.post(tap: .cghidEventTap)
+        }
+        usleep(50_000)
     }
     usleep(500_000)
-    print("posted scroll \(lines) lines (\(lines * 30) px) at \(x),\(y)")
+    print("posted scroll \(lines) lines (\(lines * 32) px) at \(x),\(y)")
     exit(0)
 case "cmd-q":
     let source = CGEventSource(stateID: .hidSystemState)
