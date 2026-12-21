@@ -573,6 +573,11 @@ class Trial:
                 '(allow file-write* (subpath "/private/var/folders"))',
                 '(allow file-write* (literal "/dev/null"))',
                 f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
+                # Keychain access through securityd does not need a direct file
+                # read, so deny the daemon services too.
+                '(deny mach-lookup (global-name "com.apple.securityd"))',
+                '(deny mach-lookup (global-name "com.apple.trustd"))',
+                '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
                 f'(deny file-read* (subpath "{real_home}/.claude"))',
                 f'(deny file-read* (subpath "{real_home}/.codex"))',
                 f'(deny file-read* (subpath "{real_home}/.config"))',
@@ -593,6 +598,11 @@ class Trial:
                 "(deny network-outbound)",
                 "(deny network-inbound)",
                 f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
+                # Keychain access through securityd does not need a direct file
+                # read, so deny the daemon services too.
+                '(deny mach-lookup (global-name "com.apple.securityd"))',
+                '(deny mach-lookup (global-name "com.apple.trustd"))',
+                '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
                 f'(deny file-read* (subpath "{real_home}/.claude"))',
                 f'(deny file-read* (subpath "{real_home}/.codex"))',
                 f'(deny file-read* (subpath "{real_home}/.config"))',

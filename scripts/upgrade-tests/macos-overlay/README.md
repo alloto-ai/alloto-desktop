@@ -20,9 +20,10 @@ separate mode.
 
 This is **not** a release, updater, or automatic-rollback harness. It never
 touches `/Applications`, a real client config, a real credential, or a real
-keychain item, and it never contacts a production update source or gateway. In
-the persistence mode it uses only the disposable guest account's actual
-`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
+keychain item, and it never contacts a production update source or gateway. Both
+sandbox profiles deny direct Keychain file reads and the `securityd`/`trustd`
+Mach services, so a launch cannot cause real keychain access. In
+the persistence mode it uses only the disposable guest account's actual`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
 Darwin's account database (not `HOME`), and it never prepopulates that file.
 
 ## Inputs and version derivation
