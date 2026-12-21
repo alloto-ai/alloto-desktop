@@ -106,9 +106,11 @@ cache, and its CLI only refuses with exit `2`. The separate Round 4 A2 trial
 below exercises the fixture-scale download/vendor/offline boundary; it does not
 prove the full closure. The later registry-intake slice derives and verifies
 only the 638 immutable crates.io archives when manually dispatched from `main`.
-The full 659-package closure, the 18 Git pins, 3 workspace packages, cold
-offline build, hosted toolchain provenance, network isolation, process
-cleanup, and cancellation remain unproved. Synthetic coverage:
+The later Git-source-intake slice verifies only the 18 Git-pinned GPUI
+workspace package manifests at their fixed commit and root tree when manually
+dispatched from `main`. The full 659-package closure, the three workspace
+packages, cold offline build, hosted toolchain provenance, network isolation,
+process cleanup, and cancellation remain unproved. Synthetic coverage:
 
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
@@ -301,6 +303,96 @@ benign synthetic tests and actionlint on a host:
 /usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_registry_intake.py' -v
 /usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
 actionlint .github/workflows/d1-registry-intake.yml
+```
+
+## Git source intake — Round 4 A2 continuation
+
+Workflow: `.github/workflows/d1-git-source-intake.yml`
+Check: `git-source-intake`
+
+This is a separate, input-free `workflow_dispatch` job for the exact
+`alloto-ai/alloto-desktop` `main` ref on a GitHub-hosted `macos-15` runner. An
+exact shell guard runs before the pinned trusted checkout action and checks
+the manual event, repository, ref, workflow ref, 64-character SHA plus the
+trusted `github-hosted`/`macOS`/`ARM64` runner markers; the action checks out
+that exact SHA and a post-check binds `HEAD` to it. The Python launch check
+repeats the same context and runner checks. Both the synthetic tests and the
+intake use the approved isolated interpreter invocation
+`/usr/bin/python3 -I -B -S`. The job uses a read-only token. It does not use a
+candidate, `#17`, `#31`, `#36`, `sudo`, new accounts, a build, a cache,
+publish, deploy, or client/user configuration. The separate #58
+registry-intake slice verified the 638 crates.io archives on hosted macOS;
+this slice does not repeat or claim that work.
+
+The script verifies the `#42` module bytes before import/exec and requires the
+exact reviewed `5c2d40d` lock and ledger pins plus agreement with the `#42`
+module origin and revision constants. It derives the 18 Git package identities
+(name, version and the fixed
+`git+https://github.com/zed-industries/gpui?rev=531fd5df2f7fb9c6f8406f885c5254dfa5755ba9#531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`
+source) from the reviewed ledger, and re-validates the exact lower-case HTTPS
+`github.com/zed-industries/gpui` origin and full 40-character pin before use;
+the fetch re-checks the single-entry origin and revision allowlists before it
+runs Git. Any other origin, revision, checksum, identity or count fails closed;
+there is no URL, path, flag or environment override.
+
+The script creates a private `0700` scratch directory under the fixed Darwin
+temp parent, initialises a bare SHA-1 repository from an empty template and
+runs one depth-1 fetch of only the pinned commit from the fixed HTTPS origin.
+The child environment is built from scratch (no ambient `HOME`, `GIT_*`,
+proxy, `SSL_*` or credential variables): global and system Git config are
+`/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_COUNT=0`, ceiling
+directories are pinned to the scratch root, and only the `https` transport
+protocol is allowed. `core.hooksPath` points at an empty scratch directory;
+there are no tags, no submodules, no checkout, no repo-controlled hook,
+filter, script or asset execution, no proxy, no credential helper or askpass
+prompt, netrc/credential-store use is unavailable through the empty
+environment and cleared helper, HTTP empty and proactive authentication are
+explicitly disabled (`http.emptyAuth=false`, `http.proactiveAuth=none`), no
+redirects (`http.followRedirects=false`), no fallback origin and no weaker TLS
+policy (`http.sslVerify=true`). The scratch repository must contain no refs,
+no `FETCH_HEAD`, no packed refs, no remote/url/hook config keys and only the
+empty-template object store layout (an empty legacy `branches` directory is
+tolerated).
+
+The script rehashes the raw commit and root tree objects with Git's own SHA-1
+object format, requires the commit to equal the reviewed pin, and bounds the
+accepted fetched store (256 MiB and 50000 objects), tree listing (20000
+entries), tree/commit objects and each `Cargo.toml` manifest (256 KiB, at most
+512 candidates). It reads only regular-file `Cargo.toml` blobs from the pinned
+tree; symlink and gitlink entries are never followed. It parses each manifest
+as a bounded TOML subset, resolves `[workspace.package]` version inheritance,
+and requires every one of the 18 ledger identities to match exactly one
+workspace manifest in the pinned commit tree. The tree ID is recorded, not
+independently pinned by the `#42` ledger. The 300-second fetch and 60-second
+plumbing deadlines apply before shutdown; the workflow's 30-minute job timeout
+bounds the run. Each Git command's stdout and stderr are capped while read.
+On overflow or timeout, the runner attempts to terminate the direct child and
+waits up to five seconds, then attempts to kill it and waits up to five more
+seconds if necessary. It fails explicitly if reaping cannot be confirmed and
+never echoes captured output. The output cap is not a cap on the fetch
+transport's pack download.
+The accepted-store bounds are enforced only after the single fixed-origin
+shallow fetch and before any manifest is read; the Python layer does not impose
+a streaming byte cap on Git's HTTP transport, and process-tree cleanup and
+cancellation on timeout are not proved. An oversized report falls back to a
+bounded failed document and the process exits nonzero even if verification
+otherwise passed. The private scratch repository is removed after the run and
+nothing is retained for a build or cache. The bounded report goes directly to
+the job log and no report file is written.
+
+When manually dispatched, this slice is limited to verifying the fixed commit,
+its root tree and the 18 workspace package manifest identities; the 638
+crates.io archives (the separate #58 slice), the three workspace packages,
+cold offline build, lifecycle, cancellation, process cleanup, accounts,
+candidate execution and the full 659-package closure remain separate unproved
+work. The workflow is not dispatched by this branch; it must be merged and
+manually dispatched from `main`. Run only the benign synthetic tests and
+actionlint on a host:
+
+```sh
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_git_source_intake.py' -v
+/usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests -p 'test_d1_dependency_inputs.py' -v
+actionlint .github/workflows/d1-git-source-intake.yml
 ```
 
 ## Verification
