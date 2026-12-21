@@ -15,9 +15,9 @@
 //! locked item returns a typed error instead of a prompt.
 //!
 //! This test uses one build and therefore checks the authorized same-build
-//! lifecycle. A different build must be denied by the default app-bound access
-//! object; that is checked by
-//! `scripts/tests/credentials-native-cross-build.sh`.
+//! lifecycle, including the noninteractive (startup/background) read path. A
+//! different build must be denied by the default app-bound access object; that
+//! is checked by `scripts/tests/credentials-native-cross-build.sh`.
 
 #![cfg(target_os = "macos")]
 
@@ -216,6 +216,19 @@ impl DisposableKeychain {
         run_security(&["default-keychain", "-s", &path.to_string_lossy()]);
         wait_for_process_default(path);
     }
+
+    /// Allow Keychain prompts for the next call. Dropping the scoped lock
+    /// restores the process-wide "interaction allowed" state.
+    fn allow_interaction(&mut self) {
+        self.interaction = None;
+    }
+
+    /// Disable prompts again after a call that needed "allowed" as the
+    /// starting policy.
+    fn disable_interaction(&mut self) {
+        self.interaction =
+            Some(SecKeychain::disable_user_interaction().expect("disable keychain prompts"));
+    }
 }
 
 impl Drop for DisposableKeychain {
@@ -273,7 +286,7 @@ fn assert_found(outcome: ReadOutcome, expected: &str) {
 
 #[test]
 fn missing_first_create_replace_reopen_delete_and_failures() {
-    let Some(fixture) = DisposableKeychain::new() else {
+    let Some(mut fixture) = DisposableKeychain::new() else {
         return;
     };
     assert!(
@@ -341,6 +354,45 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     let store = CredentialStore::native().expect("reopen the disposable keychain");
     assert_found(store.read().expect("read after reopen"), SECOND_KEY);
 
+    // A background load must not prompt for a key this build can already
+    // decrypt. Starting from "interaction allowed" proves the call installs
+    // and then restores the temporary no-prompt policy. No Keychain call is
+    // made in the brief window where interaction is allowed: the only call is
+    // `read_noninteractive`, which disables it again before reading.
+    fixture.allow_interaction();
+    assert!(
+        SecKeychain::user_interaction_allowed().expect("read interaction policy"),
+        "the fixture must allow interaction before the noninteractive read"
+    );
+    assert_found(
+        store
+            .read_noninteractive()
+            .expect("noninteractive read of an authorized item"),
+        SECOND_KEY,
+    );
+    assert!(
+        SecKeychain::user_interaction_allowed().expect("read interaction policy"),
+        "a noninteractive read must restore the previous interaction policy"
+    );
+
+    // If the caller already disabled interaction, the noninteractive read must
+    // not re-enable it when it returns.
+    fixture.disable_interaction();
+    assert!(
+        !SecKeychain::user_interaction_allowed().expect("read interaction policy"),
+        "the fixture must have interaction disabled"
+    );
+    assert_found(
+        store
+            .read_noninteractive()
+            .expect("noninteractive read with interaction already disabled"),
+        SECOND_KEY,
+    );
+    assert!(
+        !SecKeychain::user_interaction_allowed().expect("read interaction policy"),
+        "a noninteractive read must not clobber an existing no-prompt policy"
+    );
+
     // A locked keychain with interaction disabled is a typed failure, not a
     // prompt or a plaintext fallback.
     fixture.lock();
@@ -354,6 +406,22 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
     );
     assert!(!format!("{denied:?}").contains(SECOND_KEY));
     assert!(!denied.to_string().contains(SECOND_KEY));
+
+    // The same locked read through the background path must also fail typed
+    // and leave the item untouched for the later unlock.
+    let denied_background = store
+        .read_noninteractive()
+        .map(|_| ())
+        .expect_err("locked noninteractive read must fail");
+    assert!(
+        matches!(
+            denied_background,
+            CredentialError::InteractionRequired | CredentialError::AccessDenied
+        ),
+        "unexpected locked noninteractive-read error: {denied_background:?}"
+    );
+    assert!(!format!("{denied_background:?}").contains(SECOND_KEY));
+    assert!(!denied_background.to_string().contains(SECOND_KEY));
 
     // A failed replace keeps the previous value when the write is refused
     // while locked.
@@ -369,6 +437,12 @@ fn missing_first_create_replace_reopen_delete_and_failures() {
 
     fixture.unlock();
     assert_found(store.read().expect("read after unlock"), SECOND_KEY);
+    assert_found(
+        store
+            .read_noninteractive()
+            .expect("noninteractive read after unlock"),
+        SECOND_KEY,
+    );
 
     // Delete.
     assert_eq!(store.remove().expect("remove"), RemoveOutcome::Removed);

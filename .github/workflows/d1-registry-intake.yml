@@ -1,0 +1,99 @@
+# Round 4 A2 continuation: immutable crates.io registry intake.
+#
+# Input-free, manual-only.  This is deliberately not the D1 candidate gate and
+# it does not build Alloto.  It reuses the pinned #42 ledger and downloads only
+# the 638 crates.io registry archives named by the reviewed 5c2d40d Cargo.lock.
+# Each URL is derived from the exact ledger name/version, limited to the fixed
+# lower-case HTTPS static.crates.io origin, fetched without following redirects
+# or using a proxy/auth/cookie handler, bounded by byte limits, checked against
+# the pinned SHA-256 and hashed in memory without persisting any archive.
+#
+# The exact repository/ref/workflow/SHA guard plus trusted github-hosted,
+# macOS and ARM64 runner markers run in shell before the pinned trusted
+# checkout action; expressions are only passed through
+# env, never interpolated into shell source.  Both tests and intake use the
+# approved isolated Python invocation (-I -B -S, no ambient startup hooks).
+# The script verifies #42 bytes before import/exec and refuses outside the
+# exact hosted main context.  It hashes capped response chunks in memory
+# without persisting archives; there is no cleanup step.  No candidate, #17,
+# #31 or #36 execution, build, cache, accounts, sudo, lifecycle, cancellation,
+# publish or deploy is used.  The 18 Git-pinned packages, 3 workspace packages
+# and cold offline build remain separate reviewed work.  See
+# scripts/tests/README.md.
+
+name: d1-registry-intake
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d1-registry-intake
+  cancel-in-progress: false
+
+jobs:
+  registry-intake:
+    name: registry intake
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'alloto-ai/alloto-desktop' &&
+      github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Validate exact dispatch
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPOSITORY: ${{ github.repository }}
+          REF: ${{ github.ref }}
+          WORKFLOW_NAME: ${{ github.workflow }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SHA: ${{ github.sha }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+          [[ "$EVENT_NAME" == "workflow_dispatch" ]]
+          [[ "$REPOSITORY" == "alloto-ai/alloto-desktop" ]]
+          [[ "$REF" == "refs/heads/main" ]]
+          [[ "$WORKFLOW_NAME" == "d1-registry-intake" ]]
+          [[ "$WORKFLOW_REF" == "alloto-ai/alloto-desktop/.github/workflows/d1-registry-intake.yml@refs/heads/main" ]]
+          [[ "$SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$RUNNER_ENVIRONMENT" == "github-hosted" ]]
+          [[ "$RUNNER_OS" == "macOS" ]]
+          [[ "$RUNNER_ARCH" == "ARM64" ]]
+
+      - name: Check out the exact dispatch commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Bind checkout to dispatch SHA
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$SHA" ]]
+          [[ -z "$(git status --porcelain)" ]]
+
+      - name: Verify reviewed pins and synthetic tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests \
+            -p 'test_d1_registry_intake.py' -v
+          /usr/bin/python3 -I -B -S -m unittest discover -s scripts/tests \
+            -p 'test_d1_dependency_inputs.py' -v
+
+      - name: Verify the 638 immutable registry archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec /usr/bin/python3 -I -B -S scripts/tests/d1_registry_intake.py

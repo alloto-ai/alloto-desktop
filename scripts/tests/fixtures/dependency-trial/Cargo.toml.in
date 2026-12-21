@@ -1,0 +1,13 @@
+[package]
+name = "alloto-preflight-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+cfg-if = "=1.0.0"
+alloto-preflight-git = { git = "@GIT_URL@", rev = "@GIT_REV@" }
+
+[[bin]]
+name = "alloto-preflight-fixture"
+path = "src/main.rs"

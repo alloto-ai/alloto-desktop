@@ -808,19 +808,22 @@ mod loopback_tests {
     }
 
     #[test]
-    fn an_old_gateway_without_metadata_publishes_plain_strings() {
+    fn an_old_gateway_without_metadata_is_unannotated_and_never_writes() {
         // Pre-#356 gateways send only `id`/`name`, with no `display_name` or
-        // `behaves_as`. Eligible rows must stay bare strings, never objects.
+        // `behaves_as`. A successful catalog with no eligible explicit
+        // annotation is unannotated: the desktop mapping must not write a
+        // plain-string list.
         let (port, _, handle) = serve(response_with_body(
             br#"{"data":[{"id":"claude-a","name":"Display A"},{"id":"claude-b"}]}"#,
         ));
         let catalog = fetch(port).unwrap();
         handle.join().unwrap();
 
-        let InferenceModelsUpdate::Replace(models) = plan_inference_models(&catalog, None) else {
-            panic!("expected a replacement list");
-        };
-        assert_eq!(models.to_json(), json!(["claude-a", "claude-b"]));
+        let update = plan_inference_models(&catalog, Some(&json!(["claude-old"])));
+        assert_eq!(update, InferenceModelsUpdate::NoExplicitAnnotation);
+        assert!(update.is_unannotated());
+        assert!(!update.should_write());
+        assert_eq!(update.replacement(), None);
     }
 
     #[test]

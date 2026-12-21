@@ -9,7 +9,6 @@ example fixture, and the workflow contract with a stub.
 from __future__ import annotations
 
 import hashlib
-import importlib.util
 import io
 import json
 import os
@@ -19,20 +18,29 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+REVIEWED_MODULE_SHA256 = (
+    "adc9806c765f292115b0210803e303c148378954e2be6a0fefbb37b24651f990"
+)
 
 
 def load_module(name: str, path: Path):
-    spec = importlib.util.spec_from_file_location(name, path)
-    assert spec and spec.loader
-    module = importlib.util.module_from_spec(spec)
+    data = path.read_bytes()
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != REVIEWED_MODULE_SHA256:
+        raise AssertionError(f"pinned module bytes changed: {path.name}")
+    module = types.ModuleType(name)
+    module.__file__ = str(path)
+    module.__package__ = ""
     sys.modules[name] = module
-    spec.loader.exec_module(module)
+    code = compile(data, str(path), "exec")
+    exec(code, module.__dict__)
     return module
 
 

@@ -39,6 +39,15 @@ pub enum CredentialStatus {
 /// behavior without touching a real credential API.
 pub(crate) trait Backend: Send + Sync {
     fn read(&self) -> Result<ReadOutcome, CredentialError>;
+
+    /// Read without allowing an operating-system prompt.
+    ///
+    /// Backends that can suppress prompts override this. The default keeps
+    /// the read contract unchanged for stores that cannot show a prompt.
+    fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
+        self.read()
+    }
+
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError>;
     fn remove(&self) -> Result<RemoveOutcome, CredentialError>;
 

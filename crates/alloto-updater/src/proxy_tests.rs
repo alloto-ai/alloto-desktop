@@ -1588,3 +1588,9 @@ fn fixture_key() -> Result<UpdateKey, String> {
 }
 
 mod native_platform_tests;
+
+// The signed trial drives the local signing helper, whose private-key
+// operations are macOS-only; the inert loopback transport tests above stay
+// available on every platform.
+#[cfg(target_os = "macos")]
+mod signing_trial;
