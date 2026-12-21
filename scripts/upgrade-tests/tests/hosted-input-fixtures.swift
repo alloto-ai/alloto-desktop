@@ -66,4 +66,62 @@ checkRefresh("cleared after one refresh", [.targetBoundsChanged, nil], posts: 1,
              reason: nil)
 checkRefresh("still obstructed", [.foreignWindowAtPoint, .foregroundUnproven], posts: 0,
              pauses: 1, reason: (.foreignWindowAtPoint, .foregroundUnproven))
+
+// A scroll tries a small fixed interior set of the same captured window, and
+// only moves on after an event-free foreign-at-point refusal.
+func checkScroll(_ label: String, windows: [[String: Any]], foreground: Bool = true,
+                 posts expectedPosts: [CGPoint], blocked expectedBlocked: Int,
+                 probes expectedProbes: Int, failure expectedFailure: CGPoint?) {
+    let candidates = scrollPoints(around: CGPoint(x: 410, y: 320), in: capture)
+    guard candidates.first == CGPoint(x: 410, y: 320), candidates.count == 4,
+          candidates == scrollPoints(around: CGPoint(x: 410, y: 320), in: capture),
+          candidates.allSatisfy({ capture.contains($0) })
+    else {
+        FileHandle.standardError.write(Data("scroll candidates \(label): \(candidates)\n".utf8))
+        exit(1)
+    }
+    var posts: [CGPoint] = []
+    var probes = 0
+    let outcome = postScrollProbed(points: candidates) { point in
+        probes += 1
+        guard let reason = obstructionReason(pid: 123, windowID: 42, bounds: capture,
+                                             point: point, windows: windows, foreground: foreground)
+        else {
+            posts.append(point)
+            return (nil, true)
+        }
+        return ((reason, reason), false)
+    }
+    guard posts == expectedPosts, outcome.blocked == expectedBlocked, probes == expectedProbes,
+          outcome.failed?.point == expectedFailure, (outcome.posted != nil) == (expectedFailure == nil)
+    else {
+        FileHandle.standardError.write(Data(
+            ("scroll \(label): posts \(posts), blocked \(outcome.blocked), probes \(probes), "
+             + "posted \(String(describing: outcome.posted)), "
+             + "failed \(String(describing: outcome.failed))\n").utf8))
+        exit(1)
+    }
+}
+let centreOnly = window(60, 99, 20, CGRect(x: 380, y: 280, width: 60, height: 80))
+checkScroll("centre clear", windows: [target], posts: [CGPoint(x: 410, y: 320)],
+            blocked: 0, probes: 1, failure: nil)
+checkScroll("foreign at centre only", windows: [centreOnly, target],
+            posts: [CGPoint(x: 210, y: 320)], blocked: 1, probes: 2, failure: nil)
+checkScroll("every interior point blocked", windows: [window(60, 99, 20, capture), target],
+            posts: [], blocked: 4, probes: 4, failure: CGPoint(x: 410, y: 470))
+checkScroll("other reason stops at the first point", windows: [target], foreground: false,
+            posts: [], blocked: 0, probes: 1, failure: CGPoint(x: 410, y: 320))
+// A refusal after an event was posted cannot be undone, so probing stops there.
+var partialProbes = 0
+let partial = postScrollProbed(points: scrollPoints(around: CGPoint(x: 410, y: 320), in: capture)) {
+    point in
+    partialProbes += 1
+    return ((.targetBoundsChanged, .targetBoundsChanged), point == CGPoint(x: 410, y: 320))
+}
+guard partial.posted == nil, partial.failed?.point == CGPoint(x: 410, y: 320), partialProbes == 1,
+      partial.blocked == 0
+else {
+    FileHandle.standardError.write(Data("scroll after an event: \(partial)\n".utf8))
+    exit(1)
+}
 print("inert input fixtures passed")
