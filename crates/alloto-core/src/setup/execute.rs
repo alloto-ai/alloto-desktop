@@ -162,7 +162,11 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             return RecordState::Recovery;
         };
         if !matches!(
-            fsops::verify_pinned_opaque_file(&opaque.backup_path(), &opaque.parents, identity,),
+            fsops::verify_pinned_opaque_file(
+                &opaque.backup_path(),
+                record.opaque_backup_parents(opaque),
+                identity,
+            ),
             Ok(true)
         ) {
             return RecordState::Recovery;
@@ -327,6 +331,15 @@ fn execute_plan_locked(
             "The adapter produced no changes.",
         ));
     }
+    if existing.is_some_and(|record| !record.is_v2()) {
+        // A v1 record uses sibling displacements and may retain official auth
+        // there. Converting it inside a new transaction would journal legacy
+        // sibling state as v2 state; require an explicit v1 undo first.
+        return Err(Issue::new(
+            ErrorCode::RecoveryRequired,
+            "A legacy setup record must be undone before it can be reconfigured.",
+        ));
+    }
     let mut seen = HashSet::new();
     for write in &plan.writes {
         ensure_safe_path(&context.allowed_roots(), &write.path)?;
@@ -382,7 +395,7 @@ fn execute_plan_locked(
 
     let mutation_id = new_mutation_id();
     let rollback_dir = store.prepare_rollback_dir(&context.key(), &mutation_id)?;
-    let displacement_parents = fsops::capture_parent_chain(&rollback_dir)?;
+    let displacement_parents = fsops::capture_directory_chain(&rollback_dir)?;
     let mut files = Vec::new();
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(plan.writes.len());
     let opaque_sources: HashSet<PathBuf> = plan.opaque_moves.iter().cloned().collect();
@@ -530,7 +543,9 @@ fn execute_plan_locked(
                 }
             }
         };
-        let baseline_mode = if write.opaque {
+        let baseline_mode = if write.opaque || !baseline_existed {
+            // Absence of a baseline stays absent even if the client has since
+            // materialized a file that this transaction now displaces.
             None
         } else {
             existing_file
@@ -1091,8 +1106,16 @@ fn undo_record_inner(
         }
     }
     let mutation_id = new_mutation_id();
-    let rollback_dir = store.prepare_rollback_dir(&context.key(), &mutation_id)?;
-    let displacement_parents = fsops::capture_parent_chain(&rollback_dir)?;
+    let legacy = !record.is_v2();
+    let rollback_dir = if legacy {
+        None
+    } else {
+        Some(store.prepare_rollback_dir(&context.key(), &mutation_id)?)
+    };
+    let displacement_parents = match &rollback_dir {
+        Some(directory) => fsops::capture_directory_chain(directory)?,
+        None => Vec::new(),
+    };
     let mut files = Vec::new();
     let mut restores = Vec::with_capacity(record.files.len());
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
@@ -1115,10 +1138,13 @@ fn undo_record_inner(
                 after_identity: None,
                 rollback_existed: true,
                 rollback_backup: Some(
-                    store
-                        .displacement_path(&context.key(), &mutation_id, "new", files.len())
-                        .display()
-                        .to_string(),
+                    if legacy {
+                        store.opaque_rollback_path(&file.path(), &mutation_id, files.len())
+                    } else {
+                        store.displacement_path(&context.key(), &mutation_id, "new", files.len())
+                    }
+                    .display()
+                    .to_string(),
                 ),
                 rollback_hash: None,
                 rollback_identity: Some(identity.to_json()),
@@ -1133,11 +1159,15 @@ fn undo_record_inner(
                 backup_identity: file.backup_identity.clone(),
                 rollback_backup_identity: None,
                 mode: file.mode,
-                baseline_mode: file.baseline_mode,
+                baseline_mode: if legacy { None } else { file.baseline_mode },
                 pre_mode: None,
                 rollback_mode: None,
                 after_mode: None,
-                displacement_parents: displacement_parents.clone(),
+                displacement_parents: if legacy {
+                    Vec::new()
+                } else {
+                    displacement_parents.clone()
+                },
                 managed_format: ManagedFormat::None,
                 managed: Vec::new(),
             });
@@ -1226,20 +1256,27 @@ fn undo_record_inner(
             Restore::Absent => None,
             Restore::Opaque => unreachable!("handled above"),
         };
-        // A v1 active record lacks a descriptor-proven baseline mode. Restoring
-        // owner-only is safe; a v2 record carries the immutable original mode.
-        let baseline_mode = if file.existed {
+        // A v1 active record lacks a descriptor-proven baseline mode, and its
+        // undo stays in the legacy sibling layout. A v2 record carries the
+        // immutable original mode.
+        let baseline_mode = if legacy {
+            None
+        } else if file.existed {
             file.baseline_mode.or(Some(0o600))
         } else {
             None
         };
-        let after_mode = match &restored {
-            // An exact return uses the original proven mode. A later edit was
-            // never covered by that proof, so the explicit product assumption
-            // is that a merged file stays private.
-            Restore::Exact(_) => Some(baseline_mode.unwrap_or(0o600)),
-            Restore::Merged(_) => Some(0o600),
-            Restore::Absent | Restore::Opaque => None,
+        let after_mode = if legacy {
+            None
+        } else {
+            match &restored {
+                // An exact return uses the original proven mode. A later edit
+                // was never covered by that proof, so the explicit product
+                // assumption is that a merged file stays private.
+                Restore::Exact(_) => Some(baseline_mode.unwrap_or(0o600)),
+                Restore::Merged(_) => Some(0o600),
+                Restore::Absent | Restore::Opaque => None,
+            }
         };
         files.push(FileRecord {
             path: file.path.clone(),
@@ -1265,10 +1302,14 @@ fn undo_record_inner(
             rollback_backup_identity: Some(fsops::object_identity(&rollback)?.to_json()),
             mode: None,
             baseline_mode,
-            pre_mode: Some(pre_mode),
-            rollback_mode: Some(pre_mode),
+            pre_mode: if legacy { None } else { Some(pre_mode) },
+            rollback_mode: if legacy { None } else { Some(pre_mode) },
             after_mode,
-            displacement_parents: displacement_parents.clone(),
+            displacement_parents: if legacy {
+                Vec::new()
+            } else {
+                displacement_parents.clone()
+            },
             managed_format: ManagedFormat::None,
             managed: Vec::new(),
         });
@@ -1276,7 +1317,7 @@ fn undo_record_inner(
         staged.push(staged_file.take());
     }
     let mut undo_record = Record {
-        schema_version: 2,
+        schema_version: record.schema_version,
         target_key: record.target_key.clone(),
         client_id: record.client_id.clone(),
         scope: record.scope.clone(),
@@ -1286,7 +1327,9 @@ fn undo_record_inner(
         status: "pending".to_owned(),
         phase: "staged".to_owned(),
         created_at: now_nanos(),
-        rollback_dir: Some(rollback_dir.display().to_string()),
+        rollback_dir: rollback_dir
+            .as_ref()
+            .map(|directory| directory.display().to_string()),
         files,
         opaque: record.opaque.clone(),
     };
@@ -1580,6 +1623,17 @@ mod tests {
             .unwrap()
             .expect("active record");
         assert!(record.is_v2());
+        assert_eq!(record.files[0].baseline_mode, Some(mode));
+        assert_eq!(record.files[0].pre_mode, Some(mode));
+        assert_eq!(record.files[0].rollback_mode, Some(mode));
+        assert_eq!(record.files[0].after_mode, Some(0o600));
+        assert_eq!(
+            record.files[0]
+                .displacement_parents
+                .last()
+                .map(|last| last.path.as_str()),
+            record.rollback_dir.as_deref()
+        );
         assert_eq!(
             std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
             0o755,
@@ -1795,6 +1849,10 @@ mod tests {
         let plan = configure_plan(&context, &key);
         let record = execute_plan(&context, plan).unwrap();
         assert_eq!(record.opaque.len(), 1);
+        // Status/reconfigure must inspect the retained official auth through
+        // its private rollback chain, not the live client directory.
+        let status = status_row(&context, &Store::for_context(&context));
+        assert!(matches!(status.state, RowState::Configured), "{status:?}");
         let auth_record = record
             .files
             .iter()

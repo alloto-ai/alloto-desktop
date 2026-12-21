@@ -902,7 +902,10 @@ impl Store {
         let directory = self.backup_dir(target_key, mutation_id).join("rollback");
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
         fsops::ensure_private_dirs(&directory)?;
-        fsops::protect_directory(&directory);
+        // Never chmod an existing directory: prove the exact private state
+        // through a pinned descriptor before any displaced file or byte copy
+        // is placed here.
+        fsops::verify_private_directory(&directory)?;
         Ok(directory)
     }
 
@@ -929,7 +932,7 @@ impl Store {
         let directory = self.backup_dir(target_key, mutation_id).join("files");
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
         fsops::ensure_private_dirs(&directory)?;
-        fsops::protect_directory(&directory);
+        fsops::verify_private_directory(&directory)?;
         let path = directory.join(format!("{index}.baseline"));
         fsops::write_private_bytes(&path, bytes)?;
         fsops::protect_private_file(&path);
@@ -1181,6 +1184,7 @@ impl Store {
                     return Err(recovery());
                 }
                 fsops::verify_parent_chain(&file.displacement_parents)?;
+                verify_displacement_private(record, file)?;
             }
         }
         for opaque in &record.opaque {
@@ -1316,6 +1320,19 @@ fn recovery() -> Issue {
 
 fn is_credential_for(file: &FileRecord, credential: Option<&Path>) -> bool {
     credential == Some(Path::new(&file.path))
+}
+
+/// Re-prove the private rollback directory through a pinned descriptor before
+/// recovery moves or reads any v2 displacement in it.
+fn verify_displacement_private(record: &Record, file: &FileRecord) -> Result<(), Issue> {
+    if !record.is_v2() {
+        return Ok(());
+    }
+    let chain = record.displacement_parents(file);
+    let Some(last) = chain.last() else {
+        return Err(recovery());
+    };
+    fsops::verify_private_directory(Path::new(&last.path))
 }
 
 fn file_matches_after(
@@ -1614,6 +1631,7 @@ fn rollback_file(
     credential: Option<&Path>,
 ) -> Result<(), Issue> {
     fsops::verify_parent_chain(&file.parents)?;
+    verify_displacement_private(record, file)?;
     cleanup_stage(file)?;
     if is_credential_for(file, credential) {
         if (file.after_identity.is_some() && file.after_identity().is_none())
@@ -1721,15 +1739,17 @@ fn rollback_file(
     let current = fsops::read_pinned_verified(&path, &file.parents)?;
     let displacement_parents = record.displacement_parents(file);
     let restore_mode = if record.is_v2() {
-        file.rollback_mode.ok_or_else(recovery)?
+        file.rollback_mode
     } else {
         // A v1 record has no descriptor-proven mode. Restore owner-only rather
         // than guessing a maybe-public historical mode.
-        0o600
+        Some(0o600)
     };
 
     if file.rollback_existed {
-        let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
+        let (Some(restore_hash), Some(restore_identity), Some(restore_mode)) =
+            (restore_hash, restore_identity, restore_mode)
+        else {
             return Err(recovery());
         };
         if matches!(
@@ -1763,18 +1783,11 @@ fn rollback_file(
                     && Some(*identity) == file.before_identity_value()
         ) {
             // The mutation never published its output; the pre-transaction
-            // source is still in place.
+            // source is still in place. A mode change here belongs to the user:
+            // never chmod an untouched inode during recovery.
             cleanup_restore_stage(file);
             let identity = file.before_identity_value().ok_or_else(recovery)?;
-            if record.is_v2() {
-                fsops::ensure_verified_file_mode(
-                    &path,
-                    &file.parents,
-                    identity,
-                    restore_hash,
-                    restore_mode,
-                )?;
-            } else if !fsops::verify_pinned_file(&path, &file.parents, identity, restore_hash)? {
+            if !fsops::verify_pinned_file(&path, &file.parents, identity, restore_hash)? {
                 return Err(unknown_rollback(file));
             }
             return Ok(());
@@ -1842,6 +1855,9 @@ fn rollback_file(
     let (Some(restore_hash), Some(restore_identity)) = (restore_hash, restore_identity) else {
         return Err(recovery());
     };
+    let Some(restore_mode) = restore_mode else {
+        return Err(recovery());
+    };
     let Some(backup) = file.rollback_backup_path() else {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     };
@@ -1903,6 +1919,12 @@ pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
         let backup_parents = record.opaque_backup_parents(opaque);
+        if record.is_v2() {
+            let Some(last) = backup_parents.last() else {
+                return Err(recovery());
+            };
+            fsops::verify_private_directory(Path::new(&last.path))?;
+        }
         match fsops::opaque_state_between(
             &opaque.path(),
             &opaque.parents,
@@ -2433,6 +2455,26 @@ mod validation_tests {
         };
         store.validate_record(&context, &record).unwrap();
 
+        // A reconfigure may displace a file the user materialized even though
+        // the baseline itself was absent. Source mode exists; baseline mode
+        // must stay absent.
+        let mut materialized = record.clone();
+        materialized.files[0].existed = false;
+        materialized.files[0].baseline_mode = None;
+        materialized.files[0].backup = None;
+        materialized.files[0].before_hash = None;
+        materialized.files[0].backup_identity = None;
+        store.validate_record(&context, &materialized).unwrap();
+        let mut invented_baseline = materialized;
+        invented_baseline.files[0].baseline_mode = Some(0o600);
+        assert_eq!(
+            store
+                .validate_record(&context, &invented_baseline)
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+
         // A mode that could not have passed retention is never restored.
         let mut unsafe_mode = record.clone();
         unsafe_mode.files[0].baseline_mode = Some(0o666);
@@ -2557,6 +2599,257 @@ mod validation_tests {
                 .validate_record(&context, &legacy_sibling)
                 .unwrap_err()
                 .code,
+            ErrorCode::RecoveryRequired
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_directory_is_pinned_exact_and_never_chmodded() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        let context = test_context(
+            "claude-code",
+            temp.path(),
+            &temp.path().join("state"),
+            Platform::MacOs,
+        );
+        let store = Store::for_context(&context);
+        let directory = store
+            .prepare_rollback_dir(&context.key(), "m-pinned")
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let chain = fsops::capture_directory_chain(&directory).unwrap();
+        assert_eq!(
+            chain.last().map(|last| last.path.as_str()),
+            Some(directory.display().to_string().as_str())
+        );
+
+        // An existing directory with a looser mode is refused unchanged; the
+        // preparation path must never chmod it into eligibility.
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            store
+                .prepare_rollback_dir(&context.key(), "m-pinned")
+                .unwrap_err()
+                .code,
+            ErrorCode::UnsafePath
+        );
+        assert_eq!(
+            std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    fn private_displacement_chain(
+        temp: &Path,
+        name: &str,
+    ) -> (PathBuf, Vec<fsops::DirectoryIdentity>) {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = temp.join(name);
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (
+            directory.clone(),
+            fsops::capture_directory_chain(&directory).unwrap(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_preserves_a_user_mode_change_on_an_untouched_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let path = home.join(".claude/settings.json");
+        std::fs::write(&path, b"before").unwrap();
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let identity = fsops::object_identity(&path).unwrap();
+        let (rollback_dir, displacement_parents) =
+            private_displacement_chain(temp.path(), "rollback-untouched");
+        // A user changes the mode after capture but before the transaction
+        // displaces anything. Recovery must not widen or narrow this inode.
+        std::fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let record = Record {
+            schema_version: 2,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: "m-untouched".to_owned(),
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            rollback_dir: Some(rollback_dir.display().to_string()),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                before_hash: Some(hash_of(b"before")),
+                after_hash: Some(hash_of(b"after")),
+                rollback_existed: true,
+                rollback_backup: Some(rollback_dir.join("0.rollback").display().to_string()),
+                rollback_hash: Some(hash_of(b"before")),
+                credential: false,
+                source_absent: false,
+                before_identity: Some(identity.to_json()),
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(identity.to_json()),
+                restore_stage_path: Some(
+                    path.with_file_name(".alloto-restore-test")
+                        .display()
+                        .to_string(),
+                ),
+                restore_stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 41,
+                        inode: 42,
+                    }
+                    .to_json(),
+                ),
+                parents: fsops::capture_parent_chain(&path).unwrap(),
+                mode: None,
+                baseline_mode: Some(0o600),
+                pre_mode: Some(0o600),
+                rollback_mode: Some(0o600),
+                after_mode: Some(0o600),
+                displacement_parents,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        rollback_record(&record, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640,
+            "an untouched source mode belongs to the user"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_of_an_absent_first_configure_needs_no_source_mode() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::for_context(&context);
+        let path = home.join(".claude/settings.json");
+        let rollback_dir = store
+            .prepare_rollback_dir(&context.key(), "m-absent")
+            .unwrap();
+        let displacement_parents = fsops::capture_directory_chain(&rollback_dir).unwrap();
+        let record = Record {
+            schema_version: 2,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: "m-absent".to_owned(),
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            rollback_dir: Some(rollback_dir.display().to_string()),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: false,
+                after_hash: Some(hash_of(b"after")),
+                rollback_existed: false,
+                credential: false,
+                source_absent: true,
+                stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 31,
+                        inode: 32,
+                    }
+                    .to_json(),
+                ),
+                parents: fsops::capture_parent_chain(&path).unwrap(),
+                mode: None,
+                baseline_mode: None,
+                pre_mode: None,
+                rollback_mode: None,
+                after_mode: Some(0o600),
+                displacement_parents,
+                managed_format: ManagedFormat::None,
+                managed: Vec::new(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        rollback_record(&record, None).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn legacy_records_never_accept_version_two_layout() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let store = Store::new(&state);
+        let path = super::super::adapters::potential_paths(&context)[0].clone();
+        let mutation_id = "m-legacy-mixed".to_owned();
+        let rollback_dir = store
+            .backup_dir(&context.key(), &mutation_id)
+            .join("rollback");
+        let record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id,
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            rollback_dir: Some(rollback_dir.display().to_string()),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: false,
+                after_hash: Some(hash_of(b"after")),
+                credential: false,
+                source_absent: true,
+                stage_path: Some(
+                    path.with_file_name(".alloto-stage-test")
+                        .display()
+                        .to_string(),
+                ),
+                stage_identity: Some(
+                    fsops::ObjectIdentity {
+                        device: 33,
+                        inode: 34,
+                    }
+                    .to_json(),
+                ),
+                parents: vec![fsops::DirectoryIdentity {
+                    path: path
+                        .parent()
+                        .map(|parent| parent.display().to_string())
+                        .unwrap_or_default(),
+                    device: 35,
+                    inode: 36,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            store.validate_record(&context, &record).unwrap_err().code,
             ErrorCode::RecoveryRequired
         );
     }

@@ -177,6 +177,57 @@ pub fn capture_parent_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue
     }
 }
 
+/// Capture the pinned chain including the directory itself, not its parent.
+/// Used for the private rollback directory that receives displaced files.
+pub fn capture_directory_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        Ok(PinnedParent::open(path)?.chain)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
+/// Verify, through one pinned descriptor, that a directory itself is owned by
+/// the effective user with exactly `0700` and no native ACL. Existing
+/// directories are never chmodded to make this pass.
+pub fn verify_private_directory(path: &Path) -> Result<(), Issue> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::fd::AsRawFd;
+        let directory = PinnedParent::open(path)?;
+        if directory
+            .chain
+            .last()
+            .is_none_or(|last| Path::new(&last.path) != path)
+        {
+            return Err(Issue::code(ErrorCode::RecoveryRequired));
+        }
+        let stat = rustix::fs::fstat(&directory.dir).map_err(|error| io_issue(path, error))?;
+        let euid = unsafe { libc::geteuid() } as u32;
+        if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+            || stat.st_uid != euid
+            || stat.st_mode & 0o7777 != 0o700
+            || !native_acl_is_clear(directory.dir.as_raw_fd())
+        {
+            return Err(Issue::new(
+                ErrorCode::UnsafePath,
+                "The private rollback directory is not owner-only with no ACL.",
+            )
+            .at_path(path.display().to_string()));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = path;
+        Err(Issue::code(ErrorCode::UnsupportedReplace))
+    }
+}
+
 /// Remove exactly the recorded object, through a pinned parent. A path that now
 /// names another inode is left untouched and reported for recovery.
 pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result<bool, Issue> {
