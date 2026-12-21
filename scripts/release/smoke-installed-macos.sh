@@ -75,10 +75,9 @@ Modes:
   test-endpoint
             Launch an installed alloto-desktop/test-endpoint build with
             ALLOTO_TEST_ENDPOINT_PORT set to PORT. A valid port on this hosted
-            runner selects the literal loopback route with the ordinary platform
-            providers; 0 is the explicit malformed case that must fail closed to
-            Disabled with in-memory providers. The same deny-all network profile
-            proves the seam makes no request on its own.
+            runner selects the literal loopback route; invalid ports such as 0
+            stay Disabled. Neither route attaches durable preferences or a
+            credential store. This smoke still uses the deny-all network profile.
 
 Only the DMG variant a mode launches is accepted (the regular
 Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
@@ -531,11 +530,7 @@ run_ordinary_window() {
       echo ""
       if [ "$variant" = "test-endpoint" ]; then
         echo "Variant: installed alloto-desktop/test-endpoint package, zero arguments, ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port, no synthetic input."
-        if [ "$endpoint_port" = "0" ]; then
-          echo "The zero port is rejected as malformed, so the route stays Disabled with in-memory providers. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
-        else
-          echo "A valid port on this hosted runner selects the literal 127.0.0.1 loopback route with the ordinary platform providers. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
-        fi
+        echo "Only a valid nonzero port with all hosted runner markers selects the literal 127.0.0.1 loopback route; otherwise the route stays Disabled. Neither route attaches durable preferences or a credential store. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
       else
         echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
       fi

@@ -39,7 +39,6 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 # tests get the same endpoint through the dev-dependency above. Production never
 # enables this feature. When it is enabled, the zero-argument installed launch
 # reads only the port in ALLOTO_TEST_ENDPOINT_PORT plus the four GitHub-hosted
-# macOS ARM64 runner markers: a valid port on that runner uses the literal
-# loopback route with the ordinary platform providers, and every other input
-# (including absent, malformed, or zero) stays Disabled with in-memory providers.
+# macOS ARM64 runner markers. A valid hosted port uses literal loopback; all
+# other inputs stay Disabled. Neither route attaches a persistent store.
 test-endpoint = ["alloto-core/test-endpoint"]

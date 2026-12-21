@@ -147,15 +147,9 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("fn test_endpoint_launch(", text)
         self.assertIn("fn test_endpoint_session()", text)
         self.assertIn("return test_endpoint_session();", text)
-        self.assertIn("fn closed_test_session()", text)
         self.assertIn("fn production_session(", text)
         self.assertIn("Endpoint::test_loopback", text)
         self.assertIn("test_endpoint_disabled", text)
-        # The hosted branch uses the same platform providers as a normal launch;
-        # the closed branch stays in memory.
-        self.assertIn("TestEndpointLaunch::Hosted(port) =>", text)
-        self.assertIn("production_session(Box::new(test_endpoint_core(Some(port))))", text)
-        self.assertIn("SyntheticCredentials::session_only()", text)
         self.assertIn("std::env::var(name).ok()", text)
         for marker in (
             '"GITHUB_ACTIONS"',
@@ -181,6 +175,17 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
             text.index('#[cfg(feature = "test-endpoint")]\npub const TEST_ENDPOINT_PORT_ENV'),
             text.index("fn ordinary_session()"),
         )
+
+    def test_feature_launch_cannot_bind_the_default_stores(self) -> None:
+        # Check without invoking the launch: the old hosted branch would read
+        # the account's preferences during construction on macOS.
+        text = ORDINARY.read_text(encoding="utf-8")
+        start = text.index("fn test_endpoint_session()")
+        regular = text.index("fn production_session(", start)
+        self.assertNotRegex(
+            text[start:regular], r"\b(production_session|platform_preferences|platform_credentials)\("
+        )
+        self.assertIn('#[cfg(not(feature = "test-endpoint"))]\nfn production_session(', text)
 
     def test_desktop_feature_is_the_existing_core_seam(self) -> None:
         cargo = CARGO.read_text(encoding="utf-8")

@@ -19,10 +19,9 @@
 //! An installed build compiled with the explicit `test-endpoint` feature can
 //! point the same Key Test at the existing `Endpoint::test_loopback` through
 //! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port on
-//! a GitHub-hosted macOS ARM64 runner, reads no other environment or
-//! command-line value, and uses the same platform preferences and credential
-//! providers as the ordinary window. Any other input, including an absent value
-//! or missing hosted markers, fails closed to Disabled instead of Production.
+//! a GitHub-hosted macOS ARM64 runner and reads no other environment or
+//! command-line value. Any other input fails closed to Disabled instead of
+//! Production. Neither test launch attaches preferences or a credential store.
 //!
 //! The setup handoff is prepared but still closed: a direct
 //! `configure`, `configure_validated`, or `undo` call returns the known
@@ -700,18 +699,15 @@ fn test_endpoint_core(port: Option<u16>) -> OrdinaryCore {
 #[cfg(any(test, feature = "test-endpoint"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TestEndpointLaunch {
-    /// Hosted acceptance markers plus a valid port: the literal loopback route
-    /// with the ordinary platform providers.
+    /// Hosted acceptance markers plus a valid port: the literal loopback route.
     Hosted(u16),
     /// Everything else, including an absent, malformed, or zero port, and any
-    /// launch without the hosted runner markers: the Disabled route with
-    /// in-memory providers only.
+    /// launch without the hosted runner markers: the Disabled route.
     Closed,
 }
 
-/// Read the individual hosted markers. All four must match exactly, so a local
-/// shell, a self-hosted runner, or another architecture cannot bind the
-/// platform providers.
+/// All four hosted markers must match exactly to enable the loopback route.
+/// These are environment values, not proof that a native store is isolated.
 #[cfg(any(test, feature = "test-endpoint"))]
 fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     value("GITHUB_ACTIONS").as_deref() == Some("true")
@@ -735,35 +731,32 @@ fn test_endpoint_launch(value: Option<&std::ffi::OsStr>, hosted: bool) -> TestEn
     }
 }
 
-/// A fail-closed acceptance session. It never probes the host inventory and
-/// never binds the platform preferences or credential store: the Key screen
-/// keeps the draft in memory and no model request exists.
-#[cfg(any(test, feature = "test-endpoint"))]
-fn closed_test_session() -> UiSession {
-    UiSession::new(Box::new(test_endpoint_core(None)), detect_system_language()).with_key_entry(
-        Arc::new(super::credentials::SyntheticCredentials::session_only()),
+/// The compiled acceptance start can exercise Test without persistent stores.
+#[cfg(feature = "test-endpoint")]
+fn test_endpoint_session() -> UiSession {
+    test_endpoint_session_for_launch(
+        test_endpoint_launch(
+            std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
+            hosted_acceptance(),
+        ),
+        detect_system_language(),
     )
 }
 
-/// The compiled acceptance start. A valid port on the hosted acceptance runner
-/// gets the literal loopback route and the same platform preferences and
-/// credential store as the ordinary window; anything else is fail-closed.
-#[cfg(feature = "test-endpoint")]
-fn test_endpoint_session() -> UiSession {
-    match test_endpoint_launch(
-        std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
-        hosted_acceptance(),
-    ) {
-        TestEndpointLaunch::Hosted(port) => {
-            production_session(Box::new(test_endpoint_core(Some(port))))
-        }
-        TestEndpointLaunch::Closed => closed_test_session(),
-    }
+#[cfg(any(test, feature = "test-endpoint"))]
+fn test_endpoint_session_for_launch(launch: TestEndpointLaunch, language: Language) -> UiSession {
+    let port = match launch {
+        TestEndpointLaunch::Hosted(port) => Some(port),
+        TestEndpointLaunch::Closed => None,
+    };
+    // Legacy Keychain item creation can fall back to the default when an
+    // explicit handle stops resolving. Leave both durable stores detached.
+    UiSession::new(Box::new(test_endpoint_core(port)), language)
+        .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
 }
 
-/// The ordinary window wiring: the platform preferences store and credential
-/// store. The production launch and the hosted acceptance launch both use it,
-/// so the acceptance window is the same UI.
+/// The regular window alone binds the platform preferences and credential store.
+#[cfg(not(feature = "test-endpoint"))]
 fn production_session(core: Box<dyn CoreApi>) -> UiSession {
     attach_platform_preferences(
         UiSession::new(core, detect_system_language())
@@ -809,9 +802,8 @@ pub fn ordinary_session_with_detection(detection: Detection, language: Language)
         .with_key_entry(super::credentials::platform_credentials())
 }
 
-/// The single wiring point for the durable preferences provider, used by the
-/// ordinary launch and by the hosted acceptance launch. The other test builders
-/// deliberately do not call it.
+/// The single wiring point for the regular launch's durable preferences provider.
+#[cfg(not(feature = "test-endpoint"))]
 fn attach_platform_preferences(session: UiSession) -> UiSession {
     match super::preferences::platform_preferences() {
         Some(api) => session.with_preferences(api),
@@ -1630,7 +1622,8 @@ mod tests {
     fn closed_session_binds_no_platform_preferences_or_store() {
         use crate::ui::credentials::CredentialAvailability;
 
-        let session = closed_test_session();
+        let session =
+            test_endpoint_session_for_launch(TestEndpointLaunch::Closed, Language::English);
         assert_eq!(
             session.key_entry_availability(),
             Some(CredentialAvailability::SessionOnly),
@@ -1643,6 +1636,40 @@ mod tests {
         assert!(
             !session.remember_key_available(),
             "the closed test build must not claim a saved key choice"
+        );
+    }
+
+    #[test]
+    fn forged_hosted_markers_with_a_valid_port_cannot_bind_default_stores() {
+        use crate::ui::credentials::CredentialAvailability;
+
+        let hosted = hosted_acceptance_from(|name| {
+            match name {
+                "GITHUB_ACTIONS" => Some("true"),
+                "RUNNER_ENVIRONMENT" => Some("github-hosted"),
+                "RUNNER_OS" => Some("macOS"),
+                "RUNNER_ARCH" => Some("ARM64"),
+                _ => None,
+            }
+            .map(str::to_owned)
+        });
+        let launch = test_endpoint_launch(Some(OsStr::new("47831")), hosted);
+        assert_eq!(launch, TestEndpointLaunch::Hosted(47831));
+        let mut session = test_endpoint_session_for_launch(launch, Language::English);
+
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::SessionOnly)
+        );
+        assert!(!session.preferences_available());
+        assert!(!session.remember_key_available());
+        assert!(session.begin_startup_key_load().is_none());
+        session
+            .paste_key_text("synthetic-smoke-draft")
+            .expect("accept an inert draft");
+        assert!(
+            session.key_entry_can_test(),
+            "loopback Test remains available without persistence"
         );
     }
 }
