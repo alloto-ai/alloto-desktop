@@ -37,6 +37,9 @@ if str(HERE) not in sys.path:
 INVENTORY_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
 )
+HISTORICAL_REGISTRY_SET_SHA256 = (
+    "eb7114039ce94ee2b2dedaa633ff3f978fa82c33406b48e6d32cc632f5288b7d"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -66,6 +69,19 @@ def load_module(name: str, path: Path):
 # loading it from those bytes.
 verify_pinned_file(HERE / "d1_dependency_inputs.py", INVENTORY_MODULE_SHA256)
 intake = load_module("d1_registry_intake", HERE / "d1_registry_intake.py")
+
+
+_successor_module = None
+
+
+def historical_ledger() -> dict:
+    global _successor_module
+    if _successor_module is None:
+        _successor_module = load_module(
+            "d1_successor_for_registry_tests",
+            HERE / "d1_workspace_successor_inputs.py",
+        )
+    return _successor_module.verified_historical_ledger()
 
 
 def synthetic_entry(index: int = 0) -> dict:
@@ -156,7 +172,7 @@ class ReusePinTests(unittest.TestCase):
         )
 
     def test_baseline_is_the_pinned_ledger(self):
-        ledger = intake.verify_reviewed_baseline()
+        ledger = historical_ledger()
         self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
         self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
         self.assertEqual(
@@ -194,7 +210,7 @@ class ReusePinTests(unittest.TestCase):
 
 class UrlTests(unittest.TestCase):
     def test_registry_urls_are_exact_lower_case_fixed_origin(self):
-        artifacts = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        artifacts = intake.plan_registry_artifacts(historical_ledger())
         self.assertEqual(len(artifacts), 638)
         self.assertEqual(
             artifacts,
@@ -279,7 +295,7 @@ class UrlTests(unittest.TestCase):
 
     def test_planned_artifact_rejects_wrong_url_and_checksum(self):
         artifact = intake.plan_registry_artifacts(
-            intake.verify_reviewed_baseline()
+            historical_ledger()
         )[0]
         mutated = dict(artifact)
         mutated["url"] = "https://static.crates.io/crates/other/other-1.0.0.crate"
@@ -312,7 +328,7 @@ class UrlTests(unittest.TestCase):
 
 class BaselineTests(unittest.TestCase):
     def test_baseline_rejects_changed_lock_ledger_count_origin_or_class(self):
-        ledger = intake.verify_reviewed_baseline()
+        ledger = historical_ledger()
         mutations = []
         changed = copy.deepcopy(ledger)
         changed["lock_sha256"] = "0" * 64
@@ -346,6 +362,24 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(pins["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
         self.assertEqual(pins["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
         self.assertEqual(pins["counts"], intake.REVIEWED_COUNTS)
+
+    def test_default_baseline_still_rejects_the_successor_lock(self):
+        with self.assertRaises(intake.inventory.LedgerRejected):
+            intake.verify_reviewed_baseline()
+
+    def test_historical_seam_plans_only_from_the_reconstructed_42_ledger(self):
+        ledger = historical_ledger()
+        self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        artifacts = intake.plan_registry_artifacts_from_historical_ledger(ledger)
+        self.assertEqual(len(artifacts), 638)
+        self.assertEqual(
+            intake.artifacts_digest(artifacts), HISTORICAL_REGISTRY_SET_SHA256
+        )
+        changed = copy.deepcopy(ledger)
+        changed["lock_sha256"] = "0" * 64
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_registry_artifacts_from_historical_ledger(changed)
 
 
 class LaunchTests(unittest.TestCase):
@@ -1376,6 +1410,13 @@ class VerifiedArtifactSinkTests(unittest.TestCase):
 
 
 class RunIntakeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            intake, "verify_reviewed_baseline", side_effect=historical_ledger
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_run_intake_hashes_in_memory_without_network_or_cleanup(self):
         downloaded: list[str] = []
 
@@ -1584,7 +1625,7 @@ class RunIntakeTests(unittest.TestCase):
             self.assertEqual(report["registry"]["current"]["name"], "crate-001")
 
     def test_run_intake_fails_closed_on_total_bound_with_current_identity(self):
-        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        planned = intake.plan_registry_artifacts(historical_ledger())
 
         def fake_download(*, artifact, opener, max_bytes):
             return {
@@ -1618,7 +1659,7 @@ class RunIntakeTests(unittest.TestCase):
         )
 
     def test_main_reports_framing_failure_with_identity_and_verified_count(self):
-        planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
+        planned = intake.plan_registry_artifacts(historical_ledger())
         calls = {"count": 0}
 
         def fake_download(*, artifact, opener, max_bytes):

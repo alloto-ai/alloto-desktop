@@ -21,10 +21,12 @@ record, count, identity or edge change fails closed.
 The pinned #42 inventory module is read only when verification needs it, with
 ``O_NOFOLLOW | O_NONBLOCK``, ordinary-file descriptor checks before and after a
 bounded read, and it is executed only after its exact SHA-256 matches.  The
-CLI argument guard runs first, so an unexpected argument reads nothing.  The
-five fixed inputs are opened the same way.  Nothing is fetched, built or
-retained, no candidate input is accepted, and the report contains fixed
-relative identifiers only.  The commit and tree are provenance labels from the
+old #75 registry and #78 Git planner modules are loaded only after the
+successor proof passes, and only the reconstructed historical ledger is fed to
+their planning seams.  The CLI argument guard runs first, so an unexpected
+argument reads nothing.  The five fixed inputs are opened the same way.
+Nothing is fetched, built or retained, no candidate input is accepted, and the
+report contains fixed relative identifiers only.  The commit and tree are provenance labels from the
 pinned manifest; this verifier does not rehash Git objects and does not prove
 the rest of the source tree, dependency resolution, a cold offline build or
 concurrent-writer safety.
@@ -62,6 +64,14 @@ INVENTORY_MODULE_SHA256 = (
 INVENTORY_MODULE_PATH = HERE / "d1_dependency_inputs.py"
 MANIFEST_PATH = HERE / "d1_workspace_successor_inputs_manifest.json"
 PIN_MANIFEST_SHA256 = "d592116dc5b2697cf70bb8073a82cf2aa4c1f4819b61112cb03af52faec8344f"
+
+# Fixed planner modules.  They are loaded only after the successor proof passes
+# and are fed the reconstructed historical #42 ledger; no planner location,
+# ledger body or record set is accepted from a caller.
+PLANNER_PATHS = {
+    "d1_registry_intake": HERE / "d1_registry_intake.py",
+    "d1_git_source_intake": HERE / "d1_git_source_intake.py",
+}
 
 # Fixed relative identifiers, in report order.  The lock digest is also
 # recorded in the manifest; both must agree.
@@ -172,6 +182,7 @@ def load_verified_module(name: str, path: Path, expected_sha256: str):
 
 
 _inventory_module = None
+_planner_modules: dict[str, object] = {}
 
 
 def load_inventory():
@@ -184,6 +195,21 @@ def load_inventory():
             INVENTORY_MODULE_SHA256,
         )
     return _inventory_module
+
+
+def load_planner(name: str):
+    """Load one fixed planner module on first use, never at import time."""
+    path = PLANNER_PATHS[name]
+    module = _planner_modules.get(name)
+    if module is None:
+        data = _read_regular(path, path.name, MAX_INPUT_BYTES)
+        module = types.ModuleType(name)
+        module.__file__ = str(path)
+        module.__package__ = ""
+        sys.modules[name] = module
+        exec(compile(data, str(path), "exec"), module.__dict__)
+        _planner_modules[name] = module
+    return module
 
 
 def _relative_parts(relative: str) -> list[str]:
@@ -393,6 +419,12 @@ def _records_digest(entries: list[dict]) -> str:
 
 def verify_document(root: Path, document: dict) -> dict:
     """Verify the fixed inputs and unchanged #42 record proof under ``root``."""
+    report, _ = _verify_document(root, document)
+    return report
+
+
+def _verify_document(root: Path, document: dict) -> tuple[dict, dict]:
+    """Return the bounded report and the reconstructed historical #42 ledger."""
     manifest = validate_manifest(document)
     inventory = load_inventory()
     _require_root(root)
@@ -496,6 +528,7 @@ def verify_document(root: Path, document: dict) -> dict:
     historical = {
         "schema": 1,
         "lock_sha256": manifest["historical"]["lock_sha256"],
+        "ledger_sha256": manifest["historical"]["ledger_sha256"],
         "origins": {
             "registry": [inventory.REGISTRY_ORIGIN],
             "git": [
@@ -517,7 +550,7 @@ def verify_document(root: Path, document: dict) -> dict:
         "workspace edge changes are not the reviewed #42 delta",
     )
 
-    return {
+    report = {
         "schema": 1,
         "check": CHECK,
         "status": "ok",
@@ -543,11 +576,55 @@ def verify_document(root: Path, document: dict) -> dict:
         "proved": PROVED,
         "unproved": UNPROVED,
     }
+    return report, historical
 
 
 def verify_successor_inputs(root: Path = REPO_ROOT) -> dict:
     """Verify only the fixed successor inputs under ``root``."""
     return verify_document(root, load_manifest())
+
+
+def verified_historical_ledger(root: Path = REPO_ROOT) -> dict:
+    """Return the exact historical #42 ledger proved by the successor inputs.
+
+    The ledger is reconstructed only after the fixed successor input set,
+    reviewed workspace edge delta and unchanged registry/Git record digest all
+    pass.  It is therefore the same body the #75 and #78 planners accept as
+    their reviewed baseline, without reading a candidate lock.
+    """
+    _, historical = _verify_document(root, load_manifest())
+    return historical
+
+
+def verify_external_plans(root: Path = REPO_ROOT) -> dict:
+    """Feed the verified successor externals through the existing planners.
+
+    The fixed #75 and #78 planner modules are loaded only after the successor
+    proof has passed, and each receives the reconstructed historical #42
+    ledger.  No caller-supplied ledger, record set or planner path is used.
+    """
+    report, historical = _verify_document(root, load_manifest())
+    registry = load_planner("d1_registry_intake")
+    git = load_planner("d1_git_source_intake")
+    artifacts = registry.plan_registry_artifacts_from_historical_ledger(historical)
+    packages = git.plan_git_packages_from_historical_ledger(historical)
+    return {
+        "schema": 1,
+        "check": "d1-workspace-successor-external-plans",
+        "status": "ok",
+        "source": report["source"],
+        "historical": report["historical"],
+        "registry_artifacts": artifacts,
+        "git_packages": packages,
+        "registry_set_sha256": registry.artifacts_digest(artifacts),
+        "git_set_sha256": git.git_packages_digest(packages),
+        "proved": (
+            "the exact 638 registry artifacts and 18 Git package identities "
+            "from the unchanged #42 records, planned through the existing "
+            "#75 and #78 paths"
+        ),
+        "unproved": UNPROVED,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

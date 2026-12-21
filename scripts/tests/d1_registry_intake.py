@@ -361,6 +361,18 @@ def plan_registry_artifacts(ledger: dict) -> list[dict]:
     return artifacts
 
 
+def plan_registry_artifacts_from_historical_ledger(ledger: dict) -> list[dict]:
+    """Plan from the exact historical #42 ledger supplied by #83.
+
+    The ledger must still pass the complete reviewed baseline validation.
+    This seam only lets the successor proof hand over the already reconstructed
+    historical body; it does not accept a successor lock, record delta or
+    caller-selected baseline.
+    """
+    validate_baseline_ledger(ledger)
+    return plan_registry_artifacts(ledger)
+
+
 def artifacts_digest(artifacts: list[dict]) -> str:
     body = json.dumps(artifacts, sort_keys=True, separators=(",", ":"))
     return sha256_bytes(body.encode("utf-8"))

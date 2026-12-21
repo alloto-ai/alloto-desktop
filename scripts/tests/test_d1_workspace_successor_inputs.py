@@ -59,6 +59,12 @@ REVIEWED_EDGES = {
     "alloto-desktop": ["serde_json"],
 }
 REVIEWED_COUNTS = {"packages": 659, "registry": 638, "git": 18, "workspace": 3}
+HISTORICAL_REGISTRY_SET_SHA256 = (
+    "eb7114039ce94ee2b2dedaa633ff3f978fa82c33406b48e6d32cc632f5288b7d"
+)
+HISTORICAL_GIT_SET_SHA256 = (
+    "663940a8e63662d5f97dad681c2aa3e0b8771fa56bb99c8835ddc5194246fa75"
+)
 
 
 def load_module(name: str, path: Path):
@@ -529,6 +535,89 @@ class SuccessorInputTests(unittest.TestCase):
         self.write_inputs(extra)
         document = with_lock_pin(self.document(), extra)
         self.assert_rejected("counts", document)
+
+    def test_verified_historical_ledger_is_the_exact_pinned_42_body(self):
+        ledger = intake.verified_historical_ledger(REPO_ROOT)
+        self.assertEqual(ledger["schema"], 1)
+        self.assertEqual(ledger["lock_sha256"], HISTORICAL_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], HISTORICAL_LEDGER_SHA256)
+        self.assertEqual(ledger["counts"], REVIEWED_COUNTS)
+        inventory = intake.load_inventory()
+        self.assertEqual(
+            inventory.ledger_digest(ledger), HISTORICAL_LEDGER_SHA256
+        )
+        self.assertEqual(
+            sorted(
+                (entry["name"], entry["version"])
+                for entry in ledger["packages"]
+                if entry["kind"] == "workspace"
+            ),
+            [
+                ("alloto-core", "0.1.0"),
+                ("alloto-credentials", "0.1.0"),
+                ("alloto-desktop", "0.1.0"),
+            ],
+        )
+        self.assertEqual(
+            sum(entry["kind"] == "registry" for entry in ledger["packages"]), 638
+        )
+        self.assertEqual(
+            sum(entry["kind"] == "git" for entry in ledger["packages"]), 18
+        )
+
+    def test_explicit_successor_plans_match_the_full_historical_artifact_set(self):
+        plan = intake.verify_external_plans(REPO_ROOT)
+        historical = intake.verified_historical_ledger(REPO_ROOT)
+        registry = intake.load_planner("d1_registry_intake")
+        git = intake.load_planner("d1_git_source_intake")
+        self.assertEqual(
+            plan["registry_artifacts"],
+            registry.plan_registry_artifacts(historical),
+        )
+        self.assertEqual(plan["git_packages"], git.plan_git_packages(historical))
+        self.assertEqual(plan["registry_set_sha256"], HISTORICAL_REGISTRY_SET_SHA256)
+        self.assertEqual(plan["git_set_sha256"], HISTORICAL_GIT_SET_SHA256)
+        self.assertEqual(len(plan["registry_artifacts"]), 638)
+        self.assertEqual(len(plan["git_packages"]), 18)
+
+    def test_bad_proof_refuses_before_loading_any_planner(self):
+        document = self.document()
+        document["historical"]["ledger_sha256"] = "0" * 64
+        with (
+            mock.patch.object(intake, "load_manifest", return_value=document),
+            mock.patch.object(
+                intake, "load_planner", side_effect=AssertionError("planner read")
+            ) as planner,
+        ):
+            with self.assertRaises(intake.SuccessorInputRejected):
+                intake.verify_external_plans(REPO_ROOT)
+        planner.assert_not_called()
+
+    def test_changed_manifest_refuses_before_loading_any_planner(self):
+        path = self.root / "manifest.json"
+        path.write_bytes(intake.MANIFEST_PATH.read_bytes() + b"\n")
+        with (
+            mock.patch.object(intake, "MANIFEST_PATH", path),
+            mock.patch.object(
+                intake, "load_planner", side_effect=AssertionError("planner read")
+            ) as planner,
+        ):
+            with self.assertRaises(intake.SuccessorInputRejected) as caught:
+                intake.verify_external_plans(REPO_ROOT)
+        self.assertIn("manifest bytes changed", str(caught.exception))
+        planner.assert_not_called()
+
+    def test_changed_successor_input_refuses_before_loading_any_planner(self):
+        self.write_inputs()
+        lock = self.root / "Cargo.lock"
+        lock.write_bytes(lock.read_bytes() + b"\n")
+        with mock.patch.object(
+            intake, "load_planner", side_effect=AssertionError("planner read")
+        ) as planner:
+            with self.assertRaises(intake.SuccessorInputRejected) as caught:
+                intake.verify_external_plans(self.root)
+        self.assertIn("Cargo.lock", str(caught.exception))
+        planner.assert_not_called()
 
     def test_cli_accepts_with_fixed_identifiers_only(self):
         output = io.StringIO()

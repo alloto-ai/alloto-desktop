@@ -35,6 +35,9 @@ if str(HERE) not in sys.path:
 INVENTORY_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
 )
+HISTORICAL_GIT_SET_SHA256 = (
+    "663940a8e63662d5f97dad681c2aa3e0b8771fa56bb99c8835ddc5194246fa75"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -64,6 +67,19 @@ def load_module(name: str, path: Path):
 # loading it from those bytes.
 verify_pinned_file(HERE / "d1_dependency_inputs.py", INVENTORY_MODULE_SHA256)
 intake = load_module("d1_git_source_intake", HERE / "d1_git_source_intake.py")
+
+
+_successor_module = None
+
+
+def historical_ledger() -> dict:
+    global _successor_module
+    if _successor_module is None:
+        _successor_module = load_module(
+            "d1_successor_for_git_tests",
+            HERE / "d1_workspace_successor_inputs.py",
+        )
+    return _successor_module.verified_historical_ledger()
 
 GUARD_ENVIRON = {
     "GITHUB_ACTIONS": "true",
@@ -313,7 +329,7 @@ class ReusePinTests(unittest.TestCase):
         )
 
     def test_baseline_is_the_pinned_ledger(self):
-        ledger = intake.verify_reviewed_baseline()
+        ledger = historical_ledger()
         self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
         self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
         self.assertEqual(
@@ -334,8 +350,24 @@ class ReusePinTests(unittest.TestCase):
             self.assertEqual(entry["version"], "0.3.0")
             self.assertIsNone(entry["checksum"])
 
+    def test_default_baseline_still_rejects_the_successor_lock(self):
+        with self.assertRaises(intake.inventory.LedgerRejected):
+            intake.verify_reviewed_baseline()
+
+    def test_historical_seam_plans_only_from_the_reconstructed_42_ledger(self):
+        ledger = historical_ledger()
+        self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        packages = intake.plan_git_packages_from_historical_ledger(ledger)
+        self.assertEqual(len(packages), 18)
+        self.assertEqual(intake.git_packages_digest(packages), HISTORICAL_GIT_SET_SHA256)
+        changed = copy.deepcopy(ledger)
+        changed["origins"]["git"] = [{"url": intake.GIT_SOURCE_URL, "rev": "0" * 40}]
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_git_packages_from_historical_ledger(changed)
+
     def test_plan_is_derived_from_the_ledger(self):
-        packages = intake.plan_git_packages(intake.verify_reviewed_baseline())
+        packages = intake.plan_git_packages(historical_ledger())
         self.assertEqual(len(packages), 18)
         self.assertEqual([p["name"] for p in packages], EXPECTED_GIT_NAMES)
         self.assertTrue(
@@ -372,7 +404,7 @@ class ReusePinTests(unittest.TestCase):
 
 class PlanAndPinTests(unittest.TestCase):
     def setUp(self):
-        self.ledger = copy.deepcopy(intake.verify_reviewed_baseline())
+        self.ledger = copy.deepcopy(historical_ledger())
 
     def git_entries(self, ledger: dict) -> list[dict]:
         return sorted(
@@ -527,7 +559,7 @@ class LaunchTests(unittest.TestCase):
 
 class BaselineTests(unittest.TestCase):
     def setUp(self):
-        self.ledger = intake.verify_reviewed_baseline()
+        self.ledger = historical_ledger()
 
     def test_baseline_pins_reject_changed_42_origin_or_revision(self):
         self.assertEqual(
@@ -1676,6 +1708,13 @@ class BoundedRunGitTests(unittest.TestCase):
 
 
 class RunIntakeTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(
+            intake, "verify_reviewed_baseline", side_effect=historical_ledger
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_run_intake_verifies_fixed_plan_and_removes_scratch(self):
         calls: list[dict] = []
 
