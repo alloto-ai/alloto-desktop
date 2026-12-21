@@ -507,6 +507,21 @@ impl UiSession {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_validating)
     }
 
+    pub fn key_entry_is_syncing(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::is_syncing)
+    }
+
+    /// The Settings notice to paint. A live sync takes its running message from
+    /// the request state itself, so an edit or key replacement that abandons
+    /// the request cannot leave a stale "Syncing" notice behind.
+    pub fn settings_notice(&self) -> Option<&str> {
+        if self.key_entry_is_syncing() {
+            Some(self.copy().settings_sync_running())
+        } else {
+            self.state.settings.notice.as_deref()
+        }
+    }
+
     /// Whether the explicit Test action is active. It does not depend on a
     /// retained save/load status.
     pub fn key_entry_can_test(&self) -> bool {
@@ -1003,11 +1018,35 @@ impl UiSession {
         self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
     }
 
-    pub fn sync_models_now(&mut self) {
+    pub fn sync_models_now(&mut self) -> Option<KeyValidationJob> {
         if !self.capabilities().sync_models {
             self.state.settings.notice = Some(self.copy().sync_unavailable_guidance().to_owned());
-            return;
+            return None;
         }
+
+        // The ordinary launch syncs the current authenticated key through the
+        // same read-only model transport the explicit Test uses. The key comes
+        // only from the credential lifecycle's active slot; this action never
+        // reads the store or uses an unsaved draft.
+        if let Some(entry) = self.key_entry.as_ref()
+            && !entry.has_active()
+        {
+            self.state.settings.notice = Some(self.copy().settings_sync_needs_key().to_owned());
+            return None;
+        }
+        if let (Some(entry), Some(validator)) = (self.key_entry.as_mut(), self.validator.clone()) {
+            let job = entry.begin_sync(validator);
+            // While the request is live the running notice is derived from
+            // `key_entry_is_syncing`; storing it here would outlive an edit or
+            // replacement that abandons the request.
+            self.state.settings.notice = job
+                .is_none()
+                .then(|| self.copy().settings_sync_busy().to_owned());
+            return job;
+        }
+
+        // A preview or synchronous core has no credential lifecycle and answers
+        // inline with its own fixed result.
         match self.core.sync_models() {
             Ok(last_sync) => {
                 self.state.settings.last_sync = last_sync;
@@ -1022,6 +1061,31 @@ impl UiSession {
                 self.state.settings.notice = Some(self.copy().settings_sync_failed().to_owned());
             }
         }
+        None
+    }
+
+    /// Apply the one Settings sync result that still matches the active request
+    /// and key revision. The last successful time advances only for a real,
+    /// verified model-list response; a stale or failed result changes nothing.
+    pub fn apply_sync_outcome(&mut self, outcome: KeyValidationOutcome) -> bool {
+        let Some(result) = self
+            .key_entry
+            .as_mut()
+            .and_then(|entry| entry.apply_sync(outcome))
+        else {
+            return false;
+        };
+        match result {
+            Ok(_) => {
+                let last_sync = utc_now_label();
+                self.state.settings.last_sync = Some(last_sync.clone());
+                self.state.settings.notice = Some(self.copy().settings_sync_last(Some(&last_sync)));
+            }
+            Err(_) => {
+                self.state.settings.notice = Some(self.copy().settings_sync_failed().to_owned());
+            }
+        }
+        true
     }
 
     /// Whether the automatic-sync switch can be changed and persisted. A store
@@ -1408,4 +1472,42 @@ impl UiSession {
 /// Scopes a result row can show, flattened and de-duplicated for rendering.
 pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {
     status.scopes.clone()
+}
+
+/// The completion time recorded only after a verified model-list response.
+///
+/// The UI keeps this in memory for the session; no preference or user file is
+/// written. UTC keeps the label independent of the host timezone without adding
+/// a date-formatting dependency.
+fn utc_now_label() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (seconds / 86_400) as i64;
+    let day_seconds = seconds % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    let hour = day_seconds / 3_600;
+    let minute = (day_seconds % 3_600) / 60;
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} UTC")
+}
+
+/// Convert a Unix day count to a Gregorian date (Howard Hinnant's civil
+/// algorithm). Used only for the UTC sync label.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let day_of_era = (z - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_prime + 2) / 5 + 1) as u32;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    } as u32;
+    (if month <= 2 { year + 1 } else { year }, month, day)
 }

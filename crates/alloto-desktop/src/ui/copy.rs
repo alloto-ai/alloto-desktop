@@ -880,6 +880,31 @@ impl Copy {
         )
     }
 
+    /// Shown when a manual sync is requested without a loaded or saved key.
+    /// The store is never read by the sync action itself.
+    pub fn settings_sync_needs_key(self) -> &'static str {
+        self.text(
+            "先在连接页载入或保存 Key，再同步；同步只使用当前 Key 读取模型清单。",
+            "Load or save the current Key on the connect screen before syncing; sync only reads the model list with that Key.",
+        )
+    }
+
+    /// Shown while the manual sync runs on the background executor.
+    pub fn settings_sync_running(self) -> &'static str {
+        self.text(
+            "正在后台同步模型清单。",
+            "Syncing the model list in the background.",
+        )
+    }
+
+    /// Shown when another Key operation already occupies the one request slot.
+    pub fn settings_sync_busy(self) -> &'static str {
+        self.text(
+            "当前 Key 操作尚未完成，请稍后再同步。",
+            "A Key operation is still running; sync again when it finishes.",
+        )
+    }
+
     pub fn result_status(self, status: super::contract::OutcomeStatus) -> &'static str {
         use super::contract::OutcomeStatus;
         match status {
