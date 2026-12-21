@@ -661,6 +661,27 @@ impl UiSession {
         job
     }
 
+    /// Start the one startup read of a saved key without allowing an operating
+    /// system prompt.
+    ///
+    /// This is allowed only when the loaded remember-key preference is on and
+    /// the platform persists keys. A missing or unreadable preference record,
+    /// an explicit off, and Windows session-only all prevent the read. The
+    /// caller runs it on the background executor; a failure never retries by
+    /// itself.
+    pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
+        if !self.remember_key_on() {
+            return None;
+        }
+        let before = self.key_entry_revision();
+        let job = self
+            .key_entry
+            .as_mut()
+            .and_then(KeyEntry::begin_startup_load);
+        self.sync_key_entry_revision(before);
+        job
+    }
+
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
         let before = self.key_entry_revision();
         let job = self.key_entry.as_mut().and_then(KeyEntry::begin_save);

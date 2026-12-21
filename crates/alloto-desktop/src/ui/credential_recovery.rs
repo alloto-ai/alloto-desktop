@@ -26,9 +26,10 @@
 //! * whether a native read still occupies the credential store.
 //!
 //! [`RecoveryOutcome`] is a classification a caller applies to the existing
-//! lifecycle; it is not stored here. The J integrator embeds this policy in the
-//! existing credential lifecycle after the preferences work lands. It is not a
-//! second app state, session, writer, or source of truth for a draft or secret.
+//! lifecycle; it is not stored here. The ordinary Key lifecycle embeds this
+//! policy and keeps the visible status, draft, and active secret in the one
+//! [`KeyEntry`](super::credentials::KeyEntry). It is not a second app state,
+//! session, writer, or source of truth for a draft or secret.
 //!
 //! # Do not claim more than the platform knows
 //!

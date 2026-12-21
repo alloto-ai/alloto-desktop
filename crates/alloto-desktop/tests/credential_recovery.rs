@@ -1,10 +1,9 @@
 //! Standalone tests for the pure stored-key recovery policy.
 //!
-//! `src/ui/credential_recovery.rs` is not wired into `src/ui/mod.rs` yet:
-//! shared UI files are owned by the J integrator. Including the module by path
-//! keeps it compiled and tested without editing any shared file. When J adds
-//! `pub mod credential_recovery;` under `src/ui/`, the same module is compiled
-//! by the library target.
+//! The policy lives in `src/ui/credential_recovery.rs` and is compiled by the
+//! library through `src/ui/mod.rs`. This file still includes it by path so the
+//! policy's read-only contract is exercised with a minimal credentials shim,
+//! independently of the UI model that embeds it.
 //!
 //! These tests use only the existing desktop credential enums and the inert
 //! `SyntheticCredentials` fake. They never touch a native keychain, the user's

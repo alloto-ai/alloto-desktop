@@ -24,6 +24,7 @@ use ui::contract::{
     Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
+use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
     CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEntryStatus, SyntheticCredentials,
 };
@@ -33,7 +34,7 @@ use ui::mock::{
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
-use ui::preferences::{SettingsPreferences, SyntheticPreferences};
+use ui::preferences::{PreferenceApi, SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -2299,6 +2300,171 @@ fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &s
         generation,
         result: api.store(&StoredApiKey::parse(candidate).expect("candidate key")),
     })
+}
+
+/// A Key lifecycle with the ordinary durable-preference gate attached.
+///
+/// `None` models a first launch (remember shows the platform default); `Some`
+/// models an already recorded explicit choice.
+fn recovery_session(api: Arc<SyntheticCredentials>, remember: Option<bool>) -> UiSession {
+    let preferences = Arc::new(SyntheticPreferences::default());
+    if let Some(remember) = remember {
+        preferences
+            .save_remember_key(remember)
+            .expect("store the remember choice");
+    }
+    key_entry_session(api).with_preferences(preferences)
+}
+
+#[test]
+fn remember_off_prevents_the_startup_read_but_explicit_load_still_works() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), Some(false));
+
+    assert!(!session.remember_key_on(), "the explicit off is loaded");
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "remember off must prevent the automatic read"
+    );
+    assert!(api.calls().is_empty(), "the store was not touched");
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Idle));
+
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(
+        api.calls(),
+        ["read"],
+        "an explicit user action may still use the interactive read"
+    );
+}
+
+#[test]
+fn startup_recovery_reads_without_prompt_and_test_never_touches_the_store() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    assert!(
+        session.remember_key_on(),
+        "a first launch defaults to remembering on a persistent platform"
+    );
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load {
+        generation, read, ..
+    } = job
+    else {
+        panic!("expected a load job");
+    };
+    assert_eq!(read, RecoveryReadKind::WithoutPrompt);
+    assert!(
+        session.begin_key_load().is_none(),
+        "an explicit read cannot overlap the startup read"
+    );
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "a completed startup read is never repeated"
+    );
+
+    let calls = api.calls();
+    let job = session.begin_key_test().expect("Test uses the active key");
+    let _ = session.apply_key_test(job.execute());
+    assert_eq!(
+        api.calls(),
+        calls,
+        "Test Key is read-only and never touches the credential store"
+    );
+}
+
+#[test]
+fn startup_denial_keeps_the_stored_key_and_explicit_retry_is_interactive() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    api.fail_next(CredentialError::AccessDenied);
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Denied));
+    assert!(api.stored_matches("stored-secret-old"));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
+    assert!(
+        session.begin_startup_key_load().is_none(),
+        "denial must not loop on the automatic read"
+    );
+
+    // Entering a new key is the existing explicit draft/save path. It keeps the
+    // old stored item until a real save, and this recovery path writes nothing.
+    session
+        .paste_key_text("replacement-new-key")
+        .expect("new key draft");
+    assert!(session.key_entry_has_draft());
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
+    assert!(api.stored_matches("stored-secret-old"));
+    session.clear_key_draft();
+    assert!(!session.key_entry_has_draft());
+
+    let job = session.begin_key_load().expect("explicit retry starts");
+    let CredentialJob::Load {
+        generation, read, ..
+    } = job
+    else {
+        panic!("expected a load job");
+    };
+    assert_eq!(read, RecoveryReadKind::UserAction);
+    assert!(session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read(),
+    }));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    assert_eq!(api.calls(), ["read_noninteractive", "read"]);
+    assert!(api.stored_matches("stored-secret-old"));
+}
+
+#[test]
+fn an_edit_during_the_startup_read_releases_only_when_its_result_arrives() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = recovery_session(api.clone(), None);
+
+    let job = session
+        .begin_startup_key_load()
+        .expect("startup read starts");
+    let CredentialJob::Load { generation, .. } = job else {
+        panic!("expected a load job");
+    };
+    session.append_key_text("replacement-draft");
+    assert!(session.key_entry_has_draft());
+    assert!(
+        session.key_entry_is_pending(),
+        "the native read still occupies the store"
+    );
+    assert!(session.begin_startup_key_load().is_none());
+    assert!(session.begin_key_load().is_none());
+
+    assert!(!session.apply_key_outcome(CredentialOutcome::Load {
+        generation,
+        result: api.read_noninteractive(),
+    }));
+    assert!(!session.key_entry_is_pending());
+    assert!(session.key_entry_has_draft());
+    assert!(api.stored_matches("stored-secret-old"));
+    assert_eq!(api.calls(), ["read_noninteractive"]);
+    assert!(!api.calls().contains(&"store"));
 }
 
 #[test]

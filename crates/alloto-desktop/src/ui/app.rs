@@ -113,6 +113,7 @@ pub struct AllotoApp {
     keys_bound: Cell<bool>,
     last_screen: Cell<Option<Screen>>,
     page_animation_enabled: Cell<bool>,
+    startup_key_load_started: bool,
     #[cfg(test)]
     rendered_result_scopes: RefCell<Vec<String>>,
     #[cfg(test)]
@@ -136,6 +137,7 @@ impl AllotoApp {
             keys_bound: Cell::new(false),
             last_screen: Cell::new(None),
             page_animation_enabled: Cell::new(false),
+            startup_key_load_started: false,
             #[cfg(test)]
             rendered_result_scopes: RefCell::new(Vec::new()),
             #[cfg(test)]
@@ -350,9 +352,9 @@ impl AllotoApp {
         });
     }
 
-    /// Run one explicit credential request on the background executor and
-    /// deliver its secret-free outcome back to the view. `KeyEntry` serializes
-    /// requests, and a stale read result is ignored when it arrives.
+    /// Run one credential request on the background executor and deliver its
+    /// secret-free outcome back to the view. `KeyEntry` serializes requests,
+    /// and a stale read result is released and ignored when it arrives.
     ///
     /// The detached task may finish after the window closes. Process exit can
     /// leave the save unconfirmed.
@@ -410,6 +412,15 @@ impl AllotoApp {
             self.run_key_job(job, cx);
         }
         cx.notify();
+    }
+
+    /// Attempt the one non-interactive saved-key read after the first frame.
+    /// The session refuses this unless the loaded remember-key preference is
+    /// on; a denial or required interaction is shown and never retried here.
+    fn start_startup_key_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_startup_key_load() {
+            self.run_key_job(job, cx);
+        }
     }
 
     fn start_key_save(&mut self, cx: &mut Context<Self>) {
@@ -2960,6 +2971,10 @@ impl Render for AllotoApp {
         self.focus_tracking.begin_frame();
         #[cfg(test)]
         self.rendered_result_scopes.borrow_mut().clear();
+        if !self.startup_key_load_started {
+            self.startup_key_load_started = true;
+            self.start_startup_key_load(cx);
+        }
         let copy = self.session.copy();
         let theme = Theme::from_appearance(window_appearance(window));
         let root_focus = self.root_focus(cx);

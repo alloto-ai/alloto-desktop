@@ -1642,6 +1642,62 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
 }
 
 #[gpui::test]
+async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_the_interactive_one(
+    cx: &mut TestAppContext,
+) {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let session = ordinary_key_session(api.clone())
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()));
+    api.fail_next(CredentialError::AccessDenied);
+
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Denied)
+            );
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive"],
+                "the startup read must never use the interactive path"
+            );
+            assert!(api.stored_matches("stored-secret-old"));
+            assert!(!api.calls().contains(&"store"));
+        })
+        .expect("window update/read");
+
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_load_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().key_entry_status(),
+                Some(&KeyEntryStatus::Loaded)
+            );
+            assert_eq!(
+                api.calls(),
+                ["read_noninteractive", "read"],
+                "only the explicit retry may use the interactive read"
+            );
+            assert!(api.stored_matches("stored-secret-old"));
+            assert!(!api.calls().contains(&"store"));
+            let snapshot = app.session().text_snapshot();
+            assert!(
+                !snapshot
+                    .iter()
+                    .any(|line| line.contains("stored-secret-old"))
+            );
+        })
+        .expect("window update/read");
+}
+
+#[gpui::test]
 async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::session_only());
     let session = ordinary_key_session(api.clone());

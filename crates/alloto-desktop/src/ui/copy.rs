@@ -501,8 +501,8 @@ impl Copy {
                 .to_owned(),
             KeyEntryStatus::Loaded => self
                 .text(
-                    "已授权读取已保存的 Key，本次运行可以使用。",
-                    "The saved key was read with authorization and is available for this run.",
+                    "已从系统凭据读取已保存的 Key，本次运行可以使用。",
+                    "The saved key was read from the system store and is available for this run.",
                 )
                 .to_owned(),
             KeyEntryStatus::Saved => self

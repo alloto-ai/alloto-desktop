@@ -1,10 +1,14 @@
 //! Explicit Key entry and credential status for the ordinary launch.
 //!
-//! The ordinary window starts without touching a native credential store, so
-//! macOS cannot show an unlock prompt during launch. Reading or saving is an
-//! explicit user action, runs on the background executor, and passes through
-//! one reused store. Only one request is in flight at a time; a result that
-//! belongs to an older request is ignored.
+//! On macOS, an ordinary window may attempt exactly one non-interactive read of
+//! the saved key at startup when the stored remember-key preference is on. That
+//! read asks the platform not to show a prompt. It never retries by itself;
+//! denial or required interaction leaves the stored item untouched and offers
+//! only an explicit retry or entering a new key. Reading interactively and
+//! saving remain explicit user actions. Startup read, explicit read, and save
+//! all run on the background executor through one reused store. Only one
+//! request is in flight at a time; a result that belongs to an older request is
+//! released without being applied.
 //!
 //! After a successful save or load, the ordinary session runs exactly one
 //! read-only model-list check off the UI thread. That check has its own request
@@ -35,6 +39,9 @@ use alloto_credentials::CredentialStore;
 use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES};
 
 use super::contract::{ApiKey as UiApiKey, Issue as UiIssue, KeyValidation, KeyValidator};
+use super::credential_recovery::{
+    RecoveryAction, RecoveryOperation, RecoveryPolicy, RecoveryReadKind,
+};
 
 /// The fixed mask drawn for any non-empty key. Its length never reveals the
 /// secret's length or any of its characters.
@@ -58,9 +65,10 @@ pub enum CredentialAvailability {
 pub enum KeyEntryStatus {
     /// No explicit load or save has happened in this session.
     Idle,
+    /// A startup or explicit read is in flight.
     Loading,
     Saving,
-    /// The stored key was read and this build is authorized to use it.
+    /// The stored key was read and is available for this run.
     Loaded,
     /// The explicit save finished, the stored value is active, and the draft was
     /// cleared.
@@ -101,7 +109,19 @@ pub enum KeyEditError {
 /// no native store, clipboard, network, or user home is touched.
 pub trait CredentialApi: Send + Sync {
     fn availability(&self) -> CredentialAvailability;
+
+    /// Interactive read. It may cause the operating system to ask the user to
+    /// unlock the store or allow access, so call it only after an explicit user
+    /// action.
     fn read(&self) -> Result<Option<ApiKey>, CredentialError>;
+
+    /// Read without allowing an operating-system prompt.
+    ///
+    /// This is the startup/background contract. An implementation that cannot
+    /// suppress interaction must fail closed instead of falling back to
+    /// [`Self::read`].
+    fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError>;
+
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError>;
 }
 
@@ -147,14 +167,25 @@ impl CredentialApi for NativeCredentials {
     }
 
     fn read(&self) -> Result<Option<ApiKey>, CredentialError> {
-        match self.store()?.read()? {
-            alloto_credentials::ReadOutcome::Found(key) => Ok(Some(key)),
-            alloto_credentials::ReadOutcome::Missing => Ok(None),
-        }
+        read_outcome(self.store()?.read()?)
+    }
+
+    fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError> {
+        read_outcome(self.store()?.read_noninteractive()?)
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
         self.store()?.store(key)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_outcome(
+    outcome: alloto_credentials::ReadOutcome,
+) -> Result<Option<ApiKey>, CredentialError> {
+    match outcome {
+        alloto_credentials::ReadOutcome::Found(key) => Ok(Some(key)),
+        alloto_credentials::ReadOutcome::Missing => Ok(None),
     }
 }
 
@@ -168,6 +199,10 @@ impl CredentialApi for SessionOnlyCredentials {
     }
 
     fn read(&self) -> Result<Option<ApiKey>, CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
+
+    fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 
@@ -186,6 +221,10 @@ impl CredentialApi for UnavailableCredentials {
     }
 
     fn read(&self) -> Result<Option<ApiKey>, CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
+
+    fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 
@@ -253,7 +292,10 @@ impl Drop for SecretBuffer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InFlight {
-    Load(u64),
+    Load {
+        generation: u64,
+        operation: RecoveryOperation,
+    },
     Save(u64),
 }
 
@@ -266,6 +308,7 @@ pub struct KeyEntry {
     draft: SecretBuffer,
     active: Option<ApiKey>,
     status: KeyEntryStatus,
+    recovery: RecoveryPolicy,
     generation: u64,
     in_flight: Option<InFlight>,
     validation_request: u64,
@@ -287,6 +330,7 @@ impl KeyEntry {
             } else {
                 KeyEntryStatus::Idle
             },
+            recovery: RecoveryPolicy::new(availability),
             generation: 0,
             in_flight: None,
             validation_request: 0,
@@ -367,11 +411,23 @@ impl KeyEntry {
         // Every accepted edit starts a new key revision. A read or model check
         // that belongs to the previous revision must be ignored when it lands,
         // even if its result says the old key was fine.
+        self.invalidate_pending_read();
         self.abandon_validation();
         self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
         if !matches!(self.status, KeyEntryStatus::Unsaved(_)) {
             self.status = KeyEntryStatus::Idle;
+        }
+    }
+
+    /// Mark an occupied native read stale without releasing its slot.
+    ///
+    /// The operating-system call cannot be cancelled, so a completion still
+    /// has to arrive before another read may start. The stale completion is
+    /// released and discarded by [`Self::apply`]; it never writes or prompts.
+    fn invalidate_pending_read(&mut self) {
+        if let Some(InFlight::Load { operation, .. }) = self.in_flight {
+            let _ = self.recovery.invalidate(operation);
         }
     }
 
@@ -395,6 +451,7 @@ impl KeyEntry {
     /// Withdraw evidence without changing the active key. Used when the user
     /// asks to change keys or starts a new explicit request.
     pub(crate) fn invalidate_validation(&mut self) {
+        self.invalidate_pending_read();
         self.abandon_validation();
         self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
@@ -477,19 +534,55 @@ impl KeyEntry {
         Ok(())
     }
 
-    pub fn begin_load(&mut self) -> Option<CredentialJob> {
+    /// Start the one startup, non-interactive saved-key read for this window.
+    ///
+    /// The caller decides whether the startup attempt is allowed (the ordinary
+    /// macOS session checks the remember-key preference first). This method
+    /// itself only enforces the credential rules: a persistent store, no draft,
+    /// and no read or write already in flight. A started read consumes the one
+    /// automatic attempt; a failure or a stale completion never starts another.
+    #[must_use = "the returned read must run and its completion must be applied; dropping it leaves the store occupied"]
+    pub fn begin_startup_load(&mut self) -> Option<CredentialJob> {
         if !self.can_accept_input() || self.in_flight.is_some() || self.has_draft() {
             return None;
         }
+        let operation = self.recovery.begin_automatic_load()?;
         self.abandon_validation();
         self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.in_flight = Some(InFlight::Load(generation));
+        self.in_flight = Some(InFlight::Load {
+            generation,
+            operation,
+        });
         self.status = KeyEntryStatus::Loading;
         Some(CredentialJob::Load {
             generation,
             api: Arc::clone(&self.api),
+            read: RecoveryReadKind::WithoutPrompt,
+        })
+    }
+
+    pub fn begin_load(&mut self) -> Option<CredentialJob> {
+        if !self.can_accept_input() || self.in_flight.is_some() || self.has_draft() {
+            return None;
+        }
+        let operation = self
+            .recovery
+            .begin_user_action(RecoveryAction::AuthorizeOrRetrySavedKey)?;
+        self.abandon_validation();
+        self.abandon_sync();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.in_flight = Some(InFlight::Load {
+            generation,
+            operation,
+        });
+        self.status = KeyEntryStatus::Loading;
+        Some(CredentialJob::Load {
+            generation,
+            api: Arc::clone(&self.api),
+            read: RecoveryReadKind::UserAction,
         })
     }
 
@@ -533,11 +626,19 @@ impl KeyEntry {
     pub fn apply(&mut self, outcome: CredentialOutcome) -> bool {
         match outcome {
             CredentialOutcome::Load { generation, result } => {
-                if self.in_flight != Some(InFlight::Load(generation)) {
-                    return false;
-                }
+                let operation = match self.in_flight {
+                    Some(InFlight::Load {
+                        generation: pending_generation,
+                        operation,
+                    }) if pending_generation == generation => operation,
+                    _ => return false,
+                };
+                // The native call cannot be cancelled. Deliver every matching
+                // completion exactly once, even when an edit or replacement
+                // already made its result stale.
                 self.in_flight = None;
-                if self.generation != generation {
+                let accepted = self.recovery.complete(operation, &result);
+                if self.generation != generation || accepted.is_none() {
                     // Release only the pending slot; preserve newer UI state.
                     return false;
                 }
@@ -727,6 +828,7 @@ pub enum CredentialJob {
     Load {
         generation: u64,
         api: Arc<dyn CredentialApi>,
+        read: RecoveryReadKind,
     },
     Save {
         generation: u64,
@@ -738,9 +840,16 @@ pub enum CredentialJob {
 impl CredentialJob {
     pub async fn execute(self) -> CredentialOutcome {
         match self {
-            Self::Load { generation, api } => CredentialOutcome::Load {
+            Self::Load {
                 generation,
-                result: api.read(),
+                api,
+                read,
+            } => CredentialOutcome::Load {
+                generation,
+                result: match read {
+                    RecoveryReadKind::WithoutPrompt => api.read_noninteractive(),
+                    RecoveryReadKind::UserAction => api.read(),
+                },
             },
             Self::Save {
                 generation,
@@ -769,9 +878,9 @@ pub enum CredentialOutcome {
 /// An in-memory, test-only credential API.
 ///
 /// It never touches the native keychain, the user's home, the network, or the
-/// clipboard. Tests use it to prove the explicit lifecycle, failure retention,
-/// Windows session-only behavior, and that the UI never calls the store during
-/// launch.
+/// clipboard. Tests use it to prove the startup non-interactive read, explicit
+/// lifecycle, failure retention, Windows session-only behavior, and that a
+/// launch without an allowed remember preference never calls the store.
 #[derive(Default)]
 pub struct SyntheticCredentials {
     state: Mutex<SyntheticState>,
@@ -867,15 +976,9 @@ impl SyntheticCredentials {
     fn log(&self, call: &'static str) {
         self.calls.lock().expect("synthetic calls").push(call);
     }
-}
 
-impl CredentialApi for SyntheticCredentials {
-    fn availability(&self) -> CredentialAvailability {
-        *self.availability.lock().expect("synthetic availability")
-    }
-
-    fn read(&self) -> Result<Option<ApiKey>, CredentialError> {
-        self.log("read");
+    fn read_call(&self, call: &'static str) -> Result<Option<ApiKey>, CredentialError> {
+        self.log(call);
         self.read_threads
             .lock()
             .expect("synthetic read threads")
@@ -885,6 +988,20 @@ impl CredentialApi for SyntheticCredentials {
         }
         let value = self.state.lock().expect("synthetic state").value.clone();
         value.map(ApiKey::parse).transpose()
+    }
+}
+
+impl CredentialApi for SyntheticCredentials {
+    fn availability(&self) -> CredentialAvailability {
+        *self.availability.lock().expect("synthetic availability")
+    }
+
+    fn read(&self) -> Result<Option<ApiKey>, CredentialError> {
+        self.read_call("read")
+    }
+
+    fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError> {
+        self.read_call("read_noninteractive")
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
@@ -932,6 +1049,139 @@ mod tests {
         assert!(api.calls().is_empty());
         assert_eq!(entry.status(), &KeyEntryStatus::Idle);
         assert!(entry.mask().is_none());
+    }
+
+    #[test]
+    fn startup_read_is_noninteractive_exactly_once_and_explicit_retry_is_interactive() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-startup-key")));
+        let mut entry = KeyEntry::new(api.clone());
+
+        let job = entry.begin_startup_load().expect("startup read starts");
+        let CredentialJob::Load {
+            generation, read, ..
+        } = job
+        else {
+            panic!("expected a load job");
+        };
+        assert_eq!(read, RecoveryReadKind::WithoutPrompt);
+        assert!(entry.is_pending());
+        assert!(
+            entry.begin_startup_load().is_none(),
+            "the startup read is attempted once"
+        );
+        assert!(
+            entry.begin_load().is_none(),
+            "an explicit read cannot overlap the startup read"
+        );
+
+        let result = api.read_noninteractive();
+        assert!(entry.apply(CredentialOutcome::Load { generation, result }));
+        assert_eq!(entry.status(), &KeyEntryStatus::Loaded);
+        assert_eq!(api.calls(), ["read_noninteractive"]);
+        assert!(
+            entry.begin_startup_load().is_none(),
+            "success does not schedule another automatic read"
+        );
+
+        let job = entry.begin_load().expect("explicit retry starts");
+        let CredentialJob::Load {
+            generation, read, ..
+        } = job
+        else {
+            panic!("expected a load job");
+        };
+        assert_eq!(read, RecoveryReadKind::UserAction);
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+        assert_eq!(api.calls(), ["read_noninteractive", "read"]);
+        assert_eq!(entry.status(), &KeyEntryStatus::Loaded);
+    }
+
+    #[test]
+    fn startup_denial_preserves_the_store_and_never_loops_or_writes() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-startup-key")));
+        let mut entry = KeyEntry::new(api.clone());
+
+        let job = entry.begin_startup_load().expect("startup read starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        api.fail_next(CredentialError::AccessDenied);
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert_eq!(entry.status(), &KeyEntryStatus::Denied);
+        assert!(api.stored_matches("stored-startup-key"));
+        assert!(!api.calls().contains(&"store"));
+        assert_eq!(api.calls(), ["read_noninteractive"]);
+        assert!(
+            entry.begin_startup_load().is_none(),
+            "denial must not loop on a startup read"
+        );
+
+        // Entering a new key remains available. It is an explicit draft/save
+        // flow, so the recovery read path writes nothing.
+        entry
+            .paste_text("replacement-startup-key")
+            .expect("new draft");
+        assert!(entry.has_draft());
+        assert!(api.stored_matches("stored-startup-key"));
+
+        entry.clear_draft();
+        let job = entry.begin_load().expect("explicit retry starts");
+        let CredentialJob::Load {
+            generation, read, ..
+        } = job
+        else {
+            panic!("expected a load job");
+        };
+        assert_eq!(read, RecoveryReadKind::UserAction);
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+        assert_eq!(entry.status(), &KeyEntryStatus::Loaded);
+        assert_eq!(api.calls(), ["read_noninteractive", "read"]);
+        assert!(api.stored_matches("stored-startup-key"));
+    }
+
+    #[test]
+    fn an_edit_during_startup_keeps_the_store_occupied_until_the_stale_result_arrives() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-startup-key")));
+        let mut entry = KeyEntry::new(api.clone());
+
+        let job = entry.begin_startup_load().expect("startup read starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        entry.append_text("new-draft").expect("edit");
+        assert_eq!(entry.status(), &KeyEntryStatus::Idle);
+        assert!(
+            entry.is_pending(),
+            "the native read still occupies the store"
+        );
+        assert!(
+            entry.begin_startup_load().is_none(),
+            "no second automatic read may start"
+        );
+        assert!(
+            entry.begin_load().is_none(),
+            "no explicit read may overlap the occupied native call"
+        );
+
+        assert!(!entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read_noninteractive(),
+        }));
+        assert!(!entry.is_pending(), "the completion releases the slot");
+        assert_eq!(entry.status(), &KeyEntryStatus::Idle);
+        assert!(entry.has_draft());
+        assert_eq!(api.calls(), ["read_noninteractive"]);
+        assert!(!api.calls().contains(&"store"));
+        assert!(api.stored_matches("stored-startup-key"));
     }
 
     #[test]
@@ -1061,6 +1311,8 @@ mod tests {
     fn windows_session_only_never_calls_a_store() {
         let api = Arc::new(SyntheticCredentials::session_only());
         let mut entry = KeyEntry::new(api.clone());
+        assert!(entry.begin_startup_load().is_none());
+        assert!(entry.begin_load().is_none());
         entry.paste_text("session-key").expect("paste");
         assert!(entry.begin_save().is_none());
         assert_eq!(entry.status(), &KeyEntryStatus::SessionOnly);
