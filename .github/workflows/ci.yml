@@ -858,7 +858,8 @@ jobs:
   cli-setup-smoke:
     name: cli-setup-smoke
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke
+      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke &&
+      github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
