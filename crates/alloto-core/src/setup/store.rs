@@ -2219,24 +2219,76 @@ mod validation_tests {
         let path = record.files[0].path();
         let backup = record.files[0].rollback_backup_path().unwrap();
 
+        // The fixture seals the backup owner-read-only. Relax that seal only
+        // long enough to replace the bytes in place, keeping the recorded
+        // inode, then restore the seal before rollback reads it.
+        let original_identity = fsops::object_identity(&backup).unwrap();
+        assert_eq!(
+            record.files[0].rollback_backup_identity_value(),
+            Some(original_identity)
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
+        }
         fs::write(&backup, b"wrong bytes").unwrap();
+        fsops::protect_private_file(&backup);
+        assert_eq!(fsops::object_identity(&backup).unwrap(), original_identity);
+        assert_eq!(fs::read(&backup).unwrap(), b"wrong bytes");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
         assert_eq!(
             rollback_record(&record, None).unwrap_err().code,
             ErrorCode::RecoveryRequired
         );
         assert!(!path.exists());
+        assert_eq!(fs::read(&reverse).unwrap(), b"after");
 
-        // Identical bytes on a new backup inode are still not the recorded
-        // backup object.
-        fs::write(&backup, b"before").unwrap();
+        // Same bytes on a separately created private inode are still not the
+        // recorded backup object. The atomic rename makes the inode genuinely
+        // different from the one recorded above.
+        let replacement = backup.with_file_name("1.rollback.replacement");
+        fsops::write_private_bytes(&replacement, b"before").unwrap();
+        fsops::protect_private_file(&replacement);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&replacement).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
+        fs::rename(&replacement, &backup).unwrap();
+        let replacement_identity = fsops::object_identity(&backup).unwrap();
+        assert_ne!(replacement_identity, original_identity);
+        assert_eq!(fs::read(&backup).unwrap(), b"before");
+        assert_eq!(
+            record.files[0].rollback_hash_value(),
+            Some(fsops::hash_bytes(b"before"))
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
         assert_eq!(
             rollback_record(&record, None).unwrap_err().code,
             ErrorCode::RecoveryRequired
         );
         assert!(!path.exists());
+        assert_eq!(fs::read(&reverse).unwrap(), b"after");
 
-        record.files[0].rollback_backup_identity =
-            Some(fsops::object_identity(&backup).unwrap().to_json());
+        record.files[0].rollback_backup_identity = Some(replacement_identity.to_json());
         rollback_record(&record, None).unwrap();
         rollback_record(&record, None).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"before");

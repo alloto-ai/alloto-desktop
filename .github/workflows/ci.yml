@@ -459,27 +459,41 @@ jobs:
           # content/structure digest; contents are never printed.
           entry_manifest() {
             local entry="$1"
+            local target digest
             if [ -L "$entry" ]; then
-              printf 'link %s\n' "$(readlink "$entry")"
+              if ! target=$(readlink -- "$entry"); then
+                echo "::error::cannot read a protected symlink target" >&2
+                return 1
+              fi
+              printf 'link %s\0' "$target"
             elif [ -f "$entry" ]; then
-              printf 'file %s\n' "$(shasum -a 256 -- "$entry" | cut -d' ' -f1)"
+              if ! digest=$(shasum -a 256 -- "$entry"); then
+                echo "::error::cannot hash a protected file" >&2
+                return 1
+              fi
+              printf 'file %s\0' "${digest%% *}"
             elif [ -d "$entry" ]; then
               (
-                cd "$entry"
-                find . -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
+                set -euo pipefail
+                find -P "$entry" -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
                   if [ -L "$item" ]; then
-                    printf 'link %s %s\n' "$item" "$(readlink "$item")"
+                    if ! target=$(readlink -- "$item"); then exit 1; fi
+                    printf 'link %s %s\0' "$item" "$target"
                   elif [ -d "$item" ]; then
-                    printf 'dir %s\n' "$item"
+                    printf 'dir %s\0' "$item"
                   elif [ -f "$item" ]; then
-                    printf 'file %s %s\n' "$item" "$(shasum -a 256 -- "$item" | cut -d' ' -f1)"
+                    if ! digest=$(shasum -a 256 -- "$item"); then exit 1; fi
+                    printf 'file %s %s\0' "$item" "${digest%% *}"
                   else
-                    printf 'other %s\n' "$item"
+                    printf 'other %s\0' "$item"
                   fi
                 done
               )
+            elif [ ! -e "$entry" ]; then
+              printf 'absent\0'
             else
-              printf 'absent\n'
+              echo "::error::a protected path has an unsupported file type" >&2
+              return 1
             fi
           }
           snapshot_home() {
@@ -493,13 +507,23 @@ jobs:
               "$home/Library/Application Support"/Claude*
             )
             for entry in "${entries[@]}"; do
-              digest=$(entry_manifest "$entry" | shasum -a 256 | cut -d' ' -f1)
-              combined="${combined}${entry}=${digest}"$'\n'
+              if ! digest=$(entry_manifest "$entry" | shasum -a 256); then
+                echo "::error::cannot snapshot a protected path" >&2
+                return 1
+              fi
+              combined="${combined}${entry}=${digest%% *}"$'\n'
             done
-            printf '%s' "$combined" | shasum -a 256 | cut -d' ' -f1
+            if ! digest=$(printf '%s' "$combined" | shasum -a 256); then
+              echo "::error::cannot digest the protected-path snapshot" >&2
+              return 1
+            fi
+            printf '%s\n' "${digest%% *}"
           }
 
-          pre_hash=$(snapshot_home "$original_home")
+          if ! pre_hash=$(snapshot_home "$original_home"); then
+            echo "::error::cannot snapshot the original hosted runner home" >&2
+            exit 1
+          fi
           test -n "$pre_hash"
 
           root="$work/roots"
@@ -549,7 +573,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo test --locked -p alloto-core --lib -- --ignored --format pretty 2>&1 \
+          cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never 2>&1 \
             | tee "$RUNNER_TEMP/alloto-hosted-writes/test.log"
           status=${PIPESTATUS[0]}
           set -e
@@ -561,20 +585,33 @@ jobs:
         shell: bash
         run: |
           # shellcheck disable=SC2016
+          set +e
           set -uo pipefail
-          test -n "$RUNNER_TEMP"
+          if [ -z "${RUNNER_TEMP:-}" ]; then
+            echo "::error::RUNNER_TEMP is required"
+            exit 1
+          fi
           work="$RUNNER_TEMP/alloto-hosted-writes"
           log="$work/test.log"
           status_file="$work/test.status"
           results="$work/results.tsv"
           expected="$work/expected.txt"
           problems=0
+          malformed_count=0
+          extra_count=0
 
           : > "$results"
           if [ -f "$log" ]; then
-            LC_ALL=C grep -E '^test (setup::[a-z0-9_:]+) \.\.\. (ok|FAILED|ignored)$' "$log" \
-              | sed -E 's/^test ([a-z0-9_:]+) \.\.\. (ok|FAILED|ignored)$/\1 \2/' \
-              | tr ' ' '\011' > "$results"
+            LC_ALL=C grep -E '^test (.+) \.\.\. (ok|FAILED|ignored)(, .*)?$' "$log" \
+              | sed -E 's/^test (.+) \.\.\. (ok|FAILED|ignored)(, (.*))?$/\1|\2|\4/' > "$results"
+            malformed=$(LC_ALL=C grep -E '^test .+ \.\.\. ' "$log" \
+              | LC_ALL=C grep -Ev '^test .+ \.\.\. (ok|FAILED|ignored)(, .*)?$' || true)
+            if [ -n "$malformed" ]; then
+              malformed_count=$(printf '%s\n' "$malformed" | wc -l | tr -d ' ')
+              echo "::error::unrecognized libtest result rows:"
+              printf '%s\n' "$malformed"
+              problems=1
+            fi
           fi
 
           cat > "$expected" <<'EXPECTED'
@@ -613,17 +650,18 @@ jobs:
             problems=1
           fi
 
-          duplicates=$(cut -f1 "$results" | LC_ALL=C sort | uniq -d)
+          duplicates=$(cut -d'|' -f1 "$results" | LC_ALL=C sort | uniq -d)
           if [ -n "$duplicates" ]; then
             echo "::error::duplicate test result rows: $duplicates"
             problems=1
           fi
 
           seen="$work/seen.txt"
-          cut -f1 "$results" | LC_ALL=C sort -u > "$seen"
+          cut -d'|' -f1 "$results" | LC_ALL=C sort -u > "$seen"
           extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || true)
           if [ -n "$extra" ]; then
-            echo "::error::unexpected ignored tests ran: $extra"
+            extra_count=$(printf '%s\n' "$extra" | wc -l | tr -d ' ')
+            echo "::error::unexpected test result rows: $extra"
             problems=1
           fi
 
@@ -633,6 +671,8 @@ jobs:
             echo ""
             echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
             echo ""
+            echo "Unexpected result rows: $extra_count. Malformed result rows: $malformed_count."
+            echo ""
           } > "$summary"
 
           expected_total=0
@@ -640,6 +680,7 @@ jobs:
           passed_total=0
           failed_total=0
           not_run_total=0
+          ignored_total=0
 
           for spec in "execute|Execute|16" "fsops|File operations|3" "store|Recovery record|2"; do
             prefix=${spec%%|*}
@@ -655,8 +696,8 @@ jobs:
             {
               echo "#### $label (expected $want)"
               echo ""
-              echo "| Case | Executed | Passed | Failed | Not run |"
-              echo "| --- | --- | --- | --- | --- |"
+              echo "| Case | Executed | Passed | Failed | Not run | Detail |"
+              echo "| --- | --- | --- | --- | --- | --- |"
             } > "$rows"
 
             while IFS= read -r name; do
@@ -665,22 +706,41 @@ jobs:
                 *) continue ;;
               esac
               e=$((e + 1))
-              row_status=$(grep -m1 -F "$name"$'\t' "$results" | cut -f2)
+              row_line=$(grep -m1 -F "$name|" "$results")
+              row_status=$(printf '%s\n' "$row_line" | cut -d'|' -f2)
+              row_reason=$(printf '%s\n' "$row_line" | cut -d'|' -f3)
+              if printf '%s\n' "$duplicates" | grep -qxF "$name"; then
+                row_status=duplicate
+                row_reason=""
+              fi
               if [ -z "$row_status" ]; then
-                printf '| %s | no | no | no | yes |\n' "$name" >> "$rows"
+                printf '| %s | no | no | no | yes | not run |\n' "$name" >> "$rows"
                 n=$((n + 1))
                 echo "::error::case did not run: $name"
                 problems=1
               else
-                x=$((x + 1))
+                detail="$row_status"
+                if [ -n "$row_reason" ]; then
+                  detail="$row_status: $row_reason"
+                fi
+                detail=$(printf '%s' "$detail" | tr '|' '/')
                 case "$row_status" in
                   ok)
+                    x=$((x + 1))
                     p=$((p + 1))
-                    printf '| %s | yes | yes | no | no |\n' "$name" >> "$rows"
+                    printf '| %s | yes | yes | no | no | %s |\n' "$name" "$detail" >> "$rows"
+                    ;;
+                  ignored)
+                    n=$((n + 1))
+                    ignored_total=$((ignored_total + 1))
+                    printf '| %s | no | no | no | yes | %s |\n' "$name" "$detail" >> "$rows"
+                    echo "::error::case was ignored: $name${row_reason:+ ($row_reason)}"
+                    problems=1
                     ;;
                   *)
+                    x=$((x + 1))
                     f=$((f + 1))
-                    printf '| %s | yes | no | yes | no |\n' "$name" >> "$rows"
+                    printf '| %s | yes | no | yes | no | %s |\n' "$name" "$detail" >> "$rows"
                     echo "::error::case did not pass ($row_status): $name"
                     problems=1
                     ;;
@@ -713,7 +773,7 @@ jobs:
           fi
 
           {
-            echo "Overall: $passed_total/21 passed, $executed_total/21 executed, $failed_total failed, $not_run_total not run."
+            echo "Overall: $passed_total/21 passed, $executed_total/21 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
           } >> "$summary"
           cat "$summary" >> "$GITHUB_STEP_SUMMARY"
 
@@ -736,27 +796,41 @@ jobs:
           fi
           entry_manifest() {
             local entry="$1"
+            local target digest
             if [ -L "$entry" ]; then
-              printf 'link %s\n' "$(readlink "$entry")"
+              if ! target=$(readlink -- "$entry"); then
+                echo "::error::cannot read a protected symlink target" >&2
+                return 1
+              fi
+              printf 'link %s\0' "$target"
             elif [ -f "$entry" ]; then
-              printf 'file %s\n' "$(shasum -a 256 -- "$entry" | cut -d' ' -f1)"
+              if ! digest=$(shasum -a 256 -- "$entry"); then
+                echo "::error::cannot hash a protected file" >&2
+                return 1
+              fi
+              printf 'file %s\0' "${digest%% *}"
             elif [ -d "$entry" ]; then
               (
-                cd "$entry"
-                find . -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
+                set -euo pipefail
+                find -P "$entry" -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
                   if [ -L "$item" ]; then
-                    printf 'link %s %s\n' "$item" "$(readlink "$item")"
+                    if ! target=$(readlink -- "$item"); then exit 1; fi
+                    printf 'link %s %s\0' "$item" "$target"
                   elif [ -d "$item" ]; then
-                    printf 'dir %s\n' "$item"
+                    printf 'dir %s\0' "$item"
                   elif [ -f "$item" ]; then
-                    printf 'file %s %s\n' "$item" "$(shasum -a 256 -- "$item" | cut -d' ' -f1)"
+                    if ! digest=$(shasum -a 256 -- "$item"); then exit 1; fi
+                    printf 'file %s %s\0' "$item" "${digest%% *}"
                   else
-                    printf 'other %s\n' "$item"
+                    printf 'other %s\0' "$item"
                   fi
                 done
               )
+            elif [ ! -e "$entry" ]; then
+              printf 'absent\0'
             else
-              printf 'absent\n'
+              echo "::error::a protected path has an unsupported file type" >&2
+              return 1
             fi
           }
           snapshot_home() {
@@ -770,12 +844,22 @@ jobs:
               "$home/Library/Application Support"/Claude*
             )
             for entry in "${entries[@]}"; do
-              digest=$(entry_manifest "$entry" | shasum -a 256 | cut -d' ' -f1)
-              combined="${combined}${entry}=${digest}"$'\n'
+              if ! digest=$(entry_manifest "$entry" | shasum -a 256); then
+                echo "::error::cannot snapshot a protected path" >&2
+                return 1
+              fi
+              combined="${combined}${entry}=${digest%% *}"$'\n'
             done
-            printf '%s' "$combined" | shasum -a 256 | cut -d' ' -f1
+            if ! digest=$(printf '%s' "$combined" | shasum -a 256); then
+              echo "::error::cannot digest the protected-path snapshot" >&2
+              return 1
+            fi
+            printf '%s\n' "${digest%% *}"
           }
-          post_hash=$(snapshot_home "$original_home")
+          if ! post_hash=$(snapshot_home "$original_home"); then
+            echo "::error::cannot snapshot the original hosted runner home after the suite" >&2
+            exit 1
+          fi
           if [ "$post_hash" != "$pre_hash" ]; then
             echo "::error::the original hosted runner home changed during the config-write suite"
             echo "pre-hash:  $pre_hash"

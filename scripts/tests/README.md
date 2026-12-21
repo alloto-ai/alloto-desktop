@@ -24,7 +24,7 @@ not used by this standard.
   `~/Library/Application Support/Claude*`. Only the digest is printed; a
   mismatch fails the job. Configuration contents are never printed.
 - Cargo is the ordinary online, cached invocation:
-  `cargo test --locked -p alloto-core --lib -- --ignored --format pretty`.
+  `cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never`.
   There is no offline flag, cold build, pinned archive, trusted pin or
   temporary account.
 - The job summary lists every case with executed/pass/fail/not-run, grouped
