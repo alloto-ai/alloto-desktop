@@ -394,6 +394,116 @@ pub trait KeyValidator: Send + Sync {
     fn validate(&self, key: &ApiKey) -> Result<KeyValidation, Issue>;
 }
 
+/// Whether this build ships a usable signed-update helper.
+///
+/// This is separate from [`Capabilities::check_updates`], which only says the
+/// settings surface can offer the action. A build without the trusted key and
+/// shipped helper reports [`UpdateAvailability::Unavailable`] and every update
+/// action stays disabled; that state is not an error.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateAvailability {
+    /// No build-time trusted key or shipped helper exists in this build.
+    #[default]
+    Unavailable,
+    /// A build-time trusted backend can check, download, and stage updates.
+    Supported,
+}
+
+/// The newer signed release selected by a completed check. No artifact bytes
+/// are carried here; a download always needs a separate explicit action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AvailableUpdate {
+    pub version: String,
+}
+
+/// A confirmed, verified download waiting for the user's explicit restart.
+///
+/// This slice only models the handoff. It never runs an installer, replaces the
+/// running application, or restarts the process by itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub version: String,
+}
+
+/// Bounded byte progress for one confirmed download attempt.
+///
+/// Values are clamped so a backend cannot report more than the signed total, or
+/// a total without any downloaded bytes. A zero total means the backend did not
+/// know the size yet and is painted as indeterminate progress.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UpdateProgress {
+    downloaded: u64,
+    total: u64,
+}
+
+impl UpdateProgress {
+    pub fn new(downloaded: u64, total: u64) -> Self {
+        if total == 0 {
+            Self::default()
+        } else {
+            Self {
+                downloaded: downloaded.min(total),
+                total,
+            }
+        }
+    }
+
+    pub const fn downloaded(self) -> u64 {
+        self.downloaded
+    }
+
+    pub const fn total(self) -> u64 {
+        self.total
+    }
+
+    pub fn fraction(self) -> f32 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.downloaded as f32 / self.total as f32
+        }
+    }
+
+    pub fn is_complete(self) -> bool {
+        self.total > 0 && self.downloaded == self.total
+    }
+}
+
+/// The result of a completed manual or automatic check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateCheck {
+    /// The installed version is current.
+    UpToDate,
+    /// A newer release exists, but none is compatible with this host.
+    NoCompatibleRelease,
+    /// A newer compatible release was selected. No artifact was requested.
+    Available(AvailableUpdate),
+}
+
+/// The injectable signed-update boundary used by the settings screen.
+///
+/// Every method is synchronous so it can run on the background executor; no
+/// implementation may touch the UI thread. This slice ships no implementation
+/// in the ordinary launch, so the product stays disabled and performs no
+/// network or disk work. Tests attach a fixture through
+/// [`super::model::UiSession::with_update_backend`].
+///
+/// * `check` may contact the trusted catalog and must not download an artifact.
+/// * `download` is only called after an explicit confirmed action, reports
+///   bounded progress, verifies the bytes, and returns a staged handoff.
+/// * `restart` is only called after an explicit restart action. It must not run
+///   by itself.
+pub trait UpdateBackend: Send + Sync {
+    fn availability(&self) -> UpdateAvailability;
+    fn check(&self) -> Result<UpdateCheck, Issue>;
+    fn download(
+        &self,
+        update: &AvailableUpdate,
+        progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<StagedUpdate, Issue>;
+    fn restart(&self, staged: &StagedUpdate) -> Result<(), Issue>;
+}
+
 /// Whether the report could consult the supported install evidence sources.
 ///
 /// `installed: false` always means "no supported evidence", never a confirmed
@@ -672,5 +782,15 @@ pub trait CoreApi {
     /// preview core returns `None`; the real updater lands later.
     fn check_update(&mut self) -> Result<Option<String>, Issue> {
         Err(Issue::new(ErrorCode::UnsupportedReplace))
+    }
+
+    /// A background signed-update backend, when this build ships one.
+    ///
+    /// The default is `None`, so the ordinary launch never gains update
+    /// actions by accident. A test or a future trusted build attaches a
+    /// fixture through [`super::model::UiSession::with_update_backend`] or by
+    /// overriding this method; the UI never constructs one in the real app.
+    fn update_backend(&self) -> Option<Arc<dyn UpdateBackend>> {
+        None
     }
 }

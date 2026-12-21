@@ -5,12 +5,14 @@
 //! without opening a window.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use alloto_core::models as model_api;
 
 use super::contract::{
-    ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, KeyValidation,
-    NetworkState, Report, Scope, Selection, Target, ValidatedEndpoint,
+    ApiKey, AvailableUpdate, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue,
+    KeyValidation, NetworkState, Report, Scope, Selection, StagedUpdate, Target,
+    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use super::copy::{Copy, ErrorText, Language, LanguageSetting};
 use super::credentials::{
@@ -64,10 +66,48 @@ pub enum KeyState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateState {
     Idle,
+    /// This build has no trusted update helper. This is not a request failure
+    /// and must never be painted as one.
+    Unavailable,
     Checking,
     UpToDate,
+    /// Newer releases exist, but none runs on this host.
+    NoCompatibleRelease,
     Available(String),
+    /// An explicit confirmed download is running. Progress is bounded by the
+    /// signed total and resets (never overflows) on a retry.
+    Downloading {
+        version: String,
+        progress: UpdateProgress,
+    },
+    /// Verified bytes are staged for the user's explicit restart.
+    Staged(String),
+    /// The user asked to restart into the staged update. Nothing starts by
+    /// itself.
+    Restarting,
+    /// The backend accepted the restart request. This is not proof that the
+    /// new release is running; it applies only after the app restarts.
+    RestartRequested,
     Failed(Issue),
+}
+
+/// Which step an explicit Retry should repeat. Only the failed step is retried;
+/// a failed check never silently downloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateRetry {
+    Check,
+    Download,
+    Restart,
+}
+
+/// What a background update call was asked to do. The attempt identity names
+/// one specific job, not just the kind of step: a late result or progress
+/// report from an earlier job carrying the same kind is still stale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateStep {
+    Check,
+    Download,
+    Restart,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +194,178 @@ struct ManualEvidence {
     revision: u64,
 }
 
+/// One update step that can be moved to the background executor.
+///
+/// The session returns a job only after an explicit user action (or an opt-in
+/// automatic check) and after applying the in-flight state. The view must
+/// execute the job off the UI thread and hand the outcome back to
+/// [`UiSession::apply_update_outcome`].
+pub enum UpdateJob {
+    Check(UpdateCheckJob),
+    Download(UpdateDownloadJob),
+    Restart(UpdateRestartJob),
+}
+
+impl UpdateJob {
+    pub fn execute(self) -> UpdateOutcome {
+        match self {
+            Self::Check(job) => job.execute(),
+            Self::Download(job) => job.execute(),
+            Self::Restart(job) => job.execute(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UpdateAttempt(u64);
+
+pub struct UpdateCheckJob {
+    backend: std::sync::Arc<dyn UpdateBackend>,
+    attempt: UpdateAttempt,
+}
+
+impl UpdateCheckJob {
+    pub fn attempt(&self) -> UpdateAttempt {
+        self.attempt
+    }
+
+    pub fn execute(self) -> UpdateOutcome {
+        UpdateOutcome::checked(self.attempt, self.backend.check())
+    }
+}
+
+pub struct UpdateDownloadJob {
+    backend: std::sync::Arc<dyn UpdateBackend>,
+    update: AvailableUpdate,
+    attempt: UpdateAttempt,
+}
+
+impl UpdateDownloadJob {
+    pub fn attempt(&self) -> UpdateAttempt {
+        self.attempt
+    }
+
+    pub fn execute(self) -> UpdateOutcome {
+        self.execute_with_progress(|_| {})
+    }
+
+    /// Run the one confirmed download and forward every bounded progress report
+    /// to `progress`. A backend may reset to zero on a mirror retry; the value
+    /// is still clamped by [`UpdateProgress::new`].
+    pub fn execute_with_progress<F>(self, mut progress: F) -> UpdateOutcome
+    where
+        F: FnMut(UpdateProgress) + Send,
+    {
+        let Self {
+            backend,
+            update,
+            attempt,
+        } = self;
+        let result = backend.download(&update, &mut |reported| progress(reported));
+        UpdateOutcome::downloaded(attempt, result)
+    }
+
+    /// Run the confirmed download and forward each bounded report together
+    /// with the attempt it belongs to, so a consumer can ignore reports from a
+    /// job that has since gone stale.
+    pub fn execute_with_attempt_progress<F>(self, mut report: F) -> UpdateOutcome
+    where
+        F: FnMut(UpdateAttempt, UpdateProgress) + Send,
+    {
+        let Self {
+            backend,
+            update,
+            attempt,
+        } = self;
+        let result = backend.download(&update, &mut |reported| report(attempt, reported));
+        UpdateOutcome::downloaded(attempt, result)
+    }
+}
+
+pub struct UpdateRestartJob {
+    backend: std::sync::Arc<dyn UpdateBackend>,
+    staged: StagedUpdate,
+    attempt: UpdateAttempt,
+}
+
+impl UpdateRestartJob {
+    pub fn attempt(&self) -> UpdateAttempt {
+        self.attempt
+    }
+
+    pub fn execute(self) -> UpdateOutcome {
+        UpdateOutcome::restarted(self.attempt, self.backend.restart(&self.staged))
+    }
+}
+
+/// The result of one background update step, tagged with the attempt that
+/// produced it. A result whose attempt is no longer the one the session is
+/// waiting for is ignored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateOutcome {
+    Checked {
+        attempt: UpdateAttempt,
+        result: Result<UpdateCheck, Issue>,
+    },
+    Downloaded {
+        attempt: UpdateAttempt,
+        result: Result<StagedUpdate, Issue>,
+    },
+    Restarted {
+        attempt: UpdateAttempt,
+        result: Result<(), Issue>,
+    },
+}
+
+impl UpdateOutcome {
+    pub fn checked(attempt: UpdateAttempt, result: Result<UpdateCheck, Issue>) -> Self {
+        Self::Checked { attempt, result }
+    }
+
+    pub fn downloaded(attempt: UpdateAttempt, result: Result<StagedUpdate, Issue>) -> Self {
+        Self::Downloaded { attempt, result }
+    }
+
+    pub fn restarted(attempt: UpdateAttempt, result: Result<(), Issue>) -> Self {
+        Self::Restarted { attempt, result }
+    }
+
+    pub fn attempt(&self) -> UpdateAttempt {
+        match self {
+            Self::Checked { attempt, .. }
+            | Self::Downloaded { attempt, .. }
+            | Self::Restarted { attempt, .. } => *attempt,
+        }
+    }
+
+    pub fn step(&self) -> UpdateStep {
+        match self {
+            Self::Checked { .. } => UpdateStep::Check,
+            Self::Downloaded { .. } => UpdateStep::Download,
+            Self::Restarted { .. } => UpdateStep::Restart,
+        }
+    }
+}
+
+/// What the session is waiting for from the background executor. One pending
+/// update attempt exists at a time, and its identity is fixed when the job is
+/// handed out.
+struct PendingUpdate {
+    attempt: UpdateAttempt,
+    step: UpdateStep,
+    version: Option<String>,
+}
+
+/// Restart and retry wait while a credential write or a setup/rollback request
+/// is pending. A dispatched restart in turn excludes new writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateGate {
+    KeyWrite,
+    Configure,
+    RestartInProgress,
+    RestartAlreadyRequested,
+}
+
 /// Why the manual setup screen cannot offer real values to copy. Every reason
 /// has its own explanation in [`Copy::manual_copy_unavailable`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +426,28 @@ pub struct UiSession {
     /// launch shows the platform default but does not write it; the first real
     /// change stores the effective choice together with that change.
     remember_key_recorded: bool,
+    /// The injectable signed-update boundary. The ordinary launch attaches
+    /// none, so no update action is reachable and no network or disk work can
+    /// start.
+    update_backend: Option<std::sync::Arc<dyn UpdateBackend>>,
+    /// The selected release an explicit download may consume.
+    update_available: Option<AvailableUpdate>,
+    /// The verified staged release an explicit restart may consume.
+    update_staged: Option<StagedUpdate>,
+    /// The step an explicit Retry repeats after a failure.
+    update_retry: Option<UpdateRetry>,
+    /// The one background update attempt whose result may still be applied.
+    update_pending: Option<PendingUpdate>,
+    /// True once the backend accepted a restart request. No later update or
+    /// write step starts in this run; a new process is needed to apply it.
+    update_handed_off: bool,
+    /// The confirmed release whose restart the backend accepted, kept only so
+    /// the session can say which release is waiting for the new process.
+    update_handoff_version: Option<String>,
+    /// Setup/rollback request in flight. The synchronous routes are not
+    /// re-entrant from this model today, but a pending request is still tracked
+    /// so no update restart/retry can overlap one.
+    setup_in_flight: bool,
     core: Box<dyn CoreApi>,
 }
 
@@ -221,6 +455,13 @@ impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
         let validator = core.key_validator();
+        let update_backend = core.update_backend();
+        let initial_update = match update_backend.as_ref() {
+            Some(backend) if backend.availability() != UpdateAvailability::Supported => {
+                UpdateState::Unavailable
+            }
+            _ => UpdateState::Idle,
+        };
         let language_setting = LanguageSetting::System;
         let language = language_setting.resolve(system_language);
         let mut state = UiState {
@@ -236,7 +477,10 @@ impl UiSession {
             selected: BTreeSet::new(),
             show_uninstalled: false,
             steps_focus: None,
-            settings: SettingsState::default(),
+            settings: SettingsState {
+                update: initial_update,
+                ..SettingsState::default()
+            },
             notice: None,
             simulated: false,
             simulated_offline: false,
@@ -252,8 +496,31 @@ impl UiSession {
             preferences_loaded: false,
             preferences_write_uncertain: false,
             remember_key_recorded: false,
+            update_backend,
+            update_available: None,
+            update_staged: None,
+            update_retry: None,
+            update_pending: None,
+            update_handed_off: false,
+            update_handoff_version: None,
+            setup_in_flight: false,
             core,
         }
+    }
+
+    /// Attach an explicit signed-update backend. Tests and a future trusted
+    /// build use this; the ordinary session deliberately attaches none.
+    pub fn with_update_backend(mut self, backend: std::sync::Arc<dyn UpdateBackend>) -> Self {
+        if self.restart_write_gate().is_some() {
+            return self;
+        }
+        if backend.availability() != UpdateAvailability::Supported {
+            self.state.settings.update = UpdateState::Unavailable;
+        } else if self.state.settings.update == UpdateState::Unavailable {
+            self.state.settings.update = UpdateState::Idle;
+        }
+        self.update_backend = Some(backend);
+        self
     }
 
     /// Attach the explicit Key entry lifecycle. The ordinary launch uses this
@@ -334,6 +601,9 @@ impl UiSession {
     /// previous choice so the screen never claims a preference that was not
     /// stored.
     pub fn set_language_setting(&mut self, setting: LanguageSetting) {
+        if self.refuse_restart_write() {
+            return;
+        }
         let previous = self.state.language_setting;
         self.state.language_setting = setting;
         self.state.language = setting.resolve(self.state.system_language);
@@ -585,7 +855,8 @@ impl UiSession {
     /// persistent platform this needs a successful Test of the current draft
     /// revision; Session-only input is not gated on Test.
     pub fn key_entry_can_save(&self) -> bool {
-        self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
+        self.restart_write_gate().is_none()
+            && self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
     }
 
     pub fn key_entry_is_validating(&self) -> bool {
@@ -706,6 +977,9 @@ impl UiSession {
     }
 
     pub fn begin_key_save(&mut self) -> Option<CredentialJob> {
+        if self.refuse_restart_write() {
+            return None;
+        }
         let before = self.key_entry_revision();
         let job = self.key_entry.as_mut().and_then(KeyEntry::begin_save);
         self.sync_key_entry_revision(before);
@@ -988,20 +1262,43 @@ impl UiSession {
     }
 
     pub fn configure(&mut self) -> Option<&Report> {
+        let routed = self.configure_requested();
+        self.state.results.as_ref().filter(|_| routed)
+    }
+
+    fn configure_requested(&mut self) -> bool {
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
-            return None;
+            return false;
         }
+        if let Some(gate) = self.update_gate() {
+            let notice = match gate {
+                UpdateGate::RestartInProgress | UpdateGate::RestartAlreadyRequested => {
+                    self.update_gate_notice(gate)
+                }
+                _ => self.copy().wait_for_pending_request(),
+            };
+            self.state.notice = Some(notice.to_owned());
+            return false;
+        }
+        if !self.begin_setup_request() {
+            return false;
+        }
+        let routed = self.configure_inner();
+        self.finish_setup_request();
+        routed
+    }
 
+    fn configure_inner(&mut self) -> bool {
         if let Some((key, catalog)) = self.verified_handoff() {
             let targets = self.selected_targets();
             if targets.is_empty() {
                 self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
-                return None;
+                return false;
             }
             let Some(mut report) = self.core.configure_validated(&key, &catalog, &targets) else {
                 self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-                return None;
+                return false;
             };
             // One row per client + scope keeps the summary and the detail equal.
             report.dedupe_outcomes();
@@ -1009,7 +1306,7 @@ impl UiSession {
             self.state.results = Some(report);
             self.state.screen = Screen::Results;
             self.state.notice = None;
-            return self.state.results.as_ref();
+            return true;
         }
 
         // Only the explicit preview fake may fall back to its fixed token and
@@ -1017,20 +1314,20 @@ impl UiSession {
         // display data.
         if !self.capabilities().demo_token {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return None;
+            return false;
         }
         let Some(catalog) = self.state.catalog.as_ref() else {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return None;
+            return false;
         };
         if self.manual.is_none() {
             self.state.notice = Some(self.copy().no_key_guidance().to_owned());
-            return None;
+            return false;
         }
         let targets = self.selected_targets();
         if targets.is_empty() {
             self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
-            return None;
+            return false;
         }
 
         // The ordinary launch never reaches this path because configure is
@@ -1043,7 +1340,7 @@ impl UiSession {
         self.state.results = Some(report);
         self.state.screen = Screen::Results;
         self.state.notice = None;
-        self.state.results.as_ref()
+        true
     }
 
     pub fn open_steps(&mut self, client: ClientId) {
@@ -1057,7 +1354,24 @@ impl UiSession {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
             return;
         }
+        if let Some(gate) = self.update_gate() {
+            let notice = match gate {
+                UpdateGate::RestartInProgress | UpdateGate::RestartAlreadyRequested => {
+                    self.update_gate_notice(gate)
+                }
+                _ => self.copy().wait_for_pending_request(),
+            };
+            self.state.notice = Some(notice.to_owned());
+            return;
+        }
+        if !self.begin_setup_request() {
+            return;
+        }
+        self.retry_target_inner(target);
+        self.finish_setup_request();
+    }
 
+    fn retry_target_inner(&mut self, target: Target) {
         if let Some((key, catalog)) = self.verified_handoff() {
             let Some(mut report) =
                 self.core
@@ -1120,6 +1434,14 @@ impl UiSession {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
             return;
         }
+        if !self.begin_setup_request() {
+            return;
+        }
+        self.undo_target_inner(target);
+        self.finish_setup_request();
+    }
+
+    fn undo_target_inner(&mut self, target: Target) {
         let report = self.core.undo(Selection::new([target.clone()]));
         self.observe_network(report.network);
         let issue = report.issue.clone();
@@ -1156,6 +1478,14 @@ impl UiSession {
             self.state.notice = Some(self.copy().undo_unavailable_guidance().to_owned());
             return;
         }
+        if !self.begin_setup_request() {
+            return;
+        }
+        self.undo_all_inner();
+        self.finish_setup_request();
+    }
+
+    fn undo_all_inner(&mut self) {
         // D1's `undo --all` means every recorded change, not only the rows
         // currently rendered. The adapter owns that lookup.
         let report = self.core.undo(Selection::all_recorded());
@@ -1208,21 +1538,482 @@ impl UiSession {
         self.state.notice = Some(self.copy().cherry_note().to_owned());
     }
 
-    pub fn check_for_updates(&mut self) {
-        if !self.capabilities().check_updates {
-            self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
+    /// Whether this session can offer any update action.
+    ///
+    /// A supported injected backend always qualifies. An ordinary session has
+    /// none, so a capability flag alone never enables the controls there and
+    /// every update action stays disabled and reported as unavailable rather
+    /// than failed. Only the explicitly marked preview keeps its fixed inline
+    /// fake seam.
+    pub fn update_supported(&self) -> bool {
+        match &self.update_backend {
+            Some(backend) => backend.availability() == UpdateAvailability::Supported,
+            None => self.state.simulated && self.capabilities().check_updates,
+        }
+    }
+
+    fn mark_update_unavailable(&mut self) {
+        if let Some(gate) = self.restart_write_gate() {
+            self.refuse_update_gate(gate);
             return;
         }
-        // Only the core's own answer may show a success state. A failure keeps
-        // the previous version information out of "up to date" and surfaces the
-        // real error instead.
+        self.update_available = None;
+        self.update_staged = None;
+        self.update_retry = None;
+        self.update_pending = None;
+        self.state.settings.update = UpdateState::Unavailable;
+        self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
+    }
+
+    fn update_busy(&self) -> bool {
+        self.update_pending.is_some()
+            || matches!(
+                self.state.settings.update,
+                UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Restarting
+            )
+    }
+
+    /// Why a restart or retry must wait, if it must. Credential writes and
+    /// setup/rollback requests take priority over every new update step, and
+    /// an accepted restart is terminal for this session.
+    pub fn update_gate(&self) -> Option<UpdateGate> {
+        if self.key_entry_is_saving() {
+            Some(UpdateGate::KeyWrite)
+        } else if self.setup_in_flight {
+            Some(UpdateGate::Configure)
+        } else {
+            self.restart_write_gate()
+        }
+    }
+
+    fn restart_write_gate(&self) -> Option<UpdateGate> {
+        if self.update_handed_off {
+            Some(UpdateGate::RestartAlreadyRequested)
+        } else if self
+            .update_pending
+            .as_ref()
+            .is_some_and(|pending| pending.step == UpdateStep::Restart)
+        {
+            Some(UpdateGate::RestartInProgress)
+        } else {
+            None
+        }
+    }
+
+    fn update_gate_notice(&self, gate: UpdateGate) -> &'static str {
+        match gate {
+            UpdateGate::KeyWrite => self.copy().update_wait_for_key_write(),
+            UpdateGate::Configure => self.copy().update_wait_for_configure(),
+            UpdateGate::RestartInProgress => self.copy().update_busy(),
+            UpdateGate::RestartAlreadyRequested => self.copy().update_restart_succeeded(),
+        }
+    }
+
+    fn refuse_restart_write(&mut self) -> bool {
+        let Some(gate) = self.restart_write_gate() else {
+            return false;
+        };
+        self.state.notice = Some(self.update_gate_notice(gate).to_owned());
+        true
+    }
+
+    fn refuse_update_gate(&mut self, gate: UpdateGate) {
+        self.state.settings.notice = Some(self.update_gate_notice(gate).to_owned());
+    }
+
+    fn next_update_attempt(&mut self, step: UpdateStep, version: Option<String>) -> UpdateAttempt {
+        // Attempts remain distinct even across sessions.
+        static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+        let attempt = UpdateAttempt(NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed));
+        self.update_pending = Some(PendingUpdate {
+            attempt,
+            step,
+            version,
+        });
+        attempt
+    }
+
+    /// Start one manual check, off the UI thread when a backend is attached.
+    ///
+    /// No artifact is requested by a check, and nothing happens without a
+    /// supported backend.
+    pub fn begin_update_check(&mut self) -> Option<UpdateCheckJob> {
+        if !self.update_supported() {
+            self.mark_update_unavailable();
+            return None;
+        }
+        if self.update_busy() {
+            self.state.settings.notice = Some(self.copy().update_busy().to_owned());
+            return None;
+        }
+        if let Some(gate) = self.update_gate() {
+            self.refuse_update_gate(gate);
+            return None;
+        }
+        let Some(backend) = self.update_backend.clone() else {
+            // Preview-only fallback: the fixed fake answers inline and starts
+            // no background work.
+            self.check_for_updates();
+            return None;
+        };
+        let attempt = self.next_update_attempt(UpdateStep::Check, None);
+        self.update_available = None;
+        self.update_staged = None;
+        self.update_retry = None;
         self.state.settings.update = UpdateState::Checking;
-        self.state.settings.update = match self.core.check_update() {
-            Ok(None) => UpdateState::UpToDate,
-            Ok(Some(version)) => UpdateState::Available(version),
-            Err(issue) => UpdateState::Failed(issue),
+        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Checking));
+        Some(UpdateCheckJob { backend, attempt })
+    }
+
+    /// Start one automatic check only when the saved opt-in is on, the
+    /// preferences were loaded from a durable store, and a supported backend
+    /// exists. This is the only automatic update action.
+    pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
+        if self.update_backend.is_none() || !self.auto_update_on() {
+            return None;
+        }
+        self.begin_update_check()
+    }
+
+    /// Start the confirmed download of the release a successful check selected.
+    ///
+    /// A check never downloads by itself, and this action is refused unless an
+    /// explicit Available result is still current.
+    pub fn begin_update_download(&mut self) -> Option<UpdateDownloadJob> {
+        if !self.update_supported() {
+            self.mark_update_unavailable();
+            return None;
+        }
+        if self.update_busy() {
+            self.state.settings.notice = Some(self.copy().update_busy().to_owned());
+            return None;
+        }
+        if let Some(gate) = self.update_gate() {
+            self.refuse_update_gate(gate);
+            return None;
+        }
+        let Some(update) = self.update_available.clone() else {
+            self.state.settings.notice = Some(self.copy().update_download_not_ready().to_owned());
+            return None;
+        };
+        let Some(backend) = self.update_backend.clone() else {
+            self.state.settings.notice = Some(self.copy().update_download_not_ready().to_owned());
+            return None;
+        };
+        let attempt = self.next_update_attempt(UpdateStep::Download, Some(update.version.clone()));
+        self.update_retry = None;
+        self.state.settings.update = UpdateState::Downloading {
+            version: update.version.clone(),
+            progress: UpdateProgress::default(),
         };
         self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        Some(UpdateDownloadJob {
+            backend,
+            update,
+            attempt,
+        })
+    }
+
+    /// Apply one bounded progress report for the running download attempt.
+    /// A report that arrives for another state or for a different attempt is
+    /// ignored. Returns false when ignored.
+    pub fn apply_update_progress(
+        &mut self,
+        attempt: UpdateAttempt,
+        progress: UpdateProgress,
+    ) -> bool {
+        if !matches!(
+            self.update_pending.as_ref(),
+            Some(pending)
+                if pending.attempt == attempt && pending.step == UpdateStep::Download
+        ) {
+            return false;
+        }
+        let UpdateState::Downloading {
+            progress: current, ..
+        } = &mut self.state.settings.update
+        else {
+            return false;
+        };
+        *current = progress;
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        true
+    }
+
+    /// Whether the background executor still owes this session an update
+    /// outcome. The view uses this to keep the controls busy.
+    pub fn update_pending(&self) -> bool {
+        self.update_pending.is_some()
+    }
+
+    /// Whether the backend accepted a restart request in this run.
+    pub fn update_restart_requested(&self) -> bool {
+        self.update_handed_off
+    }
+
+    /// The confirmed release whose restart the backend accepted, if any.
+    pub fn update_handoff_version(&self) -> Option<&str> {
+        self.update_handoff_version.as_deref()
+    }
+
+    /// Leave the selected release for later: drops the download offer without
+    /// downloading, restarting, or writing anything. A verified staged update
+    /// and its Restart button are kept. Ignored while a step is running or
+    /// after a restart request was accepted.
+    pub fn leave_update_for_later(&mut self) -> bool {
+        if self.update_busy() || self.update_handed_off {
+            return false;
+        }
+        if !matches!(self.state.settings.update, UpdateState::Available(_)) {
+            return false;
+        }
+        self.update_available = None;
+        self.update_retry = None;
+        self.state.settings.update = UpdateState::Idle;
+        self.state.settings.notice = None;
+        true
+    }
+
+    /// Start the explicit restart into a verified staged update. Nothing in
+    /// this slice starts a process by itself.
+    pub fn begin_update_restart(&mut self) -> Option<UpdateRestartJob> {
+        if !self.update_supported() {
+            self.mark_update_unavailable();
+            return None;
+        }
+        if self.update_busy() {
+            self.state.settings.notice = Some(self.copy().update_busy().to_owned());
+            return None;
+        }
+        if let Some(gate) = self.update_gate() {
+            self.refuse_update_gate(gate);
+            return None;
+        }
+        let Some(staged) = self.update_staged.clone() else {
+            self.state.settings.notice = Some(self.copy().update_restart_not_ready().to_owned());
+            return None;
+        };
+        let Some(backend) = self.update_backend.clone() else {
+            self.state.settings.notice = Some(self.copy().update_restart_not_ready().to_owned());
+            return None;
+        };
+        let attempt = self.next_update_attempt(UpdateStep::Restart, Some(staged.version.clone()));
+        self.update_retry = None;
+        self.state.settings.update = UpdateState::Restarting;
+        self.state.settings.notice = Some(self.copy().update_state(&UpdateState::Restarting));
+        Some(UpdateRestartJob {
+            backend,
+            staged,
+            attempt,
+        })
+    }
+
+    /// Cancel only an unsubmitted restart. Consuming the job proves it cannot
+    /// still execute; a dispatched worker must return its own outcome.
+    pub fn cancel_update_restart(&mut self, job: UpdateRestartJob) -> bool {
+        if !self.update_pending.as_ref().is_some_and(|pending| {
+            pending.attempt == job.attempt && pending.step == UpdateStep::Restart
+        }) {
+            return false;
+        }
+        self.update_pending = None;
+        self.state.settings.update = UpdateState::Staged(job.staged.version);
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        true
+    }
+
+    /// Retry only the step that failed. A failed check never starts a download,
+    /// and a failed download never starts a restart. Retry is deferred while a
+    /// credential write or a setup/rollback request is pending and is refused
+    /// after an accepted restart.
+    pub fn retry_update(&mut self) -> Option<UpdateJob> {
+        if !self.update_supported() {
+            self.mark_update_unavailable();
+            return None;
+        }
+        if let Some(gate) = self.update_gate() {
+            self.refuse_update_gate(gate);
+            return None;
+        }
+        match self.update_retry {
+            Some(UpdateRetry::Check) => self.begin_update_check().map(UpdateJob::Check),
+            Some(UpdateRetry::Download) => self.begin_update_download().map(UpdateJob::Download),
+            Some(UpdateRetry::Restart) => self.begin_update_restart().map(UpdateJob::Restart),
+            None => {
+                if self.state.settings.notice.is_none() {
+                    self.state.settings.notice =
+                        Some(self.copy().update_retry_nothing().to_owned());
+                }
+                None
+            }
+        }
+    }
+
+    /// Apply one background update outcome. Returns false when the outcome is
+    /// not for the attempt the session is currently waiting for.
+    pub fn apply_update_outcome(&mut self, outcome: UpdateOutcome) -> bool {
+        let accepted = self.update_pending.as_ref().is_some_and(|pending| {
+            pending.attempt == outcome.attempt() && pending.step == outcome.step()
+        });
+        if !accepted {
+            return false;
+        }
+        let version = self.update_pending.as_ref().and_then(|p| p.version.clone());
+        let applied = match outcome {
+            UpdateOutcome::Checked { result, .. } => self.apply_update_check(result),
+            UpdateOutcome::Downloaded { result, .. } => {
+                self.apply_update_download(version.clone(), result)
+            }
+            UpdateOutcome::Restarted { result, .. } => self.apply_update_restart(version, result),
+        };
+        if applied {
+            self.update_pending = None;
+        }
+        applied
+    }
+
+    fn apply_update_check(&mut self, result: Result<UpdateCheck, Issue>) -> bool {
+        if self.state.settings.update != UpdateState::Checking {
+            return false;
+        }
+        match result {
+            Ok(UpdateCheck::UpToDate) => {
+                self.update_available = None;
+                self.update_retry = None;
+                self.state.settings.update = UpdateState::UpToDate;
+            }
+            Ok(UpdateCheck::NoCompatibleRelease) => {
+                self.update_available = None;
+                self.update_retry = None;
+                self.state.settings.update = UpdateState::NoCompatibleRelease;
+            }
+            Ok(UpdateCheck::Available(update)) => {
+                self.update_available = Some(update.clone());
+                self.update_retry = None;
+                self.state.settings.update = UpdateState::Available(update.version);
+            }
+            Err(issue) => {
+                self.update_available = None;
+                self.update_retry = Some(UpdateRetry::Check);
+                self.state.settings.update = UpdateState::Failed(issue);
+            }
+        }
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        true
+    }
+
+    fn apply_update_download(
+        &mut self,
+        requested: Option<String>,
+        result: Result<StagedUpdate, Issue>,
+    ) -> bool {
+        if !matches!(self.state.settings.update, UpdateState::Downloading { .. }) {
+            return false;
+        }
+        // The staged handoff must name exactly the release this attempt
+        // downloaded; a result for any other version is ignored as stale and
+        // leaves the current state alone.
+        match result {
+            Ok(staged) if requested.as_deref() == Some(staged.version.as_str()) => {
+                self.update_retry = None;
+                self.state.settings.update = UpdateState::Staged(staged.version.clone());
+                self.update_staged = Some(staged);
+            }
+            Ok(_) => {
+                // The verified handoff named a release other than the one this
+                // attempt requested. It is never staged; the offer becomes a
+                // failed download that can be retried explicitly.
+                self.update_retry = Some(UpdateRetry::Download);
+                self.state.settings.update =
+                    UpdateState::Failed(Issue::new(super::contract::ErrorCode::Conflict));
+            }
+            Err(issue) => {
+                self.update_retry = Some(UpdateRetry::Download);
+                self.state.settings.update = UpdateState::Failed(issue);
+            }
+        }
+        self.state.settings.notice = Some(self.copy().update_state(&self.state.settings.update));
+        true
+    }
+
+    fn apply_update_restart(
+        &mut self,
+        requested_version: Option<String>,
+        result: Result<(), Issue>,
+    ) -> bool {
+        if self.state.settings.update != UpdateState::Restarting {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                // Acceptance means the restart was requested, never that the
+                // app is already on the new release. The confirmed release is
+                // exactly the one this attempt staged and requested.
+                self.update_retry = None;
+                self.update_available = None;
+                self.update_handed_off = true;
+                self.update_handoff_version = requested_version;
+                self.state.settings.update = UpdateState::RestartRequested;
+                self.state.settings.notice =
+                    Some(self.copy().update_restart_succeeded().to_owned());
+            }
+            Err(issue) => {
+                self.update_retry = Some(UpdateRetry::Restart);
+                self.state.settings.update = UpdateState::Failed(issue);
+                self.state.settings.notice =
+                    Some(self.copy().update_state(&self.state.settings.update));
+            }
+        }
+        true
+    }
+
+    /// The synchronous preview/test check retained for preview cores without
+    /// a backend. A session with any attached backend never takes this path:
+    /// its work must run through [`UiSession::begin_update_check`] off the UI
+    /// thread.
+    pub fn check_for_updates(&mut self) {
+        if self.update_backend.is_some() {
+            return;
+        }
+        if self.capabilities().check_updates {
+            // Preview core: the fixed inline fake answers. The real app never
+            // reaches this branch because its core advertises no check-update
+            // capability and attaches no backend.
+            self.state.settings.update = match self.core.check_update() {
+                Ok(None) => UpdateState::UpToDate,
+                Ok(Some(version)) => UpdateState::Available(version),
+                Err(issue) => UpdateState::Failed(issue),
+            };
+            self.state.settings.notice =
+                Some(self.copy().update_state(&self.state.settings.update));
+            return;
+        }
+        self.mark_update_unavailable();
+    }
+
+    /// Marks a setup or rollback request as in flight before it reaches the
+    /// core, and clears it when the core returns (synchronously today).
+    pub fn begin_setup_request(&mut self) -> bool {
+        if self.refuse_restart_write() {
+            return false;
+        }
+        if self.setup_in_flight {
+            self.state.notice = Some(self.copy().wait_for_pending_request().to_owned());
+            return false;
+        }
+        self.setup_in_flight = true;
+        true
+    }
+
+    pub fn finish_setup_request(&mut self) {
+        self.setup_in_flight = false;
+    }
+
+    /// Whether a setup/rollback request is still marked pending. The session's
+    /// synchronous route clears it as soon as the core returns; while it is
+    /// set, update restart/retry and new writes are refused.
+    pub fn setup_request_pending(&self) -> bool {
+        self.setup_in_flight
     }
 
     pub fn sync_models_now(&mut self) -> Option<KeyValidationJob> {
@@ -1308,7 +2099,7 @@ impl UiSession {
     /// Whether the automatic-update switch can be changed and persisted. A
     /// store whose saved values could not be read does not qualify.
     pub fn auto_update_toggle_available(&self) -> bool {
-        self.capabilities().check_updates && self.preferences_loaded
+        self.update_supported() && self.preferences_loaded
     }
 
     pub fn preferences_available(&self) -> bool {
@@ -1347,7 +2138,7 @@ impl UiSession {
     }
 
     pub fn toggle_auto_update(&mut self) {
-        if !self.capabilities().check_updates {
+        if !self.update_supported() {
             self.state.settings.notice = Some(self.copy().update_unavailable_guidance().to_owned());
             return;
         }
@@ -1384,6 +2175,9 @@ impl UiSession {
     }
 
     pub fn toggle_remember_key(&mut self) {
+        if self.refuse_restart_write() {
+            return;
+        }
         if !self.remember_key_available() {
             self.state.settings.notice =
                 Some(self.copy().settings_remember_unavailable().to_owned());
@@ -1426,6 +2220,10 @@ impl UiSession {
     /// default travels in the same locked update, so it cannot overwrite an
     /// explicit choice another window already stored.
     fn save_settings_changes(&mut self, changes: SettingsChanges) -> bool {
+        if let Some(gate) = self.restart_write_gate() {
+            self.refuse_update_gate(gate);
+            return false;
+        }
         if !self.preferences_loaded {
             self.state.settings.notice =
                 Some(self.copy().settings_preferences_unavailable().to_owned());
@@ -1725,13 +2523,13 @@ impl UiSession {
                 });
                 lines.push(copy.settings_sync_last(self.state.settings.last_sync.as_deref()));
                 lines.push(copy.settings_update_heading().to_owned());
-                lines.push(if capabilities.check_updates {
+                lines.push(if self.update_supported() {
                     copy.settings_update_note().to_owned()
                 } else {
                     copy.update_unavailable_guidance().to_owned()
                 });
                 lines.push(copy.update_state(&self.state.settings.update));
-                if (capabilities.sync_models || capabilities.check_updates)
+                if (capabilities.sync_models || self.update_supported())
                     && !self.preferences_available()
                 {
                     lines.push(copy.settings_preferences_unavailable().to_owned());

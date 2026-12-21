@@ -33,16 +33,20 @@ pub mod theme;
 pub use app::AllotoApp;
 #[allow(unused_imports)]
 pub use contract::{
-    ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
-    ErrorCode, Issue, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope, Selection,
-    Target, TargetOutcome,
+    ApiKey, AvailableUpdate, Backup, Capabilities, Catalog, ClientId, ClientStatus,
+    ConfigureMethod, CoreApi, ErrorCode, Issue, Model, NetworkState, OutcomeStatus, Report,
+    ReportStats, Scope, Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability,
+    UpdateBackend, UpdateCheck, UpdateProgress,
 };
 #[allow(unused_imports)]
 pub use copy::{ButtonLabel, Copy, ErrorText, Language, LanguageSetting};
 #[allow(unused_imports)]
 pub use mock::{DEMO_TOKEN, FakeCore, Scenario};
 #[allow(unused_imports)]
-pub use model::{KeyState, Screen, UiSession, UiState, UpdateState};
+pub use model::{
+    KeyState, Screen, UiSession, UiState, UpdateAttempt, UpdateCheckJob, UpdateDownloadJob,
+    UpdateGate, UpdateJob, UpdateOutcome, UpdateRestartJob, UpdateState, UpdateStep,
+};
 #[allow(unused_imports)]
 pub use ordinary::{OrdinaryCore, ordinary_session};
 #[allow(unused_imports)]
