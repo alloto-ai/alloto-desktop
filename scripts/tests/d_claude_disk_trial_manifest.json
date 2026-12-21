@@ -26,7 +26,7 @@
   },
   "workload": {
     "source": "crates/alloto-core/src/claude_desktop/transition/disk_trial.rs",
-    "source_sha256": "ea615b6f1cc2ae5a978c4b7ee8d121b0c2b0ac6a9ba976877644e1c992e6b82d",
+    "source_sha256": "5fd67b161f3dad17fc40bd4f75d3cd765b4cb854e6114c3aca58a79cffd13ea7",
     "package": "alloto-core",
     "package_version": "0.1.0",
     "manifest": "crates/alloto-core/Cargo.toml",

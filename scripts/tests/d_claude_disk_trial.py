@@ -61,6 +61,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -80,12 +81,20 @@ hosted = isolation.hosted
 MANIFEST_PATH = HERE / "d_claude_disk_trial_manifest.json"
 # Pinned after review. The manifest pins the workload source, the fixture bytes,
 # the reused #40 toolchain pins and the established isolation manifest/fixture.
-APPROVED_MANIFEST_SHA256 = "a57bb98483df48ba5e6760f141afcf41bc05eb32c8f9b9d25394de4863d3dd48"
+APPROVED_MANIFEST_SHA256 = "5b2c6982c466af677dafd33a3affc6b510471b1ea1325980c98455b6342f4e23"
 REPO_ROOT = HERE.parents[1]
 WORKLOAD_SOURCE = Path("crates/alloto-core/src/claude_desktop/transition/disk_trial.rs")
 TOOLCHAIN_SOURCE = Path("scripts/tests/d1_toolchain_preflight.py")
 TEST_NAME = "claude_desktop::transition::disk_trial::d_disk_round_trip"
 RESULT_MARKER = "ALLOTO_D_CLAUDE_DISK_RESULT "
+PROGRESS_MARKER = b"ALLOTO_D_CLAUDE_DISK_PHASE "
+PROGRESS_PHASES = (
+    b"entered",
+    b"startup-verified",
+    b"read-boundary-verified",
+    b"boundary-verified",
+    b"completed",
+)
 MAX_MARKER_BYTES = 64 * 1024
 MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
 MAX_TRIAL_FILE_BYTES = 1024 * 1024
@@ -1040,6 +1049,74 @@ def parse_workload_output(stdout: str) -> dict:
     return report
 
 
+def _workload_phase(stdout: bytes) -> str:
+    if len(stdout) > MAX_MARKER_BYTES:
+        return "output-too-large"
+    # Accept only an ordered prefix of whole, newline-terminated phase records.
+    observed = tuple(
+        line[len(PROGRESS_MARKER):]
+        for line in stdout.split(b"\n")[:-1]
+        if line.startswith(PROGRESS_MARKER)
+    )
+    if not observed:
+        return "not-observed"
+    if observed != PROGRESS_PHASES[:len(observed)]:
+        return "invalid-sequence"
+    return PROGRESS_PHASES[len(observed) - 1].decode("ascii")
+
+
+def _run_confined_workload(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    cwd: str,
+    check_protected: Callable[[], None],
+    check_state: Callable[[], dict],
+) -> tuple[dict, dict]:
+    stdout = b""
+    report = None
+    output = "not-checked"
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, env=env, cwd=cwd,
+            timeout=TRIAL_TIMEOUT_SECONDS, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.stdout or b""
+        termination = "timeout"
+    except (OSError, subprocess.SubprocessError):
+        termination = "launch-error"
+    else:
+        stdout = completed.stdout
+        code = completed.returncode
+        termination = f"signal:{-code}" if code < 0 else f"exit:{code}"
+        if code == 0:
+            try:
+                if completed.stderr.decode("utf-8").strip():
+                    output = "stderr"
+                else:
+                    report = parse_workload_output(stdout.decode("utf-8"))
+                    output = "valid"
+            except (UnicodeError, GuardFailed):
+                output = "invalid"
+
+    snapshot, postcondition = "not-verified", "not-checked"
+    try:
+        check_protected()
+        snapshot, postcondition = "unchanged", "not-verified"
+        state = check_state()
+        postcondition = "verified"
+    except (GuardFailed, OSError, ValueError, RecursionError):
+        pass  # Failure diagnostics never include child output or verifier details.
+    if report is None or postcondition != "verified":
+        raise GuardFailed(
+            f"the fixed D disk workload failed: termination={termination}; "
+            f"phase={_workload_phase(stdout)}; output={output}; "
+            f"snapshot={snapshot}; postcondition={postcondition}"
+        )
+    return report, state
+
+
 def _verify_binding(value: object) -> None:
     if not isinstance(value, dict) or set(value) != BINDING_KEYS:
         raise GuardFailed("a trial binding is not the fixed contract")
@@ -1350,42 +1427,25 @@ def prove_disk_round_trip(
             expected_sha256=sealed["sha256"],
             expected_size=sealed["bytes"],
         )
-        try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                env=env,
-                cwd=str(paths["scratch"]),
-                timeout=TRIAL_TIMEOUT_SECONDS,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise GuardFailed(f"could not run the fixed D disk workload: {exc}") from exc
-        if completed.returncode != 0:
-            raise GuardFailed(
-                f"the fixed D disk workload exited {completed.returncode}: "
-                f"{completed.stderr.strip()[:200]}"
-            )
-        if completed.stderr.strip():
-            raise GuardFailed(
-                f"the fixed D disk workload wrote to stderr: "
-                f"{completed.stderr.strip()[:200]}"
-            )
-        report = parse_workload_output(completed.stdout)
 
-        changed = hosted.verify_snapshot(
-            before,
-            isolation.snapshot_excluding(protected_paths, writable_subtrees),
-        )
-        if changed:
-            raise GuardFailed(f"the protected synthetic tree changed: {changed}")
+        def check_protected() -> None:
+            if hosted.verify_snapshot(
+                before, isolation.snapshot_excluding(protected_paths, writable_subtrees)
+            ):
+                raise GuardFailed("the protected synthetic tree changed")
 
-        state = verify_trial_state(paths, manifest)
-        _read_sealed(
-            sealed_path,
-            expected_sha256=sealed["sha256"],
-            expected_size=sealed["bytes"],
+        def check_state() -> dict:
+            state = verify_trial_state(paths, manifest)
+            _read_sealed(
+                sealed_path,
+                expected_sha256=sealed["sha256"],
+                expected_size=sealed["bytes"],
+            )
+            return state
+
+        report, state = _run_confined_workload(
+            command, env=env, cwd=str(paths["scratch"]),
+            check_protected=check_protected, check_state=check_state,
         )
 
         return {
