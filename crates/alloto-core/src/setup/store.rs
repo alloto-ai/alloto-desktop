@@ -931,11 +931,8 @@ impl Store {
     ) -> Result<PathBuf, Issue> {
         let directory = self.backup_dir(target_key, mutation_id).join("files");
         super::paths::ensure_safe_path(std::slice::from_ref(&self.root), &directory)?;
-        fsops::ensure_private_dirs(&directory)?;
-        fsops::verify_private_directory(&directory)?;
         let path = directory.join(format!("{index}.baseline"));
         fsops::write_private_bytes(&path, bytes)?;
-        fsops::protect_private_file(&path);
         Ok(path)
     }
 
@@ -950,7 +947,6 @@ impl Store {
         let directory = self.prepare_rollback_dir(target_key, mutation_id)?;
         let path = directory.join(format!("{index}.rollback"));
         fsops::write_private_bytes(&path, bytes)?;
-        fsops::protect_private_file(&path);
         Ok(path)
     }
 
@@ -1180,11 +1176,7 @@ impl Store {
             }
             fsops::verify_parent_chain(&file.parents)?;
             if record.is_v2() {
-                if file.displacement_parents.is_empty() {
-                    return Err(recovery());
-                }
-                fsops::verify_parent_chain(&file.displacement_parents)?;
-                verify_displacement_private(record, file)?;
+                fsops::verify_private_parent_chain(&file.displacement_parents)?;
             }
         }
         for opaque in &record.opaque {
@@ -1322,19 +1314,6 @@ fn is_credential_for(file: &FileRecord, credential: Option<&Path>) -> bool {
     credential == Some(Path::new(&file.path))
 }
 
-/// Re-prove the private rollback directory through a pinned descriptor before
-/// recovery moves or reads any v2 displacement in it.
-fn verify_displacement_private(record: &Record, file: &FileRecord) -> Result<(), Issue> {
-    if !record.is_v2() {
-        return Ok(());
-    }
-    let chain = record.displacement_parents(file);
-    let Some(last) = chain.last() else {
-        return Err(recovery());
-    };
-    fsops::verify_private_directory(Path::new(&last.path))
-}
-
 fn file_matches_after(
     record: &Record,
     file: &FileRecord,
@@ -1421,10 +1400,11 @@ fn verify_configure_terminal(record: &Record, credential: Option<&Path>) -> Resu
     }
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
-        if !fsops::verify_pinned_opaque_file(
+        if !fsops::verify_retained_opaque_file(
             &opaque.backup_path(),
             record.opaque_backup_parents(opaque),
             identity,
+            record.is_v2(),
         )? {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -1605,9 +1585,6 @@ fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, I
     let Some(hash) = file.rollback_hash_value() else {
         return Err(unknown_rollback(file));
     };
-    if !fsops::verify_pinned_file(&forward, displacement_parents, identity, hash)? {
-        return Err(unknown_rollback(file));
-    }
     fsops::move_verified_between(
         &forward,
         displacement_parents,
@@ -1616,7 +1593,19 @@ fn restore_forward_sibling(record: &Record, file: &FileRecord) -> Result<bool, I
         identity,
         hash,
         file.rollback_mode,
-    )?;
+        if record.is_v2() {
+            fsops::Retention::PrivateSource
+        } else {
+            fsops::Retention::LegacySibling
+        },
+    )
+    .map_err(|issue| {
+        if issue.code == ErrorCode::Conflict {
+            unknown_rollback(file)
+        } else {
+            issue
+        }
+    })?;
     // Re-prove the restored name after the move; finding the expected sibling
     // is not itself proof that the live path now names the same object.
     if !fsops::verify_pinned_file(&file.path(), &file.parents, identity, hash)? {
@@ -1631,7 +1620,9 @@ fn rollback_file(
     credential: Option<&Path>,
 ) -> Result<(), Issue> {
     fsops::verify_parent_chain(&file.parents)?;
-    verify_displacement_private(record, file)?;
+    if record.is_v2() {
+        fsops::verify_private_parent_chain(record.displacement_parents(file))?;
+    }
     cleanup_stage(file)?;
     if is_credential_for(file, credential) {
         if (file.after_identity.is_some() && file.after_identity().is_none())
@@ -1809,6 +1800,11 @@ fn rollback_file(
                 source_identity,
                 source_hash,
                 live_source_mode,
+                if record.is_v2() {
+                    fsops::Retention::PrivateDestination
+                } else {
+                    fsops::Retention::LegacySibling
+                },
             )?;
             if restore_forward_sibling(record, file)? {
                 cleanup_restore_stage(file);
@@ -1822,12 +1818,10 @@ fn rollback_file(
             }
             let reverse = record.rollback_displaced_path(file);
             if !fsops::verify_pinned_absent(&reverse, displacement_parents)? {
-                if !fsops::verify_pinned_file(
-                    &reverse,
-                    displacement_parents,
-                    source_identity,
-                    source_hash,
-                )? {
+                if !matches!(
+                    fsops::read_retained_bytes(&reverse, displacement_parents, record.is_v2())?,
+                    Some((_, identity, hash)) if identity == source_identity && hash == source_hash
+                ) {
                     return Err(unknown_rollback(file));
                 }
             } else if file.rollback_existed {
@@ -1861,7 +1855,12 @@ fn rollback_file(
     let Some(backup) = file.rollback_backup_path() else {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     };
-    let Some((bytes, backup_identity, backup_hash)) = fsops::read_verified_bytes(&backup)? else {
+    let captured = if record.is_v2() {
+        fsops::read_retained_bytes(&backup, displacement_parents, true)?
+    } else {
+        fsops::read_verified_bytes(&backup)?
+    };
+    let Some((bytes, backup_identity, backup_hash)) = captured else {
         return Err(recovery());
     };
     if backup_hash != restore_hash || Some(backup_identity) != file.rollback_backup_identity_value()
@@ -1919,12 +1918,6 @@ pub(crate) fn restore_official_auth(record: &Record) -> Result<(), Issue> {
     for opaque in &record.opaque {
         let identity = opaque.identity().ok_or_else(recovery)?;
         let backup_parents = record.opaque_backup_parents(opaque);
-        if record.is_v2() {
-            let Some(last) = backup_parents.last() else {
-                return Err(recovery());
-            };
-            fsops::verify_private_directory(Path::new(&last.path))?;
-        }
         match fsops::opaque_state_between(
             &opaque.path(),
             &opaque.parents,
@@ -3146,7 +3139,11 @@ mod validation_tests {
             fs::set_permissions(&backup, fs::Permissions::from_mode(0o600)).unwrap();
         }
         fs::write(&backup, b"wrong bytes").unwrap();
-        fsops::protect_private_file(&backup);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&backup, fs::Permissions::from_mode(0o400)).unwrap();
+        }
         assert_eq!(fsops::object_identity(&backup).unwrap(), original_identity);
         assert_eq!(fs::read(&backup).unwrap(), b"wrong bytes");
         #[cfg(unix)]
@@ -3169,7 +3166,6 @@ mod validation_tests {
         // different from the one recorded above.
         let replacement = backup.with_file_name("1.rollback.replacement");
         fsops::write_private_bytes(&replacement, b"before").unwrap();
-        fsops::protect_private_file(&replacement);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -3215,7 +3211,7 @@ mod validation_tests {
         let temp = test_tempdir();
         let home = temp.path().join("home");
         let state = temp.path().join("state");
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        fsops::ensure_private_dirs(&home.join(".claude")).unwrap();
         let context = test_context("claude-code", &home, &state, Platform::MacOs);
         let store = Store::new(&state);
         let path = home.join(".claude/settings.json");
@@ -3257,11 +3253,11 @@ mod validation_tests {
         let mut record = record;
         let file = &mut record.files[0];
         if forward {
-            std::fs::write(&forward_path, before).unwrap();
+            fsops::write_private_bytes(&forward_path, before).unwrap();
             file.before_identity = Some(fsops::object_identity(&forward_path).unwrap().to_json());
         }
         if reverse {
-            std::fs::write(&reverse_path, after).unwrap();
+            fsops::write_private_bytes(&reverse_path, after).unwrap();
             file.stage_identity = Some(fsops::object_identity(&reverse_path).unwrap().to_json());
         }
         let rollback = store

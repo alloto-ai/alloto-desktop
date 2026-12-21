@@ -162,10 +162,11 @@ fn record_state(context: &TargetContext, store: &Store, record: &Record) -> Reco
             return RecordState::Recovery;
         };
         if !matches!(
-            fsops::verify_pinned_opaque_file(
+            fsops::verify_retained_opaque_file(
                 &opaque.backup_path(),
                 record.opaque_backup_parents(opaque),
                 identity,
+                record.is_v2(),
             ),
             Ok(true)
         ) {
@@ -1097,16 +1098,28 @@ fn undo_record_inner(
         let Some(identity) = opaque.identity() else {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         };
-        if !fsops::verify_pinned_opaque_file(
+        if !fsops::verify_retained_opaque_file(
             &opaque.backup_path(),
             record.opaque_backup_parents(opaque),
             identity,
+            record.is_v2(),
         )? {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(opaque.backup.clone()));
         }
     }
-    let mutation_id = new_mutation_id();
     let legacy = !record.is_v2();
+    if legacy {
+        // A v1 undo will retain even edited/Key-bearing live files beside
+        // their targets. Preflight every file before staging any undo writes;
+        // the exact pinned source is checked again at each retention rename.
+        for file in &record.files {
+            if fsops::verify_pinned_absent(&file.path(), &file.parents)? {
+                return Ok(conflict_row(None));
+            }
+            fsops::ensure_legacy_retention_eligible(&file.path())?;
+        }
+    }
+    let mutation_id = new_mutation_id();
     let rollback_dir = if legacy {
         None
     } else {
@@ -2263,6 +2276,22 @@ mod tests {
         // beside it under a displacement name.
         let displaced = record.displaced_path(&record.files[0]);
         std::fs::rename(&file, &displaced).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |path, mode| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+            };
+            set_mode(file.parent().unwrap(), 0o700);
+            set_mode(&displaced, 0o644);
+            assert_eq!(
+                store.recover_target(&context).unwrap_err().code,
+                ErrorCode::UnsafePath
+            );
+            assert!(!file.exists());
+            assert_eq!(std::fs::read(&displaced).unwrap(), b"before");
+            set_mode(&displaced, 0o600);
+        }
         Store::new(&state).recover_target(&context).unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"before");
         assert!(!displaced.exists());
