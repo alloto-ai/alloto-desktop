@@ -1,0 +1,472 @@
+"""Synthetic tests for the successor workspace input pin.
+
+These tests never fetch, build, run Cargo, dispatch a workflow or modify the
+repository.  The accept cases read the exact real files; every reject case
+copies those bytes into a temporary tree and changes one fixed path or one
+reviewed pin, so the fixtures are deterministic and the real tree stays
+untouched.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
+
+REVIEWED_COMMIT = "bb9962a18f78cb2f6d403462999df0e8fd1e878cbc613dd68ae4a697f6e5c02f"
+REVIEWED_TREE = "6dc9ba18ac33e875be419598b9a3e841c5799ade9d41b9244dba97f7e695acd3"
+REVIEWED_LOCK_SHA256 = (
+    "bd65dc80f5a711f1ce96d48f14ec7c9a08cb2c32127b7ac22b668a6391614edd"
+)
+HISTORICAL_LOCK_SHA256 = (
+    "4773def655a0a67b3dd2ef7e14b1f54540ea3d027ea43f1492ee4e4859f3574f"
+)
+HISTORICAL_LEDGER_SHA256 = (
+    "4800c3824a1c0eb1afe39827f0d35a63ad14dcc641d44b5b8989f7b3514cd482"
+)
+HISTORICAL_RECORDS_SHA256 = (
+    "39f83d91d53aae9705ae8355a531d0322e15074c5c731a39ddfa77c92512c8e4"
+)
+REVIEWED_INPUTS = {
+    "Cargo.toml": ("a94a2810abaa6768b684cd43977a3635b7b896325afda1e6b6608dfac006295d"),
+    "Cargo.lock": REVIEWED_LOCK_SHA256,
+    "crates/alloto-core/Cargo.toml": (
+        "b64e794e313c39a60b99b3488ac6d0699dd9828523dc3a84bed467786e07b05d"
+    ),
+    "crates/alloto-credentials/Cargo.toml": (
+        "3ee8f16d4dd2994575545b073ed28e148d822a308b618b9f3bd002b1e63fb1e5"
+    ),
+    "crates/alloto-desktop/Cargo.toml": (
+        "f04816f973a6b4d34e0775c60f6096ae76699da39a93ec14f825aa92ee8c88d9"
+    ),
+}
+REVIEWED_EDGES = {
+    "alloto-core": ["tempfile", "toml_edit 0.22.27"],
+    "alloto-desktop": ["serde_json"],
+}
+REVIEWED_COUNTS = {"packages": 659, "registry": 638, "git": 18, "workspace": 3}
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+intake = load_module(
+    "d1_workspace_successor_inputs",
+    HERE / "d1_workspace_successor_inputs.py",
+)
+dependency_inputs = intake.inventory
+
+INPUT_IDS = list(intake.INPUT_IDS)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def snapshot(paths: list[Path]) -> dict[str, tuple]:
+    result = {}
+    for path in paths:
+        info = os.lstat(path)
+        result[str(path)] = (info.st_dev, info.st_ino, info.st_mtime_ns)
+    return result
+
+
+def copy_real_inputs(destination: Path) -> None:
+    for relative in INPUT_IDS:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO_ROOT / relative, target)
+
+
+def split_lock(text: str) -> tuple[str, list[str]]:
+    parts = text.split("[[package]]")
+    return parts[0], parts[1:]
+
+
+def join_lock(header: str, blocks: list[str]) -> bytes:
+    return ("[[package]]".join([header, *blocks])).encode("utf-8")
+
+
+def block_index(blocks: list[str], name: str, version: str) -> int:
+    for index, block in enumerate(blocks):
+        if f'name = "{name}"' in block and f'version = "{version}"' in block:
+            return index
+    raise AssertionError(f"missing lock block: {name} {version}")
+
+
+def edit_lock(
+    old: bytes,
+    name: str,
+    version: str,
+    transform,
+) -> bytes:
+    header, blocks = split_lock(old.decode("utf-8"))
+    index = block_index(blocks, name, version)
+    blocks[index] = transform(blocks[index])
+    return join_lock(header, blocks)
+
+
+def with_lock_pin(document: dict, lock_bytes: bytes) -> dict:
+    digest = sha256(lock_bytes)
+    document["successor"]["lock_sha256"] = digest
+    document["successor"]["inputs"]["Cargo.lock"] = digest
+    return document
+
+
+class SuccessorInputTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+
+    def document(self) -> dict:
+        return copy.deepcopy(intake.load_manifest())
+
+    def write_inputs(self, lock_bytes: bytes | None = None) -> None:
+        if self.root.exists():
+            shutil.rmtree(self.root)
+        self.root.mkdir()
+        copy_real_inputs(self.root)
+        if lock_bytes is not None:
+            (self.root / "Cargo.lock").write_bytes(lock_bytes)
+
+    def assert_rejected(self, expected: str, document: dict | None = None) -> None:
+        with self.assertRaises(intake.SuccessorInputRejected) as caught:
+            intake.verify_document(
+                self.root, self.document() if document is None else document
+            )
+        self.assertIn(expected, str(caught.exception))
+
+    def test_reviewed_manifest_pins_the_exact_successor_target(self):
+        manifest = intake.load_manifest()
+        self.assertEqual(
+            sha256(intake.MANIFEST_PATH.read_bytes()),
+            intake.PIN_MANIFEST_SHA256,
+        )
+        self.assertEqual(manifest["successor"]["commit"], REVIEWED_COMMIT)
+        self.assertEqual(manifest["successor"]["tree"], REVIEWED_TREE)
+        self.assertEqual(manifest["successor"]["lock_sha256"], REVIEWED_LOCK_SHA256)
+        self.assertEqual(manifest["successor"]["inputs"], REVIEWED_INPUTS)
+        self.assertEqual(manifest["successor"]["reviewed_edges"], REVIEWED_EDGES)
+        self.assertEqual(manifest["successor"]["counts"], REVIEWED_COUNTS)
+        self.assertEqual(manifest["historical"]["lock_sha256"], HISTORICAL_LOCK_SHA256)
+        self.assertEqual(
+            manifest["historical"]["ledger_sha256"], HISTORICAL_LEDGER_SHA256
+        )
+        self.assertEqual(
+            manifest["historical"]["registry_git_records_sha256"],
+            HISTORICAL_RECORDS_SHA256,
+        )
+        self.assertEqual(manifest["historical"]["counts"], REVIEWED_COUNTS)
+
+    def test_manifest_reuses_the_42_ledger_constants(self):
+        self.assertEqual(
+            intake.load_manifest()["historical"]["ledger_sha256"],
+            dependency_inputs.REVIEWED_LEDGER_SHA256,
+        )
+        self.assertEqual(
+            intake.load_manifest()["historical"]["lock_sha256"],
+            dependency_inputs.REVIEWED_LOCK_SHA256,
+        )
+        self.assertEqual(
+            intake.load_manifest()["historical"]["counts"],
+            dependency_inputs.REVIEWED_COUNTS,
+        )
+        self.assertNotEqual(
+            intake.load_manifest()["successor"]["lock_sha256"],
+            dependency_inputs.REVIEWED_LOCK_SHA256,
+        )
+
+    def test_changed_manifest_bytes_are_rejected(self):
+        path = self.root / "manifest.json"
+        path.write_bytes(intake.MANIFEST_PATH.read_bytes() + b"\n")
+        with self.assertRaises(intake.SuccessorInputRejected) as caught:
+            intake.load_manifest(path)
+        self.assertIn("manifest bytes changed", str(caught.exception))
+
+    def test_duplicate_manifest_keys_are_rejected(self):
+        raw = intake.MANIFEST_PATH.read_text(encoding="utf-8")
+        mutated = raw.replace(
+            '{\n  "schema": 1,', '{\n  "schema": 1,\n  "schema": 1,', 1
+        )
+        path = self.root / "manifest.json"
+        path.write_text(mutated, encoding="utf-8")
+        with mock.patch.object(intake, "PIN_MANIFEST_SHA256", sha256(mutated.encode())):
+            with self.assertRaises(intake.SuccessorInputRejected) as caught:
+                intake.load_manifest(path)
+        self.assertIn("duplicate manifest key", str(caught.exception))
+
+    def test_manifest_rejects_wrong_schema_and_unknown_keys(self):
+        for schema in (2, True, 1.0, "1"):
+            document = self.document()
+            document["schema"] = schema
+            with self.subTest(schema=schema):
+                with self.assertRaises(intake.SuccessorInputRejected):
+                    intake.validate_manifest(document)
+
+        document = self.document()
+        document["extra"] = True
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+        document = self.document()
+        del document["historical"]
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+    def test_manifest_rejects_wrong_counts_and_input_set(self):
+        document = self.document()
+        document["successor"]["counts"]["registry"] = 637
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+        document = self.document()
+        del document["successor"]["inputs"]["Cargo.toml"]
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+        document = self.document()
+        document["successor"]["inputs"]["extra.toml"] = "0" * 64
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+    def test_manifest_rejects_wrong_historical_proof(self):
+        document = self.document()
+        document["historical"]["ledger_sha256"] = "0" * 64
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+        document = self.document()
+        document["historical"]["lock_sha256"] = "0" * 64
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+        document = self.document()
+        document["historical"]["counts"]["git"] = 17
+        with self.assertRaises(intake.SuccessorInputRejected):
+            intake.validate_manifest(document)
+
+    def test_manifest_rejects_non_hex_anchors(self):
+        for key in ("commit", "tree", "lock_sha256"):
+            document = self.document()
+            document["successor"][key] = "not-a-digest"
+            with self.subTest(key=key):
+                with self.assertRaises(intake.SuccessorInputRejected):
+                    intake.validate_manifest(document)
+
+    def test_real_inputs_accept_and_stay_read_only(self):
+        watched = [REPO_ROOT / relative for relative in INPUT_IDS]
+        watched.append(REPO_ROOT / "crates/alloto-core")
+        before = snapshot(watched)
+
+        report = intake.verify_successor_inputs(intake.REPO_ROOT)
+
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["source"]["commit"], REVIEWED_COMMIT)
+        self.assertEqual(report["source"]["tree"], REVIEWED_TREE)
+        self.assertEqual([entry["id"] for entry in report["inputs"]], INPUT_IDS)
+        self.assertEqual(
+            {entry["id"]: entry["sha256"] for entry in report["inputs"]},
+            REVIEWED_INPUTS,
+        )
+        self.assertEqual(report["counts"], REVIEWED_COUNTS)
+        self.assertEqual(report["reviewed_edges"], REVIEWED_EDGES)
+        self.assertEqual(snapshot(watched), before)
+
+    def test_each_changed_input_is_rejected(self):
+        self.write_inputs()
+        for relative in INPUT_IDS:
+            with self.subTest(relative=relative):
+                self.write_inputs()
+                target = self.root / relative
+                target.write_bytes(target.read_bytes() + b"\n")
+                self.assert_rejected(relative)
+
+    def test_missing_input_and_bad_file_shapes_are_rejected(self):
+        self.write_inputs()
+        (self.root / "crates/alloto-credentials/Cargo.toml").unlink()
+        self.assert_rejected("crates/alloto-credentials/Cargo.toml")
+
+        self.write_inputs()
+        target = self.root / "crates/alloto-desktop/Cargo.toml"
+        target.unlink()
+        os.symlink(REPO_ROOT / "crates/alloto-desktop/Cargo.toml", target)
+        self.assert_rejected("crates/alloto-desktop/Cargo.toml")
+
+        self.write_inputs()
+        crate = self.root / "crates/alloto-core"
+        moved = self.root / "alloto-core-real"
+        shutil.copytree(crate, moved)
+        shutil.rmtree(crate)
+        os.symlink(moved, crate)
+        self.assert_rejected("crates/alloto-core")
+
+    def test_registry_checksum_delta_is_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        header, blocks = split_lock(real.decode("utf-8"))
+        for index, block in enumerate(blocks):
+            if "registry+https://github.com/rust-lang/crates.io-index" in block:
+                blocks[index] = re.sub(
+                    r'checksum = "([0-9a-f])',
+                    lambda match: 'checksum = "'
+                    + ("1" if match.group(1) != "1" else "0"),
+                    block,
+                    count=1,
+                )
+                break
+        else:
+            raise AssertionError("no registry package found")
+        lock = join_lock(header, blocks)
+        self.write_inputs(lock)
+        document = with_lock_pin(self.document(), lock)
+        self.assert_rejected("registry/Git records changed", document)
+
+    def test_git_record_delta_is_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        header, blocks = split_lock(real.decode("utf-8"))
+        for index, block in enumerate(blocks):
+            if "git+https://github.com/zed-industries/gpui" in block:
+                version = re.search(r'version = "([^"]+)"', block)
+                assert version is not None
+                blocks[index] = block.replace(
+                    f'version = "{version.group(1)}"', 'version = "0.2.99"', 1
+                )
+                break
+        else:
+            raise AssertionError("no Git package found")
+        lock = join_lock(header, blocks)
+        self.write_inputs(lock)
+        document = with_lock_pin(self.document(), lock)
+        self.assert_rejected("registry/Git records changed", document)
+
+    def test_missing_reviewed_workspace_edge_is_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        for package, edge in (
+            ("alloto-core", "tempfile"),
+            ("alloto-core", "toml_edit 0.22.27"),
+            ("alloto-desktop", "serde_json"),
+        ):
+            with self.subTest(package=package, edge=edge):
+                lock = edit_lock(
+                    real,
+                    package,
+                    "0.1.0",
+                    lambda block, edge=edge: block.replace(f' "{edge}",\n', "", 1),
+                )
+                self.write_inputs(lock)
+                document = with_lock_pin(self.document(), lock)
+                self.assert_rejected(
+                    f"missing reviewed workspace edge: {edge}", document
+                )
+
+    def test_unreviewed_workspace_edge_is_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        lock = edit_lock(
+            real,
+            "alloto-credentials",
+            "0.1.0",
+            lambda block: block.replace(
+                "dependencies = [\n", 'dependencies = [\n "sha2",\n', 1
+            ),
+        )
+        self.write_inputs(lock)
+        document = with_lock_pin(self.document(), lock)
+        self.assert_rejected("not the reviewed #42 delta", document)
+
+    def test_workspace_identity_delta_is_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        lock = edit_lock(
+            real,
+            "alloto-credentials",
+            "0.1.0",
+            lambda block: block.replace('version = "0.1.0"', 'version = "0.1.1"', 1),
+        )
+        self.write_inputs(lock)
+        document = with_lock_pin(self.document(), lock)
+        self.assert_rejected("reviewed dependency ledger", document)
+
+    def test_missing_records_and_extra_records_are_rejected(self):
+        real = (REPO_ROOT / "Cargo.lock").read_bytes()
+        header, blocks = split_lock(real.decode("utf-8"))
+        registry = next(
+            index
+            for index, block in enumerate(blocks)
+            if "registry+https://github.com/rust-lang/crates.io-index" in block
+        )
+        git = next(
+            index
+            for index, block in enumerate(blocks)
+            if "git+https://github.com/zed-industries/gpui" in block
+        )
+        for index, want in ((registry, "counts"), (git, "counts")):
+            with self.subTest(kind=want, index=index):
+                removed = join_lock(header, blocks[:index] + blocks[index + 1 :])
+                self.write_inputs(removed)
+                document = with_lock_pin(self.document(), removed)
+                self.assert_rejected(want, document)
+
+        extra = join_lock(
+            header,
+            [
+                *blocks,
+                '\nname = "cfg-if"\nversion = "9.9.9"\n'
+                'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+                'checksum = "baf1de4339761588bc0619e3cbc0120ee582ebb74b53b4efbf79117bd2da40fd"\n\n',
+            ],
+        )
+        self.write_inputs(extra)
+        document = with_lock_pin(self.document(), extra)
+        self.assert_rejected("counts", document)
+
+    def test_cli_accepts_with_fixed_identifiers_only(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = intake.main([])
+        self.assertEqual(code, intake.EXIT_OK)
+        text = output.getvalue()
+        report = json.loads(text)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual([entry["id"] for entry in report["inputs"]], INPUT_IDS)
+        self.assertNotIn(str(REPO_ROOT), text)
+
+    def test_cli_rejects_arguments_before_reading(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = intake.main(["--accept"])
+        self.assertEqual(code, intake.EXIT_FAILED)
+        self.assertEqual(json.loads(output.getvalue())["status"], "failed")
+
+    def test_cli_rejects_changed_tree_without_absolute_paths(self):
+        self.write_inputs()
+        lock = self.root / "Cargo.lock"
+        lock.write_bytes(lock.read_bytes() + b"\n")
+        output = io.StringIO()
+        with mock.patch.object(intake, "REPO_ROOT", self.root):
+            with redirect_stdout(output):
+                code = intake.main([])
+        self.assertEqual(code, intake.EXIT_FAILED)
+        text = output.getvalue()
+        self.assertIn("Cargo.lock", text)
+        self.assertNotIn(str(self.root), text)
+
+
+if __name__ == "__main__":
+    unittest.main()
