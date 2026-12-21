@@ -17,6 +17,7 @@ import json
 import os
 import re
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,25 @@ def synthetic_ledger(count: int = 638) -> dict:
         "counts": {"packages": 659, "registry": 638, "git": 18, "workspace": 3},
         "packages": [synthetic_entry(index) for index in range(count)],
     }
+
+
+def private_sink_root(raw: str, name: str = "sink") -> Path:
+    root = Path(raw) / name
+    root.mkdir(mode=0o700)
+    os.chmod(root, 0o700)
+    return root
+
+
+def retention_artifact(index: int, payload: bytes) -> tuple[dict, bytes]:
+    entry = synthetic_entry(index)
+    entry["checksum"] = sha256_bytes(payload)
+    artifact = {
+        "name": entry["name"],
+        "version": entry["version"],
+        "checksum": entry["checksum"],
+        "url": intake.artifact_url(entry),
+    }
+    return artifact, payload
 
 
 GUARD_ENVIRON = {
@@ -804,6 +824,294 @@ class DownloadTests(unittest.TestCase):
             {"host": "static.crates.io", "user-agent": intake.USER_AGENT},
         )
 
+    def test_verified_bytes_are_handed_to_a_private_sink(self):
+        artifact = self.artifact()
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind([artifact])
+            with mock.patch.object(
+                urllib.request.AbstractHTTPHandler,
+                "do_open",
+                side_effect=lambda _, request, **kwargs: self.response(
+                    request.full_url
+                ),
+            ):
+                info = intake.download_registry_artifact(
+                    artifact=artifact,
+                    opener=intake.build_downloader(),
+                    max_bytes=1024,
+                    sink=sink,
+                )
+            self.assertEqual(
+                info,
+                {
+                    "name": artifact["name"],
+                    "version": artifact["version"],
+                    "url": artifact["url"],
+                    "sha256": artifact["checksum"],
+                    "bytes": len(self.payload),
+                },
+            )
+            record = root / f"{artifact['name']}-{artifact['version']}.crate"
+            self.assertEqual(record.read_bytes(), self.payload)
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.bytes, len(self.payload))
+            self.assertEqual(
+                sink.records,
+                (
+                    {
+                        "name": artifact["name"],
+                        "version": artifact["version"],
+                        "sha256": artifact["checksum"],
+                        "bytes": len(self.payload),
+                    },
+                ),
+            )
+
+    def test_mismatch_or_short_read_never_commits_a_sink_record(self):
+        for mutation in ("checksum", "truncated"):
+            with self.subTest(mutation=mutation):
+                artifact = self.artifact(
+                    checksum="0" * 64 if mutation == "checksum" else None
+                )
+                with tempfile.TemporaryDirectory() as raw:
+                    root = private_sink_root(raw)
+                    sink = intake.VerifiedArtifactSink(root)
+                    sink.bind([artifact])
+                    with (
+                        mock.patch.object(
+                            urllib.request.AbstractHTTPHandler,
+                            "do_open",
+                            side_effect=lambda _, request, **kwargs: self.response(
+                                request.full_url,
+                                content_length=(
+                                    len(self.payload) + 5
+                                    if mutation == "truncated"
+                                    else None
+                                ),
+                            ),
+                        ),
+                        self.assertRaises(intake.PreflightError),
+                    ):
+                        intake.download_registry_artifact(
+                            artifact=artifact,
+                            opener=intake.build_downloader(),
+                            max_bytes=1024,
+                            sink=sink,
+                        )
+                    self.assertEqual(os.listdir(root), [])
+                    self.assertEqual(sink.count, 0)
+                    self.assertEqual(sink.bytes, 0)
+
+
+class VerifiedArtifactSinkTests(unittest.TestCase):
+    def test_sink_requires_an_empty_private_owned_directory(self):
+        artifact, _ = retention_artifact(0, b"crate bytes\n")
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            os.chmod(root, 0o755)
+            with self.assertRaisesRegex(intake.PreflightError, "not private"):
+                intake.VerifiedArtifactSink(root).bind([artifact])
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            (root / "stale").write_bytes(b"stale")
+            with self.assertRaisesRegex(intake.PreflightError, "not empty"):
+                intake.VerifiedArtifactSink(root).bind([artifact])
+        with tempfile.TemporaryDirectory() as raw:
+            target = private_sink_root(raw, "target")
+            link = Path(raw) / "link"
+            link.symlink_to(target, target_is_directory=True)
+            with self.assertRaises(intake.PreflightError):
+                intake.VerifiedArtifactSink(link).bind([artifact])
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            with mock.patch.object(
+                intake.os, "geteuid", return_value=os.geteuid() + 1
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "unexpected owner"
+                ):
+                    intake.VerifiedArtifactSink(root).bind([artifact])
+
+    def test_sink_writes_only_exact_verified_crate_records(self):
+        payloads = [b"first archive\n", b"second archive with more bytes\n"]
+        pairs = [
+            retention_artifact(index, payload)
+            for index, payload in enumerate(payloads)
+        ]
+        artifacts = [artifact for artifact, _ in pairs]
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind(artifacts)
+            records = [
+                sink.store(artifact, payload)
+                for artifact, payload in pairs
+            ]
+            expected = []
+            for artifact, payload in pairs:
+                path = root / f"{artifact['name']}-{artifact['version']}.crate"
+                self.assertEqual(path.read_bytes(), payload)
+                info = os.lstat(path)
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_uid, os.geteuid())
+                self.assertEqual(info.st_size, len(payload))
+                expected.append(
+                    {
+                        "name": artifact["name"],
+                        "version": artifact["version"],
+                        "sha256": artifact["checksum"],
+                        "bytes": len(payload),
+                    }
+                )
+            self.assertEqual(records, expected)
+            self.assertEqual(sink.records, tuple(expected))
+            self.assertEqual(sink.count, 2)
+            self.assertEqual(
+                sink.bytes, sum(len(payload) for payload in payloads)
+            )
+            self.assertEqual(
+                sorted(path.name for path in root.iterdir()),
+                sorted(
+                    f"{artifact['name']}-{artifact['version']}.crate"
+                    for artifact, _ in pairs
+                ),
+            )
+
+    def test_sink_refuses_unbound_unplanned_mismatched_and_repeated_bytes(self):
+        payload = b"reviewed archive\n"
+        artifact, _ = retention_artifact(0, payload)
+        other, other_payload = retention_artifact(1, b"other archive\n")
+        with tempfile.TemporaryDirectory() as raw:
+            sink = intake.VerifiedArtifactSink(private_sink_root(raw))
+            with self.assertRaisesRegex(intake.PreflightError, "not bound"):
+                sink.store(artifact, payload)
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind([artifact])
+            with self.assertRaisesRegex(
+                intake.PreflightError, "not a byte string"
+            ):
+                sink.store(artifact, "text")
+            with self.assertRaisesRegex(intake.PreflightError, "do not match"):
+                sink.store(artifact, b"wrong bytes\n")
+            self.assertEqual(os.listdir(root), [])
+            with self.assertRaisesRegex(
+                intake.PreflightError, "not in the reviewed"
+            ):
+                sink.store(other, other_payload)
+            sink.store(artifact, payload)
+            with self.assertRaisesRegex(intake.PreflightError, "already stored"):
+                sink.store(artifact, payload)
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.bytes, len(payload))
+
+    def test_sink_bounds_files_and_total_bytes(self):
+        payloads = [b"one\n", b"two\n"]
+        pairs = [
+            retention_artifact(index, payload)
+            for index, payload in enumerate(payloads)
+        ]
+        artifacts = [artifact for artifact, _ in pairs]
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root, max_files=1)
+            with self.assertRaisesRegex(intake.PreflightError, "file bound"):
+                sink.bind(artifacts)
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            with self.assertRaisesRegex(
+                intake.PreflightError, "bound more than once"
+            ):
+                sink.bind([artifacts[0]])
+                sink.bind([artifacts[0]])
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(
+                root, max_total_bytes=len(payloads[0])
+            )
+            sink.bind(artifacts)
+            sink.store(*pairs[0])
+            with self.assertRaisesRegex(
+                intake.PreflightError, "total byte bound"
+            ):
+                sink.store(*pairs[1])
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.bytes, len(payloads[0]))
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind([artifacts[0]])
+            with mock.patch.object(
+                intake, "MAX_ARCHIVE_BYTES", len(payloads[0]) - 1
+            ):
+                with self.assertRaisesRegex(intake.PreflightError, "byte bound"):
+                    sink.store(*pairs[0])
+            self.assertEqual(os.listdir(root), [])
+
+    def test_sink_removes_a_partial_record_when_a_write_fails(self):
+        payload = b"partial archive\n"
+        artifact, _ = retention_artifact(0, payload)
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind([artifact])
+            with mock.patch.object(
+                intake.os, "write", side_effect=OSError(28, "no space")
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "could not write"
+                ):
+                    sink.store(artifact, payload)
+            self.assertEqual(os.listdir(root), [])
+            self.assertEqual(sink.count, 0)
+            self.assertEqual(sink.bytes, 0)
+            with mock.patch.object(intake.os, "write", return_value=0):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "no progress"
+                ):
+                    sink.store(artifact, payload)
+            self.assertEqual(os.listdir(root), [])
+            self.assertEqual(sink.count, 0)
+            self.assertEqual(sink.bytes, 0)
+            with mock.patch.object(
+                intake.os, "fsync", side_effect=OSError(5, "io")
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "could not write"
+                ):
+                    sink.store(artifact, payload)
+            self.assertEqual(os.listdir(root), [])
+            with mock.patch.object(
+                intake.os, "stat", side_effect=OSError(5, "io")
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "could not write"
+                ):
+                    sink.store(artifact, payload)
+            self.assertEqual(os.listdir(root), [])
+            self.assertEqual(sink.count, 0)
+            self.assertEqual(sink.bytes, 0)
+
+    def test_sink_never_overwrites_an_existing_record(self):
+        payload = b"no overwrite\n"
+        artifact, _ = retention_artifact(0, payload)
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            sink.bind([artifact])
+            target = root / f"{artifact['name']}-{artifact['version']}.crate"
+            target.write_bytes(b"other")
+            os.chmod(target, 0o600)
+            with self.assertRaisesRegex(intake.PreflightError, "exclusive"):
+                sink.store(artifact, payload)
+            self.assertEqual(target.read_bytes(), b"other")
+            self.assertEqual(sink.count, 0)
+
 
 class RunIntakeTests(unittest.TestCase):
     def test_run_intake_hashes_in_memory_without_network_or_cleanup(self):
@@ -843,6 +1151,88 @@ class RunIntakeTests(unittest.TestCase):
         self.assertTrue(report["checks"]["checksums_verified"])
         self.assertTrue(report["checks"]["archives_hashed_in_memory"])
         self.assertFalse(report["checks"].get("archives_discarded", False))
+
+    def test_default_run_intake_keeps_the_discard_contract_and_report_shape(self):
+        captured: list[dict] = []
+
+        def fake_download(*, artifact, opener, max_bytes, **kwargs):
+            captured.append(kwargs)
+            return {
+                "name": artifact["name"],
+                "version": artifact["version"],
+                "url": artifact["url"],
+                "sha256": artifact["checksum"],
+                "bytes": 10,
+            }
+
+        report = intake.new_report()
+        with (
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+        ):
+            intake.run_intake(report)
+        self.assertEqual(captured, [{}] * 638)
+        self.assertEqual(
+            set(report["registry"]),
+            {"origin", "count", "bytes", "set_sha256", "retained"},
+        )
+        self.assertFalse(report["registry"]["retained"])
+        self.assertNotIn("verified_bytes_retained_privately", report["checks"])
+        self.assertIn("without persisting any archive", report["reason"])
+
+    def test_run_intake_binds_an_injected_private_sink_and_accounts_for_it(self):
+        class FakeSink:
+            def __init__(self):
+                self.bound = None
+                self.stored = []
+
+            def bind(self, artifacts):
+                self.bound = list(artifacts)
+
+            def store(self, artifact, data):
+                self.stored.append((artifact["name"], len(data)))
+
+            @property
+            def count(self):
+                return len(self.stored)
+
+            @property
+            def bytes(self):
+                return sum(length for _, length in self.stored)
+
+        sink = FakeSink()
+
+        def fake_download(*, artifact, opener, max_bytes, sink):
+            sink.store(artifact, b"0123456789")
+            return {
+                "name": artifact["name"],
+                "version": artifact["version"],
+                "url": artifact["url"],
+                "sha256": artifact["checksum"],
+                "bytes": 10,
+            }
+
+        report = intake.new_report()
+        with (
+            mock.patch.object(intake, "build_downloader", return_value=object()),
+            mock.patch.object(
+                intake, "download_registry_artifact", side_effect=fake_download
+            ),
+        ):
+            intake.run_intake(report, sink=sink)
+        self.assertEqual(len(sink.bound), 638)
+        self.assertEqual(sink.count, 638)
+        self.assertEqual(sink.bytes, 6380)
+        self.assertTrue(report["registry"]["retained"])
+        self.assertEqual(report["registry"]["retained_count"], 638)
+        self.assertEqual(report["registry"]["retained_bytes"], 6380)
+        self.assertTrue(report["checks"]["verified_bytes_retained_privately"])
+        self.assertFalse(
+            any("no archive is persisted" in item for item in report["limits"])
+        )
+        self.assertIn("private same-job artifact sink", report["reason"])
 
     def test_run_intake_fails_closed_on_total_bound_with_current_identity(self):
         planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())
@@ -1192,12 +1582,24 @@ class ScriptBoundaryTests(unittest.TestCase):
             "TEMP_PARENT",
             "open(\"xb\"",
             "archives_discarded",
+            "--retain",
+            "upload-artifact",
+            "GITHUB_OUTPUT",
         ):
             self.assertNotIn(forbidden, self.text)
         for required in (
             "derive_reviewed_ledger",
             "artifact_url",
             "require_approved_artifact_url",
+            "class VerifiedArtifactSink",
+            "def bind(",
+            "def store(",
+            "O_DIRECTORY",
+            "O_EXCL",
+            "O_NOFOLLOW",
+            "0o600",
+            "MAX_RETAINED_FILES",
+            "same-job artifact sink",
             "ProxyHandler({})",
             "NoRedirect",
             "FixedHTTPSHandler",
@@ -1223,6 +1625,18 @@ class ScriptBoundaryTests(unittest.TestCase):
             "report[\"failure\"]",
         ):
             self.assertIn(required, self.text)
+
+    def test_script_has_no_public_retention_request(self):
+        for forbidden in (
+            "--retain",
+            "upload-artifact",
+            "GITHUB_OUTPUT",
+            "RETAIN_DIR",
+            "RETENTION_DIR",
+        ):
+            self.assertNotIn(forbidden, self.text)
+        self.assertIn("sink: VerifiedArtifactSink | None = None", self.text)
+        self.assertIn('download_arguments["sink"] = sink', self.text)
 
     def test_script_loads_42_only_after_pin_check(self):
         self.assertNotIn("import d1_dependency_inputs", self.text)

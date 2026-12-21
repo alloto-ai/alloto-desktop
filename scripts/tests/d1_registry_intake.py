@@ -22,8 +22,13 @@ For every registry package the script:
   TLS 1.2 is the floor, and there is no weaker fallback);
 * hashes capped response chunks directly in memory, checks any declared
   Content-Length so silent short reads fail, bounds each archive and the total
-  bytes, verifies the pinned Cargo.lock SHA-256, and never persists an archive
-  or runs cleanup; nothing is retained for a later build.
+  bytes, and verifies the pinned Cargo.lock SHA-256.  By default no archive is
+  persisted and nothing is retained for a later build.  An internal,
+  caller-supplied ``VerifiedArtifactSink`` may instead receive the exact
+  verified bytes for a later same-job cold step; it is never reachable from the
+  CLI, environment or workflow, writes one exclusive private
+  ``<name>-<version>.crate`` record per reviewed artifact, and never extracts,
+  emits or commits an archive.
 
 The 60-second timeout is a per-socket-operation timeout, not a wall-clock
 deadline; the hosted workflow's 45-minute job timeout bounds total runtime.
@@ -47,6 +52,7 @@ import os
 import platform as platform_module
 import re
 import ssl
+import stat
 import sys
 import types
 import urllib.parse
@@ -93,6 +99,7 @@ USER_AGENT = "alloto-registry-intake/1"
 # timeout bounds the whole trial.
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+MAX_RETAINED_FILES = REVIEWED_COUNTS["registry"]
 REQUEST_TIMEOUT = 60
 MAX_REPORT_BYTES = 256 * 1024
 MAX_FAILURE_MESSAGE = 1024
@@ -359,6 +366,234 @@ def artifacts_digest(artifacts: list[dict]) -> str:
     return sha256_bytes(body.encode("utf-8"))
 
 
+def open_private_sink(root: Path) -> int:
+    """Open an existing private, same-owner directory without following links."""
+    require(
+        hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW"),
+        "platform cannot open a private artifact sink safely",
+    )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(root, flags)
+    except OSError as exc:
+        raise PreflightError(
+            "artifact sink directory is not accessible without following links"
+        ) from exc
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISDIR(info.st_mode), "artifact sink is not a directory")
+        require(
+            info.st_uid == os.geteuid(),
+            "artifact sink directory has an unexpected owner",
+        )
+        require(
+            info.st_mode & 0o077 == 0,
+            "artifact sink directory is not private",
+        )
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+class VerifiedArtifactSink:
+    """Exclusive private sink for bytes that already matched the #42 lock.
+
+    A later same-job cold-compilation caller may construct this over an
+    existing directory that is owned by the current account and inaccessible
+    to group/other.  The sink is never reachable from the CLI, environment or
+    workflow.  It writes only the exact ``<name>-<version>.crate`` records
+    named by a bound reviewed registry plan.  Bytes become visible only after
+    the pinned SHA-256 has been checked, and a failed write removes its partial
+    record.  The sink does not extract, emit or commit an archive.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_files: int | None = None,
+        max_total_bytes: int | None = None,
+    ) -> None:
+        self._root = Path(root)
+        self._max_files = (
+            MAX_RETAINED_FILES if max_files is None else max_files
+        )
+        self._max_total_bytes = (
+            MAX_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
+        )
+        require(
+            isinstance(self._max_files, int) and self._max_files > 0,
+            "artifact sink file bound is invalid",
+        )
+        require(
+            isinstance(self._max_total_bytes, int)
+            and self._max_total_bytes > 0,
+            "artifact sink byte bound is invalid",
+        )
+        self._bound: dict[tuple[str, str], dict] | None = None
+        self._records: dict[tuple[str, str], dict] = {}
+        self._bytes = 0
+
+    @property
+    def count(self) -> int:
+        return len(self._records)
+
+    @property
+    def bytes(self) -> int:
+        return self._bytes
+
+    @property
+    def records(self) -> tuple[dict, ...]:
+        return tuple(dict(self._records[key]) for key in sorted(self._records))
+
+    def bind(self, artifacts: list[dict]) -> None:
+        """Bind once to the exact reviewed registry plan before any write."""
+        require(self._bound is None, "artifact sink was bound more than once")
+        require(
+            isinstance(artifacts, list) and artifacts,
+            "artifact sink plan is empty",
+        )
+        require(
+            len(artifacts) <= self._max_files,
+            "artifact sink plan exceeds its file bound",
+        )
+        planned: dict[tuple[str, str], dict] = {}
+        for artifact in artifacts:
+            checked = validate_artifact(artifact)
+            key = (checked["name"], checked["version"])
+            require(key not in planned, "artifact sink plan repeats an identity")
+            planned[key] = checked
+        descriptor = open_private_sink(self._root)
+        try:
+            require(
+                not os.listdir(descriptor),
+                "artifact sink directory is not empty",
+            )
+        except OSError as exc:
+            raise PreflightError(
+                "artifact sink directory cannot be listed"
+            ) from exc
+        finally:
+            os.close(descriptor)
+        self._bound = planned
+
+    def store(self, artifact: dict, data: bytes | bytearray) -> dict:
+        """Write one exact verified record with an exclusive private create."""
+        require(
+            self._bound is not None,
+            "artifact sink is not bound to the reviewed plan",
+        )
+        require(
+            isinstance(data, (bytes, bytearray)),
+            "artifact sink bytes are not a byte string",
+        )
+        payload = bytes(data)
+        require(
+            0 < len(payload) <= MAX_ARCHIVE_BYTES,
+            "artifact sink record exceeds its byte bound",
+        )
+        checked = validate_artifact(artifact)
+        key = (checked["name"], checked["version"])
+        require(
+            key in self._bound,
+            "artifact is not in the reviewed registry plan",
+        )
+        planned = self._bound[key]
+        require(
+            checked["url"] == planned["url"]
+            and checked["checksum"] == planned["checksum"],
+            "artifact sink plan identity changed",
+        )
+        require(
+            sha256_bytes(payload) == planned["checksum"],
+            "refusing to retain bytes that do not match the #42 checksum",
+        )
+        require(key not in self._records, "artifact was already stored")
+        require(
+            len(self._records) < self._max_files,
+            "artifact sink exceeds its file bound",
+        )
+        total = self._bytes + len(payload)
+        require(
+            total <= self._max_total_bytes,
+            "artifact sink exceeds its total byte bound",
+        )
+        filename = f"{checked['name']}-{checked['version']}.crate"
+        descriptor = open_private_sink(self._root)
+        record_descriptor = -1
+        created = False
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            try:
+                record_descriptor = os.open(
+                    filename, flags, 0o600, dir_fd=descriptor
+                )
+                created = True
+            except OSError as exc:
+                raise PreflightError(
+                    "artifact sink could not create an exclusive record"
+                ) from exc
+            try:
+                view = memoryview(payload)
+                while view:
+                    written = os.write(record_descriptor, view)
+                    require(written > 0, "artifact sink write made no progress")
+                    view = view[written:]
+                os.fsync(record_descriptor)
+            finally:
+                if record_descriptor >= 0:
+                    os.close(record_descriptor)
+                    record_descriptor = -1
+            info = os.stat(filename, dir_fd=descriptor, follow_symlinks=False)
+            require(
+                stat.S_ISREG(info.st_mode),
+                "artifact sink record is not a regular file",
+            )
+            require(
+                info.st_uid == os.geteuid(),
+                "artifact sink record has an unexpected owner",
+            )
+            require(
+                info.st_mode & 0o077 == 0,
+                "artifact sink record is not private",
+            )
+            require(
+                info.st_size == len(payload),
+                "artifact sink record length changed",
+            )
+        except BaseException as exc:
+            if record_descriptor >= 0:
+                try:
+                    os.close(record_descriptor)
+                except OSError:
+                    pass
+                record_descriptor = -1
+            if created:
+                try:
+                    os.remove(filename, dir_fd=descriptor)
+                except OSError:
+                    pass
+            if isinstance(exc, OSError):
+                raise PreflightError(
+                    "artifact sink could not write an exclusive record"
+                ) from exc
+            raise
+        finally:
+            os.close(descriptor)
+        record = {
+            "name": checked["name"],
+            "version": checked["version"],
+            "sha256": planned["checksum"],
+            "bytes": len(payload),
+        }
+        self._records[key] = record
+        self._bytes = total
+        return dict(record)
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None  # Let urllib fail the response, before it opens a new URL.
@@ -474,8 +709,14 @@ def download_registry_artifact(
     artifact: dict,
     opener: urllib.request.OpenerDirector,
     max_bytes: int,
+    sink: VerifiedArtifactSink | None = None,
 ) -> dict:
-    """Download one derived artifact in memory, bound, and verify its SHA-256."""
+    """Download one derived artifact in memory, bound, and verify its SHA-256.
+
+    With no sink the verified bytes are discarded exactly as in the #58
+    workflow.  A caller may pass a bound private sink to receive the exact
+    verified bytes for a later same-job cold step.
+    """
     checked = validate_artifact(artifact)
     url = checked["url"]
     expected = checked["checksum"]
@@ -484,8 +725,13 @@ def download_registry_artifact(
         isinstance(max_bytes, int) and max_bytes > 0,
         "archive byte bound is invalid",
     )
+    require(
+        sink is None or callable(getattr(sink, "store", None)),
+        "artifact sink interface changed",
+    )
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     digest = hashlib.sha256()
+    retained = bytearray() if sink is not None else None
     total = 0
     declared: int | None = None
     try:
@@ -522,6 +768,8 @@ def download_registry_artifact(
                     f"registry archive exceeded its byte bound: {identity}",
                 )
                 digest.update(chunk)
+                if retained is not None:
+                    retained.extend(chunk)
     except http.client.HTTPException as exc:
         raise PreflightError(
             "HTTP framing error downloading registry archive: "
@@ -544,6 +792,8 @@ def download_registry_artifact(
         actual == expected,
         f"registry archive checksum mismatch: {identity}",
     )
+    if sink is not None:
+        sink.store(checked, retained)
     return {
         "name": checked["name"],
         "version": checked["version"],
@@ -666,7 +916,7 @@ def finish(report: dict) -> None:
     write_report(report)
 
 
-def run_intake(report: dict) -> None:
+def run_intake(report: dict, *, sink: VerifiedArtifactSink | None = None) -> None:
     report["stage"] = "reuse"
     report["reuse"] = verify_baseline_pins()
     report["checks"]["reuse_pins"] = True
@@ -685,6 +935,13 @@ def run_intake(report: dict) -> None:
 
     report["stage"] = "plan"
     artifacts = plan_registry_artifacts(ledger)
+    if sink is not None:
+        require(
+            callable(getattr(sink, "bind", None))
+            and callable(getattr(sink, "store", None)),
+            "artifact sink interface changed",
+        )
+        sink.bind(artifacts)
     plan_digest = artifacts_digest(artifacts)
     report["plan"] = {
         "count": len(artifacts),
@@ -702,7 +959,7 @@ def run_intake(report: dict) -> None:
         "count": len(artifacts),
         "verified": verified,
         "bytes": total_bytes,
-        "retained": False,
+        "retained": sink is not None,
     }
     opener = build_downloader()
     for artifact in artifacts:
@@ -713,11 +970,14 @@ def run_intake(report: dict) -> None:
         }
         remaining = MAX_TOTAL_BYTES - total_bytes
         require(remaining > 0, "registry intake exceeded its total byte bound")
-        info = download_registry_artifact(
-            artifact=artifact,
-            opener=opener,
-            max_bytes=min(MAX_ARCHIVE_BYTES, remaining),
-        )
+        download_arguments = {
+            "artifact": artifact,
+            "opener": opener,
+            "max_bytes": min(MAX_ARCHIVE_BYTES, remaining),
+        }
+        if sink is not None:
+            download_arguments["sink"] = sink
+        info = download_registry_artifact(**download_arguments)
         total_bytes += info["bytes"]
         verified += 1
         report["registry"]["verified"] = verified
@@ -730,28 +990,61 @@ def run_intake(report: dict) -> None:
         total_bytes <= MAX_TOTAL_BYTES,
         "registry intake exceeded its total byte bound",
     )
-    report["registry"] = {
+    registry_report = {
         "origin": REGISTRY_DOWNLOAD_ORIGIN,
         "count": verified,
         "bytes": total_bytes,
         "set_sha256": plan_digest,
-        "retained": False,
+        "retained": sink is not None,
     }
+    if sink is not None:
+        require(
+            getattr(sink, "count", None) == verified,
+            "artifact sink record count does not match verified archives",
+        )
+        require(
+            getattr(sink, "bytes", None) == total_bytes,
+            "artifact sink byte total does not match verified archives",
+        )
+        registry_report["retained_count"] = verified
+        registry_report["retained_bytes"] = total_bytes
+    report["registry"] = registry_report
     report["checks"]["approved_https_origin"] = True
     report["checks"]["redirects_refused"] = True
     report["checks"]["fixed_tls_context"] = True
     report["checks"]["checksums_verified"] = True
     report["checks"]["download_bounds"] = True
     report["checks"]["archives_hashed_in_memory"] = True
+    if sink is not None:
+        report["checks"]["verified_bytes_retained_privately"] = True
+        report["limits"] = [
+            limit
+            for limit in report["limits"]
+            if "no archive is persisted" not in limit
+        ] + [
+            "verified archives were handed only to a caller-supplied private "
+            "same-job artifact sink; the default workflow retains none, and "
+            "nothing is extracted, emitted or committed"
+        ]
     report["stage"] = "complete"
     report["status"] = "passed"
-    report["reason"] = (
-        "all 638 crates.io registry archives named by the reviewed #42 ledger "
-        "were fetched from the fixed HTTPS origin without redirects, proxy, "
-        "ambient credentials or candidate input, matched their pinned Cargo.lock "
-        "SHA-256 inside the byte bounds, and were hashed in memory without "
-        "persisting any archive"
-    )
+    if sink is None:
+        report["reason"] = (
+            "all 638 crates.io registry archives named by the reviewed #42 ledger "
+            "were fetched from the fixed HTTPS origin without redirects, proxy, "
+            "ambient credentials or candidate input, matched their pinned Cargo.lock "
+            "SHA-256 inside the byte bounds, and were hashed in memory without "
+            "persisting any archive"
+        )
+    else:
+        report["reason"] = (
+            "all 638 crates.io registry archives named by the reviewed #42 ledger "
+            "were fetched from the fixed HTTPS origin without redirects, proxy, "
+            "ambient credentials or candidate input, matched their pinned Cargo.lock "
+            "SHA-256 inside the byte bounds, and were handed to the caller-supplied "
+            "private same-job artifact sink as exclusive private records without "
+            "extracting, emitting or committing any archive"
+        )
 
 
 def main(
