@@ -394,7 +394,8 @@ jobs:
                   return [unproven(label, "the seeded file digest was not identical "
                                           "across every phase")]
               rows = [f"- {label}: status={retention.get('status')!r} "
-                      f"seed={retention.get('seed_sha256')}"]
+                      f"seed={retention.get('seed_sha256')} "
+                      "file_sha_unchanged=true"]
               for key in expected:
                   record = windows[key]
                   status = record.get("status")
