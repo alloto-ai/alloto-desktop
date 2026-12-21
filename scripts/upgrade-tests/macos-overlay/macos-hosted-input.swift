@@ -1,36 +1,91 @@
 // Hosted Settings only. Never post a session-wide event or focus click.
+// A refusal exits 3 with the exact non-sensitive reason code at the predicate
+// that failed; an unsafe verdict is revalidated at most once, with no event
+// posted, before the helper stops.
 import AppKit
 import CoreGraphics
 import Foundation
 
-func postIfUnobstructed(pid: pid_t, windowID: CGWindowID, bounds: CGRect, point: CGPoint,
-                        windows: [[String: Any]]?, foreground: Bool, post: () -> Void) -> Bool {
-    guard foreground, bounds.contains(point), let windows else { return false }
-    var foundTarget = false
-    for window in windows {
+/// The exact predicate that refused a post. The codes are stable and carry no
+/// window names, titles, or data from other processes, so a hosted failure can
+/// still name the unproven check without leaking the runner's screen state.
+enum UnsafeReason: String, Equatable {
+    case foregroundUnproven = "foreground_unproven"
+    case pointOutsideCapturedBounds = "point_outside_captured_bounds"
+    case windowListUnavailable = "window_list_unavailable"
+    case windowMetadataUnreadable = "window_metadata_unreadable"
+    case targetWindowAbsent = "target_window_absent"
+    case sameProcessOtherLayerZeroWindow = "same_pid_other_layer0_window"
+    case sameProcessExtraLayerZeroWindow = "same_pid_extra_layer0_window"
+    case targetBoundsChanged = "target_bounds_changed"
+    case foreignWindowAtPoint = "foreign_window_at_point"
+}
+
+func windowRect(_ window: [String: Any]) -> CGRect? {
+    guard let raw = window[kCGWindowBounds as String] as? NSDictionary,
+          let rect = CGRect(dictionaryRepresentation: raw as CFDictionary),
+          [rect.minX, rect.minY, rect.width, rect.height].allSatisfy({ $0.isFinite })
+    else { return nil }
+    return rect
+}
+
+func obstructionReason(pid: pid_t, windowID: CGWindowID, bounds: CGRect, point: CGPoint,
+                       windows: [[String: Any]]?, foreground: Bool) -> UnsafeReason? {
+    guard foreground else { return .foregroundUnproven }
+    guard bounds.contains(point) else { return .pointOutsideCapturedBounds }
+    guard let windows else { return .windowListUnavailable }
+    var targetIndex: Int?
+    for (index, window) in windows.enumerated() {
         guard let owner = window[kCGWindowOwnerPID as String] as? pid_t,
               let layer = window[kCGWindowLayer as String] as? Int,
               let number = window[kCGWindowNumber as String] as? CGWindowID
-        else { return false }
-        let isTarget = owner == pid && layer == 0 && number == windowID
-        if owner == pid && layer == 0 && (!isTarget || foundTarget) { return false }
-        if !foundTarget {
-            guard let raw = window[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: raw as CFDictionary),
-                  [rect.minX, rect.minY, rect.width, rect.height].allSatisfy({ $0.isFinite })
-            else { return false }
-            // The window list is front to back. Even transparent overlays can take input.
-            if isTarget {
-                guard rect == bounds else { return false }
-                foundTarget = true
-            } else if rect.contains(point) {
-                return false
-            }
+        else { return .windowMetadataUnreadable }
+        guard owner == pid, layer == 0 else { continue }
+        if number == windowID {
+            guard targetIndex == nil else { return .sameProcessExtraLayerZeroWindow }
+            targetIndex = index
+        } else if targetIndex == nil {
+            return .sameProcessOtherLayerZeroWindow
+        } else {
+            return .sameProcessExtraLayerZeroWindow
         }
     }
-    guard foundTarget else { return false }
+    guard let targetIndex else { return .targetWindowAbsent }
+    guard let rect = windowRect(windows[targetIndex]) else { return .windowMetadataUnreadable }
+    guard rect == bounds else { return .targetBoundsChanged }
+    for window in windows[..<targetIndex] {
+        // The window list is front to back. Even transparent overlays can take input.
+        guard let rect = windowRect(window) else { return .windowMetadataUnreadable }
+        if rect.contains(point) { return .foreignWindowAtPoint }
+    }
+    return nil
+}
+
+func postIfUnobstructed(pid: pid_t, windowID: CGWindowID, bounds: CGRect, point: CGPoint,
+                        windows: [[String: Any]]?, foreground: Bool, post: () -> Void) -> Bool {
+    guard obstructionReason(pid: pid, windowID: windowID, bounds: bounds, point: point,
+                            windows: windows, foreground: foreground) == nil
+    else { return false }
     post()
     return true
+}
+
+/// Post only after a complete proof, with at most one bounded, event-free
+/// revalidation while the same installed PID/window may still be settling.
+/// Every attempt re-reads the live window list and foreground state, so the
+/// retry either proves the same exact thing or reports the second reason.
+func postOnceProven(_ reason: () -> UnsafeReason?, pause: () -> Void,
+                    post: () -> Void) -> (first: UnsafeReason, second: UnsafeReason)? {
+    guard let first = reason() else {
+        post()
+        return nil
+    }
+    pause()
+    guard let second = reason() else {
+        post()
+        return nil
+    }
+    return (first, second)
 }
 
 func stop(_ message: String) -> Never {
@@ -60,13 +115,23 @@ func runHostedInput() {
         event.location = point
         event.setIntegerValueField(.mouseEventWindowUnderMousePointer, value: Int64(windowID))
         event.setIntegerValueField(.mouseEventWindowUnderMousePointerThatCanHandleThisEvent, value: Int64(windowID))
-        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
-        let foreground = NSRunningApplication(processIdentifier: pid)?.isActive == true
-            && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        func currentReason() -> UnsafeReason? {
+            let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
+            let foreground = NSRunningApplication(processIdentifier: pid)?.isActive == true
+                && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+            return obstructionReason(pid: pid, windowID: windowID, bounds: bounds, point: point,
+                                     windows: windows, foreground: foreground)
+        }
         // ponytail: WindowServer offers no atomic check-and-post here; keep them in-process and PID-scoped.
-        guard postIfUnobstructed(pid: pid, windowID: windowID, bounds: bounds, point: point,
-                                 windows: windows, foreground: foreground, post: { event.postToPid(pid) })
-        else { stop("pid \(pid) window \(windowID) not proven foreground and unobstructed at \(point)") }
+        let refused = postOnceProven(currentReason, pause: { usleep(300_000) },
+                                     post: { event.postToPid(pid) })
+        if let refused {
+            let detail = refused.first == refused.second
+                ? "reason=\(refused.second.rawValue)"
+                : "reason=\(refused.second.rawValue) first=\(refused.first.rawValue)"
+            stop("pid \(pid) window \(windowID) not proven foreground and unobstructed at \(point); "
+                 + detail)
+        }
     }
 
     func mouse(_ type: CGEventType) {
