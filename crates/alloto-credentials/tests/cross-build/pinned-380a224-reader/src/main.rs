@@ -12,12 +12,6 @@
 //! With `ALLOTO_EXPECT_DENIED=1` an `AccessDenied` or `InteractionRequired`
 //! result prints `DENIED` and exits 0. A successful read prints
 //! `UNEXPECTEDLY_ALLOWED` and exits 12, which fails the cross-build test.
-//!
-//! The cross-build check keeps prompts disabled. The explicit-reauthorization
-//! trial sets `ALLOTO_ALLOW_INTERACTION=1` so this different build asks the
-//! system to show its real authorization prompt. That option changes only the
-//! process-wide interaction policy; the read path and pinned identity are
-//! unchanged.
 
 use std::env;
 use std::io::Read;
@@ -177,22 +171,11 @@ fn run() -> ExitCode {
         return ExitCode::from(2);
     }
     let expect_denied = env::var("ALLOTO_EXPECT_DENIED").as_deref() == Ok("1");
-    let allow_interaction = env::var("ALLOTO_ALLOW_INTERACTION").as_deref() == Ok("1");
-    if allow_interaction && expect_denied {
-        eprintln!("ALLOTO_ALLOW_INTERACTION and ALLOTO_EXPECT_DENIED are mutually exclusive");
-        return ExitCode::from(2);
-    }
-    // The interaction lock is process-wide and must outlive the read. Keeping
-    // it in this binding restores the previous policy before process exit.
-    let _interaction = if allow_interaction {
-        None
-    } else {
-        match SecKeychain::disable_user_interaction() {
-            Ok(lock) => Some(lock),
-            Err(error) => {
-                eprintln!("could not disable keychain prompts: {error}");
-                return ExitCode::FAILURE;
-            }
+    let _interaction = match SecKeychain::disable_user_interaction() {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("could not disable keychain prompts: {error}");
+            return ExitCode::FAILURE;
         }
     };
     let reader = match PinnedReader::new() {
