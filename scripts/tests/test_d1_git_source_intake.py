@@ -12,6 +12,7 @@ synthetic paths only.
 from __future__ import annotations
 
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -1279,8 +1280,9 @@ class SealedStoreTests(unittest.TestCase):
         type(self).counter += 1
         return prepare_scratch(self.base, f"sealed-{self.counter}")
 
-    def verify(self, scratch: Path):
-        return intake.verify_fixed_git_source(
+    def verify(self, scratch: Path, *, capture: bool = True, report=None):
+        report = intake.new_report() if report is None else report
+        result = intake.verify_fixed_git_source(
             scratch,
             url=self.fixture["url"],
             rev=self.fixture["commit"],
@@ -1288,18 +1290,43 @@ class SealedStoreTests(unittest.TestCase):
             approved_urls=frozenset((self.fixture["url"],)),
             approved_revs=frozenset((self.fixture["commit"],)),
             allowed_protocol="file",
-            report=intake.new_report(),
+            report=report,
+            _capture_store=capture,
+        )
+        return result, report
+
+    def capture(self, scratch: Path):
+        return intake._capture_verified_store(
+            scratch,
+            scratch / intake.REPOSITORY_NAME,
+            origin=self.fixture["url"],
+            revision=self.fixture["commit"],
         )
 
-    def test_sealed_store_snapshot_is_immutable_and_valid_while_scratch_lives(self):
+    def test_default_verify_does_not_capture_or_hash_and_returns_plain_report(self):
         scratch = self.new_scratch()
-        result = self.verify(scratch)
-        self.assertTrue(intake._is_verified_git_result(result))
-        sealed = intake._require_live_store(result.store, scratch=scratch)
+        with mock.patch.object(
+            intake,
+            "_capture_verified_store",
+            side_effect=AssertionError("default path captured the store"),
+        ):
+            result, report = self.verify(scratch, capture=False)
+        self.assertIs(type(result), dict)
+        self.assertIs(result, report["git"])
+        self.assertEqual(result["commit"], self.fixture["commit"])
+        self.assertNotIn("store_sha256", result)
+        self.assertNotIn("store_entries", result)
+
+    def test_capture_is_opt_in_and_returns_only_the_immutable_proof(self):
+        scratch = self.new_scratch()
+        proof, report = self.verify(scratch)
+        self.assertIs(type(proof), intake._VerifiedGitStoreProof)
+        self.assertIs(type(proof.snapshot), intake._VerifiedStoreSnapshot)
+        sealed = intake._require_live_store(proof, scratch=scratch)
         snapshot = sealed.snapshot
         self.assertEqual(snapshot.origin, self.fixture["url"])
         self.assertEqual(snapshot.revision, self.fixture["commit"])
-        self.assertEqual(sealed.tree, result["tree"])
+        self.assertEqual(sealed.tree, report["git"]["tree"])
         self.assertEqual(
             snapshot.store_bytes, sum(entry.size for entry in snapshot.entries)
         )
@@ -1311,57 +1338,166 @@ class SealedStoreTests(unittest.TestCase):
             tuple(sorted(snapshot.entries, key=lambda entry: entry.path)),
         )
         self.assertRegex(snapshot.store_sha256, r"^[0-9a-f]{64}$")
+        self.assertNotIn("store_sha256", report["git"])
+        self.assertNotIn("proof", report)
         with (
             mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]),
             mock.patch.object(intake, "GIT_SOURCE_REV", self.fixture["commit"]),
         ):
-            summary = intake.require_verified_git_store(result, scratch=scratch)
+            summary = intake.require_verified_git_store(proof, scratch=scratch)
         self.assertEqual(summary["origin"], self.fixture["url"])
         self.assertEqual(summary["revision"], self.fixture["commit"])
-        self.assertEqual(summary["tree"], result["tree"])
+        self.assertEqual(summary["tree"], report["git"]["tree"])
         self.assertEqual(summary["store_sha256"], snapshot.store_sha256)
+        # Neither the mutable report nor a bare record is authority.
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            intake.require_verified_git_store(report["git"], scratch=scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            intake.require_verified_git_store(snapshot, scratch=scratch)
+
+    def test_copied_or_reconstructed_proof_is_rejected(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "cannot be copied"):
+            copy.copy(proof)
+        with self.assertRaisesRegex(intake.PreflightError, "cannot be copied"):
+            copy.deepcopy(proof)
+        # ``replace`` drops the private seal, so it is not verifier-issued.
+        replaced = dataclasses.replace(proof)
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            intake.require_verified_git_store(replaced, scratch=scratch)
+        forged = intake._VerifiedGitStoreProof(
+            tree=proof.tree, snapshot=proof.snapshot
+        )
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            intake.require_verified_git_store(forged, scratch=scratch)
 
     def test_verified_store_rejects_origin_and_revision_mismatch(self):
         scratch = self.new_scratch()
-        result = self.verify(scratch)
-        # The mutable verdict mapping is not authoritative: rewriting it to
-        # the reviewed origin/rev cannot make the fixture store pass.
-        result["url"] = intake.GIT_SOURCE_URL
-        result["commit"] = intake.GIT_SOURCE_REV
+        proof, _report = self.verify(scratch)
         with self.assertRaisesRegex(intake.PreflightError, "reviewed Git origin"):
-            intake.require_verified_git_store(result, scratch=scratch)
+            intake.require_verified_git_store(proof, scratch=scratch)
         with mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]):
             with self.assertRaisesRegex(intake.PreflightError, "reviewed Git revision"):
-                intake.require_verified_git_store(result, scratch=scratch)
-        # A caller-built mapping is not a same-job sealed verdict.
-        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
-            intake.require_verified_git_store(dict(result), scratch=scratch)
+                intake.require_verified_git_store(proof, scratch=scratch)
 
     def test_unrelated_store_with_same_commit_is_rejected(self):
         first = self.new_scratch()
         second = self.new_scratch()
-        first_result = self.verify(first)
-        second_result = self.verify(second)
-        self.assertEqual(first_result["commit"], second_result["commit"])
+        first_proof, first_report = self.verify(first)
+        second_proof, second_report = self.verify(second)
+        self.assertEqual(first_report["git"]["commit"], second_report["git"]["commit"])
         with self.assertRaisesRegex(
             intake.PreflightError, "original sealed scratch"
         ):
-            intake._require_live_store(first_result.store, scratch=second)
+            intake._require_live_store(first_proof, scratch=second)
 
     def test_sealed_store_snapshot_mutation_is_rejected(self):
         scratch = self.new_scratch()
-        result = self.verify(scratch)
-        intake._require_live_store(result.store, scratch=scratch)
-        (scratch / "repo.git" / "shallow").write_bytes(b"0" * 40 + b"\n")
+        proof, _report = self.verify(scratch)
+        intake._require_live_store(proof, scratch=scratch)
+        (scratch / intake.REPOSITORY_NAME / "shallow").write_bytes(b"0" * 40 + b"\n")
         with self.assertRaisesRegex(intake.PreflightError, "bytes changed"):
-            intake._require_live_store(result.store, scratch=scratch)
+            intake._require_live_store(proof, scratch=scratch)
 
     def test_sealed_store_is_rejected_after_scratch_removal(self):
         scratch = self.new_scratch()
-        result = self.verify(scratch)
+        proof, _report = self.verify(scratch)
         shutil.rmtree(scratch)
         with self.assertRaisesRegex(intake.PreflightError, "no longer available"):
-            intake._require_live_store(result.store, scratch=scratch)
+            intake._require_live_store(proof, scratch=scratch)
+
+    def test_capture_checks_aggregate_budget_before_any_read(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        with (
+            mock.patch.object(intake, "MAX_FETCHED_BYTES", 1),
+            mock.patch.object(
+                intake,
+                "_hash_store",
+                side_effect=AssertionError("hashed past the aggregate bound"),
+            ),
+            mock.patch.object(
+                intake.os,
+                "read",
+                side_effect=AssertionError("read past the aggregate bound"),
+            ),
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "byte bound"):
+                self.capture(scratch)
+
+    def test_hash_entry_never_opens_or_reads_past_its_budget(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        repo = scratch / intake.REPOSITORY_NAME
+        descriptor, _identity = intake._open_checked_dir(repo, private=False)
+        try:
+            files, _directories = intake._scan_store(descriptor)
+        finally:
+            os.close(descriptor)
+        path, record = max(files.items(), key=lambda item: item[1].size)
+        parent = os.open(
+            str((repo / path).parent),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        try:
+            with (
+                mock.patch.object(
+                    intake.os,
+                    "open",
+                    side_effect=AssertionError("opened past the budget"),
+                ),
+                mock.patch.object(
+                    intake.os,
+                    "read",
+                    side_effect=AssertionError("read past the budget"),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "aggregate byte budget"
+                ):
+                    intake._hash_store_entry(
+                        parent,
+                        os.path.basename(path),
+                        record,
+                        remaining=record.size - 1,
+                    )
+        finally:
+            os.close(parent)
+
+    def test_capture_rejects_symlinked_store_directory(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        outside = Path(tempfile.mkdtemp(dir=str(self.base)))
+        objects = scratch / intake.REPOSITORY_NAME / "objects"
+        shutil.rmtree(objects)
+        os.symlink(outside, objects)
+        with self.assertRaisesRegex(intake.PreflightError, "symbolic link"):
+            self.capture(scratch)
+
+    def test_capture_rejects_hard_linked_store_entry(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        repo = scratch / intake.REPOSITORY_NAME
+        target = repo / "HEAD"
+        decoy = repo / "config"
+        os.unlink(decoy)
+        os.link(target, decoy)
+        with self.assertRaisesRegex(intake.PreflightError, "hard link"):
+            self.capture(scratch)
+
+    def test_capture_rejects_a_store_outside_the_fixed_repository(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        with self.assertRaisesRegex(
+            intake.PreflightError, "fixed scratch repository"
+        ):
+            intake._capture_verified_store(
+                scratch,
+                scratch / "other.git",
+                origin=self.fixture["url"],
+                revision=self.fixture["commit"],
+            )
 
 
 @unittest.skipUnless(os.name == "posix", "requires a POSIX child shell")
@@ -1514,6 +1650,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             calls.append(
                 {
@@ -1524,6 +1661,7 @@ class RunIntakeTests(unittest.TestCase):
                     "approved_urls": approved_urls,
                     "approved_revs": approved_revs,
                     "allowed_protocol": allowed_protocol,
+                    "_capture_store": _capture_store,
                     "names": sorted(path.name for path in scratch.iterdir()),
                 }
             )
@@ -1559,6 +1697,7 @@ class RunIntakeTests(unittest.TestCase):
         self.assertEqual(call["approved_urls"], intake.APPROVED_GIT_SOURCE_URLS)
         self.assertEqual(call["approved_revs"], intake.APPROVED_GIT_SOURCE_REVS)
         self.assertEqual(call["allowed_protocol"], "https")
+        self.assertFalse(call["_capture_store"])
         self.assertEqual(call["names"], ["home", "hooks", "template", "tmp"])
         self.assertEqual(len(call["packages"]), 18)
         self.assertEqual(report["status"], "passed")
@@ -1601,6 +1740,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,
@@ -1640,6 +1780,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,
@@ -1829,6 +1970,7 @@ class RefusalTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,

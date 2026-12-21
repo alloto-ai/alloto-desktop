@@ -37,14 +37,18 @@ For the exact reviewed public origin and commit the script:
   ``[workspace.package]`` version inheritance, and requires every one of the 18
   ledger identities to match exactly one workspace manifest in the pinned
   commit tree;
-* seals one internal same-job store result at that verified store boundary:
-  the exact origin/revision, the canonical private scratch and repository
-  identity, and an immutable, bounded path/size/SHA-256 snapshot of only the
-  admissible store entries.  ``require_verified_git_store`` re-checks that
-  snapshot against the still-live trusted scratch and rejects any other origin,
-  revision, path, identity or byte mutation; the seal is never added to the
-  JSON report, no path or source is accepted from a caller, and a mutable
-  report is never treated as authority;
+* optionally seals one internal same-job store result at that verified store
+  boundary when the internal capture is requested: the exact origin/revision,
+  the canonical private scratch and repository identity, and an immutable,
+  bounded path/size/SHA-256 snapshot of only the admissible store entries,
+  anchored to checked owned directory descriptors.  Verification inventories
+  identities and sizes first, enforces one aggregate budget before and during
+  reads, and binds the same store identity and bytes across tree and manifest
+  verification.  ``require_verified_git_store`` accepts only the immutable
+  verifier-issued proof, re-checks it against the still-live trusted scratch
+  and rejects any other origin, revision, path, identity or byte mutation; the
+  default #60 path does no extra capture or hashing, and no path or source is
+  accepted from a caller and a mutable result or report is never authority;
 * removes the private scratch repository afterwards; nothing is retained for a
   build or cache.
 
@@ -57,7 +61,6 @@ project code, executes a shell, invokes Cargo or uses user configuration.
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import hashlib
 import json
@@ -196,11 +199,12 @@ class ManifestRejected(PreflightError):
     """A candidate manifest is not the reviewed bounded subset."""
 
 
-# Separate private sentinels for the dict-shaped #60 verdict and the immutable
-# store snapshot.  Neither value is ever serialised into the JSON report, and
-# a caller-built mapping or dataclass cannot reuse either seal.
-_GIT_RESULT_SEAL = object()
-_STORE_SEAL = object()
+# One private sentinel for the immutable store proof.  The value is never
+# serialised into the JSON report and is only reachable through this module, so
+# a caller-built mapping, dataclass, copy or pickled record cannot reuse the
+# seal.  The proof is the only accepted authority; the mutable #60 result and
+# JSON report are never consulted for store identity.
+_PROOF_SEAL = object()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -210,6 +214,16 @@ class _StoreEntry:
     path: str
     size: int
     sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _StoreInventoryEntry:
+    """Pre-hash identity and size recorded for one admissible store file."""
+
+    path: str
+    size: int
+    dev: int
+    ino: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -227,35 +241,47 @@ class _VerifiedStoreSnapshot:
 
 
 @dataclasses.dataclass(frozen=True)
-class _SealedGitStore:
-    """Sealed snapshot plus the verified commit tree it was read for."""
+class _VerifiedGitStoreProof:
+    """Immutable verifier-issued proof of one verified store and its tree.
+
+    This is the exact object returned by ``verify_fixed_git_source`` when the
+    internal capture is requested and it is the only object
+    ``require_verified_git_store`` accepts.  It is frozen, carries an
+    ``init=False`` private seal that ``dataclasses.replace`` cannot restore,
+    and refuses copying, pickling and reconstruction, so a mutable result
+    mapping, copied record or plain token is never authority.
+    """
 
     tree: str
     snapshot: _VerifiedStoreSnapshot
-    _seal: object = dataclasses.field(repr=False, compare=False)
-
-
-class _GitSourceVerification(dict):
-    """A sealed same-job #60 verification verdict and its store snapshot."""
-
-    __slots__ = ("_seal", "store")
-
-
-def _is_verified_git_result(result: object) -> bool:
-    """True only for the value returned by ``verify_fixed_git_source``."""
-    return (
-        isinstance(result, _GitSourceVerification)
-        and getattr(result, "_seal", None) is _GIT_RESULT_SEAL
+    _seal: object = dataclasses.field(
+        init=False, repr=False, compare=False, default=None
     )
 
+    def __copy__(self):
+        raise PreflightError("the Git store proof cannot be copied")
 
-def _sealed_git_result(
-    values: dict, *, store: _SealedGitStore
-) -> _GitSourceVerification:
-    result = _GitSourceVerification(copy.deepcopy(values))
-    result._seal = _GIT_RESULT_SEAL
-    result.store = store
-    return result
+    def __deepcopy__(self, memo):
+        raise PreflightError("the Git store proof cannot be copied")
+
+    def __reduce_ex__(self, protocol):
+        raise PreflightError("the Git store proof cannot be serialized")
+
+
+def _seal_git_store(
+    snapshot: _VerifiedStoreSnapshot, *, tree: str
+) -> _VerifiedGitStoreProof:
+    require(
+        type(snapshot) is _VerifiedStoreSnapshot,
+        "Git store snapshot is not a verified snapshot",
+    )
+    require(
+        isinstance(tree, str) and _HEX40.fullmatch(tree) is not None,
+        "sealed store tree is not a full object ID",
+    )
+    proof = _VerifiedGitStoreProof(tree=tree, snapshot=snapshot)
+    object.__setattr__(proof, "_seal", _PROOF_SEAL)
+    return proof
 
 
 def require(condition: bool, message: str) -> None:
@@ -513,22 +539,8 @@ def verify_private_dir(path: Path) -> dict:
     }
 
 
-def _identity_tuple(identity: dict) -> tuple:
-    return (
-        identity["mode"],
-        identity["uid"],
-        identity["gid"],
-        identity["dev"],
-        identity["ino"],
-    )
-
-
-def _repository_identity(repo: Path) -> tuple:
-    """Require the fixed repository directory and return its canonical identity."""
-    info = os.lstat(repo)
-    require(stat.S_ISDIR(info.st_mode), f"not a directory: {repo.name}")
-    require(not stat.S_ISLNK(info.st_mode), f"linked directory: {repo.name}")
-    require(info.st_uid == os.geteuid(), f"unexpected owner: {repo.name}")
+def _stat_identity(info) -> tuple:
+    """Return the canonical (mode, uid, gid, dev, ino) identity of a stat."""
     return (
         stat.S_IMODE(info.st_mode),
         info.st_uid,
@@ -538,11 +550,85 @@ def _repository_identity(repo: Path) -> tuple:
     )
 
 
-def _hash_store_file(path: Path, *, expected_size: int) -> str:
-    """Hash one admissible regular store file, rejecting links and hard links."""
+def _open_checked_dir(path: Path, *, private: bool) -> tuple[int, tuple]:
+    """Open an owned directory by descriptor, never following a link.
+
+    The returned descriptor is the anchor for every nested read; callers must
+    keep it open for the lifetime of the check and close it in ``finally``.
+    """
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    descriptor = os.open(str(path), flags)
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISDIR(info.st_mode), f"not a directory: {path.name}")
+        require(info.st_uid == os.geteuid(), f"unexpected owner: {path.name}")
+        if private:
+            require(
+                info.st_mode & 0o077 == 0,
+                f"directory is not private: {path.name}",
+            )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor, _stat_identity(info)
+
+
+def _open_child_dir(
+    parent_fd: int, name: str, *, expected: tuple | None
+) -> int:
+    """Open one nested directory relative to a checked parent descriptor."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        descriptor = os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        raise PreflightError("store directory could not be opened") from exc
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISDIR(info.st_mode), "store entry is not a directory")
+        require(info.st_uid == os.geteuid(), "store directory has a foreign owner")
+        if expected is not None:
+            require(
+                (info.st_dev, info.st_ino) == expected,
+                "store directory changed identity",
+            )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _hash_store_entry(
+    parent_fd: int,
+    name: str,
+    record: _StoreInventoryEntry,
+    *,
+    remaining: int,
+) -> str:
+    """Hash one file relative to its checked parent, bounded by one budget.
+
+    The identity and size recorded before hashing must match exactly, the file
+    is opened ``nofollow``, and at most ``record.size`` (<= ``remaining``)
+    bytes are ever read.
+    """
+    require(
+        isinstance(record, _StoreInventoryEntry),
+        "store entry identity is missing",
+    )
+    require(
+        0 <= record.size <= remaining,
+        "store entry exceeded its aggregate byte budget",
+    )
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        descriptor = os.open(str(path), flags)
+        descriptor = os.open(name, flags, dir_fd=parent_fd)
     except OSError as exc:
         raise PreflightError("store entry could not be opened") from exc
     try:
@@ -550,23 +636,35 @@ def _hash_store_file(path: Path, *, expected_size: int) -> str:
         require(stat.S_ISREG(info.st_mode), "store entry is not a regular file")
         require(info.st_nlink == 1, "store entry is a hard link")
         require(info.st_uid == os.geteuid(), "store entry has a foreign owner")
-        require(info.st_size == expected_size, "store entry changed size")
+        require(
+            (info.st_dev, info.st_ino) == (record.dev, record.ino),
+            "store entry changed identity",
+        )
+        require(info.st_size == record.size, "store entry changed size")
         digest = hashlib.sha256()
         total = 0
-        while True:
+        while total < record.size:
             try:
-                chunk = os.read(descriptor, READ_CHUNK_BYTES)
+                chunk = os.read(
+                    descriptor, min(READ_CHUNK_BYTES, record.size - total)
+                )
             except InterruptedError:
                 continue
             if not chunk:
-                break
+                raise PreflightError("store entry changed while reading")
             total += len(chunk)
             require(
-                total <= MAX_FETCHED_BYTES,
-                "store entry exceeded its byte bound",
+                total <= record.size and total <= remaining,
+                "store entry exceeded its aggregate byte budget",
             )
             digest.update(chunk)
-        require(total == expected_size, "store entry changed while reading")
+        after = os.fstat(descriptor)
+        require(
+            (after.st_dev, after.st_ino) == (record.dev, record.ino)
+            and after.st_size == record.size
+            and after.st_nlink == 1,
+            "store entry changed while reading",
+        )
     finally:
         os.close(descriptor)
     return digest.hexdigest()
@@ -877,51 +975,85 @@ def fetch_pinned_commit(
     return {"url": url, "commit": rev, "depth": 1}
 
 
-def inventory_repository(repo: Path) -> dict:
-    """List every scratch repository file, rejecting unexpected shapes."""
-    files: dict[str, int] = {}
+def _allowed_store_directory(relative: str) -> bool:
+    return (
+        relative in _ALLOWED_REPOSITORY_DIRECTORIES
+        or _LOOSE_DIRECTORY.fullmatch(relative) is not None
+    )
 
-    def visit(relative: str, path: Path) -> None:
-        with os.scandir(path) as entries:
-            for entry in entries:
-                rel = f"{relative}/{entry.name}" if relative else entry.name
-                info = entry.stat(follow_symlinks=False)
+
+def _allowed_store_file(relative: str) -> bool:
+    return (
+        relative in _ALLOWED_REPOSITORY_FILES
+        or _PACK_FILE.fullmatch(relative) is not None
+        or _LOOSE_OBJECT.fullmatch(relative) is not None
+    )
+
+
+def _scan_store(repo_fd: int) -> tuple[dict, dict]:
+    """Walk a checked repository descriptor and record file identities/sizes.
+
+    Every nested directory is reopened relative to its checked parent with
+    ``O_NOFOLLOW`` and must keep the identity recorded before it is entered.
+    Symbolic links, special files and unknown names fail closed.  The returned
+    inventory is the pre-hash identity/size authority for one store snapshot.
+    """
+    root = os.fstat(repo_fd)
+    files: dict[str, _StoreInventoryEntry] = {}
+    directories: dict[str, tuple] = {"": (root.st_dev, root.st_ino)}
+
+    def visit(relative: str, descriptor: int) -> None:
+        for name in sorted(os.listdir(descriptor)):
+            rel = f"{relative}/{name}" if relative else name
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            require(
+                not stat.S_ISLNK(info.st_mode),
+                "scratch repository contains a symbolic link",
+            )
+            if stat.S_ISDIR(info.st_mode):
                 require(
-                    not stat.S_ISLNK(info.st_mode),
-                    "scratch repository contains a symbolic link",
+                    _allowed_store_directory(rel),
+                    f"scratch repository has an unexpected directory: {rel}",
                 )
-                if stat.S_ISDIR(info.st_mode):
-                    allowed = (
-                        rel in _ALLOWED_REPOSITORY_DIRECTORIES
-                        or _LOOSE_DIRECTORY.fullmatch(rel) is not None
-                    )
-                    require(
-                        allowed,
-                        f"scratch repository has an unexpected directory: {rel}",
-                    )
-                    visit(rel, Path(entry.path))
-                elif stat.S_ISREG(info.st_mode):
-                    allowed = (
-                        rel in _ALLOWED_REPOSITORY_FILES
-                        or _PACK_FILE.fullmatch(rel) is not None
-                        or _LOOSE_OBJECT.fullmatch(rel) is not None
-                    )
-                    require(
-                        allowed,
-                        f"scratch repository has an unexpected file: {rel}",
-                    )
-                    require(
-                        len(files) < MAX_REPOSITORY_FILES,
-                        "scratch repository has too many files",
-                    )
-                    files[rel] = info.st_size
-                else:
-                    raise PreflightError(
-                        "scratch repository contains a special file"
-                    )
+                expected = (info.st_dev, info.st_ino)
+                child = _open_child_dir(descriptor, name, expected=expected)
+                try:
+                    directories[rel] = expected
+                    visit(rel, child)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode):
+                require(
+                    _allowed_store_file(rel),
+                    f"scratch repository has an unexpected file: {rel}",
+                )
+                require(
+                    len(files) < MAX_REPOSITORY_FILES,
+                    "scratch repository has too many files",
+                )
+                files[rel] = _StoreInventoryEntry(
+                    path=rel,
+                    size=info.st_size,
+                    dev=info.st_dev,
+                    ino=info.st_ino,
+                )
+            else:
+                raise PreflightError(
+                    "scratch repository contains a special file"
+                )
 
-    visit("", repo)
-    return files
+    visit("", repo_fd)
+    return files, directories
+
+
+def inventory_repository(repo: Path) -> dict:
+    """List every scratch repository file by checked descriptor, rejecting links."""
+    descriptor, _identity = _open_checked_dir(repo, private=False)
+    try:
+        files, _directories = _scan_store(descriptor)
+    finally:
+        os.close(descriptor)
+    return {path: record.size for path, record in files.items()}
 
 
 def verify_repository_state(
@@ -1032,15 +1164,104 @@ def verify_repository_state(
     }
 
 
+def _hash_store(
+    repo_fd: int,
+    files: dict,
+    directories: dict,
+    *,
+    cap: int,
+) -> tuple[list, int]:
+    """Hash a scanned store under one aggregate byte budget.
+
+    Every directory and file identity recorded by ``_scan_store`` is re-checked
+    against the descriptor that is read, and the running total can never exceed
+    ``cap``.  No byte is read before the aggregate inventory is accepted.
+    """
+    entries: list[_StoreEntry] = []
+    total = 0
+    seen: set[str] = set()
+
+    def visit(relative: str, descriptor: int) -> None:
+        nonlocal total
+        info = os.fstat(descriptor)
+        require(
+            (info.st_dev, info.st_ino) == directories[relative],
+            "store directory changed identity",
+        )
+        for name in sorted(os.listdir(descriptor)):
+            rel = f"{relative}/{name}" if relative else name
+            info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+            require(
+                not stat.S_ISLNK(info.st_mode),
+                "scratch repository contains a symbolic link",
+            )
+            if stat.S_ISDIR(info.st_mode):
+                require(
+                    rel in directories,
+                    f"scratch repository has an unexpected directory: {rel}",
+                )
+                require(
+                    (info.st_dev, info.st_ino) == directories[rel],
+                    "store directory changed identity",
+                )
+                child = _open_child_dir(
+                    descriptor, name, expected=directories[rel]
+                )
+                try:
+                    visit(rel, child)
+                finally:
+                    os.close(child)
+            elif stat.S_ISREG(info.st_mode):
+                require(
+                    rel in files,
+                    f"scratch repository has an unexpected file: {rel}",
+                )
+                record = files[rel]
+                require(
+                    (info.st_dev, info.st_ino) == (record.dev, record.ino),
+                    "store entry changed identity",
+                )
+                require(
+                    info.st_size == record.size,
+                    "store entry changed size",
+                )
+                remaining = cap - total
+                require(
+                    record.size <= remaining,
+                    "verified store exceeded its byte bound",
+                )
+                digest = _hash_store_entry(
+                    descriptor, name, record, remaining=remaining
+                )
+                total += record.size
+                seen.add(rel)
+                entries.append(
+                    _StoreEntry(path=rel, size=record.size, sha256=digest)
+                )
+            else:
+                raise PreflightError(
+                    "scratch repository contains a special file"
+                )
+
+    visit("", repo_fd)
+    require(
+        seen == set(files),
+        "the verified store inventory changed during hashing",
+    )
+    return sorted(entries, key=lambda entry: entry.path), total
+
+
 def _capture_verified_store(
     scratch: Path, repo: Path, *, origin: str, revision: str
 ) -> _VerifiedStoreSnapshot:
-    """Snapshot only the admissible store entries at the verified #60 boundary.
+    """Snapshot the admissible store entries at one verified boundary.
 
-    ``inventory_repository`` already rejects unexpected names, links and special
-    files; ``_hash_store_file`` additionally rejects hard links, foreign owners
-    and non-regular files before any byte is trusted.  The returned dataclass is
-    frozen and holds only path/size/SHA-256 records plus one canonical digest.
+    The scratch and repository are opened by checked, owned, nofollow directory
+    descriptors and every nested directory is reopened relative to its parent.
+    The identity and size of every file are recorded before hashing, the
+    aggregate inventory is bounded before any byte is read, and one running
+    budget bounds every read so the configured cap is never exceeded.  The
+    returned dataclass is frozen and holds only path/size/SHA-256 records.
     """
     require(
         isinstance(origin, str) and origin != "",
@@ -1050,21 +1271,46 @@ def _capture_verified_store(
         isinstance(revision, str) and _HEX40.fullmatch(revision) is not None,
         "sealed store revision is not a full 40-character lowercase commit SHA",
     )
-    scratch_path = str(scratch.absolute())
-    scratch_identity = _identity_tuple(verify_private_dir(scratch))
-    repository_identity = _repository_identity(repo)
-    files = inventory_repository(repo)
-    entries: list[_StoreEntry] = []
-    store_bytes = 0
-    for relative in sorted(files):
-        size = files[relative]
-        digest = _hash_store_file(repo / relative, expected_size=size)
-        store_bytes += size
-        entries.append(_StoreEntry(path=relative, size=size, sha256=digest))
+    require(isinstance(scratch, Path), "the verified scratch path is missing")
     require(
-        0 < store_bytes <= MAX_FETCHED_BYTES,
-        "verified store exceeded its byte bound",
+        repo == scratch / REPOSITORY_NAME,
+        "the store repository path is not the fixed scratch repository",
     )
+    scratch_path = str(scratch.absolute())
+    scratch_fd, scratch_identity = _open_checked_dir(scratch, private=True)
+    try:
+        repo_fd = _open_child_dir(scratch_fd, REPOSITORY_NAME, expected=None)
+        try:
+            repository_identity = _stat_identity(os.fstat(repo_fd))
+            files, directories = _scan_store(repo_fd)
+            require(
+                0 < len(files) <= MAX_REPOSITORY_FILES,
+                "the verified store inventory is missing or unbounded",
+            )
+            inventory_bytes = sum(record.size for record in files.values())
+            require(
+                0 < inventory_bytes <= MAX_FETCHED_BYTES,
+                "verified store exceeded its byte bound",
+            )
+            entries, store_bytes = _hash_store(
+                repo_fd, files, directories, cap=MAX_FETCHED_BYTES
+            )
+            require(
+                store_bytes == inventory_bytes,
+                "the verified store inventory changed during hashing",
+            )
+            require(
+                _stat_identity(os.fstat(scratch_fd)) == scratch_identity,
+                "the private scratch directory changed identity",
+            )
+            require(
+                _stat_identity(os.fstat(repo_fd)) == repository_identity,
+                "the scratch repository changed identity",
+            )
+        finally:
+            os.close(repo_fd)
+    finally:
+        os.close(scratch_fd)
     body = json.dumps(
         [[entry.path, entry.size, entry.sha256] for entry in entries],
         separators=(",", ":"),
@@ -1081,101 +1327,87 @@ def _capture_verified_store(
     )
 
 
-def _seal_git_store(
-    snapshot: _VerifiedStoreSnapshot, *, tree: str
-) -> _SealedGitStore:
+def _require_sealed_store(proof: object) -> _VerifiedGitStoreProof:
     require(
-        isinstance(snapshot, _VerifiedStoreSnapshot),
-        "Git store snapshot is not a verified snapshot",
+        type(proof) is _VerifiedGitStoreProof and proof._seal is _PROOF_SEAL,
+        "the Git store is not a same-job verifier proof",
+    )
+    snapshot = proof.snapshot
+    require(
+        type(snapshot) is _VerifiedStoreSnapshot,
+        "the verifier proof snapshot is malformed",
     )
     require(
-        isinstance(tree, str) and _HEX40.fullmatch(tree) is not None,
-        "sealed store tree is not a full object ID",
-    )
-    return _SealedGitStore(tree=tree, snapshot=snapshot, _seal=_STORE_SEAL)
-
-
-def _require_sealed_store(store: object) -> _SealedGitStore:
-    require(
-        isinstance(store, _SealedGitStore) and store._seal is _STORE_SEAL,
-        "the Git store is not a same-job sealed store",
-    )
-    snapshot = store.snapshot
-    require(
-        isinstance(snapshot, _VerifiedStoreSnapshot),
-        "the sealed Git store snapshot is malformed",
-    )
-    require(
-        isinstance(store.tree, str) and _HEX40.fullmatch(store.tree) is not None,
-        "the sealed Git store tree is not a full object ID",
+        isinstance(proof.tree, str) and _HEX40.fullmatch(proof.tree) is not None,
+        "the verifier proof tree is not a full object ID",
     )
     require(
         isinstance(snapshot.origin, str) and snapshot.origin != "",
-        "the sealed Git store origin is malformed",
+        "the verifier proof origin is malformed",
     )
     require(
         isinstance(snapshot.revision, str)
         and _HEX40.fullmatch(snapshot.revision) is not None,
-        "the sealed Git store revision is malformed",
+        "the verifier proof revision is malformed",
     )
     require(
         isinstance(snapshot.scratch_path, str) and snapshot.scratch_path != "",
-        "the sealed Git store scratch path is malformed",
+        "the verifier proof scratch path is malformed",
     )
     require(
         isinstance(snapshot.scratch_identity, tuple)
         and len(snapshot.scratch_identity) == 5,
-        "the sealed Git store scratch identity is malformed",
+        "the verifier proof scratch identity is malformed",
     )
     require(
         isinstance(snapshot.repository_identity, tuple)
         and len(snapshot.repository_identity) == 5,
-        "the sealed Git store repository identity is malformed",
+        "the verifier proof repository identity is malformed",
     )
     require(
         isinstance(snapshot.entries, tuple)
         and 0 < len(snapshot.entries) <= MAX_REPOSITORY_FILES,
-        "the sealed Git store inventory is missing or unbounded",
+        "the verifier proof inventory is missing or unbounded",
     )
     total = 0
     for entry in snapshot.entries:
         require(
-            isinstance(entry, _StoreEntry),
-            "the sealed Git store inventory is malformed",
+            type(entry) is _StoreEntry,
+            "the verifier proof inventory is malformed",
         )
         require(
             _PACK_FILE.fullmatch(entry.path) is not None
             or entry.path in _ALLOWED_REPOSITORY_FILES
             or _LOOSE_OBJECT.fullmatch(entry.path) is not None,
-            "the sealed Git store inventory has an inadmissible path",
+            "the verifier proof inventory has an inadmissible path",
         )
         require(
             isinstance(entry.size, int) and 0 <= entry.size <= MAX_FETCHED_BYTES,
-            "the sealed Git store entry size is malformed",
+            "the verifier proof entry size is malformed",
         )
         require(
             isinstance(entry.sha256, str)
             and re.fullmatch(r"[0-9a-f]{64}", entry.sha256) is not None,
-            "the sealed Git store entry digest is malformed",
+            "the verifier proof entry digest is malformed",
         )
         total += entry.size
     require(
         total == snapshot.store_bytes and 0 < total <= MAX_FETCHED_BYTES,
-        "the sealed Git store byte total is malformed",
+        "the verifier proof byte total is malformed",
     )
     require(
         isinstance(snapshot.store_sha256, str)
         and re.fullmatch(r"[0-9a-f]{64}", snapshot.store_sha256) is not None,
-        "the sealed Git store digest is malformed",
+        "the verifier proof digest is malformed",
     )
-    return store
+    return proof
 
 
 def _require_live_store(
-    store: object, *, scratch: Path
-) -> _SealedGitStore:
+    proof: object, *, scratch: Path
+) -> _VerifiedGitStoreProof:
     """Require the original scratch store is still alive and byte-identical."""
-    sealed = _require_sealed_store(store)
+    sealed = _require_sealed_store(proof)
     snapshot = sealed.snapshot
     require(isinstance(scratch, Path), "the verified scratch path is missing")
     require(
@@ -1201,19 +1433,16 @@ def _require_live_store(
 
 
 def require_verified_git_store(
-    result: object, *, scratch: Path
+    proof: object, *, scratch: Path
 ) -> dict:
-    """Accept only the fixed #60 verdict while its trusted scratch is alive.
+    """Accept only the exact verifier-issued proof while its scratch lives.
 
-    The returned mapping is derived from the sealed snapshot, never from the
-    mutable report or the caller-supplied result dictionary.  Any origin,
-    revision, scratch path, identity or byte mutation fails closed.
+    The proof is an immutable, verifier-issued object; a mutable result
+    mapping, copied record or plain token is never authority.  The returned
+    mapping is derived only from the sealed snapshot.  Any origin, revision,
+    scratch path, identity or byte mutation fails closed.
     """
-    require(
-        _is_verified_git_result(result),
-        "the result is not a same-job #60 verification verdict",
-    )
-    sealed = _require_live_store(getattr(result, "store", None), scratch=scratch)
+    sealed = _require_live_store(proof, scratch=scratch)
     snapshot = sealed.snapshot
     require(
         snapshot.origin == GIT_SOURCE_URL,
@@ -1222,12 +1451,6 @@ def require_verified_git_store(
     require(
         snapshot.revision == GIT_SOURCE_REV,
         "the sealed store is not the reviewed Git revision",
-    )
-    require(
-        result.get("url") == snapshot.origin
-        and result.get("commit") == snapshot.revision
-        and result.get("tree") == sealed.tree,
-        "the verification verdict does not match its sealed store",
     )
     return {
         "origin": snapshot.origin,
@@ -1849,13 +2072,22 @@ def verify_fixed_git_source(
     approved_revs: frozenset,
     allowed_protocol: str,
     report: dict,
-) -> dict:
+    _capture_store: bool = False,
+) -> object:
     """Verify the pinned commit, tree and 18 workspace manifests.
 
     ``run_intake`` is the only production caller and has already checked the
     origin, pin and package identities against the reviewed ledger.  Tests use
     the same pipeline against a deterministic local ``file://`` fixture origin
     with its own single-entry allowlist and protocol.
+
+    Store capture is an internal opt-in used only by the same-job proof path.
+    With the default internal ``_capture_store=False`` no extra inventory,
+    hashing or snapshot is performed and the unchanged ``report["git"]`` mapping
+    is returned, so the reviewed #60 return, report and scratch removal are not
+    altered.  When capture is requested, the store's identity and bytes are
+    bound before and after tree/manifest verification and the returned value is
+    the immutable verifier proof.
     """
     require(scratch.is_dir(), "scratch root is missing")
     verify_private_dir(scratch)
@@ -1882,7 +2114,11 @@ def verify_fixed_git_source(
         env=env,
     )
     state = verify_repository_state(repo, scratch=scratch, rev=rev, env=env)
-    store_snapshot = _capture_verified_store(scratch, repo, origin=url, revision=rev)
+    store_before = None
+    if _capture_store:
+        store_before = _capture_verified_store(
+            scratch, repo, origin=url, revision=rev
+        )
     report["stage"] = "tree"
     identity = verify_commit_and_tree(repo, rev=rev, scratch=scratch, env=env)
     report["stage"] = "manifest"
@@ -1924,8 +2160,16 @@ def verify_fixed_git_source(
             "current": None,
         }
     )
-    store = _seal_git_store(store_snapshot, tree=identity["tree"])
-    return _sealed_git_result(report["git"], store=store)
+    if not _capture_store:
+        return report["git"]
+    store_after = _capture_verified_store(
+        scratch, repo, origin=url, revision=rev
+    )
+    require(
+        store_before == store_after,
+        "the verified store changed during tree and manifest verification",
+    )
+    return _seal_git_store(store_after, tree=identity["tree"])
 
 
 def validate_launch(
@@ -2042,6 +2286,12 @@ def new_report() -> dict:
             "workspace package manifest identity is the Cargo.toml name and "
             "version at the pinned commit tree; workspace membership, dependency "
             "resolution, build scripts and compilation are not checked",
+            "store capture is an internal opt-in proof only and never changes "
+            "the default report; it walks only the private 0700 same-user "
+            "scratch through checked owned nofollow directory descriptors, so a "
+            "same-user process racing that trusted root is outside the "
+            "documented assumption and any identity, size or digest change "
+            "fails closed",
             "the private 0700 scratch repository is removed after the run; "
             "nothing is retained for a build or cache",
         ],
