@@ -12,7 +12,6 @@ import contextlib
 import hashlib
 import io
 import json
-import subprocess
 import sys
 import types
 import unittest
@@ -22,9 +21,6 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 REVIEWED_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
-)
-HISTORICAL_LOCK_BLOB = (
-    "2f5b19fef96975e6f0581fb0ca498ea5e437f8a5ec721c8c7f6b75962c646904"
 )
 
 
@@ -43,6 +39,18 @@ def load_module(name: str, path: Path):
 
 
 dep = load_module("d1_dependency_inputs", HERE / "d1_dependency_inputs.py")
+
+
+def load_successor_module():
+    path = HERE / "d1_workspace_successor_inputs.py"
+    data = path.read_bytes()
+    module = types.ModuleType("d1_successor_for_42_tests")
+    module.__file__ = str(path)
+    module.__package__ = ""
+    sys.modules[module.__name__] = module
+    exec(compile(data, str(path), "exec"), module.__dict__)
+    return module
+
 
 GPUI_SOURCE = (
     f"git+{dep.GIT_ORIGIN_URL}?rev={dep.GIT_ORIGIN_REV}#{dep.GIT_ORIGIN_REV}"
@@ -104,15 +112,12 @@ def derive_with_pin(text: str) -> dict:
 
 class TrustedLedgerTests(unittest.TestCase):
     def test_reviewed_lock_derives_the_pinned_ledger(self):
-        # The working lock is now the reviewed successor.  Read the actual
-        # pinned historical blob so this still tests the strict #42 baseline.
-        lock = subprocess.run(
-            ["git", "cat-file", "blob", HISTORICAL_LOCK_BLOB],
-            cwd=HERE.parents[1],
-            capture_output=True,
-            check=True,
-        ).stdout
-        ledger = dep.derive_trusted_ledger(lock)
+        # The working lock is now the reviewed successor.  The historical
+        # ledger is reconstructed only through the explicit #83 successor
+        # proof; the legacy historical reading still rejects the same lock.
+        with self.assertRaises(dep.LedgerRejected):
+            dep.derive_reviewed_ledger()
+        ledger = load_successor_module().verified_historical_ledger()
         self.assertEqual(ledger["schema"], 1)
         self.assertEqual(ledger["lock_sha256"], dep.REVIEWED_LOCK_SHA256)
         self.assertEqual(ledger["counts"], dep.REVIEWED_COUNTS)

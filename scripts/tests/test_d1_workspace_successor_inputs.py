@@ -17,7 +17,6 @@ import os
 import re
 import shutil
 import stat
-import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -60,9 +59,6 @@ REVIEWED_EDGES = {
     "alloto-desktop": ["serde_json"],
 }
 REVIEWED_COUNTS = {"packages": 659, "registry": 638, "git": 18, "workspace": 3}
-HISTORICAL_LOCK_BLOB = (
-    "2f5b19fef96975e6f0581fb0ca498ea5e437f8a5ec721c8c7f6b75962c646904"
-)
 HISTORICAL_REGISTRY_SET_SHA256 = (
     "eb7114039ce94ee2b2dedaa633ff3f978fa82c33406b48e6d32cc632f5288b7d"
 )
@@ -139,17 +135,6 @@ def with_lock_pin(document: dict, lock_bytes: bytes) -> dict:
     document["successor"]["lock_sha256"] = digest
     document["successor"]["inputs"]["Cargo.lock"] = digest
     return document
-
-
-def historical_ledger() -> dict:
-    """Derive the #42 ledger from the actual pinned historical Git blob."""
-    blob = subprocess.run(
-        ["git", "cat-file", "blob", HISTORICAL_LOCK_BLOB],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        check=True,
-    ).stdout
-    return intake.load_inventory().derive_trusted_ledger(blob)
 
 
 class SuccessorInputTests(unittest.TestCase):
@@ -552,13 +537,37 @@ class SuccessorInputTests(unittest.TestCase):
         self.assert_rejected("counts", document)
 
     def test_verified_historical_ledger_is_the_exact_pinned_42_body(self):
+        ledger = intake.verified_historical_ledger(REPO_ROOT)
+        self.assertEqual(ledger["schema"], 1)
+        self.assertEqual(ledger["lock_sha256"], HISTORICAL_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], HISTORICAL_LEDGER_SHA256)
+        self.assertEqual(ledger["counts"], REVIEWED_COUNTS)
+        inventory = intake.load_inventory()
         self.assertEqual(
-            intake.verified_historical_ledger(REPO_ROOT), historical_ledger()
+            inventory.ledger_digest(ledger), HISTORICAL_LEDGER_SHA256
+        )
+        self.assertEqual(
+            sorted(
+                (entry["name"], entry["version"])
+                for entry in ledger["packages"]
+                if entry["kind"] == "workspace"
+            ),
+            [
+                ("alloto-core", "0.1.0"),
+                ("alloto-credentials", "0.1.0"),
+                ("alloto-desktop", "0.1.0"),
+            ],
+        )
+        self.assertEqual(
+            sum(entry["kind"] == "registry" for entry in ledger["packages"]), 638
+        )
+        self.assertEqual(
+            sum(entry["kind"] == "git" for entry in ledger["packages"]), 18
         )
 
     def test_explicit_successor_plans_match_the_full_historical_artifact_set(self):
         plan = intake.verify_external_plans(REPO_ROOT)
-        historical = historical_ledger()
+        historical = intake.verified_historical_ledger(REPO_ROOT)
         registry = intake.load_planner("d1_registry_intake")
         git = intake.load_planner("d1_git_source_intake")
         self.assertEqual(

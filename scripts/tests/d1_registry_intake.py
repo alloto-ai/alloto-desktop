@@ -4,9 +4,7 @@
 This is the next Round 4 A2 dependency-only slice.  It is *not* the D1
 candidate gate and it does not build Alloto.  It reuses the pinned #42 ledger
 after verifying its exact bytes and downloads only the 638 crates.io registry
-archives named by that lock.  When the working lock is the reviewed successor,
-the baseline is resolved only through the explicit #83 successor proof, which
-reconstructs the same historical #42 ledger; any other lock still refuses.  The 18 Git-pinned packages, the three workspace
+archives named by that lock.  The 18 Git-pinned packages, the three workspace
 packages, the cold offline build, lifecycle, cancellation and cleanup remain
 separate unproved work.
 
@@ -240,31 +238,8 @@ def validate_baseline_ledger(ledger: dict) -> dict:
     return ledger
 
 
-SUCCESSOR_MODULE_PATH = HERE / "d1_workspace_successor_inputs.py"
-_successor_module = None
-
-
-def load_successor_module():
-    """Load the fixed #83 successor proof on first use, never at import time."""
-    global _successor_module
-    if _successor_module is None:
-        data = SUCCESSOR_MODULE_PATH.read_bytes()
-        module = types.ModuleType("d1_workspace_successor_inputs")
-        module.__file__ = str(SUCCESSOR_MODULE_PATH)
-        module.__package__ = ""
-        sys.modules["d1_workspace_successor_inputs"] = module
-        exec(compile(data, str(SUCCESSOR_MODULE_PATH), "exec"), module.__dict__)
-        _successor_module = module
-    return _successor_module
-
-
 def verify_reviewed_baseline() -> dict:
-    """Require the reviewed baseline, or the explicit successor #83 proof."""
-    try:
-        ledger = inventory.derive_reviewed_ledger()
-    except inventory.LedgerRejected:
-        ledger = load_successor_module().verified_historical_ledger()
-    return validate_baseline_ledger(ledger)
+    return validate_baseline_ledger(inventory.derive_reviewed_ledger())
 
 
 def require_approved_artifact_url(url: str) -> str:
