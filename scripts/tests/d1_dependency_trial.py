@@ -213,14 +213,12 @@ APPROVED_DOWNLOAD_URLS = (
     toolchain.RUST_CHANNEL_URL, toolchain.RUST_ARCHIVE_URL, CRATE_URL,
 )
 MAX_CRATE_BYTES = 4 * 1024 * 1024
-# Decoded extraction bounds.  The authenticated compressed snapshot is bounded
-# by MAX_RETAINED_ARCHIVE_BYTES; the decoded tar stream (headers, long names,
-# PAX metadata, padding and member data), each regular file, the cumulative
-# regular file bytes and the member count are bounded before any allocation.
+# The decoded tar budget includes raw headers, metadata, padding and file data.
 MAX_CRATE_DECODED_BYTES = 256 * 1024 * 1024
 MAX_CRATE_MEMBER_BYTES = 64 * 1024 * 1024
 MAX_CRATE_EXTRACTED_BYTES = 256 * 1024 * 1024
 MAX_CRATE_MEMBERS = 32768
+MAX_CRATE_METADATA_BYTES = 4096
 CRATE_READ_CHUNK = 64 * 1024
 # The #75 retained-registry sink publishes each verified archive under the same
 # 64 MiB per-file and 2 GiB total bounds it enforced in memory.
@@ -590,30 +588,81 @@ def _read_archive_snapshot(path: Path, *, label: str) -> bytes:
 
 
 class _BoundedDecodedStream:
-    """Read-only wrapper that refuses to yield more than its decoded budget."""
+    """Read exact records forward only; short reads never become skips."""
 
-    def __init__(self, stream, *, limit: int, label: str) -> None:
+    def __init__(self, stream) -> None:
         self._stream = stream
-        self._limit = limit
-        self._remaining = limit
-        self._label = label
+        self._remaining = MAX_CRATE_DECODED_BYTES
 
-    def read(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            wanted = self._remaining + 1
-        else:
-            wanted = min(size, self._remaining + 1)
-        if wanted <= 0:
-            wanted = 1
-        chunk = self._stream.read(wanted)
-        if not chunk:
-            return b""
-        if len(chunk) > self._remaining:
-            raise PreflightError(
-                f"{self._label} exceeded its decoded byte budget"
-            )
-        self._remaining -= len(chunk)
+    def check_size(self, size: int) -> None:
+        require(
+            0 <= size <= self._remaining,
+            "crate archive exceeded its decoded byte budget",
+        )
+
+    def read(self, size: int) -> bytes:
+        self.check_size(size)
+        require(size <= CRATE_READ_CHUNK, "crate read exceeds its chunk bound")
+        chunk = self._stream.read(size) if size else b""
+        require(
+            len(chunk) == size,
+            "could not extract the verified crate archive: truncated tar record",
+        )
+        self._remaining -= size
         return chunk
+
+    def finish(self) -> None:
+        # Validate the gzip trailer even when the tar ends before the gzip stream.
+        while True:
+            wanted = min(CRATE_READ_CHUNK, self._remaining + 1)
+            chunk = self._stream.read(wanted)
+            self.check_size(len(chunk))
+            require(not chunk.strip(b"\0"), "crate archive has data after tar end")
+            self._remaining -= len(chunk)
+            if len(chunk) < wanted:
+                return
+
+
+def _crate_members(stream: _BoundedDecodedStream):
+    """Use tarfile's fixed header decoder, not its recursive extension reader."""
+    block = tarfile.BLOCKSIZE
+    zero = bytes(block)
+    pax_types = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE)
+    count = 0
+    long_name = None
+    while True:
+        header = stream.read(block)
+        if header == zero:
+            require(long_name is None, "crate archive has dangling long-name metadata")
+            require(stream.read(block) == zero, "crate archive has an invalid tar end")
+            stream.finish()
+            return
+        count += 1
+        require(count <= MAX_CRATE_MEMBERS, "crate archive member count exceeded its budget")
+        kind = header[156:157]
+        require(kind != tarfile.GNUTYPE_SPARSE, "crate archive has unsupported sparse metadata")
+        # Neither the local nor global PAX formats are handled by this reader.
+        require(kind not in pax_types,
+                "crate archive has unsupported PAX metadata (including sparse metadata)")
+        member = tarfile.TarInfo.frombuf(header, tarfile.ENCODING, "surrogateescape")
+        require(member.size >= 0, "crate archive member has negative size")
+        padding = -member.size % block
+        if kind == tarfile.GNUTYPE_LONGNAME:
+            require(long_name is None, "crate archive long-name metadata count exceeds one per member")
+            require(0 < member.size <= MAX_CRATE_METADATA_BYTES,
+                    "crate archive metadata exceeds its byte bound")
+            payload = stream.read(member.size + padding)[:member.size]
+            name, terminator, remainder = payload.partition(b"\0")
+            require(bool(name) and bool(terminator) and not remainder.strip(b"\0"),
+                    "crate archive has invalid long-name metadata")
+            long_name = name.decode(tarfile.ENCODING, "surrogateescape")
+            continue
+        require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE),
+                "crate archive contains a link or special file")
+        if long_name is not None:
+            member.name = long_name.rstrip("/") if member.isdir() else long_name
+            long_name = None
+        yield member, padding
 
 
 def validate_launch(
@@ -1436,7 +1485,6 @@ def _stage_crate_tree(
     folded: dict[str, str] = {}
     reserved = ".cargo-checksum.json"
     total_bytes = 0
-    member_count = 0
 
     def record_path(relative: str) -> None:
         key = relative.casefold()
@@ -1451,127 +1499,68 @@ def _stage_crate_tree(
         with gzip.GzipFile(
             fileobj=io.BytesIO(snapshot), mode="rb"
         ) as decoded:
-            bounded = _BoundedDecodedStream(
-                decoded,
-                limit=MAX_CRATE_DECODED_BYTES,
-                label="crate archive decoded stream",
-            )
-            with tarfile.open(fileobj=bounded, mode="r|") as bundle:
-                for member in bundle:
-                    member_count += 1
-                    require(
-                        member_count <= MAX_CRATE_MEMBERS,
-                        "crate archive member count exceeded its budget",
-                    )
-                    name = PurePosixPath(member.name)
-                    require(
-                        not name.is_absolute()
-                        and ".." not in name.parts
-                        and "\x00" not in member.name,
-                        "crate archive member has an unsafe path",
-                    )
-                    require(
-                        not member.issym() and not member.islnk(),
-                        "crate archive contains a link",
-                    )
-                    require(
-                        member.isfile() or member.isdir(),
-                        "crate archive contains a special file",
-                    )
-                    require(
-                        member.name == top
-                        or member.name.startswith(top + "/"),
-                        "crate archive member is outside the reviewed top "
-                        "directory",
-                    )
-                    relative = name.parts[1:]
+            bounded = _BoundedDecodedStream(decoded)
+            for member, padding in _crate_members(bounded):
+                name = PurePosixPath(member.name)
+                require(
+                    not name.is_absolute()
+                    and ".." not in name.parts
+                    and "\x00" not in member.name,
+                    "crate archive member has an unsafe path",
+                )
+                require(
+                    member.name == top or member.name.startswith(top + "/"),
+                    "crate archive member is outside the reviewed top directory",
+                )
+                relative = name.parts[1:]
+                if member.isdir():
+                    require(member.size == 0, "crate archive directory has unexpected data")
                     if not relative:
-                        require(
-                            member.isdir(),
-                            "crate archive top member is not a directory",
-                        )
-                        require(
-                            member.size == 0,
-                            "crate archive directory has unexpected data",
-                        )
                         continue
-                    relative_posix = "/".join(relative)
-                    record_path(relative_posix)
-                    require(
-                        relative[0].casefold() != reserved,
-                        "crate archive contains a vendor checksum entry",
-                    )
-                    target = stage.joinpath(*relative)
-                    if member.isdir():
-                        require(
-                            member.size == 0,
-                            "crate archive directory has unexpected data",
-                        )
-                        require(
-                            relative_posix not in files,
-                            "crate archive repeats a path",
-                        )
-                        directories.add(relative_posix)
-                        target.mkdir(mode=0o755, parents=True, exist_ok=True)
-                        continue
-                    require(
-                        relative_posix not in files
-                        and relative_posix not in directories,
-                        "crate archive repeats a path",
-                    )
-                    require(
-                        member.size <= MAX_CRATE_MEMBER_BYTES,
-                        "crate archive member exceeds its byte bound",
-                    )
-                    require(
-                        total_bytes + member.size
-                        <= MAX_CRATE_EXTRACTED_BYTES,
-                        "crate archive exceeds its cumulative byte bound",
-                    )
-                    target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-                    descriptor = os.open(
-                        target,
-                        os.O_WRONLY
-                        | os.O_CREAT
-                        | os.O_EXCL
-                        | os.O_NOFOLLOW,
-                        0o644,
-                    )
-                    digest = hashlib.sha256()
-                    remaining = member.size
-                    try:
-                        source = bundle.extractfile(member)
-                        require(
-                            source is not None,
-                            "crate archive file is unreadable",
-                        )
-                        while remaining > 0:
-                            chunk = source.read(
-                                min(CRATE_READ_CHUNK, remaining)
-                            )
-                            require(
-                                bool(chunk),
-                                "crate archive member is truncated",
-                            )
-                            remaining -= len(chunk)
-                            total_bytes += len(chunk)
-                            require(
-                                total_bytes <= MAX_CRATE_EXTRACTED_BYTES,
-                                "crate archive exceeds its cumulative "
-                                "byte bound",
-                            )
-                            digest.update(chunk)
-                            view = memoryview(chunk)
-                            while view:
-                                written = os.write(descriptor, view)
-                                require(
-                                    written > 0,
-                                    "crate archive write made no progress",
-                                )
-                                view = view[written:]
-                    finally:
-                        os.close(descriptor)
-                    files[relative_posix] = digest.hexdigest()
+                require(bool(relative), "crate archive top member is not a directory")
+                relative_posix = "/".join(relative)
+                record_path(relative_posix)
+                require(
+                    relative[0].casefold() != reserved,
+                    "crate archive contains a vendor checksum entry",
+                )
+                target = stage.joinpath(*relative)
+                require(relative_posix not in files, "crate archive repeats a path")
+                if member.isdir():
+                    directories.add(relative_posix)
+                    target.mkdir(mode=0o755, parents=True, exist_ok=True)
+                    continue
+                require(relative_posix not in directories, "crate archive repeats a path")
+                require(
+                    member.size <= MAX_CRATE_MEMBER_BYTES,
+                    "crate archive member exceeds its byte bound",
+                )
+                total_bytes += member.size
+                require(
+                    total_bytes <= MAX_CRATE_EXTRACTED_BYTES,
+                    "crate archive exceeds its cumulative byte bound",
+                )
+                bounded.check_size(member.size + padding)
+                target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                descriptor = os.open(
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
+                )
+                digest = hashlib.sha256()
+                remaining = member.size
+                try:
+                    while remaining:
+                        chunk = bounded.read(min(CRATE_READ_CHUNK, remaining))
+                        remaining -= len(chunk)
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(descriptor, view)
+                            require(written > 0, "crate archive write made no progress")
+                            view = view[written:]
+                finally:
+                    os.close(descriptor)
+                bounded.read(padding)
+                files[relative_posix] = digest.hexdigest()
     except (OSError, tarfile.TarError, EOFError, zlib.error) as exc:
         raise PreflightError(
             f"could not extract the verified crate archive: "
@@ -1850,8 +1839,8 @@ def verify_retained_archive(
 
     The descriptor is opened without following links, every retained metadata
     check is repeated, and exactly the recorded length is read into memory.
-    The same snapshot bytes are hashed here and later decompressed by
-    ``extract_crate_vendor``; the retained pathname is never reopened.
+    The same snapshot bytes are hashed here and later decompressed during
+    staging; the retained pathname is never reopened.
     """
     require(
         isinstance(size, int)
@@ -1942,11 +1931,8 @@ def vendor_retained_registry_archives(
     reviewed #42 registry plan with no extra, missing, repeated or unverified
     record, and hashes each retained archive into a bounded byte snapshot.
     The exact snapshot bytes are then decompressed, so the retained pathname is
-    never reopened.  Every package is staged privately inside the trusted root,
-    the complete staged tree is validated, and only then are the package
-    entries published to non-existing destination names with an exclusive,
-    non-replacing rename.  A failure before or during publication leaves no
-    partial successful vendor tree.
+    never reopened.  The complete tree is verified in a private sibling stage,
+    then published to a fresh destination with a single non-replacing rename.
     """
     verify_retained_binding(retained_root, binding)
     pins = reviewed_registry_pins()
@@ -2005,6 +1991,9 @@ def vendor_retained_registry_archives(
         isinstance(destination, Path),
         "retained registry vendor destination is not a path",
     )
+    # Keep final names disjoint from the hidden staging namespace.
+    require(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", destination.name) is not None,
+            "retained registry vendor destination name is unsafe")
     expected = sorted(f"{name}-{version}.crate" for name, version in pins)
     try:
         actual = sorted(os.listdir(retained_root))
@@ -2021,21 +2010,20 @@ def vendor_retained_registry_archives(
     entries_plan: dict[str, tuple[str, str]] = {}
     for name, version in sorted(pins):
         entry_name = name if counts[name] == 1 else f"{name}-{version}"
+        require(entry_name not in entries_plan, "retained registry vendor entry name is repeated")
         entries_plan[entry_name] = (name, version)
 
     root = _open_private_root(
-        destination, label="retained registry vendor root"
+        destination.parent, label="retained registry vendor parent"
     )
     stage_name = None
     stage = None
     try:
-        for entry_name in sorted(entries_plan):
-            require(
-                not _entry_exists(root, entry_name),
-                f"retained registry vendor entry already exists: {entry_name}",
-            )
+        require(not _entry_exists(root, destination.name),
+                "retained registry vendor destination already exists")
         stage_name = _create_stage_directory(root, "retained-vendor")
         stage_root = root["path"] / stage_name
+        stage = _open_private_root(stage_root, label="retained registry staging root")
         entries: dict[str, dict] = {}
         files = 0
         for entry_name, (name, version) in sorted(entries_plan.items()):
@@ -2047,14 +2035,16 @@ def vendor_retained_registry_archives(
                 sha256=record["sha256"],
                 size=record["bytes"],
             )
-            info = extract_crate_vendor(
+            package_dir = stage_root / entry_name
+            package_dir.mkdir(mode=0o700)
+            info = _stage_crate_tree(
                 archive["snapshot"],
-                stage_root / entry_name,
+                package_dir,
+                top=f"{name}-{version}",
                 expected_source_sha256=None,
                 expected_package_checksum=pins[(name, version)]["checksum"],
-                package_name=name,
-                package_version=version,
             )
+            os.chmod(package_dir, 0o755)
             files += info["file_count"]
             entries[entry_name] = {
                 "name": name,
@@ -2064,9 +2054,6 @@ def vendor_retained_registry_archives(
             }
         verify_retained_binding(retained_root, binding)
 
-        stage = _open_private_root(
-            stage_root, label="retained registry staging root"
-        )
         require(
             sorted(os.listdir(stage["fd"])) == sorted(entries_plan),
             "retained registry staging tree is partial",
@@ -2096,49 +2083,11 @@ def vendor_retained_registry_archives(
                 checksum["package"] == pins[(name, version)]["checksum"],
                 f"retained registry package checksum changed: {entry_name}",
             )
-        for entry_name in sorted(entries_plan):
-            require(
-                not _entry_exists(root, entry_name),
-                f"retained registry vendor entry already exists: {entry_name}",
-            )
-        _verify_private_root(root)
-        published_entries: list[str] = []
-        try:
-            for entry_name in sorted(entries_plan):
-                rename_exclusive(
-                    stage["fd"],
-                    entry_name,
-                    root["fd"],
-                    entry_name,
-                    label=f"retained registry vendor entry {entry_name}",
-                )
-                published_entries.append(entry_name)
-            _verify_private_root(root)
-            require(
-                sorted(os.listdir(stage["fd"])) == [],
-                "retained registry staging tree is not empty",
-            )
-            os.rmdir(stage_name, dir_fd=root["fd"])
-            stage_name = None
-        except BaseException:
-            for entry_name in reversed(published_entries):
-                try:
-                    rename_exclusive(
-                        root["fd"],
-                        entry_name,
-                        stage["fd"],
-                        entry_name,
-                        label=(
-                            "retained registry vendor rollback "
-                            f"{entry_name}"
-                        ),
-                    )
-                except BaseException:
-                    try:
-                        force_rmtree(root["path"] / entry_name)
-                    except BaseException:
-                        pass
-            raise
+        _verify_private_root(stage)
+        _publish_staged_directory(
+            root, stage_name, destination.name, label="retained registry vendor destination"
+        )
+        stage_name = None
         return {
             "packages": len(pins),
             "files": files,
@@ -2146,11 +2095,18 @@ def vendor_retained_registry_archives(
             "entries": entries,
         }
     finally:
-        if stage is not None:
-            _close_private_root(stage)
-        if stage_name is not None:
-            _discard_stage(root, stage_name)
-        _close_private_root(root)
+        try:
+            if stage_name is not None:
+                _verify_private_root(root)
+                if stage is not None:
+                    _verify_private_root(stage)
+                shutil.rmtree(root["path"] / stage_name, ignore_errors=True)
+        except (OSError, PreflightError):
+            pass
+        finally:
+            if stage is not None:
+                _close_private_root(stage)
+            _close_private_root(root)
 
 
 def read_vendor_checksum(directory: Path) -> dict:
