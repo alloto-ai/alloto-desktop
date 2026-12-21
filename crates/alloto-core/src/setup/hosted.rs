@@ -256,33 +256,40 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
-    const ROOT: &str = "/runner/alloto-installed-smoke-Ab12cd";
+    #[cfg(windows)]
+    const RUNNER: &str = "X:/runner";
+    #[cfg(not(windows))]
+    const RUNNER: &str = "/runner";
+
+    fn fixture_root() -> String {
+        format!("{RUNNER}/alloto-installed-smoke-Ab12cd")
+    }
 
     fn valid() -> BTreeMap<String, OsString> {
-        let runner_temp = Path::new(ROOT).parent().expect("runner temp").to_owned();
+        let root = fixture_root();
         BTreeMap::from([
-            ("RUNNER_TEMP".to_owned(), runner_temp.into_os_string()),
-            ("HOME".to_owned(), OsString::from(format!("{ROOT}/home"))),
+            ("RUNNER_TEMP".to_owned(), OsString::from(RUNNER)),
+            ("HOME".to_owned(), OsString::from(format!("{root}/home"))),
             (
                 "CFFIXED_USER_HOME".to_owned(),
-                OsString::from(format!("{ROOT}/home")),
+                OsString::from(format!("{root}/home")),
             ),
-            ("TMPDIR".to_owned(), OsString::from(format!("{ROOT}/tmp/"))),
+            ("TMPDIR".to_owned(), OsString::from(format!("{root}/tmp/"))),
             (
                 "XDG_CONFIG_HOME".to_owned(),
-                OsString::from(format!("{ROOT}/app-state/config")),
+                OsString::from(format!("{root}/app-state/config")),
             ),
             (
                 "XDG_CACHE_HOME".to_owned(),
-                OsString::from(format!("{ROOT}/app-state/cache")),
+                OsString::from(format!("{root}/app-state/cache")),
             ),
             (
                 "XDG_DATA_HOME".to_owned(),
-                OsString::from(format!("{ROOT}/app-state/data")),
+                OsString::from(format!("{root}/app-state/data")),
             ),
             (
                 "XDG_STATE_HOME".to_owned(),
-                OsString::from(format!("{ROOT}/app-state/state")),
+                OsString::from(format!("{root}/app-state/state")),
             ),
         ])
     }
@@ -310,32 +317,23 @@ mod tests {
     #[test]
     fn accepts_the_exact_installed_smoke_layout() {
         let root = layout(&valid()).expect("the fixture layout is valid");
-        assert_eq!(root.root(), Path::new(ROOT));
-        assert_eq!(
-            root.home(),
-            Path::new("/runner/alloto-installed-smoke-Ab12cd/home")
-        );
-        assert_eq!(
-            root.temp(),
-            Path::new("/runner/alloto-installed-smoke-Ab12cd/tmp")
-        );
-        assert_eq!(
-            root.app_state(),
-            Path::new("/runner/alloto-installed-smoke-Ab12cd/app-state")
-        );
+        let expected = PathBuf::from(fixture_root());
+        assert_eq!(root.root(), expected);
+        assert_eq!(root.home(), expected.join("home"));
+        assert_eq!(root.temp(), expected.join("tmp"));
+        assert_eq!(root.app_state(), expected.join("app-state"));
         assert_eq!(
             root.core_state(),
-            Path::new(
-                "/runner/alloto-installed-smoke-Ab12cd/home/Library/Application Support/Alloto/desktop"
-            )
+            expected.join("home/Library/Application Support/Alloto/desktop")
         );
     }
 
     #[test]
     fn accepts_an_optional_trailing_slash_on_tmpdir() {
-        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/tmp"));
+        let root = fixture_root();
+        let map = with(&valid(), "TMPDIR", &format!("{root}/tmp"));
         assert!(layout(&map).is_ok());
-        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/tmp/"));
+        let map = with(&valid(), "TMPDIR", &format!("{root}/tmp/"));
         assert!(layout(&map).is_ok());
     }
 
@@ -343,7 +341,7 @@ mod tests {
     fn refuses_any_client_directory_override() {
         for name in CLIENT_OVERRIDES {
             assert_eq!(
-                layout(&with(&valid(), name, "/tmp/elsewhere"))
+                layout(&with(&valid(), name, &format!("{RUNNER}/elsewhere")))
                     .expect_err("absolute override is refused")
                     .code,
                 ErrorCode::UnsafePath
@@ -374,10 +372,11 @@ mod tests {
                 "{name} must be required"
             );
         }
+        let root = fixture_root();
         for (name, value) in [
             ("RUNNER_TEMP", "runner"),
-            ("RUNNER_TEMP", "/runner/../etc"),
-            ("HOME", &format!("{ROOT}/home/../home")),
+            ("RUNNER_TEMP", &format!("{RUNNER}/../elsewhere")),
+            ("HOME", &format!("{root}/home/../home")),
         ] {
             let map = with(&valid(), name, value);
             assert!(layout(&map).is_err(), "{name}={value:?} must be refused");
@@ -386,13 +385,14 @@ mod tests {
 
     #[test]
     fn refuses_a_home_outside_the_smoke_child() {
+        let root = fixture_root();
         for home in [
-            format!("{ROOT}/elsewhere"),
-            "/runner/web/alloto-installed-smoke-Ab12cd/home".to_owned(),
-            "/runner/alloto-installed-smoke-Ab12cd".to_owned(),
-            "/runner/alloto-installed-smoke-short/home".to_owned(),
-            "/runner/alloto-installed-smoke-Ab12c!/home".to_owned(),
-            "/runner/other-Ab12cd/home".to_owned(),
+            format!("{root}/elsewhere"),
+            format!("{RUNNER}/web/alloto-installed-smoke-Ab12cd/home"),
+            root,
+            format!("{RUNNER}/alloto-installed-smoke-short/home"),
+            format!("{RUNNER}/alloto-installed-smoke-Ab12c!/home"),
+            format!("{RUNNER}/other-Ab12cd/home"),
         ] {
             let map = with(&valid(), "HOME", &home);
             let map = with(&map, "CFFIXED_USER_HOME", &home);
@@ -402,17 +402,22 @@ mod tests {
 
     #[test]
     fn refuses_mismatched_or_redirected_roots() {
-        let map = with(&valid(), "CFFIXED_USER_HOME", "/runner/other/home");
+        let root = fixture_root();
+        let map = with(
+            &valid(),
+            "CFFIXED_USER_HOME",
+            &format!("{RUNNER}/other/home"),
+        );
         assert!(layout(&map).is_err(), "the two home names must match");
 
-        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/not-tmp"));
+        let map = with(&valid(), "TMPDIR", &format!("{root}/not-tmp"));
         assert!(layout(&map).is_err(), "TMPDIR must be $R/tmp");
 
         for (name, value) in [
-            ("XDG_CONFIG_HOME", format!("{ROOT}/app-state/other")),
-            ("XDG_CACHE_HOME", format!("{ROOT}/elsewhere/cache")),
-            ("XDG_DATA_HOME", "/tmp/data".to_owned()),
-            ("XDG_STATE_HOME", format!("{ROOT}/app-state/state/..")),
+            ("XDG_CONFIG_HOME", format!("{root}/app-state/other")),
+            ("XDG_CACHE_HOME", format!("{root}/elsewhere/cache")),
+            ("XDG_DATA_HOME", format!("{RUNNER}/elsewhere/data")),
+            ("XDG_STATE_HOME", format!("{root}/app-state/state/..")),
         ] {
             let map = with(&valid(), name, &value);
             assert!(layout(&map).is_err(), "{name} must stay in app-state");
@@ -424,10 +429,15 @@ mod tests {
         // The effective platform is what the Core will actually use. Only macOS
         // produces the Library path, so a Linux or Windows test build fails
         // closed instead of resolving state under a different layout.
-        for platform in [Platform::Linux, Platform::Windows] {
-            let error = HostedRoot::from_env(platform, &mut |name| valid().get(name).cloned())
+        let map = valid();
+        let refuse = |platform| {
+            let error = HostedRoot::from_env(platform, &mut |name| map.get(name).cloned())
                 .expect_err("a non-macOS Core state is refused");
             assert_eq!(error.code, ErrorCode::UnsafePath);
-        }
+        };
+        refuse(Platform::Linux);
+        // The native Windows implementation queries the user's LocalAppData.
+        #[cfg(not(windows))]
+        refuse(Platform::Windows);
     }
 }
