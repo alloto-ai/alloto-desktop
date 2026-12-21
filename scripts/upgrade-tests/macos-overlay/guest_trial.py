@@ -1158,10 +1158,35 @@ class Trial:
                   "enlarged": (after["width"] > before["width"]
                                or after["height"] > before["height"]),
                   "source": "macos-window-resize.swift screen frame below the menu bar"}
+        fullscreen = {"attempted": True}
+        completed = self.gui_swift(self.resize_helper, str(pid), "--fullscreen", timeout=60)
+        if completed.returncode != 0:
+            fullscreen["attempted"] = False
+            fullscreen["error"] = (completed.stderr.strip()
+                                   or completed.stdout.strip())[-400:]
+        else:
+            for _ in range(20):
+                time.sleep(0.2)
+                current, _ = self.gui_bounds(pid)
+                if (current is not None
+                        and (current["width"] > after["width"]
+                             or current["height"] > after["height"])):
+                    fullscreen["after"] = current
+                    fullscreen["enlarged"] = True
+                    after = current
+                    break
+            else:
+                fullscreen["enlarged"] = False
+        record["after_fullscreen"] = after
+        record["fullscreen"] = fullscreen
+        if (after["width"] < before["width"] or after["height"] < before["height"]):
+            fail(f"prepare window: resize shrank or lost the PID-owned window "
+                 f"{before} -> {after}")
         self.prepared_windows[pid] = record
         self.log("prepared the native GUI window geometry", pid=pid,
                  before=f"{before['width']}x{before['height']}",
-                 after=f"{after['width']}x{after['height']}")
+                 after=f"{after['width']}x{after['height']}",
+                 fullscreen=fullscreen.get("enlarged"))
         return record
 
     @staticmethod

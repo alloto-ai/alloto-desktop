@@ -130,9 +130,10 @@ The proven method is:
 
 - window-only screenshots with `screencapture -x -o -l<windowNumber>` (screen
   recording is already permitted in the disposable guest);
-- one Accessibility resize below the menu bar before reading Settings, because
-  the old ordinary window opens at `1080x733` and clips the language row's
-  `Currently using` line and the About version at the bottom;
+- one Accessibility resize below the menu bar before reading Settings, with a
+  bounded fullscreen-button fallback when the window server clamps the frame,
+  because the old ordinary window opens at `1080x733` and clips the language
+  row's `Currently using` line and the About version at the bottom;
 - Vision OCR through `macos-ocr-text.swift`, with a 3x upscale for the Chinese
   UI and for small labels;
 - one bounded high-resolution crop retry (`macos-image-crop.swift`) when an
