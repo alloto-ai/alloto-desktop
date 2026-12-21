@@ -22,7 +22,14 @@
 #                 config/temp root below RUNNER_TEMP, hashes the original
 #                 runner home before and after, and accounts for all 25 cases
 #                 (20 execute, 3 file operations, 2 recovery record) in the job
-#                 summary. ci-gate requires it to succeed.
+#                 summary. ci-gate requires it to succeed. An opt-in
+#                 `workflow_dispatch` boolean, `cli_setup_smoke`, additionally
+#                 runs the real compiled `alloto-desktop --features
+#                 test-endpoint` CLI setup smoke in the same job after the 25
+#                 cases and before the final original-home hash. It is false
+#                 for pull requests, queue candidates, schedules and default
+#                 manual runs, so the 25-case inventory and required checks do
+#                 not change. The smoke is not a separate workflow or script.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
@@ -67,6 +74,13 @@ on:
     # is exercised even when no code changed. Monday 03:41 UTC.
     - cron: "41 3 * * 1"
   workflow_dispatch:
+    inputs:
+      cli_setup_smoke:
+        description: >-
+          Run the real compiled test-endpoint CLI setup smoke on hosted macOS
+          15 ARM64 after the 25 config-write cases.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -800,6 +814,714 @@ jobs:
           if [ "$problems" -ne 0 ]; then
             exit 1
           fi
+
+      # Optional manual verification of the real compiled setup CLI. It runs
+      # only when a maintainer dispatches this workflow with the boolean input
+      # `cli_setup_smoke`. Pull requests, queue candidates, schedules and
+      # default manual runs skip both steps, so the A 25-case inventory and the
+      # required check semantics stay unchanged. The build is not a result; the
+      # next step runs the binary and asserts every command.
+      - name: Build the test-endpoint CLI (manual only)
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p alloto-desktop --features test-endpoint \
+            --bin alloto-desktop
+          test -x "$GITHUB_WORKSPACE/target/debug/alloto-desktop"
+          echo "test-endpoint CLI built; compilation alone is not a smoke result"
+
+      # Everything runs inside the synthetic roots prepared above, between the
+      # pre-hash and the `always()` post-hash. The fixture is the existing #74
+      # loopback server; the product route is the explicit bare-port
+      # ALLOTO_TEST_ENDPOINT_PORT, never the production endpoint. No client is
+      # started, no real user configuration or key is read, and no secret is
+      # printed. Only this synthetic data is inspected; conflicts prove the
+      # unchanged file by hash.
+      - name: Run the real compiled CLI setup smoke (manual only)
+        if: >-
+          github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_ACTIONS:-}" != "true" ] ||
+            [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ] ||
+            [ "${RUNNER_OS:-}" != "macOS" ] ||
+            [ "${RUNNER_ARCH:-}" != "ARM64" ]; then
+            echo "::error::the CLI setup smoke needs the hosted macOS 15 ARM64 runner markers"
+            exit 1
+          fi
+          test -n "${HOME:-}"
+          test -n "${RUNNER_TEMP:-}"
+          case "$HOME" in
+            "$RUNNER_TEMP"/*) ;;
+            *)
+              echo "::error::HOME is not the synthetic RUNNER_TEMP root"
+              exit 1
+              ;;
+          esac
+          case "${CLAUDE_CONFIG_DIR:-}" in
+            "$RUNNER_TEMP"/*) ;;
+            *)
+              echo "::error::CLAUDE_CONFIG_DIR is not the synthetic RUNNER_TEMP root"
+              exit 1
+              ;;
+          esac
+          case "${CODEX_HOME:-}" in
+            "$RUNNER_TEMP"/*) ;;
+            *)
+              echo "::error::CODEX_HOME is not the synthetic RUNNER_TEMP root"
+              exit 1
+              ;;
+          esac
+          if [ -n "${ALLOTO_TEST_ENDPOINT_PORT:-}" ]; then
+            echo "::error::ALLOTO_TEST_ENDPOINT_PORT must not be inherited"
+            exit 1
+          fi
+          unset ANTHROPIC_API_KEY OPENAI_API_KEY ALLOTO_API_KEY
+
+          bin="$GITHUB_WORKSPACE/target/debug/alloto-desktop"
+          test -x "$bin"
+          smoke="$RUNNER_TEMP/alloto-cli-proof"
+          rm -rf "$smoke"
+          mkdir -p "$smoke"
+          chmod 700 "$smoke"
+          claude="$CLAUDE_CONFIG_DIR/settings.json"
+          codex="$CODEX_HOME/config.toml"
+          auth="$CODEX_HOME/auth.json"
+          state="$HOME/Library/Application Support/Alloto/desktop"
+          keyfile="$smoke/synthetic-key"
+          mkdir -p "$CLAUDE_CONFIG_DIR" "$CODEX_HOME" "$smoke/bin"
+          chmod 700 "$CLAUDE_CONFIG_DIR" "$CODEX_HOME"
+          # Controlled discovery: no host `claude`/`codex` shim is visible.
+          # Installed-state rows come from the synthetic config directories.
+          export PATH="$smoke/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+          run() {
+            name=$1
+            shift
+            set +e
+            "$@" </dev/null >"$smoke/$name.json" 2>"$smoke/$name.err"
+            code=$?
+            set -e
+            printf '%s\n' "$code" >"$smoke/$name.exit"
+            printf '%s\texit=%s\n' "$name" "$code" | tee -a "$smoke/steps.log"
+          }
+
+          run_stdin() {
+            name=$1
+            input=$2
+            shift 2
+            set +e
+            "$@" <"$input" >"$smoke/$name.json" 2>"$smoke/$name.err"
+            code=$?
+            set -e
+            printf '%s\n' "$code" >"$smoke/$name.exit"
+            printf '%s\texit=%s\n' "$name" "$code" | tee -a "$smoke/steps.log"
+          }
+
+          check_setup_report() {
+            python3 - "$smoke/$1.json" "$smoke/$1.exit" "$2" "$3" "$4" <<'PY'
+          import json
+          import sys
+
+          json_path, exit_path, want_command, want_exit, rowspec = sys.argv[1:6]
+          with open(exit_path, encoding="utf-8") as source:
+              got_exit = int(source.read().strip())
+          if got_exit != int(want_exit):
+              print(f"::error::{want_command} exited {got_exit}, expected {want_exit}")
+              raise SystemExit(1)
+          with open(json_path, encoding="utf-8") as source:
+              report = json.load(source)
+          if not isinstance(report, dict) or set(report) - {
+              "schema_version",
+              "command",
+              "results",
+              "error",
+          }:
+              print("::error::the report envelope has an unexpected shape")
+              raise SystemExit(1)
+          if report.get("schema_version") != 1 or report.get("command") != want_command:
+              print("::error::the report schema_version or command is wrong")
+              raise SystemExit(1)
+          results = report.get("results")
+          if not isinstance(results, list):
+              print("::error::the report results are not a list")
+              raise SystemExit(1)
+          states = {
+              "configured",
+              "not_installed",
+              "not_configured",
+              "needs_restart",
+              "confirm_in_client",
+              "manual_steps",
+              "conflict",
+              "recovery_required",
+              "error",
+          }
+          actions = {"restart", "confirm_in_client", "manual_steps"}
+          codes = {
+              "invalid_key",
+              "network",
+              "no_models",
+              "invalid_config",
+              "file_busy",
+              "permission_denied",
+              "conflict",
+              "unsafe_path",
+              "unsupported_replace",
+              "recovery_required",
+              "unavailable",
+          }
+          for row in results:
+              if not isinstance(row, dict) or set(row) - {
+                  "client_id",
+                  "scope",
+                  "state",
+                  "can_undo",
+                  "next_action",
+                  "error",
+              }:
+                  print("::error::a result row has an unexpected shape")
+                  raise SystemExit(1)
+              if not isinstance(row.get("client_id"), str) or row.get("scope") != "native":
+                  print("::error::a result row client_id or scope is wrong")
+                  raise SystemExit(1)
+              if row.get("state") not in states or not isinstance(row.get("can_undo"), bool):
+                  print("::error::a result row state or can_undo is wrong")
+                  raise SystemExit(1)
+              if "next_action" in row and row["next_action"] not in actions:
+                  print("::error::a result row next_action is not a known action")
+                  raise SystemExit(1)
+              issue = row.get("error")
+              if issue is not None:
+                  if not isinstance(issue, dict) or set(issue) - {
+                      "code",
+                      "message",
+                      "path",
+                      "line",
+                  }:
+                      print("::error::a result row error has an unexpected shape")
+                      raise SystemExit(1)
+                  if issue.get("code") not in codes or not isinstance(
+                      issue.get("message"), str
+                  ):
+                      print("::error::a result row error code or message is wrong")
+                      raise SystemExit(1)
+          top = report.get("error")
+          if top is not None:
+              if not isinstance(top, dict) or set(top) - {
+                  "code",
+                  "message",
+                  "path",
+                  "line",
+              }:
+                  print("::error::the top-level error has an unexpected shape")
+                  raise SystemExit(1)
+              if top.get("code") not in codes or not isinstance(top.get("message"), str):
+                  print("::error::the top-level error code or message is wrong")
+                  raise SystemExit(1)
+          expected = (
+              []
+              if rowspec == "-"
+              else [tuple(item.split(":", 1)) for item in rowspec.split(";")]
+          )
+          actual = [(row["client_id"], row["state"]) for row in results]
+          if sorted(actual) != sorted(expected):
+              print(f"::error::report rows {sorted(actual)}, expected {sorted(expected)}")
+              raise SystemExit(1)
+          if int(want_exit) == 0:
+              if top is not None or any(row.get("error") is not None for row in results):
+                  print("::error::a zero-exit report carries an error")
+                  raise SystemExit(1)
+          elif top is None and not any(row.get("error") is not None for row in results):
+              print("::error::a failing report carries no error")
+              raise SystemExit(1)
+          print(f"schema ok: {want_command} rows={len(results)} exit={got_exit}")
+          PY
+          }
+
+          assert_equal() {
+            if [ "$1" != "$2" ]; then
+              echo "::error::$3"
+              exit 1
+            fi
+          }
+
+          check_absent() {
+            text=$1
+            shift
+            for file in "$@"; do
+              if grep -qF -- "$text" "$file"; then
+                echo "::error::a rejected argument was echoed in a command report"
+                exit 1
+              fi
+            done
+          }
+
+          check_status_report() {
+            python3 - "$smoke/$1.json" "$smoke/$1.exit" "$2" <<'PY'
+          import json
+          import sys
+
+          json_path, exit_path, want_exit = sys.argv[1:4]
+          with open(exit_path, encoding="utf-8") as source:
+              got_exit = int(source.read().strip())
+          if got_exit != int(want_exit):
+              print(f"::error::status exited {got_exit}, expected {want_exit}")
+              raise SystemExit(1)
+          with open(json_path, encoding="utf-8") as source:
+              report = json.load(source)
+          if not isinstance(report, dict) or set(report) - {
+              "schema_version",
+              "command",
+              "results",
+              "error",
+          }:
+              print("::error::the status envelope has an unexpected shape")
+              raise SystemExit(1)
+          if report.get("schema_version") != 1 or report.get("command") != "status":
+              print("::error::the status schema_version or command is wrong")
+              raise SystemExit(1)
+          if report.get("error") is not None:
+              print("::error::a successful status report carries an error")
+              raise SystemExit(1)
+          results = report.get("results")
+          if not isinstance(results, list) or len(results) != 13:
+              print("::error::status must report the thirteen registry clients")
+              raise SystemExit(1)
+          seen = set()
+          installed = {}
+          for row in results:
+              if not isinstance(row, dict) or set(row) != {
+                  "client_id",
+                  "scope",
+                  "installed",
+              }:
+                  print("::error::a status row has an unexpected shape")
+                  raise SystemExit(1)
+              if (
+                  not isinstance(row["client_id"], str)
+                  or row["scope"] != "native"
+                  or not isinstance(row["installed"], bool)
+              ):
+                  print("::error::a status row value is wrong")
+                  raise SystemExit(1)
+              if row["client_id"] in seen:
+                  print("::error::status repeated a client row")
+                  raise SystemExit(1)
+              seen.add(row["client_id"])
+              installed[row["client_id"]] = row["installed"]
+          for client in ("claude-code", "codex"):
+              if installed.get(client) is not False:
+                  print(
+                      "::error::the controlled PATH must not discover the real "
+                      + client
+                      + " command"
+                  )
+                  raise SystemExit(1)
+          print(f"status schema ok: {len(results)} install rows, controlled PATH")
+          PY
+          }
+
+          check_private() {
+            python3 - "$@" <<'PY'
+          import os
+          import sys
+
+          for path in sys.argv[1:]:
+              mode = os.stat(path, follow_symlinks=False).st_mode & 0o777
+              if mode & 0o077:
+                  print(f"::error::{os.path.basename(path)} is accessible to group/other")
+                  raise SystemExit(1)
+          print("file modes are owner-only")
+          PY
+          }
+
+          check_private_tree() {
+            python3 - "$1" <<'PY'
+          import os
+          import sys
+
+          root = sys.argv[1]
+          if os.stat(root, follow_symlinks=False).st_mode & 0o777 != 0o700:
+              print("::error::the setup state root is not owner-only mode 0700")
+              raise SystemExit(1)
+          for base, dirs, files in os.walk(root):
+              for name in dirs + files:
+                  path = os.path.join(base, name)
+                  mode = os.stat(path, follow_symlinks=False).st_mode & 0o777
+                  if mode & 0o077:
+                      print(
+                          "::error::a setup state entry is accessible to group/other: "
+                          + os.path.relpath(path, root)
+                      )
+                      raise SystemExit(1)
+          print("setup state tree is owner-only")
+          PY
+          }
+
+          check_claude_configured() {
+            python3 - "$claude" "$keyfile" "$port" <<'PY'
+          import json
+          import sys
+
+          path, key_path, port = sys.argv[1:4]
+          with open(path, encoding="utf-8") as source:
+              text = source.read()
+          document = json.loads(text)
+          with open(key_path, encoding="utf-8") as source:
+              key = source.read().strip()
+          env = document.get("env", {})
+          if env.get("ANTHROPIC_BASE_URL") != f"http://127.0.0.1:{port}":
+              print("::error::claude-code does not point at the loopback fixture")
+              raise SystemExit(1)
+          if env.get("ANTHROPIC_AUTH_TOKEN") != key or env.get("ALLOTO_MANAGED") != "1":
+              print("::error::claude-code managed key fields are wrong")
+              raise SystemExit(1)
+          if "api.alloto.ai" in text:
+              print("::error::claude-code reached the production origin")
+              raise SystemExit(1)
+          print("claude-code config points only at the loopback fixture")
+          PY
+          }
+
+          check_codex_configured() {
+            python3 - "$codex" "$auth" "$keyfile" "$port" <<'PY'
+          import json
+          import sys
+
+          config_path, auth_path, key_path, port = sys.argv[1:5]
+          with open(config_path, encoding="utf-8") as source:
+              config = source.read()
+          with open(key_path, encoding="utf-8") as source:
+              key = source.read().strip()
+          if f'openai_base_url = "http://127.0.0.1:{port}/v1"' not in config:
+              print("::error::codex does not point at the loopback fixture")
+              raise SystemExit(1)
+          if 'model = "alloto-loopback-fixture-model"' not in config:
+              print("::error::codex did not select the fixture model")
+              raise SystemExit(1)
+          if 'approval_policy = "never"' not in config:
+              print("::error::codex configure dropped an unrelated setting")
+              raise SystemExit(1)
+          if "api.alloto.ai" in config:
+              print("::error::codex reached the production origin")
+              raise SystemExit(1)
+          with open(auth_path, encoding="utf-8") as source:
+              document = json.load(source)
+          if document != {"OPENAI_API_KEY": key}:
+              print("::error::codex auth is not the synthetic Alloto key")
+              raise SystemExit(1)
+          print("codex config and auth point only at the loopback fixture")
+          PY
+          }
+
+          check_claude_restored() {
+            python3 - "$claude" "$keyfile" <<'PY'
+          import json
+          import sys
+
+          path, key_path = sys.argv[1:3]
+          with open(path, encoding="utf-8") as source:
+              text = source.read()
+          document = json.loads(text)
+          with open(key_path, encoding="utf-8") as source:
+              key = source.read().strip()
+          env = document.get("env", {})
+          if env.get("KEEP") != "yes" or document.get("other") != 1:
+              print("::error::claude-code undo dropped an unrelated setting")
+              raise SystemExit(1)
+          if (
+              "ANTHROPIC_BASE_URL" in env
+              or "ANTHROPIC_AUTH_TOKEN" in env
+              or "ALLOTO_MANAGED" in env
+          ):
+              print("::error::claude-code undo left a managed key behind")
+              raise SystemExit(1)
+          if document.get("editor", {}).get("fontSize") != 14:
+              print("::error::claude-code undo dropped the later user edit")
+              raise SystemExit(1)
+          if key in text:
+              print("::error::claude-code undo left the synthetic key behind")
+              raise SystemExit(1)
+          print("claude-code undo kept the user edit and removed only managed keys")
+          PY
+          }
+
+          check_codex_restored() {
+            python3 - "$codex" "$auth" "$smoke/codex.original" "$smoke/auth.original" <<'PY'
+          import pathlib
+          import sys
+
+          config, auth, config_original, auth_original = map(pathlib.Path, sys.argv[1:5])
+          if config.read_bytes() != config_original.read_bytes():
+              print("::error::codex config is not the synthetic original")
+              raise SystemExit(1)
+          if auth.read_bytes() != auth_original.read_bytes():
+              print("::error::codex auth is not the synthetic original bytes")
+              raise SystemExit(1)
+          print("codex config and auth are the synthetic originals byte for byte")
+          PY
+          }
+
+          check_auth_retained() {
+            python3 - "$state" "$smoke/auth.original" <<'PY'
+          import pathlib
+          import sys
+
+          state = pathlib.Path(sys.argv[1])
+          wanted = pathlib.Path(sys.argv[2]).read_bytes()
+          matches = [
+              path for path in state.rglob("*") if path.is_file() and path.read_bytes() == wanted
+          ]
+          if not matches:
+              print("::error::the synthetic official auth was not retained privately")
+              raise SystemExit(1)
+          print(f"official auth retained in {len(matches)} private backup file(s)")
+          PY
+          }
+
+          check_no_secret() {
+            python3 - "$keyfile" "$@" <<'PY'
+          import pathlib
+          import sys
+
+          key = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip().encode()
+          for raw in sys.argv[2:]:
+              if key and key in pathlib.Path(raw).read_bytes():
+                  print("::error::the synthetic key appeared in a command output file")
+                  raise SystemExit(1)
+          print(f"no synthetic key echoed in {len(sys.argv) - 2} output files")
+          PY
+          }
+
+          # Synthetic originals for both clients. These are ours, under the
+          # disposable RUNNER_TEMP; no real user file is opened.
+          python3 - "$claude" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], "w", encoding="utf-8") as target:
+              json.dump({"env": {"KEEP": "yes"}, "other": 1}, target, indent=2)
+              target.write("\n")
+          PY
+          printf 'approval_policy = "never"\n' >"$codex"
+          printf '\000synthetic-official-auth\377' >"$auth"
+          cp "$auth" "$smoke/auth.original"
+          cp "$codex" "$smoke/codex.original"
+          chmod 600 "$claude" "$codex" "$auth"
+          chmod 600 "$smoke/auth.original" "$smoke/codex.original"
+
+          # `status` is read-only and takes no arguments. It must not create the
+          # setup state root or change the synthetic configs.
+          before=$(shasum -a 256 "$claude" "$codex" "$auth" | awk '{print $1}' | tr '\n' ' ')
+          run status "$bin" status
+          after=$(shasum -a 256 "$claude" "$codex" "$auth" | awk '{print $1}' | tr '\n' ' ')
+          assert_equal "$before" "$after" "status changed a synthetic config"
+          if [ -e "$state" ]; then
+            echo "::error::status created the setup state root"
+            exit 1
+          fi
+          check_status_report status 0
+
+          # Parser red paths never write and never echo an argument.
+          run configure_key_argv "$bin" configure --client claude-code --key sk-synthetic-argv-only
+          check_setup_report configure_key_argv configure 1 "-"
+          check_absent sk-synthetic-argv-only \
+            "$smoke/configure_key_argv.json" "$smoke/configure_key_argv.err"
+          run configure_missing_key_stdin "$bin" configure --client claude-code
+          check_setup_report configure_missing_key_stdin configure 1 "-"
+          run undo_unknown_client "$bin" undo --client not-a-client
+          check_setup_report undo_unknown_client undo 1 "-"
+          check_absent not-a-client "$smoke/undo_unknown_client.json" "$smoke/undo_unknown_client.err"
+          run status_extra "$bin" status unmanaged-extra
+          check_setup_report status_extra status 1 "-"
+          check_absent unmanaged-extra "$smoke/status_extra.json" "$smoke/status_extra.err"
+
+          # Start the existing #74 fixture. It binds only 127.0.0.1:0 and
+          # prints its JSON config once; only the port and synthetic key are
+          # read from it, never printed.
+          loopback="$smoke/loopback.json"
+          python3 scripts/client-verification/loopback_server.py \
+            >"$loopback" 2>"$smoke/loopback.err" &
+          server=$!
+          cleanup() {
+            kill "$server" 2>/dev/null || true
+            wait "$server" 2>/dev/null || true
+            rm -f "$keyfile" "$loopback" "$smoke/claude.configured" "$smoke/claude.mixed"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 100); do
+            if [ -s "$loopback" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -s "$loopback"
+          IFS=$'\t' read -r port key < <(python3 - "$loopback" <<'PY'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as source:
+              config = json.load(source)
+          if config.get("loopback_only") is not True:
+              raise SystemExit("the fixture is not loopback-only")
+          if config["openai_base_url"] != config["url"] + "/v1":
+              raise SystemExit("the fixture base URLs disagree")
+          port = config["url"].rsplit(":", 1)[1]
+          print(port, config["api_key"], sep="\t")
+          PY
+          )
+          case "$port" in
+            '' | *[!0-9]*)
+              echo "::error::the loopback fixture did not print a numeric port"
+              exit 1
+              ;;
+          esac
+          if [ "$port" -le 0 ]; then
+            echo "::error::the loopback fixture did not print a nonzero port"
+            exit 1
+          fi
+          printf '%s\n' "$key" >"$keyfile"
+          chmod 600 "$keyfile"
+          export ALLOTO_TEST_ENDPOINT_PORT="$port"
+          echo "loopback fixture ready on its literal 127.0.0.1 port"
+
+          # Configure each target, repeat the write, and prove the reports.
+          run_stdin configure_claude_1 "$keyfile" "$bin" configure --client claude-code --key-stdin
+          check_setup_report configure_claude_1 configure 0 "claude-code:configured"
+          check_claude_configured
+          check_private "$claude"
+          check_private_tree "$state"
+
+          run_stdin configure_claude_2 "$keyfile" "$bin" configure --client claude-code --key-stdin
+          check_setup_report configure_claude_2 configure 0 "claude-code:configured"
+
+          run_stdin configure_codex_1 "$keyfile" "$bin" configure --client codex --key-stdin
+          check_setup_report configure_codex_1 configure 0 "codex:configured"
+          check_codex_configured
+          check_auth_retained
+          check_private "$codex" "$auth"
+          auth_mode=$(stat -f '%Lp' "$auth")
+          assert_equal "$auth_mode" "600" "the live Codex auth mode is not 0600"
+          check_private_tree "$state"
+
+          run_stdin configure_codex_2 "$keyfile" "$bin" configure --client codex --key-stdin
+          check_setup_report configure_codex_2 configure 0 "codex:configured"
+          check_auth_retained
+
+          # A later unmanaged edit survives a one-target undo, and the other
+          # target stays configured and untouched.
+          python3 - "$claude" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as source:
+              document = json.load(source)
+          document.setdefault("editor", {})["fontSize"] = 14
+          with open(path, "w", encoding="utf-8") as target:
+              json.dump(document, target, indent=2)
+              target.write("\n")
+          PY
+          run undo_claude "$bin" undo --client claude-code
+          check_setup_report undo_claude undo 0 "claude-code:not_configured"
+          check_claude_restored
+          check_codex_configured
+
+          # One failed target must not disturb the other. Reconfigure
+          # claude-code, change its managed setting, and prove the conflict
+          # leaves the file unchanged while codex stays configured.
+          run_stdin configure_claude_3 "$keyfile" "$bin" configure --client claude-code --key-stdin
+          check_setup_report configure_claude_3 configure 0 "claude-code:configured"
+          cp "$claude" "$smoke/claude.configured"
+          python3 - "$claude" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as source:
+              document = json.load(source)
+          document["env"]["ANTHROPIC_BASE_URL"] = "https://elsewhere.example"
+          with open(path, "w", encoding="utf-8") as target:
+              json.dump(document, target, indent=2)
+              target.write("\n")
+          PY
+          conflict_before=$(shasum -a 256 "$claude" | awk '{print $1}')
+          run undo_claude_conflict "$bin" undo --client claude-code
+          check_setup_report undo_claude_conflict undo 1 "claude-code:conflict"
+          conflict_after=$(shasum -a 256 "$claude" | awk '{print $1}')
+          assert_equal "$conflict_before" "$conflict_after" \
+            "the conflicting undo changed the file"
+          check_codex_configured
+          cp "$smoke/claude.configured" "$claude"
+
+          # Clean `undo --all`: both rows, both restored.
+          run undo_all_clean "$bin" undo --all
+          check_setup_report undo_all_clean undo 0 "claude-code:not_configured;codex:not_configured"
+          check_claude_restored
+          check_codex_restored
+
+          # Configure both again and force a mixed `undo --all`: the conflict
+          # row stays unchanged with exit 1 while the second target is restored.
+          run_stdin configure_claude_4 "$keyfile" "$bin" configure --client claude-code --key-stdin
+          check_setup_report configure_claude_4 configure 0 "claude-code:configured"
+          run_stdin configure_codex_3 "$keyfile" "$bin" configure --client codex --key-stdin
+          check_setup_report configure_codex_3 configure 0 "codex:configured"
+          cp "$claude" "$smoke/claude.mixed"
+          python3 - "$claude" <<'PY'
+          import json
+          import sys
+
+          path = sys.argv[1]
+          with open(path, encoding="utf-8") as source:
+              document = json.load(source)
+          document["env"]["ANTHROPIC_BASE_URL"] = "https://elsewhere.example"
+          with open(path, "w", encoding="utf-8") as target:
+              json.dump(document, target, indent=2)
+              target.write("\n")
+          PY
+          mixed_before=$(shasum -a 256 "$claude" | awk '{print $1}')
+          run undo_all_mixed "$bin" undo --all
+          check_setup_report undo_all_mixed undo 1 "claude-code:conflict;codex:not_configured"
+          mixed_after=$(shasum -a 256 "$claude" | awk '{print $1}')
+          assert_equal "$mixed_before" "$mixed_after" \
+            "the mixed undo --all changed the conflicting file"
+          check_codex_restored
+          cp "$smoke/claude.mixed" "$claude"
+
+          # The remaining clean `undo --all` restores the last target.
+          run undo_all_remaining "$bin" undo --all
+          check_setup_report undo_all_remaining undo 0 "claude-code:not_configured"
+          check_claude_restored
+
+          outputs=()
+          while IFS= read -r file; do
+            outputs+=("$file")
+          done < <(
+            find "$smoke" -maxdepth 1 -type f \
+              \( -name '*.json' -o -name '*.err' -o -name '*.log' \) \
+              ! -name 'loopback.json' -print
+          )
+          check_no_secret "${outputs[@]}"
+
+          {
+            echo "### Optional CLI setup smoke (manual dispatch)"
+            echo ""
+            echo "Ran the real compiled \`alloto-desktop --features test-endpoint\`"
+            echo "binary against the literal 127.0.0.1 loopback fixture after"
+            echo "the 25 config-write cases and before the original-home hash."
+            echo ""
+            echo "| Command | Exit |"
+            echo "| --- | --- |"
+            awk -F '\t' '{ printf "| `%s` | %s |\n", $1, $2 }' "$smoke/steps.log"
+            echo ""
+            echo "The synthetic key was not echoed; the state tree and live"
+            echo "Codex auth stayed owner-only; the synthetic official"
+            echo "\`auth.json\` and \`config.toml\` were restored byte for byte."
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Verify the original hosted runner home is unchanged
         if: always()

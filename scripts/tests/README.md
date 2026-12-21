@@ -45,6 +45,40 @@ round trips preserve the existing 0644 and 0600 modes of a config inside a
 0755 directory; they are Unix-only (Linux/macOS), and macOS 15 remains the
 required hosted run. Add Windows later only as a complete matrix.
 
+## Optional manual CLI setup smoke
+
+`hosted-writes` has one opt-in `workflow_dispatch` boolean,
+`cli_setup_smoke` (default `false`). When a maintainer sets it on a manual run,
+the same macOS 15 job, after the 25 cases and their summary and before the
+final original-home hash, builds the real
+`alloto-desktop --features test-endpoint` binary and runs the setup CLI against
+the existing #74 `scripts/client-verification/loopback_server.py`:
+
+- `status` with no arguments (the read-only install inventory), unchanged
+  synthetic configs, and no setup state root created.
+- `configure --client claude-code|codex --key-stdin`, repeated, with separate
+  targets; parser rejections for an argv key, a missing `--key-stdin`, an
+  unknown client, and a `status` argument stay no-write and redacted.
+- One-target `undo` after an unmanaged edit, a one-target conflict that leaves
+  the other target configured, a clean `undo --all`, and a mixed `undo --all`
+  where the conflict row stays unchanged with exit 1 while the second target
+  is restored.
+- Report JSON schema and exit statuses, owner-only live/state/backup modes,
+  exact synthetic Codex `auth.json` and `config.toml` restoration, and no
+  synthetic key in any captured output.
+
+The smoke uses controlled `PATH` and synthetic `CLAUDE_CONFIG_DIR`/`CODEX_HOME`
+directories, so install discovery never sees a real client command and the
+setup targets never resolve a real user directory. The binary reads only the
+explicit integer `ALLOTO_TEST_ENDPOINT_PORT` from the fixture; the assertions
+require the literal `127.0.0.1` origin and reject `api.alloto.ai`. Pull-request, queue-candidate, scheduled and default manual
+runs skip the smoke, so the 25-case inventory and the required `ci` check
+semantics do not change. No client is launched, no real user configuration or
+key is read, and no new workflow or verification script is added. A compile is
+not a result: only the executed commands and their exit statuses are recorded.
+The smoke fails closed when the reviewed B write gates are not open in the
+built revision.
+
 ## Obsolete and dormant paths (retained, not run)
 
 These belong to the withdrawn offline/Tart/trusted-pins line. They are kept in
