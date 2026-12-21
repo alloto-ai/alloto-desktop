@@ -399,6 +399,28 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("No TCC setting was edited", tail)
 
 
+class LaneSelectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+
+    def test_the_manual_lane_choice_defaults_to_the_settings_trial(self) -> None:
+        inputs = self.text.split("    inputs:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("      lane:\n", inputs)
+        self.assertIn("        required: true\n        default: settings\n", inputs)
+        self.assertIn("        type: choice\n", inputs)
+        self.assertIn("          - settings\n", inputs)
+        self.assertIn("          - signed-archive\n", inputs)
+
+    def test_exactly_one_lane_job_can_run(self) -> None:
+        self.assertIn("if: inputs.lane != 'signed-archive'", self.text)
+        self.assertIn("if: inputs.lane == 'signed-archive'", self.text)
+        self.assertEqual(self.text.count("runs-on: macos-15"), 2)
+        jobs = self.text.split("\njobs:\n", 1)[1]
+        first = re.search(r"(?m)^  ([a-z0-9_-]+):$", jobs)
+        self.assertIsNotNone(first)
+        self.assertEqual(first.group(1), "acceptance")
+
+
 class CliTests(unittest.TestCase):
     def test_the_driver_help_is_offline_and_clean(self) -> None:
         completed = subprocess.run(
