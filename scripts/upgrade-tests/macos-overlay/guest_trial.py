@@ -86,10 +86,10 @@ PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
 LAYOUT_VERSION = 1
 PREFERENCES_LIMIT = 1024 * 1024
 # The old ordinary window opens at 1080x733, which clips the language row's
-# "Currently using" line at the bottom. Resize to the screen's visible frame
-# before reading Settings, and retry an exact sidebar/title label from a
-# high-resolution crop that excludes the leading icon glyph. The crop is only a
-# retry mechanism: evidence still requires the plan's exact text.
+# "Currently using" line and the About version at the bottom. Extend the window
+# below the menu bar before reading Settings, and retry an exact sidebar/title
+# label from a high-resolution crop that excludes the leading icon glyph. The
+# crop is only a retry mechanism: evidence still requires the plan's exact text.
 TITLE_CROP_LEFT_FRACTION = 0.03
 TITLE_CROP_RIGHT_FRACTION = 0.30
 TITLE_CROP_SCALE = 6
@@ -1157,7 +1157,7 @@ class Trial:
         record = {"before": before, "after": after,
                   "enlarged": (after["width"] > before["width"]
                                or after["height"] > before["height"]),
-                  "source": "macos-window-resize.swift visible-frame bounds"}
+                  "source": "macos-window-resize.swift screen frame below the menu bar"}
         self.prepared_windows[pid] = record
         self.log("prepared the native GUI window geometry", pid=pid,
                  before=f"{before['width']}x{before['height']}",
