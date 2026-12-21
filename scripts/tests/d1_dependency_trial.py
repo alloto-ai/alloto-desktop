@@ -46,7 +46,11 @@ use.  See scripts/tests/README.md.
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
+import gzip
 import hashlib
+import io
 import json
 import os
 import platform as platform_module
@@ -60,6 +64,7 @@ import tarfile
 import tempfile
 import types
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -208,6 +213,20 @@ APPROVED_DOWNLOAD_URLS = (
     toolchain.RUST_CHANNEL_URL, toolchain.RUST_ARCHIVE_URL, CRATE_URL,
 )
 MAX_CRATE_BYTES = 4 * 1024 * 1024
+# The decoded tar budget includes raw headers, metadata, padding and file data.
+MAX_CRATE_DECODED_BYTES = 256 * 1024 * 1024
+MAX_CRATE_MEMBER_BYTES = 64 * 1024 * 1024
+MAX_CRATE_EXTRACTED_BYTES = 256 * 1024 * 1024
+MAX_CRATE_MEMBERS = 32768
+MAX_CRATE_METADATA_BYTES = 4096
+CRATE_READ_CHUNK = 64 * 1024
+# The #75 retained-registry sink publishes each verified archive under the same
+# 64 MiB per-file and 2 GiB total bounds it enforced in memory.
+MAX_RETAINED_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_RETAINED_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+RENAME_EXCL = 0x00000004
+RENAME_NOFOLLOW_ANY = 0x00000010
+STAGE_ATTEMPTS = 4
 VENDOR_COMMENT = (
     "This file only protects against accidental modifications. It is not a "
     "security mechanism and does not protect against malicious changes."
@@ -310,6 +329,340 @@ def verify_private_dir(path: Path) -> dict:
         "dev": info.st_dev,
         "ino": info.st_ino,
     }
+
+
+def _open_private_root(path: Path, *, label: str) -> dict:
+    """Bind a path to an open directory identity without following links."""
+    path = Path(path)
+    try:
+        identity = verify_private_dir(path)
+    except OSError as exc:
+        raise PreflightError(f"{label} is missing or unsafe") from exc
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise PreflightError(
+            f"{label} is not accessible without following links"
+        ) from exc
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISDIR(info.st_mode), f"{label} is not a directory")
+        require(info.st_uid == os.geteuid(), f"{label} has an unexpected owner")
+        require(info.st_mode & 0o077 == 0, f"{label} is not private")
+        require(
+            (info.st_dev, info.st_ino) == (identity["dev"], identity["ino"]),
+            f"{label} changed while it was opened",
+        )
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return {"path": path, "fd": descriptor, "identity": identity}
+
+
+def _verify_private_root(root: dict) -> None:
+    """Re-check that the bound descriptor and its pathname are still trusted."""
+    info = os.fstat(root["fd"])
+    identity = root["identity"]
+    require(stat.S_ISDIR(info.st_mode), "trusted root is not a directory")
+    require(info.st_uid == os.geteuid(), "trusted root has an unexpected owner")
+    require(info.st_mode & 0o077 == 0, "trusted root is not private")
+    require(
+        (info.st_dev, info.st_ino) == (identity["dev"], identity["ino"]),
+        "trusted root changed",
+    )
+    require(
+        stat.S_IMODE(info.st_mode) == identity["mode"],
+        "trusted root mode changed",
+    )
+    try:
+        current = verify_private_dir(root["path"])
+    except OSError as exc:
+        raise PreflightError("trusted root path is missing or unsafe") from exc
+    require(
+        (current["dev"], current["ino"]) == (identity["dev"], identity["ino"]),
+        "trusted root path changed",
+    )
+
+
+def _close_private_root(root: dict) -> None:
+    descriptor = root.get("fd", -1)
+    if descriptor >= 0:
+        root["fd"] = -1
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+
+
+def _entry_exists(root: dict, name: str) -> bool:
+    require(
+        isinstance(name, str)
+        and name not in ("", ".", "..")
+        and "/" not in name
+        and "\x00" not in name,
+        "unsafe directory entry name",
+    )
+    try:
+        os.stat(name, dir_fd=root["fd"], follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise PreflightError(
+            f"directory entry could not be checked: {name}"
+        ) from exc
+    return True
+
+
+def _create_stage_directory(root: dict, prefix: str) -> str:
+    _verify_private_root(root)
+    require(
+        re.fullmatch(r"[a-z0-9-]+", prefix) is not None,
+        "unsafe staging prefix",
+    )
+    for _ in range(STAGE_ATTEMPTS):
+        name = f".{prefix}-{os.urandom(16).hex()}.stage"
+        try:
+            os.mkdir(name, 0o700, dir_fd=root["fd"])
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise PreflightError(
+                f"could not create a private {prefix} stage"
+            ) from exc
+        try:
+            os.chmod(name, 0o700, dir_fd=root["fd"])
+            info = os.stat(name, dir_fd=root["fd"], follow_symlinks=False)
+            require(stat.S_ISDIR(info.st_mode), f"{prefix} stage is not a directory")
+            require(
+                info.st_uid == os.geteuid(),
+                f"{prefix} stage has an unexpected owner",
+            )
+            require(
+                info.st_mode & 0o077 == 0,
+                f"{prefix} stage is not private",
+            )
+        except BaseException:
+            try:
+                os.rmdir(name, dir_fd=root["fd"])
+            except OSError:
+                pass
+            raise
+        return name
+    raise PreflightError(f"could not allocate a private {prefix} stage")
+
+
+def _discard_stage(root: dict, stage_name: str) -> None:
+    try:
+        force_rmtree(root["path"] / stage_name)
+    except OSError:
+        pass
+
+
+def rename_exclusive(
+    source_fd: int,
+    source_name: str,
+    destination_fd: int,
+    destination_name: str,
+    *,
+    label: str,
+) -> None:
+    """Publish a directory entry atomically without replacing an existing one.
+
+    Darwin's ``renameatx_np`` with ``RENAME_EXCL`` refuses every existing
+    destination (including an empty directory or a symlink), and
+    ``RENAME_NOFOLLOW_ANY`` rejects link components in either name.  If the
+    platform or filesystem cannot provide that primitive, this fails closed
+    instead of falling back to a replacing rename.
+    """
+    for name in (source_name, destination_name):
+        require(
+            isinstance(name, str)
+            and name not in ("", ".", "..")
+            and "/" not in name
+            and "\x00" not in name,
+            f"{label} has an unsafe directory entry name",
+        )
+    if sys.platform != "darwin":
+        raise PreflightError(
+            "exclusive directory publication is only supported on Darwin"
+        )
+    try:
+        library = ctypes.CDLL(None, use_errno=True)
+        function = library.renameatx_np
+    except (AttributeError, OSError) as exc:
+        raise PreflightError(
+            "exclusive directory publication primitive is unavailable"
+        ) from exc
+    function.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    function.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    result = function(
+        source_fd,
+        os.fsencode(source_name),
+        destination_fd,
+        os.fsencode(destination_name),
+        RENAME_EXCL | RENAME_NOFOLLOW_ANY,
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        if error in (errno.EEXIST, errno.ENOTEMPTY):
+            raise PreflightError(
+                f"{label} already exists; refusing to overwrite"
+            )
+        raise PreflightError(
+            f"exclusive publication failed for {label}: {os.strerror(error)}"
+        )
+
+
+def _publish_staged_directory(
+    root: dict,
+    stage_name: str,
+    destination_name: str,
+    *,
+    label: str,
+) -> None:
+    _verify_private_root(root)
+    require(
+        not _entry_exists(root, destination_name),
+        f"{label} already exists",
+    )
+    info = os.stat(stage_name, dir_fd=root["fd"], follow_symlinks=False)
+    require(stat.S_ISDIR(info.st_mode), f"{label} stage is not a directory")
+    require(
+        info.st_uid == os.geteuid(),
+        f"{label} stage has an unexpected owner",
+    )
+    rename_exclusive(
+        root["fd"], stage_name, root["fd"], destination_name, label=label
+    )
+
+
+def _read_archive_snapshot(path: Path, *, label: str) -> bytes:
+    """Read one bounded regular archive into memory without following links."""
+    require(isinstance(path, Path), f"{label} is not a path")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise PreflightError(f"{label} is missing or unsafe") from exc
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode), f"{label} is not a regular file")
+        require(
+            info.st_size <= MAX_RETAINED_ARCHIVE_BYTES,
+            f"{label} exceeds its byte bound",
+        )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(
+                    1024 * 1024,
+                    MAX_RETAINED_ARCHIVE_BYTES - total + 1,
+                ),
+            )
+            if chunk == b"":
+                break
+            total += len(chunk)
+            require(
+                total <= MAX_RETAINED_ARCHIVE_BYTES,
+                f"{label} exceeds its byte bound",
+            )
+            chunks.append(chunk)
+        require(
+            total == info.st_size,
+            f"{label} changed while it was read",
+        )
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+class _BoundedDecodedStream:
+    """Read exact records forward only; short reads never become skips."""
+
+    def __init__(self, stream) -> None:
+        self._stream = stream
+        self._remaining = MAX_CRATE_DECODED_BYTES
+
+    def check_size(self, size: int) -> None:
+        require(
+            0 <= size <= self._remaining,
+            "crate archive exceeded its decoded byte budget",
+        )
+
+    def read(self, size: int) -> bytes:
+        self.check_size(size)
+        require(size <= CRATE_READ_CHUNK, "crate read exceeds its chunk bound")
+        chunk = self._stream.read(size) if size else b""
+        require(
+            len(chunk) == size,
+            "could not extract the verified crate archive: truncated tar record",
+        )
+        self._remaining -= size
+        return chunk
+
+    def finish(self) -> None:
+        # Validate the gzip trailer even when the tar ends before the gzip stream.
+        while True:
+            wanted = min(CRATE_READ_CHUNK, self._remaining + 1)
+            chunk = self._stream.read(wanted)
+            self.check_size(len(chunk))
+            require(not chunk.strip(b"\0"), "crate archive has data after tar end")
+            self._remaining -= len(chunk)
+            if len(chunk) < wanted:
+                return
+
+
+def _crate_members(stream: _BoundedDecodedStream):
+    """Use tarfile's fixed header decoder, not its recursive extension reader."""
+    block = tarfile.BLOCKSIZE
+    zero = bytes(block)
+    pax_types = (tarfile.XHDTYPE, tarfile.XGLTYPE, tarfile.SOLARIS_XHDTYPE)
+    count = 0
+    long_name = None
+    while True:
+        header = stream.read(block)
+        if header == zero:
+            require(long_name is None, "crate archive has dangling long-name metadata")
+            require(stream.read(block) == zero, "crate archive has an invalid tar end")
+            stream.finish()
+            return
+        count += 1
+        require(count <= MAX_CRATE_MEMBERS, "crate archive member count exceeded its budget")
+        kind = header[156:157]
+        require(kind != tarfile.GNUTYPE_SPARSE, "crate archive has unsupported sparse metadata")
+        # Neither the local nor global PAX formats are handled by this reader.
+        require(kind not in pax_types,
+                "crate archive has unsupported PAX metadata (including sparse metadata)")
+        member = tarfile.TarInfo.frombuf(header, tarfile.ENCODING, "surrogateescape")
+        require(member.size >= 0, "crate archive member has negative size")
+        padding = -member.size % block
+        if kind == tarfile.GNUTYPE_LONGNAME:
+            require(long_name is None, "crate archive long-name metadata count exceeds one per member")
+            require(0 < member.size <= MAX_CRATE_METADATA_BYTES,
+                    "crate archive metadata exceeds its byte bound")
+            payload = stream.read(member.size + padding)[:member.size]
+            name, terminator, remainder = payload.partition(b"\0")
+            require(bool(name) and bool(terminator) and not remainder.strip(b"\0"),
+                    "crate archive has invalid long-name metadata")
+            long_name = name.decode(tarfile.ENCODING, "surrogateescape")
+            continue
+        require(member.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE),
+                "crate archive contains a link or special file")
+        if long_name is not None:
+            member.name = long_name.rstrip("/") if member.isdir() else long_name
+            long_name = None
+        yield member, padding
 
 
 def validate_launch(
@@ -1043,17 +1396,22 @@ def download_pinned_crate(temp: Path) -> dict:
 
 def write_vendor_checksum(directory: Path, *, package: str | None) -> None:
     files: dict[str, str] = {}
+    reserved = ".cargo-checksum.json"
     for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory).as_posix()
+        require(
+            relative.casefold() != reserved,
+            "vendor checksum file already exists",
+        )
+        require(
+            not path.is_symlink(),
+            f"vendor entry is a link: {path.name}",
+        )
         if path.is_dir():
             continue
         require(
-            path.is_file() and not path.is_symlink(),
+            path.is_file(),
             f"vendor entry is not a regular file: {path.name}",
-        )
-        relative = path.relative_to(directory).as_posix()
-        require(
-            relative != ".cargo-checksum.json",
-            "vendor checksum file already exists",
         )
         files[relative] = sha256_file(path)
     document = {
@@ -1061,126 +1419,694 @@ def write_vendor_checksum(directory: Path, *, package: str | None) -> None:
         "files": files,
         "package": package,
     }
-    checksum = directory / ".cargo-checksum.json"
-    checksum.write_text(
-        json.dumps(document, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    os.chmod(checksum, 0o644)
-
-
-def extract_crate_vendor(
-    crate: Path,
-    destination: Path,
-    *,
-    expected_source_sha256: str = REGISTRY_SOURCE_SHA256,
-    expected_package_checksum: str = REGISTRY_CHECKSUM,
-) -> dict:
-    require(not destination.exists(), "crate vendor destination already exists")
-    destination.mkdir(mode=0o755)
-    top = f"{REGISTRY_NAME}-{REGISTRY_VERSION}"
-    files: dict[str, str] = {}
+    data = (
+        json.dumps(document, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    checksum = directory / reserved
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
     try:
-        with tarfile.open(crate, mode="r:gz") as bundle:
-            for member in bundle:
+        descriptor = os.open(checksum, flags, 0o644)
+    except FileExistsError as exc:
+        raise PreflightError("vendor checksum file already exists") from exc
+    except OSError as exc:
+        raise PreflightError(
+            "vendor checksum file could not be created exclusively"
+        ) from exc
+    try:
+        os.fchmod(descriptor, 0o644)
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            require(written > 0, "vendor checksum write made no progress")
+            view = view[written:]
+    finally:
+        os.close(descriptor)
+
+
+def _validate_staged_vendor(
+    directory: Path,
+    *,
+    files: dict[str, str],
+    package: str | None,
+) -> None:
+    snapshot = snapshot_tree(directory)
+    require(
+        ".cargo-checksum.json" in snapshot["files"],
+        "staged vendor checksum is missing",
+    )
+    actual = {
+        relative: info["sha256"]
+        for relative, info in snapshot["files"].items()
+        if relative != ".cargo-checksum.json"
+    }
+    require(actual == files, "staged vendor file set changed")
+    document = read_vendor_checksum(directory)
+    require(
+        document["package"] == package,
+        "staged vendor package checksum changed",
+    )
+    require(
+        document["files"] == files,
+        "staged vendor checksum does not match its files",
+    )
+
+
+def _stage_crate_tree(
+    snapshot: bytes,
+    stage: Path,
+    *,
+    top: str,
+    expected_source_sha256: str | None,
+    expected_package_checksum: str,
+) -> dict:
+    files: dict[str, str] = {}
+    directories: set[str] = set()
+    folded: dict[str, str] = {}
+    reserved = ".cargo-checksum.json"
+    total_bytes = 0
+
+    def record_path(relative: str) -> None:
+        key = relative.casefold()
+        previous = folded.get(key)
+        require(
+            previous is None or previous == relative,
+            "crate archive has a case-insensitive path collision",
+        )
+        folded[key] = relative
+
+    try:
+        with gzip.GzipFile(
+            fileobj=io.BytesIO(snapshot), mode="rb"
+        ) as decoded:
+            bounded = _BoundedDecodedStream(decoded)
+            for member, padding in _crate_members(bounded):
                 name = PurePosixPath(member.name)
                 require(
-                    not name.is_absolute() and ".." not in name.parts,
+                    not name.is_absolute()
+                    and ".." not in name.parts
+                    and "\x00" not in member.name,
                     "crate archive member has an unsafe path",
-                )
-                require(
-                    not member.issym() and not member.islnk(),
-                    "crate archive contains a link",
-                )
-                require(
-                    member.isfile() or member.isdir(),
-                    "crate archive contains a special file",
                 )
                 require(
                     member.name == top or member.name.startswith(top + "/"),
                     "crate archive member is outside the reviewed top directory",
                 )
                 relative = name.parts[1:]
-                if not relative:
-                    require(
-                        member.isdir(),
-                        "crate archive top member is not a directory",
-                    )
-                    continue
-                target = destination.joinpath(*relative)
                 if member.isdir():
+                    require(member.size == 0, "crate archive directory has unexpected data")
+                    if not relative:
+                        continue
+                require(bool(relative), "crate archive top member is not a directory")
+                relative_posix = "/".join(relative)
+                record_path(relative_posix)
+                require(
+                    relative[0].casefold() != reserved,
+                    "crate archive contains a vendor checksum entry",
+                )
+                target = stage.joinpath(*relative)
+                require(relative_posix not in files, "crate archive repeats a path")
+                if member.isdir():
+                    directories.add(relative_posix)
                     target.mkdir(mode=0o755, parents=True, exist_ok=True)
                     continue
-                source = bundle.extractfile(member)
-                require(source is not None, "crate archive file is unreadable")
-                content = source.read()
+                require(relative_posix not in directories, "crate archive repeats a path")
+                require(
+                    member.size <= MAX_CRATE_MEMBER_BYTES,
+                    "crate archive member exceeds its byte bound",
+                )
+                total_bytes += member.size
+                require(
+                    total_bytes <= MAX_CRATE_EXTRACTED_BYTES,
+                    "crate archive exceeds its cumulative byte bound",
+                )
+                bounded.check_size(member.size + padding)
                 target.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
                 descriptor = os.open(
-                    target,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                    0o644,
+                    target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644,
                 )
+                digest = hashlib.sha256()
+                remaining = member.size
                 try:
-                    view = memoryview(content)
-                    while view:
-                        written = os.write(descriptor, view)
-                        require(written > 0, "crate archive write made no progress")
-                        view = view[written:]
+                    while remaining:
+                        chunk = bounded.read(min(CRATE_READ_CHUNK, remaining))
+                        remaining -= len(chunk)
+                        digest.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            written = os.write(descriptor, view)
+                            require(written > 0, "crate archive write made no progress")
+                            view = view[written:]
                 finally:
                     os.close(descriptor)
-                relative_posix = "/".join(relative)
-                require(
-                    relative_posix not in files,
-                    "crate archive repeats a path",
-                )
-                files[relative_posix] = sha256_bytes(content)
-    except (OSError, tarfile.TarError, EOFError) as exc:
+                bounded.read(padding)
+                files[relative_posix] = digest.hexdigest()
+    except (OSError, tarfile.TarError, EOFError, zlib.error) as exc:
         raise PreflightError(
             f"could not extract the verified crate archive: "
             f"{type(exc).__name__}"
         ) from exc
-    require(
-        "src/lib.rs" in files,
-        "crate archive is missing its library source",
+    require(bool(files), "crate archive contains no files")
+    if expected_source_sha256 is not None:
+        require(
+            "src/lib.rs" in files,
+            "crate archive is missing its library source",
+        )
+        require(
+            files["src/lib.rs"] == expected_source_sha256,
+            "crate archive library source is not the reviewed source",
+        )
+    write_vendor_checksum(stage, package=expected_package_checksum)
+    _validate_staged_vendor(
+        stage, files=files, package=expected_package_checksum
     )
-    require(
-        files["src/lib.rs"] == expected_source_sha256,
-        "crate archive library source is not the reviewed source",
-    )
-    write_vendor_checksum(destination, package=expected_package_checksum)
     return {
         "top": top,
         "file_count": len(files),
-        "source_sha256": files["src/lib.rs"],
+        "source_sha256": files.get("src/lib.rs"),
         "package": expected_package_checksum,
         "files": files,
     }
 
 
+def extract_crate_vendor(
+    crate: Path | bytes,
+    destination: Path,
+    *,
+    expected_source_sha256: str | None = REGISTRY_SOURCE_SHA256,
+    expected_package_checksum: str = REGISTRY_CHECKSUM,
+    package_name: str = REGISTRY_NAME,
+    package_version: str = REGISTRY_VERSION,
+) -> dict:
+    require(
+        isinstance(package_name, str)
+        and package_name
+        and "/" not in package_name
+        and "\\" not in package_name
+        and package_name not in (".", ".."),
+        "crate vendor package name is unsafe",
+    )
+    require(
+        isinstance(package_version, str)
+        and package_version
+        and "/" not in package_version
+        and "\\" not in package_version
+        and package_version not in (".", ".."),
+        "crate vendor package version is unsafe",
+    )
+    if isinstance(crate, (bytes, bytearray)):
+        snapshot = bytes(crate)
+        require(
+            0 < len(snapshot) <= MAX_RETAINED_ARCHIVE_BYTES,
+            "crate archive exceeds its byte bound",
+        )
+    elif isinstance(crate, (str, os.PathLike)):
+        snapshot = _read_archive_snapshot(
+            Path(crate), label="crate archive"
+        )
+    else:
+        raise PreflightError(
+            "crate archive is neither a path nor a verified snapshot"
+        )
+    require(
+        isinstance(destination, Path),
+        "crate vendor destination is not a path",
+    )
+    destination_name = destination.name
+    require(
+        destination_name not in ("", ".", "..")
+        and "/" not in destination_name
+        and "\x00" not in destination_name,
+        "crate vendor destination is unsafe",
+    )
+    top = f"{package_name}-{package_version}"
+    root = _open_private_root(
+        destination.parent, label="crate vendor root"
+    )
+    stage_name = None
+    published = False
+    try:
+        require(
+            not _entry_exists(root, destination_name),
+            "crate vendor destination already exists",
+        )
+        stage_name = _create_stage_directory(root, "crate-vendor")
+        stage = root["path"] / stage_name
+        info = _stage_crate_tree(
+            snapshot,
+            stage,
+            top=top,
+            expected_source_sha256=expected_source_sha256,
+            expected_package_checksum=expected_package_checksum,
+        )
+        os.chmod(stage, 0o755)
+        _publish_staged_directory(
+            root,
+            stage_name,
+            destination_name,
+            label=f"crate vendor destination {destination_name}",
+        )
+        published = True
+        return info
+    finally:
+        if not published and stage_name is not None:
+            _discard_stage(root, stage_name)
+        _close_private_root(root)
+
+
 def vendor_git_package(git_repo: Path, destination: Path) -> dict:
-    require(not destination.exists(), "Git vendor destination already exists")
-    destination.mkdir(mode=0o755)
-    (destination / "src").mkdir(mode=0o755)
-    copy_pinned(
-        git_repo / "Cargo.toml",
-        destination / "Cargo.toml",
-        FIXTURE_FILES["git-dep/Cargo.toml"],
-        "vendor Git Cargo.toml",
+    require(
+        isinstance(destination, Path),
+        "Git vendor destination is not a path",
     )
-    copy_pinned(
-        git_repo / "src" / "lib.rs",
-        destination / "src" / "lib.rs",
-        FIXTURE_FILES["git-dep/src/lib.rs"],
-        "vendor Git lib.rs",
+    destination_name = destination.name
+    require(
+        destination_name not in ("", ".", "..")
+        and "/" not in destination_name
+        and "\x00" not in destination_name,
+        "Git vendor destination is unsafe",
     )
-    write_vendor_checksum(destination, package=None)
-    return {
-        "package": None,
-        "files": {
+    root = _open_private_root(
+        destination.parent, label="Git vendor root"
+    )
+    stage_name = None
+    published = False
+    try:
+        require(
+            not _entry_exists(root, destination_name),
+            "Git vendor destination already exists",
+        )
+        stage_name = _create_stage_directory(root, "git-vendor")
+        stage = root["path"] / stage_name
+        (stage / "src").mkdir(mode=0o755)
+        copy_pinned(
+            git_repo / "Cargo.toml",
+            stage / "Cargo.toml",
+            FIXTURE_FILES["git-dep/Cargo.toml"],
+            "vendor Git Cargo.toml",
+        )
+        copy_pinned(
+            git_repo / "src" / "lib.rs",
+            stage / "src" / "lib.rs",
+            FIXTURE_FILES["git-dep/src/lib.rs"],
+            "vendor Git lib.rs",
+        )
+        write_vendor_checksum(stage, package=None)
+        files = {
             "Cargo.toml": FIXTURE_FILES["git-dep/Cargo.toml"],
             "src/lib.rs": FIXTURE_FILES["git-dep/src/lib.rs"],
-        },
+        }
+        _validate_staged_vendor(stage, files=files, package=None)
+        os.chmod(stage, 0o755)
+        _publish_staged_directory(
+            root,
+            stage_name,
+            destination_name,
+            label=f"Git vendor destination {destination_name}",
+        )
+        published = True
+        return {
+            "package": None,
+            "files": files,
+        }
+    finally:
+        if not published and stage_name is not None:
+            _discard_stage(root, stage_name)
+        _close_private_root(root)
+
+
+def reviewed_registry_pins() -> dict[tuple[str, str], dict]:
+    """Return the exact #42 registry identities and archive checksums."""
+    ledger = inventory.derive_reviewed_ledger()
+    require(
+        ledger["lock_sha256"] == REVIEWED_LOCK_SHA256,
+        "#42 baseline lock hash changed",
+    )
+    require(
+        ledger["ledger_sha256"] == REVIEWED_LEDGER_SHA256,
+        "#42 baseline ledger hash changed",
+    )
+    pins: dict[tuple[str, str], dict] = {}
+    for entry in ledger["packages"]:
+        if entry.get("kind") != "registry":
+            continue
+        name = entry.get("name")
+        version = entry.get("version")
+        checksum = entry.get("checksum")
+        require(
+            entry.get("source") == inventory.REGISTRY_ORIGIN,
+            "reviewed registry package has a different origin",
+        )
+        require(
+            isinstance(name, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is not None,
+            "reviewed registry package name is unsafe",
+        )
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", version) is not None,
+            "reviewed registry package version is unsafe",
+        )
+        require(
+            isinstance(checksum, str)
+            and re.fullmatch(r"[0-9a-f]{64}", checksum) is not None,
+            "reviewed registry package has no pinned SHA-256",
+        )
+        key = (name, version)
+        require(key not in pins, "reviewed registry identity is repeated")
+        pins[key] = {
+            "name": name,
+            "version": version,
+            "checksum": checksum,
+        }
+    require(
+        len(pins) == inventory.REVIEWED_COUNTS["registry"],
+        "reviewed registry pin count is not the #42 registry count",
+    )
+    return pins
+
+
+def verify_retained_binding(retained_root: Path, binding: dict) -> dict:
+    """Re-check the exact private directory the #75 sink bound before intake."""
+    require(isinstance(binding, dict), "retained registry binding is missing")
+    require(
+        set(binding) == {"dev", "ino", "uid", "mode"},
+        "retained registry binding fields changed",
+    )
+    try:
+        info = os.lstat(retained_root)
+    except OSError as exc:
+        raise PreflightError("retained registry root is missing or unsafe") from exc
+    require(
+        stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode),
+        "retained registry root is not a directory",
+    )
+    require(
+        info.st_uid == os.geteuid(),
+        "retained registry root has an unexpected owner",
+    )
+    require(
+        info.st_mode & 0o077 == 0,
+        "retained registry root is not private",
+    )
+    for key in ("dev", "ino", "uid"):
+        require(
+            isinstance(binding[key], int) and binding[key] == getattr(info, f"st_{key}"),
+            f"retained registry binding changed: {key}",
+        )
+    require(
+        isinstance(binding["mode"], int)
+        and stat.S_IMODE(info.st_mode) == binding["mode"],
+        "retained registry binding mode changed",
+    )
+    return {
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+        "uid": info.st_uid,
+        "mode": stat.S_IMODE(info.st_mode),
     }
+
+
+def verify_retained_archive(
+    retained_root: Path,
+    *,
+    name: str,
+    version: str,
+    sha256: str,
+    size: int,
+) -> dict:
+    """Return one bounded, authenticated #75 archive byte snapshot.
+
+    The descriptor is opened without following links, every retained metadata
+    check is repeated, and exactly the recorded length is read into memory.
+    The same snapshot bytes are hashed here and later decompressed during
+    staging; the retained pathname is never reopened.
+    """
+    require(
+        isinstance(size, int)
+        and not isinstance(size, bool)
+        and 0 < size <= MAX_RETAINED_ARCHIVE_BYTES,
+        "retained registry archive byte bound is invalid",
+    )
+    filename = f"{name}-{version}.crate"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = -1
+    try:
+        descriptor = os.open(retained_root / filename, flags)
+        info = os.fstat(descriptor)
+        require(
+            stat.S_ISREG(info.st_mode),
+            f"retained registry archive is not a regular file: {filename}",
+        )
+        require(
+            info.st_uid == os.geteuid(),
+            f"retained registry archive has an unexpected owner: {filename}",
+        )
+        require(
+            stat.S_IMODE(info.st_mode) == 0o600,
+            f"retained registry archive mode changed: {filename}",
+        )
+        require(
+            info.st_size == size,
+            f"retained registry archive length changed: {filename}",
+        )
+        digest = hashlib.sha256()
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(
+                descriptor,
+                min(1024 * 1024, size - total + 1),
+            )
+            if chunk == b"":
+                break
+            total += len(chunk)
+            require(
+                total <= size,
+                f"retained registry archive exceeded its record length: {filename}",
+            )
+            digest.update(chunk)
+            chunks.append(chunk)
+        actual = digest.hexdigest()
+        require(
+            total == size,
+            f"retained registry archive length changed: {filename}",
+        )
+        require(
+            actual == sha256,
+            f"retained registry archive checksum changed: {filename}",
+        )
+        snapshot = b"".join(chunks)
+        require(
+            len(snapshot) == total,
+            f"retained registry archive snapshot changed: {filename}",
+        )
+    except OSError as exc:
+        raise PreflightError(
+            f"retained registry archive is missing or unsafe: {filename}"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    return {
+        "name": name,
+        "version": version,
+        "sha256": actual,
+        "bytes": total,
+        "snapshot": snapshot,
+    }
+
+
+def vendor_retained_registry_archives(
+    retained_root: Path,
+    *,
+    binding: dict,
+    records: tuple[dict, ...] | list[dict],
+    destination: Path,
+) -> dict:
+    """Vendor the exact #75-retained registry archives into a directory source.
+
+    This consumes only bytes already verified and retained by the #75 sink in
+    the same trusted job.  It re-checks the sink binding, requires the complete
+    reviewed #42 registry plan with no extra, missing, repeated or unverified
+    record, and hashes each retained archive into a bounded byte snapshot.
+    The exact snapshot bytes are then decompressed, so the retained pathname is
+    never reopened.  The complete tree is verified in a private sibling stage,
+    then published to a fresh destination with a single non-replacing rename.
+    """
+    verify_retained_binding(retained_root, binding)
+    pins = reviewed_registry_pins()
+    require(
+        isinstance(records, (list, tuple)) and records,
+        "retained registry records are empty",
+    )
+    retained: dict[tuple[str, str], dict] = {}
+    total = 0
+    for record in records:
+        require(isinstance(record, dict), "retained registry record is not an object")
+        require(
+            set(record) == {"name", "version", "sha256", "bytes"},
+            "retained registry record fields changed",
+        )
+        name = record["name"]
+        version = record["version"]
+        key = (name, version)
+        require(
+            isinstance(name, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is not None,
+            "retained registry record name is unsafe",
+        )
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", version) is not None,
+            "retained registry record version is unsafe",
+        )
+        require(
+            key in pins,
+            "retained registry record is not in the reviewed #42 plan",
+        )
+        require(key not in retained, "retained registry record is repeated")
+        size = record["bytes"]
+        require(
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and 0 < size <= MAX_RETAINED_ARCHIVE_BYTES,
+            "retained registry record exceeds its byte bound",
+        )
+        total += size
+        require(
+            total <= MAX_RETAINED_TOTAL_BYTES,
+            "retained registry records exceed the total byte bound",
+        )
+        require(
+            record["sha256"] == pins[key]["checksum"],
+            "retained registry record checksum changed from the reviewed #42 pin",
+        )
+        retained[key] = record
+    require(
+        set(retained) == set(pins),
+        "retained registry plan is partial or has an unexpected identity",
+    )
+    require(
+        isinstance(destination, Path),
+        "retained registry vendor destination is not a path",
+    )
+    # Keep final names disjoint from the hidden staging namespace.
+    require(re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", destination.name) is not None,
+            "retained registry vendor destination name is unsafe")
+    expected = sorted(f"{name}-{version}.crate" for name, version in pins)
+    try:
+        actual = sorted(os.listdir(retained_root))
+    except OSError as exc:
+        raise PreflightError("retained registry directory cannot be listed") from exc
+    require(
+        actual == expected,
+        "retained registry directory is partial or has unexpected entries",
+    )
+
+    counts: dict[str, int] = {}
+    for name, _version in pins:
+        counts[name] = counts.get(name, 0) + 1
+    entries_plan: dict[str, tuple[str, str]] = {}
+    for name, version in sorted(pins):
+        entry_name = name if counts[name] == 1 else f"{name}-{version}"
+        require(entry_name not in entries_plan, "retained registry vendor entry name is repeated")
+        entries_plan[entry_name] = (name, version)
+
+    root = _open_private_root(
+        destination.parent, label="retained registry vendor parent"
+    )
+    stage_name = None
+    stage = None
+    try:
+        require(not _entry_exists(root, destination.name),
+                "retained registry vendor destination already exists")
+        stage_name = _create_stage_directory(root, "retained-vendor")
+        stage_root = root["path"] / stage_name
+        stage = _open_private_root(stage_root, label="retained registry staging root")
+        entries: dict[str, dict] = {}
+        files = 0
+        for entry_name, (name, version) in sorted(entries_plan.items()):
+            record = retained[(name, version)]
+            archive = verify_retained_archive(
+                retained_root,
+                name=record["name"],
+                version=record["version"],
+                sha256=record["sha256"],
+                size=record["bytes"],
+            )
+            package_dir = stage_root / entry_name
+            package_dir.mkdir(mode=0o700)
+            info = _stage_crate_tree(
+                archive["snapshot"],
+                package_dir,
+                top=f"{name}-{version}",
+                expected_source_sha256=None,
+                expected_package_checksum=pins[(name, version)]["checksum"],
+            )
+            os.chmod(package_dir, 0o755)
+            files += info["file_count"]
+            entries[entry_name] = {
+                "name": name,
+                "version": version,
+                "package": info["package"],
+                "file_count": info["file_count"],
+            }
+        verify_retained_binding(retained_root, binding)
+
+        require(
+            sorted(os.listdir(stage["fd"])) == sorted(entries_plan),
+            "retained registry staging tree is partial",
+        )
+        for entry_name, (name, version) in sorted(entries_plan.items()):
+            info = os.stat(
+                entry_name,
+                dir_fd=stage["fd"],
+                follow_symlinks=False,
+            )
+            require(
+                stat.S_ISDIR(info.st_mode),
+                f"retained registry staging entry is not a directory: "
+                f"{entry_name}",
+            )
+            require(
+                info.st_uid == os.geteuid(),
+                f"retained registry staging entry has an unexpected owner: "
+                f"{entry_name}",
+            )
+            require(
+                stat.S_IMODE(info.st_mode) == 0o755,
+                f"retained registry staging entry mode changed: {entry_name}",
+            )
+            checksum = read_vendor_checksum(stage_root / entry_name)
+            require(
+                checksum["package"] == pins[(name, version)]["checksum"],
+                f"retained registry package checksum changed: {entry_name}",
+            )
+        _verify_private_root(stage)
+        _publish_staged_directory(
+            root, stage_name, destination.name, label="retained registry vendor destination"
+        )
+        stage_name = None
+        return {
+            "packages": len(pins),
+            "files": files,
+            "bytes": total,
+            "entries": entries,
+        }
+    finally:
+        try:
+            if stage_name is not None:
+                _verify_private_root(root)
+                if stage is not None:
+                    _verify_private_root(stage)
+                shutil.rmtree(root["path"] / stage_name, ignore_errors=True)
+        except (OSError, PreflightError):
+            pass
+        finally:
+            if stage is not None:
+                _close_private_root(stage)
+            _close_private_root(root)
 
 
 def read_vendor_checksum(directory: Path) -> dict:

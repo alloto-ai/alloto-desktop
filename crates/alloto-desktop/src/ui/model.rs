@@ -6,6 +6,8 @@
 
 use std::collections::BTreeSet;
 
+use alloto_core::models as model_api;
+
 use super::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ClientStatus, CoreApi, Issue, KeyValidation,
     NetworkState, Report, Scope, Selection, Target, ValidatedEndpoint,
@@ -144,6 +146,10 @@ impl ManualConfig {
 struct ManualEvidence {
     endpoint: Option<ValidatedEndpoint>,
     model: Option<String>,
+    /// The transport's actual catalog, bound to the key that produced it. It
+    /// stays private here (never in the cloneable [`UiState`]) and is the only
+    /// catalog a configuration or retry may pass on.
+    shared_catalog: Option<model_api::Catalog>,
     request: u64,
     revision: u64,
 }
@@ -754,14 +760,20 @@ impl UiSession {
         };
         match accepted.result {
             Ok(validation) => {
+                let KeyValidation {
+                    catalog,
+                    shared_catalog,
+                    endpoint,
+                } = validation;
                 self.evidence_request = accepted.request;
                 self.manual = Some(ManualEvidence {
-                    endpoint: validation.endpoint,
-                    model: validation.catalog.first_model_id().map(str::to_owned),
+                    endpoint,
+                    model: catalog.first_model_id().map(str::to_owned),
+                    shared_catalog,
                     request: accepted.request,
                     revision: accepted.revision,
                 });
-                self.state.catalog = Some(validation.catalog);
+                self.state.catalog = Some(catalog);
                 self.state.key_state = KeyState::Valid;
                 self.init_selection_from_status();
                 self.state.notice = None;
@@ -796,11 +808,16 @@ impl UiSession {
         self.withdraw_validation_evidence();
         self.state.key_state = KeyState::Validating;
         match self.core.fetch_models(&candidate) {
-            Ok(KeyValidation { catalog, endpoint }) => {
+            Ok(KeyValidation {
+                catalog,
+                shared_catalog,
+                endpoint,
+            }) => {
                 self.evidence_request = self.evidence_request.wrapping_add(1);
                 self.manual = Some(ManualEvidence {
                     endpoint,
                     model: catalog.first_model_id().map(str::to_owned),
+                    shared_catalog,
                     request: self.evidence_request,
                     revision: 0,
                 });
@@ -944,9 +961,62 @@ impl UiSession {
         self.state.selected.len()
     }
 
+    /// The exact key/catalog pair an accepted explicit Test left for
+    /// configuration and retry.
+    ///
+    /// It fails closed unless the evidence still belongs to the current
+    /// request, the key revision did not move, a transport catalog was actually
+    /// retained, and that catalog is bound to the key the Test would pick now
+    /// (the private unsaved draft is preferred over the saved/active key). The
+    /// returned key is a transient copy; nothing stores it.
+    fn verified_handoff(&self) -> Option<(ApiKey, model_api::Catalog)> {
+        let evidence = self.manual.as_ref()?;
+        if evidence.request == 0 || evidence.request != self.evidence_request {
+            return None;
+        }
+        let entry = self.key_entry.as_ref()?;
+        if evidence.revision != entry.revision() {
+            return None;
+        }
+        let catalog = evidence.shared_catalog.as_ref()?;
+        let key = entry.test_candidate()?;
+        let parsed = model_api::ApiKey::parse(key.expose()).ok()?;
+        if !catalog.belongs_to(&parsed) {
+            return None;
+        }
+        Some((key, catalog.clone()))
+    }
+
     pub fn configure(&mut self) -> Option<&Report> {
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
+            return None;
+        }
+
+        if let Some((key, catalog)) = self.verified_handoff() {
+            let targets = self.selected_targets();
+            if targets.is_empty() {
+                self.state.notice = Some(self.copy().no_selection_guidance().to_owned());
+                return None;
+            }
+            let Some(mut report) = self.core.configure_validated(&key, &catalog, &targets) else {
+                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+                return None;
+            };
+            // One row per client + scope keeps the summary and the detail equal.
+            report.dedupe_outcomes();
+            self.observe_network(report.network);
+            self.state.results = Some(report);
+            self.state.screen = Screen::Results;
+            self.state.notice = None;
+            return self.state.results.as_ref();
+        }
+
+        // Only the explicit preview fake may fall back to its fixed token and
+        // presentation catalog. A real ordinary core never configures from
+        // display data.
+        if !self.capabilities().demo_token {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return None;
         }
         let Some(catalog) = self.state.catalog.as_ref() else {
@@ -985,6 +1055,32 @@ impl UiSession {
     pub fn retry_target(&mut self, target: Target) {
         if !self.capabilities().configure {
             self.state.notice = Some(self.copy().configure_unavailable_guidance().to_owned());
+            return;
+        }
+
+        if let Some((key, catalog)) = self.verified_handoff() {
+            let Some(mut report) =
+                self.core
+                    .configure_validated(&key, &catalog, std::slice::from_ref(&target))
+            else {
+                self.state.notice = Some(self.copy().no_key_guidance().to_owned());
+                return;
+            };
+            report.dedupe_outcomes();
+            self.observe_network(report.network);
+            let issue = report.issue.clone();
+            if let Some(results) = self.state.results.as_mut() {
+                results.replace_outcomes(report);
+            } else {
+                self.state.results = Some(report);
+            }
+            // A request-level failure keeps every existing row and is shown once.
+            self.state.notice = issue.map(|issue| self.copy().error(&issue).combined());
+            return;
+        }
+
+        if !self.capabilities().demo_token {
+            self.state.notice = Some(self.copy().no_key_guidance().to_owned());
             return;
         }
         let Some(catalog) = self.state.catalog.as_ref() else {
@@ -1652,6 +1748,7 @@ impl UiSession {
                         ));
                     }
                 }
+                lines.push(copy.retained_files_note().to_owned());
                 lines.push(copy.settings_language_heading().to_owned());
                 lines.push(copy.language_current(self.state.language));
                 lines.push(copy.settings_about_heading().to_owned());

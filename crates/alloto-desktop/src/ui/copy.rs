@@ -1067,6 +1067,14 @@ impl Copy {
         )
     }
 
+    /// A retained displaced file is not the same as a managed backup.
+    pub fn retained_files_note(self) -> &'static str {
+        self.text(
+            "写入启用后，被替换的旧文件会留在原目录；它可能含密钥或之后才写入的编辑，Alloto 不会自动清理。",
+            "Once writes are enabled, the old file is kept beside the new one. It may contain secrets or edits saved later; Alloto never removes it automatically.",
+        )
+    }
+
     pub fn undo_note(self) -> &'static str {
         self.text(
             "撤销会恢复该客户端写入前的备份；每家可以单独撤销，也可以全部撤销。全部撤销按记录的更改执行，不只是当前显示的行。",

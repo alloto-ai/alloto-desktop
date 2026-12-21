@@ -9,6 +9,7 @@ workflow contract with temporary synthetic paths only.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import io
 import json
@@ -16,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -23,6 +25,7 @@ import tempfile
 import types
 import unittest
 import urllib.request
+from contextlib import nullcontext
 from email.message import Message
 from pathlib import Path
 from urllib.response import addinfourl
@@ -429,6 +432,29 @@ class VendorTests(unittest.TestCase):
             add_file(f"{self.top}/src/lib.rs", payload)
         return hashlib.sha256(payload).hexdigest()
 
+    def raw_member(
+        self,
+        name: str,
+        data: bytes = b"",
+        *,
+        size: int | None = None,
+        directory: bool = False,
+        pad: bool = True,
+        kind: bytes = tarfile.REGTYPE,
+    ) -> bytes:
+        info = tarfile.TarInfo(name)
+        info.size = len(data) if size is None else size
+        info.mode = 0o755 if directory else 0o644
+        info.type = tarfile.DIRTYPE if directory else kind
+        payload = b"" if directory else data
+        header = info.tobuf(format=tarfile.USTAR_FORMAT)
+        padding = b"\0" * ((-len(payload)) % 512) if pad else b""
+        return header + payload + padding
+
+    def gzip_archive(self, *members: bytes, end: bool = True) -> bytes:
+        tail = b"\0" * 1024 if end else b""
+        return gzip.compress(b"".join(members) + tail)
+
     def test_crate_url_is_the_fixed_reviewed_origin(self):
         self.assertEqual(
             trial.CRATE_URL,
@@ -443,7 +469,7 @@ class VendorTests(unittest.TestCase):
             source_hash = self.synthetic_crate(crate)
             package = "a" * 64
             destination = root / "vendor" / "cfg-if"
-            destination.parent.mkdir()
+            destination.parent.mkdir(mode=0o700)
             info = trial.extract_crate_vendor(
                 crate,
                 destination,
@@ -487,7 +513,7 @@ class VendorTests(unittest.TestCase):
                         bundle.addfile(escape, io.BytesIO(b"x"))
                 with self.subTest(kind=member_kind):
                     destination = root / f"vendor-{member_kind}" / "cfg-if"
-                    destination.parent.mkdir()
+                    destination.parent.mkdir(mode=0o700)
                     with self.assertRaises(trial.PreflightError):
                         trial.extract_crate_vendor(
                             crate,
@@ -498,7 +524,7 @@ class VendorTests(unittest.TestCase):
             crate = root / "wrong-source.crate"
             self.synthetic_crate(crate, source=b"different\n")
             destination = root / "vendor-wrong" / "cfg-if"
-            destination.parent.mkdir()
+            destination.parent.mkdir(mode=0o700)
             with self.assertRaises(trial.PreflightError):
                 trial.extract_crate_vendor(
                     crate,
@@ -513,7 +539,7 @@ class VendorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             vendor = root / "vendor"
-            vendor.mkdir()
+            vendor.mkdir(mode=0o700)
             crate = root / "cfg-if-1.0.0.crate"
             source_hash = self.synthetic_crate(crate)
             package = "a" * 64
@@ -593,6 +619,323 @@ class VendorTests(unittest.TestCase):
                     fixture=fixture, home=home, build_home=build_home, vendor=vendor,
                 )
 
+    def test_crate_vendor_bounds_archive_snapshot_before_decoding(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            parent = root / "vendor"
+            parent.mkdir(mode=0o700)
+            destination = parent / "cfg-if"
+            archive = root / "oversized.crate"
+            archive.write_bytes(b"x" * 32)
+            os.chmod(archive, 0o600)
+            for source in (archive, b"x" * 32):
+                with (
+                    self.subTest(source=type(source).__name__),
+                    mock.patch.object(
+                        trial, "MAX_RETAINED_ARCHIVE_BYTES", 16
+                    ),
+                    self.assertRaisesRegex(trial.PreflightError, "byte bound"),
+                ):
+                    trial.extract_crate_vendor(
+                        source,
+                        destination,
+                        expected_source_sha256=None,
+                        expected_package_checksum="a" * 64,
+                    )
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def test_crate_vendor_bounds_decoded_stream_including_metadata(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            parent = root / "vendor"
+            parent.mkdir(mode=0o700)
+            crate = self.gzip_archive(
+                self.raw_member(self.top, directory=True),
+                self.raw_member(f"{self.top}/src", directory=True),
+                self.raw_member(f"{self.top}/src/lib.rs", self.source),
+            )
+            with (
+                mock.patch.object(trial, "MAX_CRATE_DECODED_BYTES", 256),
+                self.assertRaisesRegex(trial.PreflightError, "decoded"),
+            ):
+                trial.extract_crate_vendor(
+                    crate,
+                    parent / "cfg-if",
+                    expected_source_sha256=None,
+                    expected_package_checksum="a" * 64,
+                )
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_crate_vendor_bounds_members_total_bytes_and_member_count(self):
+        crate = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(f"{self.top}/src", directory=True),
+            self.raw_member(f"{self.top}/Cargo.toml", b"c" * 12),
+            self.raw_member(f"{self.top}/src/lib.rs", self.source),
+        )
+        cases = (
+            ("member", {"MAX_CRATE_MEMBER_BYTES": 16}, "member exceeds"),
+            ("cumulative", {"MAX_CRATE_EXTRACTED_BYTES": 30}, "cumulative"),
+            ("members", {"MAX_CRATE_MEMBERS": 2}, "member count"),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw) / "vendor"
+            parent.mkdir(mode=0o700)
+            for label, overrides, error in cases:
+                with (
+                    self.subTest(case=label),
+                    mock.patch.multiple(trial, **overrides),
+                    self.assertRaisesRegex(trial.PreflightError, error),
+                ):
+                    trial.extract_crate_vendor(
+                        crate,
+                        parent / "cfg-if",
+                        expected_source_sha256=None,
+                        expected_package_checksum="a" * 64,
+                    )
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def test_crate_vendor_rejects_oversized_member_before_reading_it(self):
+        crate = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(f"{self.top}/src/lib.rs", size=1024),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw) / "vendor"
+            parent.mkdir(mode=0o700)
+            read = gzip.GzipFile.read
+            reads = []
+
+            def record_read(stream, size):
+                reads.append(size)
+                return read(stream, size)
+
+            with (
+                mock.patch.object(trial, "MAX_CRATE_MEMBER_BYTES", 16),
+                mock.patch.object(gzip.GzipFile, "read", record_read),
+                self.assertRaisesRegex(trial.PreflightError, "member exceeds"),
+            ):
+                trial.extract_crate_vendor(
+                    crate,
+                    parent / "cfg-if",
+                    expected_source_sha256=None,
+                    expected_package_checksum="a" * 64,
+                )
+            self.assertEqual(reads, [512, 512])
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_crate_vendor_accepts_a_bounded_gnu_long_name(self):
+        name = f"{self.top}/" + "a" * 110
+        crate = self.gzip_archive(
+            self.raw_member("long-name", name.encode() + b"\0",
+                            kind=tarfile.GNUTYPE_LONGNAME),
+            self.raw_member(f"{self.top}/placeholder", b"content"),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            destination = Path(raw) / "cfg-if"
+            trial.extract_crate_vendor(crate, destination, expected_source_sha256=None)
+            self.assertEqual((destination / ("a" * 110)).read_bytes(), b"content")
+
+    def test_crate_vendor_bounds_or_refuses_extensions_before_reading_payloads(self):
+        long_name = self.raw_member(
+            "long-name", f"{self.top}/name\0".encode(), kind=tarfile.GNUTYPE_LONGNAME
+        )
+        cases = (
+            (self.raw_member("long-name", size=4097, kind=tarfile.GNUTYPE_LONGNAME),
+             {}, "metadata exceeds"),
+            (long_name + self.raw_member("long-name", size=1, kind=tarfile.GNUTYPE_LONGNAME),
+             {}, "metadata count"),
+            (long_name + self.raw_member(f"{self.top}/file"),
+             {"MAX_CRATE_MEMBERS": 1}, "member count"),
+            (self.raw_member("pax", size=1, kind=tarfile.XHDTYPE), {}, "PAX metadata"),
+            (self.raw_member("pax", size=1, kind=tarfile.XGLTYPE), {}, "PAX metadata"),
+            (self.raw_member("sparse", kind=tarfile.GNUTYPE_SPARSE), {}, "sparse"),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            for header, limits, error in cases:
+                with (
+                    self.subTest(error=error),
+                    mock.patch.multiple(trial, **limits) if limits else nullcontext(),
+                    self.assertRaisesRegex(trial.PreflightError, error),
+                ):
+                    trial.extract_crate_vendor(
+                        self.gzip_archive(header, end=False), root / "cfg-if",
+                        expected_source_sha256=None,
+                    )
+                self.assertEqual(list(root.iterdir()), [])
+
+    def test_crate_vendor_does_not_accept_short_padding_or_incomplete_end(self):
+        cases = (
+            self.gzip_archive(
+                self.raw_member("long-name", b"name\0", pad=False, kind=tarfile.GNUTYPE_LONGNAME),
+                end=False,
+            ),
+            self.gzip_archive(self.raw_member(f"{self.top}/regular", b"data", pad=False), end=False),
+            self.gzip_archive(self.raw_member(f"{self.top}/regular", b"data"), b"\0" * 512, end=False),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            read = gzip.GzipFile.read
+
+            def stop_at_eof(stream, size):
+                self.assertFalse(exhausted)
+                chunk = read(stream, size)
+                if len(chunk) < size:
+                    exhausted.append(True)
+                return chunk
+
+            for crate in cases:
+                exhausted = []
+                with (
+                    self.subTest(crate=crate),
+                    mock.patch.object(gzip.GzipFile, "read", stop_at_eof),
+                    mock.patch.object(gzip.GzipFile, "seek", side_effect=AssertionError("seek")),
+                    self.assertRaisesRegex(trial.PreflightError, "truncated"),
+                ):
+                    trial.extract_crate_vendor(crate, root / "cfg-if", expected_source_sha256=None)
+                self.assertEqual(list(root.iterdir()), [])
+                self.assertTrue(exhausted)
+
+    def test_crate_vendor_rejects_truncated_streams_without_published_state(self):
+        valid = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(f"{self.top}/src/lib.rs", self.source),
+        )
+        short_member = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(
+                f"{self.top}/src/lib.rs", b"short", size=20, pad=False
+            ),
+            end=False,
+        )
+        cases = (
+            ("gzip", valid[: len(valid) // 2]),
+            ("gzip trailer", valid[:-1]),
+            ("member", short_member),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw) / "vendor"
+            parent.mkdir(mode=0o700)
+            for label, data in cases:
+                with (
+                    self.subTest(case=label),
+                    self.assertRaisesRegex(
+                        trial.PreflightError, "could not extract"
+                    ),
+                ):
+                    trial.extract_crate_vendor(
+                        data,
+                        parent / "cfg-if",
+                        expected_source_sha256=None,
+                        expected_package_checksum="a" * 64,
+                    )
+                self.assertEqual(list(parent.iterdir()), [])
+
+    def test_crate_vendor_never_replaces_existing_or_leaves_partial_trees(self):
+        valid = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(f"{self.top}/src", directory=True),
+            self.raw_member(f"{self.top}/src/lib.rs", self.source),
+        )
+        partial = self.gzip_archive(
+            self.raw_member(self.top, directory=True),
+            self.raw_member(f"{self.top}/Cargo.toml", b"c" * 12),
+            self.raw_member(f"{self.top}/src/lib.rs", b"x" * 32),
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            parent = Path(raw) / "vendor"
+            parent.mkdir(mode=0o700)
+            destination = parent / "cfg-if"
+            for existing in ("dir", "file"):
+                if existing == "dir":
+                    destination.mkdir(mode=0o700)
+                else:
+                    destination.write_bytes(b"keep")
+                before = os.lstat(destination)
+                with self.assertRaisesRegex(
+                    trial.PreflightError, "already exists"
+                ):
+                    trial.extract_crate_vendor(
+                        valid,
+                        destination,
+                        expected_source_sha256=None,
+                        expected_package_checksum="a" * 64,
+                    )
+                after = os.lstat(destination)
+                self.assertEqual(
+                    (before.st_dev, before.st_ino, before.st_mode),
+                    (after.st_dev, after.st_ino, after.st_mode),
+                )
+                if existing == "dir":
+                    self.assertEqual(list(destination.iterdir()), [])
+                    destination.rmdir()
+                else:
+                    self.assertEqual(destination.read_bytes(), b"keep")
+                    destination.unlink()
+            with (
+                mock.patch.object(trial, "MAX_CRATE_MEMBER_BYTES", 16),
+                self.assertRaisesRegex(
+                    trial.PreflightError, "member exceeds"
+                ),
+            ):
+                trial.extract_crate_vendor(
+                    partial,
+                    destination,
+                    expected_source_sha256=None,
+                    expected_package_checksum="a" * 64,
+                )
+            self.assertEqual(list(parent.iterdir()), [])
+            os.chmod(parent, 0o755)
+            with self.assertRaisesRegex(trial.PreflightError, "not private"):
+                trial.extract_crate_vendor(
+                    valid,
+                    destination,
+                    expected_source_sha256=None,
+                    expected_package_checksum="a" * 64,
+                )
+
+    def test_vendor_checksum_creation_is_exclusive_and_case_insensitive(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            directory = root / "pkg"
+            directory.mkdir(mode=0o700)
+            variant = directory / ".Cargo-Checksum.json"
+            variant.write_bytes(b"keep")
+            with self.assertRaisesRegex(
+                trial.PreflightError, "already exists"
+            ):
+                trial.write_vendor_checksum(directory, package=None)
+            self.assertEqual(variant.read_bytes(), b"keep")
+            self.assertEqual(os.listdir(directory), [".Cargo-Checksum.json"])
+            variant.unlink()
+            target = root / "target"
+            target.write_bytes(b"keep")
+            (directory / ".cargo-checksum.json").symlink_to(target)
+            with self.assertRaisesRegex(
+                trial.PreflightError, "already exists"
+            ):
+                trial.write_vendor_checksum(directory, package=None)
+            self.assertEqual(target.read_bytes(), b"keep")
+            (directory / ".cargo-checksum.json").unlink()
+            crate = self.gzip_archive(
+                self.raw_member(self.top, directory=True),
+                self.raw_member(
+                    f"{self.top}/.Cargo-Checksum.json", b"{}"
+                ),
+                self.raw_member(f"{self.top}/src/lib.rs", self.source),
+            )
+            parent = root / "vendor"
+            parent.mkdir(mode=0o700)
+            with self.assertRaisesRegex(trial.PreflightError, "checksum"):
+                trial.extract_crate_vendor(
+                    crate,
+                    parent / "cfg-if",
+                    expected_source_sha256=None,
+                    expected_package_checksum="a" * 64,
+                )
+            self.assertEqual(list(parent.iterdir()), [])
+
     def test_negative_failure_matches_cargo_1_100_1_offline_diagnostic(self):
         # Cargo's resolver reports the package name, not its version. The
         # fixture's frozen manifest and lock bind cfg-if to exactly 1.0.0.
@@ -630,6 +973,464 @@ class VendorTests(unittest.TestCase):
                     ),
                     accepted,
                 )
+
+
+class RetainedRegistryVendorTests(unittest.TestCase):
+    name = "alloto-retained"
+    version = "1.2.3"
+    source = b"pub fn retained() -> u8 { 1 }\n"
+
+    def private_root(self, raw: str) -> Path:
+        root = Path(raw)
+        os.chmod(root, 0o700)
+        return root
+
+    def retained_root(self, base: Path) -> Path:
+        root = base / "retained"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        return root
+
+    def vendor_root(self, base: Path) -> Path:
+        return base / "vendor"
+
+    def binding(self, root: Path) -> dict:
+        info = os.lstat(root)
+        return {
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "uid": info.st_uid,
+            "mode": stat.S_IMODE(info.st_mode),
+        }
+
+    def pins(self, *records: dict) -> dict:
+        return {
+            (record["name"], record["version"]): {
+                "name": record["name"],
+                "version": record["version"],
+                "checksum": record["sha256"],
+            }
+            for record in records
+        }
+
+    def write_crate(
+        self,
+        root: Path,
+        *,
+        name: str | None = None,
+        version: str | None = None,
+        source: bytes | None = None,
+    ) -> dict:
+        name = self.name if name is None else name
+        version = self.version if version is None else version
+        source = self.source if source is None else source
+        top = f"{name}-{version}"
+        path = root / f"{top}.crate"
+        with tarfile.open(path, mode="w:gz") as bundle:
+            def add_dir(member: str) -> None:
+                info = tarfile.TarInfo(member)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                bundle.addfile(info)
+
+            def add_file(member: str, data: bytes) -> None:
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                info.mode = 0o644
+                bundle.addfile(info, io.BytesIO(data))
+
+            add_dir(top)
+            add_dir(f"{top}/src")
+            add_file(
+                f"{top}/Cargo.toml",
+                f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
+            )
+            add_file(f"{top}/src/lib.rs", source)
+        os.chmod(path, 0o600)
+        data = path.read_bytes()
+        return {
+            "name": name,
+            "version": version,
+            "sha256": sha256_bytes(data),
+            "bytes": len(data),
+        }
+
+    def test_reviewed_registry_pins_are_the_exact_42_records(self):
+        pins = trial.reviewed_registry_pins()
+        self.assertEqual(len(pins), 638)
+        self.assertEqual(
+            pins[("cfg-if", "1.0.5")]["checksum"],
+            "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600",
+        )
+        # The #57 fixture's cfg-if 1.0.0 is deliberately not a #42 pin.
+        self.assertNotIn(("cfg-if", "1.0.0"), pins)
+
+    def test_retained_archives_are_rehashed_and_extracted_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            with (
+                mock.patch.object(
+                    trial, "reviewed_registry_pins", return_value=self.pins(record)
+                ),
+                mock.patch.object(
+                    trial, "_stage_crate_tree", wraps=trial._stage_crate_tree
+                ) as extract,
+            ):
+                info = trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+            destination = vendor / self.name
+            extract.assert_called_once()
+            self.assertEqual(info["packages"], 1)
+            self.assertEqual(info["files"], 2)
+            self.assertEqual(info["bytes"], record["bytes"])
+            self.assertEqual(
+                info["entries"],
+                {
+                    self.name: {
+                        "name": self.name,
+                        "version": self.version,
+                        "package": record["sha256"],
+                        "file_count": 2,
+                    }
+                },
+            )
+            checksum = trial.read_vendor_checksum(destination)
+            self.assertEqual(checksum["package"], record["sha256"])
+            self.assertEqual(
+                checksum["files"]["src/lib.rs"], sha256_bytes(self.source)
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(destination).st_mode), 0o755)
+            self.assertEqual(
+                stat.S_IMODE(os.lstat(vendor).st_mode) & 0o077, 0
+            )
+
+    def test_duplicate_names_get_unique_directory_entries(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            first = self.write_crate(retained, version="1.0.0")
+            second = self.write_crate(retained, version="2.0.0")
+            pins = self.pins(first, second)
+            original = trial.rename_exclusive
+            published = []
+
+            def publish(source_fd, source_name, destination_fd, name, **kwargs):
+                self.assertFalse(os.path.lexists(vendor))
+                self.assertEqual(name, vendor.name)
+                original(source_fd, source_name, destination_fd, name, **kwargs)
+                published.append(sorted(os.listdir(vendor)))
+
+            with (
+                mock.patch.object(trial, "reviewed_registry_pins", return_value=pins),
+                mock.patch.object(trial, "rename_exclusive", side_effect=publish),
+            ):
+                info = trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[first, second],
+                    destination=vendor,
+                )
+            self.assertEqual(
+                sorted(info["entries"]), [f"{self.name}-1.0.0", f"{self.name}-2.0.0"]
+            )
+            self.assertFalse((vendor / self.name).exists())
+            self.assertTrue((vendor / f"{self.name}-1.0.0").is_dir())
+            self.assertTrue((vendor / f"{self.name}-2.0.0").is_dir())
+            self.assertEqual(published, [[f"{self.name}-1.0.0", f"{self.name}-2.0.0"]])
+
+    def test_binding_changes_are_refused_before_any_extraction(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            binding = self.binding(retained)
+            for key, value in (
+                ("dev", binding["dev"] + 1),
+                ("ino", binding["ino"] + 1),
+                ("uid", os.geteuid() + 1),
+                ("mode", 0o755),
+            ):
+                with self.subTest(field=key):
+                    changed = dict(binding)
+                    changed[key] = value
+                    with (
+                        mock.patch.object(
+                            trial, "reviewed_registry_pins", return_value=pins
+                        ),
+                        self.assertRaisesRegex(trial.PreflightError, "binding"),
+                    ):
+                        trial.vendor_retained_registry_archives(
+                            retained,
+                            binding=changed,
+                            records=[record],
+                            destination=vendor,
+                        )
+                    self.assertFalse((vendor / self.name).exists())
+            os.chmod(retained, 0o755)
+            with self.assertRaisesRegex(trial.PreflightError, "not private"):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=binding,
+                    records=[record],
+                    destination=vendor,
+                )
+
+    def test_records_must_cover_the_complete_verified_plan(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            other_pin = {
+                "name": "alloto-other",
+                "version": "9.9.9",
+                "checksum": "a" * 64,
+            }
+            partial = {**pins, ("alloto-other", "9.9.9"): other_pin}
+            cases = (
+                ("none", [], pins, "empty"),
+                ("partial", [record], partial, "partial"),
+                ("extra", [{**record, "name": "alloto-extra"}], pins, "reviewed #42"),
+                (
+                    "checksum",
+                    [{**record, "sha256": "0" * 64}],
+                    pins,
+                    "checksum changed",
+                ),
+                (
+                    "fields",
+                    [{**record, "extra": 1}],
+                    pins,
+                    "fields changed",
+                ),
+                (
+                    "oversized",
+                    [{**record, "bytes": trial.MAX_RETAINED_ARCHIVE_BYTES + 1}],
+                    pins,
+                    "byte bound",
+                ),
+            )
+            for label, records, plan, error in cases:
+                with self.subTest(case=label):
+                    with (
+                        mock.patch.object(
+                            trial, "reviewed_registry_pins", return_value=plan
+                        ),
+                        self.assertRaisesRegex(trial.PreflightError, error),
+                    ):
+                        trial.vendor_retained_registry_archives(
+                            retained,
+                            binding=self.binding(retained),
+                            records=records,
+                            destination=vendor,
+                        )
+                    self.assertFalse((vendor / self.name).exists())
+            with (
+                mock.patch.object(trial, "reviewed_registry_pins", return_value=pins),
+                mock.patch.object(
+                    trial, "MAX_RETAINED_TOTAL_BYTES", record["bytes"] - 1
+                ),
+                self.assertRaisesRegex(trial.PreflightError, "total byte bound"),
+            ):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+
+    def test_directory_archive_and_destination_changes_fail_closed(self):
+        def run(retained: Path, vendor: Path, record: dict, pins: dict):
+            with mock.patch.object(
+                trial, "reviewed_registry_pins", return_value=pins
+            ):
+                return trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            archive = retained / f"{self.name}-{self.version}.crate"
+            original = archive.read_bytes()
+            archive.write_bytes(b"x" * len(original))
+            with self.assertRaisesRegex(trial.PreflightError, "checksum changed"):
+                run(retained, vendor, record, pins)
+            self.assertFalse((vendor / self.name).exists())
+            archive.write_bytes(original)
+            archive.unlink()
+            with self.assertRaisesRegex(trial.PreflightError, "partial"):
+                run(retained, vendor, record, pins)
+            archive.symlink_to(retained / "elsewhere")
+            with self.assertRaisesRegex(trial.PreflightError, "missing or unsafe"):
+                run(retained, vendor, record, pins)
+            archive.unlink()
+            archive.write_bytes(original)
+            os.chmod(archive, 0o600)
+            (retained / "unexpected.crate").write_bytes(b"x")
+            with self.assertRaisesRegex(trial.PreflightError, "unexpected entries"):
+                run(retained, vendor, record, pins)
+            (retained / "unexpected.crate").unlink()
+            parent = base / "public"
+            parent.mkdir(mode=0o755)
+            os.chmod(parent, 0o755)
+            with self.assertRaisesRegex(trial.PreflightError, "not private"):
+                run(retained, parent / vendor.name, record, pins)
+
+    def test_retained_archive_is_extracted_from_the_verified_snapshot(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            archive = retained / f"{self.name}-{self.version}.crate"
+            original = archive.read_bytes()
+            original_extract = trial._stage_crate_tree
+
+            def replace_archive_then_extract(crate, destination, **kwargs):
+                archive.unlink()
+                archive.write_bytes(b"replacement that must not be read")
+                return original_extract(crate, destination, **kwargs)
+
+            with (
+                mock.patch.object(
+                    trial, "reviewed_registry_pins", return_value=self.pins(record)
+                ),
+                mock.patch.object(
+                    trial,
+                    "_stage_crate_tree",
+                    side_effect=replace_archive_then_extract,
+                ) as extract,
+            ):
+                info = trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+            extract.assert_called_once()
+            self.assertIsInstance(extract.call_args.args[0], bytes)
+            self.assertEqual(extract.call_args.args[0], original)
+            self.assertEqual(info["packages"], 1)
+            checksum = trial.read_vendor_checksum(vendor / self.name)
+            self.assertEqual(
+                checksum["files"]["src/lib.rs"], sha256_bytes(self.source)
+            )
+
+    def test_retained_vendor_failure_publishes_nothing(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            first = self.write_crate(retained, version="1.0.0")
+            second = self.write_crate(
+                retained, version="2.0.0", source=b"y" * 200
+            )
+            pins = self.pins(first, second)
+            with (
+                mock.patch.object(
+                    trial, "reviewed_registry_pins", return_value=pins
+                ),
+                mock.patch.object(trial, "MAX_CRATE_MEMBER_BYTES", 100),
+                self.assertRaisesRegex(
+                    trial.PreflightError, "member exceeds"
+                ),
+            ):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[first, second],
+                    destination=vendor,
+                )
+            self.assertEqual(os.listdir(base), [retained.name])
+
+    def test_retained_vendor_refuses_an_existing_destination(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            first = self.write_crate(retained, version="1.0.0")
+            second = self.write_crate(retained, version="2.0.0")
+            pins = self.pins(first, second)
+            for kind in ("directory", "file", "dangling link"):
+                with self.subTest(kind=kind):
+                    if kind == "directory":
+                        vendor.mkdir(mode=0o700)
+                    elif kind == "file":
+                        vendor.write_bytes(b"keep")
+                    else:
+                        vendor.symlink_to(base / "absent")
+                    before = vendor.lstat()
+                    with (
+                        mock.patch.object(trial, "reviewed_registry_pins", return_value=pins),
+                        self.assertRaisesRegex(trial.PreflightError, "already exists"),
+                    ):
+                        trial.vendor_retained_registry_archives(
+                            retained, binding=self.binding(retained), records=[first, second],
+                            destination=vendor,
+                        )
+                    self.assertEqual(vendor.lstat(), before)
+                    if kind == "directory":
+                        vendor.rmdir()
+                    else:
+                        vendor.unlink()
+
+    def test_retained_vendor_leaves_a_destination_created_at_publish_time(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            first = self.write_crate(retained, version="1.0.0")
+            second = self.write_crate(retained, version="2.0.0")
+            pins = self.pins(first, second)
+            original = trial.rename_exclusive
+            created = []
+
+            def publish(source_fd, source_name, destination_fd, name, **kwargs):
+                self.assertEqual(name, vendor.name)
+                vendor.mkdir(mode=0o700)
+                created.append(vendor.stat().st_ino)
+                return original(
+                    source_fd, source_name, destination_fd, name, **kwargs
+                )
+
+            with (
+                mock.patch.object(
+                    trial, "reviewed_registry_pins", return_value=pins
+                ),
+                mock.patch.object(
+                    trial, "rename_exclusive", side_effect=publish
+                ),
+                self.assertRaisesRegex(
+                    trial.PreflightError, "already exists"
+                ),
+            ):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[first, second],
+                    destination=vendor,
+                )
+            self.assertEqual([vendor.stat().st_ino], created)
+            self.assertEqual(os.listdir(vendor), [])
+            self.assertEqual(sorted(os.listdir(base)), [retained.name, vendor.name])
 
 
 class LaunchTests(unittest.TestCase):

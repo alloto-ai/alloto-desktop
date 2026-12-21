@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1259,6 +1260,285 @@ class SyntheticGitTests(unittest.TestCase):
                         self.verify(scratch, self.fixture, self.packages)
 
 
+class SealedStoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._base = tempfile.TemporaryDirectory()
+        cls.base = Path(cls._base.name)
+        for name in ("home", "tmp", "template"):
+            (cls.base / name).mkdir()
+        cls.fixture = build_fixture_repo(cls.base)
+        cls.packages = fixture_packages(cls.fixture)
+        cls.counter = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._base.cleanup()
+
+    def new_scratch(self) -> Path:
+        type(self).counter += 1
+        return prepare_scratch(self.base, f"sealed-{self.counter}")
+
+    def verify(self, scratch: Path, *, capture: bool = True, report=None):
+        report = intake.new_report() if report is None else report
+        result = intake.verify_fixed_git_source(
+            scratch,
+            url=self.fixture["url"],
+            rev=self.fixture["commit"],
+            packages=self.packages,
+            approved_urls=frozenset((self.fixture["url"],)),
+            approved_revs=frozenset((self.fixture["commit"],)),
+            allowed_protocol="file",
+            report=report,
+            _capture_store=capture,
+        )
+        return result, report
+
+    def capture(self, scratch: Path):
+        return intake._capture_verified_store(
+            scratch,
+            scratch / intake.REPOSITORY_NAME,
+            origin=self.fixture["url"],
+            revision=self.fixture["commit"],
+        )
+
+    def require_store(self, proof, scratch):
+        with (
+            mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]),
+            mock.patch.object(intake, "GIT_SOURCE_REV", self.fixture["commit"]),
+        ):
+            return intake.require_verified_git_store(proof, scratch=scratch)
+
+    def test_default_verify_does_not_capture_or_hash_and_returns_plain_report(self):
+        scratch = self.new_scratch()
+        with mock.patch.object(
+            intake,
+            "_capture_verified_store",
+            side_effect=AssertionError("default path captured the store"),
+        ):
+            result, report = self.verify(scratch, capture=False)
+        self.assertIs(type(result), dict)
+        self.assertIs(result, report["git"])
+        self.assertEqual(result["commit"], self.fixture["commit"])
+        self.assertNotIn("store_sha256", result)
+        self.assertNotIn("store_entries", result)
+
+    def test_capture_is_opt_in_and_returns_only_the_immutable_proof(self):
+        scratch = self.new_scratch()
+        proof, report = self.verify(scratch)
+        self.assertNotIn("store_sha256", report["git"])
+        self.assertNotIn("proof", report)
+        report["git"]["tree"] = None
+        summary = self.require_store(proof, scratch)
+        self.assertEqual(summary["origin"], self.fixture["url"])
+        self.assertEqual(summary["revision"], FIXTURE_COMMIT)
+        self.assertEqual(summary["tree"], FIXTURE_TREE)
+        self.assertEqual(summary["store_bytes"], report["git"]["fetched_bytes"])
+        self.assertLessEqual(summary["store_bytes"], intake.MAX_FETCHED_BYTES)
+        self.assertLessEqual(summary["store_entries"], intake.MAX_REPOSITORY_FILES)
+        self.assertRegex(summary["store_sha256"], r"^[0-9a-f]{64}$")
+        # Neither the mutable report nor the underlying store snapshot is authority.
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            self.require_store(report["git"], scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            self.require_store(self.capture(scratch), scratch)
+
+    def test_copied_or_reconstructed_proof_is_rejected(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "cannot be copied"):
+            copy.copy(proof)
+        with self.assertRaisesRegex(intake.PreflightError, "cannot be copied"):
+            copy.deepcopy(proof)
+        forged = type(proof)()
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            self.require_store(forged, scratch)
+
+    def test_expired_proof_is_rejected_before_hashing(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with (
+            mock.patch.object(intake.time, "monotonic", return_value=float("inf")),
+            mock.patch.object(intake, "_hash_store", side_effect=AssertionError("hashed after expiry")),
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "expired"):
+                self.require_store(proof, scratch)
+
+    def test_verified_store_rejects_origin_and_revision_mismatch(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with mock.patch.object(
+            intake, "_hash_store", side_effect=AssertionError("hashed before pin check")
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "reviewed Git origin"):
+                intake.require_verified_git_store(proof, scratch=scratch)
+            with mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]):
+                with self.assertRaisesRegex(intake.PreflightError, "reviewed Git revision"):
+                    intake.require_verified_git_store(proof, scratch=scratch)
+
+    def test_recheck_rejects_changed_roots_or_inventory_before_hashing(self):
+        for relative, expected_error in (
+            (".", "scratch directory changed identity"),
+            ("repo.git", "repository changed identity"),
+            ("repo.git/objects/pack", "inventory changed"),
+            ("repo.git/shallow", "inventory changed"),
+            ("repo.git/HEAD", "inventory changed"),
+        ):
+            with self.subTest(relative=relative):
+                scratch = self.new_scratch()
+                proof, _report = self.verify(scratch)
+                path = scratch / relative
+                if path.name == "HEAD":
+                    with path.open("ab") as handle:
+                        handle.write(b"\n")
+                else:
+                    # Keep the old inode live so this cannot depend on reuse.
+                    old = self.base / f"displaced-{scratch.name}"
+                    path.rename(old)
+                    if old.is_dir():
+                        shutil.copytree(old, path)
+                    else:
+                        shutil.copyfile(old, path)
+                with mock.patch.object(
+                    intake, "_hash_store", side_effect=AssertionError("hashed changed store")
+                ):
+                    with self.assertRaisesRegex(intake.PreflightError, expected_error):
+                        self.require_store(proof, scratch)
+
+    def test_proof_exposes_no_writable_tree_claim(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with self.assertRaises(AttributeError):
+            object.__setattr__(proof, "tree", None)
+
+    def test_unrelated_store_with_same_commit_is_rejected(self):
+        first = self.new_scratch()
+        second = self.new_scratch()
+        first_proof, first_report = self.verify(first)
+        _, second_report = self.verify(second, capture=False)
+        self.assertEqual(first_report["git"]["commit"], second_report["git"]["commit"])
+        with self.assertRaisesRegex(
+            intake.PreflightError, "original sealed scratch"
+        ):
+            self.require_store(first_proof, second)
+
+    def test_new_capture_supersedes_previous_handle(self):
+        first = self.new_scratch()
+        first_proof, _report = self.verify(first)
+        second = self.new_scratch()
+        second_proof, _report = self.verify(second)
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            self.require_store(first_proof, first)
+        self.assertEqual(self.require_store(second_proof, second)["tree"], FIXTURE_TREE)
+
+    def test_sealed_store_snapshot_mutation_is_rejected(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        self.require_store(proof, scratch)
+        (scratch / intake.REPOSITORY_NAME / "shallow").write_bytes(b"0" * 40 + b"\n")
+        with self.assertRaisesRegex(intake.PreflightError, "bytes changed"):
+            self.require_store(proof, scratch)
+
+    def test_sealed_store_is_rejected_after_scratch_removal(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        shutil.rmtree(scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "no longer available"):
+            self.require_store(proof, scratch)
+
+    def test_capture_checks_aggregate_budget_before_any_read(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        with (
+            mock.patch.object(intake, "MAX_FETCHED_BYTES", 1),
+            mock.patch.object(
+                intake,
+                "_hash_store",
+                side_effect=AssertionError("hashed past the aggregate bound"),
+            ),
+            mock.patch.object(
+                intake.os,
+                "read",
+                side_effect=AssertionError("read past the aggregate bound"),
+            ),
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "byte bound"):
+                self.capture(scratch)
+
+    def test_hash_entry_never_opens_or_reads_past_its_budget(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        repo = scratch / intake.REPOSITORY_NAME
+        descriptor, _identity = intake._open_checked_dir(repo, private=False)
+        try:
+            files, _directories = intake._scan_store(descriptor)
+        finally:
+            os.close(descriptor)
+        path, record = max(files.items(), key=lambda item: item[1].size)
+        parent = os.open(
+            str((repo / path).parent),
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+        )
+        try:
+            with (
+                mock.patch.object(
+                    intake.os,
+                    "open",
+                    side_effect=AssertionError("opened past the budget"),
+                ),
+                mock.patch.object(
+                    intake.os,
+                    "read",
+                    side_effect=AssertionError("read past the budget"),
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    intake.PreflightError, "aggregate byte budget"
+                ):
+                    intake._hash_store_entry(
+                        parent,
+                        os.path.basename(path),
+                        record,
+                        remaining=record.size - 1,
+                    )
+        finally:
+            os.close(parent)
+
+    def test_capture_rejects_symlinked_store_directory(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        outside = Path(tempfile.mkdtemp(dir=str(self.base)))
+        objects = scratch / intake.REPOSITORY_NAME / "objects"
+        shutil.rmtree(objects)
+        os.symlink(outside, objects)
+        with self.assertRaisesRegex(intake.PreflightError, "symbolic link"):
+            self.capture(scratch)
+
+    def test_capture_rejects_hard_linked_store_entry(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        repo = scratch / intake.REPOSITORY_NAME
+        target = repo / "HEAD"
+        decoy = repo / "config"
+        os.unlink(decoy)
+        os.link(target, decoy)
+        with self.assertRaisesRegex(intake.PreflightError, "hard link"):
+            self.capture(scratch)
+
+    def test_capture_rejects_a_store_outside_the_fixed_repository(self):
+        scratch = self.new_scratch()
+        self.verify(scratch)
+        with self.assertRaisesRegex(
+            intake.PreflightError, "fixed scratch repository"
+        ):
+            intake._capture_verified_store(
+                scratch,
+                scratch / "other.git",
+                origin=self.fixture["url"],
+                revision=self.fixture["commit"],
+            )
+
+
 @unittest.skipUnless(os.name == "posix", "requires a POSIX child shell")
 class BoundedRunGitTests(unittest.TestCase):
     def setUp(self):
@@ -1409,6 +1689,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             calls.append(
                 {
@@ -1419,6 +1700,7 @@ class RunIntakeTests(unittest.TestCase):
                     "approved_urls": approved_urls,
                     "approved_revs": approved_revs,
                     "allowed_protocol": allowed_protocol,
+                    "_capture_store": _capture_store,
                     "names": sorted(path.name for path in scratch.iterdir()),
                 }
             )
@@ -1454,6 +1736,7 @@ class RunIntakeTests(unittest.TestCase):
         self.assertEqual(call["approved_urls"], intake.APPROVED_GIT_SOURCE_URLS)
         self.assertEqual(call["approved_revs"], intake.APPROVED_GIT_SOURCE_REVS)
         self.assertEqual(call["allowed_protocol"], "https")
+        self.assertFalse(call["_capture_store"])
         self.assertEqual(call["names"], ["home", "hooks", "template", "tmp"])
         self.assertEqual(len(call["packages"]), 18)
         self.assertEqual(report["status"], "passed")
@@ -1496,6 +1779,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,
@@ -1535,6 +1819,7 @@ class RunIntakeTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,
@@ -1724,6 +2009,7 @@ class RefusalTests(unittest.TestCase):
             approved_revs,
             allowed_protocol,
             report,
+            _capture_store=False,
         ):
             report["git"] = {
                 "url": url,

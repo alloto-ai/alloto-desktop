@@ -17,6 +17,7 @@ use alloto_core::install::{
     self, ClientInstall, Detection, ErrorCode as InstallErrorCode, Issue as InstallIssue,
     SCOPE_NATIVE,
 };
+use alloto_core::models as model_api;
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
@@ -392,6 +393,7 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.undo_nothing_changed(),
         copy.backups_heading(),
         copy.backup_empty(),
+        copy.retained_files_note(),
         copy.undo_note(),
         copy.restart_note(),
         copy.cherry_note(),
@@ -2264,6 +2266,7 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
             .iter()
             .any(|line| line.contains("还没有接通更新检查"))
     );
+    assert!(settings.iter().any(|line| line.contains("不会自动清理")));
     let up_to_date = session
         .copy()
         .update_state(&ui::model::UpdateState::UpToDate);
@@ -2292,6 +2295,7 @@ impl CoreApi for KeyEntryCore {
                     display_name: "Test Model".to_owned(),
                 }],
             },
+            shared_catalog: None,
             endpoint: None,
         })
     }
@@ -2324,6 +2328,7 @@ impl KeyValidator for AcceptingKeyValidator {
                     display_name: "Test Model".to_owned(),
                 }],
             },
+            shared_catalog: None,
             endpoint: None,
         })
     }
@@ -3671,6 +3676,265 @@ fn injected_detection_without_literal_endpoint_is_disabled() {
     assert!(session.state.catalog.is_none());
     assert!(session.manual_config().is_err());
     assert_no_plaintext_key(&session);
+}
+
+// ---------------------------------------------------------------------------
+// Configuration handoff: only the accepted Test's actual catalog and the key
+// that produced it may reach a recording boundary. No filesystem, credential
+// write, or second model request is involved.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ConfigureRecord {
+    key_matches_expected: bool,
+    catalog_models: Vec<String>,
+    catalog_belongs_to_expected: bool,
+    targets: Vec<Target>,
+}
+
+struct RecordingConfigureCore {
+    inner: ui::ordinary::OrdinaryCore,
+    expected_key: &'static str,
+    records: Rc<RefCell<Vec<ConfigureRecord>>>,
+}
+
+impl RecordingConfigureCore {
+    fn new(
+        inner: ui::ordinary::OrdinaryCore,
+        expected_key: &'static str,
+        records: Rc<RefCell<Vec<ConfigureRecord>>>,
+    ) -> Self {
+        Self {
+            inner,
+            expected_key,
+            records,
+        }
+    }
+}
+
+impl CoreApi for RecordingConfigureCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
+        panic!("a validated handoff must never use the presentation configure path");
+    }
+
+    fn configure_validated(
+        &mut self,
+        key: &ApiKey,
+        catalog: &model_api::Catalog,
+        targets: &[Target],
+    ) -> Option<Report> {
+        let parsed = model_api::ApiKey::parse(key.expose()).ok();
+        self.records.borrow_mut().push(ConfigureRecord {
+            key_matches_expected: key.expose() == self.expected_key,
+            catalog_models: catalog
+                .models()
+                .iter()
+                .map(|model| model.id.clone())
+                .collect(),
+            catalog_belongs_to_expected: parsed
+                .as_ref()
+                .is_some_and(|parsed| catalog.belongs_to(parsed)),
+            targets: targets.to_vec(),
+        });
+        let mut report = self.inner.status();
+        report.outcomes = targets
+            .iter()
+            .map(|target| TargetOutcome {
+                target: target.clone(),
+                status: OutcomeStatus::Configured,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: false,
+            })
+            .collect();
+        report.issue = None;
+        Some(report)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            demo_token: false,
+            configure: true,
+            undo: false,
+            sync_models: false,
+            automatic_sync_models: false,
+            check_updates: false,
+        }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        self.inner.key_validator()
+    }
+}
+
+fn recording_loopback_session(
+    port: u16,
+    api: Arc<SyntheticCredentials>,
+    expected_key: &'static str,
+) -> (UiSession, Rc<RefCell<Vec<ConfigureRecord>>>) {
+    let inner =
+        ui::ordinary::OrdinaryCore::with_test_endpoint(native_inventory(&["claude-code"]), port)
+            .expect("literal loopback endpoint");
+    let records = Rc::new(RefCell::new(Vec::new()));
+    let core = RecordingConfigureCore::new(inner, expected_key, records.clone());
+    (
+        UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api),
+        records,
+    )
+}
+
+#[test]
+fn ordinary_configuration_handoff_uses_unsaved_b_and_its_catalog_with_one_request() {
+    const SAVED_A: &str = "sk-saved-a";
+    const DRAFT_B: &str = "sk-private-draft-b";
+
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"},{"id":"beta"}]}"#,
+    )]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some(SAVED_A)));
+    let (mut session, records) = recording_loopback_session(port, api.clone(), DRAFT_B);
+
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Loaded));
+    session
+        .paste_key_text(DRAFT_B)
+        .expect("private unsaved draft B");
+    assert_eq!(
+        api.calls(),
+        vec!["read"],
+        "editing must not touch the store"
+    );
+
+    let job = session.begin_key_test().expect("one explicit Test");
+    assert!(session.apply_key_test(job.execute()));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert!(api.stored_matches(SAVED_A), "the saved system key stays A");
+    assert!(!api.stored_matches(DRAFT_B));
+    assert_eq!(api.calls(), vec!["read"], "the Test must not save B");
+
+    let targets = session.selected_targets();
+    assert!(!targets.is_empty(), "an installed target is selected");
+    let report = session
+        .configure()
+        .expect("configured through the recording boundary");
+    assert_eq!(report.configured_count(), targets.len());
+
+    {
+        let records = records.borrow();
+        assert_eq!(records.len(), 1);
+        let first = &records[0];
+        assert!(first.key_matches_expected, "configuration must use draft B");
+        assert!(
+            first.catalog_belongs_to_expected,
+            "the catalog must stay bound to B"
+        );
+        assert_eq!(first.catalog_models, vec!["alpha", "beta"]);
+        assert_eq!(first.targets, targets);
+    }
+
+    let retried = targets[0].clone();
+    session.retry_target(retried.clone());
+    {
+        let records = records.borrow();
+        assert_eq!(records.len(), 2);
+        let second = &records[1];
+        assert!(second.key_matches_expected, "retry must also use draft B");
+        assert!(second.catalog_belongs_to_expected);
+        assert_eq!(second.catalog_models, vec!["alpha", "beta"]);
+        assert_eq!(second.targets, vec![retried]);
+    }
+
+    // Clearing the draft moves the key revision and revokes the handoff.
+    session.clear_key_draft();
+    assert!(session.configure().is_none());
+    session.retry_target(targets[0].clone());
+    assert_eq!(
+        records.borrow().len(),
+        2,
+        "a cleared key must not reach configuration or retry"
+    );
+
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /v1/models HTTP/1.1"));
+    assert!(
+        requests[0].to_ascii_lowercase().contains(&format!(
+            "authorization: bearer {}",
+            DRAFT_B.to_ascii_lowercase()
+        )),
+        "the one request must carry draft B and no other authorization"
+    );
+    assert!(api.stored_matches(SAVED_A), "A stays the system credential");
+    assert_no_plaintext_key(&session);
+}
+
+#[test]
+fn ordinary_configuration_handoff_refuses_failed_or_late_evidence() {
+    const DRAFT_B: &str = "sk-private-draft-b";
+
+    // A failed Test leaves no key or catalog evidence to hand off.
+    {
+        let (port, count, handle) = loopback_sequence(vec![LoopbackReply::Respond(
+            response_bytes("401 Unauthorized", ""),
+        )]);
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let (mut session, records) = recording_loopback_session(port, api.clone(), DRAFT_B);
+        session.paste_key_text(DRAFT_B).expect("private draft B");
+        let job = session.begin_key_test().expect("Test starts");
+        assert!(session.apply_key_test(job.execute()));
+        assert!(matches!(session.state.key_state, KeyState::Invalid(_)));
+        assert!(session.configure().is_none());
+        session.retry_target(Target::native(ClientId::from_static("claude-code")));
+        assert!(
+            records.borrow().is_empty(),
+            "a failed Test must not configure or retry"
+        );
+        handle.join().expect("loopback server");
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_no_plaintext_key(&session);
+    }
+
+    // A late result for a replaced draft is discarded before configuration.
+    {
+        let (port, request_rx, release, handle) = loopback_held(r#"{"data":[{"id":"alpha"}]}"#);
+        let api = Arc::new(SyntheticCredentials::persistent(None));
+        let (mut session, records) = recording_loopback_session(port, api.clone(), DRAFT_B);
+        session.paste_key_text(DRAFT_B).expect("private draft B");
+        let stale = session.begin_key_test().expect("stale Test");
+        let worker = std::thread::spawn(move || stale.execute());
+        request_rx
+            .recv_timeout(StdDuration::from_secs(5))
+            .expect("request in flight");
+        session
+            .paste_key_text("replacement-draft")
+            .expect("replacement draft");
+        release.send(()).expect("release late response");
+        let late = worker.join().expect("late worker");
+        handle.join().expect("late server");
+        assert!(!session.apply_key_test(late));
+        assert!(session.configure().is_none());
+        session.retry_target(Target::native(ClientId::from_static("claude-code")));
+        assert!(
+            records.borrow().is_empty(),
+            "a late result must not configure or retry"
+        );
+        assert_no_plaintext_key(&session);
+    }
 }
 
 #[test]

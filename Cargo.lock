@@ -169,8 +169,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
  "tokio-rustls",
+ "toml_edit 0.22.27",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zeroize",
@@ -199,6 +201,7 @@ dependencies = [
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "png",
+ "serde_json",
  "zeroize",
 ]
 

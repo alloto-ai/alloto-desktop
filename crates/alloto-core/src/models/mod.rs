@@ -55,4 +55,4 @@ pub use inference::{
 };
 #[cfg(test)]
 pub(crate) use types::RowMetadata;
-pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, Model};
+pub use types::{ApiKey, Catalog, Endpoint, ErrorCode, Issue, MAX_KEY_BYTES, Model};

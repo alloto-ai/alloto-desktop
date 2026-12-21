@@ -159,6 +159,7 @@ fn test_validation() -> KeyValidation {
                 display_name: "Test Model".to_owned(),
             }],
         },
+        shared_catalog: None,
         endpoint: None,
     }
 }
