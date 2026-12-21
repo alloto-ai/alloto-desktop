@@ -138,6 +138,16 @@ const REAL_ARCHIVE_FACTS_REPORT_FILE: &str = "signed-archive-facts-trial.json";
 const REAL_ARCHIVE_FACTS_RECEIPT_KIND: &str = "alloto-macos-signed-archive-staging/v1";
 const REAL_ARCHIVE_FACTS_RECEIPT_SOURCE: &str = "signed-loopback-archive-facts";
 
+/// The native Mach-O slice this test process was built for. The historical
+/// arm64 catalog and the macOS x86_64 runner use the same wire name as the
+/// artifact path (`aarch64` / `x86_64`); no universal or cross-built fixture is
+/// accepted by the workflow.
+const TRIAL_ARCH: Arch = if cfg!(target_arch = "x86_64") {
+    Arch::X86_64
+} else {
+    Arch::Aarch64
+};
+
 static NEXT_TRIAL: AtomicU64 = AtomicU64::new(0);
 
 /// A unique owner-only directory for one trial. It is removed on drop.
@@ -446,7 +456,7 @@ impl SignedTrial {
     }
 
     fn target(&self) -> Target {
-        Target::new(Os::Macos, Arch::Aarch64, MACOS_MINIMUM)
+        Target::new(Os::Macos, TRIAL_ARCH, MACOS_MINIMUM)
     }
 
     fn store(&self) -> CatalogStateStore {
@@ -590,11 +600,12 @@ struct RealDmgTrial {
 
 /// Approved disposable host for the opt-in real-* trials.
 ///
-/// The historical path is a disposable Tart guest. A GitHub-hosted macOS ARM64
+/// The historical path is a disposable Tart guest. A GitHub-hosted macOS
 /// runner is also accepted, but only when every hosted marker and this
-/// repository's identity agree and the Tart marker is absent. A local shell
-/// cannot satisfy either branch, and contradictory markers are refused rather
-/// than guessed.
+/// repository's identity agree and the Tart marker is absent. ``RUNNER_ARCH``
+/// is ``ARM64`` or ``X64``; the caller checks that it agrees with the native
+/// test process. A local shell cannot satisfy either branch, and contradictory
+/// markers are refused rather than guessed.
 fn approved_trial_host(
     tart_ci: Option<&str>,
     github_actions: Option<&str>,
@@ -607,28 +618,44 @@ fn approved_trial_host(
     let hosted = github_actions == Some("true")
         && runner_environment == Some("github-hosted")
         && runner_os == Some("macOS")
-        && runner_arch == Some("ARM64")
+        && matches!(runner_arch, Some("ARM64") | Some("X64"))
         && repository == Some(HOSTED_REPOSITORY);
     match (tart, hosted) {
         (true, false) => Ok("disposable Tart guest"),
-        (false, true) => Ok("GitHub-hosted macOS ARM64 runner"),
+        (false, true) => Ok("GitHub-hosted macOS runner"),
         (true, true) => Err("refuses ambiguous Tart and GitHub-hosted host markers"),
         (false, false) => Err("requires TART_CI=1 in a disposable Tart guest or positive \
-             GitHub-hosted macOS ARM64 runner markers"),
+             GitHub-hosted macOS ARM64 or X64 runner markers"),
     }
 }
 
 /// Prove the approved disposable host from the current environment.
 fn require_approved_trial_host(kind: &str) {
-    if let Err(reason) = approved_trial_host(
+    let runner_arch = env::var(RUNNER_ARCH_ENV).ok();
+    match approved_trial_host(
         env::var(TART_GUEST_ENV).ok().as_deref(),
         env::var(GITHUB_ACTIONS_ENV).ok().as_deref(),
         env::var(RUNNER_ENVIRONMENT_ENV).ok().as_deref(),
         env::var(RUNNER_OS_ENV).ok().as_deref(),
-        env::var(RUNNER_ARCH_ENV).ok().as_deref(),
+        runner_arch.as_deref(),
         env::var(GITHUB_REPOSITORY_ENV).ok().as_deref(),
     ) {
-        panic!("the {kind} signed trial {reason}");
+        Ok(host) => {
+            if host.starts_with("GitHub-hosted") {
+                let expected = match runner_arch.as_deref() {
+                    Some("ARM64") => "aarch64",
+                    Some("X64") => "x86_64",
+                    _ => unreachable!("the hosted marker check requires ARM64 or X64"),
+                };
+                assert_eq!(
+                    std::env::consts::ARCH,
+                    expected,
+                    "the {kind} signed trial runner marker {runner_arch:?} does not match \
+                     this native test process"
+                );
+            }
+        }
+        Err(reason) => panic!("the {kind} signed trial {reason}"),
     }
 }
 
@@ -866,8 +893,8 @@ fn real_archive_facts_config() -> Option<RealArchiveFactsTrial> {
         return None;
     }
     require_approved_trial_host("real-archive-facts");
-    if std::env::consts::ARCH != "aarch64" {
-        panic!("the real-archive-facts signed trial requires an ARM64 host");
+    if !matches!(std::env::consts::ARCH, "aarch64" | "x86_64") {
+        panic!("the real-archive-facts signed trial requires a native arm64 or x86_64 host");
     }
 
     let archive = require_absolute_regular_file(
@@ -1205,7 +1232,7 @@ fn write_trial_report(path: &Path, report: &serde_json::Value) {
 }
 
 fn artifact_path_in_catalog(version: &str, file_name: &str) -> String {
-    format!("v{version}/macos/aarch64/{file_name}")
+    format!("v{version}/macos/{}/{file_name}", TRIAL_ARCH.as_str())
 }
 
 fn catalog_payload(
@@ -1222,7 +1249,7 @@ fn catalog_payload(
             version: Version::parse(release).expect("valid trial release version"),
             artifacts: vec![Artifact {
                 os: Os::Macos,
-                arch: Arch::Aarch64,
+                arch: TRIAL_ARCH,
                 minimum_os: MACOS_MINIMUM,
                 path: artifact_path_in_catalog(release, file_name),
                 size: artifact.len() as u64,
@@ -1739,7 +1766,17 @@ fn real_trial_hosts_are_exactly_tart_or_positive_github_hosted() {
             Some("ARM64"),
             Some(HOSTED_REPOSITORY),
         ),
-        Ok("GitHub-hosted macOS ARM64 runner")
+        Ok("GitHub-hosted macOS runner")
+    );
+    assert_eq!(
+        hosted(
+            Some("true"),
+            Some("github-hosted"),
+            Some("macOS"),
+            Some("X64"),
+            Some(HOSTED_REPOSITORY),
+        ),
+        Ok("GitHub-hosted macOS runner")
     );
 
     let refusals = [
@@ -1779,7 +1816,7 @@ fn real_trial_hosts_are_exactly_tart_or_positive_github_hosted() {
                 Some("true"),
                 Some("github-hosted"),
                 Some("macOS"),
-                Some("X64"),
+                Some("POWERPC"),
                 Some(HOSTED_REPOSITORY),
             ),
         ),
@@ -2434,7 +2471,7 @@ fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer(
 }
 
 #[test]
-#[ignore = "opt-in macOS ARM64 workflow-facts .app.tar.gz staging trial; see README"]
+#[ignore = "opt-in macOS native arm64/x86_64 workflow-facts .app.tar.gz staging trial; see README"]
 fn signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer() {
     let Some(inputs) = real_archive_facts_config() else {
         return;
