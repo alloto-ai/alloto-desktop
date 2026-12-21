@@ -2,9 +2,10 @@
 #
 # The disposable GitHub-hosted macos-15 runner is the isolation boundary. The
 # job builds the existing feature-gated Rust fixture with ordinary locked,
-# online Cargo and runs it against a synthetic HOME and configLibrary. Before
-# and after the run it hashes the runner's original `.claude`, `.codex` and
-# `Library/Application Support/Claude*` trees; any change fails the job.
+# online Cargo and runs only the exact write test against a synthetic HOME and
+# configLibrary. Before and after the run it hashes the runner's original
+# `.claude`, `.codex` and `Library/Application Support/Claude*` trees without
+# following symlinks outside those trees; any change fails the job.
 #
 # The fixture itself refuses to write unless GITHUB_ACTIONS=true and
 # RUNNER_ENVIRONMENT=github-hosted, so a local shell or Tart VM cannot reach
@@ -76,32 +77,63 @@ jobs:
           LC_ALL: C
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/d-claude-home-before.txt"
-          : > "$out"
+          raw="$RUNNER_TEMP/d-claude-home-before.raw"
+          digest="$RUNNER_TEMP/d-claude-home-before.sha256"
+          : > "$raw"
           hash_path() {
             local path="$1"
-            if [ ! -e "$path" ]; then
+            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
               printf 'absent %s\n' "$path"
               return 0
             fi
             printf 'path %s\n' "$path"
+            local listing sorted
+            if ! listing="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
+              return 1
+            fi
+            if ! sorted="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
+              return 1
+            fi
+            if ! find "$path" -xdev -print0 > "$listing"; then
+              return 1
+            fi
+            if ! LC_ALL=C sort -z "$listing" > "$sorted"; then
+              return 1
+            fi
+            local entry target
             while IFS= read -r -d '' entry; do
-              if [ -f "$entry" ]; then
-                shasum -a 256 "$entry"
+              if [ -L "$entry" ]; then
+                if ! target="$(readlink "$entry")"; then
+                  return 1
+                fi
+                printf 'link %s -> %s\n' "$entry" "$target"
+              elif [ -f "$entry" ]; then
+                if ! shasum -a 256 "$entry"; then
+                  return 1
+                fi
               else
                 printf 'entry %s\n' "$entry"
               fi
-            done < <(find -L "$path" -print0 2>/dev/null | LC_ALL=C sort -z)
+            done < "$sorted"
           }
+          status=0
           shopt -s nullglob
           {
-            hash_path "$HOME/.claude"
-            hash_path "$HOME/.codex"
+            hash_path "$HOME/.claude" || status=1
+            hash_path "$HOME/.codex" || status=1
             for path in "$HOME/Library/Application Support"/Claude*; do
-              hash_path "$path"
+              hash_path "$path" || status=1
             done
-          } > "$out"
-          cat "$out"
+          } > "$raw"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the runner home snapshot failed"
+            exit 1
+          fi
+          if ! shasum -a 256 "$raw" > "$digest"; then
+            echo "::error::the runner home snapshot digest failed"
+            exit 1
+          fi
+          cat "$digest"
 
       - name: Create the synthetic HOME and configLibrary
         id: tree
@@ -151,7 +183,7 @@ jobs:
           printf 'synthetic base: %s\n' "$base"
           printf 'synthetic scratch: %s\n' "$scratch"
 
-      - name: Run the synthetic disk round trip
+      - name: Run the exact synthetic disk round trip
         shell: bash
         env:
           SYNTHETIC_HOME: ${{ steps.tree.outputs.home }}
@@ -177,9 +209,24 @@ jobs:
           # only the profile/config surface is redirected to the synthetic tree.
           export CARGO_HOME="$real_home/.cargo"
           export RUSTUP_HOME="$real_home/.rustup"
+          log="$RUNNER_TEMP/d-claude-disk-round-trip.log"
+          : > "$log"
           cd "$GITHUB_WORKSPACE"
           cargo test --locked -p alloto-core --lib --features d-disk-trial \
-            claude_desktop::transition::disk_trial -- --nocapture --test-threads=1
+            claude_desktop::transition::disk_trial::d_disk_round_trip \
+            -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
+          if ! /usr/bin/grep -Eq 'ALLOTO_D_CLAUDE_DISK_RESULT .*"status":"passed"' "$log"; then
+            echo "::error::the fixed disk result did not report a passed executed run"
+            exit 1
+          fi
+          if ! /usr/bin/grep -Fq 'ALLOTO_D_CLAUDE_DISK_PHASE completed' "$log"; then
+            echo "::error::the fixed disk test did not reach the completed phase"
+            exit 1
+          fi
+          if ! /usr/bin/grep -Fq 'test claude_desktop::transition::disk_trial::d_disk_round_trip ... ok' "$log"; then
+            echo "::error::the exact write test did not report an executed pass row"
+            exit 1
+          fi
 
       - name: Verify the runner original home is unchanged
         if: always()
@@ -188,33 +235,69 @@ jobs:
           LC_ALL: C
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/d-claude-home-after.txt"
-          : > "$out"
+          raw="$RUNNER_TEMP/d-claude-home-after.raw"
+          digest="$RUNNER_TEMP/d-claude-home-after.sha256"
+          before="$RUNNER_TEMP/d-claude-home-before.sha256"
+          if [ ! -f "$before" ]; then
+            echo "::error::the before-home digest is missing"
+            exit 1
+          fi
+          : > "$raw"
           hash_path() {
             local path="$1"
-            if [ ! -e "$path" ]; then
+            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
               printf 'absent %s\n' "$path"
               return 0
             fi
             printf 'path %s\n' "$path"
+            local listing sorted
+            if ! listing="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
+              return 1
+            fi
+            if ! sorted="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
+              return 1
+            fi
+            if ! find "$path" -xdev -print0 > "$listing"; then
+              return 1
+            fi
+            if ! LC_ALL=C sort -z "$listing" > "$sorted"; then
+              return 1
+            fi
+            local entry target
             while IFS= read -r -d '' entry; do
-              if [ -f "$entry" ]; then
-                shasum -a 256 "$entry"
+              if [ -L "$entry" ]; then
+                if ! target="$(readlink "$entry")"; then
+                  return 1
+                fi
+                printf 'link %s -> %s\n' "$entry" "$target"
+              elif [ -f "$entry" ]; then
+                if ! shasum -a 256 "$entry"; then
+                  return 1
+                fi
               else
                 printf 'entry %s\n' "$entry"
               fi
-            done < <(find -L "$path" -print0 2>/dev/null | LC_ALL=C sort -z)
+            done < "$sorted"
           }
+          status=0
           shopt -s nullglob
           {
-            hash_path "$HOME/.claude"
-            hash_path "$HOME/.codex"
+            hash_path "$HOME/.claude" || status=1
+            hash_path "$HOME/.codex" || status=1
             for path in "$HOME/Library/Application Support"/Claude*; do
-              hash_path "$path"
+              hash_path "$path" || status=1
             done
-          } > "$out"
-          cat "$out"
-          if ! diff -u "$RUNNER_TEMP/d-claude-home-before.txt" "$out"; then
+          } > "$raw"
+          if [ "$status" -ne 0 ]; then
+            echo "::error::the runner home snapshot failed"
+            exit 1
+          fi
+          if ! shasum -a 256 "$raw" > "$digest"; then
+            echo "::error::the runner home snapshot digest failed"
+            exit 1
+          fi
+          cat "$digest"
+          if ! diff -u "$before" "$digest"; then
             echo "::error::the disk trial changed the runner original home"
             exit 1
           fi
