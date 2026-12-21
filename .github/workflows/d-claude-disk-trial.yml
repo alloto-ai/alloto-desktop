@@ -75,65 +75,99 @@ jobs:
         shell: bash
         env:
           LC_ALL: C
-        run: |
+          SNAPSHOT_PHASE: before
+        run: &snapshot_home |
           set -euo pipefail
-          raw="$RUNNER_TEMP/d-claude-home-before.raw"
-          digest="$RUNNER_TEMP/d-claude-home-before.sha256"
-          : > "$raw"
+          umask 077
+          before="$RUNNER_TEMP/d-claude-home-before.sha256"
+          if [ "$SNAPSHOT_PHASE" = after ] && [ ! -s "$before" ]; then
+            echo "::error::the before-home digest is missing"
+            exit 1
+          fi
+          work="$(mktemp -d "$RUNNER_TEMP/d-claude-hash.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+
+          # Check one component at a time before looking beneath it. Only
+          # ENOENT means an optional path is absent; lstat never follows its leaf.
+          /usr/bin/perl -MErrno=ENOENT -e '
+            use filetest "access";
+            sub present {
+              return 1 if lstat $_[0];
+              return 0 if $! == ENOENT;
+              die "cannot inspect original home snapshot path: $!\n";
+            }
+            sub check_directory {
+              die "invalid or inaccessible original home snapshot directory\n"
+                unless -d _ && -r $_[0] && -x $_[0];
+            }
+            my $home = shift;
+            die "invalid original HOME path\n" unless $home =~ m{\A(?:/[^/]+)+\z};
+            my $prefix = "";
+            for my $component (split m{/}, substr($home, 1)) {
+              die "invalid original HOME component\n" if $component eq "." || $component eq "..";
+              $prefix .= "/$component";
+              die "missing original HOME directory\n" unless present($prefix);
+              check_directory($prefix);
+            }
+            for my $name (".claude", ".codex") {
+              my $root = "$home/$name";
+              print "$root\0" if present($root);
+            }
+            for my $parent ("$home/Library", "$home/Library/Application Support") {
+              last unless present($parent);
+              check_directory($parent);
+              print "$parent\0";
+            }
+            close STDOUT or die "cannot write snapshot roots: $!\n";
+          ' "$HOME" > "$work/roots"
+
           hash_path() {
-            local path="$1"
-            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-              printf 'absent %s\n' "$path"
-              return 0
-            fi
-            printf 'path %s\n' "$path"
-            local listing sorted
-            if ! listing="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
-              return 1
-            fi
-            if ! sorted="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
-              return 1
-            fi
-            if ! find "$path" -xdev -print0 > "$listing"; then
-              return 1
-            fi
-            if ! LC_ALL=C sort -z "$listing" > "$sorted"; then
-              return 1
-            fi
-            local entry target
+            local path="$1" entry
+            find -P "$path" -xdev -print0 > "$work/listing"
+            sort -z "$work/listing" > "$work/sorted"
             while IFS= read -r -d '' entry; do
               if [ -L "$entry" ]; then
-                if ! target="$(readlink "$entry")"; then
-                  return 1
-                fi
-                printf 'link %s -> %s\n' "$entry" "$target"
+                printf 'link %s\0' "$entry"
+                readlink -n "$entry"
+                printf '\0'
               elif [ -f "$entry" ]; then
-                if ! shasum -a 256 "$entry"; then
-                  return 1
-                fi
+                printf 'file %s\0' "$entry"
+                shasum -a 256 < "$entry"
+              elif [ -e "$entry" ]; then
+                printf 'entry %s\0' "$entry"
               else
-                printf 'entry %s\n' "$entry"
+                echo "::error::cannot inspect an enumerated snapshot entry" >&2
+                return 1
               fi
-            done < "$sorted"
+            done < "$work/sorted"
           }
-          status=0
-          shopt -s nullglob
+
           {
-            hash_path "$HOME/.claude" || status=1
-            hash_path "$HOME/.codex" || status=1
-            for path in "$HOME/Library/Application Support"/Claude*; do
-              hash_path "$path" || status=1
-            done
-          } > "$raw"
-          if [ "$status" -ne 0 ]; then
-            echo "::error::the runner home snapshot failed"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                "$HOME/Library")
+                  printf 'parent %s\0' "$path"
+                  ;;
+                "$HOME/Library/Application Support")
+                  printf 'parent %s\0' "$path"
+                  find -P "$path" -mindepth 1 -maxdepth 1 -name 'Claude*' -print0 > "$work/children"
+                  sort -z "$work/children" > "$work/children-sorted"
+                  while IFS= read -r -d '' child; do
+                    hash_path "$child"
+                  done < "$work/children-sorted"
+                  ;;
+                *) hash_path "$path" ;;
+              esac
+            done < "$work/roots"
+          } > "$work/manifest"
+          shasum -a 256 < "$work/manifest" > "$work/digest"
+          cat "$work/digest"
+          if [ "$SNAPSHOT_PHASE" = before ]; then
+            mv "$work/digest" "$before"
+          elif ! diff -u "$before" "$work/digest"; then
+            echo "::error::the disk trial changed the runner original home"
             exit 1
           fi
-          if ! shasum -a 256 "$raw" > "$digest"; then
-            echo "::error::the runner home snapshot digest failed"
-            exit 1
-          fi
-          cat "$digest"
 
       - name: Create the synthetic HOME and configLibrary
         id: tree
@@ -215,16 +249,17 @@ jobs:
           cargo test --locked -p alloto-core --lib --features d-disk-trial \
             claude_desktop::transition::disk_trial::d_disk_round_trip \
             -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
-          if ! /usr/bin/grep -Eq 'ALLOTO_D_CLAUDE_DISK_RESULT .*"status":"passed"' "$log"; then
+          if ! /usr/bin/grep -Eq '^ALLOTO_D_CLAUDE_DISK_RESULT [{](.*,)?"status":"passed"(,.*)?[}]$' "$log"; then
             echo "::error::the fixed disk result did not report a passed executed run"
             exit 1
           fi
-          if ! /usr/bin/grep -Fq 'ALLOTO_D_CLAUDE_DISK_PHASE completed' "$log"; then
+          if ! /usr/bin/grep -Fxq 'ALLOTO_D_CLAUDE_DISK_PHASE completed' "$log"; then
             echo "::error::the fixed disk test did not reach the completed phase"
             exit 1
           fi
-          if ! /usr/bin/grep -Fq 'test claude_desktop::transition::disk_trial::d_disk_round_trip ... ok' "$log"; then
-            echo "::error::the exact write test did not report an executed pass row"
+          # With --nocapture the fixture output splits libtest's name and verdict.
+          if ! /usr/bin/grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log"; then
+            echo "::error::libtest did not report exactly one executed pass and zero failures"
             exit 1
           fi
 
@@ -233,71 +268,5 @@ jobs:
         shell: bash
         env:
           LC_ALL: C
-        run: |
-          set -euo pipefail
-          raw="$RUNNER_TEMP/d-claude-home-after.raw"
-          digest="$RUNNER_TEMP/d-claude-home-after.sha256"
-          before="$RUNNER_TEMP/d-claude-home-before.sha256"
-          if [ ! -f "$before" ]; then
-            echo "::error::the before-home digest is missing"
-            exit 1
-          fi
-          : > "$raw"
-          hash_path() {
-            local path="$1"
-            if [ ! -e "$path" ] && [ ! -L "$path" ]; then
-              printf 'absent %s\n' "$path"
-              return 0
-            fi
-            printf 'path %s\n' "$path"
-            local listing sorted
-            if ! listing="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
-              return 1
-            fi
-            if ! sorted="$(mktemp "$RUNNER_TEMP/d-claude-hash.XXXXXX")"; then
-              return 1
-            fi
-            if ! find "$path" -xdev -print0 > "$listing"; then
-              return 1
-            fi
-            if ! LC_ALL=C sort -z "$listing" > "$sorted"; then
-              return 1
-            fi
-            local entry target
-            while IFS= read -r -d '' entry; do
-              if [ -L "$entry" ]; then
-                if ! target="$(readlink "$entry")"; then
-                  return 1
-                fi
-                printf 'link %s -> %s\n' "$entry" "$target"
-              elif [ -f "$entry" ]; then
-                if ! shasum -a 256 "$entry"; then
-                  return 1
-                fi
-              else
-                printf 'entry %s\n' "$entry"
-              fi
-            done < "$sorted"
-          }
-          status=0
-          shopt -s nullglob
-          {
-            hash_path "$HOME/.claude" || status=1
-            hash_path "$HOME/.codex" || status=1
-            for path in "$HOME/Library/Application Support"/Claude*; do
-              hash_path "$path" || status=1
-            done
-          } > "$raw"
-          if [ "$status" -ne 0 ]; then
-            echo "::error::the runner home snapshot failed"
-            exit 1
-          fi
-          if ! shasum -a 256 "$raw" > "$digest"; then
-            echo "::error::the runner home snapshot digest failed"
-            exit 1
-          fi
-          cat "$digest"
-          if ! diff -u "$before" "$digest"; then
-            echo "::error::the disk trial changed the runner original home"
-            exit 1
-          fi
+          SNAPSHOT_PHASE: after
+        run: *snapshot_home
