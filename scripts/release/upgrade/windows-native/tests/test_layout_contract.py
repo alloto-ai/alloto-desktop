@@ -230,7 +230,7 @@ class WindowsPathTests(unittest.TestCase):
 
 
 class ProvenanceTests(unittest.TestCase):
-    """The checked upstream identities are not digests and must not enable the trial."""
+    """Upstream identities stay documented; the hosted gate is superseded."""
 
     def test_upstream_records_publish_no_sha256_pin(self) -> None:
         self.assertEqual(
@@ -266,7 +266,16 @@ class ProvenanceTests(unittest.TestCase):
             "586855a743a6e0ade203d8758af303a48ee0716b",
         )
 
-    def test_readiness_names_each_missing_upstream_and_stays_closed(self) -> None:
+    def test_readiness_reports_image_then_choco_without_refusing(self) -> None:
+        policy = contract.trial_readiness()
+        self.assertEqual(policy["preferred_order"], ["image", "choco"])
+        self.assertFalse(policy["external_consumable"])
+        self.assertEqual(policy["actual_toolchain"], "cargo-packager-bundled")
+        self.assertIn("cargo-packager 0.11.8", policy["residual_blocker"])
+        self.assertIn("ApplicationID.dll", policy["residual_blocker"])
+        self.assertIn("nsis_tauri_utils.dll", policy["residual_blocker"])
+
+    def test_provenance_gaps_stay_documented_but_do_not_gate(self) -> None:
         text = "\n".join(contract.provenance_gaps())
         for needle in (
             "ApplicationID.dll",
@@ -277,8 +286,8 @@ class ProvenanceTests(unittest.TestCase):
             "no upstream digest",
         ):
             self.assertIn(needle, text)
-        with self.assertRaisesRegex(contract.ContractError, "no reviewed SHA-256 pin"):
-            contract.require_trial_ready()
+        # Reporting the gaps is diagnostic only; readiness itself never refuses.
+        self.assertIsInstance(contract.trial_readiness(), dict)
 
 
 class VerdictTests(unittest.TestCase):
@@ -452,6 +461,33 @@ class VerdictTests(unittest.TestCase):
 
         self.assert_rejected(mutate, "NSIS plugin NSIS/Plugins/x86-unicode/ApplicationID.dll")
 
+    def test_unpinned_plugin_digests_are_observed_but_not_a_trust_claim(self) -> None:
+        observation = make_observation()
+        with patch.dict(
+            contract.NSIS_PLUGIN_PINS,
+            {path: None for path in contract.NSIS_PLUGIN_PINS},
+        ):
+            errors, facts, notes = contract.evaluate(observation, CONFIG)
+        self.assertEqual(errors, [])
+        self.assertTrue(any("no committed SHA-256 pin" in note for note in notes), notes)
+        self.assertFalse(
+            any("plugin digests matched the committed pins" in fact for fact in facts),
+            facts,
+        )
+
+    def test_observed_plugin_digest_is_required_even_without_a_pin(self) -> None:
+        observation = make_observation()
+        del observation["packager"]["nsis_plugin_sha256"]  # type: ignore[index]
+        with patch.dict(
+            contract.NSIS_PLUGIN_PINS,
+            {path: None for path in contract.NSIS_PLUGIN_PINS},
+        ):
+            errors, _facts, _notes = contract.evaluate(observation, CONFIG)
+        self.assertTrue(
+            any("is missing or is not a sha256 digest" in error for error in errors),
+            errors,
+        )
+
     def test_mismatched_pin_is_not_reported_as_matched(self) -> None:
         def mutate(observation):
             observation["packager"]["template_sha256"] = "0" * 64  # type: ignore[index]
@@ -513,6 +549,14 @@ class VerdictTests(unittest.TestCase):
 
 
 class CliTests(unittest.TestCase):
+    def test_check_trial_readiness_reports_policy_and_exits_zero(self) -> None:
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = contract.main(["--check-trial-readiness"])
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("superseded", out.getvalue())
+        self.assertIn("cargo-packager", out.getvalue())
+
     def test_cli_writes_summary_and_returns_zero_for_good_observation(self) -> None:
         self.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
         with tempfile.TemporaryDirectory() as directory:

@@ -104,6 +104,35 @@ NSIS_TOOLCHAIN_PROVENANCE: dict[str, str | None] = {
 # Matching cache files after packaging do not prove those bytes went into the installer.
 NSIS_PLUGIN_PROVISIONING_REVIEWED = False
 
+# Hosted acceptance policy (supersedes the previous custom NSIS provenance gate).
+#
+# The earlier draft refused to package or install until every NSIS plugin and
+# toolchain input had a reviewed SHA-256. The hosted acceptance run explicitly
+# supersedes that gate: prefer the NSIS that ships on the runner image
+# (windows-2022 includes NSIS 3.10), otherwise a pinned Chocolatey ``nsis``
+# package, and do not add a custom provenance gate for the NSIS test.
+#
+# cargo-packager 0.11.8 has no supported input for an external NSIS toolchain:
+# it always installs its own copy under ``<LocalAppData>\\.cargo-packager\\NSIS``
+# and runs that ``makensis.exe`` with its own ApplicationID.dll and
+# nsis_tauri_utils.dll. The supported minimal way is therefore cargo-packager's
+# own downloaded toolchain. The residual plugin trust gap below is recorded as a
+# capability limit, never fabricated into a pin.
+NSIS_IMAGE_MAKENSIS = r"C:\Program Files (x86)\NSIS\makensis.exe"
+PINNED_CHOCO_NSIS_PACKAGE = "nsis"
+PINNED_CHOCO_NSIS_VERSION = "3.10.0"
+CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED = False
+NSIS_EXTERNAL_NSIS_BLOCKER = (
+    "cargo-packager 0.11.8 has no supported option to use the image or "
+    "Chocolatey NSIS: it always downloads and runs its own toolset under "
+    "%LOCALAPPDATA%\\.cargo-packager\\NSIS with its own ApplicationID.dll and "
+    "nsis_tauri_utils.dll. The image/Chocolatey makensis cannot consume those "
+    "separate plugin inputs, so the trial uses cargo-packager's own toolchain "
+    "as the supported minimal way. ApplicationID.dll publishes no upstream "
+    "digest and nsis_tauri_utils.dll publishes only SHA-1, so the plugin bytes "
+    "stay a trial-only residual risk rather than a reviewed pin."
+)
+
 DATA_ROOT_PARTS = ("AllotoData", "desktop")
 WITNESS_FILENAME = "synthetic-witness.json"
 STEP_ORDER = ("default_install", "default_overwrite", "custom_install", "custom_overwrite")
@@ -143,8 +172,10 @@ PENDING = (
     "read or written; the witness is synthetic test data.",
     "The NSIS plugin/toolchain chain has no reviewed SHA-256 upstream pin: the "
     "ApplicationID asset publishes no digest at all, while nsis_tauri_utils.dll and "
-    "nsis-3.09.zip publish only SHA-1. The trial's own preflight refuses, so this trial "
-    "is a draft and must not be run until verified provisioning exists.",
+    "nsis-3.09.zip publish only SHA-1. The hosted acceptance run supersedes that "
+    "provenance gate and prefers the image or pinned Chocolatey NSIS, but cargo-packager "
+    "0.11.8 has no supported external-NSIS input, so it uses its own downloaded toolchain "
+    "as the supported minimal way; the plugin trust gap is recorded, not fabricated.",
 )
 
 
@@ -183,10 +214,24 @@ def provenance_gaps() -> list[str]:
     return gaps
 
 
-def require_trial_ready() -> None:
-    gaps = provenance_gaps()
-    if gaps:
-        raise ContractError("; ".join(gaps))
+def trial_readiness() -> dict[str, Any]:
+    """Report the superseded hosted-acceptance policy without refusing.
+
+    The previous custom SHA-256 gate blocked this trial. The hosted acceptance
+    run supersedes it: prefer the image NSIS, else a pinned Chocolatey package,
+    and use cargo-packager's own toolchain when the standard tool cannot consume
+    its separate plugin inputs. ``provenance_gaps`` stays as diagnostics only.
+    """
+    return {
+        "preferred_order": ["image", "choco"],
+        "image_makensis": NSIS_IMAGE_MAKENSIS,
+        "choco_package": PINNED_CHOCO_NSIS_PACKAGE,
+        "choco_version": PINNED_CHOCO_NSIS_VERSION,
+        "external_consumable": CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED,
+        "actual_toolchain": "cargo-packager-bundled",
+        "residual_blocker": NSIS_EXTERNAL_NSIS_BLOCKER,
+        "provenance_gaps": provenance_gaps(),
+    }
 
 
 def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
@@ -202,11 +247,16 @@ def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
             f"{PINNED_NSIS_TEMPLATE_SHA256}"
         )
     plugins = packager.get("nsis_plugin_sha256")
+    if not isinstance(plugins, dict):
+        plugins = {}
     for path, pin in NSIS_PLUGIN_PINS.items():
-        if not is_sha256(pin):
-            errors.append(f"no reviewed SHA-256 pin for NSIS plugin {path}")
-        elif not isinstance(plugins, dict) or plugins.get(path) != pin:
-            errors.append(f"NSIS plugin {path} is missing or its digest does not match the pinned {pin}")
+        observed = plugins.get(path)
+        if not is_sha256(observed):
+            errors.append(f"NSIS plugin {path} is missing or is not a sha256 digest")
+        elif is_sha256(pin) and observed != pin:
+            errors.append(
+                f"NSIS plugin {path} digest does not match the pinned {pin}"
+            )
     return errors
 
 
@@ -824,7 +874,17 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         facts.append(f"installed executable matched staged packaged binary: {staged_binary_sha256}")
     if not digest_errors:
         facts.append(
-            "cargo-packager 0.11.8 crate, NSIS template and plugin digests matched the committed pins"
+            "cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
+        )
+    if any(is_sha256(pin) for pin in NSIS_PLUGIN_PINS.values()):
+        if not digest_errors:
+            facts.append("NSIS plugin digests matched the committed pins")
+    else:
+        notes.append(
+            "NSIS plugin digests were observed but have no committed SHA-256 pin; they "
+            "are trial-only and not a trust claim. The hosted acceptance run supersedes "
+            "the earlier provenance gate and uses cargo-packager's own toolchain as the "
+            "supported minimal way."
         )
     return errors, facts, notes
 
@@ -865,7 +925,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observation", type=Path)
-    mode.add_argument("--check-trial-readiness", action="store_true", help="check the draft gate without running the trial")
+    mode.add_argument("--check-trial-readiness", action="store_true", help="print the hosted NSIS acceptance policy without running the trial")
     parser.add_argument("--github-summary", type=Path)
     args = parser.parse_args(argv)
     if args.github_summary is not None and args.observation is None:
@@ -876,11 +936,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.check_trial_readiness:
-        try:
-            require_trial_ready()
-        except ContractError as exc:
-            print(f"REFUSED  Windows native trial is a draft: {exc}", file=sys.stderr)
-            return 1
+        policy = trial_readiness()
+        print("ok    hosted NSIS acceptance policy (the previous provenance gate is superseded)")
+        print(f"      preferred NSIS order: {', '.join(policy['preferred_order'])}")
+        print(f"      image makensis: {policy['image_makensis']}")
+        print(f"      choco fallback: {policy['choco_package']} {policy['choco_version']}")
+        print(f"      actual toolchain: {policy['actual_toolchain']}")
+        print(f"      blocker: {policy['residual_blocker']}")
         return 0
     try:
         config = load_config()

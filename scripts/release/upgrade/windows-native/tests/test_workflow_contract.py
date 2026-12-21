@@ -95,32 +95,43 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("name: Evaluate observed layout, pins and synthetic witness\n        id: verdict\n        if: always()", self.text)
         self.assertIn("if ($LASTEXITCODE -ne 0)", self.text)
 
-    def test_draft_until_the_nsis_plugin_chain_is_pinned(self) -> None:
-        self.assertIn("Draft status:", self.text)
-        self.assertIn("NSIS-ApplicationID.zip", self.text)
+    def test_hosted_acceptance_supersedes_the_nsis_provenance_gate(self) -> None:
+        self.assertIn("Hosted acceptance policy (supersedes", self.text)
+        self.assertIn("prefers the NSIS already on the", self.text)
+        self.assertIn("pinned Chocolatey", self.text)
         self.assertIn("/NS does not", self.text)
-        gate = "python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness"
-        self.assertLess(self.text.index(gate), self.text.index("- name: Install pinned cargo-packager"))
-        self.assertLess(self.text.index(gate), self.text.index("- name: Build the guarded Windows package"))
-        self.assertIn(gate + "\n          if ($LASTEXITCODE -ne 0) {\n            throw", self.text)
+        # The old hard gate must be gone, including from the package path.
+        self.assertNotIn("Check native trial readiness before packaging", self.text)
+        self.assertNotIn("must not package or run", self.text)
+        # The policy still reports the exact residual blocker rather than faking a pin.
+        self.assertIn("NSIS-ApplicationID.dll has no upstream digest", self.text)
+        self.assertIn("supported minimal way", self.text)
+        # The image/choco preference step still precedes packaging, and the
+        # readiness report no longer refuses.
+        provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
+        self.assertIn(provision, self.text)
+        self.assertLess(self.text.index(provision), self.text.index("- name: Install pinned cargo-packager"))
+        self.assertLess(self.text.index(provision), self.text.index("- name: Build the guarded Windows package"))
         result = subprocess.run(
             [sys.executable, "-B", str(CONTRACT), "--check-trial-readiness"],
             capture_output=True, text=True, check=False,
         )
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("Windows native trial is a draft", result.stderr)
-        self.assertIn("ApplicationID.dll", result.stderr)
-        self.assertIn("nsis_tauri_utils.dll", result.stderr)
-        self.assertIn("nsis-3.09.zip", result.stderr)
-        self.assertIn("ad7e5084c69342d8f9fa7c66c6a135ca04e3c284", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("superseded", result.stdout)
+        self.assertIn("cargo-packager", result.stdout)
+
+    def test_matrix_stays_windows_x64_only(self) -> None:
+        self.assertIn("target: windows-x64", self.text)
+        self.assertNotIn("target: windows-arm64", self.text)
+        self.assertNotIn("os: windows-11-arm", self.text)
 
     def test_read_only_preflight_is_a_separate_input_free_lane(self) -> None:
         self.assertNotIn("preflight_windows.py", self.text)
         self.assertNotIn("PREFLIGHT_OBSERVATION", self.text)
-        gate = "python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness"
+        provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
         package = "pwsh -NoProfile -File scripts/release/package-windows.ps1"
-        self.assertLess(self.text.index(gate), self.text.index("- name: Install pinned cargo-packager"))
-        self.assertLess(self.text.index(gate), self.text.index(package))
+        self.assertLess(self.text.index(provision), self.text.index("- name: Install pinned cargo-packager"))
+        self.assertLess(self.text.index(provision), self.text.index(package))
 
         preflight = PREFLIGHT_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/release/upgrade/windows-native/preflight_windows.py", preflight)

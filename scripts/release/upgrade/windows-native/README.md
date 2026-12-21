@@ -23,7 +23,8 @@
 ```text
 scripts/release/upgrade/windows-native/
   layout_contract.py      纯 Python 契约与裁决：Windows 路径语义、期望安装根/数据根、
-                          试验专用的打包输入钉死表、草稿闸门、synthetic 见证与观测裁决
+                          托管 NSIS 接受策略（镜像优先/钉死 choco，不再用溯源闸门）、
+                          synthetic 见证与观测裁决
   preflight_windows.py    Windows 专用只读预检：原生 FOLDERID_LocalAppData、默认/自定义位置
                           及现有键/开始菜单/重定向状态；不读包字节、不装、不启动应用
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
@@ -61,7 +62,7 @@ scripts/release/upgrade/windows-native/
 `layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
 的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
 
-## 独立只读主机预检（不受 NSIS 草稿闸门阻断）
+## 独立只读主机预检（与安装/打包路径分离）
 
 `preflight_windows.py` 是 #62 中单独的一条只读 lane，专门回答“这台一次性托管 Windows
 当前的原生 LocalAppData 是什么、默认/自定义安装位置是否为空”而不触碰安装包。它：
@@ -85,38 +86,45 @@ scripts/release/upgrade/windows-native/
 workflow（`desktop-windows-native-install-layout`）完全分开：默认手动预检不安装 Rust、不
 安装 cargo-packager、不构建安装包、不运行安装器，也不接受任何安装器输入，在干净主机上
 正常完成并留下“该次运行的原生 LocalAppData 路径 + 默认/自定义位置为空”的只读观测。
-即使完整试验仍因 NSIS 上游摘要缺口而保持草稿，这条预检也不经过该闸门。它**不能**证明
+即使完整试验现在会实际打包并安装，这条预检也不经过打包路径，也不变成安装证据。它**不能**证明
 NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径、卸载/升级或真实用户数据安全；
 这些仍只由后续完整试验和 separate slices 负责。
 
-## NSIS 插件与打包输入：上游可追溯性已核对，仍无可用 SHA-256，试验保持草稿
+## NSIS 来源：镜像优先，其次钉死 Chocolatey 包；不再用自定义溯源闸门
 
-2026-12-21 对钉死的 `cargo-packager 0.11.8` 归档源码和公开发布元数据做了只读核对。
-结论是**不充分**：没有一个可复核的上游 SHA-256 承诺，不能把“本机下载后算出的摘要”
-补成信任，也没有做任何签名分析。
+2026-12-21 起，托管验收按用户要求**取消 NSIS 测试的自定义溯源闸门**：
 
-| 打包输入 | 已核对的上游身份 | 上游摘要承诺 | 结论 |
-| --- | --- | --- | --- |
-| `ApplicationID.dll`（来自 `NSIS-ApplicationID.zip`） | cargo-packager 下载 `tauri-apps/binary-releases` 的 `nsis-plugins-v0` 资产；发布目标是分支 `dev`，标签提交 `826d3933…`。发布说明注明原始文件来自 `connectiblutz/NSIS-ApplicationID` 的 `1.1` 发布（标签提交 `ad7e5084…`） | **无。** 两个发布资产都没有摘要，原始发布正文为空 | 没有可钉死的上游摘要 |
-| `nsis_tauri_utils.dll` | `tauri-apps/nsis-tauri-utils` 的 `nsis_tauri_utils-v0.2.1`，标签提交 `c3a44470…`；发布正文与 cargo-packager 源码都写着同一个 SHA-1 | 只有 SHA-1 `53A7CFAE…130A` | 不能当作复核过的 SHA-256 |
-| `nsis-3.09.zip`（Windows 上的 NSIS 工具链） | `tauri-apps/binary-releases` 的 `nsis-3.9` 资产，发布目标同样是分支 `dev`；原始文件来自 SourceForge | 只有 cargo-packager 源码里的 SHA-1 `586855A7…716b` | 不能当作复核过的 SHA-256 |
+- 优先使用 runner 镜像自带的 NSIS（`windows-2022` 镜像含 NSIS 3.10，
+  `C:\Program Files (x86)\NSIS\makensis.exe`）；
+- 镜像没有时，回退到钉死的 Chocolatey `nsis` 包（本目录固定为 `3.10.0`）；
+- 不再因为 `ApplicationID.dll` / `nsis_tauri_utils.dll` / `nsis-3.09.zip`
+  没有复核过的上游 SHA-256 而拒绝打包或安装。
 
-`cargo-packager 0.11.8` 的 crate 归档和 `installer.nsi` 模板本身仍由已合入的 SHA-256
-钉死，来源是 crates.io 索引 checksum。问题只在上述预编译插件和 NSIS 工具链。
+上游身份仍作为**只读诊断**保留：`NSIS_PLUGIN_PROVENANCE` /
+`NSIS_TOOLCHAIN_PROVENANCE` 和 `provenance_gaps()` 继续记录“没有可钉死的
+SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再拒绝。
 
-因此 `layout_contract.py` 继续把两个插件 SHA-256 留为 `None`，并把上述上游身份记录在
-`NSIS_PLUGIN_PROVENANCE` / `NSIS_TOOLCHAIN_PROVENANCE` 中；拒绝信息会逐项列出缺失的
-来源。完整安装试验的闸门在打包、准备观测目录、写见证或运行安装器之前失败关闭，直接
-调用 `run_native_trial.py` 也拒绝。上面的只读 preflight 是独立 lane，不经过这个闸门。
-即使只补齐本机算出的两个摘要，闸门仍不会放行：还要另行
-复核并实现打包前验证/预置步骤，证明实际安装包来自已验证的插件，而不是仅在事后看到
-缓存匹配。现有共享打包入口及 workflow 不受影响。
+**仍不能把镜像/Chocolatey 的 NSIS 直接喂给 cargo-packager。** 钉死的
+`cargo-packager 0.11.8` 没有外部 NSIS 输入：它总是把工具链和插件下载到
+`<LocalAppData>\.cargo-packager\NSIS`，再用自己的 `makensis.exe`、
+`ApplicationID.dll` 和 `nsis_tauri_utils.dll` 编译。因此标准工具（镜像/Chocolatey
+的 `makensis`）**不能消费** cargo-packager 的这两个独立插件输入，本试验改用
+cargo-packager 自己的下载作为**受支持的最小方式**，并如实记录剩余缺口：
+
+- `ApplicationID.dll` 没有任何上游摘要；
+- `nsis_tauri_utils.dll` 只有 SHA-1 `53A7CFAE…130A`；
+- 这些插件字节仍只是**试验观测值**，不是复核过的 pin，也不在验证后声称它们来自
+  已验证的插件。
+
+这也意味着完整试验不再被该闸门挡在打包之前；workflow 会在同一次 runner 内实际
+打出当前 Alloto，再安装观测。若后续要改用镜像/Chocolatey 的 `makensis`，需要先
+在 cargo-packager 之外实现并复核一条受支持的外部工具链路径（当前不存在）。
 
 ## 试验步骤（同一次全新 runner 内）
 
-1. 前置检查，全部必须为真：草稿闸门通过（两个插件和 NSIS 工具链都有复核过的 SHA-256
-   来源），crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要、NSIS 工具链摘要以及
-   cargo-packager 版本探测全部匹配后，才准备观测目录。安装前还要求：
+1. 前置检查，全部必须为真：crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要
+   以及 cargo-packager 版本探测全部匹配后，才准备观测目录。插件摘要
+   只是本机观测值，没有复核过的 pin，不再据此拒绝。安装前还要求：
    `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
    不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
    （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point
@@ -153,7 +161,8 @@ NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径�
 - synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
 - 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
   打包工具产出的真实载荷；
-- 使用的 cargo-packager 版本、crate 归档摘要、NSIS 模板及插件摘要都精确匹配本目录的钉死值。
+- 使用的 cargo-packager 版本、crate 归档摘要和 NSIS 模板摘要精确匹配本目录的钉死值；
+  插件摘要作为本次观测记录，**不是**复核过的 pin。
 
 **没有做、不能从绿结果推断：**
 
@@ -171,7 +180,7 @@ NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径�
 
 ```sh
 python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
-python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 当前应拒绝（退出码 1）
+python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 现在打印策略并返回 0
 ```
 
 `preflight_windows.py` 在非 Windows、非托管 GitHub Actions、`RUNNER_ENVIRONMENT` 不是
@@ -180,7 +189,7 @@ witness。需要真实的只读 preflight 观测时，只能在一次性托管�
 输入的 `desktop-windows-native-preflight` workflow：它不安装 Rust、不打包、不运行安装器，
 在干净主机上正常完成。
 
-**完整安装试验仍处草稿：不要用共享打包入口尝试手动复现，也不要在真实在用账户上运行。**
+**完整安装试验现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
 该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
 `windows-2022`、`contents: read`，无 secrets/environment/artifact 上传或发布。
 

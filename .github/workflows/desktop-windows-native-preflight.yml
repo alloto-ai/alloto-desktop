@@ -13,9 +13,11 @@
 # creates no install/data directory. The only write is one synthetic observation
 # below a fresh, exclusively created directory in the runner temp root.
 #
-# This is not install-layout or runtime evidence. The full trial remains a draft
-# behind the unresolved NSIS plugin/toolchain SHA-256 provenance gate in
-# desktop-windows-native-install-layout.
+# This is not install-layout or runtime evidence. The full trial now follows the
+# hosted acceptance policy in desktop-windows-native-install-layout: it prefers
+# the image or pinned Chocolatey NSIS, then uses cargo-packager's own toolchain
+# because 0.11.8 has no supported external-NSIS input. This preflight stays
+# independent of that packaging path.
 
 name: desktop-windows-native-preflight
 

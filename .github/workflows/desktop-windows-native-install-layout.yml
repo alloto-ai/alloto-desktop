@@ -38,18 +38,25 @@
 #     desktop-windows-native-preflight. This package lane neither runs it nor
 #     sets up its host.
 #
-# Draft status: upstream provenance was checked against the pinned
-# cargo-packager 0.11.8 source and public release metadata. The
-# NSIS-ApplicationID.zip asset (tauri-apps/binary-releases tag nsis-plugins-v0,
-# original connectiblutz/NSIS-ApplicationID release 1.1) publishes no digest at
-# all, and the other package inputs publish only SHA-1
-# (nsis_tauri_utils.dll 53A7CFAE...; nsis-3.09.zip 586855A7...). No reviewed
-# SHA-256 plugin/toolchain pin exists, and bytes fetched here are never treated
-# as trust. This package lane refuses at the readiness gate before installing
-# cargo-packager, building a package, writing an observation, or running an
-# installer. The read-only preflight lane is separate and does not cross this
-# gate; it is not install-layout evidence. The existing packaging entry point
-# and workflows are unaffected.
+# Hosted acceptance policy (supersedes the earlier NSIS provenance gate):
+# the previous draft refused to package or install until the NSIS plugin and
+# toolchain inputs had a reviewed SHA-256. The user superseded that requirement
+# for this hosted acceptance run. The lane now prefers the NSIS already on the
+# windows-2022 image, else a pinned Chocolatey ``nsis`` package, and does not
+# apply a custom provenance gate to the NSIS test.
+#
+# cargo-packager 0.11.8 exposes no supported input for an external NSIS: it
+# always downloads and runs its own toolset under
+# %LOCALAPPDATA%\.cargo-packager\NSIS with its own ApplicationID.dll and
+# nsis_tauri_utils.dll. The image/Chocolatey makensis cannot consume those
+# separate plugin inputs, so the guarded packaging step uses cargo-packager's
+# own toolchain as the supported minimal way. That is the exact remaining
+# blocker: ApplicationID.dll publishes no upstream digest and
+# nsis_tauri_utils.dll publishes only SHA-1, so plugin bytes stay trial-only and
+# are never presented as a reviewed pin. The trial still packages the actual
+# Alloto app in this same run and reports only what it observes; it never
+# fabricates install evidence. The existing production packaging entry point,
+# Packager.toml, and workflows are unaffected.
 #
 # Not claimed even on a green run: the app's runtime data root (#17), uninstall
 # cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
@@ -151,14 +158,39 @@ jobs:
             throw "packaging config contract failed"
           }
 
-      - name: Check native trial readiness before packaging
+      - name: Prefer image NSIS, else pinned Chocolatey NSIS
         shell: pwsh
+        env:
+          CHOCO_NSIS_VERSION: '3.10.0'
         run: |
           $ErrorActionPreference = "Stop"
+          $image = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (Test-Path -LiteralPath $image) {
+            $source = "image NSIS"
+            $sourceDetail = $image
+          } else {
+            $source = "pinned Chocolatey NSIS"
+            $sourceDetail = "choco install nsis --version=$env:CHOCO_NSIS_VERSION"
+            choco install nsis --version=$env:CHOCO_NSIS_VERSION -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "pinned Chocolatey NSIS fallback failed"
+            }
+          }
           python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness
           if ($LASTEXITCODE -ne 0) {
-            throw "Native NSIS trial is a draft and must not package or run"
+            throw "hosted NSIS acceptance policy report failed"
           }
+          $lines = @(
+            "",
+            "### Windows native NSIS provisioning preference",
+            "",
+            "- preferred order: image NSIS, else pinned Chocolatey ``nsis`` $env:CHOCO_NSIS_VERSION",
+            "- available source: $source ($sourceDetail)",
+            "- cargo-packager 0.11.8 has no supported external-NSIS input: it downloads and runs its own toolset and plugins as the supported minimal way",
+            "- remaining blocker: NSIS-ApplicationID.dll has no upstream digest and nsis_tauri_utils.dll only SHA-1, so plugin bytes are trial-only, not a reviewed pin",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Install pinned cargo-packager
         shell: pwsh
@@ -216,7 +248,8 @@ jobs:
         run: |
           $lines = @("", "### Windows native install-layout trial capability record", "")
           if ($env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
-            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 facts, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
+            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 crate and NSIS template facts, observed (trial-only) plugin digests, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
+            $lines += "NSIS toolchain source: cargo-packager 0.11.8 uses its own downloaded toolset as the supported minimal way. The image/Chocolatey NSIS cannot consume its separate plugins, and the plugin bytes have no reviewed SHA-256 (ApplicationID.dll publishes none, nsis_tauri_utils.dll only SHA-1). This residual trust gap is recorded, not presented as a pin."
             $lines += "Not claimed: app launch, runtime data-root adoption by the app or #17, uninstaller behavior, cross-version upgrade, updater integration, Windows 11 ARM64 native installation, signing, upload, or any real user data."
           } else {
             $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. Helper tests or packaging may also have passed without proving an installed layout. The separate read-only preflight workflow is not install-layout evidence."

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 r"""Read-only native Windows host preflight witness for the I-slice trial.
 
-The full install-layout trial is blocked until the NSIS plugin/toolchain chain
-has a reviewed SHA-256 provenance. This companion lane is intentionally narrower
-and independent of that gate: it reads the native
-``SHGetKnownFolderPath(FOLDERID_LocalAppData)`` path, derives the expected
+The full install-layout trial now follows the superseded hosted-acceptance
+policy: it prefers the image or pinned Chocolatey NSIS and uses
+cargo-packager's own toolchain as the supported minimal way. This companion lane
+is intentionally narrower and independent of that packaging path: it reads the
+native ``SHGetKnownFolderPath(FOLDERID_LocalAppData)`` path, derives the expected
 default install root and private data root, and records whether a disposable
 host is still clean for the default and custom locations.
 

@@ -35,14 +35,9 @@ INSTALLER_SHA = "1" * 64
 
 
 def enable_fixture_pins(test: unittest.TestCase) -> None:
+    # Pins are committed as None; tests that exercise pin enforcement install
+    # deterministic fixture digests. The hosted gate itself no longer refuses.
     test.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
-    test.enterContext(patch.object(contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True))
-    test.enterContext(
-        patch.dict(
-            contract.NSIS_TOOLCHAIN_PROVENANCE,
-            {"upstream_sha256": "a" * 64},
-        )
-    )
 
 
 def _key(raw: str) -> tuple[str, ...]:
@@ -123,6 +118,17 @@ class FakeBackend:
 
     def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
         return dict(PLUGIN_DIGESTS)
+
+    def nsis_preference(self) -> dict[str, object]:
+        return {
+            "preferred_order": ["image", "choco"],
+            "image_makensis": contract.NSIS_IMAGE_MAKENSIS,
+            "image_present": True,
+            "choco_package": contract.PINNED_CHOCO_NSIS_PACKAGE,
+            "choco_version": contract.PINNED_CHOCO_NSIS_VERSION,
+            "external_consumable": contract.CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED,
+            "actual_toolchain": "cargo-packager-bundled",
+        }
 
     def env_local_appdata(self) -> str | None:
         return self.env
@@ -259,30 +265,38 @@ class FakeBackend:
         return self.clock
 
 
-class DraftTrialTests(unittest.TestCase):
-    def test_committed_pins_refuse_direct_trial_before_output_or_probe(self) -> None:
-        backend = FakeBackend()
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"RUNNER_TEMP": directory}
-        ), patch.object(backend, "packager_probe", side_effect=AssertionError("tool ran")):
-            output = Path(directory) / "fresh" / "observation.json"
-            with self.assertRaisesRegex(trial.TrialRefused, r"NSIS plugin.*ApplicationID.dll"):
-                trial.run_trial(REPO_ROOT, "windows-x64", output, backend)
-            self.assertFalse(output.parent.exists())
-        self.assertIsNone(backend.witness_bytes)
-        self.assertEqual(backend.run_calls, [])
+class AcceptancePolicyTests(unittest.TestCase):
+    """The hosted run supersedes the old NSIS provenance gate."""
 
-    def test_resolved_pins_alone_do_not_enable_trial(self) -> None:
-        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS):
-            with self.assertRaisesRegex(contract.ContractError, "provisioning.*not reviewed"):
-                contract.require_trial_ready()
+    def test_readiness_prefers_image_then_choco_and_never_refuses(self) -> None:
+        policy = contract.trial_readiness()
+        self.assertEqual(policy["preferred_order"], ["image", "choco"])
+        self.assertEqual(policy["choco_package"], "nsis")
+        self.assertFalse(policy["external_consumable"])
+        self.assertIn("cargo-packager 0.11.8", policy["residual_blocker"])
 
-    def test_toolchain_gap_alone_keeps_the_trial_closed(self) -> None:
-        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS), patch.object(
-            contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True
-        ):
-            with self.assertRaisesRegex(contract.ContractError, "nsis-3.09.zip"):
-                contract.require_trial_ready()
+    def test_committed_pins_still_validate_crate_and_template(self) -> None:
+        errors = contract.packager_digest_errors(
+            {
+                "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
+                "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+                "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
+            }
+        )
+        self.assertEqual(errors, [])
+
+    def test_committed_unpinned_plugins_accept_observed_digests(self) -> None:
+        # The committed pins are None; observed plugin bytes are recorded, not
+        # turned into a trust claim, so a complete observation still passes.
+        self.assertTrue(all(pin is None for pin in contract.NSIS_PLUGIN_PINS.values()))
+        errors = contract.packager_digest_errors(
+            {
+                "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
+                "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+                "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
+            }
+        )
+        self.assertEqual(errors, [])
 
 
 class NativeTrialTests(unittest.TestCase):
@@ -321,6 +335,11 @@ class NativeTrialTests(unittest.TestCase):
         self.assertEqual(backend.run_calls[3][1], ["/S", "/NS"])
         self.assertEqual(len(backend.sleeps), 2)
         self.assertTrue(backend.sleeps[0] >= 1.0)
+        provisioning = observation["nsis_provisioning"]
+        self.assertEqual(provisioning["preferred_order"], ["image", "choco"])
+        self.assertEqual(provisioning["actual_toolchain"], "cargo-packager-bundled")
+        self.assertFalse(provisioning["external_consumable"])
+        self.assertIn("cargo-packager 0.11.8", provisioning["residual_blocker"])
         verdict_errors, _facts, _notes = contract.evaluate(observation, CONFIG)
         self.assertEqual(verdict_errors, [])
 
