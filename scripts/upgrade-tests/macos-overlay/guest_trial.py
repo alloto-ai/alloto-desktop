@@ -1335,6 +1335,10 @@ class Trial:
         bounds, reason = self.gui_bounds(pid)
         if bounds is None:
             fail(f"scroll: no provable window for pid {pid}: {reason}")
+        activated = self.gui_swift(self.input_helper, "activate", str(pid), timeout=60)
+        if activated.returncode != 0:
+            fail(f"scroll activation failed: {activated.stderr.strip()[-300:]}")
+        time.sleep(0.25)
         # A synthetic mouse move alone does not reliably make the target the key
         # window or establish GPUI's scroll hitbox in this guest. Click an empty
         # right-margin point (outside the centered content column) first.

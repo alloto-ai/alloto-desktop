@@ -4,17 +4,19 @@
 //   xcrun swift macos-input.swift click <x> <y>
 //   xcrun swift macos-input.swift scroll <x> <y> <lines>
 //   xcrun swift macos-input.swift cmd-q
+//   xcrun swift macos-input.swift activate <pid>
 //   xcrun swift macos-input.swift terminate <pid>
 //
 // `click` moves the cursor to the global display point, then posts a left mouse
 // down/up pair. `scroll` moves the cursor and posts a continuous pixel wheel
 // event (32 px per requested line; negative lines scroll the content down).
-// `cmd-q` posts Command-Q to the current frontmost application. `terminate` asks
-// AppKit to terminate the process normally (a graceful quit request, not
-// SIGKILL). Posting input events requires the calling process to be allowed
-// under Accessibility/Input Monitoring TCC; when it is not, the events are
-// silently dropped by the window server, so callers must observe the resulting
-// UI rather than trust this helper's exit status. Exit 64 is invalid usage.
+// `cmd-q` posts Command-Q to the current frontmost application. `activate`
+// brings the PID's app to the front. `terminate` asks AppKit to terminate the
+// process normally (a graceful quit request, not SIGKILL). Posting input events
+// requires the calling process to be allowed under Accessibility/Input
+// Monitoring TCC; when it is not, the events are silently dropped by the window
+// server, so callers must observe the resulting UI rather than trust this
+// helper's exit status. Exit 64 is invalid usage.
 
 import AppKit
 import CoreGraphics
@@ -86,6 +88,17 @@ case "cmd-q":
     post(up)
     print("posted cmd-q")
     exit(0)
+case "activate":
+    guard CommandLine.arguments.count == 3,
+          let pid = Int32(CommandLine.arguments[2]), pid > 0,
+          let application = NSRunningApplication(processIdentifier: pid)
+    else {
+        FileHandle.standardError.write(Data("usage: macos-input.swift activate <pid>\n".utf8))
+        exit(64)
+    }
+    let activated = application.activate(options: [.activateAllWindows])
+    print("activated pid=\(pid) accepted=\(activated)")
+    exit(activated ? 0 : 5)
 case "terminate":
     guard CommandLine.arguments.count == 3,
           let pid = Int32(CommandLine.arguments[2]), pid > 0,
