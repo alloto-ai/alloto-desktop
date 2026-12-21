@@ -68,6 +68,14 @@ const ARTIFACT_FILE: &str = "Alloto-0.2.0.dmg";
 const REAL_DMG_OPT_IN_ENV: &str = "ALLOTO_MACOS_SIGNED_TRIAL";
 /// The disposable Tart guest marker used by the macOS overlay harness.
 const TART_GUEST_ENV: &str = "TART_CI";
+/// Positive GitHub-hosted runner markers. Every one must agree before a hosted
+/// run is accepted; a local shell cannot opt in by setting a single variable.
+const GITHUB_ACTIONS_ENV: &str = "GITHUB_ACTIONS";
+const RUNNER_ENVIRONMENT_ENV: &str = "RUNNER_ENVIRONMENT";
+const RUNNER_OS_ENV: &str = "RUNNER_OS";
+const RUNNER_ARCH_ENV: &str = "RUNNER_ARCH";
+const GITHUB_REPOSITORY_ENV: &str = "GITHUB_REPOSITORY";
+const HOSTED_REPOSITORY: &str = "alloto-ai/alloto-desktop";
 const REAL_DMG_PATH_ENV: &str = "ALLOTO_SIGNED_TRIAL_DMG";
 const REAL_DMG_SOURCE_ENV: &str = "ALLOTO_SIGNED_TRIAL_SOURCE_SHA256";
 const REAL_DMG_WORKSPACE_ENV: &str = "ALLOTO_SIGNED_TRIAL_WORKSPACE";
@@ -114,6 +122,21 @@ const REAL_ARCHIVE_KNOWN_EXECUTABLE_SHA256: &str =
 const REAL_ARCHIVE_KNOWN_SOURCE_COMMIT: &str =
     "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f";
 const REAL_ARCHIVE_DEFAULT_INSTALLED: &str = "0.1.64";
+
+/// Explicit opt-in for the workflow-facts archive staging trial. It is separate
+/// from the historical archive pin so #85's trusted fixture and this
+/// archive-only hosted input cannot silently substitute for each other.
+const REAL_ARCHIVE_FACTS_OPT_IN_ENV: &str = "ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL";
+const REAL_ARCHIVE_FACTS_PATH_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_PATH";
+const REAL_ARCHIVE_FACTS_SHA256_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_SHA256";
+const REAL_ARCHIVE_FACTS_SIZE_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_SIZE";
+const REAL_ARCHIVE_FACTS_WORKSPACE_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_WORKSPACE";
+const REAL_ARCHIVE_FACTS_VERSION_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_VERSION";
+const REAL_ARCHIVE_FACTS_INSTALLED_ENV: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_INSTALLED_VERSION";
+const REAL_ARCHIVE_FACTS_JSON_PREFIX: &str = "ALLOTO_SIGNED_ARCHIVE_FACTS_TRIAL_JSON:";
+const REAL_ARCHIVE_FACTS_REPORT_FILE: &str = "signed-archive-facts-trial.json";
+const REAL_ARCHIVE_FACTS_RECEIPT_KIND: &str = "alloto-macos-signed-archive-staging/v1";
+const REAL_ARCHIVE_FACTS_RECEIPT_SOURCE: &str = "signed-loopback-archive-facts";
 
 static NEXT_TRIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -565,6 +588,50 @@ struct RealDmgTrial {
     installed: Version,
 }
 
+/// Approved disposable host for the opt-in real-* trials.
+///
+/// The historical path is a disposable Tart guest. A GitHub-hosted macOS ARM64
+/// runner is also accepted, but only when every hosted marker and this
+/// repository's identity agree and the Tart marker is absent. A local shell
+/// cannot satisfy either branch, and contradictory markers are refused rather
+/// than guessed.
+fn approved_trial_host(
+    tart_ci: Option<&str>,
+    github_actions: Option<&str>,
+    runner_environment: Option<&str>,
+    runner_os: Option<&str>,
+    runner_arch: Option<&str>,
+    repository: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    let tart = tart_ci == Some("1");
+    let hosted = github_actions == Some("true")
+        && runner_environment == Some("github-hosted")
+        && runner_os == Some("macOS")
+        && runner_arch == Some("ARM64")
+        && repository == Some(HOSTED_REPOSITORY);
+    match (tart, hosted) {
+        (true, false) => Ok("disposable Tart guest"),
+        (false, true) => Ok("GitHub-hosted macOS ARM64 runner"),
+        (true, true) => Err("refuses ambiguous Tart and GitHub-hosted host markers"),
+        (false, false) => Err("requires TART_CI=1 in a disposable Tart guest or positive \
+             GitHub-hosted macOS ARM64 runner markers"),
+    }
+}
+
+/// Prove the approved disposable host from the current environment.
+fn require_approved_trial_host(kind: &str) {
+    if let Err(reason) = approved_trial_host(
+        env::var(TART_GUEST_ENV).ok().as_deref(),
+        env::var(GITHUB_ACTIONS_ENV).ok().as_deref(),
+        env::var(RUNNER_ENVIRONMENT_ENV).ok().as_deref(),
+        env::var(RUNNER_OS_ENV).ok().as_deref(),
+        env::var(RUNNER_ARCH_ENV).ok().as_deref(),
+        env::var(GITHUB_REPOSITORY_ENV).ok().as_deref(),
+    ) {
+        panic!("the {kind} signed trial {reason}");
+    }
+}
+
 /// Parse the opt-in trial inputs without reading the DMG.
 ///
 /// The test is `#[ignore]` and additionally returns `None` unless the explicit
@@ -576,9 +643,7 @@ fn real_dmg_trial_config() -> Option<RealDmgTrial> {
         eprintln!("{REAL_DMG_OPT_IN_ENV} is not set; skipping the real-DMG signed trial");
         return None;
     }
-    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
-        panic!("the real-DMG signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest");
-    }
+    require_approved_trial_host("real-DMG");
     if std::env::consts::ARCH != "aarch64" {
         panic!("the real-DMG signed trial requires an ARM64 host");
     }
@@ -663,11 +728,7 @@ fn real_archive_trial_config() -> Option<RealArchiveTrial> {
         eprintln!("{REAL_ARCHIVE_OPT_IN_ENV} is not set; skipping the real-archive signed trial");
         return None;
     }
-    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
-        panic!(
-            "the real-archive signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest"
-        );
-    }
+    require_approved_trial_host("real-archive");
     if std::env::consts::ARCH != "aarch64" {
         panic!("the real-archive signed trial requires an ARM64 host");
     }
@@ -737,6 +798,129 @@ fn real_archive_trial_config() -> Option<RealArchiveTrial> {
 
 fn known_real_archive_version() -> Version {
     Version::parse(REAL_ARCHIVE_KNOWN_VERSION).expect("valid known real-archive version")
+}
+
+/// Inputs for the opt-in trial that stages the archive the trusted workflow
+/// selected from its reviewed regular older/newer build pair.
+struct RealArchiveFactsTrial {
+    archive: PathBuf,
+    sha256: Sha256Digest,
+    size: u64,
+    scratch_parent: PathBuf,
+    workspace: PathBuf,
+    version: Version,
+    installed: Version,
+}
+
+fn stable_facts_version(value: &str, label: &'static str) -> Result<Version, &'static str> {
+    let parsed = Version::parse(value).map_err(|_| label)?;
+    if !parsed.pre.is_empty() || !parsed.build.is_empty() {
+        return Err(label);
+    }
+    Ok(parsed)
+}
+
+/// Validate archive facts without reading the archive.
+///
+/// The trusted workflow computes these facts from the reviewed regular build
+/// pair. No test endpoint and no signing trust is implied: the callers still
+/// prove the file bytes and the signed-loopback staging path.
+fn archive_facts_identity(
+    file_name: &str,
+    sha256: &str,
+    size: &str,
+    version: &str,
+    installed: &str,
+) -> Result<(Version, Sha256Digest, u64, Version), &'static str> {
+    if !file_name.ends_with(".app.tar.gz") || !is_safe_trial_file_name(file_name) {
+        return Err("must be a safe .app.tar.gz file name");
+    }
+    let version = stable_facts_version(
+        version,
+        "the archive version must be a stable SemVer release",
+    )?;
+    let installed = stable_facts_version(
+        installed,
+        "the installed version must be a stable SemVer release",
+    )?;
+    if installed >= version {
+        return Err("the installed version must be older than the archive version");
+    }
+    let sha256 = Sha256Digest::from_hex(sha256)
+        .map_err(|_| "the archive digest must be 64 lowercase hexadecimal characters")?;
+    let size: u64 = size
+        .parse()
+        .map_err(|_| "the archive size must be a decimal byte count")?;
+    if size == 0 || size > TRIAL_MAX_IN_MEMORY_BYTES {
+        return Err("the archive size is outside the trial in-memory bounds");
+    }
+    Ok((version, sha256, size, installed))
+}
+
+/// Parse the opt-in archive-facts inputs without reading the archive.
+fn real_archive_facts_config() -> Option<RealArchiveFactsTrial> {
+    if env::var_os(REAL_ARCHIVE_FACTS_OPT_IN_ENV).is_none() {
+        eprintln!(
+            "{REAL_ARCHIVE_FACTS_OPT_IN_ENV} is not set; skipping the archive-facts signed trial"
+        );
+        return None;
+    }
+    require_approved_trial_host("real-archive-facts");
+    if std::env::consts::ARCH != "aarch64" {
+        panic!("the real-archive-facts signed trial requires an ARM64 host");
+    }
+
+    let archive = require_absolute_regular_file(
+        Path::new(
+            &env::var_os(REAL_ARCHIVE_FACTS_PATH_ENV).unwrap_or_else(|| {
+                panic!("{REAL_ARCHIVE_FACTS_PATH_ENV} must name the reviewed archive")
+            }),
+        ),
+        "staged .app.tar.gz input",
+    );
+    let file_name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the archive file name is UTF-8");
+    let (version, sha256, size, installed) = archive_facts_identity(
+        file_name,
+        &env::var(REAL_ARCHIVE_FACTS_SHA256_ENV).unwrap_or_else(|_| {
+            panic!("{REAL_ARCHIVE_FACTS_SHA256_ENV} must name the archive digest")
+        }),
+        &env::var(REAL_ARCHIVE_FACTS_SIZE_ENV)
+            .unwrap_or_else(|_| panic!("{REAL_ARCHIVE_FACTS_SIZE_ENV} must name the archive size")),
+        &env::var(REAL_ARCHIVE_FACTS_VERSION_ENV).unwrap_or_else(|_| {
+            panic!("{REAL_ARCHIVE_FACTS_VERSION_ENV} must name the archive version")
+        }),
+        &env::var(REAL_ARCHIVE_FACTS_INSTALLED_ENV).unwrap_or_else(|_| {
+            panic!("{REAL_ARCHIVE_FACTS_INSTALLED_ENV} must name the installed version")
+        }),
+    )
+    .unwrap_or_else(|reason| panic!("the archive facts input {reason}"));
+
+    let scratch_parent = require_absolute_plain_directory(
+        Path::new(
+            &env::var_os(REAL_ARCHIVE_FACTS_WORKSPACE_ENV).unwrap_or_else(|| {
+                panic!("{REAL_ARCHIVE_FACTS_WORKSPACE_ENV} must name an approved scratch parent")
+            }),
+        ),
+        "scratch parent",
+    );
+    require_no_user_data_parent(&scratch_parent);
+
+    // Only create the actual workspace after every fact has validated, so a
+    // rejected invocation leaves the approved parent untouched.
+    let workspace = create_fresh_private_workspace(&scratch_parent);
+
+    Some(RealArchiveFactsTrial {
+        archive,
+        sha256,
+        size,
+        scratch_parent,
+        workspace,
+        version,
+        installed,
+    })
 }
 
 /// Return the pinned trusted archive digest. A supplied digest is validated and
@@ -1535,6 +1719,103 @@ fn the_real_dmg_source_digest_is_pinned_to_the_known_fixture() {
 }
 
 #[test]
+fn real_trial_hosts_are_exactly_tart_or_positive_github_hosted() {
+    let hosted = |actions: Option<&str>,
+                  environment: Option<&str>,
+                  os: Option<&str>,
+                  arch: Option<&str>,
+                  repository: Option<&str>| {
+        approved_trial_host(None, actions, environment, os, arch, repository)
+    };
+    assert_eq!(
+        approved_trial_host(Some("1"), None, None, None, None, None),
+        Ok("disposable Tart guest")
+    );
+    assert_eq!(
+        hosted(
+            Some("true"),
+            Some("github-hosted"),
+            Some("macOS"),
+            Some("ARM64"),
+            Some(HOSTED_REPOSITORY),
+        ),
+        Ok("GitHub-hosted macOS ARM64 runner")
+    );
+
+    let refusals = [
+        (
+            "github actions off",
+            hosted(
+                Some("false"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "self-hosted environment",
+            hosted(
+                Some("true"),
+                Some("self-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "wrong operating system",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("Linux"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "wrong architecture",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("X64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "foreign repository",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some("someone/else"),
+            ),
+        ),
+    ];
+    for (label, candidate) in refusals {
+        assert!(candidate.is_err(), "must refuse {label}");
+    }
+    assert!(
+        approved_trial_host(
+            Some("1"),
+            Some("true"),
+            Some("github-hosted"),
+            Some("macOS"),
+            Some("ARM64"),
+            Some(HOSTED_REPOSITORY),
+        )
+        .is_err(),
+        "contradictory markers are refused, not guessed"
+    );
+    assert!(
+        approved_trial_host(Some("0"), None, None, None, None, None).is_err(),
+        "a non-Tart value of the Tart variable is not a host marker"
+    );
+}
+
+#[test]
 fn scratch_parent_rejects_system_and_user_data_roots_but_allows_scratch() {
     for forbidden in [
         Path::new("/"),
@@ -1844,6 +2125,68 @@ fn the_real_archive_source_is_pinned_to_the_trusted_newer_build() {
 }
 
 #[test]
+fn archive_facts_input_must_be_a_bounded_distinct_update() {
+    let digest = "a".repeat(64);
+    let file = "Alloto_0.1.72_aarch64.app.tar.gz";
+    let accepted = archive_facts_identity(file, &digest, "6401259", "0.1.72", "0.1.64")
+        .expect("a bounded archive and older version are accepted");
+    assert_eq!(accepted.0, Version::parse("0.1.72").unwrap());
+    assert_eq!(accepted.2, 6_401_259);
+    assert_eq!(accepted.3, Version::parse("0.1.64").unwrap());
+
+    for (label, name, sha, size, version, installed) in [
+        (
+            "suffix",
+            "Alloto_0.1.72_aarch64.dmg",
+            digest.as_str(),
+            "1",
+            "0.1.72",
+            "0.1.64",
+        ),
+        (
+            "hidden",
+            ".Alloto.app.tar.gz",
+            digest.as_str(),
+            "1",
+            "0.1.72",
+            "0.1.64",
+        ),
+        (
+            "upper-sha",
+            file,
+            "A".repeat(64).as_str(),
+            "1",
+            "0.1.72",
+            "0.1.64",
+        ),
+        ("zero", file, digest.as_str(), "0", "0.1.72", "0.1.64"),
+        (
+            "oversize",
+            file,
+            digest.as_str(),
+            "134217729",
+            "0.1.72",
+            "0.1.64",
+        ),
+        (
+            "prerelease",
+            file,
+            digest.as_str(),
+            "1",
+            "0.1.72-beta.1",
+            "0.1.64",
+        ),
+        ("equal", file, digest.as_str(), "1", "0.1.72", "0.1.72"),
+        ("newer-old", file, digest.as_str(), "1", "0.1.72", "0.2.0"),
+    ] {
+        assert!(
+            archive_facts_identity(name, sha, size, version, installed).is_err(),
+            "{label} must be refused"
+        );
+    }
+}
+
+#[test]
 #[ignore = "opt-in macOS ARM64 disposable real-.app.tar.gz trial; see README"]
 fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer() {
     let Some(inputs) = real_archive_trial_config() else {
@@ -2086,6 +2429,183 @@ fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer(
     println!(
         "{REAL_ARCHIVE_JSON_PREFIX}{}",
         serde_json::to_string(&report).expect("serialize the ready report")
+    );
+    write_trial_report(&report_path, &report);
+}
+
+#[test]
+#[ignore = "opt-in macOS ARM64 workflow-facts .app.tar.gz staging trial; see README"]
+fn signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer() {
+    let Some(inputs) = real_archive_facts_config() else {
+        return;
+    };
+
+    let metadata = fs::symlink_metadata(&inputs.archive).expect("inspect the archive input");
+    assert_eq!(
+        metadata.len(),
+        inputs.size,
+        "the archive input does not match the trusted workflow size"
+    );
+    let bytes = fs::read(&inputs.archive).expect("read the reviewed archive input");
+    assert_eq!(
+        bytes.len() as u64,
+        inputs.size,
+        "the archive input changed while reading"
+    );
+    let file_name = inputs
+        .archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("the archive file name is UTF-8");
+    let sha256 = Sha256Digest::of(&bytes);
+    assert_eq!(
+        sha256, inputs.sha256,
+        "the archive input does not match the trusted workflow digest"
+    );
+    let expected = inputs.version.to_string();
+
+    // This build ships no production trust; the loopback key is transient and
+    // minted only in this process.
+    assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the fresh workspace")
+            .count(),
+        0,
+        "the actual workspace must start empty"
+    );
+
+    let trial = SignedTrial::with_artifact(bytes.clone(), &expected, file_name);
+    let config = trial.config();
+    let target = trial.target();
+    let store = trial.store();
+    let staging_root = inputs.workspace.join("staged-trial");
+    assert!(
+        !staging_root.exists(),
+        "the disposable workspace must not already contain a staging root: {staging_root:?}"
+    );
+
+    let check = check_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the manual signed check completes");
+    let CheckStatus::Available(plan) = check else {
+        panic!("expected the workflow archive release to be available, got {check:?}");
+    };
+    assert_eq!(plan.version(), &inputs.version);
+    assert!(!staging_root.exists(), "a check must not stage anything");
+
+    let outcome = check_and_download_update_persisted(
+        &trial.transport(),
+        &config,
+        &trial.key,
+        &trial.sources,
+        target,
+        inputs.installed.clone(),
+        &store,
+    )
+    .expect("the confirmed signed archive download completes");
+    let handoff = VerifiedUpdate::from_outcome(outcome, &trial.key)
+        .expect("the verified outcome is a handoff");
+    let HandoffOutcome::Verified(update) = handoff else {
+        panic!("expected the workflow archive to verify, got {handoff:?}");
+    };
+    assert_eq!(update.version(), &inputs.version);
+    assert_eq!(update.bytes(), bytes.as_slice());
+    assert!(
+        !staging_root.exists(),
+        "a verified download must not stage before the caller asks"
+    );
+
+    let mut install = InstallTrial::create(&staging_root).expect("create the staging root");
+    let StageOutcome::Staged(staged) = install.stage(&update).expect("stage the workflow archive")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(staged.version, inputs.version);
+    assert_eq!(staged.file_name, file_name);
+    assert_eq!(staged.size, inputs.size);
+    assert_eq!(staged.sha256, sha256);
+    assert_eq!(
+        fs::read(&staged.payload_path).expect("read the staged archive"),
+        bytes,
+        "the staged archive must be byte-for-byte the reviewed input"
+    );
+
+    // An explicit synthetic pending-state rollback is separate from any native
+    // install or recovery evidence; this test never starts the application.
+    install
+        .rollback_failed_startup()
+        .expect("a synthetic pending state may be rolled back");
+    assert_eq!(install.state().pending, None);
+
+    let StageOutcome::Staged(ready) = install
+        .stage(&update)
+        .expect("restage the workflow archive")
+    else {
+        panic!("macOS staging must return a transaction-capable outcome");
+    };
+    assert_eq!(ready.version, inputs.version);
+    assert_eq!(ready.sha256, sha256);
+    assert_eq!(
+        fs::read(&ready.payload_path).expect("read the restaged archive"),
+        bytes
+    );
+    sync_staged_payload(&ready.payload_path).expect("flush the staged archive before ready");
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the actual workspace")
+            .count(),
+        1,
+        "before the ready receipt the fresh workspace holds only the staging root"
+    );
+
+    let report = serde_json::json!({
+        "schema": "alloto-macos-signed-trial/v1",
+        "kind": REAL_ARCHIVE_FACTS_RECEIPT_KIND,
+        "status": "ready",
+        "source": REAL_ARCHIVE_FACTS_RECEIPT_SOURCE,
+        "artifact_kind": "app.tar.gz",
+        "archive": file_name,
+        "version": ready.version.to_string(),
+        "expected_version": ready.version.to_string(),
+        "generation": ready.generation,
+        "file_name": ready.file_name,
+        "staged_archive": ready.payload_path.display().to_string(),
+        "staged_sha256": ready.sha256.to_hex(),
+        "staged_size": ready.size,
+        "workspace": inputs.workspace.display().to_string(),
+        "workspace_parent": inputs.scratch_parent.display().to_string(),
+        "trial_root": staging_root.display().to_string(),
+        "installed_version": inputs.installed.to_string(),
+        "source_sha256": sha256.to_hex(),
+        "source_size": ready.size,
+        "source_facts_from_workflow": true,
+        "production_key_absent": true,
+        "user_data_written": false,
+        "payload_reverified": true,
+        "catalog_pending_rollback_is_synthetic": true,
+        "installer_executed": false,
+        "host_data_written": false,
+        "trial_exit_required": 0
+    });
+    let report_path = inputs.workspace.join(REAL_ARCHIVE_FACTS_REPORT_FILE);
+
+    // Release the install handle and the loopback world before the receipt is
+    // published, so a consumer only sees ready after every fallible staging
+    // step and this test's own cleanup have completed.
+    drop(update);
+    drop(install);
+    drop(trial);
+
+    println!(
+        "{REAL_ARCHIVE_FACTS_JSON_PREFIX}{}",
+        serde_json::to_string(&report).expect("serialize the ready receipt")
     );
     write_trial_report(&report_path, &report);
 }
