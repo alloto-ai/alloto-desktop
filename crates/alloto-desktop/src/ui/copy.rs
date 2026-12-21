@@ -150,6 +150,8 @@ button_labels! {
     RestartClaudeDesktop => "Restart Claude Desktop", "重启 Claude 桌面端";
     SyncNow => "Sync now", "立即同步";
     CheckForUpdates => "Check for updates", "检查更新";
+    DownloadUpdate => "Download update", "下载更新";
+    RestartToUpdate => "Restart to update", "重启以更新";
     GetApiKey => "Get API key", "获取密钥";
     Done => "Done", "完成";
     FilledIn => "I've filled it in", "我填好了";
@@ -1298,8 +1300,8 @@ impl Copy {
 
     pub fn settings_update_note(self) -> &'static str {
         self.text(
-            "自动检查签名更新；有新版本时提示。",
-            "Check for signed updates automatically and notify when one is available.",
+            "打开开关后自动检查签名更新；下载和重启都需要你确认。",
+            "When the switch is on, signed updates are checked automatically; download and restart always need your confirmation.",
         )
     }
 
@@ -1307,14 +1309,104 @@ impl Copy {
         use super::model::UpdateState;
         match state {
             UpdateState::Idle => self.text("还没有检查。", "Not checked yet.").to_owned(),
+            UpdateState::Unavailable => self
+                .text(
+                    "这个版本没有可用的签名更新组件，不会检查、下载或重启。",
+                    "This build has no signed update helper; it does not check, download, or restart.",
+                )
+                .to_owned(),
             UpdateState::Checking => self.text("正在检查…", "Checking…").to_owned(),
             UpdateState::UpToDate => self.text("已是最新。", "Up to date.").to_owned(),
+            UpdateState::NoCompatibleRelease => self
+                .text(
+                    "有更新，但没有适用于这台设备和系统的版本。",
+                    "An update exists, but none is compatible with this device and system.",
+                )
+                .to_owned(),
             UpdateState::Available(version) => match self.language {
-                Language::Chinese => format!("发现新版本 {version}。"),
-                Language::English => format!("Version {version} is available."),
+                Language::Chinese => format!("发现新版本 {version}，确认后才会下载。"),
+                Language::English => {
+                    format!("Version {version} is available; it downloads only after you confirm.")
+                }
             },
+            UpdateState::Downloading { version, progress } => self.update_downloading(version, *progress),
+            UpdateState::Staged(version) => match self.language {
+                Language::Chinese => {
+                    format!("已下载并验证 {version}，重启后才会应用。")
+                }
+                Language::English => {
+                    format!("Version {version} is downloaded and verified; it applies after you restart.")
+                }
+            },
+            UpdateState::Restarting => self
+                .text("正在请求重启以应用更新…", "Requesting a restart to apply the update…")
+                .to_owned(),
             UpdateState::Failed(issue) => self.error(issue).combined(),
         }
+    }
+
+    fn update_downloading(
+        self,
+        version: &str,
+        progress: super::contract::UpdateProgress,
+    ) -> String {
+        if progress.total() == 0 {
+            return match self.language {
+                Language::Chinese => format!("正在下载 {version}…"),
+                Language::English => format!("Downloading {version}…"),
+            };
+        }
+        let downloaded = progress.downloaded();
+        let total = progress.total();
+        let percent = (progress.fraction() * 100.0).round() as u32;
+        match self.language {
+            Language::Chinese => {
+                format!("正在下载 {version}：{downloaded}/{total} 字节（{percent}%）。")
+            }
+            Language::English => {
+                format!("Downloading {version}: {downloaded}/{total} bytes ({percent}%).")
+            }
+        }
+    }
+
+    /// Shown when an update step is already running.
+    pub fn update_busy(self) -> &'static str {
+        self.text(
+            "更新操作正在进行，请稍候。",
+            "An update action is already running; wait for it to finish.",
+        )
+    }
+
+    /// Shown when Download is pressed before an Available result.
+    pub fn update_download_not_ready(self) -> &'static str {
+        self.text(
+            "先检查更新；确认发现新版本后才能下载。",
+            "Check for updates first; Download becomes available only after a newer version is found.",
+        )
+    }
+
+    /// Shown when Restart is pressed before a verified staged update.
+    pub fn update_restart_not_ready(self) -> &'static str {
+        self.text(
+            "还没有已下载并验证的更新，不能重启应用更新。",
+            "No downloaded and verified update is staged, so it cannot restart to apply one.",
+        )
+    }
+
+    /// Shown after a requested restart is accepted by the backend.
+    pub fn update_restart_succeeded(self) -> &'static str {
+        self.text(
+            "重启请求已发出；更新会在应用重新启动后应用。",
+            "The restart was requested; the update applies after the app starts again.",
+        )
+    }
+
+    /// Shown when Retry has no failed step to repeat.
+    pub fn update_retry_nothing(self) -> &'static str {
+        self.text(
+            "没有可重试的更新操作。",
+            "There is no failed update step to retry.",
+        )
     }
 
     pub fn settings_backup_heading(self) -> &'static str {

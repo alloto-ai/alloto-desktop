@@ -29,8 +29,9 @@ use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
 use ui::contract::{
-    ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model, NetworkState, Report,
-    Selection, Target, ValidatedEndpoint,
+    ApiKey, AvailableUpdate, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model,
+    NetworkState, Report, Selection, StagedUpdate, Target, UpdateAvailability, UpdateBackend,
+    UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{Language, LanguageSetting};
 use ui::credentials::{
@@ -38,7 +39,7 @@ use ui::credentials::{
     SyntheticCredentials,
 };
 use ui::mock::{FakeCore, FakeStats, Scenario, preview_session};
-use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession};
+use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
 use ui::{AllotoApp, Capabilities, ErrorCode};
 
 /// A test core with a service address. It delegates the rest to the fixed
@@ -81,6 +82,46 @@ impl CoreApi for ServiceCore {
 
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
+    }
+}
+
+// An in-memory signed-update fixture for the settings controls. It never
+// reaches a socket, a file, or a process.
+#[derive(Default)]
+struct HeadlessUpdateBackend {
+    check_calls: AtomicUsize,
+    download_calls: AtomicUsize,
+    restart_calls: AtomicUsize,
+}
+
+impl UpdateBackend for HeadlessUpdateBackend {
+    fn availability(&self) -> UpdateAvailability {
+        UpdateAvailability::Supported
+    }
+
+    fn check(&self) -> Result<UpdateCheck, Issue> {
+        self.check_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(UpdateCheck::Available(AvailableUpdate {
+            version: "9.9.9".to_owned(),
+        }))
+    }
+
+    fn download(
+        &self,
+        _update: &AvailableUpdate,
+        progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<StagedUpdate, Issue> {
+        self.download_calls.fetch_add(1, Ordering::SeqCst);
+        progress(UpdateProgress::new(1, 2));
+        progress(UpdateProgress::new(2, 2));
+        Ok(StagedUpdate {
+            version: "9.9.9".to_owned(),
+        })
+    }
+
+    fn restart(&self, _staged: &StagedUpdate) -> Result<(), Issue> {
+        self.restart_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
@@ -2271,6 +2312,78 @@ async fn settings_buttons_reach_the_service_and_show_only_its_results(cx: &mut T
             );
         })
         .expect("window update/read");
+}
+
+#[gpui::test]
+async fn update_controls_dispatch_only_the_explicit_step(cx: &mut TestAppContext) {
+    let backend = Arc::new(HeadlessUpdateBackend::default());
+    let session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+        .with_preferences(Arc::new(ui::preferences::SyntheticPreferences::default()))
+        .with_update_backend(Arc::clone(&backend) as Arc<dyn UpdateBackend>);
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    window
+        .update(cx, |app, _window, cx| {
+            app.session_mut().set_screen(Screen::Settings);
+            cx.notify();
+        })
+        .expect("window update");
+    draw(&window, cx);
+
+    let activate = |cx: &mut TestAppContext, id| {
+        draw(&window, cx);
+        window
+            .update(cx, |app, window, cx| {
+                let handle = app
+                    .focus_handle_for(id)
+                    .expect("control has a focus handle");
+                window.focus(&handle, cx);
+            })
+            .expect("test window is open");
+        press(cx, &window, "enter");
+    };
+
+    // The rendered manual check is one background action. It requests no
+    // artifact and does not restart anything.
+    activate(cx, "btn-check-updates");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.download_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                app.session().state.settings.update,
+                UpdateState::Available("9.9.9".to_owned())
+            );
+            assert!(app.is_focus_mounted("btn-download-update"));
+        })
+        .expect("window read");
+
+    // Download is a second explicit action and stages the verified bytes
+    // without restarting.
+    activate(cx, "btn-download-update");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(backend.download_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                app.session().state.settings.update,
+                UpdateState::Staged("9.9.9".to_owned())
+            );
+            assert!(app.is_focus_mounted("btn-restart-update"));
+        })
+        .expect("window read");
+
+    // Only the rendered restart action reaches the backend.
+    activate(cx, "btn-restart-update");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(backend.restart_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(app.session().state.settings.update, UpdateState::UpToDate);
+        })
+        .expect("window read");
 }
 
 #[gpui::test]

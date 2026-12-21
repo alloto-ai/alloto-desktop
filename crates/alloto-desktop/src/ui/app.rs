@@ -26,7 +26,7 @@ use super::contract::{
 };
 use super::copy::{ButtonLabel, Copy, ErrorText, LanguageSetting};
 use super::credentials::{CredentialAvailability, CredentialJob, KeyEntryStatus};
-use super::model::{KeyState, ManualField, Screen, UiSession};
+use super::model::{KeyState, ManualField, Screen, UiSession, UpdateJob, UpdateState};
 use super::theme::{ButtonState, Theme, WEIGHT_MEDIUM, WEIGHT_REGULAR, WEIGHT_SEMIBOLD, color};
 
 const SIDEBAR_WIDTH: f32 = 220.0;
@@ -405,6 +405,54 @@ impl AllotoApp {
             });
         })
         .detach();
+    }
+
+    /// Run one signed-update step on the background executor. A backend that is
+    /// absent (the ordinary launch) returns no job; the preview's legacy inline
+    /// check applies its own result instantly.
+    fn start_update_job(&mut self, job: UpdateJob, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { job.execute() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.session.apply_update_outcome(outcome);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn start_update_check(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_update_check() {
+            self.start_update_job(UpdateJob::Check(job), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn start_update_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_update_download() {
+            self.start_update_job(UpdateJob::Download(job), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn start_update_restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.begin_update_restart() {
+            self.start_update_job(UpdateJob::Restart(job), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn start_update_retry(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = self.session.retry_update() {
+            self.start_update_job(job, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     fn start_key_load(&mut self, cx: &mut Context<Self>) {
@@ -2719,20 +2767,75 @@ impl AllotoApp {
             ));
 
         let auto_update_toggle_available = self.session.auto_update_toggle_available();
-        let update_trailing = if capabilities.check_updates {
-            let mut trailing = div().flex().items_center().gap(px(12.)).child(link_button(
-                "btn-check-updates".to_owned(),
-                self.focus_for("btn-check-updates", cx),
-                self.focus_probe("btn-check-updates"),
-                ButtonLabel::CheckForUpdates.text(copy.language),
-                None,
-                theme.muted,
-                theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.check_for_updates();
-                    cx.notify();
-                }),
-            ));
+        let update_supported = self.session.update_supported();
+        let update_busy = matches!(
+            state.settings.update,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Restarting
+        );
+        let update_trailing = if update_supported {
+            let mut trailing = div().flex().items_center().gap(px(12.));
+            if update_busy {
+                trailing = trailing.child(loading_button(
+                    copy.text("处理中…", "Working…").to_owned(),
+                    theme,
+                ));
+            } else {
+                trailing = trailing.child(link_button(
+                    "btn-check-updates".to_owned(),
+                    self.focus_for("btn-check-updates", cx),
+                    self.focus_probe("btn-check-updates"),
+                    ButtonLabel::CheckForUpdates.text(copy.language),
+                    None,
+                    theme.muted,
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_update_check(cx);
+                    }),
+                ));
+            }
+            match &state.settings.update {
+                UpdateState::Available(_) if !update_busy => {
+                    trailing = trailing.child(secondary_button(
+                        "btn-download-update".to_owned(),
+                        self.focus_for("btn-download-update", cx),
+                        self.focus_probe("btn-download-update"),
+                        ButtonLabel::DownloadUpdate.text(copy.language),
+                        Some(assets::ICON_ARROW_RIGHT),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_update_download(cx);
+                        }),
+                    ));
+                }
+                UpdateState::Staged(_) if !update_busy => {
+                    trailing = trailing.child(primary_button(
+                        "btn-restart-update".to_owned(),
+                        self.focus_for("btn-restart-update", cx),
+                        self.focus_probe("btn-restart-update"),
+                        ButtonLabel::RestartToUpdate.text(copy.language),
+                        Some(assets::ICON_REFRESH),
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_update_restart(cx);
+                        }),
+                    ));
+                }
+                UpdateState::Failed(_) if !update_busy => {
+                    trailing = trailing.child(link_button(
+                        "btn-retry-update".to_owned(),
+                        self.focus_for("btn-retry-update", cx),
+                        self.focus_probe("btn-retry-update"),
+                        ButtonLabel::Retry.text(copy.language),
+                        Some(assets::ICON_REFRESH),
+                        theme.accent_text,
+                        theme,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.start_update_retry(cx);
+                        }),
+                    ));
+                }
+                _ => {}
+            }
             trailing = if auto_update_toggle_available {
                 trailing.child(switch(
                     "toggle-auto-update".to_owned(),
@@ -2752,7 +2855,7 @@ impl AllotoApp {
         } else {
             Some(switch_disabled("toggle-auto-update-disabled", false, theme).into_any_element())
         };
-        let update_subtitle = if capabilities.check_updates {
+        let update_subtitle = if update_supported {
             copy.update_state(&state.settings.update)
         } else {
             copy.update_unavailable_guidance().to_owned()
@@ -2920,7 +3023,7 @@ impl AllotoApp {
             .child(section_label(theme, copy.text("通用", "General")))
             .child(general);
 
-        if (capabilities.sync_models || capabilities.check_updates)
+        if (capabilities.sync_models || self.session.update_supported())
             && !self.session.preferences_available()
         {
             content = content.child(guidance_panel(
