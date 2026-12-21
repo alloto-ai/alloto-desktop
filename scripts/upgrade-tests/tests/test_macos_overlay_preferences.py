@@ -130,6 +130,19 @@ class CommittedPlanTests(unittest.TestCase):
                          plan["language"]["system_markers"])
 
 
+class NativeApplicationSupportTests(unittest.TestCase):
+    def test_only_the_approved_persistence_paths_are_expected(self) -> None:
+        for relative in ("Alloto", "Alloto/desktop", "Alloto/desktop/preferences",
+                         "Alloto/desktop/.preferences.lock"):
+            with self.subTest(relative=relative):
+                self.assertTrue(guest_trial.expected_native_app_support_entry(
+                    f"{relative}|100000|600|10|1", True))
+        self.assertFalse(guest_trial.expected_native_app_support_entry(
+            "Alloto/desktop/other|100000|600|10|1", True))
+        self.assertFalse(guest_trial.expected_native_app_support_entry(
+            "Alloto/desktop/preferences|100000|600|10|1", False))
+
+
 class ExactTextTests(unittest.TestCase):
     def test_find_exact_text_does_not_substring_match(self) -> None:
         entries = [{"text": "Language and region"}]

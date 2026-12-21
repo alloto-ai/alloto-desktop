@@ -84,6 +84,15 @@ LOCAL_MOUNT_DEVICE = re.compile(r"/dev/disk\d+(?:s\d+)+")
 # Darwin's account database returns (not HOME). The runner refuses a plan that
 # names any other path.
 APPROVED_PREFERENCES_COMPONENTS = ["Library", "Application Support", "Alloto", "desktop", "preferences"]
+# Relative to ~/Library/Application Support, these are the only product paths the
+# native persistence scenario may create. Everything else remains an unexpected
+# real-home write.
+EXPECTED_NATIVE_APP_SUPPORT_ENTRIES = {
+    "Alloto",
+    "Alloto/desktop",
+    "Alloto/desktop/preferences",
+    "Alloto/desktop/.preferences.lock",
+}
 PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
 LAYOUT_VERSION = 1
 PREFERENCES_LIMIT = 1024 * 1024
@@ -479,6 +488,14 @@ def real_home_watch() -> dict:
 def alloto_named(entries: list[str]) -> list[str]:
     lowered = ("alloto", "ai.alloto.desktop")
     return [entry for entry in entries if any(name in entry.lower() for name in lowered)]
+
+
+def expected_native_app_support_entry(entry: str, persistence: bool) -> bool:
+    """Allow only the approved native persistence paths under Application Support."""
+    if not persistence:
+        return False
+    relative = entry.split("|", 1)[0]
+    return relative in EXPECTED_NATIVE_APP_SUPPORT_ENTRIES
 
 
 class Trial:
@@ -2539,8 +2556,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             after_entries = set(alloto_named(after[name]["entries"]))
             added = sorted(path for path in after_entries - before_entries
                            if not path.startswith("ai.alloto.desktop.plist|")
-                           and not (self.preferences_plan is not None
-                                    and path.startswith("Alloto|")))
+                           and not (name == "Application Support"
+                                    and expected_native_app_support_entry(
+                                        path, self.preferences_plan is not None)))
             removed = sorted(before_entries - after_entries)
             changed_names = {entry.split("|", 1)[0] for entry in (after_entries - before_entries)}
             if added or removed:
