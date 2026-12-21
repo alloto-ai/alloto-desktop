@@ -4946,3 +4946,88 @@ fn non_windows_persistent_key_copy_keeps_keychain_wording() {
     assert!(chinese.contains("系统钥匙串"));
     assert!(!chinese.contains("Windows 凭据管理器"));
 }
+
+#[test]
+fn native_windows_settings_load_note_is_bilingual_and_names_manual_load() {
+    let english = Copy::new(Language::English).settings_native_windows_load_note();
+    assert!(english.contains("Credential Manager"));
+    assert!(english.contains("current Windows account"));
+    assert!(english.contains("Load saved key"));
+    assert!(!english.to_lowercase().contains("disabled"));
+
+    let chinese = Copy::new(Language::Chinese).settings_native_windows_load_note();
+    assert!(chinese.contains("Windows 账户"));
+    assert!(chinese.contains("凭据管理器"));
+    assert!(chinese.contains("载入已保存的 Key"));
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch() {
+    for language in [Language::English, Language::Chinese] {
+        let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), language)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
+        assert_eq!(
+            session.key_entry_availability(),
+            Some(CredentialAvailability::Persistent),
+            "native Windows has the Credential Manager store"
+        );
+        assert!(
+            !session.remember_key_available(),
+            "native Windows still has no preference provider"
+        );
+        assert!(session.native_windows_manual_load());
+        session.set_screen(Screen::Settings);
+        let copy = session.copy();
+        let lines = session.text_snapshot();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == copy.settings_native_windows_heading())
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line == copy.settings_native_windows_load_note())
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == copy.settings_remember_unavailable()),
+            "the disabled-remember wording must not be shown on native Windows"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line == copy.settings_remember_note()),
+            "there is no automatic remember choice to promise"
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_settings_keeps_the_remember_row_without_a_preference_store() {
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
+        .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
+    assert!(!session.native_windows_manual_load());
+    assert!(!session.remember_key_available());
+    session.set_screen(Screen::Settings);
+    let copy = session.copy();
+    let lines = session.text_snapshot();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_heading())
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_unavailable())
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line == copy.settings_native_windows_load_note())
+    );
+}

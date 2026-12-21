@@ -42,10 +42,10 @@ client configuration, packaging, or network validation.
 - One process-wide mutex serializes backend calls across every store instance,
   because the macOS interaction policy is process-global. It is held until the
   query has restored the previous policy.
-- On Windows and on targets without a native Alloto store, construction fails
-  closed with `CredentialError::Unavailable`. The crate still compiles so
-  workspace-wide checks can cover it. There is no file, environment-variable,
-  argument, or in-memory fallback.
+- On targets without a native Alloto store, construction fails closed with
+  `CredentialError::Unavailable`. The crate still compiles so workspace-wide
+  checks can cover it. There is no file, environment-variable, argument, or
+  in-memory fallback.
 
 ## macOS location, ACL, and fallback handling
 
@@ -312,14 +312,18 @@ cargo test --locked -p alloto-credentials --test windows_native \
   -- --test-threads=1 --nocapture
 ```
 
-It removes only the fixed Alloto target at the start, verifies Missing, saves a
-synthetic key, reads it in this process and in a fresh test process, replaces
-it with a second synthetic key, deletes it, and verifies Missing again. A drop
-guard removes only that owned target. It never enumerates Credential Manager,
-reads another target, or cleans anything else. This is same-build plus
-fresh-process evidence. It does not prove installed cross-version reuse: that
-still requires two distinct persistence-capable pins and an installed upgrade
-run, which remains separate.
+It first reads the fixed Alloto target. If that target is already present or
+unreadable, it refuses without deleting anything. Otherwise it verifies
+Missing, saves a synthetic key, reads it in this process and in a fresh test
+process that must print the exact `fresh_process_read=MATCH` marker, replaces
+it with a second synthetic key, deletes it, and verifies Missing again. Cleanup
+is armed only after the first save is confirmed, and the guard deletes only
+when the current value is one of the two synthetic keys; it never removes an
+unknown or concurrently replaced value. It never enumerates Credential Manager,
+reads another target, or cleans anything else. This is same-build, same-logon
+plus fresh-process evidence. It does not prove installed cross-version reuse:
+that still requires two distinct persistence-capable pins and an installed
+upgrade run, which remains separate.
 
 Do not run these tests on a developer machine. For a disposable Tart guest
 without a Rust toolchain or network, build the test binary and the three helper

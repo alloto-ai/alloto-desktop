@@ -1257,6 +1257,26 @@ impl Copy {
         self.text("在此设备上记住 API Key", "Remember API key on this device")
     }
 
+    /// Settings heading on native Windows. Credential Manager persists the key
+    /// for the current Windows account, but this build has no Windows
+    /// preference store, so there is no automatic remember choice to show.
+    pub fn settings_native_windows_heading(self) -> &'static str {
+        self.text(
+            "Windows 账户中已保存的 Key",
+            "Saved key on this Windows account",
+        )
+    }
+
+    /// Replaces the disabled remember-key switch on native Windows with the
+    /// true behavior: the key is saved for the current Windows account, and a
+    /// reopen loads it only after the explicit action.
+    pub fn settings_native_windows_load_note(self) -> &'static str {
+        self.text(
+            "Key 保存在当前 Windows 账户的凭据管理器中；重启后请在连接页手动选择“载入已保存的 Key”。这里没有自动记住开关。",
+            "The key is saved in Credential Manager for the current Windows account. After a restart, choose Load saved key on the connect screen; there is no automatic remember switch here.",
+        )
+    }
+
     pub fn settings_remember_note(self) -> &'static str {
         self.text(
             "这个选择会随重启和覆盖升级保留；保存 Key 仍只在连接页明确操作。",

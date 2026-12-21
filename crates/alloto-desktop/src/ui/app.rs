@@ -2781,32 +2781,53 @@ impl AllotoApp {
                 })
             },
         );
-        // The remember-key choice is saved only when both a durable store is
-        // loaded and the platform can persist the key. Otherwise this build
-        // cannot make the promise, so the switch stays off and disabled.
-        let remember_available = self.session.remember_key_available();
-        let remember_trailing = if remember_available {
-            switch(
-                "toggle-remember-key".to_owned(),
-                self.focus_for("toggle-remember-key", cx),
-                self.focus_probe("toggle-remember-key"),
-                self.session.remember_key_on(),
+        // Native Windows saves the key in Credential Manager but has no
+        // preference provider, so a disabled remember switch would wrongly
+        // imply the key is not saved. Show the manual Load note instead.
+        let remember_row = if self.session.native_windows_manual_load() {
+            settings_row(
                 theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.session.toggle_remember_key();
-                    cx.notify();
-                }),
+                assets::ICON_KEY,
+                copy.settings_native_windows_heading(),
+                copy.settings_native_windows_load_note().to_owned(),
+                None,
             )
-            .into_any_element()
         } else {
-            switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
+            // The remember-key choice is saved only when both a durable store
+            // is loaded and the platform can persist the key. Otherwise this
+            // build cannot make the promise, so the switch stays off and
+            // disabled.
+            let remember_available = self.session.remember_key_available();
+            let remember_trailing = if remember_available {
+                switch(
+                    "toggle-remember-key".to_owned(),
+                    self.focus_for("toggle-remember-key", cx),
+                    self.focus_probe("toggle-remember-key"),
+                    self.session.remember_key_on(),
+                    theme,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.session.toggle_remember_key();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            } else {
+                switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
+            };
+            let remember_subtitle = if remember_available {
+                copy.settings_remember_note()
+            } else {
+                copy.settings_remember_unavailable()
+            }
+            .to_owned();
+            settings_row(
+                theme,
+                assets::ICON_KEY,
+                copy.settings_remember_heading(),
+                remember_subtitle,
+                Some(remember_trailing),
+            )
         };
-        let remember_subtitle = if remember_available {
-            copy.settings_remember_note()
-        } else {
-            copy.settings_remember_unavailable()
-        }
-        .to_owned();
         let account = list_card(theme)
             .child(settings_row(
                 theme,
@@ -2816,13 +2837,7 @@ impl AllotoApp {
                 Some(change_key),
             ))
             .child(divider(theme))
-            .child(settings_row(
-                theme,
-                assets::ICON_KEY,
-                copy.settings_remember_heading(),
-                remember_subtitle,
-                Some(remember_trailing),
-            ))
+            .child(remember_row)
             .child(divider(theme))
             .child(settings_row(
                 theme,
