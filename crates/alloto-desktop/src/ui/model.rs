@@ -416,6 +416,16 @@ impl UiSession {
         self.submit_key()
     }
 
+    /// The error shown after an explicit Test in the ordinary Key lifecycle.
+    /// A session-only platform gets neutral re-enter guidance because it has
+    /// no stored key to load.
+    pub fn key_entry_error_text(&self, issue: &Issue) -> ErrorText {
+        let availability = self
+            .key_entry_availability()
+            .unwrap_or(CredentialAvailability::Unavailable);
+        self.copy().key_entry_test_failure(issue, availability)
+    }
+
     pub fn error_text(&self, issue: &Issue) -> ErrorText {
         if self.state.simulated {
             match issue.code {
@@ -563,6 +573,13 @@ impl UiSession {
 
     pub fn key_entry_is_saving(&self) -> bool {
         self.key_entry.as_ref().is_some_and(KeyEntry::is_saving)
+    }
+
+    /// Whether the explicit Save action may replace the stored key. On a
+    /// persistent platform this needs a successful Test of the current draft
+    /// revision; Session-only input is not gated on Test.
+    pub fn key_entry_can_save(&self) -> bool {
+        self.key_entry.as_ref().is_some_and(KeyEntry::can_save)
     }
 
     pub fn key_entry_is_validating(&self) -> bool {
@@ -1437,7 +1454,11 @@ impl UiSession {
                     });
                 }
                 if let KeyState::Invalid(issue) = &self.state.key_state {
-                    let error = self.error_text(issue);
+                    let error = if self.key_entry_enabled() {
+                        self.key_entry_error_text(issue)
+                    } else {
+                        self.error_text(issue)
+                    };
                     lines.push(error.title);
                     lines.push(error.guidance);
                 }

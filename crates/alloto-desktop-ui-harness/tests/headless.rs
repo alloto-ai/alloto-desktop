@@ -29,8 +29,8 @@ use alloto_credentials::CredentialError;
 use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
 use ui::contract::{
-    ApiKey, Catalog, CoreApi, Issue, KeyValidation, NetworkState, Report, Selection, Target,
-    ValidatedEndpoint,
+    ApiKey, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model, NetworkState, Report,
+    Selection, Target, ValidatedEndpoint,
 };
 use ui::copy::{Language, LanguageSetting};
 use ui::credentials::{
@@ -110,12 +110,67 @@ fn focused(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> Option<
         .expect("window update/read")
 }
 
+/// An ordinary core whose explicit Test succeeds without network I/O. The
+/// headless Key tests use it so the persistent Save gate can be exercised
+/// without a loopback server.
+struct KeyEntryCore {
+    inner: ui::ordinary::OrdinaryCore,
+}
+
+impl CoreApi for KeyEntryCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(test_validation())
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(AcceptingKeyValidator))
+    }
+}
+
+struct AcceptingKeyValidator;
+
+impl KeyValidator for AcceptingKeyValidator {
+    fn validate(&self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(test_validation())
+    }
+}
+
+fn test_validation() -> KeyValidation {
+    KeyValidation {
+        catalog: Catalog {
+            models: vec![Model {
+                id: "test-model".to_owned(),
+                display_name: "Test Model".to_owned(),
+            }],
+        },
+        endpoint: None,
+    }
+}
+
 fn ordinary_key_session(api: Arc<SyntheticCredentials>) -> UiSession {
     UiSession::new(
-        Box::new(ui::ordinary::OrdinaryCore::with_detection(Detection {
-            rows: Vec::new(),
-            issues: Vec::new(),
-        })),
+        Box::new(KeyEntryCore {
+            inner: ui::ordinary::OrdinaryCore::with_detection(Detection {
+                rows: Vec::new(),
+                issues: Vec::new(),
+            }),
+        }),
         Language::Chinese,
     )
     .with_key_entry(api)
@@ -1338,6 +1393,19 @@ async fn ordinary_key_entry_tabs_and_types_and_saves_through_the_background_job(
         })
         .expect("window update/read");
 
+    // A persistent Save needs a successful Test of this exact draft first.
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_test_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().key_entry_can_save());
+        })
+        .expect("window update/read");
+
     press(cx, &window, "enter");
     cx.background_executor.run_until_parked();
     draw(&window, cx);
@@ -1380,6 +1448,13 @@ async fn ordinary_key_accepts_shift_input_and_save_button_space_never_edits(
         })
         .expect("window update/read");
 
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_test_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+
     keystrokes(cx, &window, "tab");
     let save = window
         .read_with(cx, |app, _| app.focus_handle_for("btn-save-key"))
@@ -1415,6 +1490,11 @@ async fn ordinary_key_saving_state_blocks_edits_and_explains_window_close(cx: &m
             app.session_mut()
                 .paste_key_text("first-key")
                 .expect("first draft");
+            let job = app
+                .session_mut()
+                .begin_key_test()
+                .expect("Test before save");
+            assert!(app.session_mut().apply_key_test(job.execute()));
             app.enter_saving_state_for_test(cx);
             assert!(app.session().key_entry_is_saving());
             assert!(!app.session().key_entry_accepts_edits());
@@ -1599,6 +1679,12 @@ async fn ordinary_key_failed_save_keeps_the_old_value_and_a_masked_retry_draft(
             cx.notify();
         })
         .expect("window update");
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_test_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
     api.fail_next(CredentialError::AccessDenied);
     window
         .update(cx, |app, _window, cx| {

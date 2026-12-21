@@ -15,6 +15,11 @@
 //! id and key revision, so a late result for a replaced key is discarded and
 //! save status stays separate from validation status.
 //!
+//! Replacing a key that a platform persists requires a successful explicit Test
+//! of the current draft revision. Test itself never writes. A failed Test, a
+//! Test for an earlier revision, or a newer Test still in flight keeps Save
+//! unavailable, so an unverified draft cannot overwrite the stored key.
+//!
 //! The Settings sync uses the same read-only transport against the current
 //! active key, with its own request id and key revision. It never reads the
 //! store by itself and never uses a draft that was not saved or loaded.
@@ -29,6 +34,8 @@
 //! macOS uses the fixed Alloto item from `alloto-credentials`; Windows is
 //! deliberately session-only and never substitutes a file or another store.
 
+#[cfg(any(target_os = "macos", test))]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
@@ -79,8 +86,11 @@ pub enum KeyEntryStatus {
     /// The native API cannot reliably distinguish a refusal from a cancelled
     /// prompt, so the UI says exactly that instead of claiming a cancellation.
     Denied,
-    /// The store is locked and needs an explicit unlock before retrying.
-    Locked,
+    /// The platform needs an extra user step before it can return the saved
+    /// key. A background read cannot tell a true lock from a build that needs
+    /// authorization, so the UI offers an explicit load or a new key without
+    /// claiming either cause.
+    InteractionRequired,
     /// No credential service is available in this build.
     Unavailable,
     /// The candidate was rejected before any store call.
@@ -144,19 +154,36 @@ pub fn platform_credentials() -> Arc<dyn CredentialApi> {
     }
 }
 
+/// Keep a successful initialization, but let a failed one be tried again.
+///
+/// Native store construction can fail for a transient reason. Caching that
+/// failure would make every later user-triggered retry fail without touching
+/// the platform. Only a constructed value is stored here.
+#[cfg(any(target_os = "macos", test))]
+fn cache_only_success<T, E>(
+    slot: &OnceLock<T>,
+    init: impl FnOnce() -> Result<T, E>,
+) -> Result<&T, E> {
+    if let Some(value) = slot.get() {
+        return Ok(value);
+    }
+    let value = init()?;
+    // Another thread may have won the race. Either way the slot now holds a
+    // successfully constructed value.
+    let _ = slot.set(value);
+    Ok(slot.get().expect("a successful value was just initialized"))
+}
+
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct NativeCredentials {
-    store: std::sync::OnceLock<Result<CredentialStore, CredentialError>>,
+    store: OnceLock<CredentialStore>,
 }
 
 #[cfg(target_os = "macos")]
 impl NativeCredentials {
     fn store(&self) -> Result<&CredentialStore, CredentialError> {
-        match self.store.get_or_init(CredentialStore::native) {
-            Ok(store) => Ok(store),
-            Err(error) => Err(*error),
-        }
+        cache_only_success(&self.store, CredentialStore::native)
     }
 }
 
@@ -310,6 +337,9 @@ pub struct KeyEntry {
     status: KeyEntryStatus,
     recovery: RecoveryPolicy,
     generation: u64,
+    /// The revision of the draft that a successful explicit Test accepted.
+    /// A replacement on a persistent platform requires this to still match.
+    validated_revision: Option<u64>,
     in_flight: Option<InFlight>,
     validation_request: u64,
     validation_in_flight: bool,
@@ -332,6 +362,7 @@ impl KeyEntry {
             },
             recovery: RecoveryPolicy::new(availability),
             generation: 0,
+            validated_revision: None,
             in_flight: None,
             validation_request: 0,
             validation_in_flight: false,
@@ -402,6 +433,24 @@ impl KeyEntry {
             && (self.has_draft() || self.active.is_some())
     }
 
+    /// Whether the explicit Save action may start.
+    ///
+    /// A persistent platform keeps the old stored key until a save succeeds, so
+    /// replacing it needs a successful explicit Test of this exact draft
+    /// revision. Session-only input is kept in memory for this run and replaces
+    /// no stored item, so it is not gated on Test. The Test itself never writes,
+    /// and a failed, stale, or still-running Test leaves this `false`.
+    pub fn can_save(&self) -> bool {
+        if !self.accepts_edits() || self.in_flight.is_some() || !self.has_draft() {
+            return false;
+        }
+        self.availability == CredentialAvailability::SessionOnly || self.draft_is_validated()
+    }
+
+    fn draft_is_validated(&self) -> bool {
+        !self.validation_in_flight && self.validated_revision == Some(self.generation)
+    }
+
     /// The only rendering of a non-empty draft or active secret.
     pub fn mask(&self) -> Option<&'static str> {
         (self.has_draft() || self.has_active()).then_some(KEY_MASK)
@@ -414,6 +463,7 @@ impl KeyEntry {
         self.invalidate_pending_read();
         self.abandon_validation();
         self.abandon_sync();
+        self.validated_revision = None;
         self.generation = self.generation.wrapping_add(1);
         if !matches!(self.status, KeyEntryStatus::Unsaved(_)) {
             self.status = KeyEntryStatus::Idle;
@@ -434,6 +484,7 @@ impl KeyEntry {
     /// Discard any in-flight model check so a replacement, clear, load or save
     /// cannot let its late result describe the old key.
     pub(crate) fn abandon_validation(&mut self) {
+        self.validated_revision = None;
         if self.validation_in_flight {
             self.validation_request = self.validation_request.wrapping_add(1);
             self.validation_in_flight = false;
@@ -455,6 +506,11 @@ impl KeyEntry {
         self.abandon_validation();
         self.abandon_sync();
         self.generation = self.generation.wrapping_add(1);
+        // A superseded read keeps its native slot until its completion arrives,
+        // but the screen must not keep claiming that a result is still coming.
+        if matches!(self.status, KeyEntryStatus::Loading) {
+            self.status = KeyEntryStatus::Idle;
+        }
     }
 
     fn busy(&self) -> Result<(), KeyEditError> {
@@ -587,7 +643,7 @@ impl KeyEntry {
     }
 
     pub fn begin_save(&mut self) -> Option<CredentialJob> {
-        if !self.accepts_edits() || self.in_flight.is_some() || !self.has_draft() {
+        if !self.can_save() {
             return None;
         }
 
@@ -637,6 +693,7 @@ impl KeyEntry {
                 // completion exactly once, even when an edit or replacement
                 // already made its result stale.
                 self.in_flight = None;
+                self.validated_revision = None;
                 let accepted = self.recovery.complete(operation, &result);
                 if self.generation != generation || accepted.is_none() {
                     // Release only the pending slot; preserve newer UI state.
@@ -654,7 +711,7 @@ impl KeyEntry {
                         self.status = KeyEntryStatus::Denied;
                     }
                     Err(CredentialError::InteractionRequired) => {
-                        self.status = KeyEntryStatus::Locked;
+                        self.status = KeyEntryStatus::InteractionRequired;
                     }
                     Err(CredentialError::Unavailable) => {
                         self.status = KeyEntryStatus::Unavailable;
@@ -717,6 +774,8 @@ impl KeyEntry {
         } else {
             UiApiKey::new(self.active.as_ref()?.expose().to_owned())
         };
+        // Until this newer check succeeds, the draft must not unlock Save.
+        self.validated_revision = None;
         self.validation_request = self.validation_request.wrapping_add(1);
         self.validation_in_flight = true;
         Some(KeyValidationJob {
@@ -739,8 +798,11 @@ impl KeyEntry {
         }
         self.validation_in_flight = false;
         if outcome.revision != self.generation {
+            // A late result for an earlier edit must never unlock this draft.
+            self.validated_revision = None;
             return None;
         }
+        self.validated_revision = outcome.result.is_ok().then_some(outcome.revision);
         Some(AcceptedKeyValidation {
             request: outcome.request,
             revision: outcome.revision,
@@ -1025,9 +1087,43 @@ impl CredentialApi for SyntheticCredentials {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn key(value: &str) -> ApiKey {
         ApiKey::parse(value).expect("test key")
+    }
+
+    struct AcceptingValidator;
+
+    impl KeyValidator for AcceptingValidator {
+        fn validate(&self, _key: &UiApiKey) -> Result<KeyValidation, UiIssue> {
+            Ok(KeyValidation {
+                catalog: super::super::contract::Catalog {
+                    models: vec![super::super::contract::Model {
+                        id: "test-model".to_owned(),
+                        display_name: "Test Model".to_owned(),
+                    }],
+                },
+                endpoint: None,
+            })
+        }
+    }
+
+    struct RejectingValidator;
+
+    impl KeyValidator for RejectingValidator {
+        fn validate(&self, _key: &UiApiKey) -> Result<KeyValidation, UiIssue> {
+            Err(UiIssue::new(super::super::contract::ErrorCode::InvalidKey))
+        }
+    }
+
+    /// Run one accepted Test of the current draft and return whether its
+    /// result was a success for this revision.
+    fn validate_draft(entry: &mut KeyEntry, validator: Arc<dyn KeyValidator>) -> bool {
+        let job = entry.begin_test(validator).expect("Test starts");
+        entry
+            .apply_validation(job.execute())
+            .is_some_and(|accepted| accepted.result.is_ok())
     }
 
     #[test]
@@ -1185,7 +1281,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_load_reports_authorized_and_fixed_masks() {
+    fn explicit_load_reports_loaded_and_fixed_masks() {
         let api = Arc::new(SyntheticCredentials::persistent(Some(
             "stored-test-key-value",
         )));
@@ -1208,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn authorized_missing_denied_locked_and_unavailable_stay_distinct() {
+    fn authorized_missing_denied_interaction_required_and_unavailable_stay_distinct() {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
         let mut denied = KeyEntry::new(api.clone());
         let job = denied.begin_load().expect("load starts");
@@ -1233,22 +1329,22 @@ mod tests {
         }));
         assert_eq!(missing.status(), &KeyEntryStatus::Missing);
 
-        let mut locked = KeyEntry::new(Arc::new(SyntheticCredentials::unavailable()));
-        assert_eq!(locked.status(), &KeyEntryStatus::Unavailable);
-        assert!(locked.begin_load().is_none());
+        let mut unavailable = KeyEntry::new(Arc::new(SyntheticCredentials::unavailable()));
+        assert_eq!(unavailable.status(), &KeyEntryStatus::Unavailable);
+        assert!(unavailable.begin_load().is_none());
 
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
-        let mut locked = KeyEntry::new(api.clone());
-        let job = locked.begin_load().expect("load starts");
+        let mut interaction = KeyEntry::new(api.clone());
+        let job = interaction.begin_load().expect("load starts");
         let CredentialJob::Load { generation, .. } = job else {
             panic!("expected a load job");
         };
         api.fail_next(CredentialError::InteractionRequired);
-        assert!(locked.apply(CredentialOutcome::Load {
+        assert!(interaction.apply(CredentialOutcome::Load {
             generation,
             result: api.read(),
         }));
-        assert_eq!(locked.status(), &KeyEntryStatus::Locked);
+        assert_eq!(interaction.status(), &KeyEntryStatus::InteractionRequired);
     }
 
     #[test]
@@ -1266,6 +1362,8 @@ mod tests {
         assert_eq!(entry.status(), &KeyEntryStatus::Loaded);
 
         entry.paste_text("replacement-key").expect("paste");
+        assert!(validate_draft(&mut entry, Arc::new(AcceptingValidator)));
+        assert!(entry.can_save(), "a successful Test unlocks Save");
         api.fail_next(CredentialError::AccessDenied);
         let job = entry.begin_save().expect("save starts");
         let CredentialJob::Save { generation, .. } = job else {
@@ -1294,6 +1392,7 @@ mod tests {
         let api = Arc::new(SyntheticCredentials::persistent(Some("stored-old-key")));
         let mut entry = KeyEntry::new(api.clone());
         entry.paste_text("replacement-key").expect("paste");
+        assert!(validate_draft(&mut entry, Arc::new(AcceptingValidator)));
         let job = entry.begin_save().expect("save starts");
         let CredentialJob::Save { generation, .. } = job else {
             panic!("expected a save job");
@@ -1322,10 +1421,29 @@ mod tests {
     }
 
     #[test]
+    fn session_only_test_failure_keeps_the_run_key_available_without_store_access() {
+        let api = Arc::new(SyntheticCredentials::session_only());
+        let mut entry = KeyEntry::new(api.clone());
+        entry.paste_text("session-key").expect("draft");
+
+        assert!(!validate_draft(&mut entry, Arc::new(RejectingValidator)));
+        assert!(
+            entry.can_save(),
+            "a session-only key is kept for this run and needs no Test gate"
+        );
+        assert!(entry.begin_save().is_none());
+        assert_eq!(entry.status(), &KeyEntryStatus::SessionOnly);
+        assert!(entry.has_active());
+        assert!(!entry.has_draft());
+        assert!(api.calls().is_empty(), "nothing may be persisted");
+    }
+
+    #[test]
     fn a_started_save_blocks_edits_until_the_backend_result_returns() {
         let api = Arc::new(SyntheticCredentials::persistent(None));
         let mut entry = KeyEntry::new(api.clone());
         entry.paste_text("first-key").expect("paste");
+        assert!(validate_draft(&mut entry, Arc::new(AcceptingValidator)));
         let job = entry.begin_save().expect("save starts");
         let CredentialJob::Save { generation, .. } = job else {
             panic!("expected a save job");
@@ -1402,6 +1520,129 @@ mod tests {
             assert_eq!(entry.has_draft(), draft.is_some());
             assert!(!entry.has_active());
         }
+    }
+
+    #[test]
+    fn persistent_save_requires_a_successful_test_of_the_current_draft() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-old-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        entry.paste_text("replacement-key").expect("draft");
+
+        assert!(
+            !entry.can_save(),
+            "an untested draft cannot replace the key"
+        );
+        assert!(entry.begin_save().is_none());
+        assert!(api.calls().is_empty(), "a blocked Save performs no I/O");
+
+        assert!(validate_draft(&mut entry, Arc::new(AcceptingValidator)));
+        assert!(
+            api.calls().is_empty(),
+            "Test never reads or writes the credential store"
+        );
+        assert!(entry.can_save(), "the accepted Test unlocks this revision");
+
+        let job = entry.begin_save().expect("save starts after the Test");
+        let CredentialJob::Save { generation, .. } = job else {
+            panic!("expected a save job");
+        };
+        assert!(entry.apply(CredentialOutcome::Save {
+            generation,
+            result: api.store(&key("replacement-key")),
+        }));
+        assert_eq!(entry.status(), &KeyEntryStatus::Saved);
+        assert!(api.stored_matches("replacement-key"));
+    }
+
+    #[test]
+    fn failed_and_stale_tests_never_unlock_save_and_edits_relock_it() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-old-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        entry.paste_text("replacement-key").expect("draft");
+
+        assert!(!validate_draft(&mut entry, Arc::new(RejectingValidator)));
+        assert!(!entry.can_save(), "a failed Test must not unlock Save");
+        assert!(entry.begin_save().is_none());
+
+        let stale = entry
+            .begin_test(Arc::new(AcceptingValidator))
+            .expect("Test starts");
+        entry.append_text("x").expect("edit supersedes the Test");
+        assert!(entry.apply_validation(stale.execute()).is_none());
+        assert!(!entry.can_save(), "a stale Test must not unlock Save");
+        assert!(entry.begin_save().is_none());
+
+        assert!(validate_draft(&mut entry, Arc::new(AcceptingValidator)));
+        assert!(entry.can_save());
+        entry.backspace();
+        assert!(
+            !entry.can_save(),
+            "editing after the Test requires a new Test"
+        );
+        assert!(entry.begin_save().is_none());
+        assert!(!api.calls().contains(&"store"));
+    }
+
+    #[test]
+    fn invalidation_resets_visible_loading_but_keeps_the_native_slot_occupied() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-old-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert_eq!(entry.status(), &KeyEntryStatus::Loading);
+
+        entry.invalidate_validation();
+        assert_eq!(
+            entry.status(),
+            &KeyEntryStatus::Idle,
+            "the screen must not keep claiming a stale read is still coming"
+        );
+        assert!(
+            entry.is_pending(),
+            "the native call still occupies the one read slot"
+        );
+        assert!(entry.begin_load().is_none());
+        assert!(entry.begin_startup_load().is_none());
+
+        assert!(!entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+        assert!(!entry.is_pending());
+        assert_eq!(entry.status(), &KeyEntryStatus::Idle);
+        assert!(api.stored_matches("stored-old-key"));
+    }
+
+    #[test]
+    fn native_initialization_failure_is_not_cached_but_success_is() {
+        let slot = OnceLock::new();
+        let attempts = AtomicUsize::new(0);
+        let init = || {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(CredentialError::Unavailable)
+            } else {
+                Ok(41_u32)
+            }
+        };
+
+        assert_eq!(
+            cache_only_success(&slot, init),
+            Err(CredentialError::Unavailable),
+            "a failed native initialization stays retryable"
+        );
+        assert_eq!(
+            cache_only_success(&slot, init),
+            Ok::<&u32, CredentialError>(&41)
+        );
+        assert_eq!(
+            cache_only_success(&slot, || {
+                panic!("a successful native store must be reused")
+            }),
+            Ok::<&u32, CredentialError>(&41)
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
     #[test]

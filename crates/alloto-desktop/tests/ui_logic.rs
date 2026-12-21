@@ -20,13 +20,14 @@ use alloto_core::install::{
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
     ApiKey, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode, InstallDetection,
-    Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report, ReportStats, Scope,
-    Selection, Target, TargetOutcome, ValidatedEndpoint,
+    Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus, Report, ReportStats,
+    Scope, Selection, Target, TargetOutcome, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
-    CredentialApi, CredentialJob, CredentialOutcome, KEY_MASK, KeyEntryStatus, SyntheticCredentials,
+    CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
+    KeyEntryStatus, SyntheticCredentials,
 };
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
@@ -2271,10 +2272,69 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert_eq!(session.state.settings.update, ui::model::UpdateState::Idle);
 }
 
+/// An ordinary core whose explicit Test succeeds without network I/O. The
+/// synthetic Key lifecycle tests use it to prove that only a successful Test
+/// unlocks a persistent Save.
+struct KeyEntryCore {
+    inner: ui::ordinary::OrdinaryCore,
+}
+
+impl CoreApi for KeyEntryCore {
+    fn status(&self) -> Report {
+        self.inner.status()
+    }
+
+    fn fetch_models(&mut self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(KeyValidation {
+            catalog: Catalog {
+                models: vec![Model {
+                    id: "test-model".to_owned(),
+                    display_name: "Test Model".to_owned(),
+                }],
+            },
+            endpoint: None,
+        })
+    }
+
+    fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
+        self.inner.configure(key, catalog, targets)
+    }
+
+    fn undo(&mut self, selection: Selection) -> Report {
+        self.inner.undo(selection)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        Some(Arc::new(AcceptingKeyValidator))
+    }
+}
+
+struct AcceptingKeyValidator;
+
+impl KeyValidator for AcceptingKeyValidator {
+    fn validate(&self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
+        Ok(KeyValidation {
+            catalog: Catalog {
+                models: vec![Model {
+                    id: "test-model".to_owned(),
+                    display_name: "Test Model".to_owned(),
+                }],
+            },
+            endpoint: None,
+        })
+    }
+}
+
 fn key_entry_session(api: Arc<SyntheticCredentials>) -> UiSession {
     let detection = native_inventory(&["claude-code"]);
     UiSession::new(
-        Box::new(ui::ordinary::OrdinaryCore::with_detection(detection)),
+        Box::new(KeyEntryCore {
+            inner: ui::ordinary::OrdinaryCore::with_detection(detection),
+        }),
         Language::Chinese,
     )
     .with_key_entry(api)
@@ -2289,6 +2349,11 @@ fn apply_load(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
         generation,
         result: api.read(),
     })
+}
+
+fn accept_key_draft(session: &mut UiSession) -> bool {
+    let job = session.begin_key_test().expect("Test starts");
+    session.apply_key_test(job.execute())
 }
 
 fn apply_save(session: &mut UiSession, api: &SyntheticCredentials, candidate: &str) -> bool {
@@ -2525,6 +2590,12 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
     session
         .paste_key_text("replacement-secret")
         .expect("replacement draft");
+    assert!(
+        !session.key_entry_can_save(),
+        "an untested draft cannot replace the saved key"
+    );
+    assert!(accept_key_draft(&mut session));
+    assert!(session.key_entry_can_save());
     api.fail_next(CredentialError::AccessDenied);
     assert!(
         apply_save(&mut session, &api, "replacement-secret"),
@@ -2558,6 +2629,7 @@ fn key_entry_reopen_and_failed_save_keep_the_old_key_and_retry_draft() {
         assert!(!failed.iter().any(|line| line.contains(plaintext)));
     }
 
+    assert!(accept_key_draft(&mut session));
     assert!(apply_save(&mut session, &api, "replacement-secret"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert!(api.stored_matches("replacement-secret"));
@@ -2574,6 +2646,7 @@ fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
     let api = Arc::new(SyntheticCredentials::persistent(None));
     let mut session = key_entry_session(api.clone());
     session.paste_key_text("first-secret").expect("first draft");
+    assert!(accept_key_draft(&mut session));
     api.fail_next(CredentialError::AccessDenied);
     assert!(apply_save(&mut session, &api, "first-secret"));
 
@@ -2656,6 +2729,76 @@ fn denied_access_is_not_reported_as_a_fine_grained_cancel() {
             .iter()
             .any(|line| line.contains("已取消") || line.contains("cancelled"))
     );
+}
+
+#[test]
+fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    api.fail_next(CredentialError::InteractionRequired);
+    assert!(apply_load(&mut session, &api));
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::InteractionRequired)
+    );
+
+    let text = session.copy().key_entry_status_text(
+        &KeyEntryStatus::InteractionRequired,
+        false,
+        false,
+        CredentialAvailability::Persistent,
+    );
+    for next_step in ["载入已保存的 Key", "重新输入 Key"] {
+        assert!(
+            text.contains(next_step),
+            "the neutral status must offer {next_step}: {text}"
+        );
+    }
+    for overclaim in ["锁定", "解锁", "已授权", "授权成功", "locked", "unlocked"] {
+        assert!(
+            !text.contains(overclaim),
+            "the status must not claim {overclaim}: {text}"
+        );
+    }
+    assert!(
+        !snapshot_contains(&session, "stored-secret-old"),
+        "the stored value never reaches the visible snapshot"
+    );
+}
+
+#[test]
+fn windows_session_only_test_failure_is_neutral_and_asks_for_reentry() {
+    for language in [Language::English, Language::Chinese] {
+        let copy = Copy::new(language);
+        let error = copy.key_entry_test_failure(
+            &Issue::new(ErrorCode::InvalidKey),
+            CredentialAvailability::SessionOnly,
+        );
+        let lower = error.guidance.to_ascii_lowercase();
+        for forbidden in ["locked", "unlock", "authoriz", "continue", "system store"] {
+            assert!(
+                !lower.contains(forbidden),
+                "{language:?} guidance must not claim {forbidden}: {}",
+                error.guidance
+            );
+        }
+        if language == Language::English {
+            assert!(error.guidance.contains("Re-enter the key"));
+            assert!(error.guidance.contains("Test key again"));
+            assert!(error.guidance.contains("nothing is persisted"));
+        } else {
+            assert!(error.guidance.contains("重新输入 Key"));
+            assert!(error.guidance.contains("测试 Key"));
+            assert!(error.guidance.contains("不会写入持久存储"));
+        }
+    }
+}
+
+fn snapshot_contains(session: &UiSession, value: &str) -> bool {
+    session
+        .text_snapshot()
+        .iter()
+        .any(|line| line.contains(value))
 }
 
 fn native_inventory(installed: &[&str]) -> Detection {
@@ -3254,6 +3397,7 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     let (port, count, handle) = loopback_sequence(vec![
         json_reply(r#"{"data":[{"id":"alpha"}]}"#),
         json_reply(r#"{"data":[{"id":"beta"}]}"#),
+        json_reply(r#"{"data":[{"id":"gamma"}]}"#),
     ]);
     let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
     let mut session = ordinary_loopback_session(port, api.clone());
@@ -3272,13 +3416,19 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(session.manual_config().is_ok());
 
-    // Saving a replacement is a new key revision. Its result must not start a
-    // GET and must drop the earlier Test evidence.
+    // A replacement draft needs its own explicit Test before Save. The Test
+    // result then belongs to that revision; the save result must not start a
+    // GET and must drop the evidence.
     session
         .paste_key_text("replacement-key")
         .expect("replacement draft");
     assert_eq!(session.manual_config(), Err(ManualCopyUnavailable::NoKey));
+    assert!(!session.key_entry_can_save());
+    let replacement = session.begin_key_test().expect("replacement Test");
+    assert!(session.apply_key_test(replacement.execute()));
+    assert!(session.key_entry_can_save());
     let before_save = count.load(Ordering::SeqCst);
+    assert_eq!(before_save, 2);
     assert!(apply_save(&mut session, &api, "replacement-key"));
     assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Saved));
     assert_eq!(
@@ -3293,8 +3443,8 @@ fn ordinary_test_uses_loaded_or_active_key_and_save_result_does_not_validate() {
     let second = session.begin_key_test().expect("active key test");
     assert!(session.apply_key_test(second.execute()));
     let requests = handle.join().expect("loopback server");
-    assert_eq!(count.load(Ordering::SeqCst), 2);
-    assert_eq!(requests.len(), 2);
+    assert_eq!(count.load(Ordering::SeqCst), 3);
+    assert_eq!(requests.len(), 3);
     for request in &requests {
         assert!(request.starts_with("GET /v1/models HTTP/1.1"));
         assert!(
@@ -3626,10 +3776,7 @@ fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch()
         .recv_timeout(StdDuration::from_secs(5))
         .expect("sync request in flight");
 
-    session
-        .paste_key_text("replacement-key")
-        .expect("replacement draft");
-    assert!(apply_save(&mut session, &api, "replacement-key"));
+    session.change_key();
     assert!(
         !session.key_entry_is_syncing(),
         "a key switch abandons the old sync request"

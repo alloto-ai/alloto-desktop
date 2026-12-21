@@ -834,7 +834,7 @@ impl AllotoApp {
     ) -> AnyElement {
         let state = &self.session.state;
         let error = match &state.key_state {
-            KeyState::Invalid(issue) => Some(self.session.error_text(issue)),
+            KeyState::Invalid(issue) => Some(self.session.key_entry_error_text(issue)),
             _ => None,
         };
         let offline = state.status.network == NetworkState::Offline;
@@ -860,11 +860,7 @@ impl AllotoApp {
         let key_accepts_edits = self.session.key_entry_accepts_edits();
         let key_validating = self.session.key_entry_is_validating();
         let can_test = self.session.key_entry_can_test();
-        let can_save = key_entry
-            && key_accepts_edits
-            && self.session.key_entry_has_draft()
-            && !key_pending
-            && availability != CredentialAvailability::Unavailable;
+        let can_save = self.session.key_entry_can_save();
 
         // A click sets a view-local pending flag and paints one loading frame
         // before the synchronous demo dispatch runs, so the spinner is real
@@ -902,7 +898,7 @@ impl AllotoApp {
                     text,
                     theme.danger,
                 ),
-                KeyEntryStatus::Locked => {
+                KeyEntryStatus::InteractionRequired => {
                     (theme.warn, Some(assets::ICON_WARNING), text, theme.warn)
                 }
                 KeyEntryStatus::SessionOnly => {
