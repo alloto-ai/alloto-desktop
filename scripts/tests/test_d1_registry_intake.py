@@ -960,6 +960,44 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(opened, [])
             self.assertEqual(os.listdir(root), [])
 
+    def test_undeclared_retention_reads_at_most_budget_plus_one_probe(self):
+        artifact = self.artifact()
+        reads = []
+
+        class RecordingBody(io.BytesIO):
+            def read(self, size):
+                chunk = super().read(size)
+                reads.append(len(chunk))
+                return chunk
+
+        body = RecordingBody(self.payload)
+        response = addinfourl(body, Message(), artifact["url"], 200)
+        response.msg = "OK"
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root, max_total_bytes=3)
+            self.addCleanup(sink.close)
+            sink.bind([artifact])
+            with (
+                mock.patch.object(
+                    urllib.request.AbstractHTTPHandler,
+                    "do_open",
+                    return_value=response,
+                ),
+                self.assertRaisesRegex(
+                    intake.PreflightError, "exceeded its byte bound"
+                ),
+            ):
+                intake.download_registry_artifact(
+                    artifact=artifact,
+                    opener=intake.build_downloader(),
+                    max_bytes=3,
+                    sink=sink,
+                )
+            self.assertEqual(sum(reads), 4)
+            self.assertEqual(os.listdir(root), [])
+            self.assertEqual(sink.count, 0)
+
 
 class VerifiedArtifactSinkTests(unittest.TestCase):
     def sink(self, root, **kwargs):
@@ -1278,6 +1316,29 @@ class VerifiedArtifactSinkTests(unittest.TestCase):
             self.assertEqual(sink.count, 0)
             self.assertEqual(sink.bytes, 0)
 
+    def test_sink_does_not_require_final_path_validation_after_publication(self):
+        payload = b"committed archive\n"
+        artifact, _ = retention_artifact(0, payload)
+        final = "crate-000-1.0.0.crate"
+        real_stat = os.stat
+
+        def fail_final_stat(path, *args, **kwargs):
+            if path == final and kwargs.get("dir_fd") is not None:
+                raise OSError(5, "cannot stat final name")
+            return real_stat(path, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = self.sink(root)
+            sink.bind([artifact])
+            with mock.patch.object(intake.os, "stat", side_effect=fail_final_stat):
+                record = sink.store(artifact, payload)
+            self.assertEqual(os.listdir(root), [final])
+            self.assertEqual((root / final).read_bytes(), payload)
+            self.assertEqual(sink.records, (record,))
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.bytes, len(payload))
+
     def test_sink_refuses_collision_without_overwriting_or_leaking_stage(self):
         payload = b"no overwrite\n"
         artifact, _ = retention_artifact(0, payload)
@@ -1389,6 +1450,7 @@ class RunIntakeTests(unittest.TestCase):
                 self.bound = None
                 self.stored = []
                 self.closed = False
+                self.cleanup_pending = False
 
             def bind(self, artifacts):
                 self.bound = list(artifacts)
@@ -1401,7 +1463,7 @@ class RunIntakeTests(unittest.TestCase):
 
             @property
             def remaining_bytes(self):
-                return 6380 - self.bytes
+                return 6382 - self.bytes
 
             @property
             def count(self):
@@ -1412,8 +1474,10 @@ class RunIntakeTests(unittest.TestCase):
                 return sum(length for _, length in self.stored)
 
         sink = FakeSink()
+        limits = []
 
         def fake_download(*, artifact, opener, max_bytes, sink):
+            limits.append(max_bytes)
             sink.store(artifact, b"0123456789")
             return {
                 "name": artifact["name"],
@@ -1429,8 +1493,12 @@ class RunIntakeTests(unittest.TestCase):
             mock.patch.object(
                 intake, "download_registry_artifact", side_effect=fake_download
             ),
+            mock.patch.object(intake, "MAX_ARCHIVE_BYTES", 21),
+            mock.patch.object(intake, "MAX_TOTAL_BYTES", 6384),
         ):
             intake.run_intake(report, sink=sink)
+        self.assertEqual(limits[-1], 12)
+        self.assertEqual(limits[:-1], [21] * 637)
         self.assertEqual(len(sink.bound), 638)
         self.assertEqual(sink.count, 638)
         self.assertEqual(sink.bytes, 6380)
@@ -1443,6 +1511,77 @@ class RunIntakeTests(unittest.TestCase):
             any("no archive is persisted" in item for item in report["limits"])
         )
         self.assertIn("private same-job artifact sink", report["reason"])
+
+    def test_run_intake_counts_committed_archive_but_blocks_handoff_on_cleanup_error(self):
+        payload = b"committed archive\n"
+        artifact, _ = retention_artifact(0, payload)
+        report = intake.new_report()
+        opener = mock.Mock()
+        opener.open.return_value = addinfourl(
+            io.BytesIO(payload), Message(), artifact["url"], 200
+        )
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root)
+            self.addCleanup(sink.close)
+            with (
+                mock.patch.object(
+                    intake, "plan_registry_artifacts", return_value=[artifact]
+                ),
+                mock.patch.object(intake, "build_downloader", return_value=opener),
+                mock.patch.object(
+                    intake.os, "remove", side_effect=PermissionError("cleanup")
+                ),
+            ):
+                with self.assertRaises(intake.PreflightError) as failure:
+                    intake.run_intake(report, sink=sink)
+            final = root / "crate-000-1.0.0.crate"
+            self.assertEqual(final.read_bytes(), payload)
+            stages = list(root.glob(".retain-*.tmp"))
+            self.assertEqual(len(stages), 1)
+            self.assertTrue(final.samefile(stages[0]))
+            self.assertEqual(stat.S_IMODE(final.stat().st_mode), 0o600)
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.bytes, len(payload))
+            self.assertEqual(sink.records[0]["sha256"], artifact["checksum"])
+            self.assertRegex(str(failure.exception), "staging cleanup")
+            self.assertFalse(sink.is_open)
+            self.assertEqual(report["registry"]["verified"], 1)
+            self.assertEqual(report["registry"]["bytes"], len(payload))
+            self.assertTrue(report["registry"]["cleanup_pending"])
+            self.assertNotEqual(report["status"], "passed")
+            self.assertNotIn("verified_bytes_retained_privately", report["checks"])
+
+    def test_run_intake_stops_before_transport_when_sink_budget_is_exhausted(self):
+        artifact, payload = retention_artifact(0, b"one")
+        next_artifact, _ = retention_artifact(1, b"two")
+        report = intake.new_report()
+        opener = mock.Mock()
+        opener.open.side_effect = [
+            addinfourl(io.BytesIO(payload), Message(), artifact["url"], 200),
+            AssertionError("transport opened after sink budget was exhausted"),
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            root = private_sink_root(raw)
+            sink = intake.VerifiedArtifactSink(root, max_total_bytes=3)
+            self.addCleanup(sink.close)
+            with (
+                mock.patch.object(
+                    intake, "plan_registry_artifacts",
+                    return_value=[artifact, next_artifact],
+                ),
+                mock.patch.object(intake, "build_downloader", return_value=opener),
+                self.assertRaisesRegex(
+                    intake.PreflightError, "sink byte budget exhausted"
+                ),
+            ):
+                intake.run_intake(report, sink=sink)
+            self.assertEqual(os.listdir(root), ["crate-000-1.0.0.crate"])
+            self.assertEqual(sink.count, 1)
+            self.assertEqual(sink.remaining_bytes, 0)
+            self.assertFalse(sink.is_open)
+            self.assertEqual(report["registry"]["verified"], 1)
+            self.assertEqual(report["registry"]["current"]["name"], "crate-001")
 
     def test_run_intake_fails_closed_on_total_bound_with_current_identity(self):
         planned = intake.plan_registry_artifacts(intake.verify_reviewed_baseline())

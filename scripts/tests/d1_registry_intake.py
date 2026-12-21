@@ -407,10 +407,12 @@ class VerifiedArtifactSink:
     temporary name and the exact ``<name>-<version>.crate`` basename is
     published only after the write, size, mode, digest and fsync checks pass;
     publication uses a hard link, so an existing name is refused rather than
-    replaced.  A closed or failed sink accepts no further bytes.  The sink is
-    never reachable from the CLI, environment or workflow and does not extract,
-    emit or commit an archive.  A handoff must pass this bound sink (or its
-    ``binding`` record), not a mutable path.
+    replaced.  A leftover private staging link does not undo the published
+    record, but blocks handoff and further writes.  A closed or failed sink
+    accepts no further bytes.  The sink is never reachable from the CLI,
+    environment or workflow and does not extract, emit or commit an archive.
+    A handoff must pass this bound sink (or its ``binding`` record), not a
+    mutable path.
     """
 
     _STAGE_ATTEMPTS = 4
@@ -444,6 +446,7 @@ class VerifiedArtifactSink:
         self._bound: dict[tuple[str, str], dict] | None = None
         self._records: dict[tuple[str, str], dict] = {}
         self._bytes = 0
+        self._cleanup_pending = False
 
     @property
     def count(self) -> int:
@@ -456,6 +459,10 @@ class VerifiedArtifactSink:
     @property
     def remaining_bytes(self) -> int:
         return self._max_total_bytes - self._bytes
+
+    @property
+    def cleanup_pending(self) -> bool:
+        return self._cleanup_pending
 
     @property
     def is_open(self) -> bool:
@@ -606,7 +613,7 @@ class VerifiedArtifactSink:
         raise PreflightError("artifact sink could not allocate a staging name")
 
     def store(self, artifact: dict, data: bytes | bytearray) -> dict:
-        """Stage one exact record and publish it only after all checks pass."""
+        """Return the committed record; cleanup_pending still blocks handoff."""
         self._require_open()
         try:
             require(
@@ -649,23 +656,22 @@ class VerifiedArtifactSink:
                 "artifact sink exceeds its total byte bound",
             )
             filename = f"{checked['name']}-{checked['version']}.crate"
+            record = {
+                "name": checked["name"],
+                "version": checked["version"],
+                "sha256": planned["checksum"],
+                "bytes": length,
+            }
             descriptor = self._descriptor
-            stage_name = ""
-            stage_descriptor = -1
-            stage_created = False
-            published = False
+            stage_name = None
             try:
                 stage_name, stage_descriptor = self._create_stage(descriptor)
-                stage_created = True
                 try:
                     os.fchmod(stage_descriptor, 0o600)
                     self._write_all(stage_descriptor, data)
                     os.fsync(stage_descriptor)
                 finally:
-                    try:
-                        os.close(stage_descriptor)
-                    finally:
-                        stage_descriptor = -1
+                    os.close(stage_descriptor)
                 info = os.stat(
                     stage_name, dir_fd=descriptor, follow_symlinks=False
                 )
@@ -703,54 +709,24 @@ class VerifiedArtifactSink:
                         "artifact sink record already exists; "
                         "refusing to overwrite"
                     ) from exc
-                published = True
-                os.remove(stage_name, dir_fd=descriptor)
-                stage_created = False
-                final_info = os.stat(
-                    filename, dir_fd=descriptor, follow_symlinks=False
-                )
-                require(
-                    stat.S_ISREG(final_info.st_mode),
-                    "artifact sink record is not a regular file",
-                )
-                require(
-                    final_info.st_uid == os.geteuid(),
-                    "artifact sink record has an unexpected owner",
-                )
-                require(
-                    stat.S_IMODE(final_info.st_mode) == 0o600,
-                    "artifact sink record mode changed",
-                )
-                require(
-                    final_info.st_size == length,
-                    "artifact sink record length changed",
-                )
             except BaseException:
-                if stage_descriptor >= 0:
-                    try:
-                        os.close(stage_descriptor)
-                    except OSError:
-                        pass
-                    stage_descriptor = -1
-                if stage_created and stage_name:
+                if stage_name is not None:
                     try:
                         os.remove(stage_name, dir_fd=descriptor)
                     except OSError:
                         pass
-                if published:
-                    try:
-                        os.remove(filename, dir_fd=descriptor)
-                    except OSError:
-                        pass
                 raise
-            record = {
-                "name": checked["name"],
-                "version": checked["version"],
-                "sha256": planned["checksum"],
-                "bytes": length,
-            }
+
+            # The no-replace link commits the checked inode under its final name.
             self._records[key] = record
             self._bytes = total
+            try:
+                os.remove(stage_name, dir_fd=descriptor)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                self._cleanup_pending = True
+                self._fail()
             return dict(record)
         except OSError as exc:
             self._fail()
@@ -946,7 +922,14 @@ def download_registry_artifact(
                     declared <= max_bytes,
                     f"registry archive exceeded its byte bound: {identity}",
                 )
-            for chunk in iter(lambda: response.read(64 * 1024), b""):
+            while True:
+                read_size = 64 * 1024
+                if retained is not None:
+                    # At the limit, probe one byte to distinguish EOF from overflow.
+                    read_size = min(read_size, max(1, max_bytes - total))
+                chunk = response.read(read_size)
+                if chunk == b"":
+                    break
                 total += len(chunk)
                 require(
                     total <= max_bytes,
@@ -1163,12 +1146,26 @@ def run_intake(report: dict, *, sink: VerifiedArtifactSink | None = None) -> Non
                 "max_bytes": min(MAX_ARCHIVE_BYTES, remaining),
             }
             if sink is not None:
+                sink_remaining = getattr(sink, "remaining_bytes", None)
+                require(
+                    isinstance(sink_remaining, int),
+                    "artifact sink interface changed",
+                )
+                require(sink_remaining > 0, "artifact sink byte budget exhausted")
+                download_arguments["max_bytes"] = min(
+                    download_arguments["max_bytes"], sink_remaining
+                )
                 download_arguments["sink"] = sink
             info = download_registry_artifact(**download_arguments)
             total_bytes += info["bytes"]
             verified += 1
             report["registry"]["verified"] = verified
             report["registry"]["bytes"] = total_bytes
+            if sink is not None and sink.cleanup_pending:
+                report["registry"]["cleanup_pending"] = True
+                raise PreflightError(
+                    "artifact was published but staging cleanup is pending"
+                )
     finally:
         if sink is not None:
             sink.close()
