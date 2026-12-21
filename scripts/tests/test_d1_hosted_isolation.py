@@ -60,6 +60,23 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(hosted.verify_test_manifest(list(hosted.EXPECTED_TESTS)),
                          {"execute": 16, "fsops": 3, "store": 2})
 
+    def test_rollback_test_uses_the_validation_tests_module_only(self):
+        desired = (
+            "setup::store::validation_tests::"
+            "rollback_recreates_a_missing_target_only_from_its_verified_backup"
+        )
+        legacy = (
+            "setup::store::tests::"
+            "rollback_recreates_a_missing_target_only_from_its_verified_backup"
+        )
+        self.assertIn(desired, hosted.EXPECTED_TESTS)
+        self.assertNotIn(legacy, hosted.EXPECTED_TESTS)
+        self.assertEqual(hosted.verify_test_manifest(list(hosted.EXPECTED_TESTS)),
+                         {"execute": 16, "fsops": 3, "store": 2})
+        names = [legacy if name == desired else name for name in hosted.EXPECTED_TESTS]
+        with self.assertRaises(hosted.GuardFailed):
+            hosted.verify_test_manifest(names)
+
     def test_manifest_rejects_missing_extra_duplicate_and_wrong_counts(self):
         names = list(hosted.EXPECTED_TESTS)
         for changed in (
