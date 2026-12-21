@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use alloto_desktop::ui::copy::LanguageSetting;
 use alloto_desktop::ui::preferences::{
     FilePreferences, PreferenceApi, PreferenceChanges, PreferenceError, SettingsChanges,
     SettingsPreferences, StoreError,
@@ -59,6 +60,12 @@ fn the_file_store_refuses_to_touch_anything() {
     );
     assert_eq!(
         store
+            .load_full()
+            .expect_err("the full preference API is unavailable too"),
+        PreferenceError::Unavailable
+    );
+    assert_eq!(
+        store
             .save(SettingsPreferences {
                 sync_new_models: true,
                 auto_update: true,
@@ -73,6 +80,18 @@ fn the_file_store_refuses_to_touch_anything() {
                 auto_update: None,
             })
             .expect_err("field-level saving is unsupported"),
+        PreferenceError::Unavailable
+    );
+    assert_eq!(
+        store
+            .save_language(LanguageSetting::Chinese)
+            .expect_err("saving the language is unsupported"),
+        PreferenceError::Unavailable
+    );
+    assert_eq!(
+        store
+            .save_remember_key(true)
+            .expect_err("saving the remember choice is unsupported"),
         PreferenceError::Unavailable
     );
 

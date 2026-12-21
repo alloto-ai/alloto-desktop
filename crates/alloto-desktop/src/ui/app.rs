@@ -2646,6 +2646,32 @@ impl AllotoApp {
         } else {
             copy.sync_unavailable_guidance().to_owned()
         };
+        // The remember-key choice is saved only when both a durable store is
+        // loaded and the platform can persist the key. Otherwise this build
+        // cannot make the promise, so the switch stays off and disabled.
+        let remember_available = self.session.remember_key_available();
+        let remember_trailing = if remember_available {
+            switch(
+                "toggle-remember-key".to_owned(),
+                self.focus_for("toggle-remember-key", cx),
+                self.focus_probe("toggle-remember-key"),
+                self.session.remember_key_on(),
+                theme,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.session.toggle_remember_key();
+                    cx.notify();
+                }),
+            )
+            .into_any_element()
+        } else {
+            switch_disabled("toggle-remember-key-disabled", false, theme).into_any_element()
+        };
+        let remember_subtitle = if remember_available {
+            copy.settings_remember_note()
+        } else {
+            copy.settings_remember_unavailable()
+        }
+        .to_owned();
         let account = list_card(theme)
             .child(settings_row(
                 theme,
@@ -2653,6 +2679,14 @@ impl AllotoApp {
                 copy.settings_key_heading(),
                 key_subtitle,
                 Some(change_key),
+            ))
+            .child(divider(theme))
+            .child(settings_row(
+                theme,
+                assets::ICON_KEY,
+                copy.settings_remember_heading(),
+                remember_subtitle,
+                Some(remember_trailing),
             ))
             .child(divider(theme))
             .child(settings_row(

@@ -20,7 +20,7 @@ use alloto_desktop::ui::copy::LanguageSetting;
 use alloto_desktop::ui::preferences::{
     FORMAT_VERSION, FilePreferences, MAX_FILE_BYTES, PreferenceApi, PreferenceChanges,
     PreferenceError, SelectedModelChange, SettingsChanges, SettingsPreferences, StoreError,
-    StoredPreferences,
+    StoredPreferences, platform_preferences,
 };
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -903,4 +903,47 @@ fn the_record_never_mentions_key_material_or_catalog_payloads() {
             "the preferences record must not contain {forbidden:?}: {contents:?}"
         );
     }
+}
+
+#[test]
+fn the_full_snapshot_reports_an_absent_record_without_writing_one() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+
+    let loaded = store.load_full().expect("missing file is a first launch");
+    assert_eq!(loaded.settings, SettingsPreferences::default());
+    assert_eq!(loaded.language, LanguageSetting::System);
+    assert_eq!(
+        loaded.remember_key, None,
+        "an absent record is not an explicit false"
+    );
+    assert!(!path.exists(), "loading the full snapshot must not write");
+}
+
+#[test]
+fn the_full_snapshot_roundtrips_language_and_the_remember_choice() {
+    let tree = TempTree::new();
+    let path = tree.file();
+    let store = FilePreferences::new(&path);
+
+    let mut changes = PreferenceChanges::default();
+    changes.language = Some(LanguageSetting::Chinese);
+    changes.remember_key = Some(false);
+    store
+        .update(changes)
+        .expect("write language and remember choice");
+
+    let loaded = store.load_full().expect("load full snapshot");
+    assert_eq!(loaded.language, LanguageSetting::Chinese);
+    assert_eq!(loaded.remember_key, Some(false));
+    assert_eq!(loaded.settings, SettingsPreferences::default());
+}
+
+#[test]
+fn the_platform_binding_is_present_only_on_macos() {
+    // Constructing the provider resolves the account path but does not read or
+    // create the record; the dedicated platform-path test checks the exact
+    // components without touching this account.
+    assert!(platform_preferences().is_some());
 }

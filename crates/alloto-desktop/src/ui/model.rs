@@ -15,7 +15,7 @@ use super::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
     KeyEditError, KeyEntry, KeyEntryStatus, KeyValidationJob, KeyValidationOutcome,
 };
-use super::preferences::{PreferenceApi, SettingsPreferences};
+use super::preferences::{LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Screen {
@@ -72,6 +72,9 @@ pub enum UpdateState {
 pub struct SettingsState {
     pub sync_new_models: bool,
     pub auto_update: bool,
+    /// Remember the API key on this device. This is the user's saved choice;
+    /// the key itself is never part of the preferences record.
+    pub remember_key: bool,
     pub update: UpdateState,
     pub last_sync: Option<String>,
     pub notice: Option<String>,
@@ -84,6 +87,7 @@ impl Default for SettingsState {
             // look enabled. The ordinary launch keeps both off and disabled.
             sync_new_models: false,
             auto_update: false,
+            remember_key: false,
             update: UpdateState::Idle,
             last_sync: None,
             notice: None,
@@ -162,6 +166,18 @@ pub enum ManualCopyUnavailable {
     KeyNotCopyable,
 }
 
+/// Outcome of recording the effective remember-key default before the first
+/// change that does not carry it.
+enum RememberSeed {
+    /// The record now carries the choice, so the caller may write its change.
+    Recorded,
+    /// The write result was uncertain and the record was re-read; the actual
+    /// values are already applied and the caller must not write a stale change.
+    Recovered,
+    /// Nothing was recorded; the caller keeps its previous value.
+    Failed,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiState {
     pub screen: Screen,
@@ -199,6 +215,10 @@ pub struct UiSession {
     /// attached but leaves every switch non-interactive, so a blank default can
     /// never be written over the values that are still on disk.
     preferences_loaded: bool,
+    /// True once the record carries an explicit remember-key choice. A first
+    /// launch shows the platform default but does not write it; the first real
+    /// change stores the effective choice together with that change.
+    remember_key_recorded: bool,
     core: Box<dyn CoreApi>,
 }
 
@@ -235,6 +255,7 @@ impl UiSession {
             evidence_request: 0,
             preferences: None,
             preferences_loaded: false,
+            remember_key_recorded: false,
             core,
         }
     }
@@ -246,18 +267,22 @@ impl UiSession {
         self
     }
 
-    /// Attach a durable settings-preferences store and load the saved switches.
+    /// Attach a durable settings-preferences store and load the saved values.
     ///
     /// Without a store the two settings switches stay off and disabled: an
     /// in-memory value must never look like a saved preference. A load failure
     /// also leaves both switches off and non-interactive, because an unknown
     /// stored value cannot be shown as enabled and must never be overwritten by
     /// a blank default.
+    ///
+    /// A first launch (no record yet) shows the remember-key default for a
+    /// platform that can persist the key, but writes nothing. The first real
+    /// change records the effective choice together with that change, so an
+    /// explicit `false` is never mistaken for the missing record.
     pub fn with_preferences(mut self, api: std::sync::Arc<dyn PreferenceApi>) -> Self {
-        match api.load() {
+        match api.load_full() {
             Ok(saved) => {
-                self.state.settings.sync_new_models = saved.sync_new_models;
-                self.state.settings.auto_update = saved.auto_update;
+                self.apply_loaded_preferences(saved);
                 self.preferences_loaded = true;
             }
             Err(_) => {
@@ -270,6 +295,27 @@ impl UiSession {
         }
         self.preferences = Some(api);
         self
+    }
+
+    /// Apply a fresh record without writing anything back.
+    fn apply_loaded_preferences(&mut self, saved: LoadedPreferences) {
+        self.state.settings.sync_new_models = saved.settings.sync_new_models;
+        self.state.settings.auto_update = saved.settings.auto_update;
+        self.state.language_setting = saved.language;
+        self.state.language = saved.language.resolve(self.state.system_language);
+        match saved.remember_key {
+            Some(remember_key) => {
+                self.state.settings.remember_key = remember_key;
+                self.remember_key_recorded = true;
+            }
+            None => {
+                self.state.settings.remember_key = matches!(
+                    self.key_entry_availability(),
+                    Some(CredentialAvailability::Persistent)
+                );
+                self.remember_key_recorded = false;
+            }
+        }
     }
 
     pub fn copy(&self) -> Copy {
@@ -287,9 +333,51 @@ impl UiSession {
         self.state.notice = None;
     }
 
+    /// Choose the UI language and persist the choice when a durable store is
+    /// loaded. The text changes immediately; a failed save restores the
+    /// previous choice so the screen never claims a preference that was not
+    /// stored.
     pub fn set_language_setting(&mut self, setting: LanguageSetting) {
+        let previous = self.state.language_setting;
         self.state.language_setting = setting;
         self.state.language = setting.resolve(self.state.system_language);
+        if previous == setting || !self.preferences_loaded {
+            return;
+        }
+        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        match self.ensure_remember_recorded(&api) {
+            RememberSeed::Recorded => {}
+            RememberSeed::Recovered => {
+                // The uncertain write was re-read; the record's actual values
+                // are already applied, so the new language was not stored.
+                return;
+            }
+            RememberSeed::Failed => {
+                self.state.language_setting = previous;
+                self.state.language = previous.resolve(self.state.system_language);
+                return;
+            }
+        }
+        match api.save_language(setting) {
+            Ok(()) => {}
+            Err(PreferenceError::WriteUncertain) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_uncertain().to_owned());
+                // Re-read what is actually on disk; the rename may have landed.
+                if !self.reread_preferences() {
+                    self.state.language_setting = previous;
+                    self.state.language = previous.resolve(self.state.system_language);
+                }
+            }
+            Err(_) => {
+                self.state.language_setting = previous;
+                self.state.language = previous.resolve(self.state.system_language);
+                self.state.settings.notice =
+                    Some(self.copy().settings_preference_failed().to_owned());
+            }
+        }
     }
 
     /// Mark this session as the fake preview. The view must not accept a real
@@ -1125,10 +1213,13 @@ impl UiSession {
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return;
         }
-        let mut preferences = self.current_preferences();
-        preferences.sync_new_models = !self.state.settings.sync_new_models;
-        if self.save_preferences(preferences) {
-            self.state.settings.sync_new_models = preferences.sync_new_models;
+        let next = !self.state.settings.sync_new_models;
+        let changes = SettingsChanges {
+            sync_new_models: Some(next),
+            auto_update: None,
+        };
+        if self.save_settings_changes(changes) {
+            self.state.settings.sync_new_models = next;
         }
     }
 
@@ -1142,38 +1233,142 @@ impl UiSession {
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return;
         }
-        let mut preferences = self.current_preferences();
-        preferences.auto_update = !self.state.settings.auto_update;
-        if self.save_preferences(preferences) {
-            self.state.settings.auto_update = preferences.auto_update;
+        let next = !self.state.settings.auto_update;
+        let changes = SettingsChanges {
+            sync_new_models: None,
+            auto_update: Some(next),
+        };
+        if self.save_settings_changes(changes) {
+            self.state.settings.auto_update = next;
         }
     }
 
-    fn current_preferences(&self) -> SettingsPreferences {
-        SettingsPreferences {
-            sync_new_models: self.state.settings.sync_new_models,
-            auto_update: self.state.settings.auto_update,
+    /// The saved remember-key choice depends on both a loaded store and a
+    /// platform that can persist the key. Anything else keeps the switch off
+    /// and disabled instead of claiming the key will come back.
+    pub fn remember_key_available(&self) -> bool {
+        self.preferences_loaded
+            && matches!(
+                self.key_entry_availability(),
+                Some(CredentialAvailability::Persistent)
+            )
+    }
+
+    /// The switch value the view paints. Without both a loaded store and key
+    /// persistence the switch is off.
+    pub fn remember_key_on(&self) -> bool {
+        self.remember_key_available() && self.state.settings.remember_key
+    }
+
+    pub fn toggle_remember_key(&mut self) {
+        if !self.remember_key_available() {
+            self.state.settings.notice =
+                Some(self.copy().settings_remember_unavailable().to_owned());
+            return;
+        }
+        let next = !self.state.settings.remember_key;
+        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        match api.save_remember_key(next) {
+            Ok(()) => {
+                self.state.settings.remember_key = next;
+                self.remember_key_recorded = true;
+            }
+            Err(PreferenceError::WriteUncertain) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_uncertain().to_owned());
+                let _ = self.reread_preferences();
+            }
+            Err(_) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preference_failed().to_owned());
+            }
         }
     }
 
-    /// Persist the exact two-switch state. A failed write leaves both switches
-    /// at their previous values and says so.
-    fn save_preferences(&mut self, preferences: SettingsPreferences) -> bool {
+    /// Record the effective remember choice before the first change that does
+    /// not carry it, so an older record without the field is not persisted as
+    /// an explicit `false`.
+    fn ensure_remember_recorded(
+        &mut self,
+        api: &std::sync::Arc<dyn PreferenceApi>,
+    ) -> RememberSeed {
+        if self.remember_key_recorded {
+            return RememberSeed::Recorded;
+        }
+        let remember_key = self.state.settings.remember_key;
+        match api.save_remember_key(remember_key) {
+            Ok(()) => {
+                self.remember_key_recorded = true;
+                RememberSeed::Recorded
+            }
+            Err(PreferenceError::WriteUncertain) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_uncertain().to_owned());
+                if self.reread_preferences() {
+                    RememberSeed::Recovered
+                } else {
+                    RememberSeed::Failed
+                }
+            }
+            Err(_) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preference_failed().to_owned());
+                RememberSeed::Failed
+            }
+        }
+    }
+
+    /// Re-read the record after an uncertain write. Returns false when the
+    /// read also failed; the caller then keeps its previous value and the
+    /// switches stay non-interactive.
+    fn reread_preferences(&mut self) -> bool {
+        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
+            return false;
+        };
+        match api.load_full() {
+            Ok(saved) => {
+                self.apply_loaded_preferences(saved);
+                true
+            }
+            Err(_) => {
+                self.preferences_loaded = false;
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_failed().to_owned());
+                false
+            }
+        }
+    }
+
+    /// Persist only the switches that changed. A failed write leaves both
+    /// switches at their previous values and says so; an uncertain write
+    /// re-reads the record instead of guessing.
+    fn save_settings_changes(&mut self, changes: SettingsChanges) -> bool {
         if !self.preferences_loaded {
             self.state.settings.notice =
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return false;
         }
-        let Some(api) = self.preferences.as_ref() else {
+        let Some(api) = self.preferences.as_ref().map(std::sync::Arc::clone) else {
             self.state.settings.notice =
                 Some(self.copy().settings_preferences_unavailable().to_owned());
             return false;
         };
-        match api.save(preferences) {
+        if !matches!(self.ensure_remember_recorded(&api), RememberSeed::Recorded) {
+            return false;
+        }
+        match api.save_changes(changes) {
             Ok(()) => true,
+            Err(PreferenceError::WriteUncertain) => {
+                self.state.settings.notice =
+                    Some(self.copy().settings_preferences_uncertain().to_owned());
+                let _ = self.reread_preferences();
+                false
+            }
             Err(_) => {
                 self.state.settings.notice =
-                    Some(self.copy().settings_preferences_failed().to_owned());
+                    Some(self.copy().settings_preference_failed().to_owned());
                 false
             }
         }
@@ -1424,6 +1619,15 @@ impl UiSession {
                 } else {
                     copy.settings_key_missing().to_owned()
                 });
+                lines.push(copy.settings_remember_heading().to_owned());
+                lines.push(
+                    if self.remember_key_available() {
+                        copy.settings_remember_note()
+                    } else {
+                        copy.settings_remember_unavailable()
+                    }
+                    .to_owned(),
+                );
                 lines.push(copy.settings_sync_heading().to_owned());
                 lines.push(if capabilities.sync_models {
                     copy.settings_sync_note().to_owned()

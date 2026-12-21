@@ -31,7 +31,7 @@ use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateState};
-use ui::preferences::{SettingsPreferences, SyntheticPreferences};
+use ui::preferences::{FilePreferences, SettingsPreferences, SyntheticPreferences};
 
 fn session_with_key(scenario: Scenario) -> (UiSession, Rc<RefCell<FakeStats>>) {
     let stats = Rc::new(RefCell::new(FakeStats::default()));
@@ -1114,7 +1114,10 @@ fn settings_switches_need_a_durable_store_and_survive_restart_with_one() {
             auto_update: true,
         }
     );
-    assert_eq!(preferences.calls(), vec!["load", "save", "save"]);
+    assert_eq!(
+        preferences.calls(),
+        vec!["load", "save_remember_key", "save_changes", "save_changes"]
+    );
 
     let restarted = make_session(preferences.clone());
     assert!(restarted.sync_new_models_on());
@@ -3356,4 +3359,120 @@ fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch()
     handle.join().expect("held loopback server");
     assert!(!session.apply_sync_outcome(late));
     assert!(session.state.settings.last_sync.is_none());
+}
+
+#[cfg(target_os = "macos")]
+fn temporary_preferences_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let root = std::env::temp_dir()
+        .canonicalize()
+        .expect("canonical temporary directory")
+        .join(format!(
+            "alloto-ui-preferences-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos()
+        ));
+    let path = root.join("desktop").join("preferences");
+    (root, path)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_file_preferences_restore_language_remember_and_independent_switches() {
+    use std::fs;
+
+    let (root, path) = temporary_preferences_path("restore");
+    let store = Arc::new(FilePreferences::new(&path));
+    let make = |store: Arc<FilePreferences>| {
+        UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::Chinese)
+            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store)
+    };
+
+    let mut first = make(store.clone());
+    assert_eq!(first.state.language_setting, LanguageSetting::System);
+    assert!(first.remember_key_available());
+    assert!(
+        first.remember_key_on(),
+        "first launch defaults to remembering when the platform persists keys"
+    );
+    assert!(
+        !path.exists(),
+        "showing the default must not write a record"
+    );
+
+    // Changing the language seeds the effective remember choice in the same
+    // first write, so a later launch cannot read it back as an explicit false.
+    first.set_language_setting(LanguageSetting::English);
+    assert_eq!(first.state.language, Language::English);
+    let saved = store.load_record().expect("read the written record");
+    assert_eq!(saved.language, LanguageSetting::English);
+    assert!(
+        saved.remember_key,
+        "the first change records the effective remember default"
+    );
+    assert!(!saved.sync_new_models);
+    assert!(!saved.auto_update);
+
+    // Each switch saves only its own field.
+    first.toggle_sync_new_models();
+    assert!(first.sync_new_models_on());
+    let saved = store.load_record().expect("read the switch record");
+    assert!(saved.sync_new_models);
+    assert!(!saved.auto_update, "the other switch stays off");
+    assert!(saved.remember_key);
+
+    first.toggle_remember_key();
+    assert!(!first.remember_key_on());
+    let saved = store.load_record().expect("read the remember record");
+    assert!(!saved.remember_key, "an explicit off must survive");
+    assert!(saved.sync_new_models);
+    assert_eq!(saved.language, LanguageSetting::English);
+
+    drop(first);
+    let restarted = make(store.clone());
+    assert_eq!(restarted.state.language_setting, LanguageSetting::English);
+    assert!(restarted.state.settings.sync_new_models);
+    assert!(!restarted.state.settings.auto_update);
+    assert!(!restarted.state.settings.remember_key);
+    assert!(!restarted.remember_key_on());
+
+    fs::remove_dir_all(&root).expect("clean temporary preferences tree");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn ordinary_test_action_never_writes_saved_preferences() {
+    let (root, path) = temporary_preferences_path("test-key");
+    let (port, count, handle) = loopback_sequence(vec![json_reply(
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let store = Arc::new(FilePreferences::new(&path));
+    let mut session =
+        ordinary_loopback_session(port, Arc::new(SyntheticCredentials::persistent(None)))
+            .with_preferences(store);
+    assert!(!path.exists());
+
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("unsaved private draft");
+    let job = session.begin_key_test().expect("one explicit Test starts");
+    assert!(session.apply_key_test(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_request_is_one_synthetic_get(&requests, count.load(Ordering::SeqCst));
+
+    assert!(
+        !path.exists(),
+        "Test must never save a preference or create the record"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn about_version_is_the_built_package_version() {
+    let copy = Copy::new(Language::English);
+    assert_eq!(copy.about_version(), env!("CARGO_PKG_VERSION"));
+    assert!(!copy.about_version().is_empty());
 }

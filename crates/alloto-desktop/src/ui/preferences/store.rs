@@ -1,10 +1,10 @@
 //! The durable preferences record and its independent file store.
 //!
 //! The file lives outside the installation directory so an automatic update or
-//! an installer overwrite never touches it. The path is injected instead of
-//! guessed: the platform binding stays disabled until the installer owner
-//! confirms which directory it will never clean, and #17 remains the single
-//! owner of its backup/state paths.
+//! an installer overwrite never touches it. The ordinary macOS launch injects
+//! the effective account's `Library/Application Support/Alloto/desktop` path;
+//! tests inject a temporary path instead. #17 remains the single owner of its
+//! backup/state paths.
 //!
 //! The format is a small, versioned `key = value` document:
 //!
@@ -70,7 +70,9 @@ mod macos;
 
 use super::super::contract::Scope;
 use super::super::copy::LanguageSetting;
-use super::{PreferenceApi, PreferenceError, SettingsChanges, SettingsPreferences};
+use super::{
+    LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges, SettingsPreferences,
+};
 
 /// The format version this build writes and the newest it can read.
 pub const FORMAT_VERSION: u32 = 1;
@@ -260,11 +262,11 @@ impl StoredPreferences {
 
 /// A durable preferences store rooted at an injected file path.
 ///
-/// The path is injected so callers (and tests) choose the directory. Production
-/// wiring must wait for the installer owner to confirm a directory that neither
-/// an automatic update nor a manual installer overwrite will clean. The chosen
-/// directory must be owned by the current user. No ancestor may grant other
-/// users write access, and symlinks and ACL grants are not supported.
+/// The path is injected so callers (and tests) choose the directory. The
+/// ordinary macOS launch passes the effective account's shared
+/// `Alloto/desktop` path; test builders pass an explicit temporary file. The
+/// chosen directory must be owned by the current user. No ancestor may grant
+/// other users write access, and symlinks and ACL grants are not supported.
 #[derive(Clone, Debug)]
 pub struct FilePreferences {
     path: PathBuf,
@@ -387,11 +389,39 @@ impl PreferenceApi for FilePreferences {
         }
     }
 
+    fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
+        let history = (|| -> Result<LoadedPreferences, StoreError> {
+            if !cfg!(target_os = "macos") {
+                return Err(StoreError::UnsupportedPlatform);
+            }
+            if checked_parent(&self.path, false, |_, _| Ok(()))
+                .map_err(|_| StoreError::Unreadable)?
+                .is_none()
+            {
+                return Ok(LoadedPreferences::default());
+            }
+            match self.read_existing()? {
+                Some(contents) => {
+                    let record = parse(&contents)?;
+                    Ok(LoadedPreferences {
+                        settings: record.settings(),
+                        language: record.language,
+                        remember_key: Some(record.remember_key),
+                    })
+                }
+                None => Ok(LoadedPreferences::default()),
+            }
+        })();
+        history.map_err(|error| match error {
+            StoreError::UnsupportedPlatform => PreferenceError::Unavailable,
+            _ => PreferenceError::ReadFailed,
+        })
+    }
+
     fn save(&self, preferences: SettingsPreferences) -> Result<(), PreferenceError> {
-        // The current UI owns exactly these two switches. A later wiring must
-        // submit only the switch that actually changed through
-        // `save_changes`; this compatibility method deliberately still submits
-        // both and never rewrites any other field it did not see.
+        // Compatibility for callers that own exactly these two switches. The
+        // UI submits only the switch that actually changed through
+        // `save_changes`; this method still never rewrites any other field.
         let update = PreferenceChanges {
             sync_new_models: Some(preferences.sync_new_models),
             auto_update: Some(preferences.auto_update),
@@ -404,6 +434,22 @@ impl PreferenceApi for FilePreferences {
         let update = PreferenceChanges {
             sync_new_models: changes.sync_new_models,
             auto_update: changes.auto_update,
+            ..PreferenceChanges::default()
+        };
+        self.update(update).map_err(preference_error)
+    }
+
+    fn save_language(&self, language: LanguageSetting) -> Result<(), PreferenceError> {
+        let update = PreferenceChanges {
+            language: Some(language),
+            ..PreferenceChanges::default()
+        };
+        self.update(update).map_err(preference_error)
+    }
+
+    fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError> {
+        let update = PreferenceChanges {
+            remember_key: Some(remember_key),
             ..PreferenceChanges::default()
         };
         self.update(update).map_err(preference_error)

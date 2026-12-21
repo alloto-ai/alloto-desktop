@@ -14,15 +14,14 @@
 //! backend is limited to trusted local macOS APFS paths; on other targets it
 //! is explicitly unavailable.
 //!
-//! The ordinary launch still has no platform provider: the data directory
-//! cannot be chosen here because the installer owner must first confirm a
-//! location that neither an automatic update nor a manual overwrite cleans
-//! (and #17 owns its own backup/state paths). Until then the switches stay off
-//! and disabled instead of pretending an in-memory value was saved. Nothing
-//! here guesses or writes a real user directory; the synthetic implementation
-//! below is test-only and the file store is exercised against injected
-//! temporary paths.
+//! The ordinary macOS launch binds [`FilePreferences`] to the effective
+//! account's `Library/Application Support/Alloto/desktop/preferences`, resolved
+//! without `HOME` or `CFFIXED_USER_HOME` (see [`platform_path`]). Test builders
+//! never attach that path; they either leave the store unattached or inject an
+//! explicit temporary file. Other targets keep the switches off and disabled
+//! instead of pretending an in-memory value was saved.
 
+pub mod platform_path;
 mod store;
 
 #[allow(unused_imports)]
@@ -32,6 +31,8 @@ pub use store::{
 };
 
 use std::sync::{Arc, Mutex};
+
+use super::copy::LanguageSetting;
 
 /// The two persisted settings switches.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,10 +70,38 @@ pub struct SettingsChanges {
     pub auto_update: Option<bool>,
 }
 
+/// Every UI-facing value restored at launch from the durable record.
+///
+/// `remember_key` is `None` only when no record exists yet. The UI can then
+/// show the platform default without turning an explicit `false` back on, and
+/// the first change writes the effective choice together with the change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadedPreferences {
+    /// The two settings switches.
+    pub settings: SettingsPreferences,
+    /// The user's language choice.
+    pub language: LanguageSetting,
+    /// The remember-key choice, or `None` before the first record exists.
+    pub remember_key: Option<bool>,
+}
+
 /// Blocking preference reads and writes. Production uses one durable store;
 /// tests inject the in-memory fake so no user directory is touched.
 pub trait PreferenceApi: Send + Sync {
     fn load(&self) -> Result<SettingsPreferences, PreferenceError>;
+
+    /// Read the full UI-facing snapshot in one pass.
+    ///
+    /// The default is for a store that only keeps the two switches. The durable
+    /// file store overrides it to return the language and the remember-key
+    /// choice from the same record, and to report `None` before the first
+    /// record exists.
+    fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
+        Ok(LoadedPreferences {
+            settings: self.load()?,
+            ..LoadedPreferences::default()
+        })
+    }
 
     /// Save both switches. New callers that own only one switch use
     /// [`PreferenceApi::save_changes`] so they do not overwrite the other
@@ -94,18 +123,33 @@ pub trait PreferenceApi: Send + Sync {
         }
         self.save(preferences)
     }
+
+    /// Save only the language choice, preserving every other field.
+    fn save_language(&self, language: LanguageSetting) -> Result<(), PreferenceError>;
+
+    /// Save only the remember-key choice, preserving every other field.
+    fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError>;
 }
 
-/// The provider the ordinary launch uses until a durable store is wired.
+/// The provider the ordinary launch uses.
 ///
-/// There is deliberately no fallback to memory or a guessed file path: the
-/// platform data directory is still waiting for the installer owner and #17 to
-/// confirm one that an upgrade never cleans. Returning `None` keeps every
-/// switch disabled and off rather than claiming a saved setting or writing an
-/// unconfirmed user directory. [`FilePreferences`] is ready for that binding
-/// once the path is settled.
+/// On macOS the record lives in the effective account's
+/// `Library/Application Support/Alloto/desktop` root, so an application update
+/// or installer overwrite never removes it. The path is resolved from Darwin's
+/// account database, not `HOME`, and no directory is created until the first
+/// write. Any resolution failure leaves the store unattached so the switches
+/// stay off and disabled instead of guessing a path. Other targets have no
+/// tested durable replacement path and return `None`.
 pub fn platform_preferences() -> Option<Arc<dyn PreferenceApi>> {
-    None
+    #[cfg(target_os = "macos")]
+    {
+        let path = platform_path::current_account_preferences_path().ok()?;
+        Some(Arc::new(FilePreferences::new(path)))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 /// An in-memory, test-only preference API. It never touches disk, the user's
@@ -113,6 +157,8 @@ pub fn platform_preferences() -> Option<Arc<dyn PreferenceApi>> {
 #[derive(Default)]
 pub struct SyntheticPreferences {
     state: Mutex<SettingsPreferences>,
+    language: Mutex<LanguageSetting>,
+    remember: Mutex<Option<bool>>,
     fail_load: Mutex<bool>,
     fail_save: Mutex<bool>,
     calls: Mutex<Vec<&'static str>>,
@@ -140,8 +186,23 @@ impl SyntheticPreferences {
         *self.state.lock().expect("synthetic preferences")
     }
 
+    pub fn current_language(&self) -> LanguageSetting {
+        *self.language.lock().expect("synthetic language")
+    }
+
+    pub fn current_remember_key(&self) -> Option<bool> {
+        *self.remember.lock().expect("synthetic remember choice")
+    }
+
     pub fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().expect("synthetic calls").clone()
+    }
+
+    fn record_save(&self) -> Result<(), PreferenceError> {
+        if std::mem::take(&mut *self.fail_save.lock().expect("synthetic save failure")) {
+            return Err(PreferenceError::WriteFailed);
+        }
+        Ok(())
     }
 }
 
@@ -154,12 +215,55 @@ impl PreferenceApi for SyntheticPreferences {
         Ok(self.current())
     }
 
+    fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
+        Ok(LoadedPreferences {
+            settings: self.load()?,
+            language: self.current_language(),
+            remember_key: self.current_remember_key(),
+        })
+    }
+
     fn save(&self, preferences: SettingsPreferences) -> Result<(), PreferenceError> {
         self.calls.lock().expect("synthetic calls").push("save");
-        if std::mem::take(&mut *self.fail_save.lock().expect("synthetic save failure")) {
-            return Err(PreferenceError::WriteFailed);
+        self.record_save()?;
+        *self.state.lock().expect("synthetic preferences") = preferences;
+        Ok(())
+    }
+
+    fn save_changes(&self, changes: SettingsChanges) -> Result<(), PreferenceError> {
+        self.calls
+            .lock()
+            .expect("synthetic calls")
+            .push("save_changes");
+        self.record_save()?;
+        let mut preferences = self.current();
+        if let Some(sync_new_models) = changes.sync_new_models {
+            preferences.sync_new_models = sync_new_models;
+        }
+        if let Some(auto_update) = changes.auto_update {
+            preferences.auto_update = auto_update;
         }
         *self.state.lock().expect("synthetic preferences") = preferences;
+        Ok(())
+    }
+
+    fn save_language(&self, language: LanguageSetting) -> Result<(), PreferenceError> {
+        self.calls
+            .lock()
+            .expect("synthetic calls")
+            .push("save_language");
+        self.record_save()?;
+        *self.language.lock().expect("synthetic language") = language;
+        Ok(())
+    }
+
+    fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError> {
+        self.calls
+            .lock()
+            .expect("synthetic calls")
+            .push("save_remember_key");
+        self.record_save()?;
+        *self.remember.lock().expect("synthetic remember choice") = Some(remember_key);
         Ok(())
     }
 }
