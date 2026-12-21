@@ -23,10 +23,26 @@
     "field": "language",
     "system_value": "english",
     "selected_value": "chinese",
+    "row_labels": [
+      "Language",
+      "语言"
+    ],
     "anchor_labels": [
       "English",
       "System"
     ],
+    "segment_labels": {
+      "system": [
+        "System",
+        "跟随系统"
+      ],
+      "english": [
+        "English"
+      ],
+      "chinese": [
+        "中文"
+      ]
+    },
     "system_markers": [
       "Settings",
       "Language",
@@ -58,22 +74,11 @@
     ]
   },
   "second_change": {
-    "field": "auto_update",
-    "value": true,
+    "field": "language",
+    "value": "english",
     "screen": "settings",
-    "row_labels": [
-      "更新",
-      "Updates"
-    ],
-    "control_position": "rightmost",
-    "control_anchor_labels": [
-      "Check for updates",
-      "检查更新"
-    ],
-    "control_offsets": [
-      36,
-      52,
-      20
+    "segment_labels": [
+      "English"
     ]
   },
   "ui": {
