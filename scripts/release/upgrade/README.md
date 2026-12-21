@@ -208,7 +208,55 @@ python3 -B scripts/release/upgrade/macos_archive_stage.py \
 函数；不复制也不修改它们。测试：
 `python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
 
-## 五、已验证 / 未验证
+## 五、`macos_hosted_signed_trial.py`（GitHub-hosted ARM64）
+
+`macos_signed_trial.py` 的宿主契约是「一次性 Tart guest」，本文件是同一套已验证
+安装/启动/回退流程在 **GitHub-hosted macOS ARM64 runner** 上的测试专用适配器。
+它按路径只读加载原驱动（内存编译，不写 `__pycache__`），不复制、不修改归档校验、
+同卷原子交换、PID/窗口/版本证明、精确 exit 23 故障注入与旧版恢复；只替换宿主证明：
+
+- 必须同时满足 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`、
+  `RUNNER_OS=macOS`、`RUNNER_ARCH=ARM64`、`GITHUB_REPOSITORY=alloto-ai/alloto-desktop`，
+  并有数字 `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT` 和普通 `GITHUB_JOB`；
+- 同时带 `TART_CI=1` 的环境被拒绝，本地 shell 或自托管 runner 无法只靠一个变量进入；
+- `--workspace` 必须是 `RUNNER_TEMP` 的严格子目录，且不在 `GITHUB_WORKSPACE`
+  内；工作区仍须与 `/` 共享本机 APFS container，并要求原生 arm64、GUI 会话和
+  可用空间。
+
+命令行与原驱动完全一致，两条 lane 各自使用独立工作区：
+
+```sh
+# 成功 lane
+python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase bootstrap \
+  --staged-dmg /…/RUNNER_TEMP/lane-success/old.dmg --staged-sha256 <hex> \
+  --staged-size <bytes> --workspace /…/RUNNER_TEMP/lane-success --expected-version <old-version>
+
+python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase apply \
+  --staged-archive /…/RUNNER_TEMP/lane-success/Alloto_0.1.72_aarch64.app.tar.gz \
+  --staged-sha256 3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009 \
+  --staged-size 6401259 --workspace /…/RUNNER_TEMP/lane-success \
+  --expected-version 0.1.72 \
+  --expected-executable-sha256 2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d
+
+# 失败 lane：同一 bootstrap，然后在第二个工作区跑 --phase fail
+python3 -B scripts/release/upgrade/macos_hosted_signed_trial.py --phase fail \
+  --staged-archive … --staged-sha256 … --staged-size … \
+  --workspace /…/RUNNER_TEMP/lane-failure --expected-version 0.1.72 …
+```
+
+stdout 只有一个 JSON 文档；证据用 `host`（含 runner 身份、`RUNNER_TEMP` 工作区、
+OS/build、APFS container、GUI/空间和 `proof`）替代原驱动的 `guest`，`kind` 为
+`alloto-macos-hosted-signed-trial`。`bootstrap` 的 checkpoint 仍是最后一步写入；
+`apply`/`fail` 只接受同一工作区里已记录的旧 bundle，`fail` 只有在 exit 23、窗口
+确定不存在、旧版恢复到原路径并重新启动成功后才报告 `restored`。
+
+Rust 侧 `crates/alloto-updater/src/proxy_tests/signing_trial.rs` 的两个 opt-in
+真实归档/DMG 试验同样接受「一次性 Tart guest **或** 上述正向 GitHub-hosted
+marker」；原 Tart 路径与 #85 行为不变，两套 marker 同时出现时拒绝而不是猜测。
+这里没有任何生产 key、环境、更新源、签名、发布或部署路径。**真实 GitHub-hosted
+运行尚未发生**，所以下面的「已验证 / 未验证」不把它算作已验收。
+
+## 六、已验证 / 未验证
 
 本机（macOS 宿主）实际做到并可由下列命令复核：
 
@@ -242,7 +290,7 @@ python3 -B scripts/release/upgrade/macos_archive_stage.py \
 - 没有接更新器、没有替换入口、没有真实回退；U 的 `VerifiedUpdate`、J 的启动确认和
   互斥、V 的四平台矩阵仍是后续工作。
 
-## 六、接入缺口
+## 七、接入缺口
 
 - **P / #17**：把 Windows `state_root` 移出 `%LOCALAPPDATA%\Alloto`（建议
   `%LOCALAPPDATA%\AllotoData\desktop`），合入后用

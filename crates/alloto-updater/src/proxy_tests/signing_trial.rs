@@ -68,6 +68,14 @@ const ARTIFACT_FILE: &str = "Alloto-0.2.0.dmg";
 const REAL_DMG_OPT_IN_ENV: &str = "ALLOTO_MACOS_SIGNED_TRIAL";
 /// The disposable Tart guest marker used by the macOS overlay harness.
 const TART_GUEST_ENV: &str = "TART_CI";
+/// Positive GitHub-hosted runner markers. Every one must agree before a hosted
+/// run is accepted; a local shell cannot opt in by setting a single variable.
+const GITHUB_ACTIONS_ENV: &str = "GITHUB_ACTIONS";
+const RUNNER_ENVIRONMENT_ENV: &str = "RUNNER_ENVIRONMENT";
+const RUNNER_OS_ENV: &str = "RUNNER_OS";
+const RUNNER_ARCH_ENV: &str = "RUNNER_ARCH";
+const GITHUB_REPOSITORY_ENV: &str = "GITHUB_REPOSITORY";
+const HOSTED_REPOSITORY: &str = "alloto-ai/alloto-desktop";
 const REAL_DMG_PATH_ENV: &str = "ALLOTO_SIGNED_TRIAL_DMG";
 const REAL_DMG_SOURCE_ENV: &str = "ALLOTO_SIGNED_TRIAL_SOURCE_SHA256";
 const REAL_DMG_WORKSPACE_ENV: &str = "ALLOTO_SIGNED_TRIAL_WORKSPACE";
@@ -565,6 +573,50 @@ struct RealDmgTrial {
     installed: Version,
 }
 
+/// Approved disposable host for the opt-in real-* trials.
+///
+/// The historical path is a disposable Tart guest. A GitHub-hosted macOS ARM64
+/// runner is also accepted, but only when every hosted marker and this
+/// repository's identity agree and the Tart marker is absent. A local shell
+/// cannot satisfy either branch, and contradictory markers are refused rather
+/// than guessed.
+fn approved_trial_host(
+    tart_ci: Option<&str>,
+    github_actions: Option<&str>,
+    runner_environment: Option<&str>,
+    runner_os: Option<&str>,
+    runner_arch: Option<&str>,
+    repository: Option<&str>,
+) -> Result<&'static str, &'static str> {
+    let tart = tart_ci == Some("1");
+    let hosted = github_actions == Some("true")
+        && runner_environment == Some("github-hosted")
+        && runner_os == Some("macOS")
+        && runner_arch == Some("ARM64")
+        && repository == Some(HOSTED_REPOSITORY);
+    match (tart, hosted) {
+        (true, false) => Ok("disposable Tart guest"),
+        (false, true) => Ok("GitHub-hosted macOS ARM64 runner"),
+        (true, true) => Err("refuses ambiguous Tart and GitHub-hosted host markers"),
+        (false, false) => Err("requires TART_CI=1 in a disposable Tart guest or positive \
+             GitHub-hosted macOS ARM64 runner markers"),
+    }
+}
+
+/// Prove the approved disposable host from the current environment.
+fn require_approved_trial_host(kind: &str) {
+    if let Err(reason) = approved_trial_host(
+        env::var(TART_GUEST_ENV).ok().as_deref(),
+        env::var(GITHUB_ACTIONS_ENV).ok().as_deref(),
+        env::var(RUNNER_ENVIRONMENT_ENV).ok().as_deref(),
+        env::var(RUNNER_OS_ENV).ok().as_deref(),
+        env::var(RUNNER_ARCH_ENV).ok().as_deref(),
+        env::var(GITHUB_REPOSITORY_ENV).ok().as_deref(),
+    ) {
+        panic!("the {kind} signed trial {reason}");
+    }
+}
+
 /// Parse the opt-in trial inputs without reading the DMG.
 ///
 /// The test is `#[ignore]` and additionally returns `None` unless the explicit
@@ -576,9 +628,7 @@ fn real_dmg_trial_config() -> Option<RealDmgTrial> {
         eprintln!("{REAL_DMG_OPT_IN_ENV} is not set; skipping the real-DMG signed trial");
         return None;
     }
-    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
-        panic!("the real-DMG signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest");
-    }
+    require_approved_trial_host("real-DMG");
     if std::env::consts::ARCH != "aarch64" {
         panic!("the real-DMG signed trial requires an ARM64 host");
     }
@@ -663,11 +713,7 @@ fn real_archive_trial_config() -> Option<RealArchiveTrial> {
         eprintln!("{REAL_ARCHIVE_OPT_IN_ENV} is not set; skipping the real-archive signed trial");
         return None;
     }
-    if env::var(TART_GUEST_ENV).as_deref() != Ok("1") {
-        panic!(
-            "the real-archive signed trial requires {TART_GUEST_ENV}=1 in a disposable Tart guest"
-        );
-    }
+    require_approved_trial_host("real-archive");
     if std::env::consts::ARCH != "aarch64" {
         panic!("the real-archive signed trial requires an ARM64 host");
     }
@@ -1532,6 +1578,103 @@ fn the_real_dmg_source_digest_is_pinned_to_the_known_fixture() {
     );
     assert!(pinned_source_digest(Some("not-a-digest")).is_err());
     assert_eq!(known_real_dmg_version(), Version::parse("0.1.1").unwrap());
+}
+
+#[test]
+fn real_trial_hosts_are_exactly_tart_or_positive_github_hosted() {
+    let hosted = |actions: Option<&str>,
+                  environment: Option<&str>,
+                  os: Option<&str>,
+                  arch: Option<&str>,
+                  repository: Option<&str>| {
+        approved_trial_host(None, actions, environment, os, arch, repository)
+    };
+    assert_eq!(
+        approved_trial_host(Some("1"), None, None, None, None, None),
+        Ok("disposable Tart guest")
+    );
+    assert_eq!(
+        hosted(
+            Some("true"),
+            Some("github-hosted"),
+            Some("macOS"),
+            Some("ARM64"),
+            Some(HOSTED_REPOSITORY),
+        ),
+        Ok("GitHub-hosted macOS ARM64 runner")
+    );
+
+    let refusals = [
+        (
+            "github actions off",
+            hosted(
+                Some("false"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "self-hosted environment",
+            hosted(
+                Some("true"),
+                Some("self-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "wrong operating system",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("Linux"),
+                Some("ARM64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "wrong architecture",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("X64"),
+                Some(HOSTED_REPOSITORY),
+            ),
+        ),
+        (
+            "foreign repository",
+            hosted(
+                Some("true"),
+                Some("github-hosted"),
+                Some("macOS"),
+                Some("ARM64"),
+                Some("someone/else"),
+            ),
+        ),
+    ];
+    for (label, candidate) in refusals {
+        assert!(candidate.is_err(), "must refuse {label}");
+    }
+    assert!(
+        approved_trial_host(
+            Some("1"),
+            Some("true"),
+            Some("github-hosted"),
+            Some("macOS"),
+            Some("ARM64"),
+            Some(HOSTED_REPOSITORY),
+        )
+        .is_err(),
+        "contradictory markers are refused, not guessed"
+    );
+    assert!(
+        approved_trial_host(Some("0"), None, None, None, None, None).is_err(),
+        "a non-Tart value of the Tart variable is not a host marker"
+    );
 }
 
 #[test]
