@@ -5,7 +5,10 @@ This is the Round 4 A2 Git-source continuation after the #58 registry intake.
 It is *not* the D1 candidate gate and it does not build Alloto.  It reuses the
 pinned #42 ledger after verifying its exact bytes and verifies only the 18
 Git-pinned GPUI workspace packages at the single exact commit that ledger
-names.  The 638 registry archives already handled by the separate #58 slice,
+names.  When the working lock is the reviewed successor, the baseline is
+resolved only through the explicit #83 successor proof, which reconstructs
+the same historical #42 ledger; any other lock still refuses.  The 638
+registry archives already handled by the separate #58 slice,
 the three workspace packages, the cold offline build, lifecycle, cancellation
 and cleanup remain separate unproved work.
 
@@ -392,8 +395,31 @@ def validate_baseline_ledger(ledger: dict) -> dict:
     return ledger
 
 
+SUCCESSOR_MODULE_PATH = HERE / "d1_workspace_successor_inputs.py"
+_successor_module = None
+
+
+def load_successor_module():
+    """Load the fixed #83 successor proof on first use, never at import time."""
+    global _successor_module
+    if _successor_module is None:
+        data = SUCCESSOR_MODULE_PATH.read_bytes()
+        module = types.ModuleType("d1_workspace_successor_inputs")
+        module.__file__ = str(SUCCESSOR_MODULE_PATH)
+        module.__package__ = ""
+        sys.modules["d1_workspace_successor_inputs"] = module
+        exec(compile(data, str(SUCCESSOR_MODULE_PATH), "exec"), module.__dict__)
+        _successor_module = module
+    return _successor_module
+
+
 def verify_reviewed_baseline() -> dict:
-    return validate_baseline_ledger(inventory.derive_reviewed_ledger())
+    """Require the reviewed baseline, or the explicit successor #83 proof."""
+    try:
+        ledger = inventory.derive_reviewed_ledger()
+    except inventory.LedgerRejected:
+        ledger = load_successor_module().verified_historical_ledger()
+    return validate_baseline_ledger(ledger)
 
 
 def require_approved_git_source_url(url: str) -> str:
@@ -490,6 +516,18 @@ def plan_git_packages(ledger: dict) -> list[dict]:
     )
     planned.sort(key=lambda package: (package["name"], package["version"]))
     return planned
+
+
+def plan_git_packages_from_historical_ledger(ledger: dict) -> list[dict]:
+    """Plan from the exact historical #42 ledger supplied by #83.
+
+    The ledger must still pass the complete reviewed baseline validation.
+    This seam only lets the successor proof hand over the already reconstructed
+    historical body; it does not accept a successor lock, record delta or
+    caller-selected baseline.
+    """
+    validate_baseline_ledger(ledger)
+    return plan_git_packages(ledger)
 
 
 def git_packages_digest(packages: list[dict]) -> str:

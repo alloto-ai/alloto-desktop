@@ -12,6 +12,7 @@ import contextlib
 import hashlib
 import io
 import json
+import subprocess
 import sys
 import types
 import unittest
@@ -21,6 +22,9 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 REVIEWED_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
+)
+HISTORICAL_LOCK_BLOB = (
+    "2f5b19fef96975e6f0581fb0ca498ea5e437f8a5ec721c8c7f6b75962c646904"
 )
 
 
@@ -100,7 +104,15 @@ def derive_with_pin(text: str) -> dict:
 
 class TrustedLedgerTests(unittest.TestCase):
     def test_reviewed_lock_derives_the_pinned_ledger(self):
-        ledger = dep.derive_reviewed_ledger()
+        # The working lock is now the reviewed successor.  Read the actual
+        # pinned historical blob so this still tests the strict #42 baseline.
+        lock = subprocess.run(
+            ["git", "cat-file", "blob", HISTORICAL_LOCK_BLOB],
+            cwd=HERE.parents[1],
+            capture_output=True,
+            check=True,
+        ).stdout
+        ledger = dep.derive_trusted_ledger(lock)
         self.assertEqual(ledger["schema"], 1)
         self.assertEqual(ledger["lock_sha256"], dep.REVIEWED_LOCK_SHA256)
         self.assertEqual(ledger["counts"], dep.REVIEWED_COUNTS)

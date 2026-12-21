@@ -37,6 +37,9 @@ if str(HERE) not in sys.path:
 INVENTORY_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
 )
+HISTORICAL_REGISTRY_SET_SHA256 = (
+    "eb7114039ce94ee2b2dedaa633ff3f978fa82c33406b48e6d32cc632f5288b7d"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -346,6 +349,35 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(pins["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
         self.assertEqual(pins["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
         self.assertEqual(pins["counts"], intake.REVIEWED_COUNTS)
+
+    def test_successor_baseline_reuses_83_ledger_and_full_plan(self):
+        ledger = intake.verify_reviewed_baseline()
+        self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        artifacts = intake.plan_registry_artifacts_from_historical_ledger(ledger)
+        self.assertEqual(len(artifacts), 638)
+        self.assertEqual(
+            intake.artifacts_digest(artifacts), HISTORICAL_REGISTRY_SET_SHA256
+        )
+        changed = copy.deepcopy(ledger)
+        changed["lock_sha256"] = "0" * 64
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_registry_artifacts_from_historical_ledger(changed)
+
+    def test_baseline_refuses_when_the_83_successor_proof_refuses(self):
+        with (
+            mock.patch.object(
+                intake.inventory,
+                "derive_reviewed_ledger",
+                side_effect=intake.inventory.LedgerRejected("historical refused"),
+            ),
+            mock.patch.object(intake, "load_successor_module") as successor,
+        ):
+            successor.return_value.verified_historical_ledger.side_effect = (
+                intake.PreflightError("successor proof refused")
+            )
+            with self.assertRaises(intake.PreflightError):
+                intake.verify_reviewed_baseline()
 
 
 class LaunchTests(unittest.TestCase):

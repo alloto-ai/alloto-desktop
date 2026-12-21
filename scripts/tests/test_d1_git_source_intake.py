@@ -35,6 +35,9 @@ if str(HERE) not in sys.path:
 INVENTORY_MODULE_SHA256 = (
     "99989af0d35ad862986a2c65dfa66308ea9258125f599c18cde5ec25bfc6dc7f"
 )
+HISTORICAL_GIT_SET_SHA256 = (
+    "663940a8e63662d5f97dad681c2aa3e0b8771fa56bb99c8835ddc5194246fa75"
+)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -333,6 +336,33 @@ class ReusePinTests(unittest.TestCase):
             self.assertEqual(entry["commit"], intake.GIT_SOURCE_REV)
             self.assertEqual(entry["version"], "0.3.0")
             self.assertIsNone(entry["checksum"])
+
+    def test_successor_baseline_reuses_83_ledger_and_full_plan(self):
+        ledger = intake.verify_reviewed_baseline()
+        self.assertEqual(ledger["lock_sha256"], intake.REVIEWED_LOCK_SHA256)
+        self.assertEqual(ledger["ledger_sha256"], intake.REVIEWED_LEDGER_SHA256)
+        packages = intake.plan_git_packages_from_historical_ledger(ledger)
+        self.assertEqual(len(packages), 18)
+        self.assertEqual(intake.git_packages_digest(packages), HISTORICAL_GIT_SET_SHA256)
+        changed = copy.deepcopy(ledger)
+        changed["origins"]["git"] = [{"url": intake.GIT_SOURCE_URL, "rev": "0" * 40}]
+        with self.assertRaises(intake.PreflightError):
+            intake.plan_git_packages_from_historical_ledger(changed)
+
+    def test_baseline_refuses_when_the_83_successor_proof_refuses(self):
+        with (
+            mock.patch.object(
+                intake.inventory,
+                "derive_reviewed_ledger",
+                side_effect=intake.inventory.LedgerRejected("historical refused"),
+            ),
+            mock.patch.object(intake, "load_successor_module") as successor,
+        ):
+            successor.return_value.verified_historical_ledger.side_effect = (
+                intake.PreflightError("successor proof refused")
+            )
+            with self.assertRaises(intake.PreflightError):
+                intake.verify_reviewed_baseline()
 
     def test_plan_is_derived_from_the_ledger(self):
         packages = intake.plan_git_packages(intake.verify_reviewed_baseline())
