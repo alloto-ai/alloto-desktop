@@ -249,9 +249,9 @@ Inputs (all paths absolute):
 | `ALLOTO_MACOS_SIGNED_TRIAL` | explicit opt-in marker; any non-empty value |
 | `TART_CI` | must be `1` (disposable Tart guest marker) |
 | `ALLOTO_SIGNED_TRIAL_DMG` | the approved, historical #63 ARM64 DMG to stage |
-| `ALLOTO_SIGNED_TRIAL_SOURCE_SHA256` | optional 64-hex digest from the #63 manifest; when set, a mismatch fails |
-| `ALLOTO_SIGNED_TRIAL_WORKSPACE` | a fresh owner-only workspace; the test makes it `0700` |
-| `ALLOTO_SIGNED_TRIAL_EXPECTED_VERSION` | stable SemVer carried by the DMG |
+| `ALLOTO_SIGNED_TRIAL_SOURCE_SHA256` | optional 64-hex digest; when set it must match the pinned #63 test-DMG digest |
+| `ALLOTO_SIGNED_TRIAL_WORKSPACE` | an approved scratch parent; the test never modifies it and creates a fresh `0700` child |
+| `ALLOTO_SIGNED_TRIAL_EXPECTED_VERSION` | must be `0.1.1`, the version carried by the known #63 fixture |
 | `ALLOTO_SIGNED_TRIAL_INSTALLED_VERSION` | optional, defaults to `0.1.0`; must be older |
 
 Run it explicitly inside the guest (the loopback origins need local TCP, so do
@@ -261,8 +261,8 @@ not reuse the overlay harness sandbox that denies loopback):
 cd crates/alloto-updater
 ALLOTO_MACOS_SIGNED_TRIAL=1 TART_CI=1 \
 ALLOTO_SIGNED_TRIAL_DMG=/path/to/approved-arm64.dmg \
-ALLOTO_SIGNED_TRIAL_SOURCE_SHA256=<64-hex digest from the #63 manifest> \
-ALLOTO_SIGNED_TRIAL_WORKSPACE=/path/to/fresh-workspace \
+ALLOTO_SIGNED_TRIAL_SOURCE_SHA256=535991b14ef4cc9d6517ab0350dff7abea7008b1727a05e46b92d043517776c7 \
+ALLOTO_SIGNED_TRIAL_WORKSPACE=/path/to/approved-scratch-parent \
 ALLOTO_SIGNED_TRIAL_EXPECTED_VERSION=0.1.1 \
 cargo test --locked --lib -- --ignored --nocapture --exact \
   proxy_tests::signing_trial::signed_real_dmg_trial_stages_a_verified_update_for_the_installer
@@ -279,13 +279,17 @@ Ordering is explicit and observable:
 4. only `InstallTrial::stage` writes them, and the staged file is re-read to
    prove it is byte-for-byte the input. A synthetic failed startup is rolled
    back and the catalog record is re-read to prove its generation stays at 2;
-5. the same verified update is staged again, and only then is the ready report
-   written.
+5. the same verified update is staged again, the staged file and its directory
+   are flushed, the install handle and loopback world are released, and only
+   then is the ready report published.
 
-The ready JSON is printed as one line prefixed with
-`ALLOTO_SIGNED_TRIAL_JSON:` and is written once, owner-only, to
-`<workspace>/signed-trial.json`. It carries the staging handoff fields the
-installer helper needs:
+The actual workspace is a fresh `0700` child of
+`ALLOTO_SIGNED_TRIAL_WORKSPACE`; the approved parent is never chmodded or
+otherwise changed. The ready JSON is printed as one line prefixed with
+`ALLOTO_SIGNED_TRIAL_JSON:` and is published once, owner-only, to
+`<actual-workspace>/signed-trial.json` by an exclusive hard link from a flushed
+temporary file. A prior report makes the run fail instead of being overwritten.
+It carries the staging handoff fields the installer helper needs:
 
 ```json
 {
@@ -294,20 +298,29 @@ installer helper needs:
   "version": "0.1.1",
   "expected_version": "0.1.1",
   "generation": 2,
-  "staged_dmg": "/absolute/workspace/staged-trial/payloads/0.1.1/Alloto-0.1.1.dmg",
+  "staged_dmg": "/absolute/actual-workspace/staged-trial/payloads/0.1.1/Alloto-…-aarch64.dmg",
   "staged_sha256": "…64 lowercase hex…",
-  "source_sha256": "…64 lowercase hex from the #63 manifest…",
+  "source_sha256": "535991b14ef4cc9d6517ab0350dff7abea7008b1727a05e46b92d043517776c7",
   "staged_size": 6418783,
-  "workspace": "/absolute/workspace"
+  "workspace": "/absolute/actual-workspace",
+  "workspace_parent": "/absolute/approved-scratch-parent",
+  "source_sha256_pinned": true,
+  "source_sha256_known": true,
+  "production_key_absent": true,
+  "user_data_written": false,
+  "trial_exit_required": 0
 }
 ```
 
-Failure, a skip, or any nonzero result writes no ready report and prints no
-`status: ready` line. The test does not claim the installer's
-`installed-path`/PID result; I owns replacement, restart from the installed
-path, old-data readability, and recovery. Production updates remain disabled:
-the test asserts the build-time production key is absent and uses only an
-in-process ephemeral loopback key.
+A caller-supplied source digest is never accepted as a substitute identity: the
+input DMG must hash to the pinned historical #63 test-DMG digest, and the
+expected version must be its stable `0.1.1`. Failure, a skip, or any nonzero
+result writes no ready report and prints no `status: ready` line. A consumer
+must require a zero trial-process exit before using the report. The test does
+not claim the installer's `installed-path`/PID result; I owns replacement,
+restart from the installed path, old-data readability, and recovery. Production
+updates remain disabled: the test asserts the build-time production key is
+absent and uses only an in-process ephemeral loopback key.
 
 ## Deliberately not implemented
 
@@ -592,12 +605,14 @@ Coverage includes:
   startup leaves the catalog generation at 2; and the same verified update can
   be staged again. The build-time production key remains absent throughout;
 - the opt-in real-DMG staging trial (ignored, `ALLOTO_MACOS_SIGNED_TRIAL` and
-  `TART_CI=1`, macOS ARM64): it consumes an approved historical #63 DMG, proves
-  the same check/download/`VerifiedUpdate`/stage ordering with the real bytes,
-  re-verifies the staged file, keeps the catalog record through rollback, and
-  writes the ready handoff JSON once for the separate installer/recovery
-  slice. It never mounts or executes the DMG and writes no host application
-  data;
+  `TART_CI=1`, macOS ARM64): it consumes only the pinned historical #63 DMG,
+  proves the same check/download/`VerifiedUpdate`/stage ordering with the real
+  bytes, re-verifies and flushes the staged file, keeps the catalog record
+  through rollback, and publishes the ready handoff JSON once by exclusive link
+  for the separate installer/recovery slice. It creates its actual workspace as
+  a fresh private child of the approved scratch parent, never chmods that
+  parent, never mounts or executes the DMG, and writes no host application or
+  user data;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
   same-generation retry re-writing the record (proved with a read-only directory
   so a skipped write would fail the test), older generation rejected and never

@@ -76,6 +76,13 @@ const REAL_DMG_INSTALLED_ENV: &str = "ALLOTO_SIGNED_TRIAL_INSTALLED_VERSION";
 const REAL_DMG_JSON_PREFIX: &str = "ALLOTO_SIGNED_TRIAL_JSON:";
 const REAL_DMG_REPORT_FILE: &str = "signed-trial.json";
 
+/// SHA-256 of the historical #63 macOS ARM64 test DMG. This trial consumes only
+/// those exact bytes; a caller-supplied digest is accepted only when it matches
+/// this pin, and there is no fallback to an arbitrary local package.
+const REAL_DMG_KNOWN_SHA256: &str = "535991b14ef4cc9d6517ab0350dff7abea7008b1727a05e46b92d043517776c7";
+/// Stable version carried by the known historical #63 test DMG.
+const REAL_DMG_KNOWN_VERSION: &str = "0.1.1";
+
 static NEXT_TRIAL: AtomicU64 = AtomicU64::new(0);
 
 /// A unique owner-only directory for one trial. It is removed on drop.
@@ -517,7 +524,10 @@ fn release_version() -> Version {
 /// Inputs for the explicitly opted-in, disposable real-DMG trial.
 struct RealDmgTrial {
     dmg: PathBuf,
-    source_sha256: Option<Sha256Digest>,
+    source_sha256: Sha256Digest,
+    /// The caller-supplied approved scratch parent. It is never modified.
+    scratch_parent: PathBuf,
+    /// The fresh, private child that receives all staging and the ready report.
     workspace: PathBuf,
     expected: Version,
     installed: Version,
@@ -548,21 +558,28 @@ fn real_dmg_trial_config() -> Option<RealDmgTrial> {
         ),
         "staged DMG input",
     );
-    let source_sha256 = env::var(REAL_DMG_SOURCE_ENV).ok().map(|value| {
-        Sha256Digest::from_hex(&value).unwrap_or_else(|_| {
-            panic!("{REAL_DMG_SOURCE_ENV} must be 64 lowercase hexadecimal characters")
-        })
-    });
-    let workspace = require_absolute_directory(
+    let source_sha256 = pinned_source_digest(env::var(REAL_DMG_SOURCE_ENV).ok().as_deref())
+        .unwrap_or_else(|reason| panic!("{REAL_DMG_SOURCE_ENV} {reason}"));
+
+    // The caller approves a scratch parent; this test never changes its mode or
+    // contents. All writes go to a fresh private child, which is reported back.
+    let scratch_parent = require_absolute_plain_directory(
         Path::new(&env::var_os(REAL_DMG_WORKSPACE_ENV).unwrap_or_else(|| {
-            panic!("{REAL_DMG_WORKSPACE_ENV} must name a disposable, owner-only workspace")
+            panic!("{REAL_DMG_WORKSPACE_ENV} must name an approved scratch parent")
         })),
-        "workspace",
+        "scratch parent",
     );
+    require_no_user_data_parent(&scratch_parent);
+
     let expected = parse_stable_version(
         &env::var(REAL_DMG_EXPECTED_ENV)
             .unwrap_or_else(|_| panic!("{REAL_DMG_EXPECTED_ENV} must name the DMG version")),
         "expected version",
+    );
+    assert_eq!(
+        expected,
+        known_real_dmg_version(),
+        "the real-DMG trial only accepts the known historical #63 fixture version"
     );
     let installed = env::var(REAL_DMG_INSTALLED_ENV)
         .map(|value| parse_stable_version(&value, "installed version"))
@@ -574,13 +591,38 @@ fn real_dmg_trial_config() -> Option<RealDmgTrial> {
         "the real-DMG trial requires installed {installed} to be older than expected {expected}"
     );
 
+    // Only create the actual workspace after every input has validated, so a
+    // rejected invocation leaves the approved parent untouched.
+    let workspace = create_fresh_private_workspace(&scratch_parent);
+
     Some(RealDmgTrial {
         dmg,
         source_sha256,
+        scratch_parent,
         workspace,
         expected,
         installed,
     })
+}
+
+fn known_real_dmg_version() -> Version {
+    Version::parse(REAL_DMG_KNOWN_VERSION).expect("valid known real-DMG version")
+}
+
+/// Return the pinned real-DMG digest. A supplied digest is validated and must
+/// match the known fixture; it is never accepted as a substitute identity.
+fn pinned_source_digest(supplied: Option<&str>) -> Result<Sha256Digest, &'static str> {
+    let known = Sha256Digest::from_hex(REAL_DMG_KNOWN_SHA256)
+        .expect("the pinned historical #63 test DMG digest is valid");
+    let Some(value) = supplied else {
+        return Ok(known);
+    };
+    let supplied = Sha256Digest::from_hex(value)
+        .map_err(|_| "must be 64 lowercase hexadecimal characters")?;
+    if supplied != known {
+        return Err("does not match the pinned historical #63 test DMG digest");
+    }
+    Ok(known)
 }
 
 fn parse_stable_version(value: &str, label: &str) -> Version {
@@ -607,28 +649,130 @@ fn require_absolute_regular_file(path: &Path, label: &str) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|error| panic!("{label} cannot be resolved: {error}"))
 }
 
-fn require_absolute_directory(path: &Path, label: &str) -> PathBuf {
+/// Validate a caller-owned directory without changing it. In particular, this
+/// never chmods (or creates) the caller's path.
+fn require_absolute_plain_directory(path: &Path, label: &str) -> PathBuf {
     assert!(
         path.is_absolute(),
         "{label} must be an absolute path: {path:?}"
     );
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            assert!(
-                metadata.is_dir() && !metadata.file_type().is_symlink(),
-                "{label} must be a plain directory: {path:?}"
-            );
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(path)
-                .unwrap_or_else(|error| panic!("{label} cannot be created: {error}"));
-        }
-        Err(error) => panic!("{label} cannot be inspected: {error}"),
-    }
-    use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .unwrap_or_else(|error| panic!("{label} cannot be made owner-only: {error}"));
+    let metadata = fs::symlink_metadata(path)
+        .unwrap_or_else(|error| panic!("{label} cannot be inspected: {error}"));
+    assert!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "{label} must be an existing plain directory: {path:?}"
+    );
     fs::canonicalize(path).unwrap_or_else(|error| panic!("{label} cannot be resolved: {error}"))
+}
+
+/// Refuse a scratch parent that is a system root or a protected user-data tree.
+/// A disposable child under an ordinary scratch directory is allowed.
+fn is_forbidden_user_data_parent(parent: &Path) -> bool {
+    // Exact system roots are refused, but ordinary scratch directories below
+    // `/Users/<name>` and the system temporary trees are allowed.
+    const EXACT: &[&str] = &[
+        "/",
+        "/Users",
+        "/Volumes",
+        "/private",
+        "/private/tmp",
+        "/private/var",
+        "/private/var/folders",
+        "/tmp",
+        "/var",
+    ];
+    const PREFIX: &[&str] = &[
+        "/Applications",
+        "/Library",
+        "/System",
+        "/bin",
+        "/etc",
+        "/sbin",
+        "/usr",
+    ];
+
+    if EXACT.iter().any(|root| parent == Path::new(root))
+        || PREFIX.iter().any(|root| parent.starts_with(root))
+    {
+        return true;
+    }
+    let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| fs::canonicalize(home).ok())
+    else {
+        return false;
+    };
+    if parent == home {
+        return true;
+    }
+    [
+        "Library",
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Movies",
+        "Music",
+        "Pictures",
+        "Public",
+        ".ssh",
+        ".config",
+        ".claude",
+        ".codex",
+    ]
+    .iter()
+    .any(|name| {
+        let protected = home.join(name);
+        parent == protected || parent.starts_with(&protected)
+    })
+}
+
+fn require_no_user_data_parent(parent: &Path) {
+    assert!(
+        !is_forbidden_user_data_parent(parent),
+        "the scratch parent must not be a system or user-data tree: {parent:?}"
+    );
+}
+
+/// Create the actual workspace as a fresh `0700` child of the approved parent.
+/// The parent's mode and contents are left untouched, and the child is reported
+/// to the installer handoff.
+fn create_fresh_private_workspace(parent: &Path) -> PathBuf {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+    let nonce = NEXT_TRIAL.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock is after the Unix epoch")
+        .as_nanos();
+    let path = parent.join(format!(
+        "alloto-signed-trial-{}-{nanos}-{nonce}",
+        std::process::id()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder
+        .create(&path)
+        .unwrap_or_else(|error| panic!("the fresh workspace cannot be created: {error}"));
+    let path = fs::canonicalize(&path)
+        .unwrap_or_else(|error| panic!("the fresh workspace cannot be resolved: {error}"));
+    let metadata = fs::symlink_metadata(&path).expect("inspect the fresh workspace");
+    assert!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "the fresh workspace must be a plain directory: {path:?}"
+    );
+    assert_eq!(
+        metadata.permissions().mode() & 0o777,
+        0o700,
+        "the fresh workspace must be owner-only: {path:?}"
+    );
+    assert!(
+        fs::read_dir(&path)
+            .expect("read the fresh workspace")
+            .next()
+            .is_none(),
+        "the fresh workspace must start empty: {path:?}"
+    );
+    path
 }
 
 fn is_safe_trial_file_name(name: &str) -> bool {
@@ -642,23 +786,80 @@ fn is_safe_trial_file_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-/// Write the ready report exactly once, owner-only and flushed. A prior report
-/// is never overwritten, so a reused workspace fails instead of acknowledging a
-/// stale result.
-fn write_trial_report(path: &Path, report: &serde_json::Value) {
+/// Flush the staged payload and its directory before the ready receipt can be
+/// published. Staging already syncs, but the handoff must not rely on that
+/// alone.
+fn sync_staged_payload(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()?;
+    if let Some(parent) = path.parent() {
+        fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Publish the ready report exactly once, owner-only and flushed.
+///
+/// The report is first written to a unique dot file and flushed. It then
+/// becomes visible at `path` only through an exclusive hard link, so a consumer
+/// can never observe a partial report, and a prior report fails instead of
+/// being replaced. The parent directory entry is flushed after publication.
+fn publish_trial_report(path: &Path, report: &serde_json::Value) -> io::Result<()> {
     use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
-    let mut file = options
-        .open(path)
-        .unwrap_or_else(|error| panic!("cannot create the signed-trial report: {error}"));
-    let mut bytes = serde_json::to_vec_pretty(report).expect("serialize the signed-trial report");
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the signed-trial report path has no parent",
+        )
+    })?;
+    let nonce = NEXT_TRIAL.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(
+        ".{REAL_DMG_REPORT_FILE}.{}-{nonce}.tmp",
+        std::process::id()
+    ));
+    let mut bytes = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    file.write_all(&bytes)
-        .unwrap_or_else(|error| panic!("cannot write the signed-trial report: {error}"));
-    file.sync_all()
-        .unwrap_or_else(|error| panic!("cannot flush the signed-trial report: {error}"));
+
+    let written = (|| -> io::Result<()> {
+        // Open the directory before publication so no post-publication open can
+        // leave a ready report behind on failure.
+        let directory = fs::File::open(parent)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&temporary)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+
+        // Exclusive publication: an existing ready report (or symlink) wins and
+        // this run fails instead of replacing a stale acknowledgement.
+        match fs::hard_link(&temporary, path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "a ready report already exists at {}; use a fresh workspace",
+                        path.display()
+                    ),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+        if let Err(error) = directory.sync_all() {
+            let _ = fs::remove_file(path);
+            return Err(error);
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&temporary);
+    written
+}
+
+fn write_trial_report(path: &Path, report: &serde_json::Value) {
+    publish_trial_report(path, report).unwrap_or_else(|error| {
+        panic!("cannot publish the signed-trial ready report: {error}");
+    });
 }
 
 fn artifact_path_in_catalog(version: &str, file_name: &str) -> String {
@@ -1073,6 +1274,148 @@ fn verified_download_stages_exact_bytes_and_the_catalog_record_survives_rollback
 }
 
 #[test]
+fn scratch_parent_mode_is_preserved_and_the_workspace_is_a_private_child() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = TrialDir::new();
+    fs::set_permissions(&parent.path, fs::Permissions::from_mode(0o755))
+        .expect("make the test parent non-private");
+    let before = fs::symlink_metadata(&parent.path)
+        .expect("inspect the test parent")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(before, 0o755);
+
+    let child = create_fresh_private_workspace(&parent.path);
+
+    let after = fs::symlink_metadata(&parent.path)
+        .expect("reinspect the test parent")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        after, before,
+        "the caller-owned scratch parent must never be chmodded"
+    );
+    assert_eq!(child.parent(), Some(parent.path.as_path()));
+    assert_eq!(
+        fs::symlink_metadata(&child)
+            .expect("inspect the fresh child")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::read_dir(&child)
+            .expect("read the fresh child")
+            .count(),
+        0,
+        "the fresh workspace must start empty"
+    );
+}
+
+#[test]
+fn ready_report_is_published_once_without_a_partial_file() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = TrialDir::new();
+    let path = dir.join(REAL_DMG_REPORT_FILE);
+    let ready = serde_json::json!({
+        "schema": "alloto-macos-signed-trial/v1",
+        "status": "ready"
+    });
+    write_trial_report(&path, &ready);
+
+    let metadata = fs::symlink_metadata(&path).expect("inspect the published report");
+    assert!(metadata.file_type().is_file());
+    assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(&path).expect("read the published report")
+        )
+        .expect("the published report is complete JSON"),
+        ready
+    );
+    let names: Vec<String> = fs::read_dir(&dir.path)
+        .expect("read the report directory")
+        .map(|entry| {
+            entry
+                .expect("read a report directory entry")
+                .file_name()
+                .into_string()
+                .expect("the report directory names are UTF-8")
+        })
+        .collect();
+    assert_eq!(names, vec![REAL_DMG_REPORT_FILE.to_owned()]);
+
+    let error = publish_trial_report(&path, &serde_json::json!({"status": "stale"}))
+        .expect_err("a second ready report must be refused");
+    assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(&path).expect("read the original report")
+        )
+        .expect("the original report is unchanged"),
+        ready
+    );
+}
+
+#[test]
+fn the_real_dmg_source_digest_is_pinned_to_the_known_fixture() {
+    let known = Sha256Digest::from_hex(REAL_DMG_KNOWN_SHA256)
+        .expect("the pinned #63 fixture digest is valid");
+    assert_eq!(pinned_source_digest(None), Ok(known));
+    assert_eq!(pinned_source_digest(Some(REAL_DMG_KNOWN_SHA256)), Ok(known));
+
+    let substitute = "0".repeat(64);
+    assert!(
+        pinned_source_digest(Some(&substitute)).is_err(),
+        "a caller-selected digest must never replace the known fixture"
+    );
+    assert!(pinned_source_digest(Some("not-a-digest")).is_err());
+    assert_eq!(known_real_dmg_version(), Version::parse("0.1.1").unwrap());
+}
+
+#[test]
+fn scratch_parent_rejects_system_and_user_data_roots_but_allows_scratch() {
+    for forbidden in [
+        Path::new("/"),
+        Path::new("/Users"),
+        Path::new("/private/var/folders"),
+        Path::new("/Applications/Alloto.app"),
+        Path::new("/Library/Application Support"),
+        Path::new("/System/Library"),
+        Path::new("/usr/local"),
+    ] {
+        assert!(
+            is_forbidden_user_data_parent(forbidden),
+            "must refuse a system root: {forbidden:?}"
+        );
+    }
+    for allowed in [
+        Path::new("/private/var/folders/ab/T/opencode"),
+        Path::new("/tmp/alloto-signed-trial"),
+        Path::new("/Users/someone/ci-work"),
+    ] {
+        assert!(
+            !is_forbidden_user_data_parent(allowed),
+            "must allow an ordinary scratch directory: {allowed:?}"
+        );
+    }
+    if let Some(home) = env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| fs::canonicalize(home).ok())
+    {
+        assert!(is_forbidden_user_data_parent(&home));
+        assert!(is_forbidden_user_data_parent(&home.join("Documents/trial")));
+        assert!(is_forbidden_user_data_parent(&home.join(".claude/trial")));
+        assert!(!is_forbidden_user_data_parent(&home.join("ci-work/trial")));
+    }
+}
+
+#[test]
 #[ignore = "opt-in macOS ARM64 disposable real-DMG trial; see README"]
 fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
     let Some(inputs) = real_dmg_trial_config() else {
@@ -1102,17 +1445,41 @@ fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
         "the DMG file name is not a safe immutable artifact name: {file_name:?}"
     );
     let sha256 = Sha256Digest::of(&bytes);
-    if let Some(approved) = inputs.source_sha256 {
-        assert_eq!(
-            sha256, approved,
-            "the DMG input does not match the pinned historical #63 digest"
-        );
-    }
+    assert_eq!(
+        sha256, inputs.source_sha256,
+        "the DMG input does not match the pinned historical #63 digest"
+    );
     let expected = inputs.expected.to_string();
 
     // The ephemeral loopback key is minted in process. This build still ships
     // no production trust, so production updates remain disabled.
     assert!(PRODUCTION_UPDATE_PUBLIC_KEY.is_none());
+
+    // The test owns a fresh private child of the approved scratch parent. Only
+    // that child is written and reported; the caller-owned parent is untouched.
+    use std::os::unix::fs::PermissionsExt as _;
+    let workspace_mode = fs::symlink_metadata(&inputs.workspace)
+        .expect("inspect the fresh workspace")
+        .permissions()
+        .mode();
+    assert_eq!(
+        workspace_mode & 0o777,
+        0o700,
+        "the actual workspace must be owner-only"
+    );
+    assert_eq!(
+        inputs.workspace.parent().map(Path::to_path_buf),
+        Some(inputs.scratch_parent.clone()),
+        "the actual workspace must be a direct child of the approved parent"
+    );
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the fresh workspace")
+            .count(),
+        0,
+        "the actual workspace must start empty"
+    );
+
     let trial = SignedTrial::with_artifact(bytes.clone(), &expected, file_name);
     let config = trial.config();
     let target = trial.target();
@@ -1226,9 +1593,19 @@ fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
         fs::read(&ready.payload_path).expect("read the restaged DMG"),
         bytes
     );
+    // The ready receipt is only published after the exact staged bytes and
+    // their directory are flushed.
+    sync_staged_payload(&ready.payload_path).expect("flush the staged DMG before ready");
+    assert_eq!(
+        fs::read_dir(&inputs.workspace)
+            .expect("read the actual workspace")
+            .count(),
+        1,
+        "before the ready report the fresh workspace holds only the staging root"
+    );
 
     // The helper handoff carries only staging evidence: no installer ran, no
-    // PID exists yet, and no host or user data was written.
+    // PID exists yet, and this test writes only inside the fresh workspace.
     let report = serde_json::json!({
         "schema": "alloto-macos-signed-trial/v1",
         "status": "ready",
@@ -1241,21 +1618,37 @@ fn signed_real_dmg_trial_stages_a_verified_update_for_the_installer() {
         "staged_sha256": ready.sha256.to_hex(),
         "staged_size": ready.size,
         "workspace": inputs.workspace.display().to_string(),
+        "workspace_parent": inputs.scratch_parent.display().to_string(),
         "trial_root": staging_root.display().to_string(),
         "installed_version": inputs.installed.to_string(),
         "catalog_payload_sha256": accepted.payload_sha256.to_hex(),
         "source_sha256": sha256.to_hex(),
-        "source_sha256_pinned": inputs.source_sha256.is_some(),
+        "source_sha256_pinned": true,
+        "source_sha256_known": true,
+        "production_key_absent": true,
+        "user_data_written": false,
         "payload_reverified": true,
         "installer_executed": false,
-        "host_data_written": false
+        "host_data_written": false,
+        "trial_exit_required": 0
     });
     let report_path = inputs.workspace.join(REAL_DMG_REPORT_FILE);
-    write_trial_report(&report_path, &report);
+
+    // Release the install handle and the loopback world before the handoff is
+    // published, so the consuming helper only sees a ready receipt after every
+    // fallible staging step and the test's own cleanup have completed.
+    drop(update);
+    drop(install);
+    drop(trial);
+
+    // Print the machine line first, then publish the report as the final
+    // fallible action. A zero test-process exit is therefore the precondition
+    // for consuming the ready receipt.
     println!(
         "{REAL_DMG_JSON_PREFIX}{}",
         serde_json::to_string(&report).expect("serialize the ready report")
     );
+    write_trial_report(&report_path, &report);
 }
 
 #[test]
