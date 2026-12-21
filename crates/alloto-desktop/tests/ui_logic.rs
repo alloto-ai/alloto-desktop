@@ -995,7 +995,7 @@ fn screen_transitions_and_settings_language_work() {
     assert!(session.state.settings.sync_new_models);
     session.toggle_auto_update();
     assert!(session.state.settings.auto_update);
-    session.sync_models_now();
+    let _ = session.sync_models_now();
     assert!(session.state.settings.last_sync.is_some());
     session.check_for_updates();
     assert!(session.state.settings.notice.is_some());
@@ -1024,7 +1024,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
     // A manual sync is a real request to the core and records only what it
     // returns.
     assert_eq!(session.state.settings.last_sync, None);
-    session.sync_models_now();
+    let _ = session.sync_models_now();
     assert_eq!(sync_calls.get(), 1, "the click must reach the service");
     assert_eq!(
         session.state.settings.last_sync.as_deref(),
@@ -1033,7 +1033,7 @@ fn settings_sync_and_update_only_show_real_results_and_trigger_requests() {
 
     // A failed sync keeps the last successful time and never invents a new one.
     sync_mode.set(SyncMode::Fail);
-    session.sync_models_now();
+    let _ = session.sync_models_now();
     assert_eq!(sync_calls.get(), 2);
     assert_eq!(
         session.state.settings.last_sync.as_deref(),
@@ -1200,7 +1200,7 @@ fn offline_preview_service_reports_failure_not_success_or_up_to_date() {
 
     // The offline scenario has no service, so a sync is a real failure and no
     // synchronization time is invented.
-    session.sync_models_now();
+    let _ = session.sync_models_now();
     assert_eq!(stats.borrow().sync_calls, 1);
     assert!(session.state.settings.last_sync.is_none());
     assert!(
@@ -1237,16 +1237,26 @@ fn preview_switches_are_disabled_so_synthetic_values_never_look_saved() {
 }
 
 #[test]
-fn ordinary_settings_stay_off_disabled_and_never_claim_sync_or_update() {
+fn ordinary_settings_sync_needs_a_loaded_key_and_update_stays_disabled() {
     let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
-    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(session.capabilities(), Capabilities::ORDINARY);
     assert!(!session.sync_toggle_available());
     assert!(!session.auto_update_toggle_available());
     assert!(!session.sync_new_models_on());
     assert!(!session.auto_update_on());
 
     session.set_screen(Screen::Settings);
-    session.sync_models_now();
+    let settings = session.text_snapshot();
+    assert!(
+        settings
+            .iter()
+            .any(|line| line.as_str() == session.copy().settings_sync_note()),
+        "a wired manual sync describes itself instead of saying it is missing"
+    );
+
+    // Sync is wired, but the active-Key authority only exists after an explicit
+    // load or save. Without it the click starts no request and records no time.
+    assert!(session.sync_models_now().is_none());
     assert!(session.state.settings.last_sync.is_none());
     assert!(
         session
@@ -1254,7 +1264,7 @@ fn ordinary_settings_stay_off_disabled_and_never_claim_sync_or_update() {
             .settings
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("还没有接通模型同步"))
+            .is_some_and(|notice| notice.contains("载入或保存 Key"))
     );
 
     session.check_for_updates();
@@ -1537,7 +1547,7 @@ fn manual_copy_fails_closed_without_a_validated_endpoint() {
     let mut ordinary =
         ui::ordinary::ordinary_session_with_detection(native_inventory(&[]), Language::Chinese);
     ordinary.set_test_key_input("sk-emulator-key");
-    assert_eq!(ordinary.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(ordinary.capabilities(), Capabilities::ORDINARY);
     assert_eq!(
         ordinary.submit_key().expect_err("ordinary is unwired").code,
         ErrorCode::UnsupportedReplace
@@ -2077,7 +2087,7 @@ fn request_level_failure_adds_no_result_rows() {
 fn ordinary_session_never_claims_a_demo_or_a_write() {
     let mut session = ui::ordinary::ordinary_session_with_language(Language::Chinese);
     assert!(session.key_entry_enabled());
-    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(session.capabilities(), Capabilities::ORDINARY);
     let key = session.text_snapshot();
     assert!(!key.iter().any(|line| line == "演示数据"));
     assert!(
@@ -2122,7 +2132,13 @@ fn ordinary_session_never_claims_a_demo_or_a_write() {
     assert!(
         settings
             .iter()
-            .any(|line| line.contains("还没有接通模型同步"))
+            .any(|line| line.as_str() == session.copy().settings_sync_note()),
+        "ordinary sync is wired for an explicit active key"
+    );
+    let no_sync = session.copy().settings_sync_last(None);
+    assert!(
+        settings.iter().any(|line| line == &no_sync),
+        "no sync time exists before a verified response"
     );
     assert!(
         settings
@@ -2839,7 +2855,7 @@ fn ordinary_test_action_validates_private_unsaved_draft_without_store_or_key_cop
         "validation success is not save success"
     );
     assert!(session.has_key());
-    assert_eq!(session.capabilities(), Capabilities::UNWIRED);
+    assert_eq!(session.capabilities(), Capabilities::ORDINARY);
     let catalog = session.state.catalog.as_ref().expect("catalog");
     assert_eq!(
         catalog
@@ -3222,4 +3238,122 @@ fn injected_detection_without_literal_endpoint_is_disabled() {
     assert!(session.state.catalog.is_none());
     assert!(session.manual_config().is_err());
     assert_no_plaintext_key(&session);
+}
+
+#[test]
+fn ordinary_sync_uses_active_key_and_keeps_last_success_on_failure() {
+    let (port, count, handle) = loopback_sequence(vec![
+        json_reply(r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#),
+        LoopbackReply::Respond(response_bytes("401 Unauthorized", "")),
+    ]);
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-sync-key")));
+    let mut session = ordinary_loopback_session(port, api.clone());
+    assert!(apply_load(&mut session, &api));
+    session.set_screen(Screen::Settings);
+    assert!(session.state.settings.last_sync.is_none());
+
+    // One real GET against the active loaded key is the only thing that can
+    // produce a sync time.
+    let job = session
+        .sync_models_now()
+        .expect("sync starts for the active key");
+    assert!(session.key_entry_is_syncing());
+    assert!(
+        session.state.settings.last_sync.is_none(),
+        "a started request is not a completed sync"
+    );
+    assert!(session.apply_sync_outcome(job.execute()));
+    assert!(!session.key_entry_is_syncing());
+    let first = session
+        .state
+        .settings
+        .last_sync
+        .clone()
+        .expect("verified response records a time");
+    assert!(first.ends_with(" UTC"), "unexpected label: {first}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // A failed request keeps the previous real time and never invents one.
+    let job = session.sync_models_now().expect("second sync starts");
+    assert!(session.apply_sync_outcome(job.execute()));
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        session.state.settings.last_sync.as_deref(),
+        Some(first.as_str())
+    );
+    assert!(
+        session
+            .state
+            .settings
+            .notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("同步失败"))
+    );
+
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert!(
+            request.starts_with("GET /v1/models HTTP/1.1"),
+            "unexpected request: {request}"
+        );
+        assert!(
+            request
+                .to_ascii_lowercase()
+                .contains("authorization: bearer stored-sync-key"),
+            "the active key must authorize the sync: {request}"
+        );
+    }
+    assert!(
+        !session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("stored-sync-key"))
+    );
+}
+
+#[test]
+fn ordinary_sync_needs_an_active_key_and_discards_a_late_result_after_a_switch() {
+    // A private draft is not an authenticated identity. Sync starts no request
+    // and reads no store.
+    let (port, count, handle) = loopback_sequence(Vec::new());
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = ordinary_loopback_session(port, api.clone());
+    session
+        .paste_key_text(ORDINARY_TEST_KEY)
+        .expect("unsaved draft");
+    assert!(session.sync_models_now().is_none());
+    assert!(session.state.settings.last_sync.is_none());
+    assert!(
+        api.calls().is_empty(),
+        "sync must not read or write the credential store"
+    );
+    handle.join().expect("quiet loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // The same action with an active key is abandoned by a Key switch, so the
+    // late result cannot advance the new key's sync time.
+    let (port, request_rx, release, handle) = loopback_held(r#"{"data":[{"id":"late"}]}"#);
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-old-key")));
+    let mut session = ordinary_loopback_session(port, api.clone());
+    assert!(apply_load(&mut session, &api));
+    let job = session.sync_models_now().expect("sync starts");
+    let worker = std::thread::spawn(move || job.execute());
+    request_rx
+        .recv_timeout(StdDuration::from_secs(5))
+        .expect("sync request in flight");
+
+    session
+        .paste_key_text("replacement-key")
+        .expect("replacement draft");
+    assert!(apply_save(&mut session, &api, "replacement-key"));
+    assert!(
+        !session.key_entry_is_syncing(),
+        "a key switch abandons the old sync request"
+    );
+    release.send(()).expect("release late response");
+    let late = worker.join().expect("late sync worker");
+    handle.join().expect("held loopback server");
+    assert!(!session.apply_sync_outcome(late));
+    assert!(session.state.settings.last_sync.is_none());
 }
