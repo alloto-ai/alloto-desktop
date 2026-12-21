@@ -583,10 +583,12 @@ def stage_inputs(label: str, attempt: Path, built_exe: Path) -> tuple[Path, Path
     return config, out, exe
 
 
-def package(label: str) -> None:
+def package(label: str, *, test_endpoint: bool = False) -> None:
     mac = label == "macos"
     if sys.platform != ("darwin" if mac else "win32"):
         raise ValueError(f"{label} packaging requires its native OS; use dry run elsewhere")
+    if test_endpoint and not mac:
+        raise ValueError("--test-endpoint is macOS-only")
     if not mac and sys.version_info < (3, 12, 4):
         raise ValueError("Windows packaging requires Python 3.12.4+ for private directory ACLs")
     tool = packager_executable()
@@ -629,9 +631,11 @@ def package(label: str) -> None:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(build)
     env["CARGO_BUILD_BUILD_DIR"] = str(build)
+    features = ["--features", "alloto-desktop/test-endpoint"] if test_endpoint else []
     # Command-line choices take precedence over Cargo config in the repo, its parents, and CARGO_HOME.
     subprocess.run(
         [executable("cargo"), "build", "--locked", "--release", "-p", "alloto-desktop", "--bin", "alloto-desktop",
+         *features,
          "--target", target, "--target-dir", build, "--config", f"build.build-dir={json.dumps(str(build), ensure_ascii=False)}"],
         cwd=REPO_ROOT, env=env, check=True,
     )
@@ -682,6 +686,17 @@ def package(label: str) -> None:
         require_artifact(files, payload, "app bundle executable")
         if digest(payload) != binary_digest:
             raise ValueError("the app bundle executable differs from the verified build")
+        if test_endpoint:
+            # A test-endpoint build is not a release payload: keep the DMG
+            # distinguishable and produce no updater archive.
+            renamed = out / f"Alloto_{version}_{arch}-test-endpoint.dmg"
+            dmg.rename(renamed)
+            dmg = renamed
+            print(f"directory  {app}")
+            print("test-only  alloto-desktop/test-endpoint build; no updater archive or release artifact")
+            print(f"{digest(dmg)}  {dmg}")
+            print("ok    packaged an unsigned, unpublished test-endpoint app and DMG; no updater archive was produced")
+            return
         archive = out / updater_payload_name("macos", version, arch)
         with archive.open("xb") as stream:
             subprocess.run(["/usr/bin/tar", "-czf", "-", "Alloto.app"], cwd=out, stdout=stream,
@@ -728,9 +743,13 @@ def main() -> int:
     parser.add_argument("--github-summary", type=Path,
                         help="append the configured-versus-observed evidence to this file (requires --verify-payload)")
     parser.add_argument("--require-tool", action="store_true", help="probe only the standalone executable's version")
+    parser.add_argument("--test-endpoint", action="store_true",
+                        help="build the macOS package with the explicit alloto-desktop/test-endpoint feature; produces no updater archive or release artifact")
     args = parser.parse_args()
     if args.github_summary is not None and args.verify_payload is None:
         parser.error("--github-summary requires --verify-payload")
+    if args.test_endpoint and args.package != "macos":
+        parser.error("--test-endpoint requires --package macos")
     refuse_overrides()
     checked_path(STAGE_ROOT, directory=True, missing_ok=True)
     for label, path in CONFIGS.items():
@@ -739,7 +758,7 @@ def main() -> int:
     if args.require_tool:
         print(f"ok    cargo-packager {PACKAGER_VERSION}: {packager_executable()}")
     if args.package:
-        package(args.package)
+        package(args.package, test_endpoint=args.test_endpoint)
     elif args.verify_payload:
         verify_payload(args.verify_payload, args.github_summary)
     elif args.dry_run:

@@ -216,10 +216,10 @@ fn read_outcome(
     }
 }
 
-#[cfg(target_os = "windows")]
-struct SessionOnlyCredentials;
+#[cfg(any(target_os = "windows", test, feature = "test-endpoint"))]
+pub(super) struct SessionOnlyCredentials;
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test, feature = "test-endpoint"))]
 impl CredentialApi for SessionOnlyCredentials {
     fn availability(&self) -> CredentialAvailability {
         CredentialAvailability::SessionOnly
