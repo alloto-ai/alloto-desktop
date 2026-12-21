@@ -1,13 +1,102 @@
-# Config-write isolation (D1)
+# Config-write tests — hosted runner standard (Round 5)
 
-The D1 guard refuses to run a test command unless it can verify the macOS
-filesystem policy. Redirecting environment variables alone is not isolation.
-**Do not adopt this wrapper in a D1 lane yet.** On the tested macOS runtime,
-Seatbelt's policy query reports a nonexistent name as denied even when the
-policy permits creation. The guard detects that ambiguity and stops. Use a
-disposable guest for config-writing tests until there is a proven backend.
+The 25 ignored config-write cases run only in the `hosted-writes` job in
+`.github/workflows/ci.yml`, on a GitHub-hosted `macos-15` runner. A hosted
+runner is a disposable virtual machine; that is the isolation standard for
+these tests. Tart, throwaway accounts, cold or offline builds, pinned source
+archives, trusted pins, and post-cancellation cleanup are not required and are
+not used by this standard.
 
-## What the guard checks
+## Rules
+
+- Both markers must be true before a test may mutate anything:
+  `GITHUB_ACTIONS=true` and `RUNNER_ENVIRONMENT=github-hosted`.
+  `isolated_mutation_test_tempdir` asserts both, and every ignored case calls
+  it before its first mutation. A local run refuses by panicking.
+- The job redirects `HOME`, `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`,
+  `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`,
+  `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`,
+  `CLAUDE_DESKTOP_CONFIG_DIR`, `TMPDIR`, `TEMP` and `TMP` below
+  `RUNNER_TEMP`. Cargo's own cache and rustup home stay at their original
+  locations so the ordinary cached toolchain still resolves.
+- Before and after the suite (even after a build or test failure) the job
+  hashes the original runner `~/.claude`, `~/.codex` and
+  `~/Library/Application Support/Claude*`. Only the digest is printed; a
+  mismatch fails the job. Configuration contents are never printed.
+- Cargo is the ordinary online, cached invocation:
+  `cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never`.
+  There is no offline flag, cold build, pinned archive, trusted pin or
+  temporary account.
+- The job summary lists every case with executed/pass/fail/not-run, grouped
+  Execute 20, File operations 3, Recovery record 2. A build failure, a missing
+  case, an extra or duplicate case, or an `ignored` result fails the job
+  instead of passing.
+- The job reaches the required `ci` gate through `ci-gate` on same-repo pull
+  requests, MergeSpan queue candidate pushes, scheduled runs and manual `main`
+  dispatches. Queue branch-creation pushes are skipped like every other job
+  in the workflow. Other existing events keep their current skip policy.
+- Do not run the write suite locally, including under Tart, and do not export
+  the two markers to make it run. Production write gates stay closed in this
+  change.
+
+macOS 15 runs all 25 cases. Windows is intentionally absent: seven cases are
+`#[cfg(unix)]`, so a Windows job would only compile and run 18. The four new
+round trips preserve the existing 0644 and 0600 modes of a config inside a
+0755 directory; they are Unix-only (Linux/macOS), and macOS 15 remains the
+required hosted run. Add Windows later only as a complete matrix.
+
+## Obsolete and dormant paths (retained, not run)
+
+These belong to the withdrawn offline/Tart/trusted-pins line. They are kept in
+the tree but are not part of the current standard. Do not delete them here;
+their removal is the user's decision.
+
+Workflows:
+
+- `.github/workflows/d1-isolation.yml`
+- `.github/workflows/d1-toolchain-preflight.yml`
+- `.github/workflows/d1-dependency-trial.yml`
+- `.github/workflows/d1-registry-intake.yml`
+- `.github/workflows/d1-git-source-intake.yml`
+- `.github/workflows/d-claude-isolation.yml`
+- `.github/workflows/d-claude-disk-trial.yml`
+
+Scripts and fixtures:
+
+- `scripts/tests/d1_config_isolation.py` and
+  `scripts/tests/test_d1_config_isolation.py`
+- `scripts/tests/d1_hosted_isolation.py` and
+  `scripts/tests/test_d1_hosted_isolation.py`
+- `scripts/tests/d1_toolchain_preflight.py` and
+  `scripts/tests/test_d1_toolchain_preflight.py`
+- `scripts/tests/d1_dependency_inputs.py`,
+  `scripts/tests/d1_dependency_trial.py`,
+  `scripts/tests/d1_registry_intake.py`,
+  `scripts/tests/d1_git_source_intake.py`,
+  `scripts/tests/d1_workspace_source_intake.py`,
+  `scripts/tests/d1_workspace_successor_inputs.py`, their `test_d1_*`
+  modules, and the two `d1_*` manifests/`d1_trusted_pins.json`
+- `scripts/tests/d_claude_isolation.py`,
+  `scripts/tests/d_claude_fixture.py`,
+  `scripts/tests/d_claude_disk_trial.py`, their `test_d_claude_*` modules,
+  and the `d_claude_*` manifests/Markdown notes
+
+For the current change, local verification is nonwriting only:
+
+```sh
+actionlint .github/workflows/ci.yml
+cargo fmt --all -- --check
+```
+
+A compile-only check (for example `cargo test --locked -p alloto-core --lib
+--no-run`) is optional only when the local cache is already present and the
+run stays bounded. Never run the `--ignored` suite locally.
+
+---
+
+## Historical draft material (obsolete; kept for reference)
+
+### What the guard checks
 
 1. Looks up the effective OS account's home independently of `HOME` and
    protects both locations when they differ. It includes configured client
@@ -395,7 +484,7 @@ actionlint on a host:
 actionlint .github/workflows/d1-git-source-intake.yml
 ```
 
-## Verification
+### Historical verification (obsolete)
 
 Run only the hosted scaffold's synthetic tests on a real host:
 
