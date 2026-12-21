@@ -17,6 +17,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1257,6 +1258,110 @@ class SyntheticGitTests(unittest.TestCase):
                 with mock.patch.object(intake, constant, value):
                     with self.assertRaisesRegex(intake.PreflightError, "bound"):
                         self.verify(scratch, self.fixture, self.packages)
+
+
+class SealedStoreTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._base = tempfile.TemporaryDirectory()
+        cls.base = Path(cls._base.name)
+        for name in ("home", "tmp", "template"):
+            (cls.base / name).mkdir()
+        cls.fixture = build_fixture_repo(cls.base)
+        cls.packages = fixture_packages(cls.fixture)
+        cls.counter = 0
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._base.cleanup()
+
+    def new_scratch(self) -> Path:
+        type(self).counter += 1
+        return prepare_scratch(self.base, f"sealed-{self.counter}")
+
+    def verify(self, scratch: Path):
+        return intake.verify_fixed_git_source(
+            scratch,
+            url=self.fixture["url"],
+            rev=self.fixture["commit"],
+            packages=self.packages,
+            approved_urls=frozenset((self.fixture["url"],)),
+            approved_revs=frozenset((self.fixture["commit"],)),
+            allowed_protocol="file",
+            report=intake.new_report(),
+        )
+
+    def test_sealed_store_snapshot_is_immutable_and_valid_while_scratch_lives(self):
+        scratch = self.new_scratch()
+        result = self.verify(scratch)
+        self.assertTrue(intake._is_verified_git_result(result))
+        sealed = intake._require_live_store(result.store, scratch=scratch)
+        snapshot = sealed.snapshot
+        self.assertEqual(snapshot.origin, self.fixture["url"])
+        self.assertEqual(snapshot.revision, self.fixture["commit"])
+        self.assertEqual(sealed.tree, result["tree"])
+        self.assertEqual(
+            snapshot.store_bytes, sum(entry.size for entry in snapshot.entries)
+        )
+        self.assertGreater(snapshot.store_bytes, 0)
+        self.assertLessEqual(snapshot.store_bytes, intake.MAX_FETCHED_BYTES)
+        self.assertLessEqual(len(snapshot.entries), intake.MAX_REPOSITORY_FILES)
+        self.assertEqual(
+            snapshot.entries,
+            tuple(sorted(snapshot.entries, key=lambda entry: entry.path)),
+        )
+        self.assertRegex(snapshot.store_sha256, r"^[0-9a-f]{64}$")
+        with (
+            mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]),
+            mock.patch.object(intake, "GIT_SOURCE_REV", self.fixture["commit"]),
+        ):
+            summary = intake.require_verified_git_store(result, scratch=scratch)
+        self.assertEqual(summary["origin"], self.fixture["url"])
+        self.assertEqual(summary["revision"], self.fixture["commit"])
+        self.assertEqual(summary["tree"], result["tree"])
+        self.assertEqual(summary["store_sha256"], snapshot.store_sha256)
+
+    def test_verified_store_rejects_origin_and_revision_mismatch(self):
+        scratch = self.new_scratch()
+        result = self.verify(scratch)
+        # The mutable verdict mapping is not authoritative: rewriting it to
+        # the reviewed origin/rev cannot make the fixture store pass.
+        result["url"] = intake.GIT_SOURCE_URL
+        result["commit"] = intake.GIT_SOURCE_REV
+        with self.assertRaisesRegex(intake.PreflightError, "reviewed Git origin"):
+            intake.require_verified_git_store(result, scratch=scratch)
+        with mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]):
+            with self.assertRaisesRegex(intake.PreflightError, "reviewed Git revision"):
+                intake.require_verified_git_store(result, scratch=scratch)
+        # A caller-built mapping is not a same-job sealed verdict.
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            intake.require_verified_git_store(dict(result), scratch=scratch)
+
+    def test_unrelated_store_with_same_commit_is_rejected(self):
+        first = self.new_scratch()
+        second = self.new_scratch()
+        first_result = self.verify(first)
+        second_result = self.verify(second)
+        self.assertEqual(first_result["commit"], second_result["commit"])
+        with self.assertRaisesRegex(
+            intake.PreflightError, "original sealed scratch"
+        ):
+            intake._require_live_store(first_result.store, scratch=second)
+
+    def test_sealed_store_snapshot_mutation_is_rejected(self):
+        scratch = self.new_scratch()
+        result = self.verify(scratch)
+        intake._require_live_store(result.store, scratch=scratch)
+        (scratch / "repo.git" / "shallow").write_bytes(b"0" * 40 + b"\n")
+        with self.assertRaisesRegex(intake.PreflightError, "bytes changed"):
+            intake._require_live_store(result.store, scratch=scratch)
+
+    def test_sealed_store_is_rejected_after_scratch_removal(self):
+        scratch = self.new_scratch()
+        result = self.verify(scratch)
+        shutil.rmtree(scratch)
+        with self.assertRaisesRegex(intake.PreflightError, "no longer available"):
+            intake._require_live_store(result.store, scratch=scratch)
 
 
 @unittest.skipUnless(os.name == "posix", "requires a POSIX child shell")

@@ -37,6 +37,14 @@ For the exact reviewed public origin and commit the script:
   ``[workspace.package]`` version inheritance, and requires every one of the 18
   ledger identities to match exactly one workspace manifest in the pinned
   commit tree;
+* seals one internal same-job store result at that verified store boundary:
+  the exact origin/revision, the canonical private scratch and repository
+  identity, and an immutable, bounded path/size/SHA-256 snapshot of only the
+  admissible store entries.  ``require_verified_git_store`` re-checks that
+  snapshot against the still-live trusted scratch and rejects any other origin,
+  revision, path, identity or byte mutation; the seal is never added to the
+  JSON report, no path or source is accepted from a caller, and a mutable
+  report is never treated as authority;
 * removes the private scratch repository afterwards; nothing is retained for a
   build or cache.
 
@@ -49,6 +57,8 @@ project code, executes a shell, invokes Cargo or uses user configuration.
 
 from __future__ import annotations
 
+import copy
+import dataclasses
 import hashlib
 import json
 import os
@@ -110,6 +120,7 @@ GIT_BIN = Path("/usr/bin/git")
 TRUSTED_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 TEMP_PARENT = Path("/private/var/tmp")
 SCRATCH_PREFIX = "alloto-git-source-intake-"
+REPOSITORY_NAME = "repo.git"
 
 # Command timeouts, accepted-store and object bounds.  FETCH_TIMEOUT is a
 # per-command wall-clock deadline before bounded shutdown; the workflow's job
@@ -183,6 +194,68 @@ class PreflightError(RuntimeError):
 
 class ManifestRejected(PreflightError):
     """A candidate manifest is not the reviewed bounded subset."""
+
+
+# Separate private sentinels for the dict-shaped #60 verdict and the immutable
+# store snapshot.  Neither value is ever serialised into the JSON report, and
+# a caller-built mapping or dataclass cannot reuse either seal.
+_GIT_RESULT_SEAL = object()
+_STORE_SEAL = object()
+
+
+@dataclasses.dataclass(frozen=True)
+class _StoreEntry:
+    """One admissible regular store file and its verified bytes digest."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _VerifiedStoreSnapshot:
+    """Immutable same-job snapshot of the exact verified scratch store."""
+
+    origin: str
+    revision: str
+    scratch_path: str
+    scratch_identity: tuple
+    repository_identity: tuple
+    entries: tuple
+    store_bytes: int
+    store_sha256: str
+
+
+@dataclasses.dataclass(frozen=True)
+class _SealedGitStore:
+    """Sealed snapshot plus the verified commit tree it was read for."""
+
+    tree: str
+    snapshot: _VerifiedStoreSnapshot
+    _seal: object = dataclasses.field(repr=False, compare=False)
+
+
+class _GitSourceVerification(dict):
+    """A sealed same-job #60 verification verdict and its store snapshot."""
+
+    __slots__ = ("_seal", "store")
+
+
+def _is_verified_git_result(result: object) -> bool:
+    """True only for the value returned by ``verify_fixed_git_source``."""
+    return (
+        isinstance(result, _GitSourceVerification)
+        and getattr(result, "_seal", None) is _GIT_RESULT_SEAL
+    )
+
+
+def _sealed_git_result(
+    values: dict, *, store: _SealedGitStore
+) -> _GitSourceVerification:
+    result = _GitSourceVerification(copy.deepcopy(values))
+    result._seal = _GIT_RESULT_SEAL
+    result.store = store
+    return result
 
 
 def require(condition: bool, message: str) -> None:
@@ -440,6 +513,65 @@ def verify_private_dir(path: Path) -> dict:
     }
 
 
+def _identity_tuple(identity: dict) -> tuple:
+    return (
+        identity["mode"],
+        identity["uid"],
+        identity["gid"],
+        identity["dev"],
+        identity["ino"],
+    )
+
+
+def _repository_identity(repo: Path) -> tuple:
+    """Require the fixed repository directory and return its canonical identity."""
+    info = os.lstat(repo)
+    require(stat.S_ISDIR(info.st_mode), f"not a directory: {repo.name}")
+    require(not stat.S_ISLNK(info.st_mode), f"linked directory: {repo.name}")
+    require(info.st_uid == os.geteuid(), f"unexpected owner: {repo.name}")
+    return (
+        stat.S_IMODE(info.st_mode),
+        info.st_uid,
+        info.st_gid,
+        info.st_dev,
+        info.st_ino,
+    )
+
+
+def _hash_store_file(path: Path, *, expected_size: int) -> str:
+    """Hash one admissible regular store file, rejecting links and hard links."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(str(path), flags)
+    except OSError as exc:
+        raise PreflightError("store entry could not be opened") from exc
+    try:
+        info = os.fstat(descriptor)
+        require(stat.S_ISREG(info.st_mode), "store entry is not a regular file")
+        require(info.st_nlink == 1, "store entry is a hard link")
+        require(info.st_uid == os.geteuid(), "store entry has a foreign owner")
+        require(info.st_size == expected_size, "store entry changed size")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            try:
+                chunk = os.read(descriptor, READ_CHUNK_BYTES)
+            except InterruptedError:
+                continue
+            if not chunk:
+                break
+            total += len(chunk)
+            require(
+                total <= MAX_FETCHED_BYTES,
+                "store entry exceeded its byte bound",
+            )
+            digest.update(chunk)
+        require(total == expected_size, "store entry changed while reading")
+    finally:
+        os.close(descriptor)
+    return digest.hexdigest()
+
+
 def create_scratch_layout(scratch: Path) -> dict:
     """Create the private empty template/hooks/home/tmp scratch directories."""
     layout = {}
@@ -617,7 +749,7 @@ def git_isolation_config(scratch: Path) -> list[str]:
 
 def init_scratch_repository(scratch: Path, *, env: dict[str, str]) -> Path:
     """Initialise a bare SHA-1 scratch repository from the empty template."""
-    repo = scratch / "repo.git"
+    repo = scratch / REPOSITORY_NAME
     require(not repo.exists(), "scratch repository already exists")
     template = scratch / "template"
     require(
@@ -897,6 +1029,215 @@ def verify_repository_state(
         "packed_refs": False,
         "hooks_empty": True,
         "config_keys": sorted(config),
+    }
+
+
+def _capture_verified_store(
+    scratch: Path, repo: Path, *, origin: str, revision: str
+) -> _VerifiedStoreSnapshot:
+    """Snapshot only the admissible store entries at the verified #60 boundary.
+
+    ``inventory_repository`` already rejects unexpected names, links and special
+    files; ``_hash_store_file`` additionally rejects hard links, foreign owners
+    and non-regular files before any byte is trusted.  The returned dataclass is
+    frozen and holds only path/size/SHA-256 records plus one canonical digest.
+    """
+    require(
+        isinstance(origin, str) and origin != "",
+        "sealed store origin is missing",
+    )
+    require(
+        isinstance(revision, str) and _HEX40.fullmatch(revision) is not None,
+        "sealed store revision is not a full 40-character lowercase commit SHA",
+    )
+    scratch_path = str(scratch.absolute())
+    scratch_identity = _identity_tuple(verify_private_dir(scratch))
+    repository_identity = _repository_identity(repo)
+    files = inventory_repository(repo)
+    entries: list[_StoreEntry] = []
+    store_bytes = 0
+    for relative in sorted(files):
+        size = files[relative]
+        digest = _hash_store_file(repo / relative, expected_size=size)
+        store_bytes += size
+        entries.append(_StoreEntry(path=relative, size=size, sha256=digest))
+    require(
+        0 < store_bytes <= MAX_FETCHED_BYTES,
+        "verified store exceeded its byte bound",
+    )
+    body = json.dumps(
+        [[entry.path, entry.size, entry.sha256] for entry in entries],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _VerifiedStoreSnapshot(
+        origin=origin,
+        revision=revision,
+        scratch_path=scratch_path,
+        scratch_identity=scratch_identity,
+        repository_identity=repository_identity,
+        entries=tuple(entries),
+        store_bytes=store_bytes,
+        store_sha256=sha256_bytes(body),
+    )
+
+
+def _seal_git_store(
+    snapshot: _VerifiedStoreSnapshot, *, tree: str
+) -> _SealedGitStore:
+    require(
+        isinstance(snapshot, _VerifiedStoreSnapshot),
+        "Git store snapshot is not a verified snapshot",
+    )
+    require(
+        isinstance(tree, str) and _HEX40.fullmatch(tree) is not None,
+        "sealed store tree is not a full object ID",
+    )
+    return _SealedGitStore(tree=tree, snapshot=snapshot, _seal=_STORE_SEAL)
+
+
+def _require_sealed_store(store: object) -> _SealedGitStore:
+    require(
+        isinstance(store, _SealedGitStore) and store._seal is _STORE_SEAL,
+        "the Git store is not a same-job sealed store",
+    )
+    snapshot = store.snapshot
+    require(
+        isinstance(snapshot, _VerifiedStoreSnapshot),
+        "the sealed Git store snapshot is malformed",
+    )
+    require(
+        isinstance(store.tree, str) and _HEX40.fullmatch(store.tree) is not None,
+        "the sealed Git store tree is not a full object ID",
+    )
+    require(
+        isinstance(snapshot.origin, str) and snapshot.origin != "",
+        "the sealed Git store origin is malformed",
+    )
+    require(
+        isinstance(snapshot.revision, str)
+        and _HEX40.fullmatch(snapshot.revision) is not None,
+        "the sealed Git store revision is malformed",
+    )
+    require(
+        isinstance(snapshot.scratch_path, str) and snapshot.scratch_path != "",
+        "the sealed Git store scratch path is malformed",
+    )
+    require(
+        isinstance(snapshot.scratch_identity, tuple)
+        and len(snapshot.scratch_identity) == 5,
+        "the sealed Git store scratch identity is malformed",
+    )
+    require(
+        isinstance(snapshot.repository_identity, tuple)
+        and len(snapshot.repository_identity) == 5,
+        "the sealed Git store repository identity is malformed",
+    )
+    require(
+        isinstance(snapshot.entries, tuple)
+        and 0 < len(snapshot.entries) <= MAX_REPOSITORY_FILES,
+        "the sealed Git store inventory is missing or unbounded",
+    )
+    total = 0
+    for entry in snapshot.entries:
+        require(
+            isinstance(entry, _StoreEntry),
+            "the sealed Git store inventory is malformed",
+        )
+        require(
+            _PACK_FILE.fullmatch(entry.path) is not None
+            or entry.path in _ALLOWED_REPOSITORY_FILES
+            or _LOOSE_OBJECT.fullmatch(entry.path) is not None,
+            "the sealed Git store inventory has an inadmissible path",
+        )
+        require(
+            isinstance(entry.size, int) and 0 <= entry.size <= MAX_FETCHED_BYTES,
+            "the sealed Git store entry size is malformed",
+        )
+        require(
+            isinstance(entry.sha256, str)
+            and re.fullmatch(r"[0-9a-f]{64}", entry.sha256) is not None,
+            "the sealed Git store entry digest is malformed",
+        )
+        total += entry.size
+    require(
+        total == snapshot.store_bytes and 0 < total <= MAX_FETCHED_BYTES,
+        "the sealed Git store byte total is malformed",
+    )
+    require(
+        isinstance(snapshot.store_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", snapshot.store_sha256) is not None,
+        "the sealed Git store digest is malformed",
+    )
+    return store
+
+
+def _require_live_store(
+    store: object, *, scratch: Path
+) -> _SealedGitStore:
+    """Require the original scratch store is still alive and byte-identical."""
+    sealed = _require_sealed_store(store)
+    snapshot = sealed.snapshot
+    require(isinstance(scratch, Path), "the verified scratch path is missing")
+    require(
+        str(scratch.absolute()) == snapshot.scratch_path,
+        "the path is not the original sealed scratch",
+    )
+    try:
+        live = _capture_verified_store(
+            scratch,
+            scratch / REPOSITORY_NAME,
+            origin=snapshot.origin,
+            revision=snapshot.revision,
+        )
+    except OSError as exc:
+        raise PreflightError(
+            "the sealed scratch store is no longer available"
+        ) from exc
+    require(
+        live == snapshot,
+        "the sealed scratch store bytes changed after verification",
+    )
+    return sealed
+
+
+def require_verified_git_store(
+    result: object, *, scratch: Path
+) -> dict:
+    """Accept only the fixed #60 verdict while its trusted scratch is alive.
+
+    The returned mapping is derived from the sealed snapshot, never from the
+    mutable report or the caller-supplied result dictionary.  Any origin,
+    revision, scratch path, identity or byte mutation fails closed.
+    """
+    require(
+        _is_verified_git_result(result),
+        "the result is not a same-job #60 verification verdict",
+    )
+    sealed = _require_live_store(getattr(result, "store", None), scratch=scratch)
+    snapshot = sealed.snapshot
+    require(
+        snapshot.origin == GIT_SOURCE_URL,
+        "the sealed store is not the reviewed Git origin",
+    )
+    require(
+        snapshot.revision == GIT_SOURCE_REV,
+        "the sealed store is not the reviewed Git revision",
+    )
+    require(
+        result.get("url") == snapshot.origin
+        and result.get("commit") == snapshot.revision
+        and result.get("tree") == sealed.tree,
+        "the verification verdict does not match its sealed store",
+    )
+    return {
+        "origin": snapshot.origin,
+        "revision": snapshot.revision,
+        "tree": sealed.tree,
+        "store_bytes": snapshot.store_bytes,
+        "store_sha256": snapshot.store_sha256,
+        "store_entries": len(snapshot.entries),
+        "scratch_identity": snapshot.scratch_identity,
+        "repository_identity": snapshot.repository_identity,
     }
 
 
@@ -1541,6 +1882,7 @@ def verify_fixed_git_source(
         env=env,
     )
     state = verify_repository_state(repo, scratch=scratch, rev=rev, env=env)
+    store_snapshot = _capture_verified_store(scratch, repo, origin=url, revision=rev)
     report["stage"] = "tree"
     identity = verify_commit_and_tree(repo, rev=rev, scratch=scratch, env=env)
     report["stage"] = "manifest"
@@ -1582,7 +1924,8 @@ def verify_fixed_git_source(
             "current": None,
         }
     )
-    return report["git"]
+    store = _seal_git_store(store_snapshot, tree=identity["tree"])
+    return _sealed_git_result(report["git"], store=store)
 
 
 def validate_launch(
