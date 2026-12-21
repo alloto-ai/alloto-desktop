@@ -241,11 +241,16 @@ manifest carries the preferences plan.
   approved native preferences file and its `Alloto/desktop` directory are also
   expected, and are recorded separately. The harness also hides the disposable
   guest Dock through `com.apple.dock` and restarts Dock for geometry only; that
-  is not product state. Other guest subsystem writes existed
-  during the run (for example AddressBook and CloudKit WALs, `keychain-2.db-wal`,
-  SharedFileList, and assorted `com.apple.*` preferences); none is attributed to
-  the product. The host and the user's own data are never touched; the guest
-  system writes above are confined to the disposable guest account.
+  is not product state. The guest's `login.keychain-db` metadata can also change
+  while the image is idle: a 420-second no-product control changed the same size
+  and timestamp, so the trial records that churn instead of attributing a
+  keychain write to the product; both sandbox profiles deny Keychain file reads
+  and the `securityd`/`trustd` Mach services. Other guest subsystem writes
+  existed during the run (for example AddressBook and CloudKit WALs,
+  `keychain-2.db-wal`, SharedFileList, and assorted `com.apple.*` preferences);
+  none is attributed to the product. The host and the user's own data are never
+  touched; the guest system writes above are confined to the disposable guest
+  account.
 
 ## Evidence
 
