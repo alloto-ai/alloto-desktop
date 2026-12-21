@@ -2001,17 +2001,18 @@ fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer(
     );
     let recorded_state = fs::read(store.path()).expect("read the recorded catalog state");
 
-    // Step 4: a synthetic failed startup must not lower or clear the accepted
-    // catalog generation, and the exact catalog record must survive the
+    // Step 4: an explicit synthetic pending-state rollback must not lower or
+    // clear the accepted catalog generation, and the exact catalog record must
+    // survive it. This does not claim a native app startup, failure, or
     // restoration. The same verified archive can then be staged again.
     install
         .rollback_failed_startup()
-        .expect("a failed startup may be rolled back");
+        .expect("a synthetic pending state may be rolled back");
     assert_eq!(install.state().pending, None);
     assert_eq!(
         fs::read(store.path()).expect("read the recorded catalog state"),
         recorded_state,
-        "restoration must not rewrite the accepted catalog record"
+        "the synthetic rollback must not rewrite the accepted catalog record"
     );
     assert_eq!(
         store
@@ -2071,7 +2072,7 @@ fn signed_real_archive_trial_stages_the_trusted_newer_archive_for_the_installer(
         "production_key_absent": true,
         "user_data_written": false,
         "payload_reverified": true,
-        "catalog_acceptance_unchanged_after_restore": true,
+        "catalog_acceptance_unchanged_after_synthetic_pending_rollback": true,
         "installer_executed": false,
         "host_data_written": false,
         "trial_exit_required": 0

@@ -22,11 +22,13 @@ This is the I-side macOS trial seam for the update contract agreed with U:
 
 Exactly one staged artifact is used: the DMG named by ``--staged-dmg`` or the
 supported update payload named by ``--staged-archive``. It must be a regular
-file inside ``--workspace`` whose size and SHA-256 match ``--staged-size`` and
-``--staged-sha256``; there is no fallback to a source tree, build output, or any
-other package. A ``.app.tar.gz`` payload is re-verified with the archive
-validator's no-follow snapshot and bounds, extracted into a private same-volume
-candidate, and then published through the same atomic swap as the DMG lane. The
+file inside ``--workspace``; there is no fallback to a source tree, build
+output, or any other package. The DMG lane hashes its source during preflight
+and allows up to the 4 GiB DMG ceiling. An ``.app.tar.gz`` preflight instead
+reads no payload bytes and refuses anything above the archive validator's
+128 MiB ceiling; its size and SHA-256 are proven only on the validator's bounded
+``O_NOFOLLOW`` snapshot, then it is extracted into a private same-volume
+candidate and published through the same atomic swap as the DMG lane. The
 workspace is owned by the current user and every write is confined to it.
 
 The controller runs one workspace per independent scenario:
@@ -306,8 +308,16 @@ def require_archive_name(path: Path) -> None:
 
 
 def validate_staged(workspace: Path, value: str, expected_sha256: str,
-                    expected_size: int, *, label: str = "--staged-dmg") -> Path:
-    """Require the one staged artifact to be a verified regular file in-workspace."""
+                    expected_size: int, *, label: str = "--staged-dmg",
+                    maximum_bytes: int = MAX_STAGED_BYTES,
+                    verify_digest: bool = True) -> Path:
+    """Require the one staged artifact to be a verified regular file in-workspace.
+
+    The archive lane passes ``maximum_bytes=ARCHIVE.MAX_ARCHIVE_BYTES`` and
+    ``verify_digest=False``: preflight reads no payload bytes, and the archive
+    validator proves the digest on its own bounded ``O_NOFOLLOW`` snapshot
+    before extraction. The DMG lane keeps its existing preflight hash.
+    """
     workspace = Path(workspace).resolve()
     raw = Path(value)
     if not raw.is_absolute():
@@ -324,11 +334,12 @@ def validate_staged(workspace: Path, value: str, expected_sha256: str,
         fail(f"{label} is not a regular file: {staged}")
     if info.st_size != expected_size:
         fail(f"{label} size {info.st_size} != --staged-size {expected_size}")
-    if info.st_size <= 0 or info.st_size > MAX_STAGED_BYTES:
+    if info.st_size <= 0 or info.st_size > maximum_bytes:
         fail(f"{label} size is out of bounds: {info.st_size}")
-    digest = HELPERS.sha256_file(staged)
-    if digest != expected_sha256:
-        fail(f"{label} sha256 {digest} != --staged-sha256 {expected_sha256}")
+    if verify_digest:
+        digest = HELPERS.sha256_file(staged)
+        if digest != expected_sha256:
+            fail(f"{label} sha256 {digest} != --staged-sha256 {expected_sha256}")
     return staged
 
 
@@ -423,17 +434,21 @@ class MacSignedTrial(HELPERS.Trial):
         self.expected_version = args.expected_version
         self.workspace = validate_workspace(args.workspace)
         self.artifact_kind, staged_value = select_staged_input(args)
-        label = "--staged-archive" if self.artifact_kind == "archive" else "--staged-dmg"
-        self.staged = validate_staged(
-            self.workspace, staged_value, args.staged_sha256, args.staged_size,
-            label=label,
-        )
         if self.artifact_kind == "archive":
-            require_archive_name(self.staged)
+            require_archive_name(Path(staged_value))
+            self.staged = validate_staged(
+                self.workspace, staged_value, args.staged_sha256, args.staged_size,
+                label="--staged-archive",
+                maximum_bytes=ARCHIVE.MAX_ARCHIVE_BYTES,
+                verify_digest=False,
+            )
             self.expected_executable_sha256 = getattr(
                 args, "expected_executable_sha256", None
             )
         else:
+            self.staged = validate_staged(
+                self.workspace, staged_value, args.staged_sha256, args.staged_size,
+            )
             self.expected_executable_sha256 = None
         self.root = self.workspace / "scratch"
         self.install_app = self.root / "Applications" / "Alloto.app"

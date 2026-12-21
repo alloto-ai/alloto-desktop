@@ -543,6 +543,41 @@ class StagedArtifactTests(unittest.TestCase):
         with self.assertRaises(MODULE.DriverError):
             MODULE.validate_staged(workspace, str(missing), "a" * 64, 1)
 
+    def test_archive_preflight_reads_no_payload_bytes(self):
+        workspace = make_workspace(self)
+        archive = build_app_archive(workspace, "0.1.1")
+        argv = archive_arguments(workspace, archive, phase="apply", version="0.1.1")
+        with mock.patch.object(
+            MODULE.HELPERS, "sha256_file",
+            side_effect=AssertionError("archive preflight must not hash"),
+        ):
+            trial = ArchiveCandidateTrial(MODULE.parse_args(argv))
+        self.assertEqual(trial.artifact_kind, "archive")
+        self.assertEqual(trial.staged, archive.resolve())
+
+    def test_archive_preflight_uses_the_archive_bound_not_the_dmg_bound(self):
+        workspace = make_workspace(self)
+        archive = workspace / "Alloto_0.1.1_aarch64.app.tar.gz"
+        with archive.open("wb") as stream:
+            stream.truncate(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES + 1)
+        os.chmod(archive, 0o600)
+        argv = [
+            "--phase", "apply",
+            "--staged-archive", str(archive),
+            "--staged-sha256", "0" * 64,
+            "--staged-size", str(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES + 1),
+            "--workspace", str(workspace),
+            "--expected-version", "0.1.1",
+        ]
+        self.assertGreater(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES, 0)
+        self.assertLess(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES, MODULE.MAX_STAGED_BYTES)
+        with mock.patch.object(
+            MODULE.HELPERS, "sha256_file",
+            side_effect=AssertionError("archive preflight must not hash"),
+        ):
+            with self.assertRaisesRegex(MODULE.DriverError, "out of bounds"):
+                ArchiveCandidateTrial(MODULE.parse_args(argv))
+
 
 class WorkspaceTests(unittest.TestCase):
     def test_private_owned_directory_is_accepted(self):
