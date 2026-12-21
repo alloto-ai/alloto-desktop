@@ -15,16 +15,25 @@
 //! same transport and the active key, one request at a time, and never reads
 //! the store by itself. That module touches the platform store only after a
 //! user reads or saves the key.
+//!
+//! The setup handoff is prepared but still closed: a direct
+//! `configure`, `configure_validated`, or `undo` call returns the known
+//! unavailable report before parsing a key, reading inventory, validating a
+//! native target, or calling a route. The production route is the public
+//! `alloto_core::setup::{configure, undo}`, whose own compile-time gate and the
+//! window's capability flags stay disabled, so no configuration or credential
+//! is touched and no request is started.
 
 use std::sync::Arc;
 
 use alloto_core::install::{self, Detection, Platform, SCOPE_NATIVE};
 use alloto_core::models as model_api;
+use alloto_core::setup as setup_api;
 
 use super::contract::{
     ApiKey, Capabilities, Catalog, ClientStatus, CoreApi, ErrorCode, InstallDetection, Issue,
-    KeyValidation, KeyValidator, Model, NetworkState, Report, Scope, Selection, Target,
-    ValidatedEndpoint, configure_method,
+    KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus, Report, Scope, Selection,
+    Target, TargetOutcome, ValidatedEndpoint, configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -121,12 +130,238 @@ fn map_models_issue(issue: model_api::Issue) -> Issue {
     Issue::new(code)
 }
 
+/// The two setup-core routes an ordinary configure or undo would call.
+///
+/// The production implementation is [`PublicSetupRoutes`], which calls the
+/// public, compile-time-gated `alloto_core::setup::{configure, undo}` entry
+/// points. Tests inject a recording implementation so the routing — the
+/// validated key/catalog handoff, the native target set, and `Selection::All` —
+/// can be proven without reading or writing a client file, touching a
+/// credential, or making a request.
+trait SetupRoutes: Send + Sync {
+    fn configure(
+        &self,
+        key: &setup_api::ApiKey,
+        catalog: &setup_api::Catalog,
+        targets: &[setup_api::Target],
+    ) -> setup_api::Report;
+
+    fn undo(&self, selection: setup_api::Selection) -> setup_api::Report;
+}
+
+/// The only production route. While either setup-core write gate stays closed,
+/// both entry points return the disabled report before resolving a home
+/// directory, so this route reads and writes no configuration, touches no
+/// credential, and starts no request.
+struct PublicSetupRoutes;
+
+impl SetupRoutes for PublicSetupRoutes {
+    fn configure(
+        &self,
+        key: &setup_api::ApiKey,
+        catalog: &setup_api::Catalog,
+        targets: &[setup_api::Target],
+    ) -> setup_api::Report {
+        setup_api::configure(key, catalog, targets)
+    }
+
+    fn undo(&self, selection: setup_api::Selection) -> setup_api::Report {
+        setup_api::undo(selection)
+    }
+}
+
+/// Map the setup core's stable codes onto the UI contract.
+fn map_setup_code(code: setup_api::ErrorCode) -> ErrorCode {
+    match code {
+        setup_api::ErrorCode::InvalidKey => ErrorCode::InvalidKey,
+        setup_api::ErrorCode::Network => ErrorCode::Network,
+        setup_api::ErrorCode::NoModels => ErrorCode::NoModels,
+        setup_api::ErrorCode::InvalidConfig => ErrorCode::InvalidConfig,
+        setup_api::ErrorCode::FileBusy => ErrorCode::FileBusy,
+        setup_api::ErrorCode::PermissionDenied => ErrorCode::PermissionDenied,
+        setup_api::ErrorCode::Conflict => ErrorCode::Conflict,
+        setup_api::ErrorCode::UnsafePath => ErrorCode::UnsafePath,
+        setup_api::ErrorCode::UnsupportedReplace => ErrorCode::UnsupportedReplace,
+        setup_api::ErrorCode::RecoveryRequired => ErrorCode::RecoveryRequired,
+    }
+}
+
+/// Carry the stable code and, when a known error names one, the file and line
+/// the window needs for a concrete next step. The setup message is fixed and
+/// redacted, but known UI errors are rendered from the code, so the message is
+/// not copied into the issue.
+fn map_setup_issue(issue: setup_api::Issue) -> Issue {
+    let line = issue.line.and_then(|line| u32::try_from(line).ok());
+    let mut mapped = Issue::new(map_setup_code(issue.code));
+    match issue.path {
+        Some(path) => mapped = mapped.with_file(path, line),
+        None => mapped.line = line,
+    }
+    mapped
+}
+
+/// The UI scope a setup report row names. An unparseable scope is dropped
+/// rather than coerced to native, so a WSL row can never look native.
+fn contract_scope(scope: &str) -> Option<Scope> {
+    if scope == "native" {
+        return Some(Scope::Native);
+    }
+    scope
+        .strip_prefix("wsl:")
+        .filter(|distro| !distro.is_empty())
+        .map(Scope::wsl)
+}
+
+/// One setup report row as a UI outcome. Backups and notes are never invented:
+/// this batch's setup report carries neither.
+fn outcome_from_row(row: setup_api::Row, undo: bool) -> Option<TargetOutcome> {
+    let client = super::contract::ClientId::from_stable_id(&row.client_id)?;
+    let scope = contract_scope(&row.scope)?;
+    let target = Target { client, scope };
+    let status = match row.state {
+        setup_api::RowState::Configured => match row.next_action {
+            Some(setup_api::NextAction::Restart) => OutcomeStatus::NeedsRestart,
+            Some(setup_api::NextAction::ConfirmInClient) => OutcomeStatus::AwaitingConfirmation,
+            Some(setup_api::NextAction::ManualSteps) => OutcomeStatus::ManualSteps,
+            None => OutcomeStatus::Configured,
+        },
+        setup_api::RowState::NeedsRestart => OutcomeStatus::NeedsRestart,
+        setup_api::RowState::ConfirmInClient => OutcomeStatus::AwaitingConfirmation,
+        setup_api::RowState::ManualSteps => OutcomeStatus::ManualSteps,
+        // Undo can report `NotConfigured` after a change or when there was no
+        // record. Keep the prior row unless there is a scoped error to show.
+        setup_api::RowState::NotConfigured if undo => {
+            row.error.as_ref()?;
+            OutcomeStatus::Failed
+        }
+        setup_api::RowState::NotConfigured | setup_api::RowState::NotInstalled => {
+            OutcomeStatus::Skipped
+        }
+        setup_api::RowState::Conflict
+        | setup_api::RowState::RecoveryRequired
+        | setup_api::RowState::Error => OutcomeStatus::Failed,
+    };
+    // A failed row always names a stable code, even when the core left `error`
+    // empty, so the UI can never turn a bare failure into a silent success.
+    let issue = match (status, row.error) {
+        (OutcomeStatus::Failed, None) => Some(Issue::new(match row.state {
+            setup_api::RowState::Conflict => ErrorCode::Conflict,
+            setup_api::RowState::RecoveryRequired => ErrorCode::RecoveryRequired,
+            _ => ErrorCode::Unknown,
+        })),
+        (_, error) => error.map(map_setup_issue),
+    };
+    Some(TargetOutcome {
+        target,
+        status,
+        issue,
+        backup: None,
+        note: None,
+        can_undo: row.can_undo,
+    })
+}
+
+/// Fold a setup report onto the read-only status report. The report-level
+/// error is surfaced once, exactly as the contract requires; the rows become
+/// one outcome per client + scope.
+fn map_setup_report(base: Report, report: setup_api::Report) -> Report {
+    let undo = report.command == "undo";
+    // Schema v1 has no distinct gate code. Recognize only the core's explicit
+    // rowless write-gate report, not other pathless or scoped permission errors.
+    let gate_closed = (undo || report.command == "configure")
+        && report.results.is_empty()
+        && report.error.as_ref().is_some_and(|issue| {
+            issue.code == setup_api::ErrorCode::PermissionDenied
+                && issue.message
+                    == "Setup writes are disabled in this build; no configuration was read or changed."
+                && issue.path.is_none()
+                && issue.line.is_none()
+        });
+    Report {
+        outcomes: report
+            .results
+            .into_iter()
+            .filter_map(|row| outcome_from_row(row, undo))
+            .collect(),
+        issue: if gate_closed {
+            Some(not_wired())
+        } else {
+            report.error.map(map_setup_issue)
+        },
+        ..base
+    }
+}
+
+/// Map one UI target onto a setup target, applying the shared pure support
+/// policy. Native Claude Code and Codex pass; a WSL or unimplemented client is
+/// rejected before any setup route can be reached. No file, environment
+/// variable, standard input, or network is read.
+fn setup_target(target: &Target) -> Result<setup_api::Target, Issue> {
+    let client = setup_api::ClientId::parse(target.client.as_str()).map_err(map_setup_issue)?;
+    let scope = match &target.scope {
+        Scope::Native => setup_api::Scope::Native,
+        Scope::Wsl { distro } => setup_api::Scope::wsl(distro.clone()).map_err(map_setup_issue)?,
+    };
+    let target = setup_api::Target::new(client, scope);
+    setup_api::supported(&target).map_err(map_setup_issue)?;
+    Ok(target)
+}
+
+fn failed_outcome(target: Target, issue: Issue) -> TargetOutcome {
+    TargetOutcome {
+        target,
+        status: OutcomeStatus::Failed,
+        issue: Some(issue),
+        backup: None,
+        note: None,
+        can_undo: false,
+    }
+}
+
+/// Validate a whole target list before the write route is reached. One
+/// rejected target rejects the request, so the valid rows are never written
+/// while another is reported failed. The rejected UI targets come back as
+/// structured failed outcomes for the results screen.
+fn setup_targets(targets: &[Target]) -> Result<Vec<setup_api::Target>, Vec<TargetOutcome>> {
+    let mut accepted = Vec::with_capacity(targets.len());
+    let mut rejected = Vec::new();
+    for target in targets {
+        match setup_target(target) {
+            Ok(target) => accepted.push(target),
+            Err(issue) => rejected.push(failed_outcome(target.clone(), issue)),
+        }
+    }
+    if rejected.is_empty() {
+        Ok(accepted)
+    } else {
+        Err(rejected)
+    }
+}
+
+/// `all_recorded_changes` is the setup core's `undo --all`: every recorded
+/// change, not only the rows this window happens to render. It must reach the
+/// core as [`setup_api::Selection::All`], never as a target list rebuilt from
+/// visible rows.
+fn setup_selection(selection: &Selection) -> Result<setup_api::Selection, Vec<TargetOutcome>> {
+    if selection.all_recorded_changes {
+        return Ok(setup_api::Selection::All);
+    }
+    setup_targets(&selection.targets).map(setup_api::Selection::Targets)
+}
+
 /// A core whose credential and setup work is not wired yet.
 pub struct OrdinaryCore {
     /// A supplied read-only detection result, used by tests so they never probe
     /// this host. `None` means the real inventory is read on each status call.
     detection: Option<Detection>,
     validator: Arc<dyn KeyValidator>,
+    /// The gated setup routes. Production always uses [`PublicSetupRoutes`];
+    /// only tests substitute a recording implementation.
+    routes: Arc<dyn SetupRoutes>,
+    /// Whether the setup routes may be reached. Always false in production;
+    /// only the test-only recording constructor opens it so routing content can
+    /// be exercised without enabling any shipped write path.
+    setup_writes_enabled: bool,
 }
 
 impl OrdinaryCore {
@@ -134,6 +369,8 @@ impl OrdinaryCore {
         Self {
             detection: None,
             validator: Arc::new(ModelValidator::production()),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: false,
         }
     }
 
@@ -145,6 +382,8 @@ impl OrdinaryCore {
         Self {
             detection: Some(detection),
             validator: Arc::new(ModelValidator::disabled()),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: false,
         }
     }
 
@@ -157,7 +396,17 @@ impl OrdinaryCore {
         Ok(Self {
             detection: Some(detection),
             validator: Arc::new(ModelValidator::loopback(endpoint)),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: false,
         })
+    }
+
+    /// The report every direct setup request returns while the write gate is
+    /// closed. It is the known "automatic replacement is unavailable" state,
+    /// built without reading the install inventory, parsing the key, validating
+    /// a native target, or calling a route.
+    fn disabled_setup_report(&self) -> Option<Report> {
+        (!self.setup_writes_enabled).then(setup_unavailable_report)
     }
 }
 
@@ -263,6 +512,13 @@ fn not_wired() -> Issue {
     Issue::new(super::contract::ErrorCode::UnsupportedReplace)
 }
 
+fn setup_unavailable_report() -> Report {
+    Report {
+        issue: Some(not_wired()),
+        ..Report::default()
+    }
+}
+
 impl CoreApi for OrdinaryCore {
     fn status(&self) -> Report {
         self.detection
@@ -276,18 +532,93 @@ impl CoreApi for OrdinaryCore {
     }
 
     fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
-        // No rows: nothing was written. The report says so once at the top.
-        Report {
-            issue: Some(not_wired()),
-            ..self.status()
-        }
+        // The presentation catalog is not bound to a key, so it is never
+        // routed to a write. The only accepted handoff is
+        // `configure_validated`, below.
+        setup_unavailable_report()
     }
 
-    fn undo(&mut self, _selection: Selection) -> Report {
-        Report {
-            issue: Some(not_wired()),
-            ..self.status()
+    /// The ordinary launch's validated setup handoff. The key and catalog are
+    /// the exact pair an accepted explicit Test left for configuration; the
+    /// targets are validated against the shared pure support policy before the
+    /// route is reached. The route itself is the public, gated setup entry
+    /// point, so this returns the disabled report while the write gates are
+    /// closed and performs no I/O.
+    fn configure_validated(
+        &mut self,
+        key: &ApiKey,
+        catalog: &alloto_core::models::Catalog,
+        targets: &[Target],
+    ) -> Option<Report> {
+        // The disabled answer is known before the key is parsed, the inventory
+        // is read, a native target is validated, or a route is called.
+        if let Some(report) = self.disabled_setup_report() {
+            return Some(report);
         }
+        let base = self.status();
+        let targets = match setup_targets(targets) {
+            Ok(targets) => targets,
+            Err(failures) => {
+                return Some(Report {
+                    outcomes: failures,
+                    ..base
+                });
+            }
+        };
+        let key = match setup_api::ApiKey::parse(key.expose()) {
+            Ok(key) => key,
+            Err(issue) => {
+                // `setup::ApiKey` re-exports the model client's key type, so
+                // its parse error uses the model issue mapping.
+                return Some(Report {
+                    issue: Some(map_models_issue(issue)),
+                    ..base
+                });
+            }
+        };
+        // Re-prove the catalog binding the UI handoff already checked: a
+        // catalog fetched with another key is never written.
+        if !catalog.belongs_to(&key) {
+            return Some(Report {
+                issue: Some(Issue::new(ErrorCode::InvalidKey)),
+                ..base
+            });
+        }
+        Some(map_setup_report(
+            base,
+            self.routes.configure(&key, catalog, &targets),
+        ))
+    }
+
+    /// Route an undo selection to the setup core. An `all_recorded_changes`
+    /// selection reaches the core as `Selection::All`, so it covers every
+    /// recorded change rather than the rows this window renders. A target
+    /// selection is validated first and rejected as structured failures
+    /// without calling the route.
+    fn undo(&mut self, selection: Selection) -> Report {
+        if let Some(report) = self.disabled_setup_report() {
+            return report;
+        }
+        let base = self.status();
+        // A single explicit target is the results-screen undo button. The
+        // session keeps the previous result row and reads only the report-level
+        // issue for its notice, so lift that target's existing scoped issue
+        // once. `undo --all` replaces the rows and keeps the issues in them.
+        let single = !selection.all_recorded_changes && selection.targets.len() == 1;
+        let mut report = match setup_selection(&selection) {
+            Ok(selection) => map_setup_report(base, self.routes.undo(selection)),
+            Err(failures) => Report {
+                outcomes: failures,
+                ..base
+            },
+        };
+        if single && report.issue.is_none() {
+            report.issue = report
+                .outcomes
+                .iter()
+                .find_map(|outcome| outcome.issue.clone());
+        }
+        report
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -553,6 +884,462 @@ mod tests {
                 .notice
                 .as_deref()
                 .is_some_and(|notice| notice.contains("载入或保存 Key"))
+        );
+    }
+
+    // --- Ordinary setup routing -------------------------------------------
+
+    use crate::ui::contract::ClientId;
+    use alloto_core::setup;
+    use std::sync::Mutex;
+
+    /// Records the exact route arguments and returns a caller-supplied setup
+    /// report. It performs no I/O, so a routing test never touches a client
+    /// file, credential, or network.
+    struct RecordingRoutes {
+        calls: Mutex<Vec<String>>,
+        configure_report: setup::Report,
+        undo_report: setup::Report,
+    }
+
+    impl RecordingRoutes {
+        fn new(configure_report: setup::Report, undo_report: setup::Report) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                configure_report,
+                undo_report,
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("route log").clone()
+        }
+    }
+
+    impl SetupRoutes for RecordingRoutes {
+        fn configure(
+            &self,
+            _key: &setup::ApiKey,
+            _catalog: &setup::Catalog,
+            targets: &[setup::Target],
+        ) -> setup::Report {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push(format!("configure:{}", targets.len()));
+            self.configure_report.clone()
+        }
+
+        fn undo(&self, selection: setup::Selection) -> setup::Report {
+            let call = match &selection {
+                setup::Selection::All => "undo:all".to_owned(),
+                setup::Selection::Targets(targets) => format!("undo:targets:{}", targets.len()),
+            };
+            self.calls.lock().expect("route log").push(call);
+            self.undo_report.clone()
+        }
+    }
+
+    fn core_with_routes(routes: Arc<RecordingRoutes>) -> OrdinaryCore {
+        OrdinaryCore {
+            detection: Some(Detection {
+                rows: native_rows(&["claude-code", "codex"]),
+                issues: Vec::new(),
+            }),
+            validator: Arc::new(ModelValidator::disabled()),
+            routes,
+            // Only the injected recording route opens the setup path. The
+            // production constructors keep it closed.
+            setup_writes_enabled: true,
+        }
+    }
+
+    fn native_client(id: &str) -> ClientId {
+        ClientId::from_stable_id(id).expect("registered client")
+    }
+
+    #[test]
+    fn ordinary_setup_accepts_only_native_claude_code_and_codex() {
+        let targets = vec![
+            Target::native(native_client("claude-code")),
+            Target::native(native_client("codex")),
+        ];
+        let accepted = setup_targets(&targets).expect("native Claude Code and Codex are supported");
+        assert_eq!(
+            accepted,
+            vec![
+                setup::Target::native("claude-code").expect("registered"),
+                setup::Target::native("codex").expect("registered"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ordinary_setup_rejects_wsl_before_the_route() {
+        let target = Target::wsl(native_client("codex"), "Ubuntu");
+        let failures = setup_targets(std::slice::from_ref(&target)).expect_err("WSL is rejected");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].target, target);
+        assert_eq!(failures[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            failures[0].issue.as_ref().expect("issue").code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert!(!failures[0].can_undo);
+    }
+
+    #[test]
+    fn ordinary_setup_rejects_an_unimplemented_client() {
+        let target = Target::native(native_client("cursor"));
+        let failures = setup_targets(std::slice::from_ref(&target)).expect_err("no adapter");
+        assert_eq!(
+            failures[0].issue.as_ref().expect("issue").code,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    #[test]
+    fn ordinary_undo_all_routes_the_true_all_selection() {
+        // Even with visible rows present, `all_recorded_changes` must reach the
+        // core as `Selection::All`, not a translated target list.
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let undo_report = setup::Report::with_results(
+            "undo",
+            vec![setup::Row::new(
+                &claude_code,
+                &setup::Scope::Native,
+                setup::RowState::NotConfigured,
+            )],
+        );
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            undo_report,
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let mut selection = Selection::new([Target::native(native_client("claude-code"))]);
+        selection.all_recorded_changes = true;
+        let report = core.undo(selection);
+
+        assert_eq!(routes.calls(), vec!["undo:all"]);
+        assert!(report.outcomes.is_empty());
+        assert!(report.issue.is_none());
+    }
+
+    #[test]
+    fn ordinary_undo_one_routes_validated_targets() {
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::new("undo"),
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let report = core.undo(Selection::new([Target::native(native_client("codex"))]));
+
+        assert_eq!(routes.calls(), vec!["undo:targets:1"]);
+        assert!(report.outcomes.is_empty());
+    }
+
+    #[test]
+    fn ordinary_undo_rejects_an_unsupported_target_without_routing() {
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::new("undo"),
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let report = core.undo(Selection::new([Target::wsl(
+            native_client("codex"),
+            "Ubuntu",
+        )]));
+
+        assert!(routes.calls().is_empty(), "the route must not be reached");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            report.outcomes[0].issue.as_ref().expect("issue").code,
+            ErrorCode::UnsupportedReplace
+        );
+    }
+
+    #[test]
+    fn ordinary_setup_report_maps_rows_without_inventing_backups() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let codex = setup::ClientId::parse("codex").expect("registered");
+        let report = setup::Report::with_results(
+            "configure",
+            vec![
+                setup::Row::new(
+                    &claude_code,
+                    &setup::Scope::Native,
+                    setup::RowState::Configured,
+                )
+                .with_undo(true),
+                setup::Row::new(&codex, &setup::Scope::Native, setup::RowState::Error).with_error(
+                    setup::Issue::new(setup::ErrorCode::InvalidConfig, "fixed message")
+                        .at_path("/tmp/config.toml")
+                        .at_line(3),
+                ),
+            ],
+        );
+
+        let mapped = map_setup_report(Report::default(), report);
+
+        assert!(mapped.issue.is_none());
+        assert_eq!(mapped.outcomes.len(), 2);
+
+        let configured = &mapped.outcomes[0];
+        assert_eq!(
+            configured.target,
+            Target::native(native_client("claude-code"))
+        );
+        assert_eq!(configured.status, OutcomeStatus::Configured);
+        assert!(configured.can_undo);
+        assert!(configured.backup.is_none(), "a backup is never invented");
+        assert!(configured.note.is_none());
+
+        let failed = &mapped.outcomes[1];
+        assert_eq!(failed.target, Target::native(native_client("codex")));
+        assert_eq!(failed.status, OutcomeStatus::Failed);
+        let issue = failed.issue.as_ref().expect("issue");
+        assert_eq!(issue.code, ErrorCode::InvalidConfig);
+        assert_eq!(issue.file.as_deref(), Some("/tmp/config.toml"));
+        assert_eq!(issue.line, Some(3));
+    }
+
+    #[test]
+    fn ordinary_setup_report_surfaces_a_report_level_error_once() {
+        let pathless = setup::Issue::new(setup::ErrorCode::PermissionDenied, "No native home.");
+        for (input, path) in [
+            (pathless.clone(), None),
+            (
+                pathless.at_path("/tmp/config.toml"),
+                Some("/tmp/config.toml"),
+            ),
+        ] {
+            let report = setup::Report::failed("configure", input);
+            let mapped = map_setup_report(Report::default(), report);
+            assert!(mapped.outcomes.is_empty());
+            let issue = mapped.issue.expect("report-level issue");
+            assert_eq!(issue.code, ErrorCode::PermissionDenied);
+            assert_eq!(issue.file.as_deref(), path);
+        }
+    }
+
+    #[test]
+    fn ordinary_setup_gate_maps_to_unavailable_not_file_permission() {
+        let gate_issue = setup::Issue::new(
+            setup::ErrorCode::PermissionDenied,
+            "Setup writes are disabled in this build; no configuration was read or changed.",
+        );
+        for (command, expected) in [
+            ("configure", ErrorCode::UnsupportedReplace),
+            ("undo", ErrorCode::UnsupportedReplace),
+            ("status", ErrorCode::PermissionDenied),
+        ] {
+            let mapped = map_setup_report(
+                Report::default(),
+                setup::Report::failed(command, gate_issue.clone()),
+            );
+            assert_eq!(mapped.issue, Some(Issue::new(expected)));
+        }
+    }
+
+    #[test]
+    fn ordinary_setup_report_fills_a_bare_conflict_code() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let row = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::Conflict,
+        );
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("undo", vec![row]),
+        );
+        assert_eq!(mapped.outcomes[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            mapped.outcomes[0].issue.as_ref().expect("issue").code,
+            ErrorCode::Conflict
+        );
+    }
+
+    #[test]
+    fn ordinary_setup_report_keeps_prior_rows_for_unproven_undo() {
+        // The same row state is used for a completed undo and for a target
+        // Alloto never recorded. It must not replace a prior row with a claim
+        // that the backup was restored or that nothing changed.
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let mut previous = map_setup_report(
+            Report::default(),
+            setup::Report::with_results(
+                "configure",
+                vec![setup::Row::new(
+                    &claude_code,
+                    &setup::Scope::Native,
+                    setup::RowState::Configured,
+                )],
+            ),
+        );
+        let before = previous.clone();
+        let row = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::NotConfigured,
+        );
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("undo", vec![row]),
+        );
+        assert!(mapped.issue.is_none());
+        assert!(mapped.outcomes.is_empty());
+        previous.replace_outcomes(mapped);
+        assert_eq!(previous, before);
+    }
+
+    #[test]
+    fn ordinary_setup_report_drops_an_unparseable_scope() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let mut row = setup::Row::new(
+            &claude_code,
+            &setup::Scope::Native,
+            setup::RowState::Configured,
+        );
+        row.scope = "not-a-scope".to_owned();
+        let mapped = map_setup_report(
+            Report::default(),
+            setup::Report::with_results("status", vec![row]),
+        );
+        assert!(mapped.outcomes.is_empty());
+    }
+
+    #[test]
+    fn ordinary_public_setup_route_stays_disabled() {
+        // The production route is the public, gated setup entry point: it
+        // returns the disabled report without rows and without I/O.
+        let report = PublicSetupRoutes.undo(setup::Selection::All);
+        assert_eq!(report.command, "undo");
+        assert!(report.results.is_empty());
+        assert_eq!(
+            report.error.expect("disabled report").code,
+            setup::ErrorCode::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn ordinary_capabilities_keep_setup_actions_disabled() {
+        let core = OrdinaryCore::new();
+        let capabilities = core.capabilities();
+        assert_eq!(capabilities, Capabilities::ORDINARY);
+        assert!(!capabilities.configure);
+        assert!(!capabilities.undo);
+    }
+
+    #[test]
+    fn ordinary_disabled_setup_gate_reports_unavailable_without_inventory() {
+        // `OrdinaryCore::new()` has no injected detection, so any status call
+        // would read the real host inventory. The closed gate must answer
+        // before that: the default report has no client rows.
+        let core = OrdinaryCore::new();
+        let report = core
+            .disabled_setup_report()
+            .expect("the production gate is closed");
+        assert_eq!(
+            report.issue.expect("unavailable issue").code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert!(report.clients.is_empty());
+        assert!(report.outcomes.is_empty());
+        assert!(report.backups.is_empty());
+        assert_eq!(report.install_detection, InstallDetection::Unsupported);
+    }
+
+    #[test]
+    fn ordinary_closed_gate_direct_configure_and_undo_skip_inventory_and_routes() {
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            setup::Report::new("undo"),
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+        core.setup_writes_enabled = false;
+
+        let expected = Report {
+            issue: Some(Issue::new(ErrorCode::UnsupportedReplace)),
+            ..Report::default()
+        };
+        let target = Target::wsl(native_client("codex"), "Ubuntu");
+        assert_eq!(
+            core.configure(&ApiKey::new(""), &Catalog { models: vec![] }, &[target]),
+            expected
+        );
+        assert_eq!(core.undo(Selection::all_recorded()), expected);
+        assert!(routes.calls().is_empty(), "the route must not be reached");
+    }
+
+    #[test]
+    fn ordinary_scoped_undo_failure_surfaces_its_issue_once() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let undo_report = setup::Report::with_results(
+            "undo",
+            vec![setup::Row::new(
+                &claude_code,
+                &setup::Scope::Native,
+                setup::RowState::Conflict,
+            )],
+        );
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            undo_report,
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let target = Target::native(native_client("claude-code"));
+        let report = core.undo(Selection::new([target]));
+
+        assert_eq!(routes.calls(), vec!["undo:targets:1"]);
+        // The scoped issue is surfaced once through the report-level field the
+        // single-target notice reads; the failed row is not turned into a
+        // success and no backup is claimed.
+        assert_eq!(
+            report.issue.as_ref().expect("scoped issue").code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            report.outcomes[0].issue.as_ref().expect("row issue").code,
+            ErrorCode::Conflict
+        );
+        assert!(report.outcomes[0].backup.is_none());
+    }
+
+    #[test]
+    fn ordinary_undo_all_keeps_scoped_failures_in_their_rows() {
+        let claude_code = setup::ClientId::parse("claude-code").expect("registered");
+        let undo_report = setup::Report::with_results(
+            "undo",
+            vec![setup::Row::new(
+                &claude_code,
+                &setup::Scope::Native,
+                setup::RowState::Conflict,
+            )],
+        );
+        let routes = Arc::new(RecordingRoutes::new(
+            setup::Report::new("configure"),
+            undo_report,
+        ));
+        let mut core = core_with_routes(Arc::clone(&routes));
+
+        let report = core.undo(Selection::all_recorded());
+
+        assert_eq!(routes.calls(), vec!["undo:all"]);
+        // `undo --all` replaces the result rows, so its scoped issue stays on
+        // the row instead of becoming one report-level failure.
+        assert!(report.issue.is_none());
+        assert_eq!(report.outcomes[0].status, OutcomeStatus::Failed);
+        assert_eq!(
+            report.outcomes[0].issue.as_ref().expect("row issue").code,
+            ErrorCode::Conflict
         );
     }
 }
