@@ -127,7 +127,50 @@ python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap > /tmp/i-
 从实际安装路径启动新版本、确认能读到原状态，才算完成；启动确认与迁移失败路径不在本
 演练里。
 
-## 四、已验证 / 未验证
+## 四、`macos_archive_stage.py`
+
+只验证发布产物里的 **macOS `.app.tar.gz` 更新载荷**，不安装、不挂载、不启动、不替换、
+不激活应用。支持的形状直接来自受信打包器
+`scripts/release/check-packaging-config.py`：在全新 `out/` 目录里执行
+`/usr/bin/tar -czf - Alloto.app`（并设置 `COPYFILE_DISABLE=1`），因此归档只有唯一顶层
+`Alloto.app/` 树。当前真实包里只有 `Alloto.app/`、`Contents/`、`Contents/MacOS/`、
+`Contents/Info.plist`、`Contents/MacOS/alloto-desktop` 五项；验证器允许
+`Alloto.app` 内出现额外普通文件和目录，以便以后加入资源，但不接受任何离开 bundle 的
+内容。
+
+```sh
+python3 scripts/release/upgrade/macos_archive_stage.py \
+  --archive /absolute/Alloto_0.1.0_aarch64.app.tar.gz \
+  --archive-sha256 <64 位小写 hex> \
+  --archive-size <字节数> \
+  --expected-version 0.1.0 \
+  --expected-executable-sha256 <64 位小写 hex>
+```
+
+步骤与顺序：
+
+1. 输入必须是绝对路径的普通文件（不是符号链接），大小和 SHA-256 与参数完全一致，
+   且不超过更新器试验的 128 MiB 内存预算；
+2. 以 `O_NOFOLLOW` 打开输入，复制到受信临时根下新建的 0700 私有目录，在复制后的字节
+   上重新核对大小和 SHA-256；只有这份已核验快照会被解压；
+3. 解压边界为解压流 512 MiB、成员 128 个、单文件 256 MiB、路径 1024 字节、深度 8；
+   只接受目录和普通文件，拒绝符号链接、硬链接、设备、FIFO、稀疏成员、绝对路径、
+   `..`、重复成员和额外顶层项；
+4. 解压后要求 `Alloto.app` 是真实目录，`Contents/Info.plist` 和
+   `Contents/MacOS/alloto-desktop` 是普通文件，`Info.plist` 的
+   `CFBundleIdentifier=ai.alloto.desktop`、`CFBundleExecutable=alloto-desktop`、
+   `CFBundlePackageType=APPL`、`CFBundleShortVersionString=<期望版本>`、
+   `LSMinimumSystemVersion=12.0`；可执行文件必须有 owner 执行位，并且若提供
+   `--expected-executable-sha256` 则必须逐字节匹配；
+5. 成功返回前删除整个私有暂存目录。流程不写 `/Applications`、真实安装路径、真实用户
+   配置或凭据，不联网，不调用子进程，不验证 Ed25519 签名，也不改变信任或更新策略。
+   stdout 只有一个 JSON 证据文档，失败时退出码非 0。
+
+复用 `rehearse-replace.py` 的受信临时根、0700 暂存校验、containment、摘要和删除辅助
+函数；不复制也不修改它们。测试：
+`python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
+
+## 五、已验证 / 未验证
 
 本机（macOS 宿主）实际做到并可由下列命令复核：
 
@@ -138,7 +181,13 @@ python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap > /tmp/i-
   `unit` / 备份 / 待替换单元状态，并区分清理与恢复；数据模式在 umask 022 和 077 下都保持
    0600；临时目录缓存未初始化且环境变量指向不可信目录时，审计钩子记录的所有写入
    （绝对路径）仍都在暂存根内；
-- 全部新测试：`python3 -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
+- `.app.tar.gz` 支持的归档形状由钉死打包源码的 `tar -czf - Alloto.app` 直接导出；
+  合成归档测试覆盖 BSD tar 的 10240 字节零填充、真实五项形状、额外资源、路径穿越、
+  绝对路径、额外顶层项、重复成员、符号链接/硬链接/FIFO、各级边界和 Info.plist/可执行
+  文件校验；审计钩子证明所有写入都在私有暂存根内、没有联网或子进程；
+- 对一份本机已有的受信打包产出真实 `.app.tar.gz`（约 6.45 MB）做了一次只读验证并通过；
+  没有安装、挂载或启动它；
+- 全部新测试：`python3 -B -m unittest discover -s scripts/release/upgrade/tests -p 'test_*.py'`。
 
 **没有做、也不能从本机推断**：
 
@@ -147,11 +196,12 @@ python3 scripts/release/upgrade/rehearse-replace.py --fail-at mid-swap > /tmp/i-
   检查器只覆盖**默认**安装目录的词法值，用户选的自定义目录和从 HKCU 恢复的上次位置都
   不在检查范围内；
 - 没有安装或启动真实应用，没有验证 macOS DMG 覆盖、Windows 现有 NSIS 覆盖、自定义
-  安装目录、`appdataPaths` 勾选、签名或更新清单；
+  安装目录、`appdataPaths` 勾选、签名或更新清单；`.app.tar.gz` 验证器只证明归档形状和
+  解压边界，不验证 Ed25519 签名，也不把解压结果送进安装入口；
 - 没有接更新器、没有替换入口、没有真实回退；U 的 `VerifiedUpdate`、J 的启动确认和
   互斥、V 的四平台矩阵仍是后续工作。
 
-## 五、接入缺口
+## 六、接入缺口
 
 - **P / #17**：把 Windows `state_root` 移出 `%LOCALAPPDATA%\Alloto`（建议
   `%LOCALAPPDATA%\AllotoData\desktop`），合入后用
