@@ -1,0 +1,712 @@
+#!/usr/bin/env python3
+"""Synthetic loopback HTTP fixture for disposable client-verification runs.
+
+This is a synthetic transport fixture, not a client, a gateway, or an
+acceptance claim. It lets a future disposable guest point a real Claude Code or
+Codex install at a known local endpoint without touching a real service.
+
+Boundaries:
+
+* it binds only the literal ``127.0.0.1`` on an ephemeral port (``:0``); there
+  is no host or port argument, no environment override, and no wildcard bind;
+* it serves exactly ``GET /v1/models``, ``POST /v1/messages``, and
+  ``POST /v1/responses``; every other request is rejected;
+* every request needs the fixed local bearer key and, for the two POST routes,
+  the fixed local model; a wrong key, a wrong model, or an unexpected request
+  is rejected before any response shape is produced;
+* request headers are capped at 8 KiB, bodies at 2 MiB, and each socket
+  operation times out after 2 seconds;
+* both POST routes always return SSE; the fixture assumes the guest asks for a
+  stream and does not implement a non-streaming body;
+* it never opens an outbound connection, uses a proxy, sends telemetry, or
+  starts a client/CLI subprocess;
+* evidence records only the exact method/path (or ``unexpected``), whether the
+  key matched, the fixed model when it matched, the status, and the rejection
+  reason. It never records or logs the Authorization value, the raw body, or
+  other request input.
+
+What this proves is only that a client can speak the documented HTTP shape to
+a loopback endpoint. It does not prove an official Claude Code or Codex binary
+works, and it does not replace the real acceptance checks. The base URLs follow
+the reviewed adapter settings: Claude Code's ``ANTHROPIC_BASE_URL`` is the
+origin (``http://127.0.0.1:<port>``) and Codex's ``openai_base_url`` adds
+``/v1``.
+
+Run ``python3 scripts/client-verification/loopback_server.py`` to print one
+JSON line with the loopback URL, adapter base URLs, fixed key/model/output,
+and then serve until interrupted.
+"""
+
+from __future__ import annotations
+
+import hmac
+import http.server
+import json
+import threading
+from typing import Any
+from urllib.parse import urlsplit
+
+HOST = "127.0.0.1"
+TEST_API_KEY = "fixture-bearer-token-not-a-credential"
+TEST_MODEL = "alloto-loopback-fixture-model"
+TEST_OUTPUT_TEXT = "Alloto loopback fixture response."
+
+MAX_HEADER_BYTES = 8192
+MAX_BODY_BYTES = 2 * 1024 * 1024
+REQUEST_TIMEOUT_SECONDS = 2.0
+
+MODELS_PATH = "/v1/models"
+MESSAGES_PATH = "/v1/messages"
+RESPONSES_PATH = "/v1/responses"
+PATH_METHODS = {
+    MODELS_PATH: "GET",
+    MESSAGES_PATH: "POST",
+    RESPONSES_PATH: "POST",
+}
+
+MESSAGE_ID = "msg_alloto_loopback"
+RESPONSE_ID = "resp_alloto_loopback"
+OUTPUT_ITEM_ID = "msg_alloto_loopback_output"
+
+
+def models_payload() -> dict[str, Any]:
+    return {
+        "object": "list",
+        "data": [
+            {
+                "id": TEST_MODEL,
+                "object": "model",
+                "created": 0,
+                "owned_by": "alloto-loopback",
+            }
+        ],
+    }
+
+
+def messages_events() -> list[tuple[str, dict[str, Any]]]:
+    """Minimal Anthropic Messages streaming event sequence."""
+
+    return [
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": MESSAGE_ID,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": TEST_MODEL,
+                    "content": [],
+                    "stop_reason": None,
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 1, "output_tokens": 0},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {"type": "text", "text": ""},
+            },
+        ),
+        (
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": TEST_OUTPUT_TEXT},
+            },
+        ),
+        (
+            "content_block_stop",
+            {"type": "content_block_stop", "index": 0},
+        ),
+        (
+            "message_delta",
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                "usage": {"output_tokens": 1},
+            },
+        ),
+        ("message_stop", {"type": "message_stop"}),
+    ]
+
+
+def responses_events() -> list[tuple[str, dict[str, Any]]]:
+    """Minimal OpenAI Responses streaming event sequence."""
+
+    item = {
+        "id": OUTPUT_ITEM_ID,
+        "type": "message",
+        "status": "in_progress",
+        "role": "assistant",
+        "content": [],
+    }
+    content_part = {"type": "output_text", "text": "", "annotations": []}
+    done_part = {
+        "type": "output_text",
+        "text": TEST_OUTPUT_TEXT,
+        "annotations": [],
+    }
+    done_item = {
+        "id": OUTPUT_ITEM_ID,
+        "type": "message",
+        "status": "completed",
+        "role": "assistant",
+        "content": [done_part],
+    }
+    response_base = {
+        "id": RESPONSE_ID,
+        "object": "response",
+        "created_at": 0,
+        "status": "in_progress",
+        "model": TEST_MODEL,
+        "output": [],
+        "error": None,
+        "incomplete_details": None,
+        "instructions": None,
+        "max_output_tokens": None,
+        "parallel_tool_calls": True,
+        "previous_response_id": None,
+        "reasoning": {"effort": None, "summary": None},
+        "store": False,
+        "temperature": 1,
+        "text": {"format": {"type": "text"}},
+        "tool_choice": "auto",
+        "tools": [],
+        "top_p": 1,
+        "truncation": "disabled",
+        "usage": None,
+        "user": None,
+        "metadata": {},
+    }
+    completed_response = dict(response_base)
+    completed_response.update(
+        {
+            "status": "completed",
+            "output": [done_item],
+            "usage": {
+                "input_tokens": 1,
+                "input_tokens_details": {"cached_tokens": 0},
+                "output_tokens": 1,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 2,
+            },
+        }
+    )
+
+    return [
+        (
+            "response.created",
+            {
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": response_base,
+            },
+        ),
+        (
+            "response.output_item.added",
+            {
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": item,
+            },
+        ),
+        (
+            "response.content_part.added",
+            {
+                "type": "response.content_part.added",
+                "sequence_number": 2,
+                "item_id": OUTPUT_ITEM_ID,
+                "output_index": 0,
+                "content_index": 0,
+                "part": content_part,
+            },
+        ),
+        (
+            "response.output_text.delta",
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": 3,
+                "item_id": OUTPUT_ITEM_ID,
+                "output_index": 0,
+                "content_index": 0,
+                "delta": TEST_OUTPUT_TEXT,
+            },
+        ),
+        (
+            "response.output_text.done",
+            {
+                "type": "response.output_text.done",
+                "sequence_number": 4,
+                "item_id": OUTPUT_ITEM_ID,
+                "output_index": 0,
+                "content_index": 0,
+                "text": TEST_OUTPUT_TEXT,
+            },
+        ),
+        (
+            "response.content_part.done",
+            {
+                "type": "response.content_part.done",
+                "sequence_number": 5,
+                "item_id": OUTPUT_ITEM_ID,
+                "output_index": 0,
+                "content_index": 0,
+                "part": done_part,
+            },
+        ),
+        (
+            "response.output_item.done",
+            {
+                "type": "response.output_item.done",
+                "sequence_number": 6,
+                "output_index": 0,
+                "item": done_item,
+            },
+        ),
+        (
+            "response.completed",
+            {
+                "type": "response.completed",
+                "sequence_number": 7,
+                "response": completed_response,
+            },
+        ),
+    ]
+
+
+class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "AllotoLoopback/1"
+    sys_version = ""
+    timeout = REQUEST_TIMEOUT_SECONDS
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Never log the request line, headers, or body."""
+
+    def log_error(self, format: str, *args: object) -> None:  # noqa: A002
+        """The socket timeout path is expected; keep it quiet as well."""
+
+    def __getattr__(self, name: str) -> Any:
+        # Reject every method we did not explicitly implement instead of
+        # letting BaseHTTPRequestHandler answer with an unrecorded 501.
+        if name.startswith("do_"):
+            return self._handle
+        raise AttributeError(name)
+
+    def _handle(self) -> None:
+        try:
+            self._serve()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except TimeoutError:
+            self.close_connection = True
+        except Exception:
+            # A fixed, input-free fallback. Exception text may contain request
+            # data, so it is never rendered or logged.
+            self._record(
+                method="unexpected",
+                path="unexpected",
+                authenticated=False,
+                model=None,
+                status=500,
+                rejected="internal",
+            )
+            self._send_error(
+                500,
+                "internal_error",
+                "The loopback fixture could not handle the request.",
+            )
+
+    def _serve(self) -> None:
+        method, path = self._method_and_path()
+
+        if self._header_bytes() > MAX_HEADER_BYTES:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=False,
+                model=None,
+                status=431,
+                rejected="headers",
+            )
+            self._send_error(
+                431,
+                "request_header_fields_too_large",
+                "The loopback fixture rejected oversized request headers.",
+            )
+            return
+
+        expected_method = PATH_METHODS.get(path)
+        if expected_method is None:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=False,
+                model=None,
+                status=404,
+                rejected="path",
+            )
+            self._send_error(
+                404,
+                "not_found",
+                "The loopback fixture serves only /v1/models, /v1/messages, and /v1/responses.",
+            )
+            return
+
+        authenticated = self._authenticated()
+        if method == "unexpected" or method != expected_method:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=authenticated,
+                model=None,
+                status=405,
+                rejected="method",
+            )
+            self._send_error(
+                405,
+                "method_not_allowed",
+                "The loopback fixture rejected this method for the route.",
+            )
+            return
+
+        if not authenticated:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=False,
+                model=None,
+                status=401,
+                rejected="auth",
+            )
+            self._send_error(
+                401,
+                "authentication_error",
+                "The loopback fixture rejected this API key.",
+            )
+            return
+
+        if method == "GET":
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=TEST_MODEL,
+                status=200,
+                rejected=None,
+            )
+            self._send_json(200, models_payload())
+            return
+
+        body = self._read_body(method, path)
+        if body is None:
+            return
+
+        model = self._body_model(body)
+        if model is None:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=400,
+                rejected="body",
+            )
+            self._send_error(
+                400,
+                "invalid_request_error",
+                "The loopback fixture rejected this request body.",
+            )
+            return
+        if model != TEST_MODEL:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=400,
+                rejected="model",
+            )
+            self._send_error(
+                400,
+                "invalid_request_error",
+                "The loopback fixture rejected this model.",
+            )
+            return
+
+        self._record(
+            method=method,
+            path=path,
+            authenticated=True,
+            model=TEST_MODEL,
+            status=200,
+            rejected=None,
+        )
+        if path == MESSAGES_PATH:
+            self._send_sse(messages_events())
+        else:
+            self._send_sse(responses_events())
+
+    def _method_and_path(self) -> tuple[str, str]:
+        method = self.command if self.command in ("GET", "POST") else "unexpected"
+        parts = urlsplit(self.path)
+        if parts.scheme or parts.netloc or parts.fragment:
+            return method, "unexpected"
+        if parts.path in PATH_METHODS:
+            return method, parts.path
+        return method, "unexpected"
+
+    def _header_bytes(self) -> int:
+        total = len(self.requestline) + 2
+        for name, value in self.headers.items():
+            total += len(name) + len(value) + 4
+        return total
+
+    def _authenticated(self) -> bool:
+        values = self.headers.get_all("Authorization") or []
+        if len(values) != 1:
+            return False
+        scheme, separator, token = values[0].partition(" ")
+        return (
+            separator == " "
+            and scheme.lower() == "bearer"
+            and hmac.compare_digest(token, TEST_API_KEY)
+        )
+
+    def _read_body(self, method: str, path: str) -> bytes | None:
+        transfer_encoding = self.headers.get("Transfer-Encoding")
+        lengths = self.headers.get_all("Content-Length") or []
+        if transfer_encoding is not None or len(lengths) != 1:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=411,
+                rejected="body",
+            )
+            self._send_error(
+                411,
+                "length_required",
+                "The loopback fixture requires one bounded Content-Length body.",
+            )
+            return None
+        try:
+            length_text = lengths[0]
+            if not (length_text.isascii() and length_text.isdigit()):
+                raise ValueError
+            length = int(length_text)
+        except ValueError:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=400,
+                rejected="body",
+            )
+            self._send_error(
+                400,
+                "invalid_request_error",
+                "The loopback fixture rejected this request body.",
+            )
+            return None
+        if length < 0 or length > MAX_BODY_BYTES:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=413,
+                rejected="body",
+            )
+            self._send_error(
+                413,
+                "request_too_large",
+                "The loopback fixture rejected this request body.",
+            )
+            return None
+        try:
+            body = self.rfile.read(length)
+        except TimeoutError:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=408,
+                rejected="timeout",
+            )
+            self.close_connection = True
+            return None
+        if len(body) != length:
+            self._record(
+                method=method,
+                path=path,
+                authenticated=True,
+                model=None,
+                status=400,
+                rejected="body",
+            )
+            self._send_error(
+                400,
+                "invalid_request_error",
+                "The loopback fixture rejected this request body.",
+            )
+            return None
+        return body
+
+    def _body_model(self, body: bytes) -> str | None:
+        try:
+            document = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        if not isinstance(document, dict):
+            return None
+        model = document.get("model")
+        return model if isinstance(model, str) else None
+
+    def _record(
+        self,
+        *,
+        method: str,
+        path: str,
+        authenticated: bool,
+        model: str | None,
+        status: int,
+        rejected: str | None,
+    ) -> None:
+        self.server.record(
+            {
+                "method": method,
+                "path": path,
+                "authenticated": authenticated,
+                "model": model,
+                "status": status,
+                "rejected": rejected,
+            }
+        )
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode(
+            "utf-8"
+        )
+        self._start_response(status, "application/json", len(body))
+        self._write(body)
+
+    def _send_error(self, status: int, error_type: str, message: str) -> None:
+        body = json.dumps(
+            {"type": "error", "error": {"type": error_type, "message": message}},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        self._start_response(status, "application/json", len(body))
+        self._write(body)
+
+    def _send_sse(self, events: list[tuple[str, dict[str, Any]]]) -> None:
+        self._start_response(200, "text/event-stream", None)
+        for name, data in events:
+            frame = (
+                f"event: {name}\n"
+                f"data: {json.dumps(data, separators=(',', ':'), ensure_ascii=True)}\n\n"
+            ).encode("utf-8")
+            if not self._write(frame):
+                break
+
+    def _start_response(
+        self, status: int, content_type: str, content_length: int | None
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if content_length is not None:
+            self.send_header("Content-Length", str(content_length))
+        else:
+            self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        self.close_connection = True
+
+    def _write(self, data: bytes) -> bool:
+        try:
+            self.wfile.write(data)
+            self.wfile.flush()
+            return True
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            return False
+
+
+class LoopbackServer(http.server.ThreadingHTTPServer):
+    """A loopback-only fixture server with in-memory, input-free evidence."""
+
+    daemon_threads = True
+
+    def __init__(self) -> None:
+        self.evidence: list[dict[str, Any]] = []
+        self._evidence_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        super().__init__((HOST, 0), _LoopbackHandler)
+
+    @property
+    def port(self) -> int:
+        return int(self.server_address[1])
+
+    @property
+    def origin(self) -> str:
+        return f"http://{HOST}:{self.port}"
+
+    def fixture_config(self) -> dict[str, Any]:
+        return {
+            "url": self.origin,
+            "anthropic_base_url": self.origin,
+            "openai_base_url": self.origin + "/v1",
+            "api_key": TEST_API_KEY,
+            "model": TEST_MODEL,
+            "output": TEST_OUTPUT_TEXT,
+            "loopback_only": True,
+        }
+
+    def record(self, evidence: dict[str, Any]) -> None:
+        with self._evidence_lock:
+            self.evidence.append(evidence)
+
+    def start(self) -> "LoopbackServer":
+        self._thread = threading.Thread(
+            target=self.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            name="alloto-loopback",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        if self._thread is None:
+            return
+        self.shutdown()
+        self._thread.join(timeout=5)
+        self.server_close()
+        self._thread = None
+
+
+def main() -> int:
+    server = LoopbackServer()
+    print(json.dumps(server.fixture_config(), sort_keys=True), flush=True)
+    try:
+        server.serve_forever(poll_interval=0.1)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
