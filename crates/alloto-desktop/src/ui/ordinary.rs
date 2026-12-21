@@ -296,6 +296,13 @@ impl CoreApi for OrdinaryCore {
 }
 
 /// Build the session the ordinary window starts on.
+///
+/// This zero-argument production start is the only caller that binds the
+/// platform preferences store: on macOS it resolves the effective account's
+/// `Library/Application Support/Alloto/desktop/preferences`. The builders below
+/// are explicit test/acceptance entry points and never resolve that path; a
+/// caller that needs persisted values injects its own temporary store with
+/// [`UiSession::with_preferences`].
 pub fn ordinary_session() -> UiSession {
     attach_platform_preferences(
         UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
@@ -305,28 +312,25 @@ pub fn ordinary_session() -> UiSession {
 
 /// Same as [`ordinary_session`] with an explicit UI language, for tests. It
 /// uses an injected detection snapshot and the Disabled model route, so a test
-/// cannot reach the production endpoint by accident.
+/// cannot reach the production endpoint by accident. It does not bind the
+/// platform preferences path.
 pub fn ordinary_session_with_language(language: Language) -> UiSession {
-    attach_platform_preferences(
-        UiSession::new(
-            Box::new(OrdinaryCore::with_detection(current_detection())),
-            language,
-        )
-        .with_key_entry(super::credentials::platform_credentials()),
+    UiSession::new(
+        Box::new(OrdinaryCore::with_detection(current_detection())),
+        language,
     )
+    .with_key_entry(super::credentials::platform_credentials())
 }
 
 /// Same as [`ordinary_session_with_language`] with an injected detection result.
+/// It does not bind the platform preferences path.
 pub fn ordinary_session_with_detection(detection: Detection, language: Language) -> UiSession {
-    attach_platform_preferences(
-        UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
-            .with_key_entry(super::credentials::platform_credentials()),
-    )
+    UiSession::new(Box::new(OrdinaryCore::with_detection(detection)), language)
+        .with_key_entry(super::credentials::platform_credentials())
 }
 
-/// The ordinary launch has no durable preferences store yet, so the two
-/// settings switches stay off and disabled. This helper is the single wiring
-/// point for a real provider.
+/// The single production wiring point for the durable preferences provider.
+/// The test/acceptance builders deliberately do not call it.
 fn attach_platform_preferences(session: UiSession) -> UiSession {
     match super::preferences::platform_preferences() {
         Some(api) => session.with_preferences(api),

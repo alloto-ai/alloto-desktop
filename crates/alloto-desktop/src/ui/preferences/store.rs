@@ -1,10 +1,10 @@
 //! The durable preferences record and its independent file store.
 //!
 //! The file lives outside the installation directory so an automatic update or
-//! an installer overwrite never touches it. The path is injected instead of
-//! guessed: the platform binding stays disabled until the installer owner
-//! confirms which directory it will never clean, and #17 remains the single
-//! owner of its backup/state paths.
+//! an installer overwrite never touches it. The ordinary macOS launch injects
+//! the effective account's `Library/Application Support/Alloto/desktop` path;
+//! tests inject a temporary path instead. #17 remains the single owner of its
+//! backup/state paths.
 //!
 //! The format is a small, versioned `key = value` document:
 //!
@@ -70,7 +70,9 @@ mod macos;
 
 use super::super::contract::Scope;
 use super::super::copy::LanguageSetting;
-use super::{PreferenceApi, PreferenceError, SettingsChanges, SettingsPreferences};
+use super::{
+    LoadedPreferences, PreferenceApi, PreferenceError, SettingsChanges, SettingsPreferences,
+};
 
 /// The format version this build writes and the newest it can read.
 pub const FORMAT_VERSION: u32 = 1;
@@ -148,6 +150,12 @@ pub struct PreferenceChanges {
     /// Remember the API key on this device. This is the user's choice only;
     /// no key material is part of this record.
     pub remember_key: Option<bool>,
+    /// Fill a genuinely absent remember-key field with this effective
+    /// first-launch default. The store applies it only when the latest record
+    /// (read under the same lock) has no `remember_key` line, so an explicit
+    /// value written by another window, including an explicit `false`, always
+    /// wins.
+    pub seed_remember_key: Option<bool>,
     /// How to treat the explicitly selected model ID.
     pub selected_model: SelectedModelChange,
     /// Where configuration is applied; the distribution name is part of a WSL
@@ -168,6 +176,7 @@ impl PreferenceChanges {
         }
         if let Some(remember_key) = self.remember_key {
             record.remember_key = remember_key;
+            record.remember_key_present = true;
         }
         match &self.selected_model {
             SelectedModelChange::Keep => {}
@@ -208,7 +217,7 @@ pub enum SelectedModelChange {
 /// [`SettingsPreferences`]; keeping the full record here lets a field-level
 /// update preserve the language, model, scope, and unknown fields it did not
 /// change.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct StoredPreferences {
     /// The user's language choice; the system locale is the default.
     pub language: LanguageSetting,
@@ -225,8 +234,28 @@ pub struct StoredPreferences {
     /// Where configuration is applied; the distribution name is part of a WSL
     /// target's identity.
     pub scope: Scope,
+    /// True when the parsed record actually carried a `remember_key` line.
+    /// A genuinely absent field is not an explicit `false`, so a first-launch
+    /// default may still fill it once. Rendering always emits the line, so
+    /// this is deliberately excluded from equality: two records with the same
+    /// values are the same record whether or not the field was present.
+    remember_key_present: bool,
     unknown: Vec<String>,
 }
+
+impl PartialEq for StoredPreferences {
+    fn eq(&self, other: &Self) -> bool {
+        self.language == other.language
+            && self.sync_new_models == other.sync_new_models
+            && self.auto_update == other.auto_update
+            && self.remember_key == other.remember_key
+            && self.selected_model == other.selected_model
+            && self.scope == other.scope
+            && self.unknown == other.unknown
+    }
+}
+
+impl Eq for StoredPreferences {}
 
 impl Default for StoredPreferences {
     fn default() -> Self {
@@ -237,6 +266,7 @@ impl Default for StoredPreferences {
             remember_key: false,
             selected_model: None,
             scope: Scope::Native,
+            remember_key_present: false,
             unknown: Vec::new(),
         }
     }
@@ -256,15 +286,23 @@ impl StoredPreferences {
     pub fn unknown_fields(&self) -> &[String] {
         &self.unknown
     }
+
+    /// True when the parsed record carried an explicit remember-key line.
+    /// A genuinely absent field (an older record) is not the same as an
+    /// explicit `false`, so the first launch may still seed the effective
+    /// default once.
+    pub fn has_remember_key(&self) -> bool {
+        self.remember_key_present
+    }
 }
 
 /// A durable preferences store rooted at an injected file path.
 ///
-/// The path is injected so callers (and tests) choose the directory. Production
-/// wiring must wait for the installer owner to confirm a directory that neither
-/// an automatic update nor a manual installer overwrite will clean. The chosen
-/// directory must be owned by the current user. No ancestor may grant other
-/// users write access, and symlinks and ACL grants are not supported.
+/// The path is injected so callers (and tests) choose the directory. The
+/// ordinary macOS launch passes the effective account's shared
+/// `Alloto/desktop` path; test builders pass an explicit temporary file. The
+/// chosen directory must be owned by the current user. No ancestor may grant
+/// other users write access, and symlinks and ACL grants are not supported.
 #[derive(Clone, Debug)]
 pub struct FilePreferences {
     path: PathBuf,
@@ -309,6 +347,13 @@ impl FilePreferences {
     /// newer-format file is returned as an error and is left byte-for-byte
     /// untouched; this call never repairs or resets it silently.
     pub fn update(&self, changes: PreferenceChanges) -> Result<(), StoreError> {
+        self.update_returning_remember_key(changes).map(drop)
+    }
+
+    fn update_returning_remember_key(
+        &self,
+        changes: PreferenceChanges,
+    ) -> Result<bool, StoreError> {
         self.update_with(changes, |_, directory| directory.sync_all(), || {})
     }
 
@@ -317,7 +362,7 @@ impl FilePreferences {
         changes: PreferenceChanges,
         sync_ancestor: impl FnMut(&Path, &File) -> std::io::Result<()>,
         after_read: impl FnOnce(),
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         if !cfg!(target_os = "macos") {
             return Err(StoreError::UnsupportedPlatform);
         }
@@ -334,6 +379,17 @@ impl FilePreferences {
         };
         after_read();
         changes.apply_to(&mut record);
+        // Fill the remember-key default only into a genuinely missing field.
+        // This runs on the latest record read under the same lock, so an
+        // explicit value another window already wrote (including an explicit
+        // `false`) is present here and wins over this stale first-launch
+        // default.
+        if !record.remember_key_present
+            && let Some(seed) = changes.seed_remember_key
+        {
+            record.remember_key = seed;
+            record.remember_key_present = true;
+        }
         validate_record(&record)?;
         let rendered = render_checked(&record)?;
         write_atomic_with(
@@ -342,7 +398,8 @@ impl FilePreferences {
             &rendered,
             |temporary, destination| fs::rename(temporary, destination),
             |_| directory.sync_all(),
-        )
+        )?;
+        Ok(record.remember_key)
     }
 
     #[cfg(target_os = "macos")]
@@ -387,11 +444,42 @@ impl PreferenceApi for FilePreferences {
         }
     }
 
+    fn load_full(&self) -> Result<LoadedPreferences, PreferenceError> {
+        let history = (|| -> Result<LoadedPreferences, StoreError> {
+            if !cfg!(target_os = "macos") {
+                return Err(StoreError::UnsupportedPlatform);
+            }
+            if checked_parent(&self.path, false, |_, _| Ok(()))
+                .map_err(|_| StoreError::Unreadable)?
+                .is_none()
+            {
+                return Ok(LoadedPreferences::default());
+            }
+            match self.read_existing()? {
+                Some(contents) => {
+                    let record = parse(&contents)?;
+                    Ok(LoadedPreferences {
+                        settings: record.settings(),
+                        language: record.language,
+                        // A genuinely absent field is `None`, not an explicit
+                        // `false`, so the first change can seed the effective
+                        // first-launch default.
+                        remember_key: record.remember_key_present.then_some(record.remember_key),
+                    })
+                }
+                None => Ok(LoadedPreferences::default()),
+            }
+        })();
+        history.map_err(|error| match error {
+            StoreError::UnsupportedPlatform => PreferenceError::Unavailable,
+            _ => PreferenceError::ReadFailed,
+        })
+    }
+
     fn save(&self, preferences: SettingsPreferences) -> Result<(), PreferenceError> {
-        // The current UI owns exactly these two switches. A later wiring must
-        // submit only the switch that actually changed through
-        // `save_changes`; this compatibility method deliberately still submits
-        // both and never rewrites any other field it did not see.
+        // Compatibility for callers that own exactly these two switches. The
+        // UI submits only the switch that actually changed through
+        // `save_changes`; this method still never rewrites any other field.
         let update = PreferenceChanges {
             sync_new_models: Some(preferences.sync_new_models),
             auto_update: Some(preferences.auto_update),
@@ -400,10 +488,38 @@ impl PreferenceApi for FilePreferences {
         self.update(update).map_err(preference_error)
     }
 
-    fn save_changes(&self, changes: SettingsChanges) -> Result<(), PreferenceError> {
+    fn save_changes(
+        &self,
+        changes: SettingsChanges,
+        remember_key_seed: Option<bool>,
+    ) -> Result<bool, PreferenceError> {
         let update = PreferenceChanges {
             sync_new_models: changes.sync_new_models,
             auto_update: changes.auto_update,
+            seed_remember_key: remember_key_seed,
+            ..PreferenceChanges::default()
+        };
+        self.update_returning_remember_key(update)
+            .map_err(preference_error)
+    }
+
+    fn save_language(
+        &self,
+        language: LanguageSetting,
+        remember_key_seed: Option<bool>,
+    ) -> Result<bool, PreferenceError> {
+        let update = PreferenceChanges {
+            language: Some(language),
+            seed_remember_key: remember_key_seed,
+            ..PreferenceChanges::default()
+        };
+        self.update_returning_remember_key(update)
+            .map_err(preference_error)
+    }
+
+    fn save_remember_key(&self, remember_key: bool) -> Result<(), PreferenceError> {
+        let update = PreferenceChanges {
+            remember_key: Some(remember_key),
             ..PreferenceChanges::default()
         };
         self.update(update).map_err(preference_error)
@@ -517,6 +633,7 @@ fn parse(contents: &str) -> Result<StoredPreferences, StoreError> {
             }
             KEY_REMEMBER_KEY => {
                 record.remember_key = parse_bool(value, line_number)?;
+                record.remember_key_present = true;
                 true
             }
             KEY_SELECTED_MODEL => {
