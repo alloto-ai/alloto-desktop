@@ -1049,28 +1049,21 @@ def find(page, labels):
     return None
 
 
-SUCCESS_LINES = ["Validated successfully; 1 models returned.", "验证成功，返回 1 个模型。"]
-
-
-def loopback_ready(page):
-    if find(page, [model]) is not None:
-        return True
-    return find(page, SUCCESS_LINES) is not None
-
-
 def fixture_recorded_models():
     try:
         with open(evidence_path, encoding="utf-8") as stream:
             document = json.load(stream)
     except (OSError, ValueError):
         return False
+    if not isinstance(document, dict):
+        return False
     requests = document.get("requests")
     if document.get("loopback_only") is not True or not isinstance(requests, list):
         return False
     return any(
-        (request.get("method"), request.get("path"), request.get("authenticated"),
-         request.get("status"), request.get("model")) == (
-            "GET", "/v1/models", True, 200, model)
+        isinstance(request, dict) and request.get("authenticated") is True
+        and (request.get("method"), request.get("path"), request.get("status"),
+             request.get("model"), request.get("rejected", False)) == ("GET", "/v1/models", 200, model, None)
         for request in requests
     )
 
@@ -1139,20 +1132,9 @@ if stage == "configure":
     test = find(page, TEST_KEY)
     if test is None:
         raise SystemExit(f"the Test key control is not visible; observed {observed(page)}")
-    for attempt in range(3):
-        click(page, test, f"test-key-{attempt}")
-        try:
-            page = wait_for(loopback_ready, "the loopback model list")
-            break
-        except SystemExit:
-            if attempt == 2:
-                raise
-            page = capture(f"test-retry-{attempt}")
-            test = find(page, TEST_KEY)
-            if test is None:
-                raise
-    deadline = time.time() + 30
-    while time.time() < deadline:
+    click(page, test, "test-key")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
         if fixture_recorded_models():
             break
         time.sleep(0.2)
@@ -1160,10 +1142,8 @@ if stage == "configure":
         raise SystemExit(
             "the private fixture did not record the authenticated Models request; "
             "the Test key result is not claimed")
-    clients = find(page, CLIENTS)
-    if clients is None:
-        raise SystemExit(f"the Clients navigation is not visible; observed {observed(page)}")
-    click(page, clients, "clients")
+    page = wait_for(lambda current: find(current, CLIENTS) is not None, "the Clients navigation")
+    click(page, find(page, CLIENTS), "clients")
     page = wait_for(lambda current: find(current, SELECT_ALL) is not None
                     and find(current, CONFIGURE) is not None,
                     "the client selection controls")
@@ -1214,8 +1194,10 @@ assert_configured_settings() {
   local settings=$1 key=$2 origin=$3 home=$4 originals=$5
   require_regular_file "$settings" "configured Claude Code settings" || return 1
   printf '%s' "$key" | "$PYTHON" -I -B -c '
+import hashlib
 import json
 import os
+import re
 import stat
 import sys
 
@@ -1269,8 +1251,11 @@ for part, private in (
         sys.exit(f"backup path component mode is not 700: {part}")
 if os.path.realpath(backups) != backups or not backups.startswith(state_real + os.sep):
     sys.exit("the backup root is redirected outside the synthetic Alloto state root")
-files = 0
-baseline_original = False
+# SetupStore hashes TargetContext::key() and seals both byte backups for this one write.
+target_digest = hashlib.sha256(b"claude-code@native").hexdigest()
+expected = {("files", "0.baseline"), ("rollback", "0.rollback")}
+found = set()
+mutations = set()
 for base, directories, names in os.walk(backups):
     for name in directories:
         child = os.path.join(base, name)
@@ -1286,20 +1271,23 @@ for base, directories, names in os.walk(backups):
         info = os.lstat(child)
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             sys.exit(f"backup file is not one regular non-symlink file: {name}")
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            sys.exit(f"backup file is not private: {name}")
+        if stat.S_IMODE(info.st_mode) != 0o400 or info.st_uid != os.getuid() or info.st_nlink != 1:
+            sys.exit(f"backup file is not private and sealed (expected 400): {name}")
         if not os.path.realpath(child).startswith(backups + os.sep):
             sys.exit(f"backup file is redirected outside the backup root: {name}")
-        files += 1
+        parts = os.path.relpath(child, backups).split(os.sep)
+        if (len(parts) != 4 or parts[0] != target_digest
+                or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", parts[1]) or tuple(parts[2:]) not in expected):
+            sys.exit(f"unexpected Claude Code backup path: {name}")
         with open(child, "rb") as stream:
-            data = stream.read()
-        if data == original and name.endswith(".baseline"):
-            baseline_original = True
-if files == 0 or not baseline_original:
-    sys.exit("no private .baseline file holds the exact original settings bytes")
-print(f"config: exact env.ANTHROPIC_AUTH_TOKEN/base URL/managed marker, mode=600; backups: {files} private file(s) under a private non-symlink root; one .baseline holds the exact original bytes and mode 600")
+            if stream.read() != original:
+                sys.exit(f"backup does not hold the exact original settings bytes: {name}")
+        found.add(tuple(parts[2:]))
+        mutations.add(parts[1])
+if found != expected or len(mutations) != 1:
+    sys.exit("missing the sealed files/0.baseline and rollback/0.rollback pair for one mutation")
 ' "$settings" "$origin" "$home" "$originals" || return 1
-  echo "configured settings: exact Claude auth/base/managed fields, mode=600, unrelated keys preserved; private non-symlink backup root with an exact .baseline"
+  echo "configured settings: exact Claude auth/base/managed fields, mode=600, unrelated keys preserved; sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes"
 }
 
 assert_restored_settings() {
@@ -1334,9 +1322,10 @@ requests = document.get("requests")
 if document.get("loopback_only") is not True or not isinstance(requests, list) or not requests:
     sys.exit("the loopback fixture received no request")
 for request in requests:
-    if (request.get("method"), request.get("path"), request.get("authenticated"),
-            request.get("status"), request.get("model")) != (
-            "GET", "/v1/models", True, 200, sys.argv[2]):
+    if (not isinstance(request, dict) or request.get("authenticated") is not True
+            or (request.get("method"), request.get("path"), request.get("status"),
+                request.get("model"), request.get("rejected", False)) != (
+                    "GET", "/v1/models", 200, sys.argv[2], None)):
         sys.exit("the loopback fixture recorded an unexpected request shape")
 print(f"fixture: {len(requests)} authenticated GET /v1/models request(s) with model {sys.argv[2]}; no key recorded")
 ' "$evidence" "$model" || return 1
@@ -1347,8 +1336,7 @@ print(f"fixture: {len(requests)} authenticated GET /v1/models request(s) with mo
 # the root and its synthetic HOME/TMPDIR/XDG roots, so discovery and the
 # configured files cannot escape that owned state.
 require_owned_private_layout() {
-  local root=$1 runner_temp canonical_root directory
-  runner_temp=$(canonical_dir "${RUNNER_TEMP%/}") || return 1
+  local root=$1 runner_temp=$2 canonical_root directory
   [ "$(canonical_dir "$(dirname "$root")")" = "$runner_temp" ] ||
     { echo "FAIL: the run root is not a direct child of RUNNER_TEMP" >&2; return 1; }
   canonical_root=$(canonical_dir "$root") || return 1
@@ -1385,7 +1373,7 @@ require_owned_private_layout() {
 run_window_setup() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
-  local screenshot_path=${10} summary=${11}
+  local screenshot_path=${10} summary=${11} runner_temp=${12}
   local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/stub-bin"
   local state_root="$root/app-state" settings="$root/home/.claude/settings.json"
   local originals="$root/original-settings.json" fixture_config="$root/loopback-fixture.json"
@@ -1402,7 +1390,7 @@ run_window_setup() {
   real_home=$(canonical_dir "$HOME") || fail "the runner's real home is unavailable"
   seed_claude_fixture "$home_root" "$stub_root" "$originals" ||
     fail "could not seed the private synthetic Claude Code fixture"
-  require_owned_private_layout "$root" ||
+  require_owned_private_layout "$root" "$runner_temp" ||
     fail "the synthetic HOME/TMPDIR/XDG layout is not the one owned private direct child"
   orig_mode=$(stat -f '%Lp' "$settings")
   [ "$orig_mode" = "600" ] || fail "the seeded settings are not private"
@@ -1451,6 +1439,7 @@ run_window_setup() {
     "RUNNER_ENVIRONMENT=${RUNNER_ENVIRONMENT:-}"
     "RUNNER_OS=${RUNNER_OS:-}"
     "RUNNER_ARCH=${RUNNER_ARCH:-}"
+    "RUNNER_TEMP=$runner_temp"
     "ALLOTO_TEST_ENDPOINT_PORT=$port"
   )
   echo "Launching the installed test-endpoint copy with the synthetic HOME, the allowlisted environment, and the bounded loopback profile"
@@ -1520,7 +1509,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
       echo "Configured launch profile: deny network-inbound and network-outbound; allow only outbound TCP to the one fixture port (\`remote tcp localhost:$port\`), then deny every IPv6 outbound; deny read/write of the runner's real \`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`, and \`Library/Application Support/Alloto\`."
       echo "Observed with that profile: \`$network_observed\` (IPv4 TCP to the fixture port allowed; same-port IPv6, a wrong loopback port, and UDP denied; all four controls were reachable outside before and after, so denial is not confused with absence)."
       echo "Observed real-root confinement: \`$confinement_observed\` (every existing real client/Alloto root read-denied; the exact deny-write rule denied an owned canary; the launched app still wrote its owned synthetic root)."
-      echo "Runner markers passed to the app exactly as the hosted runner set them: \`GITHUB_ACTIONS\`, \`RUNNER_ENVIRONMENT\`, \`RUNNER_OS=macOS\`, \`RUNNER_ARCH=ARM64\`; the app ran with \`env -i\` and only the allowlisted HOME/TMPDIR/XDG/PATH/marker/port values."
+      echo "Runner markers passed to the app exactly as the hosted runner set them: \`GITHUB_ACTIONS\`, \`RUNNER_ENVIRONMENT\`, \`RUNNER_OS=macOS\`, \`RUNNER_ARCH=ARM64\`; the app ran with \`env -i\` and the explicit allowlist, including the same canonical \`RUNNER_TEMP\` used to create the run root."
       echo ""
       echo "- package DMG: \`$(basename "$dmg")\`"
       echo "- DMG bytes: $dmg_bytes"
@@ -1534,7 +1523,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
       echo "- interactions: Paste -> Test key -> Clients -> Select all -> Configure selected -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Test key was accepted"
       echo "- loopback fixture: $fixture_line authenticated \`GET /v1/models\` request(s) with the fixed synthetic key and model \`$model\`; the key value was not recorded or printed"
       echo "- Claude Code configuration (synthetic HOME): file mode 600; \`env.ANTHROPIC_BASE_URL\` exactly the loopback origin, \`env.ANTHROPIC_AUTH_TOKEN\` exactly the synthetic key (not printed), \`env.ALLOTO_MANAGED=1\`, and unrelated env/permission entries preserved"
-      echo "- Alloto backups: the backup root and every descendant are real, contained, non-symlink directories mode 700 and files mode 600; one \`.baseline\` holds the exact original settings bytes and mode 600"
+      echo "- Alloto backups: private, contained, non-symlink directories mode 700; the native Claude Code mutation's \`files/0.baseline\` and \`rollback/0.rollback\` are both sealed mode 400 and hold the exact original settings bytes"
       echo "- Undo: the exact original Claude Code settings bytes and mode were restored ($restored_digest)"
       echo "- final capture: \`$(basename "$screenshot_path")\` sha256 \`$screenshot_digest\` (visual record only; not evidence of the result)"
       echo "- launch path: installed copy only; the build-tree app was never launched"
@@ -1679,7 +1668,11 @@ main() {
   fi
 
   local root attempt out app packaged_exe dmg
-  root=$(mktemp -d "${RUNNER_TEMP%/}/alloto-installed-smoke-XXXXXX")
+  local runner_temp=$RUNNER_TEMP
+  if [ "$mode" = "window-setup" ]; then
+    runner_temp=$(canonical_dir "$runner_temp") || fail "the hosted RUNNER_TEMP is unavailable"
+  fi
+  root=$(mktemp -d "${runner_temp%/}/alloto-installed-smoke-XXXXXX")
   attempt=$(find_attempt "$repo_root")
   out="$attempt/out"
   [ ! -L "$out" ] || fail "packaging output directory must not be a symlink: $out"
@@ -1763,7 +1756,7 @@ main() {
   if [ "$mode" = "window-setup" ]; then
     run_window_setup "$repo_root" "$root" "$installed_path" "$installed_digest" \
       "$packaged_digest" "$mounted_digest" "$dmg" "$dmg_bytes" "$dmg_digest" \
-      "$screenshot_path" "$summary"
+      "$screenshot_path" "$summary" "$runner_temp"
     echo "Run root retained for inspection: $root"
     return 0
   fi

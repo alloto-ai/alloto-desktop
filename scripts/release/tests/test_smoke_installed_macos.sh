@@ -640,12 +640,15 @@ grep -q 'contains ALLOTO_TEST_ENDPOINT_PORT' "$work/variant-stray-marker.log" ||
 # loopback fixture and the real macOS sandbox, and a fake OCR/click state
 # machine. No real app, credential, or user config is involved.
 mkdir -p "$fake_repo/scripts/client-verification" "$work/temp"
+ln -s "$work" "$work/temp-parent-alias"
 cp "$repo_root/scripts/client-verification/loopback_server.py" \
   "$fake_repo/scripts/client-verification/loopback_server.py"
 printf '0' >"$work/window-state"
 cat >"$work/fake-window-app" <<'FAKE_WINDOW_APP'
 #!/bin/bash
 # ALLOTO_TEST_ENDPOINT_PORT
+set -euo pipefail
+printf '%s\n' "${RUNNER_TEMP:-unset}" >"$TMPDIR/runner-temp-observed"
 exec /bin/sleep 60
 FAKE_WINDOW_APP
 chmod +x "$work/fake-window-app"
@@ -681,6 +684,7 @@ FAKE_PBCOPY
 cat >"$work/fake-action-xcrun" <<'FAKE_ACTION_XCRUN'
 #!/usr/bin/env python3
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -710,13 +714,18 @@ with open(os.path.join(root, "loopback-fixture.json"), encoding="utf-8") as stre
 screens = {
     0: ["Paste", "Test key", "Connect", "Clients"],
     1: ["Test key", "Paste", "Connect", "Clients"],
-    2: ["Validated successfully; 1 models returned.", "alloto-loopback-fixture-model", "Clients"],
+    2: ["Clients"],  # Test key success has no OCR-visible text.
     3: ["Select all", "Configure selected", "Claude Code", "Clients"],
     4: ["Configure selected", "Select all", "Claude Code", "Clients"],
     5: ["Undo", "Undo all", "Configuration results"],
     6: ["Undo", "Undo all", "Configuration results"],
 }
 if script.endswith("macos-ocr-text.swift"):
+    if state == 2:
+        with open(os.path.join(root, "loopback-evidence.json"), encoding="utf-8") as stream:
+            requests = json.load(stream)["requests"]
+        if not any(record["authenticated"] is True and record["status"] == 200 for record in requests):
+            sys.exit("OCR ran before the fixture recorded the authenticated request")
     entries = [
         {"text": text, "confidence": 1.0, "x": 20, "y": 20 + index * 30,
          "width": 160, "height": 20}
@@ -757,31 +766,24 @@ elif state == 4:
     with open(settings, "w", encoding="utf-8") as stream:
         json.dump(payload, stream)
     os.chmod(settings, 0o600)
-    rollback = os.path.join(
-        root, "home", "Library", "Application Support", "Alloto", "desktop",
-        "backups", "d" * 64, "mutation-1", "rollback")
-    files = os.path.join(
-        root, "home", "Library", "Application Support", "Alloto", "desktop",
-        "backups", "d" * 64, "mutation-1", "files")
-    backups = os.path.join(
-        root, "home", "Library", "Application Support", "Alloto", "desktop", "backups")
     state_dir = os.path.join(
         root, "home", "Library", "Application Support", "Alloto", "desktop")
+    backups = os.path.join(state_dir, "backups")
+    digest = hashlib.sha256(b"claude-code@native").hexdigest()
+    mutation = os.path.join(backups, digest, "18f-12345-0")
+    rollback = os.path.join(mutation, "rollback")
+    files = os.path.join(mutation, "files")
     private_directories(os.path.dirname(state_dir))
     private_directories(state_dir)
     private_directories(backups)
-    private_directories(os.path.join(backups, "d" * 64))
-    private_directories(os.path.join(backups, "d" * 64, "mutation-1"))
+    private_directories(os.path.dirname(mutation))
+    private_directories(mutation)
     private_directories(rollback)
     private_directories(files)
-    backup = os.path.join(rollback, "settings-0")
-    with open(backup, "wb") as stream:
-        stream.write(original)
-    os.chmod(backup, 0o600)
-    baseline = os.path.join(files, "0.baseline")
-    with open(baseline, "wb") as stream:
-        stream.write(original)
-    os.chmod(baseline, 0o600)
+    for path in (os.path.join(files, "0.baseline"), os.path.join(rollback, "0.rollback")):
+        with open(path, "wb") as stream:
+            stream.write(original)
+        os.chmod(path, 0o400)
 elif state == 5:
     shutil.copyfile(originals, settings)
     os.chmod(settings, 0o600)
@@ -804,7 +806,7 @@ run_window_setup_fixture() {
     RUNNER_ENVIRONMENT=github-hosted \
     RUNNER_OS=macOS \
     RUNNER_ARCH=ARM64 \
-    RUNNER_TEMP="$work/temp" \
+    RUNNER_TEMP="$work/temp-parent-alias/temp/" \
     PATH="$work/fake-bin:$PATH" \
     SHASUM=/usr/bin/shasum \
     HDIUTIL="$work/fake-bin/hdiutil" \
@@ -846,6 +848,8 @@ grep -q 'fixture: 1 authenticated GET /v1/models request' "$work/window-setup.lo
   fail "the window-setup lane did not assert the loopback Models request"
 grep -q 'configured settings: exact Claude auth/base/managed fields' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the exact configured auth fields"
+grep -q 'sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes' \
+  "$work/window-setup.log" || fail "the window-setup lane did not prove both sealed backups"
 grep -q 'restored settings: exact original bytes' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the exact restored bytes"
 grep -q 'only IPv4 TCP to the fixture port was allowed inside' "$work/window-setup.log" ||
@@ -856,6 +860,10 @@ grep -q 'Real runner client configuration' "$work/window-setup.md" &&
   fail "the smoke summary claimed the workflow-level real-config hash"
 grep -q 'visual record only' "$work/window-setup.md" ||
   fail "the window-setup summary did not limit the screenshot to a visual record"
+for launch_observation in "$work"/temp/alloto-installed-smoke-*/tmp/runner-temp-observed; do
+  [ "$(cat "$launch_observation")" = "$(cd "$work/temp" && pwd -P)" ] ||
+    fail "the installed fixture app did not receive canonical RUNNER_TEMP"
+done
 fixture_key=$(python3 -I -B -c '
 import glob
 import json
