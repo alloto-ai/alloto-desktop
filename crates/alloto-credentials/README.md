@@ -281,6 +281,51 @@ step. The helper scripts get executable paths from
 they work when hosted CI sets `CARGO_TARGET_DIR`. Each pinned fixture is built
 with its own `CARGO_TARGET_DIR` under its directory.
 
+## Explicit reauthorization trial (disposable guest)
+
+The cross-build checks stop at denial. The trial helper
+`scripts/tests/credentials_native_reauth.py` exercises the real prompt and the
+full lifecycle in one throwaway keychain:
+
+```sh
+ALLOTO_NATIVE_CREDENTIAL_TEST=1 \
+ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1 \
+ALLOTO_CREDENTIAL_PROBE_BIN=/path/keychain_probe \
+ALLOTO_CREDENTIAL_PINNED_READER_BIN=pinned-380a224-reader \
+python3 scripts/tests/credentials_native_reauth.py --evidence-dir /path/evidence
+```
+
+It writes with the current build, reopens it, expects the pinned old reader to
+be denied without a prompt, then lets the old reader ask for real
+reauthorization. The old fixture accepts `ALLOTO_ALLOW_INTERACTION=1` only for
+this trial; the cross-build checks keep prompts disabled. Synthetic keystrokes
+are posted first, but the password field is inside macOS secure input, so the
+trial records whether they were dropped and then sets the same field and presses
+the real `Allow` button through Accessibility. That is an explicit authorization
+of the SecurityAgent prompt, not an ACL edit or an "allow any application"
+shortcut. The trial then checks the old and current readers, removes the item,
+and requires the old reader, the current status, and an attributes-only query to
+report absence. Evidence is `trial.json` plus a window-only screenshot of the
+prompt; the synthetic key and keychain password are never written there.
+
+The prompt is observed only through its own `SecurityAgent` window. A full-screen
+capture would request Screen Recording and is deliberately not used. This is a
+disposable-guest trial, not a hosted-CI step. It does not prove the ordinary
+window's GUI save path: on the current main branch, Save is gated on an explicit
+Test request, and that Test uses the production model endpoint. No external or
+production endpoint is allowed in this trial, so the ordinary-window save/test
+capability is reported separately and remains blocked until an approved isolated
+endpoint is available.
+
+`scripts/tests/credentials_ordinary_window_probe.py` observes that ordinary
+window separately. It launches the actual `alloto-desktop` binary with no
+arguments, captures only its window, and records the OCR text. On main it opens
+the Key screen with `Save key`, `Test key`, and `Load saved key`; with no draft,
+Save and Test are disabled and no key is stored. The probe never clicks Test or
+Save and never types a key. A native probe pass therefore does not stand in for
+a main-app save/reopen trial; the latter still needs the approved endpoint and a
+keychain item created by the actual app build.
+
 The Windows test checks that `CredentialStore::native()` returns
 `CredentialError::Unavailable` and does not touch Credential Manager.
 
