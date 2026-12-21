@@ -113,7 +113,8 @@ mounted `/Volumes/My Shared Files` volume, and that volume's runner
 `inputs/task.json` job plus the extracted `.tart-ci-source.json` that bind this
 run to the transferred source. It writes only below a new
 `~/ci-work/alloto-overlay-trial-*` root and copies evidence to
-`TART_CI_ARTIFACTS_DIR` before the disposable VM is removed.
+`TART_CI_ARTIFACTS_DIR` before the disposable VM is removed, apart from the
+documented guest-account preference writes.
 
 ## GUI observation and input in the disposable guest
 
@@ -197,7 +198,10 @@ manifest carries the preferences plan.
    normal reopen, and never enables automatic updates.
 10. The recovery leg uses its own install root and is seeded byte-for-byte from
     the captured old-GUI baseline before any new version is installed or
-    launched there; the seeded digest must equal the baseline digest. A
+    launched there; the seeded digest must equal the baseline digest. Before
+    seeding, the harness rechecks the local APFS Data volume and opens every
+    parent without following symlinks, even if the preference file is absent.
+    An existing file is replaced only if it matches the upgrade leg's record. A
     controlled exit-23 failure of the newly installed copy leaves that native
     file byte-identical; the new version is never successfully launched in this
     leg, and manually restoring the verified old bundle to the recovery install
@@ -234,10 +238,10 @@ manifest carries the preferences plan.
 
 The guest writes `evidence.json`, `SUMMARY.md`, `manifest.json`, `logs/`, and
 window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
-Persistence runs also record `*-upscaled.png` OCR inputs, the parsed native file
-and directory chain, uniquely labelled `*-phase-before/after` transition
-screenshots, the exact language-marker text, and the selected-language/about
-version screenshots. Keep
+Persistence runs also record the parsed native file and directory chain. Each
+Settings witness (language, About version, and before/after edits) references
+its own window screenshot, upscaled OCR input, and OCR output JSON by path and
+SHA-256. Keep
 the build manifest next to it so DMG checksums, commit IDs, and installed
 witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts

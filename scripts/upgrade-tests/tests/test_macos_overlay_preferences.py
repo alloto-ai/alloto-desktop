@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import os
 import plistlib
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 OVERLAY = HERE.parent / "macos-overlay"
@@ -71,6 +77,23 @@ class CommittedPlanTests(unittest.TestCase):
             "row_labels": ["Updates", "更新"],
             "control_position": "rightmost",
         }
+        with self.assertRaises(guest_trial.TrialError):
+            validator_for(plan)._validate_preferences_plan()
+
+    def test_second_edit_rejects_all_switches_even_when_disabling_them(self) -> None:
+        for field in ("auto_update", "sync_new_models"):
+            with self.subTest(field=field):
+                plan = load_plan()
+                plan["second_change"] = {
+                    "field": field, "value": False, "screen": "settings",
+                    "row_labels": ["Switch"], "control_position": "rightmost",
+                }
+                with self.assertRaises(guest_trial.TrialError):
+                    validator_for(plan)._validate_preferences_plan()
+
+    def test_remember_choice_cannot_be_retargeted_to_the_updater(self) -> None:
+        plan = load_plan()
+        plan["remember_choice"]["field"] = "auto_update"
         with self.assertRaises(guest_trial.TrialError):
             validator_for(plan)._validate_preferences_plan()
 
@@ -202,6 +225,166 @@ class DataVolumeTests(unittest.TestCase):
         with self.assertRaises(guest_trial.TrialError):
             guest_trial.account_data_volume_record(
                 self.home, self.df, not_apfs, self.root_volume)
+
+
+def digest(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+class RecoverySeedTests(unittest.TestCase):
+    # These files exist only in the unit test's temporary fixture, not an account's Library.
+    baseline = (b"version=1\nlanguage=chinese\nsync_new_models=false\nauto_update=false\n"
+                b"remember_key=false\nselected_model=\ntarget_scope=all\n")
+
+    def setUp(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.trial = validator_for(load_plan())
+        self.trial.root = root / "work"
+        self.backup = self.trial.root / "backup"
+        self.backup.mkdir(parents=True)
+        self.trial.native_home = root / "account"
+        self.path = self.trial.native_preferences = (self.trial.native_home /
+            "Library/Application Support/Alloto/desktop/preferences")
+        self.path.parent.mkdir(parents=True, mode=0o700)
+        self.path.parent.parent.chmod(0o700)
+        self.trial.account_volume = {"apfs": True, "st_dev": root.stat().st_dev,
+                                     "device": "/dev/disk3s5", "mount_point": "/System/Volumes/Data"}
+        self.trial.prove_account_data_volume = lambda: self.trial.account_volume
+        self.trial.log = lambda *args, **kwargs: None
+        self.trial.persist_upgrade_digest = digest(self.baseline.replace(b"chinese", b"english"))
+        self.parent_mount = "/dev/disk3s5 1 1 1 1% /System/Volumes/Data"
+
+    def seed(self) -> dict:
+        def df(command, **kwargs):
+            self.assertEqual(command, [str(guest_trial.DF), "-P", str(self.path.parent)])
+            return subprocess.CompletedProcess(command, 0,
+                f"Filesystem 512-blocks Used Available Capacity Mounted on\n{self.parent_mount}\n", "")
+
+        with patch.object(guest_trial, "must", side_effect=df):
+            return self.trial.seed_native_preferences({"sha256": digest(self.baseline)},
+                                                      self.baseline, "seed")
+
+    def test_ancestor_symlink_is_rejected_before_writing_an_absent_file(self) -> None:
+        library = self.trial.native_home / "Library"
+        redirected = library.with_name("redirected")
+        library.rename(redirected)
+        library.symlink_to(redirected, target_is_directory=True)
+        with self.assertRaises(guest_trial.TrialError):
+            self.seed()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_account_home_symlink_is_also_rejected_before_any_write(self) -> None:
+        home = self.trial.native_home
+        redirected = home.with_name("redirected")
+        home.rename(redirected)
+        home.symlink_to(redirected, target_is_directory=True)
+        with self.assertRaises(guest_trial.TrialError):
+            self.seed()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_cross_device_ancestor_is_rejected_before_writing_an_absent_file(self) -> None:
+        fstat = os.fstat
+        library = (self.trial.native_home / "Library").stat()
+
+        def other_device(fd: int):
+            info = fstat(fd)
+            if info.st_ino == library.st_ino and info.st_dev == library.st_dev:
+                return SimpleNamespace(st_dev=info.st_dev + 1, st_mode=info.st_mode,
+                                       st_uid=info.st_uid)
+            return info
+
+        with patch.object(guest_trial.os, "fstat", side_effect=other_device):
+            with self.assertRaises(guest_trial.TrialError):
+                self.seed()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_volume_proof_failure_leaves_the_absent_file_and_parent_untouched(self) -> None:
+        with patch.object(self.trial, "prove_account_data_volume",
+                          side_effect=guest_trial.TrialError("not local APFS")):
+            with self.assertRaises(guest_trial.TrialError):
+                self.seed()
+        self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_parent_mount_must_match_data_volume_even_when_stat_devices_match(self) -> None:
+        for mount in ("server:/share 1 1 1 1% /Volumes/share", "/dev/disk3s1s1 1 1 1 1% /"):
+            with self.subTest(mount=mount):
+                self.parent_mount = mount
+                with self.assertRaises(guest_trial.TrialError):
+                    self.seed()
+                self.assertEqual(list(self.path.parent.iterdir()), [])
+
+    def test_existing_unrelated_record_is_not_replaced_or_backed_up(self) -> None:
+        unrelated = self.baseline.replace(b"remember_key=false", b"remember_key=true")
+        self.path.write_bytes(unrelated)
+        self.path.chmod(0o600)
+        with self.assertRaises(guest_trial.TrialError):
+            self.seed()
+        self.assertEqual(self.path.read_bytes(), unrelated)
+        self.assertEqual(list(self.backup.iterdir()), [])
+
+    def test_seed_into_valid_empty_parent_preserves_exact_bytes(self) -> None:
+        self.assertTrue(self.seed()["byte_identical"])
+        self.assertEqual(self.path.read_bytes(), self.baseline)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_seed_backs_up_only_the_known_upgrade_record(self) -> None:
+        upgraded = self.baseline.replace(b"chinese", b"english")
+        self.path.write_bytes(upgraded)
+        self.path.chmod(0o600)
+        seed = self.seed()
+        self.assertEqual(self.path.read_bytes(), self.baseline)
+        self.assertEqual(Path(seed["replaced_upgrade_record"]["backup"]).read_bytes(), upgraded)
+
+
+class SettingsWitnessTests(unittest.TestCase):
+    def test_repeated_language_and_about_witnesses_retain_each_exact_ocr_pair(self) -> None:
+        trial = validator_for(load_plan())
+        trial.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        trial.shots_dir = trial.root / "screenshots"
+        trial.shots_dir.mkdir()
+        trial.ocr_helper = Path("ocr.swift")
+        trial.log = lambda *args, **kwargs: None
+        trial.gui_scroll = lambda *args: None
+        trial.gui_click = lambda *args: None
+        trial.gui_bounds = lambda pid: ({"number": pid, "x": 0, "y": 0,
+                                         "width": 200, "height": 100, "pid": pid}, "")
+
+        def fake_capture(command, **kwargs):
+            path = Path(command[-1])
+            if command[0] == str(guest_trial.SCREENCAPTURE):
+                path.write_bytes(path.stem.encode())
+            return subprocess.CompletedProcess(command, 0, "pixelWidth: 200\npixelHeight: 100\n", "")
+
+        def fake_ocr(helper, image, *args, **kwargs):
+            phase = Path(image).read_text()
+            texts = ["Settings", "Language", "Currently using: English"]
+            texts.append("Version " + ("0.1.0" if phase.startswith("old-") else "0.1.1"))
+            output = json.dumps([{"text": text, "x": 0, "y": 0} for text in texts])
+            return subprocess.CompletedProcess([], 0, output, "")
+
+        trial.gui_swift = fake_ocr
+        with patch.object(guest_trial, "result", side_effect=fake_capture), \
+                patch.object(guest_trial.time, "sleep"):
+            records = [trial.gui_verify_language(1, "english", "old-language"),
+                       trial.gui_verify_about_version(1, "0.1.0", "old-about"),
+                       trial.gui_verify_language(2, "english", "new-language"),
+                       trial.gui_verify_about_version(2, "0.1.1", "new-about")]
+            with self.assertRaises(guest_trial.TrialError):
+                trial.gui_verify_language(2, "english", "old-language")
+        paths = set()
+        for record in records:
+            screenshot = trial.root / record["screenshot"]
+            ocr_input = trial.root / record["ocr"]["input"]["file"]
+            ocr_output = trial.root / record["ocr"]["output"]["file"]
+            for path, sha in ((screenshot, record["screenshot_sha256"]),
+                              (ocr_input, record["ocr"]["input"]["sha256"]),
+                              (ocr_output, record["ocr"]["output"]["sha256"])):
+                self.assertEqual(digest(path.read_bytes()), sha)
+                paths.add(path)
+            self.assertEqual(ocr_input.read_text(), screenshot.stem)
+            self.assertEqual([entry["text"] for entry in json.loads(ocr_output.read_text())],
+                             record["texts"])
+        self.assertEqual(len(paths), 12)
 
 
 if __name__ == "__main__":

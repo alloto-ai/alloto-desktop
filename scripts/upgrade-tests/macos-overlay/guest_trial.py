@@ -55,6 +55,7 @@ import sys
 import tempfile
 import time
 import traceback
+from contextlib import contextmanager
 from pathlib import Path
 
 CHUNK = 1024 * 1024
@@ -83,6 +84,7 @@ LOCAL_MOUNT_DEVICE = re.compile(r"/dev/disk\d+(?:s\d+)+")
 APPROVED_PREFERENCES_COMPONENTS = ["Library", "Application Support", "Alloto", "desktop", "preferences"]
 PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
 LAYOUT_VERSION = 1
+PREFERENCES_LIMIT = 1024 * 1024
 START = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
@@ -461,12 +463,13 @@ class Trial:
         self.phase_screenshots: dict[str, dict] = {}
         self.persist_baseline: dict | None = None
         self.persist_baseline_bytes: bytes | None = None
+        self.persist_upgrade_digest: str | None = None
         self.manifest_path = within(self.source, Path(args.manifest), "manifest")
         self.manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         self._validate_inputs()
         self.preferences_plan = self.manifest.get("preferences")
-        self.native_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-        if (not self.native_home.is_absolute() or self.native_home.parent is None
+        self.native_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        if (self.native_home.anchor != "/" or self.native_home == Path("/")
                 or ".." in self.native_home.parts):
             fail(f"the effective account home is not a usable absolute path: {self.native_home}")
         self.native_preferences = self.native_home.joinpath(*APPROVED_PREFERENCES_COMPONENTS)
@@ -642,66 +645,35 @@ class Trial:
                     isinstance(label, str) and label for label in labels):
                 fail(f"language.segment_labels.{name} must be a non-empty string list")
 
-        def validate_switch_change(name: str, change: dict) -> None:
-            field = change.get("field")
-            if field not in known_keys or field in ("version", "language"):
-                fail(f"{name}.field is not an approved switch field: {field!r}")
-            if not isinstance(change.get("value"), (bool, str)):
-                fail(f"{name}.value must be a boolean or string")
-            if field == "auto_update" and change.get("value") is True:
-                fail(f"{name} must not enable automatic updates; the ordinary launch "
-                     "cannot persist that choice")
-            labels = change.get("row_labels")
+        remember = plan.get("remember_choice")
+        if (not isinstance(remember, dict) or remember.get("field") != "remember_key"
+                or remember.get("value") is not False):
+            fail("remember_choice must turn off remember_key")
+        for name in ("row_labels", "control_anchor_labels"):
+            if name == "control_anchor_labels" and name not in remember:
+                continue
+            labels = remember.get(name)
             if not isinstance(labels, list) or not labels or not all(
                     isinstance(label, str) and label for label in labels):
-                fail(f"{name}.row_labels must be a non-empty string list")
-            if change.get("screen") not in ("settings", "key"):
-                fail(f"{name}.screen must be 'settings' or 'key'")
-            if change.get("control_position") not in ("rightmost", "leftmost"):
-                fail(f"{name}.control_position must be 'rightmost' or 'leftmost'")
-            offset = change.get("click_offset", 0)
-            if not isinstance(offset, (int, float)) or abs(offset) > 120:
-                fail(f"{name}.click_offset must be a small number of points")
-            anchor_labels = change.get("control_anchor_labels")
-            if anchor_labels is not None:
-                if not isinstance(anchor_labels, list) or not anchor_labels or not all(
-                        isinstance(label, str) and label for label in anchor_labels):
-                    fail(f"{name}.control_anchor_labels must be a non-empty string list")
-            offsets = change.get("control_offsets")
-            if offsets is not None:
-                if not isinstance(offsets, list) or not offsets or not all(
-                        isinstance(value, (int, float)) and abs(value) <= 120 for value in offsets):
-                    fail(f"{name}.control_offsets must be a non-empty list of small numbers")
-
-        remember = plan.get("remember_choice")
-        if not isinstance(remember, dict):
-            fail("the preferences plan has no remember_choice object")
-        validate_switch_change("remember_choice", remember)
+                fail(f"remember_choice.{name} must be a non-empty string list")
+        if remember.get("screen") not in ("settings", "key"):
+            fail("remember_choice.screen must be 'settings' or 'key'")
+        if remember.get("control_position") not in ("rightmost", "leftmost"):
+            fail("remember_choice.control_position must be 'rightmost' or 'leftmost'")
+        offsets = remember.get("control_offsets", [-24, -40, -8])
+        if not isinstance(offsets, list) or not offsets or not all(
+                isinstance(value, (int, float)) and abs(value) <= 120 for value in offsets):
+            fail("remember_choice.control_offsets must be a non-empty list of small numbers")
 
         second = plan.get("second_change")
-        if not isinstance(second, dict):
-            fail("the preferences plan has no second_change object")
-        if second.get("field") == language.get("field"):
-            # The second edit is an explicit language selection, used to prove a
-            # distinct persisted transition (chinese -> english) without ever
-            # enabling the automatic updater.
-            if second.get("value") not in ("english", "chinese"):
-                fail("second_change.value must be 'english' or 'chinese'")
-            if second.get("value") == language.get("selected_value"):
-                fail("second_change language must differ from the already selected language")
-            if second.get("screen") != "settings":
-                fail("a second language change must be on the settings screen")
-            labels = second.get("segment_labels")
-            if not isinstance(labels, list) or not labels or not all(
-                    isinstance(label, str) and label for label in labels):
-                fail("second_change.segment_labels must be a non-empty string list")
-            if not set(labels).issubset(set(language["segment_labels"][second["value"]])):
-                fail("second_change.segment_labels must use the plan's exact language "
-                     "segment text")
-        else:
-            validate_switch_change("second_change", second)
-        if remember["field"] == second["field"]:
-            fail("remember_choice and second_change must use different fields")
+        if (not isinstance(second, dict) or second.get("field") != "language"
+                or second.get("screen") != "settings" or second.get("value") not in ("english", "chinese")
+                or second["value"] == language["selected_value"]):
+            fail("second_change must select a distinct explicit language in Settings")
+        labels = second.get("segment_labels")
+        if not isinstance(labels, list) or not labels or not all(
+                label in segments[second["value"]] for label in labels):
+            fail("second_change.segment_labels must use the plan's exact language segment text")
         ui = plan.get("ui")
         if not isinstance(ui, dict):
             fail("the preferences plan has no ui object")
@@ -760,7 +732,7 @@ class Trial:
             env.pop(name, None)
         env["HOME"] = str(self.native_home)
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"
-        env["USER"] = pwd.getpwuid(os.getuid()).pw_name
+        env["USER"] = pwd.getpwuid(os.geteuid()).pw_name
         env["LOGNAME"] = env["USER"]
         env["SHELL"] = env.get("SHELL") or "/bin/zsh"
         return env
@@ -778,28 +750,53 @@ class Trial:
         if record.get("exit_status") != 0:
             fail(f"{label}: normal quit exited {record.get('exit_status')!r}, expected 0")
 
+    @contextmanager
+    def native_preferences_parent(self, label: str, *, allow_missing: bool = False):
+        path = self.native_preferences
+        if path != self.native_home.joinpath(*APPROVED_PREFERENCES_COMPONENTS):
+            fail(f"{label}: not the approved native preferences path: {path}")
+        if not self.account_volume or self.account_volume.get("apfs") is not True:
+            fail(f"{label}: no local APFS Data volume proof")
+        device = self.account_volume["st_dev"]
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd = os.open("/", flags)
+        chain = []
+        current = Path("/")
+        alloto_root = path.parent.parent
+        try:
+            for name in path.parent.parts[1:]:
+                current /= name
+                try:
+                    next_fd = os.open(name, flags, dir_fd=fd)
+                except FileNotFoundError:
+                    if allow_missing and self.native_home in current.parents:
+                        yield None, chain
+                        return
+                    fail(f"{label}: native preferences ancestor is missing: {current}")
+                except OSError as exc:
+                    fail(f"{label}: cannot open real native preferences ancestor {current}: {exc}")
+                os.close(fd)
+                fd = next_fd
+                info = os.fstat(fd)
+                mode = stat.S_IMODE(info.st_mode)
+                if current == self.native_home or self.native_home in current.parents:
+                    if info.st_dev != device:
+                        fail(f"{label}: {current} is not on the account's local APFS Data volume")
+                if current in (alloto_root, path.parent) and (mode != 0o700 or info.st_uid != os.geteuid()):
+                    fail(f"{label}: product directory must be account-owned with mode 0700: {current}")
+                chain.append({"path": str(current), "mode": f"{mode:04o}",
+                              "uid": info.st_uid, "device": info.st_dev})
+            yield fd, chain
+        finally:
+            os.close(fd)
+
     def native_preferences_baseline(self) -> dict:
         """Prove the approved native path starts absent; never prefill it."""
         path = self.native_preferences
-        if path.exists() or path.is_symlink():
-            fail(f"the approved native preferences path already exists before the first "
-                 f"launch; refusing to overwrite or trust it: {path}")
-        current = self.native_home
-        ancestors = []
-        for component in APPROVED_PREFERENCES_COMPONENTS[:-1]:
-            current = current / component
-            if current.exists() or current.is_symlink():
-                if current.is_symlink() or not current.is_dir():
-                    fail(f"a native preferences ancestor is not a real directory: {current}")
-                info = current.stat()
-                ancestors.append({
-                    "path": str(current),
-                    "mode": f"{stat.S_IMODE(info.st_mode):04o}",
-                    "uid": info.st_uid,
-                })
-        alloto_root = self.native_home / "Library" / "Application Support" / "Alloto"
-        if alloto_root.exists() or alloto_root.is_symlink():
-            fail(f"the disposable guest account already has Alloto state: {alloto_root}")
+        with self.native_preferences_parent("initial baseline", allow_missing=True) as (_, ancestors):
+            alloto_root = path.parent.parent
+            if any(entry["path"] == str(alloto_root) for entry in ancestors):
+                fail(f"the disposable guest account already has Alloto state: {alloto_root}")
         record = {
             "path": str(path),
             "path_from_account_home": APPROVED_PREFERENCES_COMPONENTS,
@@ -814,24 +811,37 @@ class Trial:
         return record
 
     def parse_native_preferences(self, label: str) -> dict:
+        with self.native_preferences_parent(label) as (parent_fd, chain):
+            return self.read_native_preferences(label, parent_fd, chain)
+
+    def read_native_preferences(self, label: str, parent_fd: int, chain: list[dict], *,
+                                allow_missing: bool = False) -> dict | None:
         path = self.native_preferences
-        if path.is_symlink() or not path.is_file():
-            fail(f"{label}: the native preferences record is missing, not regular, or a symlink: {path}")
-        info = path.stat()
-        if info.st_uid != os.getuid():
-            fail(f"{label}: the native preferences record is owned by uid {info.st_uid}, not {os.getuid()}")
-        if stat.S_IMODE(info.st_mode) != 0o600:
-            fail(f"{label}: the native preferences record mode is "
-                 f"{stat.S_IMODE(info.st_mode):04o}, expected 0600")
-        if info.st_size <= 0 or info.st_size > 1024 * 1024:
-            fail(f"{label}: the native preferences record has implausible size {info.st_size}")
-        text = path.read_text(encoding="utf-8")
+        account_device = self.account_volume["st_dev"]
+        try:
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
+        except FileNotFoundError:
+            if allow_missing:
+                return None
+            fail(f"{label}: the native preferences record is missing: {path}")
+        except OSError as exc:
+            fail(f"{label}: cannot open the native preferences record {path}: {exc}")
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_dev != account_device
+                    or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                fail(f"{label}: expected a regular, unlinked-to-other-paths 0600 account file "
+                     f"on the APFS Data volume: {path}")
+            if not 0 < info.st_size <= PREFERENCES_LIMIT:
+                fail(f"{label}: the native preferences record has implausible size {info.st_size}")
+            payload = stream.read(PREFERENCES_LIMIT + 1)
+            if len(payload) != info.st_size:
+                fail(f"{label}: the native preferences record changed size during read")
+        text = payload.decode("utf-8")
         values: dict[str, object] = {}
-        raw_lines = []
         for number, line in enumerate(text.splitlines(), 1):
             if not line.strip():
                 continue
-            raw_lines.append(line)
             key, separator, value = line.partition("=")
             if not separator:
                 fail(f"{label}: native preferences line {number} has no '='")
@@ -862,37 +872,12 @@ class Trial:
         for key in self.preferences_plan["expected_keys"]:
             if key not in values:
                 fail(f"{label}: native preferences record is missing expected key {key!r}")
-        account_device = os.stat(self.native_home).st_dev
-        if info.st_dev != account_device:
-            fail(f"{label}: the native preferences record is not on the account home's "
-                 f"Data volume")
-        chain = []
-        current = self.native_home
-        for component in APPROVED_PREFERENCES_COMPONENTS[:-1]:
-            current = current / component
-            if current.is_symlink() or not current.is_dir():
-                fail(f"{label}: native preferences ancestor is not a real directory: {current}")
-            current_info = current.stat()
-            chain.append({
-                "path": str(current),
-                "mode": f"{stat.S_IMODE(current_info.st_mode):04o}",
-                "uid": current_info.st_uid,
-            })
-        if path.parent.is_symlink() or not path.parent.is_dir():
-            fail(f"{label}: native preferences parent is not a real directory: {path.parent}")
-        if stat.S_IMODE(path.parent.stat().st_mode) != 0o700:
-            fail(f"{label}: native preferences directory mode is "
-                 f"{stat.S_IMODE(path.parent.stat().st_mode):04o}, expected 0700")
-        for entry in chain[-2:]:
-            if entry["mode"] != "0700":
-                fail(f"{label}: product-created directory {entry['path']} has mode "
-                     f"{entry['mode']}, expected 0700")
         record = {
             "path": str(path),
             "account_home": str(self.native_home),
             "values": values,
             "raw": text,
-            "sha256": sha256_file(path),
+            "sha256": sha256_file_bytes(payload),
             "bytes": info.st_size,
             "mode": f"{stat.S_IMODE(info.st_mode):04o}",
             "uid": info.st_uid,
@@ -934,7 +919,14 @@ class Trial:
         data_bytes = must([str(DISKUTIL), "info", "-plist", str(DATA_VOLUME)],
                           timeout=30).stdout.encode()
         root_bytes = must([str(DISKUTIL), "info", "-plist", "/"], timeout=30).stdout.encode()
-        return account_data_volume_record(self.native_home, df_output, data_bytes, root_bytes)
+        record = account_data_volume_record(self.native_home, df_output, data_bytes, root_bytes)
+        record["st_dev"] = DATA_VOLUME.stat().st_dev
+        return record
+
+    def verify_native_mount(self, path: Path, label: str) -> None:
+        device, mount = parse_df_mount(must([str(DF), "-P", str(path)], timeout=30).stdout, path)
+        if (device, str(mount)) != (self.account_volume["device"], self.account_volume["mount_point"]):
+            fail(f"{label}: {path} is not on the proven local APFS Data mount")
 
     def native_quit(self, pid: int, label: str, timeout: int = 15) -> dict:
         """Ask the app to quit normally and prove the process/window are gone."""
@@ -994,6 +986,9 @@ class Trial:
             fail(f"{label}: no provable window for pid {pid}: {reason}")
         (self.root / "shots").mkdir(mode=0o700, exist_ok=True)
         destination = self.root / "shots" / f"{label}.png"
+        exported = self.shots_dir / destination.name
+        if any(path.exists() or path.is_symlink() for path in (destination, exported)):
+            fail(f"{label}: screenshot label already used")
         completed = result([str(SCREENCAPTURE), "-x", "-o", "-l", str(bounds["number"]),
                             str(destination)], timeout=30)
         if completed.returncode != 0 or not destination.is_file() or destination.stat().st_size == 0:
@@ -1004,7 +999,7 @@ class Trial:
         height = re.search(r"pixelHeight: (\d+)", dimensions.stdout)
         if not width or not height or int(width.group(1)) <= 0 or int(height.group(1)) <= 0:
             fail(f"{label}: screenshot has no readable dimensions")
-        shutil.copyfile(destination, self.shots_dir / destination.name)
+        shutil.copyfile(destination, exported)
         record = {
             "file": f"screenshots/{destination.name}",
             "sha256": sha256_file(destination),
@@ -1018,19 +1013,22 @@ class Trial:
                  sha256=record["sha256"], dimensions=f"{record['width']}x{record['height']}")
         return record
 
-    def gui_ocr(self, label: str, screenshot: dict, *, upscale: bool = False) -> list[dict]:
-        source = self.shots_dir / Path(screenshot["file"]).name
-        if upscale:
-            upscaled = self.root / "shots" / f"{label}-upscaled.png"
-            shutil.copyfile(source, upscaled)
-            factor = 3
-            completed = result([str(SIPS), "-z", str(screenshot["height"] * factor),
-                                str(screenshot["width"] * factor), str(upscaled)], timeout=30)
-            if completed.returncode != 0:
-                fail(f"{label}: could not upscale the screenshot for OCR")
-            shutil.copyfile(upscaled, self.shots_dir / upscaled.name)
-            source = upscaled
-        completed = self.gui_swift(self.ocr_helper, str(source), "zh-Hans", "en-US", timeout=180)
+    def gui_ocr(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
+        source = self.root / "shots" / Path(screenshot["file"]).name
+        upscaled = source.with_name(f"{label}-upscaled.png")
+        shutil.copyfile(source, upscaled)
+        factor = 3
+        completed = result([str(SIPS), "-z", str(screenshot["height"] * factor),
+                            str(screenshot["width"] * factor), str(upscaled)], timeout=30)
+        if completed.returncode != 0:
+            fail(f"{label}: could not upscale the screenshot for OCR")
+        input_digest = sha256_file(upscaled)
+        shutil.copyfile(upscaled, self.shots_dir / upscaled.name)
+        completed = self.gui_swift(self.ocr_helper, str(upscaled), "zh-Hans", "en-US", timeout=180)
+        output = self.shots_dir / f"{label}.ocr.json"
+        with output.open("xb") as stream:
+            payload = completed.stdout.encode("utf-8")
+            stream.write(payload)
         if completed.returncode != 0:
             fail(f"{label}: OCR failed: {completed.stderr.strip()[-400:]}")
         try:
@@ -1040,7 +1038,10 @@ class Trial:
         if not isinstance(entries, list):
             fail(f"{label}: OCR returned a non-list")
         self.log(f"OCR {label}: " + " | ".join(entry.get("text", "") for entry in entries)[:1200])
-        return entries
+        return entries, {
+            "input": {"file": f"screenshots/{upscaled.name}", "sha256": input_digest},
+            "output": {"file": f"screenshots/{output.name}", "sha256": sha256_file_bytes(payload)},
+        }
 
     @staticmethod
     def gui_find(entries: list[dict], labels: list[str]) -> dict | None:
@@ -1127,7 +1128,7 @@ class Trial:
 
     def gui_change_row(self, pid: int, change_name: str) -> dict:
         change = self.preferences_plan[change_name]
-        page = self.gui_page(pid, change["screen"])
+        page = self.gui_page(pid, change["screen"], change_name)
         anchor = self.gui_find(page["entries"], change["row_labels"])
         for attempt in range(3):
             if anchor is not None:
@@ -1141,10 +1142,13 @@ class Trial:
                  f"{change['screen']} screen; observed "
                  f"{[entry['text'] for entry in page['entries']][:80]}")
         before = self.parse_native_preferences(f"{change_name}-before")
-        before_shot = self.phase_screenshot(pid, f"{change_name}-phase-before")
+        before_page = self.phase_capture(pid, f"{change_name}-phase-before")
+        anchor = self.gui_find(before_page["entries"], change["row_labels"])
+        if anchor is None:
+            fail(f"{change_name}: the setting row is absent from the pre-click screenshot")
         attempts = []
         after = before
-        for point in self.gui_row_control_points(page, change, anchor):
+        for point in self.gui_row_control_points(before_page, change, anchor):
             completed = self.gui_swift(self.input_helper, "click",
                                        f"{point['x']:.1f}", f"{point['y']:.1f}", timeout=60)
             attempt = {"point": point, "exit": completed.returncode,
@@ -1163,7 +1167,8 @@ class Trial:
         self.assert_native_values(f"{change_name}-after", after, expected)
         self.assert_only_changed(change_name, before, after, expected)
         transition = preference_transition(before, after, change["field"], change["value"])
-        after_shot = self.phase_screenshot(pid, f"{change_name}-phase-after")
+        after_page = self.phase_capture(pid, f"{change_name}-phase-after")
+        before_shot, after_shot = before_page["screenshot"], after_page["screenshot"]
         if before_shot["sha256"] == after_shot["sha256"]:
             fail(f"{change_name}: the before/after phase screenshots are identical")
         record = {"screen": change["screen"], "row_label": anchor, "attempts": attempts,
@@ -1171,17 +1176,15 @@ class Trial:
                   "phase_screenshots": {
                       "before": before_shot["file"], "after": after_shot["file"],
                       "before_sha256": before_shot["sha256"],
-                      "after_sha256": after_shot["sha256"]}}
+                      "after_sha256": after_shot["sha256"],
+                      "before_ocr": before_page["ocr"], "after_ocr": after_page["ocr"]}}
         self.log(f"changed {change['field']} through the GUI", value=change["value"])
         return record
 
-    def phase_screenshot(self, pid: int, label: str) -> dict:
-        """Capture one distinct, uniquely labelled phase screenshot."""
-        if label in self.phase_screenshots:
-            fail(f"phase screenshot label already used: {label}")
-        screenshot = self.gui_screenshot(pid, label)
-        self.phase_screenshots[label] = screenshot
-        return screenshot
+    def phase_capture(self, pid: int, label: str) -> dict:
+        page = self.gui_capture(pid, label)
+        self.phase_screenshots[label] = {**page["screenshot"], "ocr": page["ocr"]}
+        return page
 
     def assert_only_changed(self, label: str, before: dict, after: dict,
                             expected: dict[str, object]) -> None:
@@ -1219,10 +1222,14 @@ class Trial:
 
     def gui_capture(self, pid: int, label: str) -> dict:
         screenshot = self.gui_screenshot(pid, label)
-        entries = self.gui_downscale_entries(
-            self.gui_ocr(f"{label}-upscaled", screenshot, upscale=True))
+        entries, ocr = self.gui_ocr(label, screenshot)
         return {"bounds": screenshot["window_bounds"], "screenshot": screenshot,
-                "entries": entries}
+                "entries": self.gui_downscale_entries(entries), "ocr": ocr}
+
+    @staticmethod
+    def gui_witness(page: dict) -> dict:
+        return {"screenshot": page["screenshot"]["file"],
+                "screenshot_sha256": page["screenshot"]["sha256"], "ocr": page["ocr"]}
 
     def gui_navigate(self, pid: int, labels: list[str], label: str,
                      page_markers: list[str] | None = None) -> dict:
@@ -1245,18 +1252,17 @@ class Trial:
             if marker is None:
                 fail(f"{label}: page marker not found in {page_markers!r}; "
                      f"observed {[entry['text'] for entry in page['entries']][:60]}")
-        return {"screen": label, "bounds": page["bounds"], "screenshot": page["screenshot"],
-                "entries": page["entries"]}
+        return page
 
-    def gui_page(self, pid: int, screen_name: str) -> dict:
+    def gui_page(self, pid: int, screen_name: str, label: str) -> dict:
         plan = self.preferences_plan
         if screen_name == "settings":
-            return self.gui_navigate(pid, plan["ui"]["settings_nav_labels"], "settings",
+            return self.gui_navigate(pid, plan["ui"]["settings_nav_labels"], label,
                                      plan["ui"]["language_page_labels"])
-        return self.gui_navigate(pid, plan["ui"]["key_nav_labels"], "key")
+        return self.gui_navigate(pid, plan["ui"]["key_nav_labels"], label)
 
-    def gui_open_settings(self, pid: int) -> dict:
-        return self.gui_page(pid, "settings")
+    def gui_open_settings(self, pid: int, label: str) -> dict:
+        return self.gui_page(pid, "settings", label)
 
     def language_markers(self, value: str) -> list[str]:
         language = self.preferences_plan["language"]
@@ -1270,7 +1276,10 @@ class Trial:
             return language["system_markers"]
         fail(f"no language markers are defined for {value!r}")
 
-    def gui_verify_language(self, pid: int, expected: str) -> dict:
+    def gui_verify_language(self, pid: int, expected: str, label: str) -> dict:
+        return self.verify_language_witness(self.gui_open_settings(pid, label), expected)
+
+    def verify_language_witness(self, page: dict, expected: str) -> dict:
         """Require the exact rendered text for the expected UI language.
 
         A glyph-range check is not evidence: it accepts any Chinese character,
@@ -1278,10 +1287,9 @@ class Trial:
         the other language's markers must be absent.
         """
         markers = self.language_markers(expected)
-        other = (self.preferences_plan["language"]["system_markers"]
-                 if expected == "chinese"
-                 else self.preferences_plan["language"]["selected_markers"])
-        page = self.gui_open_settings(pid)
+        language = self.preferences_plan["language"]
+        other = (language["system_markers"] if expected == language["selected_value"]
+                 else language["selected_markers"])
         entries = page["entries"]
         missing = missing_exact_markers(entries, markers)
         other_entry = find_exact_text(entries, other)
@@ -1292,7 +1300,7 @@ class Trial:
             "missing_markers": missing,
             "other_language_marker_present": other_entry.get("text") if other_entry else None,
             "texts": [entry["text"] for entry in entries],
-            "screenshot": page["screenshot"]["file"],
+            **self.gui_witness(page),
         }
         if missing:
             fail(f"the {expected} language text is not visible exactly in the settings "
@@ -1304,14 +1312,14 @@ class Trial:
                  markers=markers)
         return record
 
-    def gui_verify_about_version(self, pid: int, expected_version: str) -> dict:
-        self.gui_open_settings(pid)
+    def gui_verify_about_version(self, pid: int, expected_version: str, label: str) -> dict:
+        page = self.gui_open_settings(pid, label)
         entries: list[dict] = []
         match = None
         for attempt in range(6):
             if attempt:
                 self.gui_scroll(pid, -10)
-            page = self.gui_capture(pid, f"settings-about-{attempt}")
+                page = self.gui_capture(pid, f"{label}-scroll-{attempt}")
             entries = page["entries"]
             joined = " | ".join(entry.get("text", "") for entry in entries)
             match = re.search(r"(?:Version|版本)\s*(\d+\.\d+\.\d+)", joined, re.IGNORECASE)
@@ -1327,6 +1335,7 @@ class Trial:
             "observed_version": match.group(1),
             "source": "Settings About row rendered from the cargo package version",
             "texts": [entry["text"] for entry in entries],
+            **self.gui_witness(page),
         }
         self.log("verified the About row version", version=record["observed_version"])
         return record
@@ -1342,20 +1351,21 @@ class Trial:
         if target not in ("english", "chinese"):
             fail(f"refusing a non-explicit language target: {target!r}")
         wanted = segment_labels or language["segment_labels"][target]
-        page = self.gui_open_settings(pid)
-        segment = find_exact_text(page["entries"], wanted)
+        self.gui_open_settings(pid, label)
+        before_page = self.phase_capture(pid, f"{label}-phase-before")
+        segment = find_exact_text(before_page["entries"], wanted)
         if segment is None:
             fail(f"{label}: no exact {target} segment in {wanted!r}; observed "
-                 f"{[entry['text'] for entry in page['entries']][:60]}")
+                 f"{[entry['text'] for entry in before_page['entries']][:60]}")
         exists = self.native_preferences.exists() or self.native_preferences.is_symlink()
         before = self.parse_native_preferences(f"{label}-before") if exists else None
-        before_shot = self.phase_screenshot(pid, f"{label}-phase-before")
-        clicked = self.gui_click(segment, page["bounds"], page["screenshot"], label)
+        clicked = self.gui_click(segment, before_page["bounds"], before_page["screenshot"], label)
         time.sleep(1.2)
-        after_shot = self.phase_screenshot(pid, f"{label}-phase-after")
+        after_page = self.phase_capture(pid, f"{label}-phase-after")
+        before_shot, after_shot = before_page["screenshot"], after_page["screenshot"]
         if before_shot["sha256"] == after_shot["sha256"]:
             fail(f"{label}: the before/after phase screenshots are identical")
-        verified = self.gui_verify_language(pid, target)
+        verified = self.verify_language_witness(after_page, target)
         after = self.parse_native_preferences(f"{label}-after")
         self.assert_native_values(f"{label}-after", after, {language["field"]: target})
         if before is not None:
@@ -1367,7 +1377,8 @@ class Trial:
                   "phase_screenshots": {
                       "before": before_shot["file"], "after": after_shot["file"],
                       "before_sha256": before_shot["sha256"],
-                      "after_sha256": after_shot["sha256"]}}
+                      "after_sha256": after_shot["sha256"],
+                      "before_ocr": before_page["ocr"], "after_ocr": after_page["ocr"]}}
         self.log("selected an explicit language through the GUI", target=target,
                  stored=after["values"].get(language["field"]))
         return record
@@ -1849,9 +1860,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             fail("the first launch created the preferences file without a user change")
         self.record(section, "first_launch_created_no_preferences", True)
         self.record(section, "old_initial_language", self.gui_verify_language(
-            old_launch["pid"], plan["language"]["system_value"]))
+            old_launch["pid"], plan["language"]["system_value"], "old-initial-language"))
         self.record(section, "old_about", self.gui_verify_about_version(
-            old_launch["pid"], old_info["version"]))
+            old_launch["pid"], old_info["version"], "old-about"))
         if self.native_preferences.exists() or self.native_preferences.is_symlink():
             fail("reading the ordinary window created the preferences file without a user change")
         self.record(section, "old_language_choice", self.gui_select_language(
@@ -1869,10 +1880,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         # This is the only baseline the recovery leg may be seeded from. It was
         # produced by the old version's real GUI before any new DMG was
         # installed, so it predates every successful new-version launch.
-        if self.native_preferences.is_symlink() or not self.native_preferences.is_file():
-            fail("the old GUI baseline is not a regular native preferences file")
-        baseline_bytes = self.native_preferences.read_bytes()
-        baseline_digest = sha256_file(self.native_preferences)
+        baseline_bytes = after_old_changes["raw"].encode("utf-8")
+        baseline_digest = sha256_file_bytes(baseline_bytes)
         if baseline_digest != after_old_changes["sha256"] or not baseline_bytes:
             fail("the old GUI baseline digest does not match the parsed record")
         self.persist_baseline = after_old_changes
@@ -1894,9 +1903,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                    environment_mode="native")
         self.record(section, "old_relaunch", old_relaunch["record"])
         self.record(section, "old_relaunch_about", self.gui_verify_about_version(
-            old_relaunch["pid"], old_info["version"]))
+            old_relaunch["pid"], old_info["version"], "old-relaunch-about"))
         self.record(section, "old_relaunch_language", self.gui_verify_language(
-            old_relaunch["pid"], plan["language"]["selected_value"]))
+            old_relaunch["pid"], plan["language"]["selected_value"], "old-relaunch-language"))
         after_old_relaunch = self.parse_native_preferences("after-old-relaunch")
         if after_old_relaunch["sha256"] != after_old_changes["sha256"]:
             fail("reopening the old version changed the preferences file without a user change")
@@ -1915,9 +1924,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                  environment_mode="native")
         self.record(section, "new_launch", new_launch["record"])
         self.record(section, "new_about", self.gui_verify_about_version(
-            new_launch["pid"], new_info["version"]))
+            new_launch["pid"], new_info["version"], "new-about"))
         self.record(section, "new_language", self.gui_verify_language(
-            new_launch["pid"], plan["language"]["selected_value"]))
+            new_launch["pid"], plan["language"]["selected_value"], "new-language"))
         after_new_launch = self.parse_native_preferences("after-new-launch")
         if after_new_launch["sha256"] != after_old_changes["sha256"]:
             fail("launching the new version changed the persisted preferences without a user change")
@@ -1943,9 +1952,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                    environment_mode="native")
         self.record(section, "new_relaunch", new_relaunch["record"])
         self.record(section, "new_relaunch_about", self.gui_verify_about_version(
-            new_relaunch["pid"], new_info["version"]))
+            new_relaunch["pid"], new_info["version"], "new-relaunch-about"))
         self.record(section, "new_relaunch_language", self.gui_verify_language(
-            new_relaunch["pid"], second["value"]))
+            new_relaunch["pid"], second["value"], "new-relaunch-language"))
         after_new_relaunch = self.parse_native_preferences("after-new-relaunch")
         if after_new_relaunch["sha256"] != after_second["sha256"]:
             fail("reopening the new version changed the preferences file without a user change")
@@ -1953,6 +1962,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         self.record(section, "new_relaunch_remember_preserved", True)
         new_relaunch_quit = self.native_quit(new_relaunch["pid"], "persist-new-relaunch")
         self.assert_normal_quit("persist-new-relaunch", new_relaunch_quit)
+        self.persist_upgrade_digest = after_second["sha256"]
         self.record(section, "new_relaunch_quit", new_relaunch_quit)
         self.record(section, "phase_screenshots", self.phase_screenshots)
         self.log("persistence upgrade scenario complete",
@@ -1973,27 +1983,40 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
             fail(f"{label}: no captured old GUI baseline is available")
         if sha256_file_bytes(baseline_bytes) != baseline["sha256"]:
             fail(f"{label}: the captured baseline bytes do not match the recorded digest")
-        if path.is_symlink() or not path.parent.is_dir():
-            fail(f"{label}: the approved native preferences parent is not a real directory")
-        replaced = None
-        if path.exists():
-            replaced = self.parse_native_preferences(f"{label}-replaced")
-            backup = self.root / "backup" / f"{label}-replaced-preferences"
-            if backup.exists() or backup.is_symlink():
-                fail(f"{label}: the replaced-record backup already exists: {backup}")
-            shutil.copyfile(path, backup)
-            os.chmod(backup, 0o600)
-            replaced = {"record": replaced, "backup": str(backup)}
-        temporary = path.parent / f".{path.name}.seed"
-        if temporary.exists() or temporary.is_symlink():
-            fail(f"{label}: the seed temporary already exists: {temporary}")
-        try:
-            temporary.write_bytes(baseline_bytes)
-            os.chmod(temporary, 0o600)
-            os.replace(temporary, path)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+        if self.prove_account_data_volume() != self.account_volume:
+            fail(f"{label}: the account's local APFS Data volume proof changed")
+        with self.native_preferences_parent(label) as (parent_fd, chain):
+            # Darwin can report the same st_dev for / and /System/Volumes/Data.
+            self.verify_native_mount(path.parent, label)
+            replaced = None
+            prior = self.read_native_preferences(f"{label}-replaced", parent_fd, chain,
+                                                 allow_missing=True)
+            if prior is not None:
+                if prior["sha256"] != self.persist_upgrade_digest:
+                    fail(f"{label}: refusing to replace a record not produced by this trial's upgrade leg")
+                backup = self.root / "backup" / f"{label}-replaced-preferences"
+                with backup.open("xb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(prior["raw"].encode("utf-8"))
+                replaced = {"record": prior, "backup": str(backup)}
+
+            # Anchor all operations to the checked parent, including when the destination is absent.
+            temporary = f".{path.name}.seed"
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=parent_fd)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    stream.write(baseline_bytes)
+                if prior is not None:
+                    os.replace(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                else:
+                    os.link(temporary, path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            finally:
+                try:
+                    os.unlink(temporary, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    pass
         seeded = self.parse_native_preferences(label)
         if seeded["sha256"] != baseline["sha256"]:
             fail(f"{label}: the seeded record is not byte-identical to the old GUI baseline")
@@ -2037,7 +2060,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                     environment_mode="native")
         self.record(section, "seeded_old_launch", seeded_launch["record"])
         self.record(section, "seeded_old_language", self.gui_verify_language(
-            seeded_launch["pid"], self.preferences_plan["language"]["selected_value"]))
+            seeded_launch["pid"], self.preferences_plan["language"]["selected_value"],
+            "recovery-seeded-old-language"))
         after_seeded_launch = self.parse_native_preferences("after-seeded-old-launch")
         if after_seeded_launch["sha256"] != baseline["sha256"]:
             fail("reading the seeded old baseline changed the persisted preferences")
@@ -2071,9 +2095,10 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                        environment_mode="native")
         self.record(section, "recovered_old_launch", recovered_launch["record"])
         self.record(section, "recovered_old_about", self.gui_verify_about_version(
-            recovered_launch["pid"], old_info["version"]))
+            recovered_launch["pid"], old_info["version"], "recovered-old-about"))
         self.record(section, "recovered_old_language", self.gui_verify_language(
-            recovered_launch["pid"], self.preferences_plan["language"]["selected_value"]))
+            recovered_launch["pid"], self.preferences_plan["language"]["selected_value"],
+            "recovered-old-language"))
         after_recovery = self.parse_native_preferences("after-recovery")
         if after_recovery["sha256"] != baseline["sha256"]:
             fail("the manual old-version recovery changed the seeded baseline")
