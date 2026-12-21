@@ -87,12 +87,19 @@ APPROVED_PREFERENCES_COMPONENTS = ["Library", "Application Support", "Alloto", "
 # Relative to ~/Library/Application Support, these are the only product paths the
 # native persistence scenario may create. Everything else remains an unexpected
 # real-home write.
+EXPECTED_NATIVE_ALLOTO_ENTRIES = {
+    "desktop",
+    "desktop/preferences",
+    "desktop/.preferences.lock",
+}
 EXPECTED_NATIVE_APP_SUPPORT_ENTRIES = {
     "Alloto",
-    "Alloto/desktop",
-    "Alloto/desktop/preferences",
-    "Alloto/desktop/.preferences.lock",
+    *(f"Alloto/{entry}" for entry in EXPECTED_NATIVE_ALLOTO_ENTRIES),
 }
+# The final native Alloto inventory is bounded. A tree larger than this fails
+# closed instead of being silently pruned to a prefix; only the four paths above
+# are ever allowed, so any bound above a handful is already generous.
+NATIVE_APP_SUPPORT_LIMIT = 64
 PREFERENCES_PLAN_KIND = "alloto-macos-overlay-preferences-plan"
 LAYOUT_VERSION = 1
 PREFERENCES_LIMIT = 1024 * 1024
@@ -384,23 +391,36 @@ def account_data_volume_record(account_home: Path, df_output: str,
     }
 
 
+def normalize_label(text: str) -> str:
+    """The only normalization accepted when comparing a label to OCR text.
+
+    Leading and trailing whitespace is trimmed and the remainder is Unicode
+    casefolded. Nothing else is folded: no substring search, no internal
+    whitespace collapse, no punctuation stripping, and no glyph or locale
+    substitution. A label therefore has to be read as the whole OCR line, modulo
+    case and surrounding spaces, or it is not evidence.
+    """
+    return text.strip().casefold()
+
+
 def find_exact_text(entries: list[dict], labels: list[str]) -> dict | None:
     """Return only an exact, trimmed OCR text match.
 
     Fuzzy or script-wide matching can make a Chinese glyph sequence stand in for
     the requested English text (or the reverse), so language evidence uses this
-    helper instead of the ordinary navigation matcher.
+    helper instead of the ordinary navigation matcher. See
+    :func:`normalize_label` for the complete normalization.
     """
-    wanted = {label.strip().casefold() for label in labels}
+    wanted = {normalize_label(label) for label in labels}
     for entry in entries:
-        if entry.get("text", "").strip().casefold() in wanted:
+        if normalize_label(entry.get("text", "")) in wanted:
             return entry
     return None
 
 
 def missing_exact_markers(entries: list[dict], markers: list[str]) -> list[str]:
-    observed = {entry.get("text", "").strip().casefold() for entry in entries}
-    return [marker for marker in markers if marker.strip().casefold() not in observed]
+    observed = {normalize_label(entry.get("text", "")) for entry in entries}
+    return [marker for marker in markers if normalize_label(marker) not in observed]
 
 
 def title_crop_region(width: int, height: int) -> dict[str, int]:
@@ -498,6 +518,129 @@ def expected_native_app_support_entry(entry: str, persistence: bool) -> bool:
     return relative in EXPECTED_NATIVE_APP_SUPPORT_ENTRIES
 
 
+def native_alloto_inventory(root: Path, *, allowed: set[str], limit: int) -> dict:
+    """Read the complete native Alloto tree and fail closed on anything else.
+
+    Unlike :func:`tree_fingerprint`, this walk is not truncated to a prefix and
+    does not prune at a depth: an unexpected directory is an entry, so it is
+    reported and refused rather than hidden. The walk never follows a symlink,
+    and a symlink is itself refused. ``limit`` bounds the number of entries; a
+    larger tree fails instead of returning partial evidence.
+    """
+    root = Path(root)
+    if not root.exists() and not root.is_symlink():
+        return {"root": str(root), "exists": False, "allowed": sorted(allowed),
+                "limit": limit, "count": 0, "enforced": True, "entries": []}
+    if root.is_symlink() or not root.is_dir():
+        fail(f"native Alloto root is not a real directory: {root}")
+    entries: list[dict] = []
+    pending = [root]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as iterator:
+            for item in iterator:
+                relative = Path(item.path).relative_to(root).as_posix()
+                if len(entries) >= limit:
+                    fail(f"native Alloto Application Support inventory exceeded its "
+                         f"{limit}-entry bound at {relative}")
+                if item.is_symlink():
+                    fail(f"native Alloto Application Support contains a symlink: {relative}")
+                info = item.stat(follow_symlinks=False)
+                if relative not in allowed:
+                    fail(f"native Alloto Application Support contains an unexpected path: "
+                         f"{relative}")
+                entries.append({
+                    "path": relative,
+                    "type": stat.S_IFMT(info.st_mode),
+                    "mode": f"{stat.S_IMODE(info.st_mode):04o}",
+                    "size": info.st_size,
+                    "mtime_ns": info.st_mtime_ns,
+                })
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(Path(item.path))
+    entries.sort(key=lambda entry: entry["path"])
+    return {"root": str(root), "exists": True, "allowed": sorted(allowed),
+            "limit": limit, "count": len(entries), "enforced": True,
+            "entries": entries}
+
+
+def keychain_churn_observation(before: object, after: object) -> dict | None:
+    """Report login-keychain metadata churn without attributing it to the product.
+
+    The same disposable image changed this metadata during a 420-second idle
+    control with no product launch, so a change during the trial is consistent
+    with background guest churn and its cause is undetermined.
+    """
+    if before == after:
+        return None
+    return {
+        "before": before,
+        "after": after,
+        "changed": True,
+        "attribution": "undetermined",
+        "interpretation": "consistent with background guest churn; the same disposable "
+                          "image changed this metadata during an idle control with no "
+                          "product launch, so the product is not identified as the cause",
+        "idle_control": "alloto-login-keychain-idle-control (420 seconds, no launch)",
+    }
+
+
+def isolated_sandbox_profile(root: Path, real_home: Path) -> str:
+    """The isolated-HOME launch profile: deny network and every write outside scratch."""
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny network-outbound)",
+        "(deny network-inbound)",
+        # Product writes are confined to this disposable root (plus the
+        # system temp tree); real user preferences, app support, and
+        # client configs cannot be created or changed.
+        "(deny file-write*)",
+        f'(allow file-write* (subpath "{root}"))',
+        '(allow file-write* (subpath "/private/var/folders"))',
+        '(allow file-write* (literal "/dev/null"))',
+        f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
+        # Keychain access through securityd does not need a direct file
+        # read, so deny the daemon services too.
+        '(deny mach-lookup (global-name "com.apple.securityd"))',
+        '(deny mach-lookup (global-name "com.apple.trustd"))',
+        '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
+        f'(deny file-read* (subpath "{real_home}/.claude"))',
+        f'(deny file-read* (subpath "{real_home}/.codex"))',
+        f'(deny file-read* (subpath "{real_home}/.config"))',
+        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
+        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
+    ]) + "\n"
+
+
+def native_sandbox_profile(real_home: Path) -> str:
+    """The native-account launch profile: deny network and protected local data.
+
+    Writes stay allowed only because the disposable guest account must be able
+    to create its own approved ``~/Library/Application Support/Alloto`` record.
+    Direct Keychain reads *and* writes are denied on the protected paths, and the
+    daemon services that would broker them are denied as well.
+    """
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny network-outbound)",
+        "(deny network-inbound)",
+        f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
+        f'(deny file-write* (subpath "{real_home}/Library/Keychains"))',
+        # Keychain access through securityd does not need a direct file
+        # read, so deny the daemon services too.
+        '(deny mach-lookup (global-name "com.apple.securityd"))',
+        '(deny mach-lookup (global-name "com.apple.trustd"))',
+        '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
+        f'(deny file-read* (subpath "{real_home}/.claude"))',
+        f'(deny file-read* (subpath "{real_home}/.codex"))',
+        f'(deny file-read* (subpath "{real_home}/.config"))',
+        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
+        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
+    ]) + "\n"
+
+
 class Trial:
     def __init__(self, args: argparse.Namespace) -> None:
         self.tart_runner = verify_disposable_tart_runner()
@@ -532,6 +675,7 @@ class Trial:
         self.account_volume: dict | None = None
         self.phase_screenshots: dict[str, dict] = {}
         self.prepared_windows: dict[int, dict] = {}
+        self.title_crops: list[dict] = []
         self.gui_environment: dict | None = None
         self.persist_baseline: dict | None = None
         self.persist_baseline_bytes: bytes | None = None
@@ -559,58 +703,15 @@ class Trial:
         self.swift_cache.mkdir(mode=0o700)
         self.profile = self.root / "deny-network.sb"
         real_home = self.native_home
-        self.profile.write_text(
-            "\n".join([
-                "(version 1)",
-                "(allow default)",
-                "(deny network-outbound)",
-                "(deny network-inbound)",
-                # Product writes are confined to this disposable root (plus the
-                # system temp tree); real user preferences, app support, and
-                # client configs cannot be created or changed.
-                "(deny file-write*)",
-                f'(allow file-write* (subpath "{self.root}"))',
-                '(allow file-write* (subpath "/private/var/folders"))',
-                '(allow file-write* (literal "/dev/null"))',
-                f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
-                # Keychain access through securityd does not need a direct file
-                # read, so deny the daemon services too.
-                '(deny mach-lookup (global-name "com.apple.securityd"))',
-                '(deny mach-lookup (global-name "com.apple.trustd"))',
-                '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
-                f'(deny file-read* (subpath "{real_home}/.claude"))',
-                f'(deny file-read* (subpath "{real_home}/.codex"))',
-                f'(deny file-read* (subpath "{real_home}/.config"))',
-                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
-                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
-            ]) + "\n",
-            encoding="utf-8",
-        )
+        self.profile.write_text(isolated_sandbox_profile(self.root, real_home),
+                                encoding="utf-8")
         # Native-persistence launches use the disposable guest account's real
         # home so the product resolves the approved path through getpwuid. Only
-        # network and unrelated client-data reads are sandboxed; the guest is
-        # the disposable Tart clone proven above.
+        # network, protected local data, and the Keychain (direct reads and
+        # writes) are sandboxed; the guest is the disposable Tart clone proven
+        # above, and the product may write only its own approved state.
         self.native_profile = self.root / "native-network-only.sb"
-        self.native_profile.write_text(
-            "\n".join([
-                "(version 1)",
-                "(allow default)",
-                "(deny network-outbound)",
-                "(deny network-inbound)",
-                f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
-                # Keychain access through securityd does not need a direct file
-                # read, so deny the daemon services too.
-                '(deny mach-lookup (global-name "com.apple.securityd"))',
-                '(deny mach-lookup (global-name "com.apple.trustd"))',
-                '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
-                f'(deny file-read* (subpath "{real_home}/.claude"))',
-                f'(deny file-read* (subpath "{real_home}/.codex"))',
-                f'(deny file-read* (subpath "{real_home}/.config"))',
-                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
-                f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
-            ]) + "\n",
-            encoding="utf-8",
-        )
+        self.native_profile.write_text(native_sandbox_profile(real_home), encoding="utf-8")
         self.foreground_helper = regular_file(
             self.source / "scripts" / "release" / "macos-window-foreground.swift",
             "foreground window helper",
@@ -985,12 +1086,18 @@ class Trial:
                 fail(f"{label}: native preference {key}={observed!r}, expected {value!r}")
 
     def native_inventory(self) -> dict:
+        """Inventory the full native Alloto tree, enforcing only the allowed paths.
+
+        This is the final real-home check for the native scenario: every entry
+        below ``~/Library/Application Support/Alloto`` is listed without a
+        depth cut or prefix cap, and anything outside the approved persistence
+        paths fails the trial instead of being pruned from the evidence.
+        """
         root = self.native_home / "Library" / "Application Support" / "Alloto"
-        return {
-            "alloto_root": str(root),
-            "exists": root.exists(),
-            "tree": tree_fingerprint(root, max_depth=4),
-        }
+        return native_alloto_inventory(
+            root, allowed=EXPECTED_NATIVE_ALLOTO_ENTRIES,
+            limit=NATIVE_APP_SUPPORT_LIMIT,
+        )
 
     def prove_account_data_volume(self) -> dict:
         """Prove the disposable account's home is on the APFS Data volume.
@@ -1212,6 +1319,10 @@ class Trial:
         witness["matched_text"] = None if match is None else match.get("text")
         witness["observed"] = [entry.get("text", "") for entry in entries]
         witness["entries"] = entries
+        # The crop's source screenshot, rectangle, scale, and hashes are kept as
+        # one record so the final evidence can reference every title crop, not
+        # only the page that happened to consume its match.
+        self.title_crops.append({"label": label, **witness})
         self.log("retried an exact title label on a high-resolution crop",
                  label=label, matched=witness["matched_text"],
                  observed=witness["observed"][:20])
@@ -1281,20 +1392,39 @@ class Trial:
 
     @staticmethod
     def gui_find(entries: list[dict], labels: list[str]) -> dict | None:
-        lowered = [label.casefold() for label in labels]
+        """Return only a whole-label exact match (see :func:`normalize_label`).
+
+        A substring match is never evidence: for example ``Language`` must not
+        select ``Language and region``. Candidates that are only useful to
+        center a crop go through :meth:`gui_find_loose` instead.
+        """
+        lowered = [normalize_label(label) for label in labels]
         for label in lowered:
             for entry in entries:
-                if entry.get("text", "").strip().casefold() == label:
-                    return entry
-        for label in lowered:
-            for entry in entries:
-                if label in entry.get("text", "").casefold():
+                if normalize_label(entry.get("text", "")) == label:
                     return entry
         return None
 
     @staticmethod
+    def gui_nav_target(entries: list[dict], labels: list[str]) -> dict | None:
+        """Pick the lowest exact sidebar/title match, never a substring.
+
+        The same label can appear as a window title at the top and as a sidebar
+        row; the lower entry is the navigable one.
+        """
+        wanted = {normalize_label(label) for label in labels}
+        exact = [entry for entry in entries
+                 if normalize_label(entry.get("text", "")) in wanted]
+        return max(exact, key=lambda entry: entry["y"]) if exact else None
+
+    @staticmethod
     def gui_find_loose(entries: list[dict], labels: list[str]) -> dict | None:
-        """Find a row candidate for crop centering only; never final evidence."""
+        """Find a row candidate for crop centering only; never final evidence.
+
+        This deliberately ignores the leading icon glyph and internal spaces so
+        a high-resolution crop can be centered on the row. The crop must then
+        return a whole-label exact match before the row is used.
+        """
         def compact(text: str) -> str:
             return "".join(text.split()).casefold()
 
@@ -1513,12 +1643,7 @@ class Trial:
         except TrialError as exc:
             nav["title_retry"] = {"error": str(exc)}
         if target is None:
-            exact = [entry for entry in entries
-                     if any(entry.get("text", "").strip().casefold() == candidate.casefold()
-                            for candidate in labels)]
-            target = max(exact, key=lambda entry: entry["y"]) if exact else None
-        if target is None:
-            target = self.gui_find(entries, labels)
+            target = self.gui_nav_target(entries, labels)
         if target is None:
             fail(f"{label}: nav label not found in {labels!r}; "
                  f"observed {[entry['text'] for entry in entries][:60]}")
@@ -2558,24 +2683,13 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "window": "recorded fingerprint entries only (up to 300 per tree, depth 2/1)",
             }
         self.record("isolation", "real_home_subsystem_writes", subsystem_changes)
-        keychain_before = before.get("login.keychain-db")
-        keychain_after = after.get("login.keychain-db")
-        if keychain_before != keychain_after:
-            # The same disposable image changed this metadata during a 420-second
-            # idle control with no product launch (reports/.../keychain-control.py).
-            # Record it as guest subsystem churn instead of attributing a keychain
-            # write to the product. The sandbox still denies Keychain file reads
-            # and the securityd/trustd Mach services.
-            self.record("isolation", "login_keychain_observation", {
-                "before": keychain_before,
-                "after": keychain_after,
-                "changed": True,
-                "attribution": "not attributable to the product; the same disposable image "
-                               "changed this metadata while idle with no product launch",
-                "idle_control": "alloto-login-keychain-idle-control (420 seconds, no launch)",
-            })
-            self.log("recorded guest-only login keychain metadata churn",
-                     before=keychain_before, after=keychain_after)
+        observation = keychain_churn_observation(before.get("login.keychain-db"),
+                                                 after.get("login.keychain-db"))
+        if observation is not None:
+            self.record("isolation", "login_keychain_observation", observation)
+            self.log("recorded guest login keychain metadata churn as background churn "
+                     "with attribution undetermined",
+                     before=observation["before"], after=observation["after"])
         known_appkit = {}
         for name in ("Application Support", "Preferences", "Caches"):
             before_entries = set(alloto_named(before[name]["entries"]))
@@ -2615,6 +2729,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                     {name: alloto_named(after[name]["entries"])
                      for name in ("Application Support", "Preferences", "Caches")})
         if self.preferences_plan is not None:
+            self.record("isolation", "title_crops", self.title_crops)
             self.record("isolation", "native_preferences_final", self.native_inventory())
         self.evidence["result"] = "passed"
         self.evidence["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -2633,9 +2748,14 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "The recovery leg was seeded byte-for-byte from the old version's GUI-created record "
                 "before any new DMG was installed or launched there; the new version was never "
                 "launched successfully in that leg.",
-                "No Key material, client config, update source, gateway, production endpoint, or real "
-                "keychain item was used. The remember-key choice is only a boolean; this trial never "
-                "saves, reads, or validates a key.",
+                "The passing Settings evidence covers the Settings surface only: the language "
+                "choice, the remember-key boolean, and the About row. It did not open the Key "
+                "surface and showed no Key use; the trial never saves, reads, or validates any "
+                "Key material, and it does not claim Keychain retention.",
+                "The disposable guest's login.keychain-db metadata can change while the image is "
+                "idle; if it changes during the trial it is reported as consistent with "
+                "background guest churn with attribution undetermined, never as a product write.",
+                "No client config, update source, gateway, or production endpoint was used.",
                 "No prefilled initial preferences file, environment-path substitution, test-only "
                 "product flag, or host user directory was used. The path is the disposable guest "
                 "account's actual ~/Library/Application Support/Alloto/desktop/preferences resolved "
@@ -2655,6 +2775,9 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "No automatic installer rollback was exercised; recovery was a manual restore of the verified old bundle.",
                 "The controlled first-launch failure was injected into the installed copy only; it was not a product crash.",
                 "No update source, gateway, production endpoint, real credential, real client config, or real keychain item was used.",
+                "The disposable guest's login.keychain-db metadata can change while the image is "
+                "idle; if it changes during the trial it is reported as consistent with background "
+                "guest churn with attribution undetermined, never as a product write.",
                 "The only real-home write attributable to the app in the disposable guest console account was "
                 "~/Library/Preferences/ai.alloto.desktop.plist (NSAutoFillHeuristicControllerEnabled=false); "
                 "it is not a product setting, Key, client config, or host file. Other guest subsystem writes "
@@ -2709,7 +2832,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "substitution was used. The recovery leg was seeded only from the old GUI's own "
                 "byte-identical record.",
                 "",
-                "Not claimed: automatic installer rollback, Key material retention, real "
+                "Not claimed: automatic installer rollback, Key use or Keychain/Key material "
+                "retention (the passing evidence showed the Settings surface only), real "
                 "credentials/config/keychain, signed/notarized packages, automatic updater, "
                 "Windows, or macOS x64.",
             ])

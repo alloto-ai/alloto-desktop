@@ -29,6 +29,7 @@ def load_plan() -> dict:
 def validator_for(plan: dict) -> guest_trial.Trial:
     trial = guest_trial.Trial.__new__(guest_trial.Trial)
     trial.preferences_plan = plan
+    trial.title_crops = []
     trial.manifest = {
         "old": {"preferences_support": plan["support"]},
         "new": {"preferences_support": plan["support"]},
@@ -142,6 +143,87 @@ class NativeApplicationSupportTests(unittest.TestCase):
         self.assertFalse(guest_trial.expected_native_app_support_entry(
             "Alloto/desktop/preferences|100000|600|10|1", False))
 
+    def inventory_root(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "Alloto"
+        (root / "desktop").mkdir(parents=True)
+        (root / "desktop" / "preferences").write_text("version=1\n")
+        (root / "desktop" / ".preferences.lock").write_text("")
+        return root
+
+    def test_inventory_lists_every_allowed_path_without_pruning(self) -> None:
+        root = self.inventory_root()
+        record = guest_trial.native_alloto_inventory(
+            root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=64)
+        self.assertTrue(record["enforced"])
+        self.assertEqual(record["count"], 3)
+        self.assertEqual({entry["path"] for entry in record["entries"]},
+                         {"desktop", "desktop/preferences", "desktop/.preferences.lock"})
+
+    def test_inventory_refuses_an_unexpected_nested_directory(self) -> None:
+        root = self.inventory_root()
+        (root / "desktop" / "unexpected" / "deeper").mkdir(parents=True)
+        with self.assertRaises(guest_trial.TrialError):
+            guest_trial.native_alloto_inventory(
+                root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=64)
+
+    def test_inventory_refuses_an_unexpected_file(self) -> None:
+        root = self.inventory_root()
+        (root / "desktop" / "other").write_text("")
+        with self.assertRaises(guest_trial.TrialError):
+            guest_trial.native_alloto_inventory(
+                root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=64)
+
+    def test_inventory_fails_closed_when_over_the_bound(self) -> None:
+        root = self.inventory_root()
+        with self.assertRaises(guest_trial.TrialError):
+            guest_trial.native_alloto_inventory(
+                root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=2)
+
+    def test_inventory_refuses_a_symlink_inside_the_tree(self) -> None:
+        root = self.inventory_root()
+        (root / "desktop" / "linked").symlink_to(root / "desktop" / "preferences")
+        with self.assertRaises(guest_trial.TrialError):
+            guest_trial.native_alloto_inventory(
+                root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=64)
+
+    def test_absent_root_is_not_an_error(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "Alloto"
+        record = guest_trial.native_alloto_inventory(
+            root, allowed=guest_trial.EXPECTED_NATIVE_ALLOTO_ENTRIES, limit=64)
+        self.assertFalse(record["exists"])
+        self.assertEqual(record["count"], 0)
+
+
+class SandboxProfileTests(unittest.TestCase):
+    home = Path("/Users/guest")
+
+    def test_native_profile_denies_keychain_reads_and_direct_writes(self) -> None:
+        profile = guest_trial.native_sandbox_profile(self.home)
+        keychains = f"{self.home}/Library/Keychains"
+        self.assertIn(f'(deny file-read* (subpath "{keychains}"))', profile)
+        self.assertIn(f'(deny file-write* (subpath "{keychains}"))', profile)
+        self.assertIn('(deny mach-lookup (global-name "com.apple.securityd"))', profile)
+
+    def test_isolated_profile_denies_every_write_outside_its_root(self) -> None:
+        root = Path("/private/var/tmp/alloto-trial")
+        profile = guest_trial.isolated_sandbox_profile(root, self.home)
+        self.assertIn("(deny file-write*)", profile)
+        self.assertIn(f'(allow file-write* (subpath "{root}"))', profile)
+        self.assertIn(f'(deny file-read* (subpath "{self.home}/Library/Keychains"))', profile)
+
+
+class KeychainChurnTests(unittest.TestCase):
+    def test_change_is_reported_as_background_churn_with_undetermined_attribution(self) -> None:
+        record = guest_trial.keychain_churn_observation(
+            {"size": 1}, {"size": 2})
+        self.assertEqual(record["attribution"], "undetermined")
+        self.assertIn("consistent with background guest churn", record["interpretation"])
+        self.assertTrue(record["changed"])
+
+    def test_unchanged_metadata_records_nothing(self) -> None:
+        self.assertIsNone(guest_trial.keychain_churn_observation(
+            {"size": 1}, {"size": 1}))
+
 
 class ExactTextTests(unittest.TestCase):
     def test_find_exact_text_does_not_substring_match(self) -> None:
@@ -151,6 +233,25 @@ class ExactTextTests(unittest.TestCase):
             guest_trial.find_exact_text(entries, ["Language and region"])["text"],
             "Language and region",
         )
+
+    def test_gui_find_and_navigation_do_not_substring_match(self) -> None:
+        partial = [{"text": "Settings and more", "x": 0, "y": 10},
+                   {"text": "Language and region", "x": 0, "y": 700}]
+        self.assertIsNone(guest_trial.Trial.gui_find(partial, ["Settings"]))
+        self.assertIsNone(guest_trial.Trial.gui_nav_target(partial, ["Settings"]))
+        self.assertIsNone(guest_trial.Trial.gui_find(partial, ["Language"]))
+        self.assertIsNone(guest_trial.Trial.gui_nav_target(partial, ["Language"]))
+
+    def test_navigation_prefers_the_lowest_whole_label_match(self) -> None:
+        entries = [{"text": "Settings", "x": 0, "y": 10},
+                   {"text": "Settings", "x": 0, "y": 700}]
+        self.assertEqual(guest_trial.Trial.gui_nav_target(entries, ["Settings"])["y"], 700)
+        self.assertEqual(guest_trial.Trial.gui_find(entries, ["Settings"])["y"], 10)
+
+    def test_normalization_is_only_trim_and_casefold(self) -> None:
+        self.assertEqual(guest_trial.normalize_label("  Settings\t"), "settings")
+        self.assertEqual(guest_trial.normalize_label("Remember API key"), "remember api key")
+        self.assertNotEqual(guest_trial.normalize_label("RememberAPIKey"), "remember api key")
 
     def test_missing_exact_markers_names_each_missing_marker(self) -> None:
         entries = [{"text": "设置"}, {"text": "语言"}, {"text": "English"}]
@@ -365,21 +466,36 @@ class TitleRetryTests(unittest.TestCase):
         self.assertEqual(translated[0]["x"], 50)
         self.assertEqual(translated[0]["y"], 800)
 
-    def test_title_retry_matches_only_exact_text(self) -> None:
+    def test_title_retry_matches_only_exact_text_and_keeps_its_crop_witness(self) -> None:
         trial = validator_for(load_plan())
         trial.log = lambda *args, **kwargs: None
         page = {"screenshot": {"file": "screenshots/page.png", "sha256": "a" * 64}}
+        crop = {"source": "screenshots/page.png", "source_sha256": "a" * 64,
+                "region": {"x": 36, "y": 0, "width": 324, "height": 800}, "scale": 6,
+                "exact_only": True}
         trial.gui_ocr_title_crop = lambda *args: (
             [{"text": "Settinas", "x": 50, "y": 780, "width": 70, "height": 14}],
             {"input": {"file": "screenshots/crop.png", "sha256": "b" * 64},
-             "output": {"file": "screenshots/crop.ocr.json", "sha256": "c" * 64}},
+             "output": {"file": "screenshots/crop.ocr.json", "sha256": "c" * 64},
+             "crop": crop},
         )
         match, witness = trial.gui_title_retry(page, ["Settings", "设置"], "page-title")
         self.assertIsNone(match)
         self.assertEqual(witness["observed"], ["Settinas"])
+        self.assertEqual(len(trial.title_crops), 1)
+        kept = trial.title_crops[0]
+        self.assertEqual(kept["label"], "page-title")
+        self.assertEqual(kept["crop"], crop)
+        self.assertEqual(kept["input"]["sha256"], "b" * 64)
+        self.assertEqual(kept["output"]["sha256"], "c" * 64)
 
 
 class RowRetryTests(unittest.TestCase):
+    def page(self, entries: list[dict]) -> dict:
+        return {"entries": entries,
+                "screenshot": {"width": 1000, "height": 800,
+                               "file": "screenshots/row.png", "sha256": "a" * 64}}
+
     def test_row_crop_stays_inside_the_screenshot(self) -> None:
         region = guest_trial.row_crop_region(
             {"x": 5, "y": 2, "width": 80, "height": 12}, 200, 100)
@@ -395,6 +511,39 @@ class RowRetryTests(unittest.TestCase):
         self.assertEqual(found["text"], "a 在此设备上记住APIKey")
         self.assertIsNone(guest_trial.find_exact_text(
             entries, ["在此设备上记住 API Key"]))
+
+    def test_row_anchor_requires_a_whole_label_match_before_and_after_crop(self) -> None:
+        trial = validator_for(load_plan())
+        trial.log = lambda *args, **kwargs: None
+        labels = ["在此设备上记住 API Key"]
+        partial = [{"text": "a 在此设备上记住APIKey 以及更多", "x": 500, "y": 280,
+                    "width": 200, "height": 20}]
+        trial.gui_ocr_crop = lambda *args: (
+            [{"text": "在此设备上记住 API Key 以及更多", "x": 20, "y": 1120,
+              "width": 400, "height": 80}],
+            {"input": {"file": "screenshots/r.png", "sha256": "b" * 64},
+             "output": {"file": "screenshots/r.ocr.json", "sha256": "c" * 64}},
+        )
+        page = self.page(partial)
+        self.assertIsNone(trial.gui_row_anchor(page, labels, "row"))
+        self.assertIsNotNone(page["row_retry"])
+        self.assertIsNone(page["row_retry"]["matched_text"])
+
+        trial.gui_ocr_crop = lambda *args: (
+            [{"text": "在此设备上记住 API Key", "x": 20, "y": 1120,
+              "width": 360, "height": 80}],
+            {"input": {"file": "screenshots/r.png", "sha256": "b" * 64},
+             "output": {"file": "screenshots/r.ocr.json", "sha256": "c" * 64},
+             "crop": {"source": "screenshots/row.png", "source_sha256": "a" * 64,
+                      "region": {"x": 476, "y": 264, "width": 288, "height": 60},
+                      "scale": 4, "exact_only": True}},
+        )
+        page = self.page(partial)
+        anchor = trial.gui_row_anchor(page, labels, "row")
+        self.assertIsNotNone(anchor)
+        self.assertEqual(anchor["text"], "在此设备上记住 API Key")
+        self.assertEqual(page["row_retry"]["matched_text"], "在此设备上记住 API Key")
+        self.assertEqual(page["row_retry"]["crop"]["scale"], 4)
 
 
 class SettingsWitnessTests(unittest.TestCase):

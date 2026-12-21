@@ -22,8 +22,12 @@ This is **not** a release, updater, or automatic-rollback harness. It never
 touches `/Applications`, a real client config, a real credential, or a real
 keychain item, and it never contacts a production update source or gateway. Both
 sandbox profiles deny direct Keychain file reads and the `securityd`/`trustd`
-Mach services, so a launch cannot cause real keychain access. In
-the persistence mode it uses only the disposable guest account's actual`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
+Mach services, so a launch cannot cause real keychain access; the isolated
+profile denies every write outside its scratch root, and the native-account
+profile also denies direct Keychain writes on `~/Library/Keychains` while
+allowing only its own approved persistence path. In
+the persistence mode it uses only the disposable guest account's actual
+`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
 Darwin's account database (not `HOME`), and it never prepopulates that file.
 
 ## Inputs and version derivation
@@ -141,8 +145,14 @@ The proven method is:
   UI and for small labels;
 - one bounded high-resolution crop retry (`macos-image-crop.swift`) when an
   exact sidebar/title label is not found, because a full-window pass can read
-  `Settings` as `Settinas`; the retry still accepts only the plan's exact text,
-  never a case-folded or substring substitute;
+  `Settings` as `Settinas`; the retry still accepts only the plan's whole label
+  under the documented normalization (leading/trailing whitespace trimmed and
+  Unicode casefolded; nothing else), and rejects substring, internal-space, or
+  glyph substitutes;
+- one bounded high-resolution row crop: a row must match the plan's whole label
+  both before and after the crop. The loose, whitespace-insensitive matcher only
+  centers the crop on a candidate; it is never evidence, and if the crop does not
+  return the whole label the row is not used;
 - synthetic clicks through `macos-input.swift` (CGEvents posted from the trusted
   helper) at OCR-derived points;
 - normal quit through `NSRunningApplication.terminate` (observed exit status 0)
@@ -225,7 +235,8 @@ manifest carries the preferences plan.
   model choice, or Key retention. The persistence pair is the only mode that
   claims the language and remember-key boolean; it does not enable automatic
   updates or automatic model sync, and it never saves, reads, or validates any
-  Key material.
+  Key material. Existing passing evidence showed only the Settings surface; it
+  does not demonstrate any Key use or Keychain retention.
 - No automatic installer rollback; recovery here is a manual restore of the
   verified old bundle. The failed first launch is a controlled stub injection,
   not a product crash. The recovery leg is seeded only from the old version's
@@ -243,9 +254,12 @@ manifest carries the preferences plan.
   guest Dock through `com.apple.dock` and restarts Dock for geometry only; that
   is not product state. The guest's `login.keychain-db` metadata can also change
   while the image is idle: a 420-second no-product control changed the same size
-  and timestamp, so the trial records that churn instead of attributing a
-  keychain write to the product; both sandbox profiles deny Keychain file reads
-  and the `securityd`/`trustd` Mach services. Other guest subsystem writes
+  and timestamp, so the trial reports any such change as consistent with
+  background guest churn with attribution undetermined, never as a product
+  write. Both sandbox profiles deny direct Keychain file reads and the
+  `securityd`/`trustd` Mach services; the isolated profile denies every write
+  outside its scratch root and the native-account profile additionally denies
+  direct Keychain writes on `~/Library/Keychains`. Other guest subsystem writes
   existed during the run (for example AddressBook and CloudKit WALs,
   `keychain-2.db-wal`, SharedFileList, and assorted `com.apple.*` preferences);
   none is attributed to the product. The host and the user's own data are never
@@ -259,10 +273,18 @@ window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
 Persistence runs also record the parsed native file and directory chain. Each
 Settings witness (language, About version, and before/after edits) references
 its own window screenshot, upscaled OCR input, and OCR output JSON by path and
-SHA-256. Title- and row-crop retries record the source screenshot, crop
-rectangle, scale, crop image, and OCR output as separate witnesses; only an
-exact match is used for a title, and row candidates only center the crop before
-the exact row label and persisted field are checked. Keep
+SHA-256. Every title-crop retry is retained through the final evidence in
+`isolation.title_crops` with its source screenshot and hash, crop rectangle,
+scale, crop image hash, and OCR output hash; without that record a crop witness
+would be lost when its page is not the returned witness. Row-crop retries record
+the same crop fields; only a whole-label exact title match is used, and row
+candidates only center the crop before the whole row label is required both
+before and after the crop and the persisted field is checked. The final native
+inventory (`isolation.native_preferences_final`) walks the complete
+`~/Library/Application Support/Alloto` tree without depth pruning or prefix
+truncation, enforces that every entry is one of the approved persistence paths
+(no symlinks), and fails closed if the tree exceeds its entry bound or contains
+anything else. Keep
 the build manifest next to it so DMG checksums, commit IDs, and installed
 witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
