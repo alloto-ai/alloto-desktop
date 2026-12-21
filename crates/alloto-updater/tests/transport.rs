@@ -559,6 +559,11 @@ fn artifact_progress_never_reports_past_the_selected_size() {
         ),
         "{error:?}"
     );
+    assert_eq!(
+        progress.events.last(),
+        Some(&bytes(DownloadSource::Primary, total, total)),
+        "the bounded prefix must be reported before BodyTooLarge"
+    );
     assert!(
         progress.events.iter().all(|event| match event {
             ProgressEvent::Attempt {

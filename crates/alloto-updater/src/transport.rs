@@ -1268,7 +1268,10 @@ fn is_redirect(status: u16) -> bool {
 /// The read size is clamped to the remaining budget plus one byte, so an
 /// oversized response is rejected after buffering at most one byte beyond the
 /// cap. The extra probe byte is read into the fixed stack buffer only; it is
-/// never appended. No content length is read or trusted.
+/// never appended. A final read that includes the probe byte still reports the
+/// in-bounds prefix it carried before [`DownloadError::BodyTooLarge`], so the
+/// reported count is the same however the reader splits that chunk. No content
+/// length is read or trusted.
 ///
 /// All buffer reservation is fallible and bounded by [`TRIAL_MAX_IN_MEMORY_BYTES`].
 /// There is no `read_to_end`, no infallible capacity growth, and no disk
@@ -1310,11 +1313,23 @@ fn read_capped(
         match reader.read(&mut buffer[..read_len]) {
             Ok(0) => return Ok(bytes),
             Ok(read) => {
-                if read as u64 > remaining {
+                let read = read as u64;
+                if read > remaining {
+                    // This final read included the one-byte oversize probe.
+                    // Report only its in-bounds prefix before rejecting, so the
+                    // reported count reaches the cap regardless of where the
+                    // reader split the chunk.
+                    let in_bounds = remaining as usize;
+                    if in_bounds > 0 {
+                        bytes.extend_from_slice(&buffer[..in_bounds]);
+                        if let Some(progress) = progress.as_deref_mut() {
+                            progress.recorded(bytes.len() as u64);
+                        }
+                    }
                     return Err(DownloadError::BodyTooLarge { limit });
                 }
                 // Capacity was reserved above, so this copy cannot allocate.
-                bytes.extend_from_slice(&buffer[..read]);
+                bytes.extend_from_slice(&buffer[..read as usize]);
                 if let Some(progress) = progress.as_deref_mut() {
                     progress.recorded(bytes.len() as u64);
                 }
@@ -1330,6 +1345,79 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    /// Delivers a fixed body in pieces no larger than `chunk`, so a test can
+    /// vary where a final oversized read is split.
+    struct ChunkedReader {
+        body: Vec<u8>,
+        position: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.body.len() - self.position;
+            let len = buffer.len().min(self.chunk).min(available);
+            buffer[..len].copy_from_slice(&self.body[self.position..self.position + len]);
+            self.position += len;
+            Ok(len)
+        }
+    }
+
+    #[derive(Default)]
+    struct ProgressSink {
+        reported: Vec<u64>,
+    }
+
+    impl ArtifactProgressObserver for ProgressSink {
+        fn bytes_downloaded(&mut self, progress: ArtifactProgress) {
+            self.reported.push(progress.downloaded());
+        }
+    }
+
+    #[test]
+    fn read_capped_reports_the_in_bounds_prefix_before_body_too_large() {
+        let limit = 10_u64;
+        let body: Vec<u8> = (0..=limit).map(|byte| byte as u8).collect();
+
+        for chunk in [1, 3, 9, 10, 11, READ_CHUNK_BYTES] {
+            let mut reader = ChunkedReader {
+                body: body.clone(),
+                position: 0,
+                chunk,
+            };
+            let mut sink = ProgressSink::default();
+            let mut attempt = AttemptProgress::start(&mut sink, DownloadSource::Primary, limit);
+
+            let error = read_capped(&mut reader, limit, Some(&mut attempt))
+                .expect_err("a body one byte over the cap must be rejected");
+            drop(attempt);
+
+            assert!(
+                matches!(
+                    error,
+                    DownloadError::BodyTooLarge { limit: rejected } if rejected == limit
+                ),
+                "chunk {chunk}: {error:?}"
+            );
+            assert_eq!(
+                sink.reported.last(),
+                Some(&limit),
+                "chunk {chunk} must report the whole in-bounds prefix: {:?}",
+                sink.reported
+            );
+            assert!(
+                sink.reported.iter().all(|reported| *reported <= limit),
+                "chunk {chunk} must never report the probe byte: {:?}",
+                sink.reported
+            );
+            assert!(
+                sink.reported.windows(2).all(|pair| pair[0] <= pair[1]),
+                "chunk {chunk} progress must not go backwards: {:?}",
+                sink.reported
+            );
+        }
+    }
 
     #[test]
     fn read_capped_rejects_a_cap_above_the_trial_budget_without_reading() {
