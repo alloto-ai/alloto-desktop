@@ -418,6 +418,47 @@ def write_state(path: Path, workspace: Path, state: dict) -> None:
             temporary.unlink()
 
 
+def _volume(path: Path) -> dict:
+    raw = HELPERS.must(
+        [str(HELPERS.DISKUTIL), "info", "-plist", str(path)], timeout=30
+    ).stdout
+    volume = plistlib.loads(raw.encode())
+    if not isinstance(volume, dict) or volume.get("MountPoint") != str(path):
+        fail(f"diskutil did not describe the volume for {path}")
+    filesystem = str(volume.get("FilesystemType", "")) or str(
+        volume.get("FilesystemName", "")
+    )
+    if filesystem.lower() != "apfs":
+        fail(f"the volume holding {path} is not APFS: {filesystem!r}")
+    return volume
+
+
+def prove_local_apfs_volume(directory: Path) -> dict:
+    """Prove an existing directory is on the local APFS container of ``/``."""
+    # df resolves the containing mount, including the Data volume behind
+    # APFS firmlinks. diskutil accepts mount points, not arbitrary directories.
+    lines = HELPERS.must(["/bin/df", "-P", str(directory)], timeout=30).stdout.splitlines()
+    fields = lines[1].split(maxsplit=5) if len(lines) == 2 else []
+    if (len(fields) != 6 or not fields[5].startswith("/")
+            or re.fullmatch(r"/dev/disk\d+(?:s\d+)+", fields[0]) is None):
+        fail(f"could not identify a local disk mount for --workspace: {directory}")
+    device, mount = fields[0], Path(fields[5])
+    root = _volume(Path("/"))
+    workspace = _volume(mount)
+    if workspace.get("DeviceNode") != device:
+        fail(f"diskutil did not confirm the workspace mount device: {device}")
+    root_container = root.get("APFSContainerReference")
+    workspace_container = workspace.get("APFSContainerReference")
+    if not isinstance(root_container, str) or not re.fullmatch(r"disk\d+", root_container):
+        fail("the disposable root volume does not report an APFS container")
+    if workspace_container != root_container:
+        fail(
+            f"--workspace is not on the guest-local APFS container of /: "
+            f"{workspace_container!r} != {root_container!r}"
+        )
+    return {"root": root, "workspace": workspace}
+
+
 class MacSignedTrial(HELPERS.Trial):
     """One phase of the staging/launch/restore trial.
 
@@ -486,49 +527,8 @@ class MacSignedTrial(HELPERS.Trial):
 
     # -- read-only preflight, before any workspace write --
 
-    def _volume(self, path: Path) -> dict:
-        raw = HELPERS.must(
-            [str(HELPERS.DISKUTIL), "info", "-plist", str(path)], timeout=30
-        ).stdout
-        volume = plistlib.loads(raw.encode())
-        if not isinstance(volume, dict) or volume.get("MountPoint") != str(path):
-            fail(f"diskutil did not describe the volume for {path}")
-        filesystem = str(volume.get("FilesystemType", "")) or str(
-            volume.get("FilesystemName", "")
-        )
-        if filesystem.lower() != "apfs":
-            fail(f"the volume holding {path} is not APFS: {filesystem!r}")
-        return volume
-
     def prove_workspace_volume(self) -> dict:
-        """Prove the workspace is on the guest-local APFS container of ``/``.
-
-        A Tart artifacts/share volume is a separate device (and normally not
-        APFS at all), so sharing the root APFS container is the positive proof
-        that every workspace write lands on the disposable guest's own disk.
-        """
-        # df resolves the containing mount, including the Data volume behind
-        # APFS firmlinks. diskutil accepts mount points, not arbitrary directories.
-        lines = HELPERS.must(["/bin/df", "-P", str(self.workspace)], timeout=30).stdout.splitlines()
-        fields = lines[1].split(maxsplit=5) if len(lines) == 2 else []
-        if (len(fields) != 6 or not fields[5].startswith("/")
-                or re.fullmatch(r"/dev/disk\d+(?:s\d+)+", fields[0]) is None):
-            fail(f"could not identify a local disk mount for --workspace: {self.workspace}")
-        device, mount = fields[0], Path(fields[5])
-        root = self._volume(Path("/"))
-        workspace = self._volume(mount)
-        if workspace.get("DeviceNode") != device:
-            fail(f"diskutil did not confirm the workspace mount device: {device}")
-        root_container = root.get("APFSContainerReference")
-        workspace_container = workspace.get("APFSContainerReference")
-        if not isinstance(root_container, str) or not re.fullmatch(r"disk\d+", root_container):
-            fail("the disposable root volume does not report an APFS container")
-        if workspace_container != root_container:
-            fail(
-                f"--workspace is not on the guest-local APFS container of /: "
-                f"{workspace_container!r} != {root_container!r}"
-            )
-        return {"root": root, "workspace": workspace}
+        return prove_local_apfs_volume(self.workspace)
 
     def verify_guest(self) -> None:
         runner = HELPERS.verify_disposable_tart_runner()

@@ -246,15 +246,21 @@ It is deliberately hard to start by accident:
 
 - it is `#[ignore]`, so an ordinary `cargo test` reports it as ignored;
 - it returns immediately unless `ALLOTO_MACOS_SIGNED_TRIAL` is set;
-- an opted-in run panics unless `TART_CI=1` and the host is ARM64, so it is
-  meant for the disposable Tart guest rather than a developer or CI machine.
+- an opted-in run panics unless it is either a disposable Tart guest
+  (`TART_CI=1`) or a positively marked GitHub-hosted macOS ARM64 runner
+  (`GITHUB_ACTIONS=true`, `RUNNER_ENVIRONMENT=github-hosted`,
+  `RUNNER_OS=macOS`, `RUNNER_ARCH=ARM64`, and
+  `GITHUB_REPOSITORY=alloto-ai/alloto-desktop`). Contradictory Tart/hosted
+  markers are refused, so a developer shell cannot opt in by setting one
+  variable. Hosted means a fresh disposable runner, not a self-hosted machine.
 
 Inputs (all paths absolute):
 
 | variable | meaning |
 | --- | --- |
 | `ALLOTO_MACOS_SIGNED_TRIAL` | explicit opt-in marker; any non-empty value |
-| `TART_CI` | must be `1` (disposable Tart guest marker) |
+| `TART_CI` | `1` when running in the disposable Tart guest |
+| `GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `RUNNER_ARCH`, `GITHUB_REPOSITORY` | the positive GitHub-hosted alternative; all must agree and `TART_CI` must be absent |
 | `ALLOTO_SIGNED_TRIAL_DMG` | the approved, historical #63 ARM64 DMG to stage |
 | `ALLOTO_SIGNED_TRIAL_SOURCE_SHA256` | optional 64-hex digest; when set it must match the pinned #63 test-DMG digest |
 | `ALLOTO_SIGNED_TRIAL_WORKSPACE` | an approved scratch parent; the test never modifies it and creates a fresh `0700` child |
@@ -262,7 +268,9 @@ Inputs (all paths absolute):
 | `ALLOTO_SIGNED_TRIAL_INSTALLED_VERSION` | optional, defaults to `0.1.0`; must be older |
 
 Run it explicitly inside the guest (the loopback origins need local TCP, so do
-not reuse the overlay harness sandbox that denies loopback):
+not reuse the overlay harness sandbox that denies loopback). On a positively
+marked GitHub-hosted macOS ARM64 runner, run the same command without `TART_CI`;
+the hosted markers above are the opt-in proof:
 
 ```sh
 cd crates/alloto-updater
@@ -328,6 +336,44 @@ not claim the installer's `installed-path`/PID result; I owns replacement,
 restart from the installed path, old-data readability, and recovery. Production
 updates remain disabled: the test asserts the build-time production key is
 absent and uses only an in-process ephemeral loopback key.
+
+## Opt-in workflow-facts archive staging trial
+
+`src/proxy_tests/signing_trial.rs` also contains an ignored test that stages the
+`.app.tar.gz` the trusted GitHub-hosted workflow selected from its reviewed
+regular older/newer build pair. It is deliberately separate from the pinned #85
+archive trial, so neither fixture can silently stand in for the other. It is
+`#[ignore]`, returns immediately unless `ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL`
+is set, and uses the same Tart-or-positive-GitHub-hosted proof as the other real
+trials.
+
+| variable | meaning |
+| --- | --- |
+| `ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL` | explicit opt-in marker; any non-empty value |
+| `TART_CI` or the five hosted markers | the approved disposable host proof, unchanged |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_PATH` | the reviewed archive, an absolute regular file |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_SHA256` | its 64-hex digest from the trusted workflow |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_SIZE` | its decimal byte size (at most the 128 MiB trial budget) |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_WORKSPACE` | an approved scratch parent; a fresh `0700` child receives all writes |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_VERSION` | the archive version; stable SemVer, newer than the installed version |
+| `ALLOTO_SIGNED_ARCHIVE_FACTS_INSTALLED_VERSION` | the old version; stable SemVer and strictly older |
+
+```sh
+cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml --lib -- \
+  --ignored --nocapture --exact \
+  proxy_tests::signing_trial::signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer
+```
+
+The test proves the same check/download/`VerifiedUpdate`/`InstallTrial::stage`
+ordering as the #85 archive trial, re-reads the staged bytes, and publishes one
+ready receipt to `<actual-workspace>/signed-archive-facts-trial.json` with kind
+`alloto-macos-signed-archive-staging/v1` and source
+`signed-loopback-archive-facts`. The receipt records the staged path, size,
+SHA-256, version, and explicitly marks the catalog pending-state rollback as
+synthetic; it claims no native startup, install, or recovery. A zero test exit
+plus that fresh receipt is the precondition for the native driver, which owns
+the install/restart/recovery evidence. No production key, signing trust, or
+provenance layer is added; the loopback key is transient and in-process.
 
 ## Deliberately not implemented
 
@@ -619,7 +665,8 @@ Coverage includes:
   startup leaves the catalog generation at 2; and the same verified update can
   be staged again. The build-time production key remains absent throughout;
 - the opt-in real-DMG staging trial (ignored, `ALLOTO_MACOS_SIGNED_TRIAL` and
-  `TART_CI=1`, macOS ARM64): it consumes only the pinned historical #63 DMG,
+  either `TART_CI=1` or the positive GitHub-hosted markers, macOS ARM64): it
+  consumes only the pinned historical #63 DMG,
   proves the same check/download/`VerifiedUpdate`/stage ordering with the real
   bytes, re-verifies and flushes the staged file, keeps the catalog record
   through rollback, and publishes the ready handoff JSON once by exclusive link
@@ -628,7 +675,8 @@ Coverage includes:
   parent, never mounts or executes the DMG, and writes no host application or
   user data;
 - the opt-in real-archive staging trial (ignored,
-  `ALLOTO_MACOS_SIGNED_ARCHIVE_TRIAL` and `TART_CI=1`, macOS ARM64): it consumes
+  `ALLOTO_MACOS_SIGNED_ARCHIVE_TRIAL` and either `TART_CI=1` or the positive
+  GitHub-hosted markers, macOS ARM64): it consumes
   only the pinned `.app.tar.gz` produced in isolated scratch from the approved
   new #64/#72 bundle with the trusted `tar -czf - Alloto.app` recipe, proves the
   same check/download/`VerifiedUpdate`/stage ordering, re-verifies the staged
@@ -637,6 +685,14 @@ Coverage includes:
   and publishes a separate ready handoff JSON once. The unrelated 0.1.0
   archive is refused by the file-name, size, digest, and version pins; no
   published artifact or production trust is claimed;
+- the opt-in workflow-facts archive staging trial (ignored,
+  `ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL`, the same Tart or positive
+  GitHub-hosted proof, macOS ARM64): it accepts the digest, size, and version
+  facts the trusted hosted workflow computed from its reviewed regular build
+  pair, proves the same signed-loopback check/download/stage ordering, publishes
+  one fresh receipt carrying the staged path, size, and SHA-256, and keeps the
+  synthetic pending-state rollback separate from native install/recovery
+  evidence;
 - durable catalog state: first-run `None`, owner-only atomic record, exact
   same-generation retry re-writing the record (proved with a read-only directory
   so a skipped write would fail the test), older generation rejected and never
