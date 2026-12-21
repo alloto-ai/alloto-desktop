@@ -300,8 +300,8 @@ root.
 reviewed merged `origin/main` commit with the trusted, tracked `build_pair.py`
 and the pinned `cargo-packager` `0.11.8` into two real unsigned DMGs, then
 installs the old DMG read-only into a throwaway Applications root and drives the
-installed ordinary window with the same bounded window-only screenshot, Vision
-OCR, and synthetic input helpers used above. No Tart guest, artifact upload,
+installed ordinary window with the same window-only screenshot and Vision OCR
+helpers, but with hosted-only synthetic input. No Tart guest, artifact upload,
 release, test endpoint, loopback worker, or Key action is used.
 
 The pair uses the ordinary (non-test) Cargo feature set. The acceptance proves
@@ -311,13 +311,14 @@ change, then checks the same visible value and preference digest across a
 PID-scoped normal quit+reopen and the same-path new-version overlay, and one
 more explicit change plus quit+reopen in the new build.
 
-Input is required, not assumed. Immediately before every synthetic event the
-exact installed PID must be the frontmost/active application with exactly one
-on-screen layer-0 window (`foreground=true`), and the target must be present in
-the window-only capture taken just before the event. If Accessibility trust or
-that foreground/unobstructed proof is unavailable, the run exits non-zero with
-`result=pending-input`; it never claims a Settings result. Every quit and
-cleanup is scoped to the exact launched PID.
+Input is required, not assumed. Clicks use OCR coordinates from a window-only
+capture; scrolls use the captured window's center, with no focus click. Before
+each event, the hosted helper checks that the installed PID is frontmost/active,
+its only on-screen layer-0 window still matches the captured ID and bounds, and
+that window is the first front-to-back hit at the event point. It posts only to
+that PID. If posting access or window proof is unavailable, the run stops further
+input and exits non-zero with `result=pending-input`; it never claims a Settings
+result. Every quit and cleanup is scoped to the exact launched PID.
 
 The workflow prints the separate `settings_retention` outcome and states that
 Key is out of scope, so an unavailable Key or signing cannot affect the result.

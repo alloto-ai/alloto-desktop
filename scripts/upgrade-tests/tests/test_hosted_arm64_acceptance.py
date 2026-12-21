@@ -197,6 +197,86 @@ class ReportingTests(unittest.TestCase):
         self.assertNotIn("key_saved", summary)
 
 
+class HostedInputTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.trial = settings.HostedSettingsTrial.__new__(settings.HostedSettingsTrial)
+        self.bounds = {"pid": 123, "number": 42, "x": 10, "y": 20, "width": 800, "height": 600}
+        self.screenshot = {"window_number": 42, "window_bounds": self.bounds,
+                           "width": 1600, "height": 1200}
+        self.entry = {"text": "Settings", "x": 100, "y": 60, "width": 40, "height": 20}
+        self.trial.input_helper = OVERLAY / "macos-input.swift"
+        self.trial.hosted_input_helper = OVERLAY / "macos-hosted-input.swift"
+        self.trial.foreground_helper = OVERLAY / "macos-window-foreground.swift"
+        self.trial.expected_windows = {123: 42}
+        self.trial.input_captures = {}
+        self.trial.gui_bounds = lambda pid: (self.bounds, "")
+        self.trial.gui_screenshot = lambda pid, label: self.screenshot
+        self.trial.log = lambda *args, **kwargs: None
+        self.trial.gui_swift = self.inert_swift
+        self.guarded_calls = []
+        self.posts = []
+        self.guarded_exit = 0
+
+    def inert_swift(self, helper, *args, timeout):
+        if helper == self.trial.hosted_input_helper:
+            self.guarded_calls.append(args)
+            if self.guarded_exit:
+                return subprocess.CompletedProcess(args, self.guarded_exit, "", "proof unavailable")
+            self.posts.append((helper.name, args[0]))
+        elif args[0] in {"click", "scroll"}:
+            self.posts.append((helper.name, args[0]))
+        return subprocess.CompletedProcess(args, 0, "42 123 800 600 foreground=true", "")
+
+    def test_click_refuses_capture_id_mismatch_before_calling_poster(self) -> None:
+        self.screenshot["window_number"] = 43
+        with self.assertRaises(settings.PendingInput):
+            self.trial.gui_click(self.entry, self.bounds, self.screenshot, "nav")
+        self.assertEqual(self.guarded_calls, [])
+        self.assertEqual(self.posts, [])
+
+    def test_click_refuses_replacement_window_even_with_matching_capture(self) -> None:
+        self.bounds["number"] = self.screenshot["window_number"] = 43
+        with self.assertRaises(settings.PendingInput):
+            self.trial.gui_click(self.entry, self.bounds, self.screenshot, "nav")
+        self.assertEqual(self.guarded_calls, [])
+        self.assertEqual(self.posts, [])
+
+    def test_first_scroll_uses_captured_window_without_a_focus_click(self) -> None:
+        self.trial.gui_scroll(123, 30)
+        self.assertEqual(self.posts, [("macos-hosted-input.swift", "scroll")])
+        self.assertEqual(self.guarded_calls, [
+            ("scroll", "123", "42", "10", "20", "800", "600", "410.0", "320.0", "30"),
+        ])
+
+    def test_failed_guard_is_pending_without_any_legacy_fallback(self) -> None:
+        self.guarded_exit = 3
+        for action in (
+            lambda: self.trial.gui_click(self.entry, self.bounds, self.screenshot, "nav"),
+            lambda: self.trial.gui_scroll(123, 30),
+        ):
+            with self.subTest(action=action), self.assertRaises(settings.PendingInput):
+                action()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.guarded_calls[0],
+                         ("click", "123", "42", "10", "20", "800", "600", "70.0", "55.0"))
+        self.assertEqual([call[0] for call in self.guarded_calls], ["click", "scroll"])
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires the macOS Swift SDK")
+    def test_native_guard_never_posts_without_an_exact_unobstructed_hit(self) -> None:
+        helper = OVERLAY / "macos-hosted-input.swift"
+        self.assertTrue(helper.is_file(), "hosted input has no in-process window guard")
+        fixture = HERE / "hosted-input-fixtures.swift"
+        with tempfile.TemporaryDirectory() as root:
+            source = Path(root) / "input-fixtures.swift"
+            source.write_text(helper.read_text() + "\n" + fixture.read_text(), encoding="utf-8")
+            completed = subprocess.run(
+                ["/usr/bin/xcrun", "swift", "-D", "HOSTED_INPUT_FIXTURES", str(source)],
+                capture_output=True, text=True, timeout=60,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("inert input fixtures passed", completed.stdout)
+
+
 class NoForbiddenActionTests(unittest.TestCase):
     def test_the_settings_driver_has_no_key_loopback_or_global_actions(self) -> None:
         text = (OVERLAY / "hosted_settings.py").read_text(encoding="utf-8")

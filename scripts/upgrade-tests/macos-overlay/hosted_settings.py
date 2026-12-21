@@ -21,10 +21,10 @@ It proves, in one ordinary Settings flow and nothing else:
 * a second explicit language change in the new build, then another PID-scoped
   quit and reopen, keeps the new visible value and digest.
 
-Input is never trusted blindly. Immediately before every synthetic event the
-exact installed PID must be the frontmost/active application with exactly one
-on-screen layer-0 window (``foreground=true``), and the callers only click a
-target that is present in the window-only capture taken just before the event.
+Input is never trusted blindly. Before each PID-targeted event, the installed
+PID must be frontmost/active (``foreground=true``), the captured window must
+still be its only on-screen layer-0 window at the captured bounds, and a
+front-to-back hit test must find that exact window at the event point first.
 If Accessibility trust or that foreground/unobstructed proof cannot be
 established, the job fails *pending* (``pending-input``) instead of claiming a
 Settings result. No Dock or TCC setting is changed, no SecurityAgent dialog is
@@ -274,6 +274,8 @@ class HostedSettingsTrial(base.Trial):
         self.profile = self.root / "deny-network.sb"
         self.profile.write_text(network_deny_profile(), encoding="utf-8")
         self.prepared_windows: dict[int, dict] = {}
+        self.expected_windows: dict[int, int] = {}
+        self.input_captures: dict[int, dict] = {}
         self.title_crops: list[dict] = []
         self.phase_screenshots: dict[str, dict] = {}
         self.gui_environment: dict | None = None
@@ -289,6 +291,8 @@ class HostedSettingsTrial(base.Trial):
                                              "image crop helper")
         self.ocr_helper = base.regular_file(HERE / "macos-ocr-text.swift", "OCR helper")
         self.input_helper = base.regular_file(HERE / "macos-input.swift", "input helper")
+        self.hosted_input_helper = base.regular_file(HERE / "macos-hosted-input.swift",
+                                                     "hosted input helper")
         self.ax_helper = base.regular_file(HERE / "macos-ax-tree.swift", "AX helper")
         self.window_helper = base.regular_file(
             REPO_ROOT / "scripts" / "release" / "macos-window-id.swift",
@@ -369,7 +373,7 @@ class HostedSettingsTrial(base.Trial):
             return self.prepared_windows[pid]
         before, before_reason = self.gui_bounds(pid)
         if before is None:
-            fail(f"prepare window: no provable window for pid {pid}: {before_reason}")
+            raise PendingInput(f"prepare window: no provable window for pid {pid}: {before_reason}")
         completed = self.gui_swift(self.resize_helper, str(pid), timeout=60)
         after, after_reason = self.gui_bounds(pid)
         record = {
@@ -407,30 +411,69 @@ class HostedSettingsTrial(base.Trial):
                 "stderr": completed.stderr.strip()[-200:]}
 
     def require_foreground(self, pid: int, label: str) -> dict:
-        """Require the exact installed PID/window to be frontmost at event time."""
+        """Establish foreground at launch; the hosted input helper rechecks at post time."""
         self.activate(pid)
         time.sleep(0.2)
-        completed = self.gui_swift(self.foreground_helper, str(pid), timeout=60)
-        line = completed.stdout.strip()
-        if completed.returncode != 0 or not re.search(r"\bforeground=true\b", line):
+        line, reason = self.window_line(self.foreground_helper, pid, label)
+        fields = line.split() if line else []
+        if len(fields) != 5 or fields[0] != str(self.expected_windows.get(pid)):
             raise PendingInput(
                 f"{label}: the exact installed PID {pid} window is not proven "
-                f"frontmost/active (exit {completed.returncode}); "
-                f"{completed.stderr.strip()[-300:] or line[-300:]!r}. "
+                f"frontmost/active: {reason or line!r}. "
                 "No input event was posted and no TCC change was attempted.")
         return {"pid": pid, "window": line, "foreground": True}
 
+    def gui_screenshot(self, pid: int, label: str) -> dict:
+        try:
+            screenshot = super().gui_screenshot(pid, label)
+        except base.TrialError as exc:
+            raise PendingInput(f"{label}: window capture could not be proven: {exc}") from exc
+        self.input_captures[pid] = screenshot
+        return screenshot
+
+    def captured_input_bounds(self, pid: int | None, screenshot: dict, label: str) -> dict:
+        bounds = screenshot.get("window_bounds", {})
+        window = self.expected_windows.get(pid) if pid is not None else None
+        if (window is None or bounds.get("pid") != pid or bounds.get("number") != window
+                or screenshot.get("window_number") != window):
+            raise PendingInput(f"{label}: the capture does not prove the launched window for PID {pid}")
+        return bounds
+
+    def post_hosted_input(self, action: str, bounds: dict, x: float, y: float,
+                          label: str, *args: str) -> subprocess.CompletedProcess[str]:
+        target = (bounds[key] for key in ("pid", "number", "x", "y", "width", "height"))
+        try:
+            completed = self.gui_swift(self.hosted_input_helper, action, *map(str, target),
+                                       str(x), str(y), *args, timeout=60)
+        except base.TrialError as exc:
+            raise PendingInput(f"{label}: hosted input helper could not finish: {exc}") from exc
+        if completed.returncode != 0:
+            raise PendingInput(f"{label}: hosted input stopped (exit {completed.returncode}): "
+                               f"{completed.stderr.strip()[-300:]}")
+        return completed
+
     def gui_scroll(self, pid: int, lines: int) -> dict:
-        self.require_foreground(pid, "scroll")
-        return super().gui_scroll(pid, lines)
+        screenshot = self.input_captures.get(pid) or self.gui_screenshot(pid, f"input-window-{pid}")
+        bounds = self.captured_input_bounds(pid, screenshot, "scroll")
+        x = bounds["x"] + bounds["width"] / 2
+        y = bounds["y"] + bounds["height"] / 2
+        self.post_hosted_input("scroll", bounds, x, y, "scroll", str(lines))
+        return {"lines": lines, "point": [round(x, 1), round(y, 1)]}
 
     def gui_click(self, entry: dict, bounds: dict, screenshot: dict, label: str,
                   *, offset: float = 0.0) -> dict:
         pid = bounds.get("pid")
-        if not isinstance(pid, int) or pid <= 0:
-            fail(f"{label}: the click bounds do not name the installed PID")
-        self.require_foreground(pid, label)
-        return super().gui_click(entry, bounds, screenshot, label, offset=offset)
+        if self.captured_input_bounds(pid, screenshot, label) != bounds:
+            raise PendingInput(f"{label}: click bounds do not match the window capture")
+        scale_x = bounds["width"] / screenshot["width"]
+        scale_y = bounds["height"] / screenshot["height"]
+        x = bounds["x"] + (entry["x"] + entry["width"] / 2 + offset) * scale_x
+        y = bounds["y"] + (entry["y"] + entry["height"] / 2) * scale_y
+        completed = self.post_hosted_input("click", bounds, x, y, label)
+        point = [round(x, 1), round(y, 1)]
+        self.log("posted a PID-targeted GUI click", label=label, text=entry.get("text"), screen=point)
+        return {"label": label, "text": entry.get("text"), "screen": point, "exit": completed.returncode,
+                "stdout": completed.stdout.strip()[-300:], "stderr": completed.stderr.strip()[-300:]}
 
     def gui_open_settings(self, pid: int, label: str) -> dict:
         """Open Settings and leave the language controls visible for the caller."""
@@ -560,9 +603,13 @@ def require_hosted_runner() -> dict:
 
 
 def _launch(trial: HostedSettingsTrial, label: str, version: str) -> dict:
-    return trial.launch(label, trial.installed_app, version,
-                        env=trial.native_env(), profile=trial.profile,
-                        environment_mode="native")
+    launched = trial.launch(label, trial.installed_app, version,
+                            env=trial.native_env(), profile=trial.profile,
+                            environment_mode="native")
+    pid = launched["pid"]
+    trial.expected_windows[pid] = int(launched["record"]["window"]["window_id"])
+    trial.input_captures.pop(pid, None)
+    return launched
 
 
 def _unchanged(before: dict, after: dict | None) -> bool:
@@ -736,8 +783,8 @@ def main() -> int:
             trial.evidence["result"] = RESULT_PENDING_INPUT
             trial.evidence["pending"] = str(exc)
             trial.evidence["non_claims"] = [
-                "No Settings result is claimed: the exact installed PID/window foreground "
-                "or Accessibility precondition for synthetic input was not proven.",
+                "No Settings result is claimed: the exact installed foreground window, "
+                "unobstructed event point, or Accessibility precondition was not proven.",
                 "No TCC setting was changed and no SecurityAgent dialog was automated.",
             ]
             try:

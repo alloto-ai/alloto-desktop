@@ -22,11 +22,11 @@
 # test endpoint, loopback worker, Key/Test/Save action, signing, or notarization
 # in this job, so an unavailable Key or signing cannot influence its result.
 #
-# Input is required, not assumed: immediately before every synthetic event the
-# exact installed PID must be the frontmost/active application with exactly one
-# on-screen layer-0 window, and the target must be present in the window-only
-# capture taken just before the event. If Accessibility trust or that
-# foreground/unobstructed proof cannot be established, the run exits non-zero
+# Input is required, not assumed: before each PID-targeted event the helper
+# checks the installed PID is frontmost/active and its captured layer-0 window
+# is still unique, at the captured bounds, and first at the event point. No
+# focus click or session-wide fallback is sent. If Accessibility trust or that
+# window proof cannot be established, the run exits non-zero
 # with `result=pending-input`; it never claims a Settings result. Every quit and
 # cleanup is scoped to the exact launched PID. This workflow never edits TCC,
 # automates a SecurityAgent dialog, stops unrelated processes, changes the Dock,
