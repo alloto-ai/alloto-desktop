@@ -20,11 +20,16 @@ Steps:
 old reader asks for the real system authorization -> ``old_after_authorize`` ->
 same-build read -> ``remove`` -> old reader and current status after removal.
 
-The prompt is a real macOS SecurityAgent window. This harness observes it with
-a screenshot and Vision OCR and, in full mode, tries synthetic input through
-CoreGraphics. If the protected prompt cannot be driven safely, the result says
-``blocked`` with the observed prompt text and the exact step; it does not
-substitute an ACL edit, a copied password, or a direct keychain API shortcut.
+The prompt is a real macOS SecurityAgent window. This harness observes only the
+one exact SecurityAgent window that names the trial's fixed
+``ai.alloto.desktop`` item, captures that window, and in full mode authorizes
+it through Accessibility only: the single verified password field and the exact
+``Allow`` button inside that dialog. It never posts session-wide keyboard or
+mouse events. If the protected prompt cannot be verified and driven safely, the
+result says ``blocked`` with the exact step; it does not substitute an ACL edit,
+a copied password, or a direct keychain API shortcut.
+
+``--observe-only`` never types or authorizes anything.
 
 Usage (inside the disposable guest):
 
@@ -53,17 +58,18 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ROOT = HERE.parent.parent
-GUI_HELPERS = ROOT / "scripts" / "upgrade-tests" / "macos-overlay"
 SCREENCAPTURE = Path("/usr/sbin/screencapture")
 SIPS = Path("/usr/bin/sips")
 XCRUN = Path("/usr/bin/xcrun")
 SECURITY = Path("/usr/bin/security")
+SYSCTL = Path("/usr/sbin/sysctl")
 
 TEST_PASSWORD = "alloto-reauth-trial-keychain-only"
 SYNTHETIC_KEY = "alloto-reauth-trial-key-not-a-real-secret"
 SERVICE = "ai.alloto.desktop"
 ACCOUNT = "api-key"
+PROMPT_OWNER = "SecurityAgent"
+PROMPT_BUNDLE = "com.apple.SecurityAgent"
 
 
 def fail(message: str) -> None:
@@ -71,7 +77,31 @@ def fail(message: str) -> None:
     raise SystemExit(1)
 
 
-def opted_in() -> None:
+def sysctl_value(name: str) -> str:
+    completed = run([str(SYSCTL), "-n", name], timeout=20)
+    if completed.returncode != 0:
+        fail(f"could not read {name} for the disposable guest proof")
+    return completed.stdout.strip()
+
+
+def disposable_proof() -> dict[str, str]:
+    """Positively prove an Apple Virtualization guest before any input path.
+
+    ``ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1`` alone is only an
+    environment variable a host Mac can also set. The trial additionally
+    requires the hypervisor flag and the virtualization hardware model that a
+    disposable Tart guest or a hosted macOS runner VM reports.
+    """
+    virtual = sysctl_value("kern.hv_vmm_present")
+    model = sysctl_value("hw.model")
+    if virtual != "1":
+        fail(f"refusing outside a virtual guest: kern.hv_vmm_present={virtual!r}")
+    if not model.startswith("VirtualMac"):
+        fail(f"refusing outside an Apple Virtualization guest: hw.model={model!r}")
+    return {"hv_vmm_present": virtual, "hw_model": model}
+
+
+def opted_in() -> dict[str, str]:
     if os.environ.get("ALLOTO_NATIVE_CREDENTIAL_TEST") != "1":
         fail("set ALLOTO_NATIVE_CREDENTIAL_TEST=1 only in a disposable macOS environment")
     hosted = (
@@ -83,6 +113,7 @@ def opted_in() -> None:
         fail("refusing to touch a keychain outside a GitHub-hosted runner or a disposable Tart VM")
     if sys.platform != "darwin":
         fail("this trial is macOS only")
+    return disposable_proof()
 
 
 def run(
@@ -134,78 +165,89 @@ def sha256_file(path: Path) -> str:
 
 
 def select_prompt_window(records: object) -> dict[str, object] | None:
-    """Pick the on-screen SecurityAgent dialog, never the terminal behind it."""
+    """Pick exactly one trial-owned SecurityAgent dialog, or refuse.
+
+    The owner must be exactly ``SecurityAgent``. A run owns one throwaway
+    keychain, so two matching dialogs are ambiguous and are not guessed at.
+    """
     if not isinstance(records, list):
         return None
     candidates = [
         record
         for record in records
-        if isinstance(record, dict)
-        and (
-            "securityagent" in str(record.get("owner", "")).lower()
-            or "securityagent" in str(record.get("name", "")).lower()
-            or "wants to use" in str(record.get("name", "")).lower()
-        )
+        if isinstance(record, dict) and record.get("owner") == PROMPT_OWNER
     ]
-    if not candidates:
+    if len(candidates) != 1:
         return None
-    return max(
-        candidates,
-        key=lambda record: float(record.get("width", 0)) * float(record.get("height", 0)),
-    )
+    return candidates[0]
 
 
-def exact_text(entries: object, text: str) -> dict[str, object] | None:
-    if not isinstance(entries, list):
-        return None
-    return next(
-        (
-            entry
-            for entry in entries
-            if isinstance(entry, dict) and entry.get("text") == text
-        ),
-        None,
-    )
+def keychain_confirmed(default_output: str, keychain: Path, work: Path) -> bool:
+    """Accept the user default only when it is the private trial keychain."""
+    value = default_output.strip()
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    if not value:
+        return False
+    try:
+        if keychain.is_symlink() or not keychain.is_file():
+            return False
+        if keychain.resolve() != Path(value).resolve():
+            return False
+        if keychain.resolve().parent != work.resolve():
+            return False
+    except OSError:
+        return False
+    return True
 
 
-def map_prompt_point(
-    entry: dict[str, object],
-    window: dict[str, object],
-    pixels: dict[str, object],
-) -> tuple[float, float]:
-    """Map an OCR pixel point in a window capture to global screen points."""
-    width = float(pixels.get("width") or 0)
-    height = float(pixels.get("height") or 0)
-    scale_x = float(window.get("width") or width) / width if width > 0 else 1.0
-    scale_y = float(window.get("height") or height) / height if height > 0 else 1.0
+def prompt_verdict(payload: object) -> bool:
+    """Accept only a verified SecurityAgent secure field and exact Allow button."""
+    if not isinstance(payload, dict):
+        return False
     return (
-        round(
-            float(window.get("x") or 0)
-            + (float(entry["x"]) + float(entry["width"]) / 2) * scale_x,
-            1,
-        ),
-        round(
-            float(window.get("y") or 0)
-            + (float(entry["y"]) + float(entry["height"]) / 2) * scale_y,
-            1,
-        ),
+        payload.get("status") == "ok"
+        and payload.get("bundle") == PROMPT_BUNDLE
+        and payload.get("item") == SERVICE
+        and payload.get("secure_field") is True
+        and payload.get("allow_button") is True
+    )
+
+
+def reauthorization_passed(
+    *,
+    observe_only: bool,
+    prompt_verified: bool,
+    authorization_performed: bool,
+    exit_code: int | None,
+    stdout: list[str],
+) -> bool:
+    """Pass only on the intended prompt, an explicit authorization, and a read."""
+    return (
+        not observe_only
+        and prompt_verified is True
+        and authorization_performed is True
+        and exit_code == 0
+        and stdout == ["MATCH"]
     )
 
 
 class Trial:
-    def __init__(self, observe_only: bool, evidence_dir: Path) -> None:
+    def __init__(self, observe_only: bool, evidence_dir: Path, proof: dict[str, str]) -> None:
         self.observe_only = observe_only
         self.evidence_dir = evidence_dir
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         self.work = Path(tempfile.mkdtemp(prefix="alloto-credential-reauth-"))
         os.chmod(self.work, 0o700)
         self.keychain = self.work / "reauth.keychain-db"
+        self.keychain_installed = False
         self.previous_default = parse_default_keychain()
         self.current = os.environ.get("ALLOTO_CREDENTIAL_PROBE_BIN", "")
         self.old = os.environ.get("ALLOTO_CREDENTIAL_PINNED_READER_BIN", "")
         self.result: dict[str, object] = {
             "synthetic_only": True,
             "observe_only": observe_only,
+            "disposable_proof": proof,
             "steps": {},
             "prompt": {},
             "runner": {
@@ -215,7 +257,6 @@ class Trial:
         }
         self.helper_env = {
             "ALLOTO_CREDENTIAL_TEST_HELPER": "1",
-            "ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM": "1",
         }
         self.swift_env = dict(os.environ)
         self.swift_env["CLANG_MODULE_CACHE_PATH"] = str(self.work / "swift-cache")
@@ -224,30 +265,54 @@ class Trial:
         self.result["steps"][name] = value  # type: ignore[index]
         print(f"[trial] {name}: {json.dumps(value, ensure_ascii=False)[:1200]}", flush=True)
 
+    def verify_trial_keychain(self) -> None:
+        """Require the live user default to be the private trial keychain file."""
+        completed = must_run([str(SECURITY), "default-keychain"])
+        if not keychain_confirmed(completed.stdout, self.keychain, self.work):
+            fail(
+                "the user default keychain is not the pinned trial keychain; "
+                "refusing any ai.alloto.desktop/api-key operation"
+            )
+
+    def require_guest(self) -> None:
+        """Re-run the positive disposable guard before any input path."""
+        self.result["disposable_proof"] = opted_in()
+
     def setup(self) -> None:
+        # Re-prove the disposable guest on the path that creates the keychain,
+        # so a direct constructor cannot skip the positive guard.
+        self.result["disposable_proof"] = opted_in()
         if not self.current or not Path(self.current).is_file():
             fail("ALLOTO_CREDENTIAL_PROBE_BIN must name the current keychain_probe build")
         if not self.old or not Path(self.old).is_file():
             fail("ALLOTO_CREDENTIAL_PINNED_READER_BIN must name the pinned 380a224 reader build")
-        for helper in ("macos-ocr-text.swift", "macos-window-bounds.swift"):
-            if not (GUI_HELPERS / helper).is_file():
-                fail(f"missing GUI helper: {GUI_HELPERS / helper}")
+        for helper in ("credentials-prompt-window.swift", "credentials-prompt-ax.swift"):
+            if not (HERE / helper).is_file():
+                fail(f"missing trial GUI helper: {HERE / helper}")
         must_run([str(SECURITY), "create-keychain", "-p", TEST_PASSWORD, str(self.keychain)])
+        os.chmod(self.keychain, 0o600)
         must_run([str(SECURITY), "unlock-keychain", "-p", TEST_PASSWORD, str(self.keychain)])
         must_run([str(SECURITY), "default-keychain", "-s", str(self.keychain)])
-        self.record("keychain_created", {"path_is_private_tmp": True})
+        self.keychain_installed = True
+        self.verify_trial_keychain()
+        self.record("keychain_created", {"path_is_private_tmp": True, "default_verified": True})
 
     def cleanup(self) -> None:
-        run([str(SECURITY), "default-keychain", "-s", self.previous_default], timeout=30)
-        run([str(SECURITY), "delete-keychain", str(self.keychain)], timeout=30)
+        if self.keychain_installed:
+            run([str(SECURITY), "default-keychain", "-s", self.previous_default], timeout=30)
+            run([str(SECURITY), "delete-keychain", str(self.keychain)], timeout=30)
         shutil.rmtree(self.work, ignore_errors=True)
 
     def current_command(self, command: str, *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        self.require_guest()
+        self.verify_trial_keychain()
         env = dict(os.environ)
         env.update(self.helper_env)
         return run([self.current, command], env=env, input_text=input_text, timeout=60)
 
     def old_command(self, command: str, *, allow_interaction: bool = False, expect_denied: bool = False) -> subprocess.CompletedProcess[str]:
+        self.require_guest()
+        self.verify_trial_keychain()
         env = dict(os.environ)
         env.update(self.helper_env)
         if allow_interaction:
@@ -286,15 +351,12 @@ class Trial:
         except json.JSONDecodeError:
             self.record("prompt_window_error", "window list was not JSON")
             return None
+        window = select_prompt_window(records)
         self.record(
-            "onscreen_windows",
-            [
-                {"owner": record.get("owner"), "name": record.get("name")}
-                for record in records
-                if isinstance(record, dict)
-            ],
+            "prompt_window_selected",
+            window is not None,
         )
-        return select_prompt_window(records)
+        return window
 
     def prompt_observation(self) -> dict[str, object]:
         screenshot = self.evidence_dir / "keychain-prompt.png"
@@ -303,10 +365,17 @@ class Trial:
         if window is None:
             # A full-screen capture would request Screen Recording. Do not
             # replace the window-only observation with that permission prompt.
-            observation["error"] = "SecurityAgent prompt window not listed"
+            observation["error"] = "one exact SecurityAgent prompt window was not listed"
             self.result["prompt"] = observation  # type: ignore[index]
             return observation
-        observation["window"] = window
+        observation["window"] = {
+            "pid": window.get("pid"),
+            "number": window.get("number"),
+            "x": window.get("x"),
+            "y": window.get("y"),
+            "width": window.get("width"),
+            "height": window.get("height"),
+        }
         completed = run(
             [str(SCREENCAPTURE), "-x", "-o", f"-l{window['number']}", str(screenshot)],
             timeout=60,
@@ -324,131 +393,73 @@ class Trial:
             "width": int(width.group(1)) if width else None,
             "height": int(height.group(1)) if height else None,
         }
-        ocr = run(
-            [str(XCRUN), "swift", str(GUI_HELPERS / "macos-ocr-text.swift"), str(screenshot)],
-            env=self.swift_env,
-            timeout=180,
-        )
-        observation["ocr_exit"] = ocr.returncode
-        if ocr.returncode == 0:
-            try:
-                entries = json.loads(ocr.stdout)
-                observation["texts"] = [entry["text"] for entry in entries]
-                observation["ocr"] = entries
-            except json.JSONDecodeError:
-                observation["ocr_error"] = "Vision output was not JSON"
-        else:
-            observation["ocr_error"] = ocr.stderr.strip()[-500:]
         self.result["prompt"] = observation  # type: ignore[index]
-        print(
-            "[trial] prompt texts: "
-            + " | ".join(observation.get("texts", [])[:40]),
-            flush=True,
-        )
         return observation
 
     def attempt_prompt(self, observation: dict[str, object]) -> dict[str, object]:
-        """Try the real SecurityAgent prompt with synthetic CoreGraphics input.
+        """Authorize only the verified trial dialog through Accessibility.
 
-        The throwaway keychain password is typed into the focused password
-        field; then the exact "Allow" button is clicked. The prompt is a real
-        system window. If secure input drops synthetic events, the process
-        stays blocked and the evidence records that instead of claiming a
-        reauthorization that did not happen.
+        There is no session-wide keyboard or mouse input. The helper checks a
+        positive disposable-guest guard, requires the exact SecurityAgent
+        bundle, finds one window whose text names ``ai.alloto.desktop``, and
+        touches only its secure field and its exact ``Allow`` button. If any of
+        that cannot be verified, the result stays blocked.
         """
-        prompt_input = HERE / "credentials-prompt-input.swift"
-        attempts: list[dict[str, object]] = []
-
-        def invoke(*arguments: str, timeout: int = 120) -> None:
-            completed = run(
-                [str(XCRUN), "swift", str(prompt_input), *arguments],
-                env=self.swift_env,
-                timeout=timeout,
-            )
-            attempts.append(
-                {
-                    "arguments": arguments[0],
-                    "exit": completed.returncode,
-                    "stdout": completed.stdout.strip()[-200:],
-                    "stderr": completed.stderr.strip()[-300:],
-                }
-            )
-
-        window = observation.get("window")
-        pixels = observation.get("pixels")
-        entries = observation.get("ocr", [])
-        if (
-            isinstance(window, dict)
-            and isinstance(pixels, dict)
-            and isinstance(entries, list)
-        ):
-            password = exact_text(entries, "Password:")
-            if password is not None:
-                # Click the field to the right of its label before typing.
-                field_x = (
-                    float(window.get("x") or 0)
-                    + (
-                        float(password["x"])
-                        + float(password["width"])
-                        + 130
-                    )
-                    * (float(window.get("width") or pixels.get("width") or 1) / float(pixels.get("width") or 1))
-                )
-                field_y = (
-                    float(window.get("y") or 0)
-                    + (float(password["y"]) + float(password["height"]) / 2)
-                    * (float(window.get("height") or pixels.get("height") or 1) / float(pixels.get("height") or 1))
-                )
-                invoke("click", str(round(field_x, 1)), str(round(field_y, 1)), timeout=60)
-        invoke("type", TEST_PASSWORD)
-        if isinstance(window, dict) and isinstance(pixels, dict) and isinstance(entries, list):
-            allow = exact_text(entries, "Allow")
-            if allow is not None:
-                x, y = map_prompt_point(allow, window, pixels)
-                invoke("click", str(x), str(y), timeout=60)
-        invoke("return", timeout=60)
-
-        # Secure input may drop the synthetic keystrokes. The system prompt
-        # still exposes its field and buttons through Accessibility; use that
-        # path only after the real prompt appeared. A refusal is recorded.
         ax_input = HERE / "credentials-prompt-ax.swift"
-        ax_result: dict[str, object] = {}
-        if isinstance(window, dict) and window.get("pid"):
-            pid = str(window["pid"])
-            tree = run(
-                [str(XCRUN), "swift", str(ax_input), "tree", pid],
-                env=self.swift_env,
-                timeout=120,
-            )
-            ax_result["tree_exit"] = tree.returncode
-            if tree.returncode == 0:
-                try:
-                    ax_result["tree"] = json.loads(tree.stdout)
-                except json.JSONDecodeError:
-                    ax_result["tree_error"] = "AX output was not JSON"
-            else:
-                ax_result["tree_error"] = tree.stderr.strip()[-400:]
-            filled = run(
-                [str(XCRUN), "swift", str(ax_input), "fill", pid, TEST_PASSWORD],
-                env=self.swift_env,
-                timeout=120,
-            )
-            ax_result["fill"] = {
-                "exit": filled.returncode,
-                "output": filled.stdout.strip()[-400:],
-                "stderr": filled.stderr.strip()[-400:],
+        window = observation.get("window")
+        pid = window.get("pid") if isinstance(window, dict) else None
+        result: dict[str, object] = {
+            "prompt_verified": False,
+            "authorization_performed": False,
+        }
+        if not isinstance(pid, int) or pid <= 0:
+            result["error"] = "no SecurityAgent dialog pid"
+            return result
+        self.require_guest()
+
+        inspect = run(
+            [str(XCRUN), "swift", str(ax_input), "inspect", str(pid)],
+            env=self.swift_env,
+            timeout=120,
+        )
+        result["inspect_exit"] = inspect.returncode
+        verdict: object = None
+        if inspect.returncode == 0:
+            try:
+                verdict = json.loads(inspect.stdout)
+            except json.JSONDecodeError:
+                result["inspect_error"] = "AX verdict was not JSON"
+        else:
+            result["inspect_error"] = inspect.stderr.strip()[-300:]
+        verified = prompt_verdict(verdict)
+        result["prompt_verified"] = verified
+        if isinstance(verdict, dict):
+            result["dialog"] = {
+                "bundle": verdict.get("bundle"),
+                "item": verdict.get("item"),
+                "secure_field": verdict.get("secure_field"),
+                "allow_button": verdict.get("allow_button"),
             }
-            pressed = run(
-                [str(XCRUN), "swift", str(ax_input), "press", pid, "Allow"],
-                env=self.swift_env,
-                timeout=60,
-            )
-            ax_result["press"] = {
-                "exit": pressed.returncode,
-                "output": pressed.stdout.strip()[-400:],
-                "stderr": pressed.stderr.strip()[-400:],
-            }
-        return {"attempts": attempts, "accessibility": ax_result}
+        if not verified:
+            return result
+
+        filled = run(
+            [str(XCRUN), "swift", str(ax_input), "fill", str(pid)],
+            env=self.swift_env,
+            input_text=TEST_PASSWORD,
+            timeout=120,
+        )
+        pressed = run(
+            [str(XCRUN), "swift", str(ax_input), "press-allow", str(pid)],
+            env=self.swift_env,
+            timeout=60,
+        )
+        result["fill_exit"] = filled.returncode
+        result["press_exit"] = pressed.returncode
+        result["authorization_performed"] = (
+            filled.returncode == 0 and pressed.returncode == 0
+        )
+        return result
 
     def explicit_reauth(self) -> int:
         env = dict(os.environ)
@@ -456,6 +467,8 @@ class Trial:
         env["ALLOTO_ALLOW_INTERACTION"] = "1"
         stdout_path = self.work / "old-read.stdout"
         stderr_path = self.work / "old-read.stderr"
+        self.require_guest()
+        self.verify_trial_keychain()
         with stdout_path.open("wb") as stdout, stderr_path.open("wb") as stderr:
             process = subprocess.Popen(
                 [self.old],
@@ -478,14 +491,20 @@ class Trial:
             "process_running": process.poll() is None,
             "observe_only": self.observe_only,
             "prompt_window_observed": "window" in observation,
+            "prompt_verified": False,
+            "authorization_performed": False,
         }
         if process.poll() is None and not self.observe_only and "window" in observation:
-            prompt_result["input"] = self.attempt_prompt(observation)
+            attempt = self.attempt_prompt(observation)
+            prompt_result["prompt_verification"] = attempt
+            prompt_result["prompt_verified"] = attempt.get("prompt_verified") is True
+            prompt_result["authorization_performed"] = (
+                attempt.get("authorization_performed") is True
+            )
             deadline = time.monotonic() + 20
             while time.monotonic() < deadline and process.poll() is None:
                 time.sleep(1)
-            if process.poll() is None:
-                prompt_result["after_input"] = self.prompt_observation()
+            prompt_result["still_running_after_authorization"] = process.poll() is None
         if process.poll() is None:
             process.terminate()
             try:
@@ -500,11 +519,16 @@ class Trial:
                 "exit": process.returncode,
                 "stdout": stdout,
                 "stderr": stderr[-12:],
-                "prompt_texts": list(observation.get("texts", []))[:40],
             }
         )
         self.record("explicit_reauthorization", prompt_result)
-        authorized = process.returncode == 0 and stdout == ["MATCH"]
+        authorized = reauthorization_passed(
+            observe_only=self.observe_only,
+            prompt_verified=prompt_result["prompt_verified"] is True,
+            authorization_performed=prompt_result["authorization_performed"] is True,
+            exit_code=process.returncode,
+            stdout=stdout,
+        )
         self.result["reauthorization"] = "passed" if authorized else "blocked"  # type: ignore[index]
         if authorized:
             self.record("old_after_authorize", {"exit": 0, "output": "MATCH"})
@@ -532,6 +556,7 @@ class Trial:
         )
         status = self.current_command("status")
         self.record("current_status_after_remove", {"exit": status.returncode, "output": status.stdout.strip()})
+        self.verify_trial_keychain()
         present = run(
             [str(SECURITY), "find-generic-password", "-s", SERVICE, "-a", ACCOUNT, str(self.keychain)],
             timeout=30,
@@ -587,8 +612,8 @@ def main() -> None:
     parser.add_argument("--observe-only", action="store_true")
     parser.add_argument("--evidence-dir", type=Path, required=True)
     args = parser.parse_args()
-    opted_in()
-    Trial(args.observe_only, args.evidence_dir).run()
+    proof = opted_in()
+    Trial(args.observe_only, args.evidence_dir, proof).run()
 
 
 if __name__ == "__main__":

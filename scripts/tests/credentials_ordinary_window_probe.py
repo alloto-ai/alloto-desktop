@@ -41,25 +41,12 @@ GUI_HELPERS = ROOT / "scripts" / "upgrade-tests" / "macos-overlay"
 SCREENCAPTURE = Path("/usr/sbin/screencapture")
 SIPS = Path("/usr/bin/sips")
 XCRUN = Path("/usr/bin/xcrun")
+SYSCTL = Path("/usr/sbin/sysctl")
 
 
 def fail(message: str) -> None:
     print(f"FAIL: {message}", file=sys.stderr, flush=True)
     raise SystemExit(1)
-
-
-def opted_in() -> None:
-    if os.environ.get("ALLOTO_NATIVE_CREDENTIAL_TEST") != "1":
-        fail("set ALLOTO_NATIVE_CREDENTIAL_TEST=1 only in a disposable macOS environment")
-    hosted = (
-        os.environ.get("GITHUB_ACTIONS") == "true"
-        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
-    )
-    disposable_vm = os.environ.get("ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM") == "1"
-    if not (hosted or disposable_vm):
-        fail("refusing to run outside a GitHub-hosted runner or a disposable Tart VM")
-    if sys.platform != "darwin":
-        fail("this probe is macOS only")
 
 
 def run(command: list[str], *, env: dict[str, str] | None = None, timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -71,6 +58,34 @@ def run(command: list[str], *, env: dict[str, str] | None = None, timeout: int =
         timeout=timeout,
         check=False,
     )
+
+
+def sysctl_value(name: str) -> str:
+    completed = run([str(SYSCTL), "-n", name], timeout=20)
+    if completed.returncode != 0:
+        fail(f"could not read {name} for the disposable guest proof")
+    return completed.stdout.strip()
+
+
+def opted_in() -> dict[str, str]:
+    if os.environ.get("ALLOTO_NATIVE_CREDENTIAL_TEST") != "1":
+        fail("set ALLOTO_NATIVE_CREDENTIAL_TEST=1 only in a disposable macOS environment")
+    hosted = (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"
+    )
+    disposable_vm = os.environ.get("ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM") == "1"
+    if not (hosted or disposable_vm):
+        fail("refusing to run outside a GitHub-hosted runner or a disposable Tart VM")
+    if sys.platform != "darwin":
+        fail("this probe is macOS only")
+    virtual = sysctl_value("kern.hv_vmm_present")
+    model = sysctl_value("hw.model")
+    if virtual != "1":
+        fail(f"refusing outside a virtual guest: kern.hv_vmm_present={virtual!r}")
+    if not model.startswith("VirtualMac"):
+        fail(f"refusing outside an Apple Virtualization guest: hw.model={model!r}")
+    return {"hv_vmm_present": virtual, "hw_model": model}
 
 
 def sha256_file(path: Path) -> str:
@@ -99,7 +114,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence-dir", type=Path, required=True)
     args = parser.parse_args()
-    opted_in()
+    proof = opted_in()
 
     binary = os.environ.get("ALLOTO_DESKTOP_BIN", "")
     if not binary or not Path(binary).is_file():
@@ -115,6 +130,7 @@ def main() -> None:
         "started_without_arguments": True,
         "clicked_test_or_save": False,
         "typed_a_key": False,
+        "disposable_proof": proof,
     }
     app_stdout = (work / "app.stdout").open("wb")
     app_stderr = (work / "app.stderr").open("wb")
@@ -135,6 +151,7 @@ def main() -> None:
         if bounds:
             break
         time.sleep(1)
+    texts: list[str] = []
     if bounds is None:
         stderr = (work / "app.stderr").read_text(encoding="utf-8", errors="replace")[-1000:]
         result.update(
@@ -175,10 +192,9 @@ def main() -> None:
             if ocr.returncode == 0:
                 try:
                     entries = json.loads(ocr.stdout)
-                    result["texts"] = [entry["text"] for entry in entries]
-                    result["ocr"] = entries
-                except json.JSONDecodeError:
-                    result["ocr_error"] = "Vision output was not JSON"
+                    texts = [str(entry["text"]) for entry in entries]
+                except (json.JSONDecodeError, KeyError, TypeError):
+                    result["ocr_error"] = "Vision output was not a list of text entries"
             else:
                 result["ocr_error"] = ocr.stderr.strip()[-500:]
         else:
@@ -208,12 +224,10 @@ def main() -> None:
                     process.wait(timeout=10)
     result["exit"] = process.returncode
     result["stderr_tail"] = (work / "app.stderr").read_text(encoding="utf-8", errors="replace")[-1000:]
-    texts = result.get("texts", [])
-    if isinstance(texts, list):
-        lowered = [str(text).casefold() for text in texts]
-        result["shows_key_screen"] = any("key" in text for text in lowered)
-        result["shows_test_action"] = any("test key" in text or "测试 key" in text for text in lowered)
-        result["shows_save_action"] = any("save key" in text or "保存 key" in text for text in lowered)
+    lowered = [text.casefold() for text in texts]
+    result["shows_key_screen"] = any("key" in text for text in lowered)
+    result["shows_test_action"] = any("test key" in text or "测试 key" in text for text in lowered)
+    result["shows_save_action"] = any("save key" in text or "保存 key" in text for text in lowered)
     (args.evidence_dir / "ordinary-window.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True),
         encoding="utf-8",

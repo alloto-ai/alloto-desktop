@@ -1,7 +1,8 @@
 """Unit tests for the disposable credentials reauthorization trial helpers.
 
 These tests do not touch a keychain, a GUI, or the network. They cover the pure
-selection and coordinate logic and the disposable-environment guard.
+selection, guard, keychain-pin, prompt-verdict and pass-gate logic and the
+disposable-environment guard.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,12 +29,18 @@ def load_module(path: Path = MODULE_PATH, name: str = "credentials_native_reauth
     return module
 
 
+DISPOSABLE_ENV = {
+    "ALLOTO_NATIVE_CREDENTIAL_TEST": "1",
+    "ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM": "1",
+}
+
+
 class PromptSelectionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.module = load_module()
 
-    def test_selects_security_agent_not_the_terminal(self) -> None:
+    def test_selects_one_exact_security_agent_window(self) -> None:
         records = [
             {"owner": "Terminal", "name": "admin — zsh", "width": 1080, "height": 700},
             {
@@ -43,6 +51,7 @@ class PromptSelectionTests(unittest.TestCase):
                 "x": 503,
                 "y": 182,
                 "pid": 768,
+                "number": 42,
             },
             {"owner": "Control Center", "name": "Item-0", "width": 100, "height": 100},
         ]
@@ -51,41 +60,134 @@ class PromptSelectionTests(unittest.TestCase):
         self.assertEqual(selected["owner"], "SecurityAgent")
         self.assertEqual(selected["pid"], 768)
 
-    def test_rejects_missing_or_non_list_records(self) -> None:
+    def test_rejects_lookalike_owner_and_non_lists(self) -> None:
         self.assertIsNone(self.module.select_prompt_window(None))
         self.assertIsNone(self.module.select_prompt_window({"owner": "SecurityAgent"}))
+        self.assertIsNone(
+            self.module.select_prompt_window(
+                [{"owner": "SecurityAgentUI", "name": "wants to use", "number": 1}]
+            )
+        )
         self.assertIsNone(
             self.module.select_prompt_window([{"owner": "Terminal", "name": "zsh"}])
         )
 
-    def test_allow_matches_only_the_exact_button(self) -> None:
-        entries = [
-            {"text": "Always Allow", "x": 106, "y": 147, "width": 82, "height": 16},
-            {"text": "Deny", "x": 268, "y": 148, "width": 32, "height": 14},
-            {"text": "Allow", "x": 358, "y": 148, "width": 34, "height": 12},
+    def test_rejects_two_security_agent_dialogs(self) -> None:
+        records = [
+            {"owner": "SecurityAgent", "number": 1, "pid": 10},
+            {"owner": "SecurityAgent", "number": 2, "pid": 11},
         ]
-        allow = self.module.exact_text(entries, "Allow")
-        self.assertIsNotNone(allow)
-        self.assertEqual(allow["x"], 358)
-        self.assertIsNone(self.module.exact_text(entries, "Allow "))
+        self.assertIsNone(self.module.select_prompt_window(records))
 
-    def test_window_point_maps_to_global_screen_point(self) -> None:
-        window = {"x": 503, "y": 182, "width": 434, "height": 186}
-        pixels = {"width": 434, "height": 186}
-        allow = {"x": 358, "y": 148, "width": 34, "height": 12}
-        self.assertEqual(
-            self.module.map_prompt_point(allow, window, pixels),
-            (878.0, 336.0),
-        )
 
-    def test_retina_scale_maps_the_same_point(self) -> None:
-        window = {"x": 503, "y": 182, "width": 434, "height": 186}
-        pixels = {"width": 868, "height": 372}
-        allow = {"x": 716, "y": 296, "width": 68, "height": 24}
-        self.assertEqual(
-            self.module.map_prompt_point(allow, window, pixels),
-            (878.0, 336.0),
+class PromptVerdictTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module()
+
+    def verdict(self, **overrides: object) -> object:
+        payload = {
+            "status": "ok",
+            "bundle": "com.apple.SecurityAgent",
+            "item": "ai.alloto.desktop",
+            "secure_field": True,
+            "allow_button": True,
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_accepts_only_the_verified_trial_dialog(self) -> None:
+        self.assertTrue(self.module.prompt_verdict(self.verdict()))
+        self.assertFalse(self.module.prompt_verdict(None))
+        self.assertFalse(self.module.prompt_verdict(self.verdict(item="ai.alloto.other")))
+        self.assertFalse(self.module.prompt_verdict(self.verdict(bundle="com.example.Other")))
+        self.assertFalse(self.module.prompt_verdict(self.verdict(secure_field=False)))
+        self.assertFalse(self.module.prompt_verdict(self.verdict(allow_button=False)))
+        self.assertFalse(self.module.prompt_verdict(self.verdict(status="dialog-not-found")))
+
+
+class ReauthorizationGateTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module()
+
+    def passed(self, **overrides: object) -> bool:
+        values = {
+            "observe_only": False,
+            "prompt_verified": True,
+            "authorization_performed": True,
+            "exit_code": 0,
+            "stdout": ["MATCH"],
+        }
+        values.update(overrides)
+        return self.module.reauthorization_passed(**values)
+
+    def test_requires_the_intended_prompt(self) -> None:
+        self.assertTrue(self.passed())
+        self.assertFalse(self.passed(prompt_verified=False))
+
+    def test_requires_explicit_authorization(self) -> None:
+        self.assertFalse(self.passed(authorization_performed=False))
+
+    def test_match_alone_never_passes(self) -> None:
+        self.assertFalse(
+            self.passed(prompt_verified=False, authorization_performed=False)
         )
+        self.assertFalse(self.passed(exit_code=10))
+        self.assertFalse(self.passed(stdout=["MATCH", "extra"]))
+        self.assertFalse(self.passed(observe_only=True))
+
+
+class KeychainPinTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.module = load_module()
+
+    def test_accepts_only_the_private_trial_keychain(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            keychain = work / "reauth.keychain-db"
+            keychain.write_bytes(b"")
+            self.assertTrue(
+                self.module.keychain_confirmed(f'"{keychain}"\n', keychain, work)
+            )
+
+    def test_rejects_any_other_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            keychain = work / "reauth.keychain-db"
+            keychain.write_bytes(b"")
+            other = work / "other.keychain-db"
+            other.write_bytes(b"")
+            outside = Path(directory).parent / "login.keychain-db"
+            self.assertFalse(self.module.keychain_confirmed('""', keychain, work))
+            self.assertFalse(self.module.keychain_confirmed(str(other), keychain, work))
+            self.assertFalse(
+                self.module.keychain_confirmed(str(outside), keychain, work)
+            )
+
+    def test_rejects_a_missing_or_symlinked_keychain(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            missing = work / "reauth.keychain-db"
+            self.assertFalse(
+                self.module.keychain_confirmed(str(missing), missing, work)
+            )
+            target = work / "target.keychain-db"
+            target.write_bytes(b"")
+            link = work / "reauth.keychain-db"
+            link.symlink_to(target)
+            self.assertFalse(self.module.keychain_confirmed(str(link), link, work))
+
+    def test_rejects_a_keychain_outside_the_trial_work_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory) / "work"
+            work.mkdir()
+            keychain = Path(directory) / "reauth.keychain-db"
+            keychain.write_bytes(b"")
+            self.assertFalse(
+                self.module.keychain_confirmed(str(keychain), keychain, work)
+            )
 
 
 class DisposableGuardTests(unittest.TestCase):
@@ -107,16 +209,39 @@ class DisposableGuardTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.module.opted_in()
 
-    def test_accepts_an_explicit_disposable_vm(self) -> None:
-        with mock.patch.dict(
-            os.environ,
-            {
-                "ALLOTO_NATIVE_CREDENTIAL_TEST": "1",
-                "ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM": "1",
-            },
-            clear=True,
+    def test_accepts_positive_virtual_guest_evidence(self) -> None:
+        with mock.patch.dict(os.environ, DISPOSABLE_ENV, clear=True), mock.patch.object(
+            self.module.sys, "platform", "darwin"
+        ), mock.patch.object(
+            self.module,
+            "sysctl_value",
+            side_effect=lambda name: "1" if name == "kern.hv_vmm_present" else "VirtualMac2,1",
         ):
-            self.module.opted_in()
+            proof = self.module.opted_in()
+        self.assertEqual(proof["hv_vmm_present"], "1")
+        self.assertEqual(proof["hw_model"], "VirtualMac2,1")
+
+    def test_environment_variables_alone_do_not_pass_on_a_host_mac(self) -> None:
+        with mock.patch.dict(os.environ, DISPOSABLE_ENV, clear=True), mock.patch.object(
+            self.module.sys, "platform", "darwin"
+        ), mock.patch.object(
+            self.module,
+            "sysctl_value",
+            side_effect=lambda name: "0" if name == "kern.hv_vmm_present" else "MacBookPro18,3",
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.module.opted_in()
+
+    def test_refuses_a_non_virtual_hardware_model(self) -> None:
+        with mock.patch.dict(os.environ, DISPOSABLE_ENV, clear=True), mock.patch.object(
+            self.module.sys, "platform", "darwin"
+        ), mock.patch.object(
+            self.module,
+            "sysctl_value",
+            side_effect=lambda name: "1" if name == "kern.hv_vmm_present" else "Mac14,12",
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.module.opted_in()
 
 
 class OrdinaryWindowGuardTests(unittest.TestCase):
@@ -138,16 +263,27 @@ class OrdinaryWindowGuardTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.module.opted_in()
 
-    def test_accepts_an_explicit_disposable_vm(self) -> None:
-        with mock.patch.dict(
-            os.environ,
-            {
-                "ALLOTO_NATIVE_CREDENTIAL_TEST": "1",
-                "ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM": "1",
-            },
-            clear=True,
+    def test_accepts_positive_virtual_guest_evidence(self) -> None:
+        with mock.patch.dict(os.environ, DISPOSABLE_ENV, clear=True), mock.patch.object(
+            self.module.sys, "platform", "darwin"
+        ), mock.patch.object(
+            self.module,
+            "sysctl_value",
+            side_effect=lambda name: "1" if name == "kern.hv_vmm_present" else "VirtualMac2,1",
         ):
-            self.module.opted_in()
+            proof = self.module.opted_in()
+        self.assertEqual(proof["hv_vmm_present"], "1")
+
+    def test_environment_variables_alone_do_not_pass_on_a_host_mac(self) -> None:
+        with mock.patch.dict(os.environ, DISPOSABLE_ENV, clear=True), mock.patch.object(
+            self.module.sys, "platform", "darwin"
+        ), mock.patch.object(
+            self.module,
+            "sysctl_value",
+            side_effect=lambda name: "0" if name == "kern.hv_vmm_present" else "MacBookPro18,3",
+        ), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.module.opted_in()
 
 
 if __name__ == "__main__":
