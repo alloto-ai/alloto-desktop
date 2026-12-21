@@ -18,16 +18,29 @@ credentials, or a real user path.
 
 Each of the 16 installed-upgrade cells records three independent checks:
 Settings, Key, and install/relaunch. A whole cell is `passed` only when every
-applicable check has sufficient evidence. A Key check that proves the old item
-is still present but the new build prompts for authorization or re-entry is the
-distinct `passed-reauth` classification (`通过（需重新授权）`); a denial must
-preserve the old Key and a prompt is never recorded as a silent pass. The OS
+applicable check has sufficient evidence *and* all three checks cite one common
+exact old/new commit pair. Local and hosted checks may coexist in a cell, but
+differing pairs never make a whole pass. Until then a non-gated cell derives
+`pending`; the four post-upgrade-undo cells derive `blocked` while the setup
+write gate is closed. No Key pass is claimed for any historical probe.
+
+On macOS, a Key check passes only on signed old/new isolated probes that use
+the synthetic identifier `ai.alloto.desktop.keychain-test`, read the same
+synthetic item silently across both signed versions, and prove removal plus
+absence. Re-authorization, re-entry, and refusal are a manual fallback and stay
+a non-pass (`blocked`/`pending` with a reason) on macOS. The old
+`passed-reauth` classification remains for non-macOS Key checks only. The OS
 authorization prompt is manual, and no production credential or real user data
 may be used. Evidence is either an exact GitHub-hosted Actions run URL or a
-local evidence path, always paired with the exact source commits. A build, a
-synthetic fixture (#87), or a hosted smoke (#91) is not ordinary cross-version
-Key proof. The four post-upgrade-undo cells stay blocked until the setup write
-gate is open (#89 merged but the gate is false) and #17 lands.
+local evidence path, always paired with the exact source commits; an empty
+evidence reference is rejected. A build, a synthetic fixture (#87), or a hosted
+smoke (#91) is not ordinary cross-version Key proof. The four
+post-upgrade-undo cells stay blocked until the setup write gate is open (#89
+merged but the gate is false) and #17 lands, and imported evidence may not
+sneak a passing check into them. The per-macOS-architecture signing and
+notarization status is recorded outside the 16 cells because the user
+macOS-signing environment and all its secrets are still outstanding; a
+transient #90 run is not Apple signing or notarization.
 """
 
 from __future__ import annotations
@@ -79,6 +92,19 @@ CHECK_LABELS = {
 }
 EVIDENCE_KINDS = ("hosted-actions", "local-path")
 KEY_PROMPT_VALUES = ("none", "authorization", "re-enter")
+
+# macOS Key passes are only accepted from signed isolated probes that share one
+# synthetic keychain item across the old and new signed builds, then prove the
+# item is gone. Re-authorization/re-entry/refusal stay a manual non-pass there.
+KEYCHAIN_TEST_IDENTIFIER = "ai.alloto.desktop.keychain-test"
+KEY_PROBE_KIND = "signed-isolated-probes"
+KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_absent")
+
+# Signing/notarization is tracked outside the 16 cells: the user macos-signing
+# environment and all of its secrets are still outstanding, so neither macOS
+# architecture may claim a signed or notarized package.
+SIGNING_TARGETS = ("macos-arm64", "macos-x64")
+VALID_SIGNING_STATUSES = {"blocked", "pending", "failed"}
 
 # A cell cannot pass while its product gate is closed. #89 is merged, but the
 # setup write gate is still false at this revision, so all four reversal cells
@@ -281,10 +307,12 @@ def _validate_source_refs(raw: Any, where: str, errors: list[str]) -> dict[str, 
 
 
 def _validate_evidence_ref(raw: Any, where: str, errors: list[str]) -> None:
-    """Accept exactly one of an HTTPS hosted Actions run or a local evidence path."""
+    """Accept exactly one of an HTTPS hosted Actions run or a local evidence path.
+
+    An empty reference is not evidence: the kind, the one accepted location, and
+    both exact source commits are always required.
+    """
     ref = _require_mapping(raw, where, errors)
-    if not ref:
-        return
     kind = _require_string(ref.get("kind"), f"{where}.kind", errors)
     if kind and kind not in EVIDENCE_KINDS:
         errors.append(f"{where}.kind must be one of {EVIDENCE_KINDS}")
@@ -307,7 +335,35 @@ def _validate_evidence_ref(raw: Any, where: str, errors: list[str]) -> None:
     _validate_source_refs(ref.get("source"), where, errors)
 
 
-def _validate_key_proof(check: dict[str, Any], where: str, errors: list[str]) -> None:
+def _key_is_macos(target_id: str | None) -> bool:
+    target = EXPECTED_TARGETS.get(target_id or "")
+    return bool(target and target["os"] == "macOS")
+
+
+def _validate_key_probe(check: dict[str, Any], where: str, errors: list[str]) -> None:
+    """A macOS Key pass needs signed old/new isolated probes on one item."""
+    probe = check.get("key_probe")
+    if not isinstance(probe, dict):
+        errors.append(
+            f"{where} macOS Key pass requires key_probe signed isolated probes on "
+            f"{KEYCHAIN_TEST_IDENTIFIER}"
+        )
+        return
+    if probe.get("kind") != KEY_PROBE_KIND:
+        errors.append(f"{where}.key_probe.kind must be {KEY_PROBE_KIND!r}")
+    if probe.get("identifier") != KEYCHAIN_TEST_IDENTIFIER:
+        errors.append(f"{where}.key_probe.identifier must be {KEYCHAIN_TEST_IDENTIFIER!r}")
+    for field in KEY_PROBE_FIELDS:
+        if probe.get(field) is not True:
+            errors.append(
+                f"{where}.key_probe.{field} must be true: macOS Key passes require signed old and new "
+                "probes, the same synthetic item read silently across both, and removal plus absence proof"
+            )
+
+
+def _validate_key_proof(
+    check: dict[str, Any], where: str, errors: list[str], target_id: str | None
+) -> None:
     status = check.get("status")
     if status not in {"passed", "passed-reauth"}:
         return
@@ -316,30 +372,41 @@ def _validate_key_proof(check: dict[str, Any], where: str, errors: list[str]) ->
             errors.append(f"{where}.{field} must be an explicit boolean for a Key pass")
     if check.get("production_inputs") is not False:
         errors.append(f"{where}.production_inputs must be false: no production user input is allowed")
+    if check.get("old_item_present") is not True:
+        errors.append(f"{where} Key pass requires proof the old Key item is still present")
     prompt = check.get("prompt")
     if prompt not in KEY_PROMPT_VALUES:
         errors.append(f"{where}.prompt must be one of {KEY_PROMPT_VALUES} for a Key pass")
     if status == "passed-reauth":
+        if _key_is_macos(target_id):
+            errors.append(
+                f"{where} passed-reauth is a manual non-pass on macOS: re-authorization, re-entry, or "
+                "refusal must be recorded as blocked/pending with a reason; only signed isolated probes on "
+                f"{KEYCHAIN_TEST_IDENTIFIER} can pass"
+            )
+            return
         if prompt not in {"authorization", "re-enter"}:
             errors.append(f"{where} passed-reauth requires a system authorization or re-entry prompt")
-        if check.get("old_item_present") is not True:
-            errors.append(f"{where} passed-reauth requires proof the old Key item is still present")
         if check.get("denial_preserves_old") is not True:
             errors.append(f"{where} passed-reauth requires proof that denial preserves the old Key")
         if check.get("silent") is not False:
             errors.append(f"{where} passed-reauth must not be recorded as a silent acceptance")
         if check.get("manual_prompt") is not True:
             errors.append(f"{where} passed-reauth requires manual_prompt=true for the OS prompt")
-    elif status == "passed":
-        if prompt != "none":
-            errors.append(f"{where} with a user prompt must be 'passed-reauth', not 'passed'")
-        if check.get("silent") is not True:
-            errors.append(f"{where} silent Key pass must prove silent=true")
-        if check.get("manual_prompt") is not False:
-            errors.append(f"{where} silent Key pass must set manual_prompt=false")
+        return
+    if prompt != "none":
+        errors.append(f"{where} with a user prompt must be 'passed-reauth', not 'passed'")
+    if check.get("silent") is not True:
+        errors.append(f"{where} silent Key pass must prove silent=true")
+    if check.get("manual_prompt") is not False:
+        errors.append(f"{where} silent Key pass must set manual_prompt=false")
+    if _key_is_macos(target_id):
+        _validate_key_probe(check, where, errors)
 
 
-def _validate_check(raw: Any, where: str, *, check_id: str) -> list[str]:
+def _validate_check(
+    raw: Any, where: str, *, check_id: str, target_id: str | None = None
+) -> list[str]:
     errors: list[str] = []
     check = _require_mapping(raw, where, errors)
     if not check:
@@ -347,6 +414,10 @@ def _validate_check(raw: Any, where: str, *, check_id: str) -> list[str]:
     status = _require_string(check.get("status"), f"{where}.status", errors)
     if status and status not in VALID_CHECK_STATUSES:
         errors.append(f"{where}.status is invalid: {status!r}")
+    if check_id != "key" and status == "passed-reauth":
+        errors.append(
+            f"{where} cannot use 'passed-reauth': that classification belongs only to the Key check"
+        )
     if status in {"blocked", "pending", "failed"}:
         if not isinstance(check.get("reason"), str) or not check["reason"].strip():
             errors.append(f"{where} needs a reason for status {status!r}")
@@ -356,28 +427,56 @@ def _validate_check(raw: Any, where: str, *, check_id: str) -> list[str]:
         else:
             _validate_evidence_ref(check["evidence"], f"{where}.evidence", errors)
     if check_id == "key":
-        _validate_key_proof(check, where, errors)
+        _validate_key_proof(check, where, errors, target_id)
     return errors
 
 
+def _evidence_source_pair(check: dict[str, Any]) -> tuple[str, str] | None:
+    evidence = check.get("evidence") if isinstance(check, dict) else None
+    source = evidence.get("source") if isinstance(evidence, dict) else None
+    if not isinstance(source, dict):
+        return None
+    old_ref = source.get("old_ref")
+    new_ref = source.get("new_ref")
+    if isinstance(old_ref, str) and isinstance(new_ref, str) and old_ref and new_ref:
+        return old_ref, new_ref
+    return None
+
+
+def common_source_pair(checks: dict[str, Any]) -> tuple[str, str] | None:
+    """Return the one exact old/new pair shared by every applicable check."""
+    pairs = {_evidence_source_pair(checks.get(check_id, {})) for check_id in CHECK_IDS}
+    if None in pairs or len(pairs) != 1:
+        return None
+    return pairs.pop()
+
+
 def derive_cell_status(checks: dict[str, Any], mode: str) -> str:
-    """A whole cell passes only when every applicable check suffices."""
+    """Derive a whole cell: failed, gate-blocked, pending, blocked, or a pass."""
     statuses = [checks[check_id].get("status") for check_id in CHECK_IDS]
     if "failed" in statuses:
         return "failed"
-    if "blocked" in statuses:
-        return "blocked"
-    if "pending" in statuses:
-        return "pending"
     gate = MODE_GATES.get(mode)
     if gate and not gate["open"]:
+        return "blocked"
+    if any(status not in {"passed", "passed-reauth"} for status in statuses):
+        return "pending"
+    if common_source_pair(checks) is None:
+        # Different local/hosted checks may coexist, but a whole pass needs one
+        # common exact old/new pair across all three checks.
         return "blocked"
     if checks["key"].get("status") == "passed-reauth":
         return "passed-reauth"
     return "passed"
 
 
-def _validate_checks(raw: Any, where: str, mode: str, cell_status: str | None) -> list[str]:
+def _validate_checks(
+    raw: Any,
+    where: str,
+    mode: str,
+    cell_status: str | None,
+    target_id: str | None = None,
+) -> list[str]:
     errors: list[str] = []
     checks = _require_mapping(raw, where, errors)
     if not checks:
@@ -386,13 +485,22 @@ def _validate_checks(raw: Any, where: str, mode: str, cell_status: str | None) -
         if check_id not in checks:
             errors.append(f"{where} is missing the {check_id} check")
             continue
-        errors.extend(_validate_check(checks[check_id], f"{where}.{check_id}", check_id=check_id))
+        errors.extend(
+            _validate_check(
+                checks[check_id], f"{where}.{check_id}", check_id=check_id, target_id=target_id
+            )
+        )
     for extra in sorted(set(checks) - set(CHECK_IDS)):
         errors.append(f"{where} has unknown check {extra!r}")
     if not errors and cell_status in VALID_STATUSES:
         derived = derive_cell_status(checks, mode)
         if cell_status != derived:
-            errors.append(f"{where} status must be {derived!r} when all checks are considered, got {cell_status!r}")
+            message = f"{where} status must be {derived!r} when all checks are considered, got {cell_status!r}"
+            if derived == "blocked" and not (MODE_GATES.get(mode) and not MODE_GATES[mode]["open"]):
+                message += (
+                    f"; a whole pass needs one exact old/new pair across all of {', '.join(CHECK_IDS)}"
+                )
+            errors.append(message)
     gate = MODE_GATES.get(mode)
     if gate and not gate["open"]:
         for check_id in CHECK_IDS:
@@ -447,6 +555,31 @@ def _validate_failure_modes(root: dict[str, Any], errors: list[str]) -> None:
     missing = sorted(set(EXPECTED_FAILURE_MODES) - seen)
     if missing:
         errors.append(f"missing failure modes: {missing}")
+
+
+def _validate_signing(root: dict[str, Any], errors: list[str]) -> None:
+    """Per-macOS-architecture signing/notarization status, not extra matrix cells."""
+    signing = _require_mapping(root.get("signing"), "matrix.signing", errors)
+    if not signing:
+        return
+    for target_id in sorted(set(signing) - set(SIGNING_TARGETS)):
+        errors.append(f"matrix.signing has unknown signing target {target_id!r}")
+    for target_id in SIGNING_TARGETS:
+        where = f"matrix.signing[{target_id}]"
+        entry = _require_mapping(signing.get(target_id), where, errors)
+        if not entry:
+            continue
+        status = _require_string(entry.get("status"), f"{where}.status", errors)
+        if status and status not in VALID_SIGNING_STATUSES:
+            errors.append(
+                f"{where}.status must be one of {sorted(VALID_SIGNING_STATUSES)}; "
+                "no macOS signing or notarization result is claimed"
+            )
+        if status in VALID_SIGNING_STATUSES:
+            if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+                errors.append(f"{where} needs a reason for status {status!r}")
+        if entry.get("apple_signed") is not False or entry.get("notarized") is not False:
+            errors.append(f"{where} must not claim Apple signing or notarization")
 
 
 def validate_matrix(matrix: Any) -> list[str]:
@@ -560,7 +693,11 @@ def validate_matrix(matrix: Any) -> list[str]:
         if status in {"passed", "passed-reauth"}:
             errors.extend(_passed_refusal(where))
         if mode_id in EXPECTED_MODES:
-            errors.extend(_validate_checks(cell.get("checks"), f"{where}.checks", mode_id, status))
+            errors.extend(
+                _validate_checks(
+                    cell.get("checks"), f"{where}.checks", mode_id, status, target_id
+                )
+            )
     expected_cells = {(target, mode) for target in EXPECTED_TARGETS for mode in EXPECTED_MODES}
     for target, mode in sorted(expected_cells - seen_cells):
         errors.append(f"missing cell: {target}|{mode}")
@@ -579,6 +716,7 @@ def validate_matrix(matrix: Any) -> list[str]:
             errors.append(f"matrix.builds needs a reason for status {status!r}")
 
     _validate_failure_modes(root, errors)
+    _validate_signing(root, errors)
     errors.extend(find_secret_markers(root, "matrix"))
     return errors
 
@@ -630,6 +768,7 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
         cell = _require_mapping(raw, f"evidence.cells[{key}]", errors)
         matrix_cell = known_cells[key]
         mode_id = matrix_cell["mode"]
+        target_id = matrix_cell["target"]
         status = _require_string(cell.get("status"), f"evidence.cells[{key}].status", errors)
         if status and status not in VALID_STATUSES:
             errors.append(f"evidence.cells[{key}].status is invalid: {status!r}")
@@ -638,7 +777,14 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
             if check_id not in CHECK_IDS:
                 errors.append(f"evidence.cells[{key}] has unknown check {check_id!r}")
                 continue
-            errors.extend(_validate_check(check, f"evidence.cells[{key}].checks.{check_id}", check_id=check_id))
+            errors.extend(
+                _validate_check(
+                    check,
+                    f"evidence.cells[{key}].checks.{check_id}",
+                    check_id=check_id,
+                    target_id=target_id,
+                )
+            )
         merged = merge_cell_checks(matrix_cell, cell)
         missing = [check_id for check_id in CHECK_IDS if not merged[check_id]]
         if missing:
@@ -654,6 +800,16 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
                 errors.append(f"evidence.cells[{key}] needs a reason for status {status!r}")
         if status in {"passed", "passed-reauth"}:
             errors.extend(_passed_refusal(f"evidence.cells[{key}]"))
+        # Imported evidence must not smuggle a passing check past a closed gate.
+        gate = MODE_GATES.get(mode_id)
+        if gate and not gate["open"]:
+            for check_id in CHECK_IDS:
+                check = merged.get(check_id)
+                if isinstance(check, dict) and check.get("status") in {"passed", "passed-reauth"}:
+                    errors.append(
+                        f"evidence.cells[{key}].{check_id} cannot pass while the {gate['gate']} is closed "
+                        f"(#89 merged but the gate is false); keep it blocked"
+                    )
     builds = _require_mapping(root.get("builds", {}), "evidence.builds", errors)
     for target, raw in builds.items():
         if target not in EXPECTED_TARGETS:
@@ -888,8 +1044,8 @@ def render_markdown(
             "",
             f"- old build: `{old['version']}` at `{old['ref']}`",
             f"- new build: `{new['version']}` at `{new['ref']}`",
-            "- each cell records Settings, Key, and install/relaunch separately; a whole cell passes only when every applicable check has sufficient evidence.",
-            "- Key that proves the old item is present but the new build prompts for authorization or re-entry is rendered as `通过（需重新授权）`; the OS prompt is manual and denial must preserve the old Key.",
+            "- each cell records Settings, Key, and install/relaunch separately; a whole cell passes only when every applicable check has sufficient evidence and all three cite one common exact old/new commit pair.",
+            "- Key passes on macOS only from signed old/new isolated probes on `ai.alloto.desktop.keychain-test` that silently read the same synthetic item and prove removal plus absence; re-authorization, re-entry, or refusal is a manual non-pass. `通过（需重新授权）` remains a distinct non-macOS Key classification, and denial must preserve the old Key.",
         ]
     )
     if run_url:
@@ -929,10 +1085,38 @@ def render_markdown(
     lines.extend(
         [
             "",
+            "- a cell stays `pending` until every check passes, stays `blocked` while the setup write gate is closed, and never becomes a whole pass from checks with different old/new pairs.",
+            "",
             "Evidence forms: `URL <https://github.com/.../actions/runs/<id>> @ <old>→<new>` or "
             "`local <relative path> @ <old>→<new>`; both carry exact source commits.",
         ]
     )
+
+    signing = matrix.get("signing") if isinstance(matrix.get("signing"), dict) else {}
+    if signing:
+        lines.extend(
+            [
+                "",
+                "#### macOS signing / notarization (not an extra matrix cell)",
+                "",
+                "| Target | Status | Reason |",
+                "| --- | --- | --- |",
+            ]
+        )
+        for target in targets:
+            entry = signing.get(target["id"])
+            if not isinstance(entry, dict):
+                continue
+            lines.append(
+                f"| {md_escape(target['label'])} | {md_escape(str(entry.get('status', 'pending')))} | "
+                f"{md_escape(str(entry.get('reason', '')))} |"
+            )
+        lines.extend(
+            [
+                "",
+                "- no Apple signing or notarization is claimed; a transient #90 run is not Apple signing or notarization.",
+            ]
+        )
 
     lines.extend(["", "#### Build evidence", ""])
     if evidence_builds:
@@ -1015,6 +1199,8 @@ def render_markdown(
             "- Windows NSIS execution is not attempted because it writes outside the isolated roots.",
             "- The four post-upgrade-undo cells remain blocked until the setup write gate opens and #17 lands.",
             "- A build, synthetic fixture (#87), or hosted smoke (#91) is not ordinary cross-version Key proof.",
+            "- No macOS or Windows Key pass is claimed for any historical probe; macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
+            "- macOS signing/notarization is tracked outside the 16 cells; no Apple signing or notarization is claimed.",
             "",
         ]
     )
@@ -1333,6 +1519,10 @@ def record(
     prompt: str | None = None,
     denial_preserves_old: bool = False,
     manual_prompt: bool = False,
+    key_probe_signed_old: bool = False,
+    key_probe_signed_new: bool = False,
+    key_probe_same_item: bool = False,
+    key_probe_removal_absent: bool = False,
     startup_version: str | None = None,
     artifact_url: str | None = None,
 ) -> dict[str, Any]:
@@ -1380,11 +1570,17 @@ def record(
     if check == "key" and status in {"passed", "passed-reauth"}:
         if prompt not in KEY_PROMPT_VALUES:
             raise HarnessError("a Key pass requires --prompt none|authorization|re-enter")
+        if not old_item_present:
+            raise HarnessError("a Key pass requires --old-item-present proof for the old Key item")
         if status == "passed-reauth":
+            if _key_is_macos(target):
+                raise HarnessError(
+                    "macOS Key re-authorization, re-entry, or refusal is a manual non-pass: record it as "
+                    "blocked/pending with a reason; only signed old/new isolated probes on "
+                    f"{KEYCHAIN_TEST_IDENTIFIER} can pass"
+                )
             if prompt == "none":
                 raise HarnessError("passed-reauth requires an authorization or re-entry prompt")
-            if not old_item_present:
-                raise HarnessError("passed-reauth requires --old-item-present")
             if not denial_preserves_old:
                 raise HarnessError("passed-reauth requires --denial-preserves-old")
             if not manual_prompt:
@@ -1394,6 +1590,19 @@ def record(
                 raise HarnessError("a Key pass with a prompt must use status passed-reauth")
             if manual_prompt:
                 raise HarnessError("a silent Key pass must not set --manual-prompt")
+            if _key_is_macos(target) and not all(
+                (
+                    key_probe_signed_old,
+                    key_probe_signed_new,
+                    key_probe_same_item,
+                    key_probe_removal_absent,
+                )
+            ):
+                raise HarnessError(
+                    "a macOS Key pass requires --key-probe-signed-old --key-probe-signed-new "
+                    "--key-probe-same-item --key-probe-removal-absent for the isolated probes on "
+                    f"{KEYCHAIN_TEST_IDENTIFIER}"
+                )
 
     check_record: dict[str, Any] = {"status": status}
     if reason:
@@ -1415,6 +1624,15 @@ def record(
                 "production_inputs": False,
             }
         )
+        if _key_is_macos(target):
+            check_record["key_probe"] = {
+                "kind": KEY_PROBE_KIND,
+                "identifier": KEYCHAIN_TEST_IDENTIFIER,
+                "signed_old": key_probe_signed_old,
+                "signed_new": key_probe_signed_new,
+                "same_synthetic_item": key_probe_same_item,
+                "removal_absent": key_probe_removal_absent,
+            }
     if status in {"passed", "passed-reauth", "failed"}:
         evidence_ref: dict[str, Any] = {"kind": "hosted-actions" if run_url else "local-path"}
         if run_url:
@@ -1445,6 +1663,10 @@ def record(
     derived = derive_cell_status(merged, mode)
     cell_record["status"] = derived
     cell_record["reason"] = reason or _derived_reason(merged)
+    if not cell_record["reason"] and derived == "blocked":
+        cell_record["reason"] = (
+            "checks do not share one exact old/new commit pair, so no whole-cell pass is claimed"
+        )
     errors = validate_evidence(evidence, matrix)
     if errors:
         raise HarnessError(summary_of(errors))
@@ -1504,6 +1726,10 @@ def main(argv: list[str] | None = None) -> int:
     record_parser.add_argument("--prompt", choices=KEY_PROMPT_VALUES)
     record_parser.add_argument("--denial-preserves-old", action="store_true")
     record_parser.add_argument("--manual-prompt", action="store_true")
+    record_parser.add_argument("--key-probe-signed-old", action="store_true")
+    record_parser.add_argument("--key-probe-signed-new", action="store_true")
+    record_parser.add_argument("--key-probe-same-item", action="store_true")
+    record_parser.add_argument("--key-probe-removal-absent", action="store_true")
     record_parser.add_argument("--startup-version")
     record_parser.add_argument("--artifact-url")
 
@@ -1578,6 +1804,10 @@ def main(argv: list[str] | None = None) -> int:
                 prompt=args.prompt,
                 denial_preserves_old=args.denial_preserves_old,
                 manual_prompt=args.manual_prompt,
+                key_probe_signed_old=args.key_probe_signed_old,
+                key_probe_signed_new=args.key_probe_signed_new,
+                key_probe_same_item=args.key_probe_same_item,
+                key_probe_removal_absent=args.key_probe_removal_absent,
                 startup_version=args.startup_version,
                 artifact_url=args.artifact_url,
             )

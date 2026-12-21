@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "kind": "alloto-desktop-upgrade-matrix",
-  "slice": "V matrix: 16 cells with separate Settings, Key, and install/relaunch checks; whole-cell pass requires all applicable checks",
+  "slice": "V matrix: 16 cells with separate Settings, Key, and install/relaunch checks; whole-cell pass requires all applicable checks and one common exact old/new pair",
   "old": {
     "ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
     "version": "0.1.0"
@@ -14,6 +14,20 @@
     "production_user_data": false,
     "manual_authorization_separate": true,
     "system_prompt": "manual"
+  },
+  "signing": {
+    "macos-arm64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    },
+    "macos-x64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    }
   },
   "targets": [
     {
@@ -92,8 +106,8 @@
     {
       "target": "macos-arm64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Settings 与同路径安装/启动已有本地一次性来宾证据；Key 无普通跨版本证据（#87/#91 不计入），整格未通过。该试用的失败恢复是手动还原，不计为自动恢复。",
+      "status": "pending",
+      "reason": "Settings 与同路径安装/启动已有本地一次性 Tart 来宾证据；Key 无签名隔离探针证据（#87/#91 不计入），整格 pending。该试用的失败恢复是手动还原，不是自动恢复的数据保留。",
       "checks": {
         "settings": {
           "status": "passed",
@@ -107,11 +121,11 @@
               "harness_ref": "7bb427c3425454f50e3bb64d582c12c1adc90be03c172cebbff74103129f7c45"
             }
           },
-          "reason": "旧版 GUI 选择语言与记住 Key 开关，正常退出重开，同路径覆盖后新版读取相同值并再次持久化。"
+          "reason": "旧版 GUI 在一次性 Tart 来宾中选择语言与记住 Key 开关，正常退出重开；同路径覆盖后新版读取相同值并再次持久化。"
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "passed",
@@ -132,8 +146,8 @@
     {
       "target": "macos-arm64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "托管 50809380157 记录 signed archive 安装/启动，但无 Settings/Key 数据证据，整格未通过；该 lane 使用临时测试签名，不是生产更新器或生产更新源。",
+      "status": "pending",
+      "reason": "托管 50809380157 记录 signed archive 安装/启动，但无 Settings/Key 数据证据，整格 pending；该 lane 使用临时测试签名，不是生产更新器、生产更新源或 Apple 签名/公证。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -141,7 +155,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "passed",
@@ -160,8 +174,8 @@
     {
       "target": "macos-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "托管 50809380157 记录精确 exit-23 后自动恢复旧包，但无 Settings/Key 数据证据，整格未通过；本地手动恢复不计为自动恢复。",
+      "status": "pending",
+      "reason": "托管 50809380157 记录精确 exit-23 后自动恢复旧包，但无 Settings/Key 数据证据，整格 pending；本地手动还原不能替代自动恢复的数据保留。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -169,7 +183,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "passed",
@@ -208,8 +222,8 @@
     {
       "target": "macos-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "无 macOS x64 托管安装/设置/Key 证据；ARM64 证据不能跨架构外推。",
+      "status": "pending",
+      "reason": "无 macOS x64 托管安装/设置/Key 证据；ARM64 证据不能跨架构外推，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -217,7 +231,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -228,8 +242,8 @@
     {
       "target": "macos-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "无 macOS x64 手动覆盖、设置或 Key 证据；ARM64 本地证据不能跨架构外推。",
+      "status": "pending",
+      "reason": "无 macOS x64 手动覆盖、设置或 Key 证据；ARM64 本地证据不能跨架构外推，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -237,7 +251,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -248,8 +262,8 @@
     {
       "target": "macos-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "无 macOS x64 故障/恢复、设置或 Key 证据；ARM64 证据不能跨架构外推。",
+      "status": "pending",
+      "reason": "无 macOS x64 故障/恢复、设置或 Key 证据；ARM64 证据不能跨架构外推，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -257,7 +271,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：现有本地证据明确不主张 Key/钥匙串保留；#87 的合成固定夹具和 #91 的托管烟测不是普通跨版本 Key 证据。"
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -288,8 +302,8 @@
     {
       "target": "windows-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "无 Windows x64 安装、设置或 Key 证据；Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前不执行。",
+      "status": "pending",
+      "reason": "无 Windows x64 安装、设置或 Key 证据；Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前不执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -297,7 +311,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -308,8 +322,8 @@
     {
       "target": "windows-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "无 Windows x64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行。",
+      "status": "pending",
+      "reason": "无 Windows x64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -317,7 +331,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -328,8 +342,8 @@
     {
       "target": "windows-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "无 Windows x64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行。",
+      "status": "pending",
+      "reason": "无 Windows x64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -337,7 +351,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -368,8 +382,8 @@
     {
       "target": "windows-arm64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "无 Windows ARM64 安装、设置或 Key 证据；Windows NSIS 未执行。",
+      "status": "pending",
+      "reason": "无 Windows ARM64 安装、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -377,7 +391,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -388,8 +402,8 @@
     {
       "target": "windows-arm64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "无 Windows ARM64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行。",
+      "status": "pending",
+      "reason": "无 Windows ARM64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -397,7 +411,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
@@ -408,8 +422,8 @@
     {
       "target": "windows-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "无 Windows ARM64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行。",
+      "status": "pending",
+      "reason": "无 Windows ARM64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -417,7 +431,7 @@
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。"
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
         },
         "install-relaunch": {
           "status": "blocked",
