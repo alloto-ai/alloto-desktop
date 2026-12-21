@@ -202,8 +202,8 @@ class StaticContractTests(unittest.TestCase):
         }
         with patch.object(
             build.trial, "hosted_runner_errors", return_value=[]
-        ), patch.dict(os.environ, environment, clear=True), tempfile.TemporaryDirectory() as directory:
-            with self.assertRaisesRegex(build.BuildRefused, "checked-out HEAD"):
+        ), patch.dict(os.environ, environment), tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(build.BuildRefused, "checked-out HEAD .* is not the reviewed dispatch SHA"):
                 build.build_pair(
                     REPO_ROOT,
                     "windows-x64",

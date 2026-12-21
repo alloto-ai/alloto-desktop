@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
@@ -11,7 +12,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 TESTS_DIR = Path(__file__).resolve().parent
 NATIVE_DIR = TESTS_DIR.parent
@@ -301,6 +303,63 @@ def make_real_manifest(root: Path, arch: str = "x64", target: str = "windows-x64
     return manifest
 
 
+class WindowsOverlayBackendTests(unittest.TestCase):
+    def test_reads_the_installed_executable_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            exe = Path(directory) / "alloto-desktop.exe"
+            backend = trial.WindowsOverlayBackend()
+            self.assertIsNone(backend.file_sha256(str(exe)))
+            exe.write_bytes(b"abc")
+            self.assertEqual(
+                backend.file_sha256(str(exe)),
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            )
+
+    def test_toolhelp_requires_a_complete_process_list(self) -> None:
+        for first, image, next_error, expected in (
+            (False, "other.exe", 18, None),
+            (True, "other.exe", 5, None),
+            (True, "alloto-desktop.exe", 5, None),
+            (True, "other.exe", None, None),
+            (True, "other.exe", 18, []),
+            (True, "ALLOTO-DESKTOP.EXE", 18, [{"pid": 123, "image": "ALLOTO-DESKTOP.EXE"}]),
+        ):
+            with self.subTest(first=first, image=image, next_error=next_error):
+                last_error = 18  # A stale ERROR_NO_MORE_FILES must not count as fresh.
+
+                def set_last_error(value):
+                    nonlocal last_error
+                    last_error = value
+
+                def first_entry(_snapshot, entry):
+                    entry._obj.szExeFile = image
+                    entry._obj.th32ProcessID = 123
+                    return first
+
+                def next_entry(_snapshot, _entry):
+                    if next_error is not None:
+                        set_last_error(next_error)
+                    return False
+
+                kernel32 = SimpleNamespace(
+                    CreateToolhelp32Snapshot=Mock(return_value=1),
+                    Process32FirstW=Mock(side_effect=first_entry),
+                    Process32NextW=Mock(side_effect=next_entry),
+                    CloseHandle=Mock(),
+                )
+                backend = trial.WindowsOverlayBackend()
+                with (
+                    patch.object(trial, "os", SimpleNamespace(name="nt")),
+                    patch.object(ctypes, "WinDLL", return_value=kernel32, create=True) as load,
+                    patch.object(ctypes, "get_last_error", lambda: last_error, create=True),
+                    patch.object(ctypes, "set_last_error", set_last_error, create=True),
+                ):
+                    actual = backend.matching_processes()
+                kernel32.CloseHandle.assert_called_once_with(1)
+                load.assert_called_once_with("kernel32", use_last_error=True)
+                self.assertEqual(actual, expected)
+
+
 class HostedGuardTests(unittest.TestCase):
     def test_refuses_off_the_hosted_lane_before_any_read(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -464,6 +523,7 @@ class OverlayRunTests(unittest.TestCase):
         self.assertTrue(any("new_overlay" in error for error in run_errors), run_errors)
         self.assertEqual([step["name"] for step in observation["steps"]], ["old_install", "old_launch"])
         self.assertEqual(backend.install_calls, [("old_install", ["/S", "/NS"])])
+        self.assertEqual(backend.stopped, [1001])
 
     def test_manifest_digest_mismatch_refuses_before_install(self) -> None:
         installer = Path(self.manifest["old"]["installer"]["path"])

@@ -111,14 +111,61 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 300
     steps:
+      - name: Guard repository, dispatch ref, and reviewed SHA before checkout
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "a manual workflow_dispatch is required"
+          case "${GITHUB_REF:-}" in
+            refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay) ;;
+            *) fail "dispatch ref must be main or the approved overlay branch" ;;
+          esac
+          [ -n "${REVIEWED_SHA:-}" ] && [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the dispatch GITHUB_SHA"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # The explicitly reviewed commit, not the dispatcher's branch tip.
-          ref: ${{ inputs.reviewed_sha }}
+          # Use the immutable event commit already matched to the reviewed SHA.
+          ref: ${{ github.sha }}
           # The pinned old reviewed commit and origin/main must be present.
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Bind the reviewed dispatch
+        id: bind-dispatch
+        shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/overlay_contract.py `
+            --bind-dispatch `
+            --reviewed-sha "$env:REVIEWED_SHA"
+          if ($LASTEXITCODE -ne 0) {
+            throw "the reviewed dispatch SHA, runner identity, or checked-out HEAD did not match"
+          }
+          $lines = @(
+            "",
+            "### Reviewed dispatch binding",
+            "",
+            "- reviewed commit: $env:REVIEWED_SHA",
+            "- repository: $env:GITHUB_REPOSITORY on $env:GITHUB_REF",
+            "- the checked-out HEAD must be that exact commit before any build or install",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
@@ -158,34 +205,6 @@ jobs:
           cache-targets: false
           shared-key: alloto-desktop-windows-native-overlay
           save-if: false
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Bind the reviewed dispatch
-        shell: pwsh
-        env:
-          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/overlay_contract.py `
-            --bind-dispatch `
-            --reviewed-sha "$env:REVIEWED_SHA"
-          if ($LASTEXITCODE -ne 0) {
-            throw "the reviewed dispatch SHA, runner identity, or checked-out HEAD did not match"
-          }
-          $lines = @(
-            "",
-            "### Reviewed dispatch binding",
-            "",
-            "- reviewed commit: $env:REVIEWED_SHA",
-            "- repository: $env:GITHUB_REPOSITORY on $env:GITHUB_REF",
-            "- the checked-out HEAD must be that exact commit before any build or install",
-            ""
-          )
-          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Run offline helper and contract tests
         shell: pwsh
@@ -302,7 +321,7 @@ jobs:
 
       - name: Evaluate the observed overlay, digests and synthetic file
         id: verdict
-        if: always()
+        if: always() && steps.bind-dispatch.outcome == 'success'
         shell: pwsh
         env:
           REVIEWED_SHA: ${{ inputs.reviewed_sha }}

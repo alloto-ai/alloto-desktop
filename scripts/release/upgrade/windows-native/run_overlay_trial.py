@@ -99,7 +99,7 @@ class WindowsOverlayBackend(trial.WindowsBackend):
 
     def file_sha256(self, path: str) -> str | None:
         candidate = Path(path)
-        return sha256_file(candidate) if candidate.is_file() else None
+        return trial.sha256_file(candidate) if candidate.is_file() else None
 
     def snapshot_install_files(self, root: str) -> dict[str, Any]:
         snapshot = super().snapshot_install_files(root)
@@ -202,6 +202,8 @@ class WindowsOverlayBackend(trial.WindowsBackend):
         import ctypes
         from ctypes import wintypes
 
+        ERROR_NO_MORE_FILES = 18
+
         class PROCESSENTRY32W(ctypes.Structure):
             _fields_ = [
                 ("dwSize", wintypes.DWORD),
@@ -229,17 +231,19 @@ class WindowsOverlayBackend(trial.WindowsBackend):
         try:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            present = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-            while present:
+            if not kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+                return None
+            while True:
                 image = entry.szExeFile
                 if overlay.process_image_matches(image):
                     matches.append({"pid": int(entry.th32ProcessID), "image": image})
-                present = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
+                ctypes.set_last_error(0)
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    return matches if ctypes.get_last_error() == ERROR_NO_MORE_FILES else None
         except OSError:
             return None
         finally:
             kernel32.CloseHandle(snapshot)
-        return matches
 
 
 def _load_manifest(

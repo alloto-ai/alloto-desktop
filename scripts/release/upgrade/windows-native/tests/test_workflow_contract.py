@@ -49,13 +49,23 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_binds_the_dispatch_to_the_reviewed_commit(self) -> None:
         self.assertEqual(self.text.count("--reviewed-sha"), 4)
-        self.assertIn("REVIEWED_SHA: ${{ inputs.reviewed_sha }}", self.text)
-        self.assertIn("ref: ${{ inputs.reviewed_sha }}", self.text)
-        self.assertIn("--bind-dispatch", self.text)
+        steps = self.text.split("\n    steps:\n", 1)[1]
+        guard, checkout, python_setup, binding = steps.split("      - name: ")[1:5]
+        for required in (
+            "REVIEWED_SHA: ${{ inputs.reviewed_sha }}",
+            '"${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop"',
+            '"${GITHUB_EVENT_NAME:-}" = "workflow_dispatch"',
+            'case "${GITHUB_REF:-}" in',
+            'refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay',
+            '"$REVIEWED_SHA" = "${GITHUB_SHA:-}"',
+        ):
+            self.assertIn(required, guard)
+        self.assertNotIn("uses:", guard)
+        self.assertIn("uses: actions/checkout@", checkout)
+        self.assertIn("ref: ${{ github.sha }}", checkout)
+        self.assertIn("uses: actions/setup-python@", python_setup)
+        self.assertIn("--bind-dispatch", binding)
         self.assertIn("--github-summary \"$env:GITHUB_STEP_SUMMARY\"", self.text)
-        binding = self.text.index("--bind-dispatch")
-        provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
-        self.assertLess(binding, self.text.index(provision))
         self.assertIn("$($manifest.old.ref)", self.text)
         self.assertIn("$($manifest.new.ref)", self.text)
 
@@ -140,7 +150,9 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_evaluation_step_runs_even_if_the_trial_fails(self) -> None:
         self.assertIn(
-            "name: Evaluate the observed overlay, digests and synthetic file\n        id: verdict\n        if: always()",
+            "name: Evaluate the observed overlay, digests and synthetic file\n"
+            "        id: verdict\n"
+            "        if: always() && steps.bind-dispatch.outcome == 'success'",
             self.text,
         )
         self.assertIn("if ($LASTEXITCODE -ne 0)", self.text)
