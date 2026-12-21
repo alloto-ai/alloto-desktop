@@ -1358,13 +1358,17 @@ class Trial:
         self.gui_scroll(pid, 30)
         nav = self.gui_capture(pid, f"{label}-nav")
         entries = nav["entries"]
-        exact = [entry for entry in entries
-                 if any(entry.get("text", "").strip().casefold() == candidate.casefold()
-                        for candidate in labels)]
-        target = max(exact, key=lambda entry: entry["y"]) if exact else None
-        if target is None:
+        target = None
+        try:
             target, retry = self.gui_title_retry(nav, labels, f"{label}-nav-title")
             nav["title_retry"] = retry
+        except TrialError as exc:
+            nav["title_retry"] = {"error": str(exc)}
+        if target is None:
+            exact = [entry for entry in entries
+                     if any(entry.get("text", "").strip().casefold() == candidate.casefold()
+                            for candidate in labels)]
+            target = max(exact, key=lambda entry: entry["y"]) if exact else None
         if target is None:
             target = self.gui_find(entries, labels)
         if target is None:

@@ -7,14 +7,14 @@
 //   xcrun swift macos-input.swift terminate <pid>
 //
 // `click` moves the cursor to the global display point, then posts a left mouse
-// down/up pair. `scroll` posts line-based wheel events at the point (negative
-// lines scroll the content down). `cmd-q` posts Command-Q to the current
-// frontmost application. `terminate` asks AppKit to terminate the process
-// normally (a graceful quit request, not SIGKILL). Posting input events requires
-// the calling process to be allowed under Accessibility/Input Monitoring TCC;
-// when it is not, the events are silently dropped by the window server, so
-// callers must observe the resulting UI rather than trust this helper's exit
-// status. Exit 64 is invalid usage.
+// down/up pair. `scroll` moves the cursor and posts a continuous pixel wheel
+// event (30 px per requested line; negative lines scroll the content down).
+// `cmd-q` posts Command-Q to the current frontmost application. `terminate` asks
+// AppKit to terminate the process normally (a graceful quit request, not
+// SIGKILL). Posting input events requires the calling process to be allowed
+// under Accessibility/Input Monitoring TCC; when it is not, the events are
+// silently dropped by the window server, so callers must observe the resulting
+// UI rather than trust this helper's exit status. Exit 64 is invalid usage.
 
 import AppKit
 import CoreGraphics
@@ -59,14 +59,17 @@ case "scroll":
     }
     let point = CGPoint(x: x, y: y)
     post(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left))
-    usleep(120_000)
-    if let event = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
-                           wheel1: lines, wheel2: 0, wheel3: 0) {
+    // GPUI updates its scroll hitbox from the mouse-move event. Give the window
+    // server a visible-session turn before posting the wheel event.
+    usleep(350_000)
+    if let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                           wheel1: lines * 30, wheel2: 0, wheel3: 0) {
         event.location = point
+        event.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
         event.post(tap: .cghidEventTap)
     }
-    usleep(220_000)
-    print("posted scroll \(lines) at \(x),\(y)")
+    usleep(500_000)
+    print("posted scroll \(lines) lines (\(lines * 30) px) at \(x),\(y)")
     exit(0)
 case "cmd-q":
     let source = CGEventSource(stateID: .hidSystemState)

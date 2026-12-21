@@ -378,6 +378,7 @@ class SettingsWitnessTests(unittest.TestCase):
         trial.prepared_windows = {}
         trial.gui_prepare_window = lambda pid: trial.prepared_windows.setdefault(
             pid, {"before": {}, "after": {}, "enlarged": False})
+        trial.gui_title_retry = lambda *args: (None, {})
         trial.log = lambda *args, **kwargs: None
         trial.gui_scroll = lambda *args: None
         trial.gui_click = lambda *args: None
