@@ -8,7 +8,8 @@ This is the I-side macOS trial seam for the update contract agreed with U:
   executable, bundle version, and PID-owned window, stops it, and records the
   verified old bundle for the later phases.
 * ``--phase apply`` stops any old process, retains the verified old bundle,
-  mounts the staged new DMG, copies it to the SAME installed path, launches it
+  mounts a private re-verified snapshot of the staged new DMG, installs it
+  through a verified sibling candidate at the SAME installed path, launches it
   with zero arguments, and proves the real bundle version, installed path, and
   PID-owned window.
 * ``--phase fail`` performs the same replacement, injects one exact controlled
@@ -31,11 +32,15 @@ The controller runs one workspace per independent scenario:
 
 ``apply`` and ``fail`` require the workspace still to hold the verified old
 bundle recorded by ``bootstrap``; they refuse a workspace that was already
-consumed, so each scenario must start from its own ``bootstrap``.
+consumed, so each scenario must start from its own ``bootstrap``. The
+bootstrap checkpoint is the last write: ``run`` records it only after every
+final isolation check has passed.
 
 The driver refuses to mutate anything unless #63's positive disposable-Tart
 check passes (native macOS arm64, ``kern.hv_vmm_present=1``, a ``VirtualMac*``
-hardware model, and the mounted Tart runner job/source identity). Product
+hardware model, and the mounted Tart runner job/source identity) and the
+workspace itself sits on the guest-local APFS container of ``/`` rather than a
+Tart artifacts/share mount. Product
 launches use #63's isolated HOME/XDG/TMPDIR roots and network-deny sandbox, and
 the real-home keychain/Alloto-named entries are compared before and after.
 
@@ -49,7 +54,7 @@ whenever readiness or restoration is not proven.
 from __future__ import annotations
 
 import argparse
-import importlib.util
+import hashlib
 import json
 import os
 import platform
@@ -60,6 +65,7 @@ import stat
 import sys
 import time
 import traceback
+import types
 from pathlib import Path
 
 SCHEMA = 1
@@ -83,28 +89,104 @@ def fail(message: str) -> None:
 
 
 def load_helpers(path: Path = HELPERS_PATH):
-    """Load #63's isolated guest helpers read-only.
+    """Load #63's isolated guest helpers read-only without writing bytecode.
 
-    The helpers are not copied or edited: the same module the V trial uses is
-    imported by path so the Tart identity, sandbox, window, PID, DMG, and
-    fingerprint checks cannot drift between the two trials.
+    The helpers are not copied or edited: the same source the V trial uses is
+    executed by path so the Tart identity, sandbox, window, PID, DMG, and
+    fingerprint checks cannot drift between the two trials. The source is
+    compiled and executed in memory instead of imported so that loading it
+    cannot write a ``__pycache__`` entry before the disposable-Tart guard has
+    run.
     """
     path = Path(path)
     if path.is_symlink() or not path.is_file():
         fail(f"the #63 guest helpers are missing or a symlink: {path}")
-    spec = importlib.util.spec_from_file_location("alloto_macos_overlay_guest_trial", path)
-    if spec is None or spec.loader is None:
-        fail(f"could not load the #63 guest helpers: {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        fail(f"could not read the #63 guest helpers {path}: {exc}")
+    module = types.ModuleType("alloto_macos_overlay_guest_trial")
+    module.__file__ = str(path)
+    try:
+        exec(compile(source, str(path), "exec"), module.__dict__)
+    except Exception as exc:
+        fail(f"could not load the #63 guest helpers {path}: {exc}")
     return module
 
 
 HELPERS = load_helpers()
+COPY_CHUNK = 1024 * 1024
 
 
 def version_key(value: str) -> tuple[int, int, int]:
     return tuple(int(part) for part in value.split("."))  # type: ignore[return-value]
+
+
+def complete_tree_fingerprint(base: Path, *, max_depth: int) -> dict:
+    """Fingerprint every entry in a tree, unlike the capped #63 evidence view.
+
+    ``HELPERS.tree_fingerprint`` keeps only the first 300 entries for its
+    evidence payload. Isolation decisions must see every native path in the
+    watched directory, so the Alloto-named comparison below reads this complete
+    list instead of an arbitrary prefix.
+    """
+    base = Path(base)
+    if not base.exists():
+        return {"exists": False, "count": 0, "sha256": None, "entries": []}
+    if base.is_symlink() or not base.is_dir():
+        fail(f"fingerprint root is not a real directory: {base}")
+    entries: list[str] = []
+    for current, dirs, files in os.walk(base, followlinks=False):
+        current_path = Path(current)
+        try:
+            relative = current_path.relative_to(base)
+        except ValueError:
+            fail(f"walk escaped the fingerprint root: {current}")
+        depth = len(relative.parts)
+        dirs.sort()
+        files.sort()
+        if depth >= max_depth:
+            dirs[:] = []
+        for name in [*dirs, *files]:
+            path = current_path / name
+            info = path.lstat()
+            entries.append(
+                f"{path.relative_to(base)}|{stat.S_IFMT(info.st_mode):o}|"
+                f"{info.st_mode & 0o777:o}|{info.st_size}|{info.st_mtime_ns}"
+            )
+    encoded = json.dumps(entries, separators=(",", ":")).encode()
+    return {
+        "exists": True,
+        "count": len(entries),
+        "sha256": hashlib.sha256(encoded).hexdigest(),
+        "entries": entries,
+    }
+
+
+def complete_home_watch() -> dict:
+    """Capture the complete real-home paths that isolation compares."""
+    home = Path.home()
+    watched = {
+        "Application Support": complete_tree_fingerprint(
+            home / "Library" / "Application Support", max_depth=2
+        ),
+        "Preferences": complete_tree_fingerprint(
+            home / "Library" / "Preferences", max_depth=2
+        ),
+        "Caches": complete_tree_fingerprint(home / "Library" / "Caches", max_depth=2),
+        "Keychains": complete_tree_fingerprint(
+            home / "Library" / "Keychains", max_depth=1
+        ),
+    }
+    keychain = home / "Library" / "Keychains" / "login.keychain-db"
+    if keychain.exists() and not keychain.is_symlink():
+        info = keychain.stat()
+        watched["login.keychain-db"] = {
+            "size": info.st_size,
+            "mtime_ns": info.st_mtime_ns,
+            "mode": info.st_mode & 0o777,
+        }
+    return watched
 
 
 def validate_workspace(value: str) -> Path:
@@ -306,6 +388,7 @@ class MacSignedTrial(HELPERS.Trial):
         self.mounts: list[Path] = []
         self.guest: dict = {}
         self.network_witness = ""
+        self.pending_state: dict | None = None
 
     # -- inherited logging must never pollute the machine JSON on stdout --
 
@@ -317,22 +400,66 @@ class MacSignedTrial(HELPERS.Trial):
 
     # -- read-only preflight, before any workspace write --
 
+    def _volume(self, path: Path) -> dict:
+        raw = HELPERS.must(
+            [str(HELPERS.DISKUTIL), "info", "-plist", str(path)], timeout=30
+        ).stdout
+        volume = plistlib.loads(raw.encode())
+        if not isinstance(volume, dict):
+            fail(f"diskutil did not describe the volume for {path}")
+        filesystem = str(volume.get("FilesystemType", "")) or str(
+            volume.get("FilesystemName", "")
+        )
+        if filesystem.lower() != "apfs":
+            fail(f"the volume holding {path} is not APFS: {filesystem!r}")
+        return volume
+
+    def prove_workspace_volume(self) -> dict:
+        """Prove the workspace is on the guest-local APFS container of ``/``.
+
+        A Tart artifacts/share volume is a separate device (and normally not
+        APFS at all), so sharing the root APFS container is the positive proof
+        that every workspace write lands on the disposable guest's own disk.
+        """
+        root = self._volume(Path("/"))
+        workspace = self._volume(self.workspace)
+        root_container = str(root.get("APFSContainerReference") or "")
+        workspace_container = str(workspace.get("APFSContainerReference") or "")
+        if not root_container:
+            fail("the disposable root volume does not report an APFS container")
+        if workspace_container != root_container:
+            fail(
+                f"--workspace is not on the guest-local APFS container of /: "
+                f"{workspace_container!r} != {root_container!r}"
+            )
+        return {"root": root, "workspace": workspace}
+
     def verify_guest(self) -> None:
         runner = HELPERS.verify_disposable_tart_runner()
         source = Path(runner["source_root"]).resolve()
         if self.workspace == source or source in self.workspace.parents:
             fail("--workspace must be outside the transferred Tart source snapshot")
+        artifacts_value = runner.get("artifacts_root")
+        if artifacts_value:
+            artifacts = Path(artifacts_value).resolve()
+            if self.workspace == artifacts or artifacts in self.workspace.parents:
+                fail("--workspace must be outside the Tart artifacts/share volume")
+        shared_value = getattr(HELPERS, "TART_SHARED", None)
+        if shared_value is not None:
+            shared = Path(shared_value).resolve()
+            if self.workspace == shared or shared in self.workspace.parents:
+                fail(
+                    "--workspace must not be on the Tart artifacts/share volume: "
+                    f"{self.workspace}"
+                )
         if platform.machine() != "arm64":
             fail(f"this trial requires native macOS arm64, not {platform.machine()!r}")
-        disk = HELPERS.must(
-            [str(HELPERS.DISKUTIL), "info", "-plist", "/"], timeout=30
-        ).stdout
-        volume = plistlib.loads(disk.encode())
-        filesystem = str(volume.get("FilesystemType", "")) or str(
-            volume.get("FilesystemName", "")
+        volume = self.prove_workspace_volume()
+        root_volume = volume["root"]
+        workspace_volume = volume["workspace"]
+        filesystem = str(root_volume.get("FilesystemType", "")) or str(
+            root_volume.get("FilesystemName", "")
         )
-        if filesystem.lower() != "apfs":
-            fail(f"the disposable root volume is not APFS: {filesystem!r}")
         gui = HELPERS.result(["launchctl", "print", f"gui/{os.getuid()}"], timeout=20)
         if gui.returncode != 0:
             fail("no GUI session is available for the installed app")
@@ -350,8 +477,16 @@ class MacSignedTrial(HELPERS.Trial):
             ).stdout.strip(),
             "volume": {
                 "filesystem": filesystem,
-                "mount_point": volume.get("MountPoint"),
-                "device": volume.get("DeviceIdentifier"),
+                "mount_point": root_volume.get("MountPoint"),
+                "device": root_volume.get("DeviceIdentifier"),
+                "apfs_container": root_volume.get("APFSContainerReference"),
+            },
+            "workspace_volume": {
+                "filesystem": str(workspace_volume.get("FilesystemType", ""))
+                or str(workspace_volume.get("FilesystemName", "")),
+                "mount_point": workspace_volume.get("MountPoint"),
+                "device": workspace_volume.get("DeviceIdentifier"),
+                "apfs_container": workspace_volume.get("APFSContainerReference"),
             },
             "gui_session": True,
             "disk_free_bytes": free,
@@ -481,13 +616,116 @@ class MacSignedTrial(HELPERS.Trial):
             "executable_sha256": record["executable_sha256"],
         }
 
+    # -- verified, confined staging --
+
+    @staticmethod
+    def _assert_within(root: Path, candidate: Path, label: str) -> Path:
+        root = Path(root).resolve()
+        resolved = Path(candidate).resolve()
+        if resolved != root and root not in resolved.parents:
+            fail(f"{label} escapes {root}: {resolved}")
+        return resolved
+
+    def _reject_escaping_symlinks(self, root: Path, mount: Path, label: str) -> None:
+        root = Path(root).resolve()
+        for current, dirs, files in os.walk(root, followlinks=False):
+            current_path = Path(current)
+            for name in [*dirs, *files]:
+                path = current_path / name
+                if path.is_symlink():
+                    self._assert_within(mount, path, f"{label} bundle symlink {path.name}")
+            dirs[:] = [name for name in dirs if not (current_path / name).is_symlink()]
+
+    def _verified_mounted_app(self, mount: Path, label: str) -> Path:
+        mount = Path(mount)
+        if mount.is_symlink() or not mount.is_dir():
+            fail(f"{label}: the DMG mount point is missing or a symlink: {mount}")
+        app = mount / "Alloto.app"
+        if app.is_symlink():
+            fail(f"{label}: the mounted app bundle is a symlink: {app}")
+        resolved = self._assert_within(mount, app, f"{label} mounted app bundle")
+        if not resolved.is_dir():
+            fail(f"{label}: the mounted app bundle is missing: {resolved}")
+        self._reject_escaping_symlinks(resolved, mount, label)
+        return resolved
+
+    def _candidate_app(self, label: str) -> Path:
+        _private_directory(self.install_app.parent, self.workspace)
+        candidate = self.install_app.parent / (
+            f".{self.install_app.name}.candidate-{label}-{os.getpid()}-{time.time_ns()}"
+        )
+        HELPERS.within(self.workspace, candidate, "candidate app")
+        if candidate.exists() or candidate.is_symlink():
+            fail(f"{label}: the candidate app path already exists: {candidate}")
+        return candidate
+
+    @staticmethod
+    def _discard(path: Path) -> None:
+        if path.is_symlink() or path.is_file():
+            path.unlink(missing_ok=True)
+        elif path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+
+    def _snapshot_staged(self, label: str) -> Path:
+        """Copy the staged DMG into a private, re-verified snapshot to mount.
+
+        The DMG that was validated when the driver started is never the object
+        handed to ``hdiutil``: a snapshot is streamed in without following
+        symlinks and its digest and size are proven again before the mount.
+        """
+        snapshots = self.root / "mnt" / "snapshots"
+        _private_directory(snapshots, self.workspace)
+        destination = snapshots / f"{label}-{os.getpid()}-{time.time_ns()}.dmg"
+        if destination.exists() or destination.is_symlink():
+            fail(f"{label}: the private staged snapshot already exists: {destination}")
+        try:
+            source_fd = os.open(self.staged, os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError as exc:
+            fail(f"{label}: the staged DMG could not be opened without following symlinks: {exc}")
+        target_fd = -1
+        try:
+            info = os.fstat(source_fd)
+            if not stat.S_ISREG(info.st_mode):
+                fail(f"{label}: the staged DMG is no longer a regular file")
+            if info.st_size != self.args.staged_size:
+                fail(f"{label}: the staged DMG size changed before the snapshot")
+            target_fd = os.open(
+                destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+            digest = hashlib.sha256()
+            with os.fdopen(source_fd, "rb", closefd=False) as source, \
+                    os.fdopen(target_fd, "wb") as target:
+                target_fd = -1
+                while chunk := source.read(COPY_CHUNK):
+                    digest.update(chunk)
+                    target.write(chunk)
+                target.flush()
+                os.fsync(target.fileno())
+        except BaseException:
+            if target_fd >= 0:
+                os.close(target_fd)
+            destination.unlink(missing_ok=True)
+            raise
+        finally:
+            os.close(source_fd)
+        if digest.hexdigest() != self.args.staged_sha256:
+            destination.unlink(missing_ok=True)
+            fail(f"{label}: the private staged snapshot does not match --staged-sha256")
+        os.chmod(destination, 0o600)
+        HELPERS.regular_file(destination, f"{label} private staged snapshot")
+        return destination
+
     def install_staged(self, label: str, version: str) -> dict:
         if self.install_app.exists() or self.install_app.is_symlink():
             fail(f"{label}: the install target already exists")
+        snapshot = self._snapshot_staged(label)
         mount = self.root / "mnt" / label
-        mounted = self.attach_dmg(self.staged, mount, self.args.staged_sha256, label)
+        candidate = self._candidate_app(label)
+        mounted = None
+        candidate_record = None
         try:
-            mounted_app = mount / "Alloto.app"
+            mounted = self.attach_dmg(snapshot, mount, self.args.staged_sha256, label)
+            mounted_app = self._verified_mounted_app(mount, label)
             executable = HELPERS.regular_file(
                 mounted_app / "Contents" / "MacOS" / "alloto-desktop",
                 f"{label} mounted executable",
@@ -496,18 +734,26 @@ class MacSignedTrial(HELPERS.Trial):
             mounted_record = self.inspect_app(
                 mounted_app, mounted_sha256, version, f"{label} mounted", check_minimum=False
             )
-            _private_directory(self.install_app.parent, self.workspace)
             completed = HELPERS.result(
-                [str(HELPERS.DITTO), str(mounted_app), str(self.install_app)], timeout=180
+                [str(HELPERS.DITTO), str(mounted_app), str(candidate)], timeout=180
             )
             if completed.returncode != 0:
-                fail(f"{label}: ditto install failed: {completed.stderr[-1000:]}")
+                fail(f"{label}: ditto stage failed: {completed.stderr[-1000:]}")
+            self._reject_escaping_symlinks(candidate, candidate, f"{label} candidate")
+            candidate_record = self.inspect_app(
+                candidate, mounted_sha256, version, f"{label} staged candidate"
+            )
+            if self.install_app.exists() or self.install_app.is_symlink():
+                fail(f"{label}: the install target appeared before the verified rename")
+            os.replace(candidate, self.install_app)
             installed_record = self.inspect_app(
                 self.install_app, mounted_sha256, version, f"{label} installed"
             )
         finally:
-            self.detach_dmg(mount)
-        self.log("installed the staged DMG at the same path", label=label,
+            self._discard(candidate)
+            if mounted is not None:
+                self.detach_dmg(mount)
+        self.log("installed the verified staged snapshot at the same path", label=label,
                  path=self.install_app, version=version)
         return {
             "staged": {
@@ -515,8 +761,10 @@ class MacSignedTrial(HELPERS.Trial):
                 "sha256": self.args.staged_sha256,
                 "size": self.args.staged_size,
             },
+            "snapshot": str(snapshot),
             "mounted": mounted,
             "mounted_app": mounted_record,
+            "staged_candidate": candidate_record,
             "installed_app": installed_record,
             "install_path": str(self.install_app),
         }
@@ -537,8 +785,9 @@ class MacSignedTrial(HELPERS.Trial):
         return record
 
     def restore_old(self, old: dict, failed_version: str) -> dict:
-        # Re-verify the retained copy immediately before restoring; a copy is
-        # used so the backup remains intact if the restore or relaunch fails.
+        # Re-verify the retained copy immediately before restoring; the copy is
+        # staged as a verified sibling candidate and only then renamed into
+        # place, so the retained backup survives any restore or relaunch error.
         retained = self.inspect_app(
             self.retained_app,
             old["executable_sha256"],
@@ -549,19 +798,33 @@ class MacSignedTrial(HELPERS.Trial):
         if failed.exists() or failed.is_symlink():
             fail(f"the failed new bundle destination already exists: {failed}")
         _private_directory(failed.parent, self.workspace)
-        if self.install_app.exists() or self.install_app.is_symlink():
-            os.replace(self.install_app, failed)
-        completed = HELPERS.result(
-            [str(HELPERS.DITTO), str(self.retained_app), str(self.install_app)], timeout=180
-        )
-        if completed.returncode != 0:
-            fail(f"restoring the verified old bundle failed: {completed.stderr[-1000:]}")
-        restored = self.inspect_app(
-            self.install_app,
-            old["executable_sha256"],
-            old["version"],
-            "restored old at the same path",
-        )
+        candidate = self._candidate_app(f"restore-{failed_version}")
+        try:
+            completed = HELPERS.result(
+                [str(HELPERS.DITTO), str(self.retained_app), str(candidate)], timeout=180
+            )
+            if completed.returncode != 0:
+                fail(f"staging the verified old bundle failed: {completed.stderr[-1000:]}")
+            self._reject_escaping_symlinks(candidate, candidate, "restore candidate")
+            candidate_record = self.inspect_app(
+                candidate,
+                old["executable_sha256"],
+                old["version"],
+                "restored old staged candidate",
+            )
+            if self.install_app.exists() or self.install_app.is_symlink():
+                os.replace(self.install_app, failed)
+            if self.install_app.exists() or self.install_app.is_symlink():
+                fail("the install path did not become free for the verified restore")
+            os.replace(candidate, self.install_app)
+            restored = self.inspect_app(
+                self.install_app,
+                old["executable_sha256"],
+                old["version"],
+                "restored old at the same path",
+            )
+        finally:
+            self._discard(candidate)
         self.log("restored the verified old bundle to the same path",
                  path=self.install_app, version=old["version"])
         return {
@@ -570,6 +833,7 @@ class MacSignedTrial(HELPERS.Trial):
                 "version": retained["bundle_short_version"],
                 "executable_sha256": retained["executable_sha256"],
             },
+            "staged_candidate": candidate_record,
             "failed": {"path": str(failed), "version": failed_version},
             "restored": {
                 "path": str(self.install_app),
@@ -581,7 +845,7 @@ class MacSignedTrial(HELPERS.Trial):
     # -- isolation evidence --
 
     def home_snapshot(self):
-        return HELPERS.real_home_watch()
+        return complete_home_watch()
 
     def check_isolation(self, before, after, home: Path | None = None) -> dict:
         if not isinstance(before, dict) or not isinstance(after, dict):
@@ -705,7 +969,9 @@ class MacSignedTrial(HELPERS.Trial):
                 "pid_proof": proof,
             },
         }
-        self.save_state(state)
+        # The checkpoint is written by run() only after the final isolation
+        # comparison succeeds; a partially isolated bootstrap is not recorded.
+        self.pending_state = state
         self.log("bootstrap ready", version=self.expected_version,
                  pid=proof.get("pid"), path=self.install_app)
         result = self.common("bootstrap", "ready", self.expected_version,
@@ -810,6 +1076,11 @@ class MacSignedTrial(HELPERS.Trial):
         isolation = self.check_isolation(before, after)
         isolation["network_deny_control"] = self.network_witness
         result["isolation"] = isolation
+        if self.pending_state is not None:
+            # Bootstrap's checkpoint is the last write: it exists only once
+            # every final isolation check has passed.
+            self.save_state(self.pending_state)
+            self.pending_state = None
         return result
 
 

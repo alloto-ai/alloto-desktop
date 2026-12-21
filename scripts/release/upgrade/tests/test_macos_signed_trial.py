@@ -19,6 +19,7 @@ import plistlib
 import shutil
 import stat
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -54,6 +55,24 @@ def stage_file(workspace: Path, payload: bytes = b"fake staged dmg\n",
     path.write_bytes(payload)
     os.chmod(path, 0o600)
     return path
+
+
+def write_bundle(app: Path, version: str) -> None:
+    """Write the minimal synthetic bundle the candidate tests inspect."""
+    (app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+    (app / "Contents" / "MacOS" / "alloto-desktop").write_bytes(version.encode())
+    (app / "version.txt").write_text(version, encoding="utf-8")
+
+
+def volume_plist(container: str, filesystem: str = "apfs",
+                 mount: str = "/") -> str:
+    return plistlib.dumps({
+        "FilesystemType": filesystem if filesystem == "apfs" else "",
+        "FilesystemName": filesystem,
+        "APFSContainerReference": container,
+        "MountPoint": mount,
+        "DeviceIdentifier": f"{container}s1",
+    }).decode()
 
 
 def arguments(workspace: Path, staged: Path, *, phase: str = "bootstrap",
@@ -201,6 +220,95 @@ def fake_trial(case: unittest.TestCase, *, phase: str = "apply",
     return FakeTrial(args)
 
 
+class CandidateTrial(MODULE.MacSignedTrial):
+    """Exercise the real staging/restore logic with a synthetic DMG mount."""
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.corrupt_stage = False
+
+    def verify_guest(self) -> None:
+        self.guest = {"fake": True}
+
+    def network_control(self) -> str:
+        return "IPv4=EPERM IPv6=EPERM"
+
+    def home_snapshot(self):
+        return None
+
+    def check_isolation(self, before, after, home=None) -> dict:
+        return {}
+
+    def attach_dmg(self, dmg, mount, expected_sha, label):
+        if mount.exists():
+            MODULE.fail(f"{label}: mount point already exists: {mount}")
+        mount.mkdir(mode=0o700)
+        write_bundle(mount / "Alloto.app", self.args.expected_version)
+        self.mounts.append(mount)
+        return {"dmg": Path(dmg).name, "mount": str(mount)}
+
+    def inspect_app(self, app, expected_sha, expected_version, label, *,
+                    check_minimum=True) -> dict:
+        app = Path(app)
+        version_path = app / "version.txt"
+        if version_path.is_symlink() or not version_path.is_file():
+            MODULE.fail(f"{label}: bundle marker is missing: {version_path}")
+        version = version_path.read_text(encoding="utf-8").strip()
+        executable = app / "Contents" / "MacOS" / "alloto-desktop"
+        digest = MODULE.HELPERS.sha256_file(executable)
+        if digest != expected_sha:
+            MODULE.fail(f"{label}: executable digest mismatch")
+        if version != expected_version:
+            MODULE.fail(f"{label}: bundle version {version!r} != {expected_version!r}")
+        return {"app": str(app), "executable_sha256": digest,
+                "bundle_short_version": version}
+
+
+def candidate_trial(case: unittest.TestCase, *,
+                    version: str = "0.1.0") -> CandidateTrial:
+    workspace = make_workspace(case)
+    staged = stage_file(workspace)
+    args = MODULE.parse_args(arguments(workspace, staged, version=version))
+    return CandidateTrial(args)
+
+
+def ditto_result(trial: CandidateTrial):
+    """Emulate ``ditto`` for the candidate/restore paths without a real copy."""
+    def result(command, **_kwargs):
+        if Path(command[0]).name == "ditto":
+            source, target = Path(command[1]), Path(command[2])
+            shutil.copytree(source, target)
+            if trial.corrupt_stage:
+                (target / "version.txt").write_text("9.9.9", encoding="utf-8")
+        return types.SimpleNamespace(returncode=0, stderr="")
+    return result
+
+
+class HelperLoadTests(unittest.TestCase):
+    def test_loading_helpers_writes_no_bytecode_before_the_guard(self):
+        directory = make_workspace(self)
+        helper = directory / "helper_module.py"
+        helper.write_text("VALUE = 42\n", encoding="utf-8")
+        before = sorted(entry.name for entry in directory.iterdir())
+        module = MODULE.load_helpers(helper)
+        self.assertEqual(module.VALUE, 42)
+        self.assertFalse((directory / "__pycache__").exists())
+        self.assertEqual(sorted(entry.name for entry in directory.iterdir()), before)
+
+
+class FingerprintTests(unittest.TestCase):
+    def test_complete_fingerprint_keeps_entries_past_the_first_300(self):
+        base = make_workspace(self)
+        for index in range(305):
+            (base / f"file{index:03d}").write_text("x", encoding="utf-8")
+        (base / "zzz-alloto-named").write_text("x", encoding="utf-8")
+        record = MODULE.complete_tree_fingerprint(base, max_depth=2)
+        self.assertEqual(record["count"], 306)
+        self.assertEqual(len(record["entries"]), 306)
+        named = MODULE.HELPERS.alloto_named(record["entries"])
+        self.assertTrue(any(entry.startswith("zzz-alloto-named|") for entry in named))
+
+
 class CliContractTests(unittest.TestCase):
     def test_agreed_arguments_parse(self):
         workspace = make_workspace(self)
@@ -319,6 +427,54 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse((workspace / "scratch").exists())
 
 
+class VolumeTests(unittest.TestCase):
+    def trial(self) -> MODULE.MacSignedTrial:
+        workspace = make_workspace(self)
+        staged = stage_file(workspace)
+        return MODULE.MacSignedTrial(MODULE.parse_args(arguments(workspace, staged)))
+
+    def must_with(self, trial, root_plist, workspace_plist):
+        def must(command, **_kwargs):
+            target = Path(command[-1])
+            value = root_plist if str(target) == "/" else workspace_plist
+            return types.SimpleNamespace(stdout=value)
+        return must
+
+    def test_workspace_must_share_the_guest_local_apfs_container(self):
+        trial = self.trial()
+        must = self.must_with(trial, volume_plist("disk3"), volume_plist("disk3"))
+        with mock.patch.object(MODULE.HELPERS, "must", side_effect=must):
+            proof = trial.prove_workspace_volume()
+        self.assertEqual(proof["workspace"]["APFSContainerReference"], "disk3")
+
+    def test_a_non_apfs_or_foreign_workspace_container_is_refused(self):
+        trial = self.trial()
+        cases = (
+            ("foreign", volume_plist("disk3"), volume_plist("disk9")),
+            ("non-apfs", volume_plist("disk3"),
+             volume_plist("disk3", filesystem="virtiofs")),
+        )
+        for label, root_plist, workspace_plist in cases:
+            with self.subTest(label=label):
+                must = self.must_with(trial, root_plist, workspace_plist)
+                with mock.patch.object(MODULE.HELPERS, "must", side_effect=must):
+                    with self.assertRaises(MODULE.DriverError):
+                        trial.prove_workspace_volume()
+
+    def test_a_workspace_on_the_tart_share_is_refused_before_any_volume_query(self):
+        trial = self.trial()
+        runner = {
+            "source_root": str(trial.workspace.parent / "elsewhere"),
+            "artifacts_root": str(trial.workspace.parent / "artifacts"),
+        }
+        with mock.patch.object(MODULE.HELPERS, "verify_disposable_tart_runner",
+                               return_value=runner):
+            with mock.patch.object(MODULE.HELPERS, "TART_SHARED", trial.workspace.parent):
+                with self.assertRaises(MODULE.DriverError) as raised:
+                    trial.verify_guest()
+        self.assertIn("Tart artifacts/share", str(raised.exception))
+
+
 class StateTests(unittest.TestCase):
     def state_for(self, workspace: Path) -> dict:
         install_app = workspace / "scratch" / "Applications" / "Alloto.app"
@@ -376,6 +532,81 @@ class StateTests(unittest.TestCase):
             MODULE.write_state(path, workspace, self.state_for(workspace))
 
 
+class SnapshotsAndCandidatesTests(unittest.TestCase):
+    def test_install_mounts_a_private_verified_snapshot_then_renames_a_candidate(self):
+        trial = candidate_trial(self)
+        trial.ensure_dirs()
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            record = trial.install_staged("bootstrap-old", "0.1.0")
+        self.assertEqual(record["installed_app"]["bundle_short_version"], "0.1.0")
+        self.assertTrue(record["snapshot"].endswith(".dmg"))
+        self.assertTrue(Path(record["snapshot"]).is_file())
+        self.assertNotEqual(Path(record["snapshot"]), trial.staged)
+        self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.0")
+        leftovers = list(trial.install_app.parent.glob(".Alloto.app.candidate-*"))
+        self.assertEqual(leftovers, [])
+
+    def test_a_candidate_that_does_not_match_fails_closed_without_installing(self):
+        trial = candidate_trial(self)
+        trial.ensure_dirs()
+        trial.corrupt_stage = True
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            with self.assertRaises(MODULE.DriverError):
+                trial.install_staged("apply-new", "0.1.0")
+        self.assertFalse(trial.install_app.exists())
+        self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
+
+    def test_a_symlinked_bundle_or_internal_symlink_escape_is_refused(self):
+        trial = candidate_trial(self)
+        trial.ensure_dirs()
+        outside = make_workspace(self)
+        mount = trial.root / "mnt" / "escape"
+        mount.mkdir(mode=0o700)
+        (mount / "Alloto.app").symlink_to(outside)
+        with self.assertRaises(MODULE.DriverError):
+            trial._verified_mounted_app(mount, "symlink bundle")
+
+        mount2 = trial.root / "mnt" / "internal"
+        mount2.mkdir(mode=0o700)
+        write_bundle(mount2 / "Alloto.app", "0.1.0")
+        (mount2 / "Alloto.app" / "escape").symlink_to(outside)
+        with self.assertRaises(MODULE.DriverError):
+            trial._verified_mounted_app(mount2, "internal symlink")
+
+    def test_restore_stages_a_verified_candidate_and_keeps_the_old_backup(self):
+        trial = candidate_trial(self)
+        trial.ensure_dirs()
+        trial.retained_app.parent.mkdir(parents=True, exist_ok=True)
+        write_bundle(trial.retained_app, "0.1.0")
+        trial.install_app.parent.mkdir(parents=True, exist_ok=True)
+        write_bundle(trial.install_app, "0.1.1")
+        old = {"version": "0.1.0", "executable_sha256": sha_for("0.1.0")}
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            record = trial.restore_old(old, "0.1.1")
+        self.assertEqual(record["restored"]["version"], "0.1.0")
+        self.assertEqual(record["staged_candidate"]["bundle_short_version"], "0.1.0")
+        self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.0")
+        self.assertEqual((trial.retained_app / "version.txt").read_text().strip(), "0.1.0")
+        self.assertTrue((trial.root / "failed" / "Alloto-failed-0.1.1.app").is_dir())
+        self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
+
+    def test_restore_keeps_the_backup_and_failed_bundle_when_candidate_staging_fails(self):
+        trial = candidate_trial(self)
+        trial.ensure_dirs()
+        trial.retained_app.parent.mkdir(parents=True, exist_ok=True)
+        write_bundle(trial.retained_app, "0.1.0")
+        trial.install_app.parent.mkdir(parents=True, exist_ok=True)
+        write_bundle(trial.install_app, "0.1.1")
+        trial.corrupt_stage = True
+        old = {"version": "0.1.0", "executable_sha256": sha_for("0.1.0")}
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            with self.assertRaises(MODULE.DriverError):
+                trial.restore_old(old, "0.1.1")
+        self.assertEqual((trial.retained_app / "version.txt").read_text().strip(), "0.1.0")
+        self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.1")
+        self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
+
+
 class PhaseTests(unittest.TestCase):
     def test_bootstrap_reports_ready_with_version_path_and_pid_proof(self):
         trial = fake_trial(self, phase="bootstrap", version="0.1.0")
@@ -397,6 +628,15 @@ class PhaseTests(unittest.TestCase):
         trial.run()
         with self.assertRaises(MODULE.DriverError):
             trial.bootstrap()
+
+    def test_bootstrap_checkpoints_only_after_the_final_isolation_check(self):
+        trial = fake_trial(self, phase="bootstrap", version="0.1.0")
+        with mock.patch.object(trial, "check_isolation",
+                               side_effect=MODULE.DriverError("isolation failed")):
+            with self.assertRaises(MODULE.DriverError):
+                trial.run()
+        self.assertFalse(trial.state_file.exists())
+        self.assertIsNotNone(trial.pending_state)
 
     def test_apply_stops_retains_replaces_and_reports_ready(self):
         trial = fake_trial(self, phase="apply", version="0.1.1")
