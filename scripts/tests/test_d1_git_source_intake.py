@@ -12,7 +12,6 @@ synthetic paths only.
 from __future__ import annotations
 
 import copy
-import dataclasses
 import hashlib
 import io
 import json
@@ -1303,6 +1302,13 @@ class SealedStoreTests(unittest.TestCase):
             revision=self.fixture["commit"],
         )
 
+    def require_store(self, proof, scratch):
+        with (
+            mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]),
+            mock.patch.object(intake, "GIT_SOURCE_REV", self.fixture["commit"]),
+        ):
+            return intake.require_verified_git_store(proof, scratch=scratch)
+
     def test_default_verify_does_not_capture_or_hash_and_returns_plain_report(self):
         scratch = self.new_scratch()
         with mock.patch.object(
@@ -1320,40 +1326,22 @@ class SealedStoreTests(unittest.TestCase):
     def test_capture_is_opt_in_and_returns_only_the_immutable_proof(self):
         scratch = self.new_scratch()
         proof, report = self.verify(scratch)
-        self.assertIs(type(proof), intake._VerifiedGitStoreProof)
-        self.assertIs(type(proof.snapshot), intake._VerifiedStoreSnapshot)
-        sealed = intake._require_live_store(proof, scratch=scratch)
-        snapshot = sealed.snapshot
-        self.assertEqual(snapshot.origin, self.fixture["url"])
-        self.assertEqual(snapshot.revision, self.fixture["commit"])
-        self.assertEqual(sealed.tree, report["git"]["tree"])
-        self.assertEqual(
-            snapshot.store_bytes, sum(entry.size for entry in snapshot.entries)
-        )
-        self.assertGreater(snapshot.store_bytes, 0)
-        self.assertLessEqual(snapshot.store_bytes, intake.MAX_FETCHED_BYTES)
-        self.assertLessEqual(len(snapshot.entries), intake.MAX_REPOSITORY_FILES)
-        self.assertEqual(
-            snapshot.entries,
-            tuple(sorted(snapshot.entries, key=lambda entry: entry.path)),
-        )
-        self.assertRegex(snapshot.store_sha256, r"^[0-9a-f]{64}$")
         self.assertNotIn("store_sha256", report["git"])
         self.assertNotIn("proof", report)
-        with (
-            mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]),
-            mock.patch.object(intake, "GIT_SOURCE_REV", self.fixture["commit"]),
-        ):
-            summary = intake.require_verified_git_store(proof, scratch=scratch)
+        report["git"]["tree"] = None
+        summary = self.require_store(proof, scratch)
         self.assertEqual(summary["origin"], self.fixture["url"])
-        self.assertEqual(summary["revision"], self.fixture["commit"])
-        self.assertEqual(summary["tree"], report["git"]["tree"])
-        self.assertEqual(summary["store_sha256"], snapshot.store_sha256)
-        # Neither the mutable report nor a bare record is authority.
+        self.assertEqual(summary["revision"], FIXTURE_COMMIT)
+        self.assertEqual(summary["tree"], FIXTURE_TREE)
+        self.assertEqual(summary["store_bytes"], report["git"]["fetched_bytes"])
+        self.assertLessEqual(summary["store_bytes"], intake.MAX_FETCHED_BYTES)
+        self.assertLessEqual(summary["store_entries"], intake.MAX_REPOSITORY_FILES)
+        self.assertRegex(summary["store_sha256"], r"^[0-9a-f]{64}$")
+        # Neither the mutable report nor the underlying store snapshot is authority.
         with self.assertRaisesRegex(intake.PreflightError, "same-job"):
-            intake.require_verified_git_store(report["git"], scratch=scratch)
+            self.require_store(report["git"], scratch)
         with self.assertRaisesRegex(intake.PreflightError, "same-job"):
-            intake.require_verified_git_store(snapshot, scratch=scratch)
+            self.require_store(self.capture(scratch), scratch)
 
     def test_copied_or_reconstructed_proof_is_rejected(self):
         scratch = self.new_scratch()
@@ -1362,50 +1350,101 @@ class SealedStoreTests(unittest.TestCase):
             copy.copy(proof)
         with self.assertRaisesRegex(intake.PreflightError, "cannot be copied"):
             copy.deepcopy(proof)
-        # ``replace`` drops the private seal, so it is not verifier-issued.
-        replaced = dataclasses.replace(proof)
+        forged = type(proof)()
         with self.assertRaisesRegex(intake.PreflightError, "same-job"):
-            intake.require_verified_git_store(replaced, scratch=scratch)
-        forged = intake._VerifiedGitStoreProof(
-            tree=proof.tree, snapshot=proof.snapshot
-        )
-        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
-            intake.require_verified_git_store(forged, scratch=scratch)
+            self.require_store(forged, scratch)
+
+    def test_expired_proof_is_rejected_before_hashing(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with (
+            mock.patch.object(intake.time, "monotonic", return_value=float("inf")),
+            mock.patch.object(intake, "_hash_store", side_effect=AssertionError("hashed after expiry")),
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "expired"):
+                self.require_store(proof, scratch)
 
     def test_verified_store_rejects_origin_and_revision_mismatch(self):
         scratch = self.new_scratch()
         proof, _report = self.verify(scratch)
-        with self.assertRaisesRegex(intake.PreflightError, "reviewed Git origin"):
-            intake.require_verified_git_store(proof, scratch=scratch)
-        with mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]):
-            with self.assertRaisesRegex(intake.PreflightError, "reviewed Git revision"):
+        with mock.patch.object(
+            intake, "_hash_store", side_effect=AssertionError("hashed before pin check")
+        ):
+            with self.assertRaisesRegex(intake.PreflightError, "reviewed Git origin"):
                 intake.require_verified_git_store(proof, scratch=scratch)
+            with mock.patch.object(intake, "GIT_SOURCE_URL", self.fixture["url"]):
+                with self.assertRaisesRegex(intake.PreflightError, "reviewed Git revision"):
+                    intake.require_verified_git_store(proof, scratch=scratch)
+
+    def test_recheck_rejects_changed_roots_or_inventory_before_hashing(self):
+        for relative, expected_error in (
+            (".", "scratch directory changed identity"),
+            ("repo.git", "repository changed identity"),
+            ("repo.git/objects/pack", "inventory changed"),
+            ("repo.git/shallow", "inventory changed"),
+            ("repo.git/HEAD", "inventory changed"),
+        ):
+            with self.subTest(relative=relative):
+                scratch = self.new_scratch()
+                proof, _report = self.verify(scratch)
+                path = scratch / relative
+                if path.name == "HEAD":
+                    with path.open("ab") as handle:
+                        handle.write(b"\n")
+                else:
+                    # Keep the old inode live so this cannot depend on reuse.
+                    old = self.base / f"displaced-{scratch.name}"
+                    path.rename(old)
+                    if old.is_dir():
+                        shutil.copytree(old, path)
+                    else:
+                        shutil.copyfile(old, path)
+                with mock.patch.object(
+                    intake, "_hash_store", side_effect=AssertionError("hashed changed store")
+                ):
+                    with self.assertRaisesRegex(intake.PreflightError, expected_error):
+                        self.require_store(proof, scratch)
+
+    def test_proof_exposes_no_writable_tree_claim(self):
+        scratch = self.new_scratch()
+        proof, _report = self.verify(scratch)
+        with self.assertRaises(AttributeError):
+            object.__setattr__(proof, "tree", None)
 
     def test_unrelated_store_with_same_commit_is_rejected(self):
         first = self.new_scratch()
         second = self.new_scratch()
         first_proof, first_report = self.verify(first)
-        second_proof, second_report = self.verify(second)
+        _, second_report = self.verify(second, capture=False)
         self.assertEqual(first_report["git"]["commit"], second_report["git"]["commit"])
         with self.assertRaisesRegex(
             intake.PreflightError, "original sealed scratch"
         ):
-            intake._require_live_store(first_proof, scratch=second)
+            self.require_store(first_proof, second)
+
+    def test_new_capture_supersedes_previous_handle(self):
+        first = self.new_scratch()
+        first_proof, _report = self.verify(first)
+        second = self.new_scratch()
+        second_proof, _report = self.verify(second)
+        with self.assertRaisesRegex(intake.PreflightError, "same-job"):
+            self.require_store(first_proof, first)
+        self.assertEqual(self.require_store(second_proof, second)["tree"], FIXTURE_TREE)
 
     def test_sealed_store_snapshot_mutation_is_rejected(self):
         scratch = self.new_scratch()
         proof, _report = self.verify(scratch)
-        intake._require_live_store(proof, scratch=scratch)
+        self.require_store(proof, scratch)
         (scratch / intake.REPOSITORY_NAME / "shallow").write_bytes(b"0" * 40 + b"\n")
         with self.assertRaisesRegex(intake.PreflightError, "bytes changed"):
-            intake._require_live_store(proof, scratch=scratch)
+            self.require_store(proof, scratch)
 
     def test_sealed_store_is_rejected_after_scratch_removal(self):
         scratch = self.new_scratch()
         proof, _report = self.verify(scratch)
         shutil.rmtree(scratch)
         with self.assertRaisesRegex(intake.PreflightError, "no longer available"):
-            intake._require_live_store(proof, scratch=scratch)
+            self.require_store(proof, scratch)
 
     def test_capture_checks_aggregate_budget_before_any_read(self):
         scratch = self.new_scratch()

@@ -44,11 +44,13 @@ For the exact reviewed public origin and commit the script:
   anchored to checked owned directory descriptors.  Verification inventories
   identities and sizes first, enforces one aggregate budget before and during
   reads, and binds the same store identity and bytes across tree and manifest
-  verification.  ``require_verified_git_store`` accepts only the immutable
-  verifier-issued proof, re-checks it against the still-live trusted scratch
-  and rejects any other origin, revision, path, identity or byte mutation; the
-  default #60 path does no extra capture or hashing, and no path or source is
-  accepted from a caller and a mutable result or report is never authority;
+  verification.  ``require_verified_git_store`` accepts only the current
+  verifier-issued handle for up to 60 seconds. It checks the reviewed pin and
+  sealed filesystem identities and sizes before rehashing. This assumes a
+  trusted process and private scratch with no concurrent writer; it is not a
+  sandbox for other code in the process or for same-user filesystem writes.
+  The default #60 path does no extra capture or hashing; caller-supplied
+  claims, paths and reports are never authority;
 * removes the private scratch repository afterwards; nothing is retained for a
   build or cache.
 
@@ -61,7 +63,6 @@ project code, executes a shell, invokes Cargo or uses user configuration.
 
 from __future__ import annotations
 
-import dataclasses
 import hashlib
 import json
 import os
@@ -76,8 +77,10 @@ import tempfile
 import time
 import types
 import urllib.parse
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 
@@ -147,6 +150,7 @@ MAX_MANIFEST_COUNT = 512
 MAX_GIT_OUTPUT = 16 * 1024 * 1024
 MAX_REPORT_BYTES = 256 * 1024
 MAX_FAILURE_MESSAGE = 1024
+STORE_PROOF_TTL = 60
 
 _NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _SEMVER_ID = r"[0-9A-Za-z-]+"
@@ -199,16 +203,7 @@ class ManifestRejected(PreflightError):
     """A candidate manifest is not the reviewed bounded subset."""
 
 
-# One private sentinel for the immutable store proof.  The value is never
-# serialised into the JSON report and is only reachable through this module, so
-# a caller-built mapping, dataclass, copy or pickled record cannot reuse the
-# seal.  The proof is the only accepted authority; the mutable #60 result and
-# JSON report are never consulted for store identity.
-_PROOF_SEAL = object()
-
-
-@dataclasses.dataclass(frozen=True)
-class _StoreEntry:
+class _StoreEntry(NamedTuple):
     """One admissible regular store file and its verified bytes digest."""
 
     path: str
@@ -216,8 +211,7 @@ class _StoreEntry:
     sha256: str
 
 
-@dataclasses.dataclass(frozen=True)
-class _StoreInventoryEntry:
+class _StoreInventoryEntry(NamedTuple):
     """Pre-hash identity and size recorded for one admissible store file."""
 
     path: str
@@ -226,8 +220,7 @@ class _StoreInventoryEntry:
     ino: int
 
 
-@dataclasses.dataclass(frozen=True)
-class _VerifiedStoreSnapshot:
+class _VerifiedStoreSnapshot(NamedTuple):
     """Immutable same-job snapshot of the exact verified scratch store."""
 
     origin: str
@@ -235,28 +228,17 @@ class _VerifiedStoreSnapshot:
     scratch_path: str
     scratch_identity: tuple
     repository_identity: tuple
-    entries: tuple
+    files: tuple[_StoreInventoryEntry, ...]
+    directories: tuple[tuple[str, tuple[int, int]], ...]
+    entries: tuple[_StoreEntry, ...]
     store_bytes: int
     store_sha256: str
 
 
-@dataclasses.dataclass(frozen=True)
 class _VerifiedGitStoreProof:
-    """Immutable verifier-issued proof of one verified store and its tree.
+    """Opaque identity handle; constructing one does not issue a proof."""
 
-    This is the exact object returned by ``verify_fixed_git_source`` when the
-    internal capture is requested and it is the only object
-    ``require_verified_git_store`` accepts.  It is frozen, carries an
-    ``init=False`` private seal that ``dataclasses.replace`` cannot restore,
-    and refuses copying, pickling and reconstruction, so a mutable result
-    mapping, copied record or plain token is never authority.
-    """
-
-    tree: str
-    snapshot: _VerifiedStoreSnapshot
-    _seal: object = dataclasses.field(
-        init=False, repr=False, compare=False, default=None
-    )
+    __slots__ = ("__weakref__",)
 
     def __copy__(self):
         raise PreflightError("the Git store proof cannot be copied")
@@ -268,20 +250,11 @@ class _VerifiedGitStoreProof:
         raise PreflightError("the Git store proof cannot be serialized")
 
 
-def _seal_git_store(
-    snapshot: _VerifiedStoreSnapshot, *, tree: str
-) -> _VerifiedGitStoreProof:
-    require(
-        type(snapshot) is _VerifiedStoreSnapshot,
-        "Git store snapshot is not a verified snapshot",
-    )
-    require(
-        isinstance(tree, str) and _HEX40.fullmatch(tree) is not None,
-        "sealed store tree is not a full object ID",
-    )
-    proof = _VerifiedGitStoreProof(tree=tree, snapshot=snapshot)
-    object.__setattr__(proof, "_seal", _PROOF_SEAL)
-    return proof
+# One bounded slot, written only after the verifier finishes. Claims do not
+# live on the handle, and retaining a report does not keep a handle alive.
+_issued_store: (
+    tuple[weakref.ReferenceType, float, str, _VerifiedStoreSnapshot] | None
+) = None
 
 
 def require(condition: bool, message: str) -> None:
@@ -1031,6 +1004,8 @@ def _scan_store(repo_fd: int) -> tuple[dict, dict]:
                     len(files) < MAX_REPOSITORY_FILES,
                     "scratch repository has too many files",
                 )
+                require(info.st_nlink == 1, "store entry is a hard link")
+                require(info.st_uid == os.geteuid(), "store entry has a foreign owner")
                 files[rel] = _StoreInventoryEntry(
                     path=rel,
                     size=info.st_size,
@@ -1252,7 +1227,12 @@ def _hash_store(
 
 
 def _capture_verified_store(
-    scratch: Path, repo: Path, *, origin: str, revision: str
+    scratch: Path,
+    repo: Path,
+    *,
+    origin: str,
+    revision: str,
+    expected: _VerifiedStoreSnapshot | None = None,
 ) -> _VerifiedStoreSnapshot:
     """Snapshot the admissible store entries at one verified boundary.
 
@@ -1260,15 +1240,16 @@ def _capture_verified_store(
     descriptors and every nested directory is reopened relative to its parent.
     The identity and size of every file are recorded before hashing, the
     aggregate inventory is bounded before any byte is read, and one running
-    budget bounds every read so the configured cap is never exceeded.  The
-    returned dataclass is frozen and holds only path/size/SHA-256 records.
+    budget bounds every read so the configured cap is never exceeded. When
+    rechecking, the roots and inventory must also match the original seal
+    before any hashing begins.
     """
     require(
-        isinstance(origin, str) and origin != "",
+        type(origin) is str and origin != "",
         "sealed store origin is missing",
     )
     require(
-        isinstance(revision, str) and _HEX40.fullmatch(revision) is not None,
+        type(revision) is str and _HEX40.fullmatch(revision) is not None,
         "sealed store revision is not a full 40-character lowercase commit SHA",
     )
     require(isinstance(scratch, Path), "the verified scratch path is missing")
@@ -1276,13 +1257,31 @@ def _capture_verified_store(
         repo == scratch / REPOSITORY_NAME,
         "the store repository path is not the fixed scratch repository",
     )
-    scratch_path = str(scratch.absolute())
+    scratch = Path(scratch).absolute()
+    scratch_path = str(scratch)
     scratch_fd, scratch_identity = _open_checked_dir(scratch, private=True)
     try:
+        require(
+            expected is None or scratch_identity == expected.scratch_identity,
+            "the private scratch directory changed identity",
+        )
         repo_fd = _open_child_dir(scratch_fd, REPOSITORY_NAME, expected=None)
         try:
             repository_identity = _stat_identity(os.fstat(repo_fd))
+            require(
+                expected is None
+                or repository_identity == expected.repository_identity,
+                "the scratch repository changed identity",
+            )
             files, directories = _scan_store(repo_fd)
+            file_inventory = tuple(files[path] for path in sorted(files))
+            directory_inventory = tuple(sorted(directories.items()))
+            require(
+                expected is None
+                or (file_inventory, directory_inventory)
+                == (expected.files, expected.directories),
+                "the sealed store inventory changed",
+            )
             require(
                 0 < len(files) <= MAX_REPOSITORY_FILES,
                 "the verified store inventory is missing or unbounded",
@@ -1321,105 +1320,46 @@ def _capture_verified_store(
         scratch_path=scratch_path,
         scratch_identity=scratch_identity,
         repository_identity=repository_identity,
+        files=file_inventory,
+        directories=directory_inventory,
         entries=tuple(entries),
         store_bytes=store_bytes,
         store_sha256=sha256_bytes(body),
     )
 
 
-def _require_sealed_store(proof: object) -> _VerifiedGitStoreProof:
+def require_verified_git_store(proof: object, *, scratch: Path) -> dict:
+    """Recheck the current unexpired verifier handle in trusted private scratch."""
+    issued = _issued_store
+    if (
+        issued is None
+        or type(proof) is not _VerifiedGitStoreProof
+        or issued[0]() is not proof
+    ):
+        raise PreflightError("the Git store is not a same-job verifier proof")
+    _, deadline, tree, snapshot = issued
+    require(time.monotonic() < deadline, "the same-job verifier proof expired")
     require(
-        type(proof) is _VerifiedGitStoreProof and proof._seal is _PROOF_SEAL,
-        "the Git store is not a same-job verifier proof",
-    )
-    snapshot = proof.snapshot
-    require(
-        type(snapshot) is _VerifiedStoreSnapshot,
-        "the verifier proof snapshot is malformed",
-    )
-    require(
-        isinstance(proof.tree, str) and _HEX40.fullmatch(proof.tree) is not None,
-        "the verifier proof tree is not a full object ID",
-    )
-    require(
-        isinstance(snapshot.origin, str) and snapshot.origin != "",
-        "the verifier proof origin is malformed",
+        snapshot.origin == GIT_SOURCE_URL,
+        "the sealed store is not the reviewed Git origin",
     )
     require(
-        isinstance(snapshot.revision, str)
-        and _HEX40.fullmatch(snapshot.revision) is not None,
-        "the verifier proof revision is malformed",
+        snapshot.revision == GIT_SOURCE_REV,
+        "the sealed store is not the reviewed Git revision",
     )
-    require(
-        isinstance(snapshot.scratch_path, str) and snapshot.scratch_path != "",
-        "the verifier proof scratch path is malformed",
-    )
-    require(
-        isinstance(snapshot.scratch_identity, tuple)
-        and len(snapshot.scratch_identity) == 5,
-        "the verifier proof scratch identity is malformed",
-    )
-    require(
-        isinstance(snapshot.repository_identity, tuple)
-        and len(snapshot.repository_identity) == 5,
-        "the verifier proof repository identity is malformed",
-    )
-    require(
-        isinstance(snapshot.entries, tuple)
-        and 0 < len(snapshot.entries) <= MAX_REPOSITORY_FILES,
-        "the verifier proof inventory is missing or unbounded",
-    )
-    total = 0
-    for entry in snapshot.entries:
-        require(
-            type(entry) is _StoreEntry,
-            "the verifier proof inventory is malformed",
-        )
-        require(
-            _PACK_FILE.fullmatch(entry.path) is not None
-            or entry.path in _ALLOWED_REPOSITORY_FILES
-            or _LOOSE_OBJECT.fullmatch(entry.path) is not None,
-            "the verifier proof inventory has an inadmissible path",
-        )
-        require(
-            isinstance(entry.size, int) and 0 <= entry.size <= MAX_FETCHED_BYTES,
-            "the verifier proof entry size is malformed",
-        )
-        require(
-            isinstance(entry.sha256, str)
-            and re.fullmatch(r"[0-9a-f]{64}", entry.sha256) is not None,
-            "the verifier proof entry digest is malformed",
-        )
-        total += entry.size
-    require(
-        total == snapshot.store_bytes and 0 < total <= MAX_FETCHED_BYTES,
-        "the verifier proof byte total is malformed",
-    )
-    require(
-        isinstance(snapshot.store_sha256, str)
-        and re.fullmatch(r"[0-9a-f]{64}", snapshot.store_sha256) is not None,
-        "the verifier proof digest is malformed",
-    )
-    return proof
-
-
-def _require_live_store(
-    proof: object, *, scratch: Path
-) -> _VerifiedGitStoreProof:
-    """Require the original scratch store is still alive and byte-identical."""
-    sealed = _require_sealed_store(proof)
-    snapshot = sealed.snapshot
     require(isinstance(scratch, Path), "the verified scratch path is missing")
     require(
-        str(scratch.absolute()) == snapshot.scratch_path,
+        str(Path(scratch).absolute()) == snapshot.scratch_path,
         "the path is not the original sealed scratch",
     )
+    original = Path(snapshot.scratch_path)
     try:
         live = _capture_verified_store(
-            scratch,
-            scratch / REPOSITORY_NAME,
+            original,
+            original / REPOSITORY_NAME,
             origin=snapshot.origin,
             revision=snapshot.revision,
+            expected=snapshot,
         )
     except OSError as exc:
         raise PreflightError(
@@ -1429,33 +1369,14 @@ def _require_live_store(
         live == snapshot,
         "the sealed scratch store bytes changed after verification",
     )
-    return sealed
-
-
-def require_verified_git_store(
-    proof: object, *, scratch: Path
-) -> dict:
-    """Accept only the exact verifier-issued proof while its scratch lives.
-
-    The proof is an immutable, verifier-issued object; a mutable result
-    mapping, copied record or plain token is never authority.  The returned
-    mapping is derived only from the sealed snapshot.  Any origin, revision,
-    scratch path, identity or byte mutation fails closed.
-    """
-    sealed = _require_live_store(proof, scratch=scratch)
-    snapshot = sealed.snapshot
     require(
-        snapshot.origin == GIT_SOURCE_URL,
-        "the sealed store is not the reviewed Git origin",
-    )
-    require(
-        snapshot.revision == GIT_SOURCE_REV,
-        "the sealed store is not the reviewed Git revision",
+        _issued_store is issued and time.monotonic() < deadline,
+        "the same-job verifier proof expired or was superseded",
     )
     return {
         "origin": snapshot.origin,
         "revision": snapshot.revision,
-        "tree": sealed.tree,
+        "tree": tree,
         "store_bytes": snapshot.store_bytes,
         "store_sha256": snapshot.store_sha256,
         "store_entries": len(snapshot.entries),
@@ -2087,8 +2008,9 @@ def verify_fixed_git_source(
     is returned, so the reviewed #60 return, report and scratch removal are not
     altered.  When capture is requested, the store's identity and bytes are
     bound before and after tree/manifest verification and the returned value is
-    the immutable verifier proof.
+    an opaque handle for the sole current proof, valid for at most 60 seconds.
     """
+    global _issued_store
     require(scratch.is_dir(), "scratch root is missing")
     verify_private_dir(scratch)
     env = git_environment(scratch, allowed_protocol=allowed_protocol)
@@ -2163,13 +2085,20 @@ def verify_fixed_git_source(
     if not _capture_store:
         return report["git"]
     store_after = _capture_verified_store(
-        scratch, repo, origin=url, revision=rev
+        scratch, repo, origin=url, revision=rev, expected=store_before
     )
     require(
         store_before == store_after,
         "the verified store changed during tree and manifest verification",
     )
-    return _seal_git_store(store_after, tree=identity["tree"])
+    proof = _VerifiedGitStoreProof()
+    _issued_store = (
+        weakref.ref(proof),
+        time.monotonic() + STORE_PROOF_TTL,
+        identity["tree"],
+        store_after,
+    )
+    return proof
 
 
 def validate_launch(
