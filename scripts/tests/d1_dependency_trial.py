@@ -208,6 +208,10 @@ APPROVED_DOWNLOAD_URLS = (
     toolchain.RUST_CHANNEL_URL, toolchain.RUST_ARCHIVE_URL, CRATE_URL,
 )
 MAX_CRATE_BYTES = 4 * 1024 * 1024
+# The #75 retained-registry sink publishes each verified archive under the same
+# 64 MiB per-file and 2 GiB total bounds it enforced in memory.
+MAX_RETAINED_ARCHIVE_BYTES = 64 * 1024 * 1024
+MAX_RETAINED_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
 VENDOR_COMMENT = (
     "This file only protects against accidental modifications. It is not a "
     "security mechanism and does not protect against malicious changes."
@@ -1073,12 +1077,30 @@ def extract_crate_vendor(
     crate: Path,
     destination: Path,
     *,
-    expected_source_sha256: str = REGISTRY_SOURCE_SHA256,
+    expected_source_sha256: str | None = REGISTRY_SOURCE_SHA256,
     expected_package_checksum: str = REGISTRY_CHECKSUM,
+    package_name: str = REGISTRY_NAME,
+    package_version: str = REGISTRY_VERSION,
 ) -> dict:
     require(not destination.exists(), "crate vendor destination already exists")
+    require(
+        isinstance(package_name, str)
+        and package_name
+        and "/" not in package_name
+        and "\\" not in package_name
+        and package_name not in (".", ".."),
+        "crate vendor package name is unsafe",
+    )
+    require(
+        isinstance(package_version, str)
+        and package_version
+        and "/" not in package_version
+        and "\\" not in package_version
+        and package_version not in (".", ".."),
+        "crate vendor package version is unsafe",
+    )
     destination.mkdir(mode=0o755)
-    top = f"{REGISTRY_NAME}-{REGISTRY_VERSION}"
+    top = f"{package_name}-{package_version}"
     files: dict[str, str] = {}
     try:
         with tarfile.open(crate, mode="r:gz") as bundle:
@@ -1139,19 +1161,21 @@ def extract_crate_vendor(
             f"could not extract the verified crate archive: "
             f"{type(exc).__name__}"
         ) from exc
-    require(
-        "src/lib.rs" in files,
-        "crate archive is missing its library source",
-    )
-    require(
-        files["src/lib.rs"] == expected_source_sha256,
-        "crate archive library source is not the reviewed source",
-    )
+    require(bool(files), "crate archive contains no files")
+    if expected_source_sha256 is not None:
+        require(
+            "src/lib.rs" in files,
+            "crate archive is missing its library source",
+        )
+        require(
+            files["src/lib.rs"] == expected_source_sha256,
+            "crate archive library source is not the reviewed source",
+        )
     write_vendor_checksum(destination, package=expected_package_checksum)
     return {
         "top": top,
         "file_count": len(files),
-        "source_sha256": files["src/lib.rs"],
+        "source_sha256": files.get("src/lib.rs"),
         "package": expected_package_checksum,
         "files": files,
     }
@@ -1180,6 +1204,291 @@ def vendor_git_package(git_repo: Path, destination: Path) -> dict:
             "Cargo.toml": FIXTURE_FILES["git-dep/Cargo.toml"],
             "src/lib.rs": FIXTURE_FILES["git-dep/src/lib.rs"],
         },
+    }
+
+
+def reviewed_registry_pins() -> dict[tuple[str, str], dict]:
+    """Return the exact #42 registry identities and archive checksums."""
+    ledger = inventory.derive_reviewed_ledger()
+    require(
+        ledger["lock_sha256"] == REVIEWED_LOCK_SHA256,
+        "#42 baseline lock hash changed",
+    )
+    require(
+        ledger["ledger_sha256"] == REVIEWED_LEDGER_SHA256,
+        "#42 baseline ledger hash changed",
+    )
+    pins: dict[tuple[str, str], dict] = {}
+    for entry in ledger["packages"]:
+        if entry.get("kind") != "registry":
+            continue
+        name = entry.get("name")
+        version = entry.get("version")
+        checksum = entry.get("checksum")
+        require(
+            entry.get("source") == inventory.REGISTRY_ORIGIN,
+            "reviewed registry package has a different origin",
+        )
+        require(
+            isinstance(name, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is not None,
+            "reviewed registry package name is unsafe",
+        )
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", version) is not None,
+            "reviewed registry package version is unsafe",
+        )
+        require(
+            isinstance(checksum, str)
+            and re.fullmatch(r"[0-9a-f]{64}", checksum) is not None,
+            "reviewed registry package has no pinned SHA-256",
+        )
+        key = (name, version)
+        require(key not in pins, "reviewed registry identity is repeated")
+        pins[key] = {
+            "name": name,
+            "version": version,
+            "checksum": checksum,
+        }
+    require(
+        len(pins) == inventory.REVIEWED_COUNTS["registry"],
+        "reviewed registry pin count is not the #42 registry count",
+    )
+    return pins
+
+
+def verify_retained_binding(retained_root: Path, binding: dict) -> dict:
+    """Re-check the exact private directory the #75 sink bound before intake."""
+    require(isinstance(binding, dict), "retained registry binding is missing")
+    require(
+        set(binding) == {"dev", "ino", "uid", "mode"},
+        "retained registry binding fields changed",
+    )
+    try:
+        info = os.lstat(retained_root)
+    except OSError as exc:
+        raise PreflightError("retained registry root is missing or unsafe") from exc
+    require(
+        stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode),
+        "retained registry root is not a directory",
+    )
+    require(
+        info.st_uid == os.geteuid(),
+        "retained registry root has an unexpected owner",
+    )
+    require(
+        info.st_mode & 0o077 == 0,
+        "retained registry root is not private",
+    )
+    for key in ("dev", "ino", "uid"):
+        require(
+            isinstance(binding[key], int) and binding[key] == getattr(info, f"st_{key}"),
+            f"retained registry binding changed: {key}",
+        )
+    require(
+        isinstance(binding["mode"], int)
+        and stat.S_IMODE(info.st_mode) == binding["mode"],
+        "retained registry binding mode changed",
+    )
+    return {
+        "dev": info.st_dev,
+        "ino": info.st_ino,
+        "uid": info.st_uid,
+        "mode": stat.S_IMODE(info.st_mode),
+    }
+
+
+def verify_retained_archive(
+    retained_root: Path,
+    *,
+    name: str,
+    version: str,
+    sha256: str,
+    size: int,
+) -> dict:
+    """Hash one retained #75 archive without following links."""
+    filename = f"{name}-{version}.crate"
+    flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = -1
+    try:
+        descriptor = os.open(retained_root / filename, flags)
+        info = os.fstat(descriptor)
+        require(
+            stat.S_ISREG(info.st_mode),
+            f"retained registry archive is not a regular file: {filename}",
+        )
+        require(
+            info.st_uid == os.geteuid(),
+            f"retained registry archive has an unexpected owner: {filename}",
+        )
+        require(
+            stat.S_IMODE(info.st_mode) == 0o600,
+            f"retained registry archive mode changed: {filename}",
+        )
+        require(
+            info.st_size == size,
+            f"retained registry archive length changed: {filename}",
+        )
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if chunk == b"":
+                break
+            total += len(chunk)
+            require(
+                total <= size,
+                f"retained registry archive exceeded its record length: {filename}",
+            )
+            digest.update(chunk)
+        actual = digest.hexdigest()
+        require(
+            total == size,
+            f"retained registry archive length changed: {filename}",
+        )
+        require(
+            actual == sha256,
+            f"retained registry archive checksum changed: {filename}",
+        )
+    except OSError as exc:
+        raise PreflightError(
+            f"retained registry archive is missing or unsafe: {filename}"
+        ) from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    return {"name": name, "version": version, "sha256": actual, "bytes": total}
+
+
+def vendor_retained_registry_archives(
+    retained_root: Path,
+    *,
+    binding: dict,
+    records: tuple[dict, ...] | list[dict],
+    destination: Path,
+) -> dict:
+    """Vendor the exact #75-retained registry archives into a directory source.
+
+    This consumes only bytes already verified and retained by the #75 sink in
+    the same trusted job.  It re-checks the sink binding, requires the complete
+    reviewed #42 registry plan with no extra, missing, repeated or unverified
+    record, and re-hashes every retained archive before it calls the reviewed
+    ``extract_crate_vendor`` helper.  The fixture-scale source hash pin is not
+    applied here: the #42 archive checksum is the trust anchor, and
+    ``write_vendor_checksum`` records the extracted file hashes for Cargo.
+    """
+    verify_retained_binding(retained_root, binding)
+    pins = reviewed_registry_pins()
+    require(
+        isinstance(records, (list, tuple)) and records,
+        "retained registry records are empty",
+    )
+    retained: dict[tuple[str, str], dict] = {}
+    total = 0
+    for record in records:
+        require(isinstance(record, dict), "retained registry record is not an object")
+        require(
+            set(record) == {"name", "version", "sha256", "bytes"},
+            "retained registry record fields changed",
+        )
+        name = record["name"]
+        version = record["version"]
+        key = (name, version)
+        require(
+            isinstance(name, str)
+            and re.fullmatch(r"[a-z][a-z0-9_-]{0,63}", name) is not None,
+            "retained registry record name is unsafe",
+        )
+        require(
+            isinstance(version, str)
+            and re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+-]*", version) is not None,
+            "retained registry record version is unsafe",
+        )
+        require(
+            key in pins,
+            "retained registry record is not in the reviewed #42 plan",
+        )
+        require(key not in retained, "retained registry record is repeated")
+        size = record["bytes"]
+        require(
+            isinstance(size, int)
+            and not isinstance(size, bool)
+            and 0 < size <= MAX_RETAINED_ARCHIVE_BYTES,
+            "retained registry record exceeds its byte bound",
+        )
+        total += size
+        require(
+            total <= MAX_RETAINED_TOTAL_BYTES,
+            "retained registry records exceed the total byte bound",
+        )
+        require(
+            record["sha256"] == pins[key]["checksum"],
+            "retained registry record checksum changed from the reviewed #42 pin",
+        )
+        retained[key] = record
+    require(
+        set(retained) == set(pins),
+        "retained registry plan is partial or has an unexpected identity",
+    )
+    require(
+        isinstance(destination, Path),
+        "retained registry vendor destination is not a path",
+    )
+    verify_private_dir(destination)
+    expected = sorted(f"{name}-{version}.crate" for name, version in pins)
+    try:
+        actual = sorted(os.listdir(retained_root))
+    except OSError as exc:
+        raise PreflightError("retained registry directory cannot be listed") from exc
+    require(
+        actual == expected,
+        "retained registry directory is partial or has unexpected entries",
+    )
+    for key in sorted(pins):
+        record = retained[key]
+        verify_retained_archive(
+            retained_root,
+            name=record["name"],
+            version=record["version"],
+            sha256=record["sha256"],
+            size=record["bytes"],
+        )
+    verify_retained_binding(retained_root, binding)
+
+    counts: dict[str, int] = {}
+    for name, _version in pins:
+        counts[name] = counts.get(name, 0) + 1
+    entries: dict[str, dict] = {}
+    files = 0
+    for name, version in sorted(pins):
+        entry_name = name if counts[name] == 1 else f"{name}-{version}"
+        entry = destination / entry_name
+        require(
+            not os.path.lexists(entry),
+            f"retained registry vendor entry already exists: {entry_name}",
+        )
+        info = extract_crate_vendor(
+            retained_root / f"{name}-{version}.crate",
+            entry,
+            expected_source_sha256=None,
+            expected_package_checksum=pins[(name, version)]["checksum"],
+            package_name=name,
+            package_version=version,
+        )
+        files += info["file_count"]
+        entries[entry_name] = {
+            "name": name,
+            "version": version,
+            "package": info["package"],
+            "file_count": info["file_count"],
+        }
+    verify_retained_binding(retained_root, binding)
+    return {
+        "packages": len(pins),
+        "files": files,
+        "bytes": total,
+        "entries": entries,
     }
 
 

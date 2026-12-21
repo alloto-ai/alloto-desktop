@@ -16,6 +16,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -630,6 +631,320 @@ class VendorTests(unittest.TestCase):
                     ),
                     accepted,
                 )
+
+
+class RetainedRegistryVendorTests(unittest.TestCase):
+    name = "alloto-retained"
+    version = "1.2.3"
+    source = b"pub fn retained() -> u8 { 1 }\n"
+
+    def private_root(self, raw: str) -> Path:
+        root = Path(raw)
+        os.chmod(root, 0o700)
+        return root
+
+    def retained_root(self, base: Path) -> Path:
+        root = base / "retained"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        return root
+
+    def vendor_root(self, base: Path) -> Path:
+        root = base / "vendor"
+        root.mkdir(mode=0o700)
+        os.chmod(root, 0o700)
+        return root
+
+    def binding(self, root: Path) -> dict:
+        info = os.lstat(root)
+        return {
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "uid": info.st_uid,
+            "mode": stat.S_IMODE(info.st_mode),
+        }
+
+    def pins(self, *records: dict) -> dict:
+        return {
+            (record["name"], record["version"]): {
+                "name": record["name"],
+                "version": record["version"],
+                "checksum": record["sha256"],
+            }
+            for record in records
+        }
+
+    def write_crate(
+        self,
+        root: Path,
+        *,
+        name: str | None = None,
+        version: str | None = None,
+        source: bytes | None = None,
+    ) -> dict:
+        name = self.name if name is None else name
+        version = self.version if version is None else version
+        source = self.source if source is None else source
+        top = f"{name}-{version}"
+        path = root / f"{top}.crate"
+        with tarfile.open(path, mode="w:gz") as bundle:
+            def add_dir(member: str) -> None:
+                info = tarfile.TarInfo(member)
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                bundle.addfile(info)
+
+            def add_file(member: str, data: bytes) -> None:
+                info = tarfile.TarInfo(member)
+                info.size = len(data)
+                info.mode = 0o644
+                bundle.addfile(info, io.BytesIO(data))
+
+            add_dir(top)
+            add_dir(f"{top}/src")
+            add_file(
+                f"{top}/Cargo.toml",
+                f'[package]\nname = "{name}"\nversion = "{version}"\n'.encode(),
+            )
+            add_file(f"{top}/src/lib.rs", source)
+        os.chmod(path, 0o600)
+        data = path.read_bytes()
+        return {
+            "name": name,
+            "version": version,
+            "sha256": sha256_bytes(data),
+            "bytes": len(data),
+        }
+
+    def test_reviewed_registry_pins_are_the_exact_42_records(self):
+        pins = trial.reviewed_registry_pins()
+        self.assertEqual(len(pins), 638)
+        self.assertEqual(
+            pins[("cfg-if", "1.0.5")]["checksum"],
+            "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600",
+        )
+        # The #57 fixture's cfg-if 1.0.0 is deliberately not a #42 pin.
+        self.assertNotIn(("cfg-if", "1.0.0"), pins)
+
+    def test_retained_archives_are_rehashed_and_extracted_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            with (
+                mock.patch.object(
+                    trial, "reviewed_registry_pins", return_value=self.pins(record)
+                ),
+                mock.patch.object(
+                    trial, "extract_crate_vendor", wraps=trial.extract_crate_vendor
+                ) as extract,
+            ):
+                info = trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+            destination = vendor / self.name
+            extract.assert_called_once()
+            self.assertEqual(info["packages"], 1)
+            self.assertEqual(info["files"], 2)
+            self.assertEqual(info["bytes"], record["bytes"])
+            self.assertEqual(
+                info["entries"],
+                {
+                    self.name: {
+                        "name": self.name,
+                        "version": self.version,
+                        "package": record["sha256"],
+                        "file_count": 2,
+                    }
+                },
+            )
+            checksum = trial.read_vendor_checksum(destination)
+            self.assertEqual(checksum["package"], record["sha256"])
+            self.assertEqual(
+                checksum["files"]["src/lib.rs"], sha256_bytes(self.source)
+            )
+            self.assertEqual(stat.S_IMODE(os.lstat(destination).st_mode), 0o755)
+            self.assertEqual(
+                stat.S_IMODE(os.lstat(vendor).st_mode) & 0o077, 0
+            )
+
+    def test_duplicate_names_get_unique_directory_entries(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            first = self.write_crate(retained, version="1.0.0")
+            second = self.write_crate(retained, version="2.0.0")
+            pins = self.pins(first, second)
+            with mock.patch.object(
+                trial, "reviewed_registry_pins", return_value=pins
+            ):
+                info = trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[first, second],
+                    destination=vendor,
+                )
+            self.assertEqual(
+                sorted(info["entries"]), [f"{self.name}-1.0.0", f"{self.name}-2.0.0"]
+            )
+            self.assertFalse((vendor / self.name).exists())
+            self.assertTrue((vendor / f"{self.name}-1.0.0").is_dir())
+            self.assertTrue((vendor / f"{self.name}-2.0.0").is_dir())
+
+    def test_binding_changes_are_refused_before_any_extraction(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            binding = self.binding(retained)
+            for key, value in (
+                ("dev", binding["dev"] + 1),
+                ("ino", binding["ino"] + 1),
+                ("uid", os.geteuid() + 1),
+                ("mode", 0o755),
+            ):
+                with self.subTest(field=key):
+                    changed = dict(binding)
+                    changed[key] = value
+                    with (
+                        mock.patch.object(
+                            trial, "reviewed_registry_pins", return_value=pins
+                        ),
+                        self.assertRaisesRegex(trial.PreflightError, "binding"),
+                    ):
+                        trial.vendor_retained_registry_archives(
+                            retained,
+                            binding=changed,
+                            records=[record],
+                            destination=vendor,
+                        )
+                    self.assertFalse((vendor / self.name).exists())
+            os.chmod(retained, 0o755)
+            with self.assertRaisesRegex(trial.PreflightError, "not private"):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=binding,
+                    records=[record],
+                    destination=vendor,
+                )
+
+    def test_records_must_cover_the_complete_verified_plan(self):
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            other_pin = {
+                "name": "alloto-other",
+                "version": "9.9.9",
+                "checksum": "a" * 64,
+            }
+            partial = {**pins, ("alloto-other", "9.9.9"): other_pin}
+            cases = (
+                ("none", [], pins, "empty"),
+                ("partial", [record], partial, "partial"),
+                ("extra", [{**record, "name": "alloto-extra"}], pins, "reviewed #42"),
+                (
+                    "checksum",
+                    [{**record, "sha256": "0" * 64}],
+                    pins,
+                    "checksum changed",
+                ),
+                (
+                    "fields",
+                    [{**record, "extra": 1}],
+                    pins,
+                    "fields changed",
+                ),
+                (
+                    "oversized",
+                    [{**record, "bytes": trial.MAX_RETAINED_ARCHIVE_BYTES + 1}],
+                    pins,
+                    "byte bound",
+                ),
+            )
+            for label, records, plan, error in cases:
+                with self.subTest(case=label):
+                    with (
+                        mock.patch.object(
+                            trial, "reviewed_registry_pins", return_value=plan
+                        ),
+                        self.assertRaisesRegex(trial.PreflightError, error),
+                    ):
+                        trial.vendor_retained_registry_archives(
+                            retained,
+                            binding=self.binding(retained),
+                            records=records,
+                            destination=vendor,
+                        )
+                    self.assertFalse((vendor / self.name).exists())
+            with (
+                mock.patch.object(trial, "reviewed_registry_pins", return_value=pins),
+                mock.patch.object(
+                    trial, "MAX_RETAINED_TOTAL_BYTES", record["bytes"] - 1
+                ),
+                self.assertRaisesRegex(trial.PreflightError, "total byte bound"),
+            ):
+                trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+
+    def test_directory_archive_and_destination_changes_fail_closed(self):
+        def run(retained: Path, vendor: Path, record: dict, pins: dict):
+            with mock.patch.object(
+                trial, "reviewed_registry_pins", return_value=pins
+            ):
+                return trial.vendor_retained_registry_archives(
+                    retained,
+                    binding=self.binding(retained),
+                    records=[record],
+                    destination=vendor,
+                )
+
+        with tempfile.TemporaryDirectory() as raw:
+            base = self.private_root(raw)
+            retained = self.retained_root(base)
+            vendor = self.vendor_root(base)
+            record = self.write_crate(retained)
+            pins = self.pins(record)
+            archive = retained / f"{self.name}-{self.version}.crate"
+            original = archive.read_bytes()
+            archive.write_bytes(b"x" * len(original))
+            with self.assertRaisesRegex(trial.PreflightError, "checksum changed"):
+                run(retained, vendor, record, pins)
+            self.assertFalse((vendor / self.name).exists())
+            archive.write_bytes(original)
+            archive.unlink()
+            with self.assertRaisesRegex(trial.PreflightError, "partial"):
+                run(retained, vendor, record, pins)
+            archive.symlink_to(retained / "elsewhere")
+            with self.assertRaisesRegex(trial.PreflightError, "missing or unsafe"):
+                run(retained, vendor, record, pins)
+            archive.unlink()
+            archive.write_bytes(original)
+            os.chmod(archive, 0o600)
+            (retained / "unexpected.crate").write_bytes(b"x")
+            with self.assertRaisesRegex(trial.PreflightError, "unexpected entries"):
+                run(retained, vendor, record, pins)
+            (retained / "unexpected.crate").unlink()
+            (vendor / self.name).mkdir()
+            with self.assertRaisesRegex(trial.PreflightError, "already exists"):
+                run(retained, vendor, record, pins)
+            (vendor / self.name).rmdir()
+            os.chmod(vendor, 0o755)
+            with self.assertRaisesRegex(trial.PreflightError, "not private"):
+                run(retained, vendor, record, pins)
 
 
 class LaunchTests(unittest.TestCase):
