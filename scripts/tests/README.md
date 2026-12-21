@@ -47,37 +47,53 @@ required hosted run. Add Windows later only as a complete matrix.
 
 ## Optional manual CLI setup smoke
 
-`hosted-writes` has one opt-in `workflow_dispatch` boolean,
-`cli_setup_smoke` (default `false`). When a maintainer sets it on a manual run,
-the same macOS 15 job, after the 25 cases and their summary and before the
-final original-home hash, builds the real
+A separate manual-only `cli-setup-smoke` job in `.github/workflows/ci.yml` has
+one opt-in `workflow_dispatch` boolean, `cli_setup_smoke` (default `false`).
+It is not in `ci-gate.needs`, and `hosted-writes` never depends on it. It
+reuses the A original-home snapshot and post-hash definition, but runs on its
+own hosted macOS 15 ARM64 runner. Before any override it hashes the original
+runner HOME, then creates one owned private direct child
+`R=$(mktemp -d "$RUNNER_TEMP/alloto-installed-smoke-XXXXXX")` under the
+canonical absolute `RUNNER_TEMP`, and launches with the installed-smoke layout:
+`HOME=CFFIXED_USER_HOME=$R/home`, `TMPDIR=$R/tmp/`, and
+`XDG_{CONFIG,CACHE,DATA,STATE}_HOME=$R/app-state/{config,cache,data,state}`.
+It rejects directory links, requires the private root and dirs, and unsets
+`CLAUDE_CONFIG_DIR`/`CODEX_HOME` and the Windows/other client overrides so the
+native fixtures live at `$HOME/.claude` and `$HOME/.codex` and the setup state
+is `$HOME/Library/Application Support/Alloto/desktop`. It builds the real
 `alloto-desktop --features test-endpoint` binary and runs the setup CLI against
 the existing #74 `scripts/client-verification/loopback_server.py`:
 
 - `status` with no arguments (the read-only install inventory), unchanged
   synthetic configs, and no setup state root created.
-- `configure --client claude-code|codex --key-stdin`, repeated, with separate
-  targets; parser rejections for an argv key, a missing `--key-stdin`, an
-  unknown client, and a `status` argument stay no-write and redacted.
-- One-target `undo` after an unmanaged edit, a one-target conflict that leaves
-  the other target configured, a clean `undo --all`, and a mixed `undo --all`
-  where the conflict row stays unchanged with exit 1 while the second target
-  is restored.
-- Report JSON schema and exit statuses, owner-only live/state/backup modes,
-  exact synthetic Codex `auth.json` and `config.toml` restoration, and no
-  synthetic key in any captured output.
+- `configure --client claude-code|codex --key-stdin`, repeated, through the
+  real positive parser path, with separate targets.
+- One-target `undo` after an unmanaged edit while the other target stays
+  configured, a clean `undo --all`, and a mixed `undo --all` where the conflict
+  row stays unchanged with exit 1 while the second target is restored.
+- Report JSON schema and exit statuses, private live/state/backup modes, exact
+  synthetic Codex `auth.json` and `config.toml` restoration, and no synthetic
+  key in any captured output.
 
-The smoke uses controlled `PATH` and synthetic `CLAUDE_CONFIG_DIR`/`CODEX_HOME`
-directories, so install discovery never sees a real client command and the
-setup targets never resolve a real user directory. The binary reads only the
-explicit integer `ALLOTO_TEST_ENDPOINT_PORT` from the fixture; the assertions
-require the literal `127.0.0.1` origin and reject `api.alloto.ai`. Pull-request, queue-candidate, scheduled and default manual
-runs skip the smoke, so the 25-case inventory and the required `ci` check
-semantics do not change. No client is launched, no real user configuration or
-key is read, and no new workflow or verification script is added. A compile is
-not a result: only the executed commands and their exit statuses are recorded.
-The smoke fails closed when the reviewed B write gates are not open in the
-built revision.
+The state check requires owner-only directories and files, exact `0600` live
+Codex auth and retained official-auth backups, and a `0700` lock directory. An
+empty lock file may be `0600` or `0644`, but only when it is a regular file, has
+no symlink, has the runner owner, has zero bytes, and has no group/other write
+bit. Credential-bearing files and backups get no such exemption.
+
+The smoke uses controlled `PATH` with synthetic `claude`/`codex` shims, so
+install discovery sees only the synthetic commands. The setup CLI runs with
+`CLAUDE_CONFIG_DIR`/`CODEX_HOME` unset, so it reads and writes the native
+fixtures under the synthetic `$HOME/.claude` and `$HOME/.codex`, never a real
+user directory. The binary reads only the explicit integer
+`ALLOTO_TEST_ENDPOINT_PORT` from the fixture; the assertions require the
+literal `127.0.0.1` origin and reject `api.alloto.ai`.
+Pull-request, queue-candidate, scheduled and default manual runs skip the job,
+so the 25-case inventory and the required `ci` check semantics do not change.
+No client is launched, no real user configuration or key is read, and no new
+workflow or verification script is added. A compile is not a result: only the
+executed commands and their exit statuses are recorded. The smoke fails closed
+when the reviewed B write gates are not open in the built revision.
 
 ## Obsolete and dormant paths (retained, not run)
 
