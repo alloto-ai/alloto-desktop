@@ -935,6 +935,7 @@ fn fill_staged_with_proof(
 /// Stage sensitive bytes. The journaled transaction uses [`stage_empty`] and
 /// [`fill_staged`] separately so the stage identity exists before secrets do.
 #[cfg(test)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub fn stage_bytes(path: &Path, bytes: &[u8], private: bool) -> Result<StagedFile, Issue> {
     let mut staged = stage_empty(path, private)?;
     fill_staged(&mut staged, bytes)?;
@@ -1512,6 +1513,13 @@ fn same_parent_device(left: &PinnedParent, right: &PinnedParent) -> bool {
         (Ok(left), Ok(right)) => device_from_stat(&left) == device_from_stat(&right),
         _ => false,
     }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn same_parent_device(_left: &PinnedParent, _right: &PinnedParent) -> bool {
+    // Replacing one entry with another is unsupported on this platform, and
+    // this check refuses before any rename is attempted.
+    false
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2177,7 +2185,10 @@ pub fn move_verified_between(
 /// A failed postcheck may reflect a changed object or just changed bytes.
 /// Move back only when the source is free and the destination is proven to
 /// name the captured object. Otherwise leave both names alone for recovery.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
+    allow(dead_code)
+)]
 fn postrename_moveback(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
@@ -2231,8 +2242,10 @@ fn postrename_moveback_between(
     }
 }
 
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
+    allow(dead_code)
+)]
 fn opaque_postrename_moveback(
     parent: &PinnedParent,
     from: &std::ffi::OsStr,
@@ -2627,7 +2640,10 @@ pub(crate) fn ensure_private_dirs(path: &Path) -> Result<(), Issue> {
 /// Move a credential file to a retained sibling only when its file and
 /// directory are provably retainable. The retention proof and the move share
 /// the same pinned parent descriptor.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
+    allow(dead_code)
+)]
 pub fn retain_opaque(
     source: &Path,
     backup: &Path,
@@ -2797,7 +2813,10 @@ fn move_opaque_impl(
 /// Terminal undo proof for one official credential: the live path names the
 /// recorded object and the retained backup name is gone. One pinned parent; no
 /// bytes are read.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
+    allow(dead_code)
+)]
 pub fn verify_opaque_restored(
     source: &Path,
     backup: &Path,
@@ -2866,7 +2885,7 @@ pub fn verify_opaque_restored_between(
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (source_chain, backup_chain);
+        let _ = (source_chain, backup_chain, backup_parent_path);
         if backup.parent() != Some(parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
@@ -3313,7 +3332,10 @@ pub fn verify_pinned_opaque_pair_between(
 
 /// Recognize the official-credential state through checked directories:
 /// retained backup with live absent, or the recorded object back at live.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    any(not(any(target_os = "macos", target_os = "linux")), not(test)),
+    allow(dead_code)
+)]
 pub fn opaque_state(
     live: &Path,
     backup: &Path,
