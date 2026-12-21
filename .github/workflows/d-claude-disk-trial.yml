@@ -1,49 +1,51 @@
-# Main-only trial for the dormant D Claude-3p real-disk round trip.
+# Hosted-only synthetic round trip for the dormant D Claude-3p disk fixture.
 #
-# It first runs the established synthetic boundary proof, then installs the
-# reviewed #40 pinned Rust toolchain from its verified archive, builds the fixed
-# workload from the locked graph into a new empty target, seals the exact
-# artifact, and runs it under a separate read-allowlist sandbox profile. There
-# is no mutable toolchain action, no candidate input, no arbitrary command, no
-# caller path, no real profile, no credential, no sudo, no account provisioning,
-# no D write suite and no external service for the confined workload. The
-# scripts refuse unless this exact GitHub-hosted main context is present. This
-# workflow is staged for review and is not dispatched by this branch.
+# The disposable GitHub-hosted macos-15 runner is the isolation boundary. The
+# job builds the existing feature-gated Rust fixture with ordinary locked,
+# online Cargo and runs only the exact write test against a synthetic HOME and
+# configLibrary. Before and after the run it hashes the runner's original
+# `.claude`, `.codex` and `Library/Application Support/Claude*` trees without
+# following symlinks outside those trees; any change fails the job.
 #
-# The single optional boolean input is diagnostic-only and defaults to false.
-# When true, the same build, seal and read-allowlist apply, but the exact sealed
-# binary runs only the fixed libtest --list --exact selection with every file
-# write and all network denied. It runs no test body and never chains into the
-# ordinary disk write round trip.
+# The fixture itself refuses to write unless GITHUB_ACTIONS=true and
+# RUNNER_ENVIRONMENT=github-hosted, so a local shell or Tart VM cannot reach
+# the test body. This job has no secrets, no write permission, no native
+# profile, no credential, no real request, no release and no tag.
+#
+# The same-repo pull_request condition lets the job prove itself before merge.
+# Main workflow_dispatch remains available for the post-merge run. This branch
+# does not dispatch the workflow or open a pull request.
 name: d-claude-disk-trial
 
 on:
   workflow_dispatch:
-    inputs:
-      probe_startup:
-        description: "Diagnostic only: list the fixed test under the sealed read-only sandbox; never the test body or fixture writes"
-        required: false
-        type: boolean
-        default: false
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/d-claude-disk-trial.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/alloto-core/Cargo.toml
+      - crates/alloto-core/src/claude_desktop/**
 
 permissions:
   contents: read
 
 concurrency:
-  group: d-claude-disk-trial-main
+  group: d-claude-disk-trial-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  disk-round-trip:
-    # The probe keeps a distinct check name so a green probe can never satisfy
-    # a branch-protection rule for the ordinary real-disk round trip.
-    name: ${{ inputs.probe_startup && 'D Claude-3p sealed startup probe (diagnostic only)' || 'D Claude-3p real-disk round trip (main only)' }}
+  synthetic-disk-round-trip:
+    name: D Claude-3p synthetic disk round trip (hosted)
     if: >-
-      github.event_name == 'workflow_dispatch' &&
-      github.ref == 'refs/heads/main' &&
-      github.repository == 'alloto-ai/alloto-desktop'
+      github.repository == 'alloto-ai/alloto-desktop' && (
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+        (github.event_name == 'pull_request' &&
+         github.event.pull_request.head.repo.full_name == github.repository)
+      )
     runs-on: macos-15
-    timeout-minutes: 60
+    timeout-minutes: 45
     steps:
       - name: Trust guard before checkout
         shell: bash
@@ -51,58 +53,220 @@ jobs:
           LC_ALL: C
         run: |
           set -euo pipefail
-          test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          test "$RUNNER_OS" = "macOS"
           test "$GITHUB_REPOSITORY" = "alloto-ai/alloto-desktop"
-          test "$GITHUB_REF" = "refs/heads/main"
-          test "$GITHUB_WORKFLOW_REF" = "alloto-ai/alloto-desktop/.github/workflows/d-claude-disk-trial.yml@refs/heads/main"
-          printf '%s' "$GITHUB_SHA" | /usr/bin/grep -Eq '^[0-9a-f]{64}$'
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            test "$GITHUB_BASE_REF" = "main"
+          else
+            test "$GITHUB_EVENT_NAME" = "workflow_dispatch"
+            test "$GITHUB_REF" = "refs/heads/main"
+          fi
 
-      - name: Check out the reviewed main revision
+      - name: Check out the reviewed revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Verify exact checked-out HEAD
+      - name: Snapshot the runner original home before any write
         shell: bash
         env:
-          EXPECTED_SHA: ${{ github.sha }}
-        run: |
+          LC_ALL: C
+          SNAPSHOT_PHASE: before
+        run: &snapshot_home |
           set -euo pipefail
-          printf '%s' "$EXPECTED_SHA" | /usr/bin/grep -Eq '^[0-9a-f]{64}$'
-          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
-          test -z "$(git status --porcelain)"
+          umask 077
+          before="$RUNNER_TEMP/d-claude-home-before.sha256"
+          if [ "$SNAPSHOT_PHASE" = after ] && [ ! -s "$before" ]; then
+            echo "::error::the before-home digest is missing"
+            exit 1
+          fi
+          work="$(mktemp -d "$RUNNER_TEMP/d-claude-hash.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
 
-      - name: Verify the synthetic release contracts
+          # Check one component at a time before looking beneath it. Only
+          # ENOENT means an optional path is absent; lstat never follows its leaf.
+          /usr/bin/perl -MErrno=ENOENT -e '
+            use filetest "access";
+            sub present {
+              return 1 if lstat $_[0];
+              return 0 if $! == ENOENT;
+              die "cannot inspect original home snapshot path: $!\n";
+            }
+            sub check_directory {
+              die "invalid or inaccessible original home snapshot directory\n"
+                unless -d _ && -r $_[0] && -x $_[0];
+            }
+            my $home = shift;
+            die "invalid original HOME path\n" unless $home =~ m{\A(?:/[^/]+)+\z};
+            my $prefix = "";
+            for my $component (split m{/}, substr($home, 1)) {
+              die "invalid original HOME component\n" if $component eq "." || $component eq "..";
+              $prefix .= "/$component";
+              die "missing original HOME directory\n" unless present($prefix);
+              check_directory($prefix);
+            }
+            for my $name (".claude", ".codex") {
+              my $root = "$home/$name";
+              print "$root\0" if present($root);
+            }
+            for my $parent ("$home/Library", "$home/Library/Application Support") {
+              last unless present($parent);
+              check_directory($parent);
+              print "$parent\0";
+            }
+            close STDOUT or die "cannot write snapshot roots: $!\n";
+          ' "$HOME" > "$work/roots"
+
+          hash_path() {
+            local path="$1" entry
+            find -P "$path" -xdev -print0 > "$work/listing"
+            sort -z "$work/listing" > "$work/sorted"
+            while IFS= read -r -d '' entry; do
+              if [ -L "$entry" ]; then
+                printf 'link %s\0' "$entry"
+                readlink -n "$entry"
+                printf '\0'
+              elif [ -f "$entry" ]; then
+                printf 'file %s\0' "$entry"
+                shasum -a 256 < "$entry"
+              elif [ -e "$entry" ]; then
+                printf 'entry %s\0' "$entry"
+              else
+                echo "::error::cannot inspect an enumerated snapshot entry" >&2
+                return 1
+              fi
+            done < "$work/sorted"
+          }
+
+          {
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                "$HOME/Library")
+                  printf 'parent %s\0' "$path"
+                  ;;
+                "$HOME/Library/Application Support")
+                  printf 'parent %s\0' "$path"
+                  find -P "$path" -mindepth 1 -maxdepth 1 -name 'Claude*' -print0 > "$work/children"
+                  sort -z "$work/children" > "$work/children-sorted"
+                  while IFS= read -r -d '' child; do
+                    hash_path "$child"
+                  done < "$work/children-sorted"
+                  ;;
+                *) hash_path "$path" ;;
+              esac
+            done < "$work/roots"
+          } > "$work/manifest"
+          shasum -a 256 < "$work/manifest" > "$work/digest"
+          cat "$work/digest"
+          if [ "$SNAPSHOT_PHASE" = before ]; then
+            mv "$work/digest" "$before"
+          elif ! diff -u "$before" "$work/digest"; then
+            echo "::error::the disk trial changed the runner original home"
+            exit 1
+          fi
+
+      - name: Create the synthetic HOME and configLibrary
+        id: tree
         shell: bash
         run: |
           set -euo pipefail
-          python3 -B -m unittest discover -s scripts/tests \
-            -p 'test_d_claude_isolation.py' -v
-          python3 -B -m unittest discover -s scripts/tests \
-            -p 'test_d_claude_disk_trial.py' -v
-          python3 -B -m unittest discover -s scripts/tests \
-            -p 'test_d1_toolchain_preflight.py' -v
+          umask 077
+          base="$(mktemp -d /private/var/tmp/alloto-d-claude-XXXXXX)"
+          scratch="$base/scratch"
+          home="$scratch/home"
+          mkdir -p \
+            "$scratch" \
+            "$home/.config/Claude-3p/configLibrary" \
+            "$home/.alloto/backups/Claude-3p/configLibrary" \
+            "$home/tmp" \
+            "$scratch/other-scratch" \
+            "$home/.codex" \
+            "$home/.cache" \
+            "$home/.local/share" \
+            "$home/.local/state" \
+            "$home/AppData/Roaming" \
+            "$home/AppData/Local"
+          chmod 700 \
+            "$base" \
+            "$scratch" \
+            "$home" \
+            "$home/.config" \
+            "$home/.config/Claude-3p" \
+            "$home/.config/Claude-3p/configLibrary" \
+            "$home/.alloto" \
+            "$home/.alloto/backups" \
+            "$home/.alloto/backups/Claude-3p" \
+            "$home/.alloto/backups/Claude-3p/configLibrary" \
+            "$home/tmp" \
+            "$scratch/other-scratch" \
+            "$home/.codex" \
+            "$home/.cache" \
+            "$home/.local" \
+            "$home/.local/share" \
+            "$home/.local/state" \
+            "$home/AppData" \
+            "$home/AppData/Roaming" \
+            "$home/AppData/Local"
+          test -z "$(ls -A "$home/.config/Claude-3p/configLibrary")"
+          test -z "$(ls -A "$home/.alloto/backups/Claude-3p/configLibrary")"
+          printf 'home=%s\n' "$home" >> "$GITHUB_OUTPUT"
+          printf 'synthetic base: %s\n' "$base"
+          printf 'synthetic scratch: %s\n' "$scratch"
 
-      - name: Probe the sealed libtest startup (diagnostic only, no test body or writes)
-        if: ${{ inputs.probe_startup }}
+      - name: Run the exact synthetic disk round trip
         shell: bash
         env:
-          ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"
+          SYNTHETIC_HOME: ${{ steps.tree.outputs.home }}
           ALLOTO_D_CLAUDE_DISK_TRIAL: "1"
-          ALLOTO_D_CLAUDE_DISK_PROBE: "1"
         run: |
           set -euo pipefail
-          python3 -B scripts/tests/d_claude_disk_trial.py --probe-startup
+          test "$GITHUB_ACTIONS" = "true"
+          test "$RUNNER_ENVIRONMENT" = "github-hosted"
+          real_home="$HOME"
+          export HOME="$SYNTHETIC_HOME"
+          export CLAUDE_CONFIG_DIR="$SYNTHETIC_HOME/.config/Claude-3p/configLibrary"
+          export CLAUDE_DESKTOP_CONFIG_DIR="$SYNTHETIC_HOME/.config/Claude-3p"
+          export TMPDIR="$SYNTHETIC_HOME/tmp"
+          export CODEX_HOME="$SYNTHETIC_HOME/.codex"
+          export XDG_CONFIG_HOME="$SYNTHETIC_HOME/.config"
+          export XDG_CACHE_HOME="$SYNTHETIC_HOME/.cache"
+          export XDG_DATA_HOME="$SYNTHETIC_HOME/.local/share"
+          export XDG_STATE_HOME="$SYNTHETIC_HOME/.local/state"
+          export USERPROFILE="$SYNTHETIC_HOME"
+          export APPDATA="$SYNTHETIC_HOME/AppData/Roaming"
+          export LOCALAPPDATA="$SYNTHETIC_HOME/AppData/Local"
+          # Keep the preinstalled toolchain and registry in the runner home;
+          # only the profile/config surface is redirected to the synthetic tree.
+          export CARGO_HOME="$real_home/.cargo"
+          export RUSTUP_HOME="$real_home/.rustup"
+          log="$RUNNER_TEMP/d-claude-disk-round-trip.log"
+          : > "$log"
+          cd "$GITHUB_WORKSPACE"
+          cargo test --locked -p alloto-core --lib --features d-disk-trial \
+            claude_desktop::transition::disk_trial::d_disk_round_trip \
+            -- --exact --nocapture --test-threads=1 2>&1 | tee "$log"
+          if ! /usr/bin/grep -Eq '^ALLOTO_D_CLAUDE_DISK_RESULT [{](.*,)?"status":"passed"(,.*)?[}]$' "$log"; then
+            echo "::error::the fixed disk result did not report a passed executed run"
+            exit 1
+          fi
+          if ! /usr/bin/grep -Fxq 'ALLOTO_D_CLAUDE_DISK_PHASE completed' "$log"; then
+            echo "::error::the fixed disk test did not reach the completed phase"
+            exit 1
+          fi
+          # With --nocapture the fixture output splits libtest's name and verdict.
+          if ! /usr/bin/grep -Eq '^test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out; finished in [0-9]+\.[0-9]+s$' "$log"; then
+            echo "::error::libtest did not report exactly one executed pass and zero failures"
+            exit 1
+          fi
 
-      - name: Prove the boundary, install #40 pins, build, seal and round trip
-        if: ${{ !inputs.probe_startup }}
+      - name: Verify the runner original home is unchanged
+        if: always()
         shell: bash
         env:
-          ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"
-          ALLOTO_D_CLAUDE_DISK_TRIAL: "1"
-        run: |
-          set -euo pipefail
-          python3 -B scripts/tests/d_claude_disk_trial.py --check-manifest
-          python3 -B scripts/tests/d_claude_disk_trial.py --prove-disk-round-trip
+          LC_ALL: C
+          SNAPSHOT_PHASE: after
+        run: *snapshot_home

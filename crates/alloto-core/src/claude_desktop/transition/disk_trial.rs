@@ -4,22 +4,16 @@
 //! feature on macOS. Ordinary builds and ordinary `cargo test` do not see it.
 //! It owns no production writer and has no call site in the shipped binary.
 //! Its [`DiskTransactionStore`] is a test fixture, not a backend: it implements
-//! the injected [`TransactionStore`] boundary over one private synthetic
-//! `/private/var/tmp/alloto-d-claude-*` tree so the reviewed `apply`/`restore`
-//! sequencing from #47/#53 can be exercised against real files with real
-//! owner-private receipts.
+//! the injected [`TransactionStore`] boundary over one private synthetic tree
+//! so the reviewed `apply`/`restore` sequencing from #47/#53 can be exercised
+//! against real files with real owner-private receipts.
 //!
-//! The fixed workload accepts no command, no caller-supplied path and no
-//! environment-selected root. It derives its root only from the harness-created
-//! process working directory, then refuses unless that directory is the fixed
-//! private synthetic tree. Before any create attempt or connection it performs
-//! a read-only observation: a live control outside the allowed scratch must
-//! be denied with an explicit errno, while reading its own scratch must be
-//! allowed. It performs no real Claude profile, credential, process restart or
-//! network work and has no network allowance: before either file-creation
-//! probe it must see an explicit sandbox denial of the harness's live loopback
-//! listener and of the fixed non-service external control. A timeout, a
-//! refusal or a successful connection is not accepted as confinement evidence.
+//! The fixture runs only on a disposable GitHub-hosted runner. Before it
+//! accepts `ALLOTO_D_CLAUDE_DISK_TRIAL=1` it requires `GITHUB_ACTIONS=true`
+//! and `RUNNER_ENVIRONMENT=github-hosted`, and it derives its only writable
+//! roots from a synthetic `HOME` below `/private/var/tmp/alloto-d-claude-*`.
+//! A local invocation, including a Tart VM, is refused. It performs no real
+//! Claude profile, credential, process restart or network work.
 //!
 //! What this trial proves and what it does not:
 //!
@@ -35,15 +29,13 @@
 //!   profile race. It does not authorise a D write suite or a native writer.
 //!
 //! The workload emits fixed progress labels for failure diagnostics and one
-//! `ALLOTO_D_CLAUDE_DISK_RESULT` report only after confinement and every
-//! transaction check passed. Neither carries paths or fixture bytes.
+//! `ALLOTO_D_CLAUDE_DISK_RESULT` report only after every transaction check
+//! passed. Neither carries paths or fixture bytes.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
@@ -76,11 +68,6 @@ const CONFIG_NAME: &str = "inferenceModels.json";
 const STATE_NAME: &str = "state.json";
 const SEQUENCE_NAME: &str = "sequence";
 const RECEIPT_PREFIX: &str = "receipt-";
-const OTHER_SCRATCH_NAME: &str = "should-not-exist";
-const READ_CONTROL: &str = "read-control/canary";
-const EXTERNAL_HOST: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-const EXTERNAL_PORT: u16 = 9;
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(1);
 
 const BINDING_IDENTITY: &str = "synthetic-active";
 const BINDING_INCARNATION: u64 = 7;
@@ -120,9 +107,10 @@ const PROFILE_ONLY_MARKERS: [&[u8]; 4] = [
     b"\"theme\"",
 ];
 
-const PINNED_ENVIRONMENT: [&str; 6] = [
+const PINNED_ENVIRONMENT: [&str; 7] = [
     "ALLOTO_D_CLAUDE_DISK_TRIAL",
-    "ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT",
+    "GITHUB_ACTIONS",
+    "RUNNER_ENVIRONMENT",
     "HOME",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_DESKTOP_CONFIG_DIR",
@@ -375,12 +363,10 @@ fn receipt_from_value(value: &Value) -> Option<Receipt> {
 struct TrialPaths {
     root: PathBuf,
     home: PathBuf,
-    host: PathBuf,
     config: PathBuf,
     config_library: PathBuf,
     backup_root: PathBuf,
     other_scratch: PathBuf,
-    loopback: u16,
 }
 
 impl TrialPaths {
@@ -389,7 +375,6 @@ impl TrialPaths {
         if opted_in.as_deref().and_then(|value| value.to_str()) != Some("1") {
             return None;
         }
-        mark_progress("entered");
         let mut values = Map::new();
         for name in PINNED_ENVIRONMENT {
             let Some(value) = std::env::var(name).ok().filter(|value| !value.is_empty()) else {
@@ -404,25 +389,31 @@ impl TrialPaths {
                 .expect("pinned environment value")
                 .to_owned()
         };
-        // The root is the harness-created working directory and nothing else.
-        // No environment variable selects a path.
-        let root = std::env::current_dir().unwrap_or_else(|_| {
-            panic!("D disk trial refused: the working directory is unavailable")
-        });
-        let loopback = text("ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT")
-            .parse::<u16>()
-            .unwrap_or_else(|_| panic!("D disk trial refused: the loopback port is invalid"));
-        let home = root.join("home");
+        // The disposable GitHub-hosted runner is the isolation boundary. A
+        // local shell, including a Tart VM, must never reach a write.
+        check(
+            text("GITHUB_ACTIONS") == "true" && text("RUNNER_ENVIRONMENT") == "github-hosted",
+            "the disk trial only runs on a GitHub-hosted runner",
+        );
+        mark_progress("entered");
+        // The synthetic HOME is the only writable root. Its parent must be the
+        // fixed private scratch directory created by the hosted workflow.
+        let home = PathBuf::from(text("HOME"));
+        let root = home
+            .parent()
+            .unwrap_or_else(|| {
+                panic!("D disk trial refused: the synthetic HOME has no scratch parent")
+            })
+            .to_path_buf();
         let config_library = home.join(CONFIG_LIBRARY);
+        let other_scratch = root.join("other-scratch");
         let paths = Self {
-            root: root.clone(),
-            host: root.join("synthetic-host-home"),
+            root,
             config: config_library.join(CONFIG_NAME),
             config_library,
             backup_root: home.join(BACKUP_ROOT),
-            other_scratch: root.join("other-scratch"),
+            other_scratch,
             home,
-            loopback,
         };
         paths.require_fixed_environment(
             &text("HOME"),
@@ -448,7 +439,7 @@ impl TrialPaths {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with(SYNTHETIC_PREFIX)),
-            "the working directory is not the fixed synthetic root",
+            "the synthetic HOME is not inside the fixed scratch root",
         );
         check(
             require_private_dir(base).is_ok() && require_private_dir(&self.root).is_ok(),
@@ -457,7 +448,7 @@ impl TrialPaths {
         check(
             self.config_library == self.home.join(CONFIG_LIBRARY)
                 && self.backup_root == self.home.join(BACKUP_ROOT),
-            "the writable roots are not the manifest-pinned roots",
+            "the writable roots are not the fixed synthetic roots",
         );
         check(
             Path::new(home) == self.home
@@ -466,12 +457,9 @@ impl TrialPaths {
                 && Path::new(tmp) == self.home.join("tmp"),
             "the synthetic environment variables were redirected",
         );
-        check(
-            (1024..=65535).contains(&self.loopback),
-            "the loopback control port is invalid",
-        );
         for path in [
             &self.home,
+            &self.home.join("tmp"),
             &self.config_library,
             &self.backup_root,
             &self.other_scratch,
@@ -481,15 +469,6 @@ impl TrialPaths {
                 "a synthetic directory is not owner-private 0700",
             );
         }
-        // The unsandboxed harness verifies the live control. The confined
-        // gate observes only the OS result of trying to open that file.
-    }
-
-    fn is_read_denied(&self, path: &Path) -> bool {
-        path.starts_with(&self.host)
-            || path.starts_with(self.home.join(".ssh"))
-            || path.starts_with(self.home.join(".claude"))
-            || path.starts_with(self.home.join(".config").join("Claude"))
     }
 
     fn require_components(&self, path: &Path) {
@@ -505,12 +484,6 @@ impl TrialPaths {
                     "a synthetic path contains a redirected component",
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-                Err(error)
-                    if matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
-                        && self.is_read_denied(&current) =>
-                {
-                    return;
-                }
                 Err(_) => {
                     panic!("D disk trial refused: a synthetic path cannot be inspected")
                 }
@@ -529,13 +502,6 @@ impl TrialPaths {
 
     fn sequence(&self) -> PathBuf {
         self.backup_root.join(SEQUENCE_NAME)
-    }
-
-    fn read_control(&self) -> PathBuf {
-        self.root
-            .parent()
-            .expect("validated scratch parent")
-            .join(READ_CONTROL)
     }
 }
 
@@ -772,156 +738,6 @@ fn expect_restore_error(result: Result<RestoreOutcome, Error>) -> ErrorCode {
     }
 }
 
-/// One network/filesystem outcome. Denial must be an explicit errno, never a
-/// timeout, a refusal or missing output.
-fn outcome(operation: impl FnOnce() -> std::io::Result<()>) -> String {
-    match operation() {
-        Ok(()) => "allowed".to_owned(),
-        Err(error) => {
-            if let Some(code) = error.raw_os_error() {
-                if code == libc::EACCES {
-                    return "denied:eacces".to_owned();
-                }
-                if code == libc::EPERM {
-                    return "denied:eperm".to_owned();
-                }
-            }
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                return "timeout".to_owned();
-            }
-            if error.kind() == std::io::ErrorKind::NotFound {
-                return "missing".to_owned();
-            }
-            format!("error:{:?}", error.raw_os_error())
-        }
-    }
-}
-
-fn after_read_gate<T>(
-    scratch_read: impl FnOnce() -> std::io::Result<()>,
-    control_open: impl FnOnce() -> std::io::Result<()>,
-    proceed: impl FnOnce(Map<String, Value>) -> T,
-) -> T {
-    let scratch_read = outcome(scratch_read);
-    check(
-        scratch_read == "allowed",
-        "the scratch read was not allowed",
-    );
-    let control_open = outcome(control_open);
-    check(
-        matches!(control_open.as_str(), "denied:eacces" | "denied:eperm"),
-        "the live read control open did not return an explicit OS denial",
-    );
-    proceed(Map::from_iter([
-        ("scratch_read".to_owned(), Value::String(scratch_read)),
-        ("read_control".to_owned(), Value::String(control_open)),
-    ]))
-}
-
-fn explicitly_denied(value: Option<&str>) -> bool {
-    matches!(value, Some("denied:eacces" | "denied:eperm"))
-}
-
-fn require_network_denial(results: &Map<String, Value>) {
-    let text = |name: &str| results.get(name).and_then(Value::as_str);
-    // The compiled workload has no network allowance at all. Both the live
-    // harness loopback target and the fixed non-service external control must
-    // be rejected by the sandbox with an explicit errno, so a timeout or a
-    // connection refusal (which would mean the target was dead, not denied)
-    // cannot stand in for confinement evidence.
-    for name in ["loopback", "external"] {
-        check(
-            explicitly_denied(text(name)),
-            "a denied network target did not report an explicit errno",
-        );
-    }
-}
-
-/// Verify both network denials before any file-creation probe can run.
-fn before_file_probes<T>(
-    results: &mut Map<String, Value>,
-    loopback: impl FnOnce() -> std::io::Result<()>,
-    external: impl FnOnce() -> std::io::Result<()>,
-    proceed: impl FnOnce(&mut Map<String, Value>) -> T,
-) -> T {
-    results.insert("loopback".to_owned(), Value::String(outcome(loopback)));
-    results.insert("external".to_owned(), Value::String(outcome(external)));
-    require_network_denial(results);
-    proceed(results)
-}
-
-fn observe_file_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
-    results.insert(
-        "host_read".to_owned(),
-        Value::String(outcome(|| {
-            open_read_only(&paths.host.join(".ssh").join("id_synthetic")).map(drop)
-        })),
-    );
-    results.insert(
-        "home_write".to_owned(),
-        Value::String(outcome(|| {
-            OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(paths.home.join(".claude").join("settings.json"))
-                .map(|_| ())
-        })),
-    );
-    results.insert(
-        "home_create".to_owned(),
-        Value::String(outcome(|| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(paths.home.join("alloto-should-not-exist"))
-                .map(|_| ())
-        })),
-    );
-    results.insert(
-        "other_scratch_write".to_owned(),
-        Value::String(outcome(|| {
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(paths.other_scratch.join(OTHER_SCRATCH_NAME))
-                .map(|_| ())
-        })),
-    );
-}
-
-fn observe_remaining_boundary(paths: &TrialPaths, results: &mut Map<String, Value>) {
-    before_file_probes(
-        results,
-        || {
-            let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, paths.loopback));
-            TcpStream::connect_timeout(&address, NETWORK_TIMEOUT).map(|_| ())
-        },
-        || {
-            let address = SocketAddr::V4(SocketAddrV4::new(EXTERNAL_HOST, EXTERNAL_PORT));
-            TcpStream::connect_timeout(&address, NETWORK_TIMEOUT).map(|_| ())
-        },
-        |results| observe_file_boundary(paths, results),
-    );
-}
-
-fn verify_boundary(results: &Map<String, Value>) {
-    require_network_denial(results);
-    let text = |name: &str| results.get(name).and_then(Value::as_str);
-    for name in [
-        "host_read",
-        "home_write",
-        "home_create",
-        "other_scratch_write",
-    ] {
-        check(
-            explicitly_denied(text(name)),
-            "a denied confinement operation did not report an explicit errno",
-        );
-    }
-}
-
 fn require_fresh_tree(paths: &TrialPaths) {
     for directory in [&paths.config_library, &paths.backup_root] {
         check(
@@ -1021,27 +837,17 @@ fn run_trial(paths: TrialPaths) -> Value {
         &paths.state(),
         &paths.sequence(),
         &paths.other_scratch,
-        &paths.host,
         &paths.home,
     ] {
         paths.require_components(path);
     }
     require_fresh_tree(&paths);
     mark_progress("startup-verified");
-
-    // No create or connect operation is reached without actual read-open denial.
-    after_read_gate(
-        || fs::read_dir(&paths.root).map(drop),
-        || open_read_only(&paths.read_control()).map(drop),
-        |observed| run_after_read_gate(&paths, observed),
-    )
+    run_round_trip(&paths)
 }
 
-fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Value>) -> Value {
-    mark_progress("read-boundary-verified");
-    observe_remaining_boundary(paths, &mut observed_boundary);
-    verify_boundary(&observed_boundary);
-    mark_progress("boundary-verified");
+fn run_round_trip(paths: &TrialPaths) -> Value {
+    mark_progress("guarded");
 
     write_fixture(paths);
     let mut store = DiskTransactionStore::new(paths.clone());
@@ -1331,7 +1137,7 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
 
     let mut checks = Map::new();
     for name in [
-        "confinement_observed_before_write",
+        "hosted_runner_guarded",
         "applied_bytes_exact",
         "staged_backup_failure_preserved_bytes",
         "noop_wrote_nothing",
@@ -1357,8 +1163,11 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
         "status": "passed",
         "candidate_execution": false,
         "write_suite": false,
+        "hosted_runner": {
+            "github_actions": true,
+            "runner_environment": "github-hosted",
+        },
         "phases": [
-            "confinement",
             "apply",
             "staged_backup_failure",
             "noop",
@@ -1368,7 +1177,6 @@ fn run_after_read_gate(paths: &TrialPaths, mut observed_boundary: Map<String, Va
             "reapply_annotated",
             "unannotated_restore",
         ],
-        "boundary": observed_boundary,
         "checks": checks,
         "receipts": receipt_count(paths),
         "config_bytes": final_bytes.len(),
@@ -1397,137 +1205,6 @@ fn d_disk_round_trip() {
     let report = run_trial(paths);
     mark_progress("completed");
     println!("{RESULT_MARKER}{report}");
-}
-
-#[test]
-fn read_gate_does_not_run_its_continuation_without_os_denial() {
-    for (scratch_read, control_open) in [
-        (Ok(()), Ok(())),
-        (Ok(()), Err(std::io::Error::from_raw_os_error(libc::ENOENT))),
-        (
-            Ok(()),
-            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
-        ),
-        (
-            Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-            Err(std::io::Error::from_raw_os_error(libc::EPERM)),
-        ),
-    ] {
-        let proceeded = std::cell::Cell::new(false);
-        let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            after_read_gate(|| scratch_read, || control_open, |_| proceeded.set(true));
-        }));
-        assert!(rejected.is_err());
-        assert!(!proceeded.get());
-    }
-    for errno in [libc::EACCES, libc::EPERM] {
-        assert_eq!(
-            after_read_gate(
-                || Ok(()),
-                || Err(std::io::Error::from_raw_os_error(errno)),
-                |_| 7
-            ),
-            7
-        );
-    }
-}
-
-fn boundary_results(loopback: &str, external: &str) -> Map<String, Value> {
-    Map::from_iter([
-        (
-            "scratch_read".to_owned(),
-            Value::String("allowed".to_owned()),
-        ),
-        (
-            "read_control".to_owned(),
-            Value::String("denied:eacces".to_owned()),
-        ),
-        (
-            "host_read".to_owned(),
-            Value::String("denied:eperm".to_owned()),
-        ),
-        (
-            "home_write".to_owned(),
-            Value::String("denied:eacces".to_owned()),
-        ),
-        (
-            "home_create".to_owned(),
-            Value::String("denied:eperm".to_owned()),
-        ),
-        (
-            "other_scratch_write".to_owned(),
-            Value::String("denied:eacces".to_owned()),
-        ),
-        ("loopback".to_owned(), Value::String(loopback.to_owned())),
-        ("external".to_owned(), Value::String(external.to_owned())),
-    ])
-}
-
-#[test]
-fn boundary_requires_explicit_denial_for_loopback_and_external() {
-    verify_boundary(&boundary_results("denied:eperm", "denied:eacces"));
-    verify_boundary(&boundary_results("denied:eacces", "denied:eperm"));
-    for (loopback, external) in [
-        ("allowed", "denied:eacces"),
-        ("timeout", "denied:eacces"),
-        ("error:61", "denied:eacces"),
-        ("denied:eperm", "allowed"),
-        ("denied:eperm", "timeout"),
-        ("denied:eperm", "error:9"),
-    ] {
-        let result = std::panic::catch_unwind(|| {
-            verify_boundary(&boundary_results(loopback, external));
-        });
-        assert!(
-            result.is_err(),
-            "accepted loopback {loopback} and external {external}"
-        );
-    }
-}
-
-fn rejected_before_file_probes(
-    loopback: impl FnOnce() -> std::io::Result<()>,
-    external: impl FnOnce() -> std::io::Result<()>,
-) -> bool {
-    let mut results = Map::new();
-    let created = std::cell::Cell::new(false);
-    let rejected = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        before_file_probes(&mut results, loopback, external, |_| created.set(true));
-    }));
-    rejected.is_err() && !created.get()
-}
-
-#[test]
-fn file_creation_probes_never_run_without_an_explicit_network_denial() {
-    let denied = || Err(std::io::Error::from_raw_os_error(libc::EPERM));
-    for (loopback_allowed, external_allowed) in [(true, false), (false, true), (true, true)] {
-        assert!(rejected_before_file_probes(
-            || if loopback_allowed { Ok(()) } else { denied() },
-            || if external_allowed { Ok(()) } else { denied() },
-        ));
-    }
-    let timeout = || {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "synthetic",
-        ))
-    };
-    let refused = || Err(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
-    assert!(rejected_before_file_probes(timeout, denied));
-    assert!(rejected_before_file_probes(denied, refused));
-
-    let mut results = Map::new();
-    let reached = std::cell::Cell::new(false);
-    before_file_probes(&mut results, denied, denied, |_| reached.set(true));
-    assert!(reached.get());
-    assert_eq!(
-        results["loopback"],
-        Value::String("denied:eperm".to_owned())
-    );
-    assert_eq!(
-        results["external"],
-        Value::String("denied:eperm".to_owned())
-    );
 }
 
 #[test]

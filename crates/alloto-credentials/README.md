@@ -281,6 +281,26 @@ step. The helper scripts get executable paths from
 they work when hosted CI sets `CARGO_TARGET_DIR`. Each pinned fixture is built
 with its own `CARGO_TARGET_DIR` under its directory.
 
+## Synthetic Keychain fixture (disposable Tart job only)
+
+`scripts/tests/credentials_native_reauth.py` requires
+`ALLOTO_NATIVE_CREDENTIAL_TEST=1` and the same per-run Tart guard as the macOS
+overlay trial. It runs from the verified job source tree. Its only lifecycle
+check is add, match, remove, and verify absence for one unique synthetic item
+in a new temporary file keychain. The private scratch directory is the only
+writable path. Reads outside it are limited to two exact read-only rules:
+Security.framework Resources and the current interpreter's `.app` bundle when
+present. It pins the actual Keychain handle in-process and does not change the
+default keychain. The JSON report goes to stdout and contains no item data.
+
+The fixture does **not** run either app build or verify cross-build denial,
+reauthorization, or ordinary-window save/reopen. It reports reauthorization as
+`blocked` even if the fixture lifecycle succeeds: it cannot bind the system
+dialog and secure field to the exact pending read. It neither opens nor
+captures a dialog and performs no GUI input. Ordinary-window save/test also
+remains unverified; it needs an approved isolated endpoint. The real application
+path and reauthorization remain unproven.
+
 The Windows test checks that `CredentialStore::native()` returns
 `CredentialError::Unavailable` and does not touch Credential Manager.
 

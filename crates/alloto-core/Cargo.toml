@@ -38,8 +38,8 @@ rustix = { version = "1", features = ["fs"] }
 test-endpoint = []
 # Private, nondefault, test-only entry point for the dormant D Claude-3p disk
 # trial. Ordinary builds and `cargo test` do not compile it. The entry point
-# still fails closed at runtime unless the harness-created synthetic tree is the
-# process working directory.
+# still fails closed at runtime unless it runs on a GitHub-hosted runner with
+# the synthetic `HOME` created by the trial workflow.
 d-disk-trial = []
 
 [target.'cfg(windows)'.dependencies]
