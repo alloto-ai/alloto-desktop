@@ -432,6 +432,88 @@ jobs:
 
       - name: Verify the hosted runner and isolate every synthetic root
         shell: bash
+        env:
+          # Reuse the same read-only snapshot before and after without loading
+          # code from the test workspace. Open each directory without following
+          # links, and treat only ENOENT as absence for optional paths.
+          HOSTED_WRITE_SNAPSHOT: &hosted_write_snapshot |
+            import os
+            import stat
+            import sys
+            from contextlib import ExitStack
+            from hashlib import sha256
+
+            def directory(stack, parent, name, missing_ok=False):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                except FileNotFoundError:
+                    if missing_ok:
+                        return None
+                    raise
+                stack.callback(os.close, fd)
+                # Opening for reading alone does not check search permission.
+                os.stat(b".", dir_fd=fd, follow_symlinks=False)
+                return fd
+
+            def records(parent, name, path, nested=False, missing_ok=False):
+                try:
+                    mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    if not missing_ok:
+                        raise
+                    yield path, b"absent\0"
+                    return
+                label = path + b" " if nested else b""
+                if stat.S_ISLNK(mode):
+                    yield path, b"link " + label + os.readlink(name, dir_fd=parent) + b"\0"
+                elif stat.S_ISREG(mode):
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as source:
+                        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                            raise OSError("protected file changed type")
+                        digest = sha256()
+                        for chunk in iter(lambda: source.read(65536), b""):
+                            digest.update(chunk)
+                    yield path, b"file " + label + digest.hexdigest().encode() + b"\0"
+                elif stat.S_ISDIR(mode):
+                    yield path, b"dir " + path + b"\0"
+                    with ExitStack() as stack:
+                        fd = directory(stack, parent, name)
+                        for child in map(os.fsencode, os.listdir(fd)):
+                            yield from records(fd, child, path + b"/" + child, nested=True)
+                elif nested:
+                    yield path, b"other " + path + b"\0"
+                else:
+                    raise OSError("unsupported protected path type")
+
+            def add_entry(digest, parent, name, path, missing_ok=False):
+                entry = sha256()
+                for _, record in sorted(records(parent, name, path, missing_ok=missing_ok)):
+                    entry.update(record)
+                digest.update(path + b"=" + entry.hexdigest().encode() + b"\n")
+
+            home = os.fsencode(sys.argv[1])
+            parts = home.split(b"/")
+            if not home.startswith(b"/") or any(part in (b"", b".", b"..") for part in parts[1:]):
+                sys.exit("::error::original HOME must be an absolute directory path")
+            try:
+                with ExitStack() as stack:
+                    fd = directory(stack, None, b"/")
+                    for part in parts[1:]:
+                        fd = directory(stack, fd, part)
+                    library = directory(stack, fd, b"Library", missing_ok=True)
+                    support = None if library is None else directory(
+                        stack, library, b"Application Support", missing_ok=True)
+                    digest = sha256()
+                    for name in (b".claude", b".codex"):
+                        add_entry(digest, fd, name, home + b"/" + name, missing_ok=True)
+                    if support is not None:
+                        for name in sorted(map(os.fsencode, os.listdir(support))):
+                            if name.startswith(b"Claude"):
+                                add_entry(digest, support, name, home + b"/Library/Application Support/" + name)
+                    print(digest.hexdigest())
+            except OSError as exc:
+                sys.exit(f"::error::protected path snapshot failed: {exc.strerror or exc}")
         run: |
           # shellcheck disable=SC2016
           set -euo pipefail
@@ -455,72 +537,7 @@ jobs:
           rm -rf "$work"
           mkdir -p "$work"
 
-          # Hash only the paths named by the standard. The digest is a combined
-          # content/structure digest; contents are never printed.
-          entry_manifest() {
-            local entry="$1"
-            local target digest
-            if [ -L "$entry" ]; then
-              if ! target=$(readlink -- "$entry"); then
-                echo "::error::cannot read a protected symlink target" >&2
-                return 1
-              fi
-              printf 'link %s\0' "$target"
-            elif [ -f "$entry" ]; then
-              if ! digest=$(shasum -a 256 -- "$entry"); then
-                echo "::error::cannot hash a protected file" >&2
-                return 1
-              fi
-              printf 'file %s\0' "${digest%% *}"
-            elif [ -d "$entry" ]; then
-              (
-                set -euo pipefail
-                find -P "$entry" -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
-                  if [ -L "$item" ]; then
-                    if ! target=$(readlink -- "$item"); then exit 1; fi
-                    printf 'link %s %s\0' "$item" "$target"
-                  elif [ -d "$item" ]; then
-                    printf 'dir %s\0' "$item"
-                  elif [ -f "$item" ]; then
-                    if ! digest=$(shasum -a 256 -- "$item"); then exit 1; fi
-                    printf 'file %s %s\0' "$item" "${digest%% *}"
-                  else
-                    printf 'other %s\0' "$item"
-                  fi
-                done
-              )
-            elif [ ! -e "$entry" ]; then
-              printf 'absent\0'
-            else
-              echo "::error::a protected path has an unsupported file type" >&2
-              return 1
-            fi
-          }
-          snapshot_home() {
-            local home="$1"
-            local combined=""
-            local entry digest
-            shopt -s nullglob
-            local entries=(
-              "$home/.claude"
-              "$home/.codex"
-              "$home/Library/Application Support"/Claude*
-            )
-            for entry in "${entries[@]}"; do
-              if ! digest=$(entry_manifest "$entry" | shasum -a 256); then
-                echo "::error::cannot snapshot a protected path" >&2
-                return 1
-              fi
-              combined="${combined}${entry}=${digest%% *}"$'\n'
-            done
-            if ! digest=$(printf '%s' "$combined" | shasum -a 256); then
-              echo "::error::cannot digest the protected-path snapshot" >&2
-              return 1
-            fi
-            printf '%s\n' "${digest%% *}"
-          }
-
-          if ! pre_hash=$(snapshot_home "$original_home"); then
+          if ! pre_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
             echo "::error::cannot snapshot the original hosted runner home" >&2
             exit 1
           fi
@@ -583,17 +600,18 @@ jobs:
       - name: Summarize every case and reject any gap
         if: always()
         shell: bash
+        working-directory: ${{ runner.temp }}
         run: |
           # shellcheck disable=SC2016
-          set +e
-          set -uo pipefail
-          if [ -z "${RUNNER_TEMP:-}" ]; then
-            echo "::error::RUNNER_TEMP is required"
+          set -euo pipefail
+          if [[ ${RUNNER_TEMP:-} != /* || ! -d $RUNNER_TEMP ]] ||
+            ! work=$(mktemp -d "$RUNNER_TEMP/alloto-hosted-writes-summary.XXXXXX"); then
+            echo "::error::a writable absolute RUNNER_TEMP is required"
             exit 1
           fi
-          work="$RUNNER_TEMP/alloto-hosted-writes"
-          log="$work/test.log"
-          status_file="$work/test.status"
+          trap 'rm -rf -- "$work"' EXIT
+          log="$RUNNER_TEMP/alloto-hosted-writes/test.log"
+          status_file="$RUNNER_TEMP/alloto-hosted-writes/test.status"
           results="$work/results.tsv"
           expected="$work/expected.txt"
           problems=0
@@ -601,17 +619,20 @@ jobs:
           extra_count=0
 
           : > "$results"
-          if [ -f "$log" ]; then
-            LC_ALL=C grep -E '^test (.+) \.\.\. (ok|FAILED|ignored)(, .*)?$' "$log" \
-              | sed -E 's/^test (.+) \.\.\. (ok|FAILED|ignored)(, (.*))?$/\1|\2|\4/' > "$results"
-            malformed=$(LC_ALL=C grep -E '^test .+ \.\.\. ' "$log" \
-              | LC_ALL=C grep -Ev '^test .+ \.\.\. (ok|FAILED|ignored)(, .*)?$' || true)
+          result_pattern='^test ([^|]+) \.\.\. (ok|FAILED|ignored)(, (.*))?$'
+          if [ -f "$log" ] &&
+            LC_ALL=C sed -nE "s/$result_pattern/\1|\2|\4/p" "$log" > "$results" &&
+            malformed=$(LC_ALL=C sed -nE "/$result_pattern/d; /^test .+ \.\.\. /p" "$log"); then
             if [ -n "$malformed" ]; then
               malformed_count=$(printf '%s\n' "$malformed" | wc -l | tr -d ' ')
               echo "::error::unrecognized libtest result rows:"
               printf '%s\n' "$malformed"
               problems=1
             fi
+          else
+            : > "$results"
+            echo "::error::config-write test log is unavailable"
+            problems=1
           fi
 
           cat > "$expected" <<'EXPECTED'
@@ -638,14 +659,10 @@ jobs:
           setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup
           EXPECTED
 
-          status=1
-          if [ -f "$status_file" ]; then
-            status=$(cat "$status_file")
-          fi
-          case "$status" in
-            ''|*[!0-9]*) status=1 ;;
-          esac
-          if [ "$status" -ne 0 ]; then
+          if [ ! -f "$status_file" ] || ! status=$(cat "$status_file") || [[ ! $status =~ ^[0-9]+$ ]]; then
+            echo "::error::cargo test exit status is unavailable"
+            problems=1
+          elif [ "$status" != 0 ]; then
             echo "::error::cargo test exited $status (build failure or a failed case)"
             problems=1
           fi
@@ -658,7 +675,7 @@ jobs:
 
           seen="$work/seen.txt"
           cut -d'|' -f1 "$results" | LC_ALL=C sort -u > "$seen"
-          extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || true)
+          extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || [ "$?" -eq 1 ])
           if [ -n "$extra" ]; then
             extra_count=$(printf '%s\n' "$extra" | wc -l | tr -d ' ')
             echo "::error::unexpected test result rows: $extra"
@@ -706,10 +723,9 @@ jobs:
                 *) continue ;;
               esac
               e=$((e + 1))
-              row_line=$(grep -m1 -F "$name|" "$results")
-              row_status=$(printf '%s\n' "$row_line" | cut -d'|' -f2)
-              row_reason=$(printf '%s\n' "$row_line" | cut -d'|' -f3)
-              if printf '%s\n' "$duplicates" | grep -qxF "$name"; then
+              row_line=$(LC_ALL=C awk -F '|' -v name="$name" '$1 == name { print; exit }' "$results")
+              IFS='|' read -r _ row_status row_reason <<< "$row_line"
+              if grep -qxF "$name" <<< "$duplicates"; then
                 row_status=duplicate
                 row_reason=""
               fi
@@ -784,6 +800,9 @@ jobs:
       - name: Verify the original hosted runner home is unchanged
         if: always()
         shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
         run: |
           # shellcheck disable=SC2016
           set -euo pipefail
@@ -794,69 +813,7 @@ jobs:
             echo "::error::original-home precheck did not complete; cannot verify isolation"
             exit 1
           fi
-          entry_manifest() {
-            local entry="$1"
-            local target digest
-            if [ -L "$entry" ]; then
-              if ! target=$(readlink -- "$entry"); then
-                echo "::error::cannot read a protected symlink target" >&2
-                return 1
-              fi
-              printf 'link %s\0' "$target"
-            elif [ -f "$entry" ]; then
-              if ! digest=$(shasum -a 256 -- "$entry"); then
-                echo "::error::cannot hash a protected file" >&2
-                return 1
-              fi
-              printf 'file %s\0' "${digest%% *}"
-            elif [ -d "$entry" ]; then
-              (
-                set -euo pipefail
-                find -P "$entry" -print0 | LC_ALL=C sort -z | while IFS= read -r -d '' item; do
-                  if [ -L "$item" ]; then
-                    if ! target=$(readlink -- "$item"); then exit 1; fi
-                    printf 'link %s %s\0' "$item" "$target"
-                  elif [ -d "$item" ]; then
-                    printf 'dir %s\0' "$item"
-                  elif [ -f "$item" ]; then
-                    if ! digest=$(shasum -a 256 -- "$item"); then exit 1; fi
-                    printf 'file %s %s\0' "$item" "${digest%% *}"
-                  else
-                    printf 'other %s\0' "$item"
-                  fi
-                done
-              )
-            elif [ ! -e "$entry" ]; then
-              printf 'absent\0'
-            else
-              echo "::error::a protected path has an unsupported file type" >&2
-              return 1
-            fi
-          }
-          snapshot_home() {
-            local home="$1"
-            local combined=""
-            local entry digest
-            shopt -s nullglob
-            local entries=(
-              "$home/.claude"
-              "$home/.codex"
-              "$home/Library/Application Support"/Claude*
-            )
-            for entry in "${entries[@]}"; do
-              if ! digest=$(entry_manifest "$entry" | shasum -a 256); then
-                echo "::error::cannot snapshot a protected path" >&2
-                return 1
-              fi
-              combined="${combined}${entry}=${digest%% *}"$'\n'
-            done
-            if ! digest=$(printf '%s' "$combined" | shasum -a 256); then
-              echo "::error::cannot digest the protected-path snapshot" >&2
-              return 1
-            fi
-            printf '%s\n' "${digest%% *}"
-          }
-          if ! post_hash=$(snapshot_home "$original_home"); then
+          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
             echo "::error::cannot snapshot the original hosted runner home after the suite" >&2
             exit 1
           fi
