@@ -13,21 +13,25 @@
 #
 #   * `window-setup`: builds the same package, starts the private #74 loopback
 #     fixture on 127.0.0.1, and launches the installed app with that valid port
-#     under a bounded profile that denies every outbound and inbound connect
-#     except the fixture's one literal loopback port. With the approved
-#     PID-bound input helper it then drives the ordinary window: Paste -> Test
-#     key -> Clients -> Select all -> Configure selected -> Undo. It proves the
-#     fixture received the authenticated Models request, that Claude Code was
-#     configured under a synthetic HOME with a private file and private
-#     backups, and that Undo restored the exact original bytes and mode.
-#     Screenshots and OCR only locate controls; they are never the result.
+#     under a bounded profile that allows only outbound TCP to the fixture's one
+#     loopback port, denies every other outbound/inbound connect and all IPv6
+#     outbound, and denies reading or writing the runner's real client and
+#     Alloto roots. With the approved PID-bound input helper it then drives the
+#     ordinary window: Paste -> Test key -> Clients -> Select all -> Configure
+#     selected -> Undo. It proves the fixture received the authenticated Models
+#     request before Test key is accepted, that Claude Code was configured under
+#     a synthetic HOME with a private file and private, contained, non-symlink
+#     backups holding the exact original bytes, and that Undo restored the exact
+#     original bytes and mode. Screenshots and OCR only locate controls; they
+#     are never the result.
 #
-# Both lanes use a synthetic HOME/XDG/TMPDIR rooted under RUNNER_TEMP and never
-# read a real credential or the runner's real client configuration beyond the
-# pre/post hash recorded by the window-setup lane (which also covers Alloto's
-# own durable-state root, so a preferences leak cannot pass). Neither lane
-# uploads a screenshot, log, installer, or artifact; neither signs, notarizes,
-# releases, or publishes; and neither uses a paid runner.
+# Both lanes use a synthetic HOME/XDG/TMPDIR rooted under one owned private
+# direct child of RUNNER_TEMP and never read a real credential or the runner's
+# real client configuration beyond the pre/post hash recorded by the
+# window-setup lane (which also covers Alloto's own durable-state root, so a
+# preferences leak cannot pass). Neither lane uploads a screenshot, log,
+# installer, or artifact; neither signs, notarizes, releases, or publishes; and
+# neither uses a paid runner.
 #
 # Every job starts with a case-sensitive pre-checkout guard that requires the
 # exact workflow name, workflow ref on main, repository, manual dispatch, and a

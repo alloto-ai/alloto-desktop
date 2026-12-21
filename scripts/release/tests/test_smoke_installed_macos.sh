@@ -643,17 +643,28 @@ mkdir -p "$fake_repo/scripts/client-verification" "$work/temp"
 cp "$repo_root/scripts/client-verification/loopback_server.py" \
   "$fake_repo/scripts/client-verification/loopback_server.py"
 printf '0' >"$work/window-state"
+cat >"$work/fake-window-app" <<'FAKE_WINDOW_APP'
+#!/bin/bash
+# ALLOTO_TEST_ENDPOINT_PORT
+exec /bin/sleep 60
+FAKE_WINDOW_APP
+chmod +x "$work/fake-window-app"
+mkdir -p "$work/real-home/.claude" "$work/real-home/.codex"
+printf 'real-config\n' >"$work/real-home/.claude/settings.json"
 cat >"$work/fake-window-screencapture" <<'FAKE_WINDOW_SCREENCAPTURE'
 #!/usr/bin/env bash
 set -euo pipefail
 [ "${1:-}" = "-x" ] || exit 1
-case "${2:-}" in
+shift
+[ "${1:-}" = "-o" ] || exit 1
+shift
+case "${1:-}" in
   -l*) ;;
   *) exit 1 ;;
 esac
-[ -n "${3:-}" ] || exit 1
-printf '%s\n' "$2" >>"${FAKE_CAPTURE_LOG:?}"
-printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\000\020\000\000\000\020' >"$3"
+[ -n "${2:-}" ] || exit 1
+printf '%s\n' "$1" >>"${FAKE_CAPTURE_LOG:?}"
+printf '\211PNG\r\n\032\n\000\000\000\015IHDR\000\000\002\370\000\000\001\244' >"$2"
 FAKE_WINDOW_SCREENCAPTURE
 cat >"$work/fake-window-bounds" <<'FAKE_BOUNDS'
 #!/usr/bin/env bash
@@ -700,7 +711,8 @@ screens = {
     0: ["Paste", "Test key", "Connect", "Clients"],
     1: ["Test key", "Paste", "Connect", "Clients"],
     2: ["Validated successfully; 1 models returned.", "alloto-loopback-fixture-model", "Clients"],
-    3: ["Select all", "Configure selected", "Claude Code", "Clients"],    4: ["Configure selected", "Select all", "Claude Code", "Clients"],
+    3: ["Select all", "Configure selected", "Claude Code", "Clients"],
+    4: ["Configure selected", "Select all", "Claude Code", "Clients"],
     5: ["Undo", "Undo all", "Configuration results"],
     6: ["Undo", "Undo all", "Configuration results"],
 }
@@ -748,16 +760,28 @@ elif state == 4:
     rollback = os.path.join(
         root, "home", "Library", "Application Support", "Alloto", "desktop",
         "backups", "d" * 64, "mutation-1", "rollback")
+    files = os.path.join(
+        root, "home", "Library", "Application Support", "Alloto", "desktop",
+        "backups", "d" * 64, "mutation-1", "files")
     backups = os.path.join(
         root, "home", "Library", "Application Support", "Alloto", "desktop", "backups")
+    state_dir = os.path.join(
+        root, "home", "Library", "Application Support", "Alloto", "desktop")
+    private_directories(os.path.dirname(state_dir))
+    private_directories(state_dir)
     private_directories(backups)
     private_directories(os.path.join(backups, "d" * 64))
     private_directories(os.path.join(backups, "d" * 64, "mutation-1"))
     private_directories(rollback)
+    private_directories(files)
     backup = os.path.join(rollback, "settings-0")
     with open(backup, "wb") as stream:
         stream.write(original)
     os.chmod(backup, 0o600)
+    baseline = os.path.join(files, "0.baseline")
+    with open(baseline, "wb") as stream:
+        stream.write(original)
+    os.chmod(baseline, 0o600)
 elif state == 5:
     shutil.copyfile(originals, settings)
     os.chmod(settings, 0o600)
@@ -772,9 +796,10 @@ run_window_setup_fixture() {
   local fake_out="$fake_repo/target/packager/macos-fixture/out"
   rm -f "$fake_out"/Alloto_*.dmg
   printf 'fixture-dmg' >"$fake_out/Alloto_0.1.0_aarch64-test-endpoint.dmg"
-  cp "$work/fake-app-endpoint" "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
+  cp "$work/fake-window-app" "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
   chmod +x "$fake_out/Alloto.app/Contents/MacOS/alloto-desktop"
   env \
+    HOME="$work/real-home" \
     GITHUB_ACTIONS=true \
     RUNNER_ENVIRONMENT=github-hosted \
     RUNNER_OS=macOS \
@@ -784,21 +809,28 @@ run_window_setup_fixture() {
     SHASUM=/usr/bin/shasum \
     HDIUTIL="$work/fake-bin/hdiutil" \
     DITTO="$work/fake-bin/ditto" \
-    SCREENCAPTURE="$work/fake-window-screencapture" \
     SIPS="$work/fake-bin/sips" \
-    XCRUN="$work/fake-action-xcrun" \
     STRINGS="$work/fake-bin/strings" \
     FOREGROUND_LOOKUP="$work/fake-foreground" \
     WINDOW_BOUNDS_LOOKUP="$work/fake-window-bounds" \
     PBCOPY="$work/fake-pbcopy" \
     SANDBOX_EXEC=/usr/bin/sandbox-exec \
     PYTHON="$(command -v python3)" \
-    FAKE_DMG_APP="$work/fake-app-endpoint" \
+    FAKE_DMG_APP="$work/fake-window-app" \
     FAKE_CAPTURE_LOG="$work/window-capture.log" \
     FAKE_SCREEN_STATE="$work/window-state" \
     FAKE_RUN_ROOT="$work/temp" \
     FAKE_PASTEBOARD="$work/pasteboard" \
-    bash "$fake_scripts/smoke-installed-macos.sh" \
+    bash -c '
+set -euo pipefail
+SCREENCAPTURE=$1
+XCRUN=$2
+script=$3
+shift 3
+. "$script"
+main "$@"
+' _ "$work/fake-window-screencapture" "$work/fake-action-xcrun" \
+    "$fake_scripts/smoke-installed-macos.sh" \
     --mode window-setup \
     --screenshot "$work/window-setup.png" \
     --github-summary "$work/window-setup.md"
@@ -812,12 +844,14 @@ grep -q 'ok    the installed ordinary window tested the synthetic key' "$work/wi
   fail "the window-setup lane did not report its file-backed result"
 grep -q 'fixture: 1 authenticated GET /v1/models request' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the loopback Models request"
-grep -q 'configured settings: mode=600' "$work/window-setup.log" ||
-  fail "the window-setup lane did not assert the private configured file"
+grep -q 'configured settings: exact Claude auth/base/managed fields' "$work/window-setup.log" ||
+  fail "the window-setup lane did not assert the exact configured auth fields"
 grep -q 'restored settings: exact original bytes' "$work/window-setup.log" ||
   fail "the window-setup lane did not assert the exact restored bytes"
-grep -q 'only the fixture port on loopback was reachable inside' "$work/window-setup.log" ||
-  fail "the window-setup lane did not observe the bounded loopback controls"
+grep -q 'only IPv4 TCP to the fixture port was allowed inside' "$work/window-setup.log" ||
+  fail "the window-setup lane did not observe the bounded IPv4 loopback controls"
+grep -q 'Observed real-root confinement:' "$work/window-setup.log" ||
+  fail "the window-setup lane did not observe real-root confinement"
 grep -q 'Real runner client configuration' "$work/window-setup.md" &&
   fail "the smoke summary claimed the workflow-level real-config hash"
 grep -q 'visual record only' "$work/window-setup.md" ||

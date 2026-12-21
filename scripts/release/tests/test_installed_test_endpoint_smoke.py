@@ -156,9 +156,13 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("LoopbackServer", text)
         self.assertIn(".fixture_config()", text)
         self.assertIn("write_loopback_sandbox", text)
-        self.assertIn('(allow network-outbound (remote ip \\"localhost:$port\\"))', text)
+        self.assertIn('(allow network-outbound (remote tcp \\"localhost:$port\\"))', text)
+        self.assertIn("(deny network-outbound (socket-domain AF_INET6))", text)
+        self.assertIn("(deny file-read*", text)
+        self.assertIn("(deny file-write*", text)
         self.assertIn("prove_sandbox_allows_only_fixture_loopback", text)
-        # The approved hosted input/OCR/bounds helpers are reused, not copied.
+        self.assertIn("prove_real_root_confinement", text)
+        self.assertIn("write_loopback_sandbox", text)
         self.assertIn("macos-hosted-input.swift", text)
         self.assertIn("macos-ocr-text.swift", text)
         self.assertIn("macos-window-bounds.swift", text)
@@ -170,9 +174,14 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("expected 600", text)
         self.assertIn("backup file is not private", text)
         self.assertIn("backup directory is not private", text)
+        self.assertIn("backup root is redirected", text)
         self.assertIn("Undo did not restore the exact original settings bytes", text)
         self.assertIn("authenticated", text)
         self.assertIn("visual record only", text)
+        self.assertIn("ANTHROPIC_AUTH_TOKEN", text)
+        self.assertIn(".baseline", text)
+        self.assertIn("fixture did not record the authenticated Models request", text)
+        self.assertIn('"-x", "-o"', text)
         # The synthetic key must never be printed or read back into a log.
         self.assertNotRegex(text, r"echo[^\n]*\$key")
         self.assertNotRegex(text, r"cat[^\n]*\$key")
@@ -187,11 +196,17 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn('"XDG_CACHE_HOME=$state_root/cache"', text)
         self.assertIn('"XDG_DATA_HOME=$state_root/data"', text)
         self.assertIn('"XDG_STATE_HOME=$state_root/state"', text)
-        self.assertIn("env -u CLAUDE_CONFIG_DIR -u CODEX_HOME", text)
-        self.assertIn('"PATH=$stub_root:$PATH"', text)
+        self.assertIn("env -i", text)
+        self.assertIn('"PATH=$stub_root"', text)
+        self.assertNotIn('"PATH=$stub_root:$PATH"', text)
+        self.assertNotIn("env -u CLAUDE_CONFIG_DIR", text)
         self.assertIn("must not contain a symlink", text)
         self.assertIn("must not carry an ACL", text)
         self.assertIn("not a direct child of RUNNER_TEMP", text)
+        # Tool paths are explicit arguments, never inherited exports.
+        self.assertNotIn('os.environ["SCREENCAPTURE"]', text)
+        self.assertNotIn('os.environ["XCRUN"]', text)
+        self.assertIn('"$SCREENCAPTURE" "$XCRUN"', text)
 
     def test_window_setup_never_relaxes_the_deny_all_ordinary_profile(self) -> None:
         text = SMOKE.read_text(encoding="utf-8")
@@ -206,39 +221,53 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         sys.platform == "darwin" and Path("/usr/bin/sandbox-exec").is_file(),
         "needs the actual macOS sandbox; do not synthesize a denial",
     )
-    def test_bounded_loopback_profile_allows_only_the_fixture_port(self) -> None:
+    def test_bounded_loopback_and_real_root_confinement_profiles(self) -> None:
         sys.path.insert(0, str(REPO_ROOT / "scripts" / "client-verification"))
         import loopback_server  # noqa: PLC0415
 
         server = loopback_server.LoopbackServer().start()
         try:
             with tempfile.TemporaryDirectory() as root:
+                real_home = Path(root) / "real-home"
+                (real_home / ".claude").mkdir(parents=True)
+                (real_home / ".claude" / "settings.json").write_text("real\n", encoding="utf-8")
                 driver = r'''
 set -euo pipefail
 . "$1"
-write_loopback_sandbox "$2/profile.sb" "$3"
+real_home="$4"
+write_loopback_sandbox "$2/profile.sb" "$3" "$real_home"
 prove_sandbox_allows_only_fixture_loopback "$2" "$2/profile.sb" "$3"
+prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
 '''
                 env = dict(os.environ, SANDBOX_EXEC="/usr/bin/sandbox-exec", PYTHON=sys.executable)
                 accepted = subprocess.run(
-                    ["bash", "-c", driver, "_", str(SMOKE), root, str(server.port)],
-                    capture_output=True, text=True, env=env, timeout=60)
+                    ["bash", "-c", driver, "_", str(SMOKE), root, str(server.port), str(real_home)],
+                    capture_output=True, text=True, env=env, timeout=90)
                 self.assertEqual(accepted.returncode, 0, accepted.stderr)
-                self.assertIn(f"fixture4=connected", accepted.stdout)
+                self.assertIn(
+                    "fixture4=connected sameport6=EPERM wrongport4=EPERM udp4=EPERM",
+                    accepted.stdout)
+                self.assertIn("real_roots=1 all_read_denied; write_rule=denied", accepted.stdout)
+                # The attached JSON reader would hold leaked real content; none was read.
+                self.assertEqual((real_home / ".claude" / "settings.json").read_text(), "real\n")
                 profile = (Path(root) / "profile.sb").read_text(encoding="utf-8")
                 self.assertIn(
-                    f'(allow network-outbound (remote ip "localhost:{server.port}"))', profile)
-                self.assertIn("(deny network-outbound)", profile)
-                self.assertIn("(deny network-inbound)", profile)
+                    f'(allow network-outbound (remote tcp "localhost:{server.port}"))', profile)
+                self.assertIn("(deny network-outbound (socket-domain AF_INET6))", profile)
+                self.assertIn("(deny file-read*", profile)
+                self.assertIn("(deny file-write*", profile)
+                self.assertIn(str(real_home.resolve()), profile)
                 self.assertNotIn("localhost:*", profile)
-                # Connect-only controls never reach the fixture's request recorder.
+                # Connect-only and stat-only controls never reach the request recorder.
                 self.assertEqual(server.evidence, [])
                 wrong = server.port + 1 if server.port < 65535 else server.port - 1
                 denied = subprocess.run(
-                    ["bash", "-c", driver, "_", str(SMOKE), root, str(wrong)],
-                    capture_output=True, text=True, env=env, timeout=60)
+                    ["bash", "-c", driver, "_", str(SMOKE), root, str(wrong), str(real_home)],
+                    capture_output=True, text=True, env=env, timeout=90)
                 self.assertNotEqual(denied.returncode, 0)
                 self.assertEqual(denied.stdout, "")
+                # The canary write-rule check never touched a real path.
+                self.assertFalse((real_home / ".claude" / "canary").exists())
         finally:
             server.stop()
 
