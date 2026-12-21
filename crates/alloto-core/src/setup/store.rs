@@ -2211,6 +2211,7 @@ mod validation_tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "writes synthetic files; requires independently proven OS-level isolation"]
     fn rollback_recreates_a_missing_target_only_from_its_verified_backup() {
@@ -2242,6 +2243,7 @@ mod validation_tests {
         assert_eq!(fs::read(&reverse).unwrap(), b"after");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn rollback_record_fixture(
         reverse: bool,
         forward: bool,
@@ -2310,6 +2312,7 @@ mod validation_tests {
         (temp, record, forward_path, reverse_path)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn rollback_restores_the_forward_sibling_after_the_output_was_moved() {
         let (_temp, record, forward, reverse) = rollback_record_fixture(true, true);
@@ -2320,6 +2323,7 @@ mod validation_tests {
         assert_eq!(fs::read(&reverse).unwrap(), b"after");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn rollback_publishes_the_reserved_restore_stage_without_a_forward_sibling() {
         let (_temp, record, _forward, reverse) = rollback_record_fixture(true, false);
@@ -2329,6 +2333,60 @@ mod validation_tests {
         assert_eq!(fs::read(&path).unwrap(), b"before");
         assert_eq!(fsops::object_identity(&path).unwrap(), restore_identity);
         assert_eq!(fs::read(&reverse).unwrap(), b"after");
+    }
+
+    /// On a platform without the pinned-parent primitives, rollback must refuse
+    /// before touching anything: a structured fail-closed error, the target
+    /// bytes unchanged, and no displacement or restore sibling created.
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[test]
+    fn rollback_refuses_before_modifying_files_on_an_unsupported_platform() {
+        let temp = test_tempdir();
+        let home = temp.path().join("home");
+        let state = temp.path().join("state");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let context = test_context("claude-code", &home, &state, Platform::MacOs);
+        let path = home.join(".claude/settings.json");
+        fs::write(&path, b"before").unwrap();
+        let record = Record {
+            schema_version: 1,
+            target_key: context.key(),
+            client_id: "claude-code".to_owned(),
+            scope: "native".to_owned(),
+            mutation_id: "m-unsupported-rollback".to_owned(),
+            operation: "configure".to_owned(),
+            status: "pending".to_owned(),
+            phase: "written".to_owned(),
+            files: vec![FileRecord {
+                path: path.display().to_string(),
+                private: true,
+                existed: true,
+                before_hash: Some(hash_of(b"before")),
+                after_hash: Some(hash_of(b"after")),
+                rollback_existed: true,
+                rollback_hash: Some(hash_of(b"before")),
+                credential: false,
+                source_absent: false,
+                parents: Vec::new(),
+                mode: Some(0o600),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            rollback_record(&record, None).unwrap_err().code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert_eq!(
+            rollback_record(&record, None).unwrap_err().code,
+            ErrorCode::UnsupportedReplace
+        );
+
+        assert_eq!(fs::read(&path).unwrap(), b"before");
+        assert_eq!(fs::read_dir(home.join(".claude")).unwrap().count(), 1);
+        assert!(!record.displaced_path(&record.files[0]).exists());
+        assert!(!record.rollback_displaced_path(&record.files[0]).exists());
     }
 
     #[cfg(unix)]
