@@ -1,0 +1,269 @@
+"""Offline contract and summary tests for the signed-archive acceptance lane.
+
+These run in the workflow's independent `signed-archive` job, not in the
+default Settings suite: the Settings contract step discovers only
+``test_hosted_arm64_acceptance.py``. Nothing here builds, installs, launches,
+signs, or uploads anything; the summary script is executed with temporary
+result documents and step outcomes.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[2]
+WORKFLOW = REPO_ROOT / ".github" / "workflows" / "desktop-hosted-arm64-acceptance.yml"
+
+
+class SignedArchiveLaneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.text = WORKFLOW.read_text(encoding="utf-8")
+        self.job = self.text.split("\n  signed_archive:\n", 1)[1]
+
+    def test_the_same_trusted_guard_and_checkout_run_first(self) -> None:
+        first = re.search(r"(?m)^      - name: (.+)$", self.job)
+        self.assertIsNotNone(first)
+        self.assertEqual(
+            first.group(1),
+            "Guard exact workflow, repository, main dispatch, and reviewed SHA",
+        )
+        guard = self.job.index(
+            "- name: Guard exact workflow, repository, main dispatch, and reviewed SHA")
+        checkout = self.job.index(
+            "- name: Checkout the reviewed commit and full tracked history")
+        verify = self.job.index(
+            "- name: Verify checked-out HEAD is the reviewed commit")
+        self.assertLess(guard, checkout)
+        self.assertLess(checkout, verify)
+        # The same guard text appears once per independent job, byte for byte.
+        self.assertEqual(self.text.count(
+            '= "alloto-ai/alloto-desktop/.github/workflows/'
+            'desktop-hosted-arm64-acceptance.yml@refs/heads/main"'), 2)
+        self.assertEqual(self.text.count(
+            'fail "reviewed_sha must equal the main dispatch GITHUB_SHA"'), 2)
+        self.assertIn("ref: ${{ github.sha }}", self.job)
+        self.assertIn("fetch-depth: 0", self.job)
+        self.assertIn("persist-credentials: false", self.job)
+
+    def test_it_builds_the_old_dmg_and_the_actual_new_archive(self) -> None:
+        self.assertIn("build_pair.py", self.job)
+        self.assertIn("--old-commit 0a8c74b", self.job)
+        self.assertIn("--old-version 0.1.0", self.job)
+        self.assertIn('--new-commit "$REVIEWED_SHA"', self.job)
+        self.assertIn("--new-version 0.1.1", self.job)
+        self.assertIn("--retain-archive", self.job)
+        self.assertIn("cargo install cargo-packager --version =0.11.8 --locked",
+                      self.job)
+        self.assertNotIn("--features", self.job)
+
+    def test_the_input_facts_come_from_the_run_and_the_pair_manifest(self) -> None:
+        self.assertIn("archive_input.py", self.job)
+        self.assertIn('--manifest "$RUNNER_TEMP/alloto-hosted-archive-pair/manifest.json"',
+                      self.job)
+        self.assertIn('--output "$RUNNER_TEMP/hosted-archive-input.json"', self.job)
+
+    def test_it_invokes_the_existing_archive_trial_unchanged(self) -> None:
+        self.assertIn("scripts/release/upgrade/macos_hosted_archive_trial.py", self.job)
+        self.assertIn('--input "$facts"', self.job)
+        self.assertIn('--old-dmg "$pair/$old"', self.job)
+        self.assertIn('--archive "$pair/$new"', self.job)
+        for forbidden in ("--staged-archive", "--staged-dmg", "--phase",
+                          "--scratch-parent", "--skip", "--no-verify"):
+            self.assertNotIn(forbidden, self.job)
+
+    def test_the_summary_reports_both_lanes_without_retention_or_prod_claims(self) -> None:
+        tail = self.job.split(
+            "Record the separate signed apply and failure outcomes and non-claims", 1
+        )[1]
+        self.assertIn("Apply lane", tail)
+        self.assertIn("Failure lane", tail)
+        self.assertIn("exit-23", tail)
+        self.assertIn("signed-loopback", tail)
+        self.assertIn("transient test signing", tail)
+        self.assertIn("no Settings or Key retention claim", tail)
+        self.assertIn("Not a live or production update", tail)
+        self.assertIn("reported separately and is not native evidence", tail)
+        self.assertIn("Not attempted", tail)
+        self.assertIn("not attempted", tail)
+        self.assertIn("not proven", tail)
+
+    def test_the_contract_step_runs_these_offline_tests(self) -> None:
+        self.assertIn("-p 'test_hosted_arm64_signed_archive.py'", self.job)
+        self.assertIn("scripts/release/upgrade/tests", self.job)
+        self.assertIn("test_macos_hosted_archive_trial.py", self.job)
+        self.assertIn("test_hosted_archive_input.py", self.job)
+        self.assertNotIn("test_hosted_arm64_acceptance.py", self.job)
+
+    def test_the_default_settings_suite_stays_free_of_these_archive_tests(self) -> None:
+        settings_job = self.text.split("\n  acceptance:\n", 1)[1].split(
+            "\n  signed_archive:", 1)[0]
+        self.assertIn("-p 'test_hosted_arm64_acceptance.py'", settings_job)
+        self.assertNotIn("test_hosted_arm64_signed_archive.py", settings_job)
+        self.assertNotIn("test_macos_hosted_archive_trial.py", settings_job)
+        self.assertNotIn("test_hosted_archive_input.py", settings_job)
+        settings_tests = (HERE / "test_hosted_arm64_acceptance.py").read_text(
+            encoding="utf-8")
+        self.assertNotIn("class SignedArchive", settings_tests)
+
+    def test_it_keeps_the_read_only_manual_contract(self) -> None:
+        for forbidden in ("secrets.", "environment:", "actions/upload",
+                          "gh release", "aws s3", "notarize",
+                          "loopback_server", "127.0.0.1", "test-endpoint",
+                          "ALLOTO_TEST_ENDPOINT_PORT", "sudo"):
+            self.assertNotIn(forbidden, self.job)
+
+
+class SignedArchiveSummaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        text = WORKFLOW.read_text(encoding="utf-8")
+        self.job = text.split("\n  signed_archive:\n", 1)[1]
+        marker = "python3 - <<'PY'"
+        after = self.job.split(marker, 1)[1].split("\n", 1)[1]
+        self.script = textwrap.dedent(after.split("\n          PY\n", 1)[0])
+
+    def render(self, result: dict | None, **outcomes: str) -> str:
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "result.json"
+            if result is not None:
+                path.write_text(json.dumps(result), encoding="utf-8")
+            env = dict(os.environ, RESULT_PATH=str(path))
+            for name in ("guard", "verify", "contract", "packager", "pair",
+                         "input", "trial"):
+                env[f"{name.upper()}_OUTCOME"] = outcomes.get(name, "success")
+            completed = subprocess.run(
+                [sys.executable, "-"], input=self.script, text=True,
+                capture_output=True, env=env, check=False,
+            )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        return completed.stdout
+
+    def ready(self) -> dict:
+        return {
+            "status": "ready",
+            "signed_evidence": True,
+            "lanes": {
+                "success": {"apply": {"status": "ready",
+                                      "verified_version": "0.1.1",
+                                      "executable_sha256": "e" * 64}},
+                "failure": {"fail": {
+                    "status": "restored",
+                    "attempted_version": "0.1.1",
+                    "restored": {"version": "0.1.0"},
+                    "controlled_failure": {"exit_code": 23,
+                                           "window_after_failure": "absent"},
+                }},
+            },
+        }
+
+    def assert_lane_rows(self, summary: str, *, apply: bool, failure: bool) -> None:
+        self.assertEqual("status=ready version=0.1.1" in summary, apply)
+        self.assertEqual("status=restored attempted=0.1.1" in summary, failure)
+
+    def test_a_ready_trial_reports_both_independent_lanes(self) -> None:
+        summary = self.render(self.ready())
+        self.assertIn("Apply lane", summary)
+        self.assertIn("status=ready version=0.1.1 executable=", summary)
+        self.assertIn("Failure lane", summary)
+        self.assertIn("status=restored attempted=0.1.1 restored=0.1.0", summary)
+        self.assertIn("exit=23 window_after_failure=absent", summary)
+        self.assertIn("no Settings or Key retention claim", summary)
+        self.assertIn("Not a live or production update", summary)
+
+    def test_a_failed_trial_claims_no_lane_result(self) -> None:
+        failed = {"status": "failed", "error": "the hosted archive input is missing",
+                  "signed_evidence": False}
+        summary = self.render(failed, trial="failure")
+        self.assertIn("Not proven", summary)
+        self.assert_lane_rows(summary, apply=False, failure=False)
+        self.assertIn("not proven", summary)
+        self.assertIn("no Settings or Key retention claim", summary)
+
+    def test_a_ready_document_from_a_failed_step_still_claims_no_lane(self) -> None:
+        summary = self.render(self.ready(), trial="failure")
+        self.assert_lane_rows(summary, apply=False, failure=False)
+        self.assertIn("the trial step did not succeed", summary)
+
+    def test_an_unreadable_or_absent_result_is_not_proven(self) -> None:
+        for result in (None, {"status": "ready"}):
+            with self.subTest(result=result):
+                summary = self.render(result)
+                self.assertIn("Not proven", summary)
+                self.assert_lane_rows(summary, apply=False, failure=False)
+
+    def test_a_refused_guard_or_incomplete_setup_marks_lanes_not_attempted(self) -> None:
+        for outcomes in ({"guard": "failure"}, {"verify": "failure"},
+                         {"contract": "failure"}, {"packager": "failure"},
+                         {"pair": "failure"}, {"input": "skipped"}):
+            with self.subTest(outcomes=outcomes):
+                summary = self.render(self.ready(), **outcomes)
+                self.assertIn("Not attempted", summary)
+                self.assertNotIn("Not proven", summary)
+                self.assert_lane_rows(summary, apply=False, failure=False)
+                self.assertEqual(summary.count("not attempted"), 2)
+
+    def test_a_skipped_trial_step_marks_lanes_not_attempted(self) -> None:
+        summary = self.render(None, trial="skipped")
+        self.assertIn("Not attempted", summary)
+        self.assertNotIn("Not proven", summary)
+        self.assert_lane_rows(summary, apply=False, failure=False)
+
+    def test_a_rejected_or_missing_lane_never_renders_a_proof_row(self) -> None:
+        rejected = self.ready()
+        rejected["lanes"]["failure"]["fail"]["status"] = "rejected"
+        summary = self.render(rejected)
+        self.assert_lane_rows(summary, apply=True, failure=False)
+        self.assertIn("status='rejected'", summary)
+
+        partial = self.ready()
+        del partial["lanes"]["success"]
+        summary = self.render(partial)
+        self.assert_lane_rows(summary, apply=False, failure=True)
+        self.assertIn("no independent apply record", summary)
+
+    def test_a_malformed_or_incomplete_lane_record_is_not_proven(self) -> None:
+        mutations = {
+            "apply": (
+                lambda report: report["lanes"]["success"].__setitem__("apply", "ready"),
+                lambda report: report["lanes"]["success"]["apply"].pop(
+                    "executable_sha256"),
+                lambda report: report["lanes"]["success"]["apply"].pop(
+                    "verified_version"),
+            ),
+            "failure": (
+                lambda report: report["lanes"]["failure"]["fail"].pop(
+                    "controlled_failure"),
+                lambda report: report["lanes"]["failure"]["fail"]["restored"].pop(
+                    "version"),
+                lambda report: report["lanes"]["failure"]["fail"][
+                    "controlled_failure"].pop("exit_code"),
+            ),
+        }
+        for lane, cases in mutations.items():
+            for mutate in cases:
+                with self.subTest(lane=lane):
+                    report = self.ready()
+                    mutate(report)
+                    summary = self.render(report)
+                    self.assertIn("not proven", summary)
+                    self.assert_lane_rows(summary, apply=lane != "apply",
+                                          failure=lane != "failure")
+
+    def test_unsigned_evidence_is_reported_as_host_only(self) -> None:
+        ready = self.ready()
+        ready["signed_evidence"] = False
+        summary = self.render(ready)
+        self.assertIn("signed_evidence is not true", summary)
+        self.assert_lane_rows(summary, apply=True, failure=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

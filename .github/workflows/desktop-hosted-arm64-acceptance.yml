@@ -20,7 +20,8 @@
 #
 # The pair is built with the ordinary (non-test) Cargo feature set. There is no
 # test endpoint, loopback worker, Key/Test/Save action, signing, or notarization
-# in this job, so an unavailable Key or signing cannot influence its result.
+# in the Settings job, so an unavailable Key or signing cannot influence its
+# result.
 #
 # Input is required, not assumed: before each PID-targeted event the helper
 # checks the installed PID is frontmost/active and its captured layer-0 window
@@ -47,7 +48,9 @@
 # (exact exit-23 fault then old-bundle restore) lanes stay independent. That
 # lane claims only archive verification, install, launch, and restore: no Key
 # or Settings retention, and no live, production, updater-driven, release, or
-# deployment update.
+# deployment update. Staging is the #90 signed-loopback path with in-process
+# transient test signing only, so it adds no production key and is not the Key
+# test endpoint or a Key loopback.
 #
 # workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
 # no environment, no write token, no self-hosted or paid runner, no upload, and
@@ -342,6 +345,8 @@ jobs:
             -p 'test_macos_hosted_archive_trial.py' -v
           python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
             -p 'test_hosted_archive_input.py' -v
+          python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
+            -p 'test_hosted_arm64_signed_archive.py' -v
           python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py --help >/dev/null
           python3 -B scripts/upgrade-tests/macos-overlay/archive_input.py --help >/dev/null
 
@@ -420,77 +425,163 @@ jobs:
                            "input", "trial")
           }
           lines = ["### Hosted ARM64 signed archive apply/failure outcome", ""]
+
+          blocked = None
           if outcomes["guard"] != "success" or outcomes["verify"] != "success":
-              lines.append(
+              blocked = (
                   "- Not attempted: the exact main-dispatch reviewed-SHA guard or "
                   "HEAD verification did not pass. No build, install, apply, "
                   "failure, or update result is claimed."
               )
           elif any(outcomes[name] != "success"
                    for name in ("contract", "packager", "pair", "input")):
-              lines.append(
+              blocked = (
                   "- Not attempted: the offline tests, the pinned cargo-packager, "
                   "the old DMG and new .app.tar.gz pair, or the input facts did not "
                   "complete. Nothing was installed or launched and no apply, "
                   "failure, or update result is claimed."
               )
-          else:
+
+
+          def attempt_state():
+              """Not attempted unless the setup passed and the trial step ran."""
+              if blocked is not None or outcomes["trial"] in (None, "skipped"):
+                  return "not attempted"
+              return "not proven"
+
+
+          def text_of(record, key):
+              value = record.get(key) if isinstance(record, dict) else None
+              return value if isinstance(value, str) and value else None
+
+
+          def record_of(document, lane, step):
+              if not isinstance(document, dict):
+                  return None
+              lanes = document.get("lanes")
+              if not isinstance(lanes, dict) or not isinstance(lanes.get(lane), dict):
+                  return None
+              return lanes[lane].get(step)
+
+
+          def unproven(label, reason):
+              return (f"- {label}: {attempt_state()}: {reason}, "
+                      "so no lane result is claimed.")
+
+
+          def apply_lines(document):
+              label = ("Apply lane (independent signed receipt, actual new "
+                       ".app.tar.gz)")
+              record = record_of(document, "success", "apply")
+              if not isinstance(record, dict):
+                  return [unproven(label, "this run left no independent apply record")]
+              if outcomes["trial"] != "success":
+                  return [unproven(label, "the trial step did not succeed")]
+              status = record.get("status")
+              version = text_of(record, "verified_version")
+              executable = text_of(record, "executable_sha256")
+              if status != "ready" or version is None or executable is None:
+                  return [unproven(
+                      label,
+                      f"its record status={status!r} is not a complete ready record",
+                  )]
+              return [f"- {label}: status={status} version={version} "
+                      f"executable={executable}"]
+
+
+          def failure_lines(document):
+              label = ("Failure lane (independent, exact exit-23 fault then old "
+                       "restore)")
+              record = record_of(document, "failure", "fail")
+              if not isinstance(record, dict):
+                  return [unproven(label, "this run left no independent failure record")]
+              if outcomes["trial"] != "success":
+                  return [unproven(label, "the trial step did not succeed")]
+              status = record.get("status")
+              attempted = text_of(record, "attempted_version")
+              restored = text_of(record.get("restored"), "version")
+              controlled = record.get("controlled_failure")
+              if not isinstance(controlled, dict):
+                  controlled = {}
+              exit_code = controlled.get("exit_code")
+              window = text_of(controlled, "window_after_failure")
+              if (
+                  status != "restored"
+                  or attempted is None
+                  or restored is None
+                  or isinstance(exit_code, bool)
+                  or not isinstance(exit_code, int)
+                  or window is None
+              ):
+                  return [unproven(
+                      label,
+                      f"its record status={status!r} is not a complete restored "
+                      "record",
+                  )]
+              return [f"- {label}: status={status} attempted={attempted} "
+                      f"restored={restored} exit={exit_code} "
+                      f"window_after_failure={window}"]
+
+
+          document = None
+          if blocked is None:
               try:
                   with open(os.environ["RESULT_PATH"], encoding="utf-8") as stream:
-                      report = json.load(stream)
-              except (OSError, ValueError):
-                  report = None
-              if not isinstance(report, dict):
+                      document = json.load(stream)
+              except (KeyError, OSError, ValueError):
+                  document = None
+              if not isinstance(document, dict):
+                  document = None
+
+          if blocked is not None:
+              lines.append(blocked)
+          elif document is None:
+              if attempt_state() == "not attempted":
+                  lines.append(
+                      "- Not attempted: the trial step did not run. No apply, "
+                      "failure, or update result is claimed."
+                  )
+              else:
                   lines.append(
                       "- Not proven: the trial left no readable result document. "
                       "No apply, failure, or update result is claimed."
                   )
-              elif outcomes["trial"] != "success" or report.get("status") != "ready":
-                  lines.append(
-                      "- Not proven: the independent lanes exited non-zero; "
-                      f"status={report.get('status')!r} "
-                      f"error={report.get('error')!r}. No apply, failure, or "
-                      "update result is claimed."
-                  )
-              else:
-                  try:
-                      apply = report["lanes"]["success"]["apply"]
-                      failure = report["lanes"]["failure"]["fail"]
-                      lines.extend([
-                          "- Apply lane (independent signed receipt, actual new "
-                          f".app.tar.gz): status={apply['status']} "
-                          f"version={apply['verified_version']} "
-                          f"executable={apply['executable_sha256']}",
-                          "- Failure lane (independent, exact exit-23 fault then old "
-                          f"restore): status={failure['status']} "
-                          f"attempted={failure['attempted_version']} "
-                          f"restored={failure['restored']['version']} "
-                          f"exit={failure['controlled_failure']['exit_code']} "
-                          "window_after_failure="
-                          f"{failure['controlled_failure']['window_after_failure']}",
-                      ])
-                  except (KeyError, TypeError):
-                      lines.append(
-                          "- Not proven: the result document does not carry both "
-                          "independent lane records. No apply, failure, or update "
-                          "result is claimed."
-                      )
-                  if report.get("signed_evidence") is not True:
-                      lines.append(
-                          "- Not proven: signed_evidence is not true, so the two "
-                          "lanes are host-only evidence."
-                      )
+          elif document.get("status") != "ready" or outcomes["trial"] != "success":
+              lines.append(
+                  "- Not proven: the trial step did not complete; "
+                  f"status={document.get('status')!r} "
+                  f"error={document.get('error')!r}. No apply, failure, or "
+                  "update result is claimed."
+              )
+
+          lines.extend(apply_lines(document if blocked is None else None))
+          lines.extend(failure_lines(document if blocked is None else None))
+
+          if (
+              document is not None
+              and document.get("status") == "ready"
+              and document.get("signed_evidence") is not True
+          ):
+              lines.append(
+                  "- Not proven: signed_evidence is not true, so the lane rows "
+                  "above are host-only evidence."
+              )
+
           lines.extend([
               "",
               "- Scope: this job proves only archive verification, installation, "
-              "launch, and the exact exit-23 failure with old-version restore in "
-              "two independent lanes. It makes no Settings or Key retention claim, "
-              "because no Settings edit, credential, loopback worker, test "
-              "endpoint, or signing trust is involved.",
-              "- Not a live or production update: the archive is unsigned, "
-              "locally built, and handed straight to the trial driver. No update "
-              "source, production key, artifact upload, release, publication, "
-              "deployment, or client config is involved.",
+              "launch, and the exact exit-23 failure with old-version restore, and "
+              "only for the lanes whose rows above are complete. It makes "
+              "no Settings or Key retention claim: no Settings edit, "
+              "Keychain write, Key/Test/Save action, or Key material is involved.",
+              "- Staging is the #90 signed-loopback path with in-process "
+              "transient test signing only: the locally built archive is signed by "
+              "that test path, staged in a fresh lane workspace, and handed to the "
+              "unmodified native driver. It is not a production key, and this is "
+              "not the Key test endpoint or a Key loopback.",
+              "- Not a live or production update: there is no production update "
+              "source, live updater channel, artifact upload, release, publication, "
+              "deployment, or client config here.",
               "- The Rust synthetic catalog rollback is reported separately and is not native evidence.",
               "",
           ])

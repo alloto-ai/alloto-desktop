@@ -305,8 +305,8 @@ reviewed merged `origin/main` commit with the trusted, tracked `build_pair.py`
 and the pinned `cargo-packager` `0.11.8` into two real unsigned DMGs, then
 installs the old DMG read-only into a throwaway Applications root and drives the
 installed ordinary window with the same window-only screenshot and Vision OCR
-helpers, but with hosted-only synthetic input. No Tart guest, artifact upload,
-release, test endpoint, loopback worker, or Key action is used.
+helpers, but with hosted-only synthetic input. That Settings row uses no Tart
+guest, artifact upload, release, test endpoint, loopback worker, or Key action.
 
 The pair uses the ordinary (non-test) Cargo feature set. The acceptance proves
 only the ordinary Settings language choice: it verifies the DMG, mounted and
@@ -338,4 +338,6 @@ that manifest into the archive-trial input facts with
 and runs `scripts/release/upgrade/macos_hosted_archive_trial.py` unchanged. Its
 success (apply) and failure (exact exit-23 then old restore) lanes stay
 separate; the summary claims no Key or Settings retention and no live or
-production update.
+production update. It also states that staging is the #90 signed-loopback
+path with in-process transient test signing only, so it is not a production
+key and not the Key test endpoint or a Key loopback.
