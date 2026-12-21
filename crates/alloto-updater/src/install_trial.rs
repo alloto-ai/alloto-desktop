@@ -822,7 +822,23 @@ fn is_safe_file_name(name: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    /// A sibling test that spawns a subprocess forks this process first, so the
+    /// child briefly inherits the advisory lock fd until it execs and CLOEXEC
+    /// closes it. Wait for that release instead of treating it as a leaked lock.
+    fn reopen_after_inherited_fork(path: &Path) -> InstallTrial {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match InstallTrial::open(path) {
+                Ok(trial) => return trial,
+                Err(TrialError::Locked { .. }) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("reopen after drop failed: {error}"),
+            }
+        }
+    }
 
     #[test]
     fn a_visible_clear_after_failed_sync_never_authorizes_payload_deletion() {
@@ -873,7 +889,7 @@ mod tests {
         assert_eq!(fs::read(&payload).unwrap(), bytes);
         drop(trial);
 
-        let mut reopened = InstallTrial::open(&path).unwrap();
+        let mut reopened = reopen_after_inherited_fork(&path);
         assert_eq!(reopened.discard_previous().unwrap(), None);
         assert_eq!(
             fs::read(&payload).unwrap(),

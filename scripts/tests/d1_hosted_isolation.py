@@ -82,17 +82,19 @@ EXPECTED_TESTS = (
     "setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash",
     "setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle",
     "setup::store::tests::undo_recovers_on_both_sides_of_archiving_the_active_record",
-    "setup::store::tests::rollback_recreates_a_missing_target_only_from_its_verified_backup",
+    "setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup",
 )
 EXPECTED_COUNTS = {"execute": 16, "fsops": 3, "store": 2}
 
 # This repository uses SHA-256 object names, so a full commit is 64 hex chars.
 PINNED_CANDIDATE_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 TEST_NAME_PATTERN = re.compile(
-    r"^setup::(execute|fsops|store)::tests::[a-z0-9_]+$"
+    r"^setup::(?:execute|fsops)::tests::[a-z0-9_]+$"
+    r"|^setup::store::(?:tests|validation_tests)::[a-z0-9_]+$"
 )
 LIST_LINE_PATTERN = re.compile(
-    r"^setup::(execute|fsops|store)::tests::[a-z0-9_]+: test$"
+    r"^setup::(?:execute|fsops)::tests::[a-z0-9_]+: test$"
+    r"|^setup::store::(?:tests|validation_tests)::[a-z0-9_]+: test$"
 )
 RESULT_LINE_PATTERN = re.compile(
     r"^test (setup::[a-z0-9_:]+) \.\.\. (ok|FAILED|ignored)$"
@@ -745,22 +747,24 @@ def validate_runner_namespace(
     return home
 
 
-def snapshot(paths: list[Path]) -> list[tuple]:
+def snapshot(paths: list[Path], *, fail_closed: bool = False) -> list[tuple]:
+    """Snapshot trees; strict callers classify every entry with checked lstat."""
     entries: set[tuple] = set()
 
-    def record(item: Path) -> None:
+    def record(item: Path) -> bool:
         info = item.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
             raise GuardFailed(f"redirected synthetic entry: {item}")
+        is_dir = stat.S_ISDIR(info.st_mode)
         digest = ""
         if stat.S_ISREG(info.st_mode):
             digest = hashlib.sha256(item.read_bytes()).hexdigest()
-        elif not stat.S_ISDIR(info.st_mode):
+        elif not is_dir:
             raise GuardFailed(f"unsupported synthetic entry: {item}")
         entries.add(
             (
                 str(item),
-                "dir" if stat.S_ISDIR(info.st_mode) else "file",
+                "dir" if is_dir else "file",
                 info.st_dev,
                 info.st_ino,
                 info.st_uid,
@@ -772,9 +776,21 @@ def snapshot(paths: list[Path]) -> list[tuple]:
                 digest,
             )
         )
+        return is_dir
+
+    def record_tree(item: Path) -> None:
+        if record(item):
+            for entry in item.iterdir():
+                record_tree(entry)
 
     for path in paths:
         canonical_existing(path)
+        if fail_closed:
+            try:
+                record_tree(path)
+            except OSError:
+                raise GuardFailed("could not traverse a protected tree") from None
+            continue
         record(path)
         if not path.is_dir():
             continue

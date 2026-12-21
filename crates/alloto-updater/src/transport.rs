@@ -65,6 +65,120 @@ pub const TRIAL_MAX_IN_MEMORY_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum bytes read from a response body at once while enforcing a cap.
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
+/// One bounded progress observation for an artifact download attempt.
+///
+/// Every observation belongs to exactly one trusted source attempt. `downloaded`
+/// counts only bytes actually read from that attempt's body and never exceeds
+/// `total`, which is the exact signed artifact size. A mirror retry starts a new
+/// attempt at zero, so callers must not add counts across attempts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArtifactProgress {
+    source: DownloadSource,
+    downloaded: u64,
+    total: u64,
+}
+
+impl ArtifactProgress {
+    /// The trusted host this attempt is using.
+    pub const fn source(self) -> DownloadSource {
+        self.source
+    }
+
+    /// Bytes actually read in this attempt so far.
+    pub const fn downloaded(self) -> u64 {
+        self.downloaded
+    }
+
+    /// Exact artifact size from the selected signed plan.
+    pub const fn total(self) -> u64 {
+        self.total
+    }
+
+    /// Bytes still needed to reach `total` in this attempt.
+    pub const fn remaining(self) -> u64 {
+        self.total.saturating_sub(self.downloaded)
+    }
+
+    /// Whether this attempt has read exactly the selected artifact size.
+    ///
+    /// This says nothing about verification. Only
+    /// [`ArtifactProgressObserver::verified`] follows the exact-size, SHA-256,
+    /// and detached-signature checks.
+    pub const fn is_complete(self) -> bool {
+        self.downloaded == self.total
+    }
+}
+
+/// Observes bounded progress for the actual verified-artifact download path.
+///
+/// The transport calls these methods synchronously on its own thread. Default
+/// implementations do nothing, so an observer can implement only the events it
+/// needs; `()` is the no-progress observer.
+///
+/// [`Self::attempt_started`] and [`Self::bytes_downloaded`] report only body
+/// bytes actually read for the selected artifact. The catalog fetch never
+/// reports progress. A mirror retry starts a fresh attempt with
+/// `downloaded == 0`.
+///
+/// [`Self::verified`] is called only after the crate's independent exact-size,
+/// SHA-256, and detached-signature checks succeed for the final bytes. A
+/// completed byte count is not a verification claim.
+pub trait ArtifactProgressObserver {
+    /// A source attempt is about to request the artifact.
+    ///
+    /// This fires before the request, so an attempt that is missing or
+    /// unavailable still reports `downloaded == 0` rather than looking like a
+    /// successful empty download.
+    fn attempt_started(&mut self, _progress: ArtifactProgress) {}
+
+    /// More actual artifact body bytes were read in this attempt.
+    ///
+    /// `downloaded` counts accepted bytes only and is capped by the plan's exact
+    /// size. The extra one-byte oversize probe is never reported.
+    fn bytes_downloaded(&mut self, _progress: ArtifactProgress) {}
+
+    /// The final artifact bytes passed independent size, SHA-256, and signature
+    /// verification for this exact plan.
+    fn verified(&mut self, _plan: &UpdatePlan) {}
+}
+
+impl ArtifactProgressObserver for () {}
+
+/// Reports one source attempt's actual reads without changing the transport.
+struct AttemptProgress<'a> {
+    observer: &'a mut dyn ArtifactProgressObserver,
+    source: DownloadSource,
+    total: u64,
+}
+
+impl<'a> AttemptProgress<'a> {
+    fn start(
+        observer: &'a mut dyn ArtifactProgressObserver,
+        source: DownloadSource,
+        total: u64,
+    ) -> Self {
+        observer.attempt_started(ArtifactProgress {
+            source,
+            downloaded: 0,
+            total,
+        });
+        Self {
+            observer,
+            source,
+            total,
+        }
+    }
+
+    fn recorded(&mut self, downloaded: u64) {
+        debug_assert!(downloaded <= self.total);
+        self.observer.bytes_downloaded(ArtifactProgress {
+            source: self.source,
+            downloaded,
+            total: self.total,
+        });
+    }
+}
+
 /// Timeouts and request identity for the real HTTP client.
 ///
 /// The catalog and artifact paths use the same configuration. The body cap is
@@ -654,6 +768,7 @@ pub fn download_catalog_bytes<T: HttpTransport + ?Sized>(
         Route::Primary,
         "application/json",
         MAX_ENVELOPE_BYTES as u64,
+        None,
     )
 }
 
@@ -693,6 +808,35 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
     config: &TransportConfig,
     key: &UpdateKey,
 ) -> Result<ArtifactDownload, CheckError> {
+    fetch_verified_artifact_with_progress(plan, sources, transport, config, key, &mut ())
+}
+
+/// Fetch and verify the selected artifact while reporting bounded byte
+/// progress for each actual attempt.
+///
+/// The behavior is identical to [`fetch_verified_artifact`]: the same plan,
+/// byte cap, source order, fallback eligibility, and independent verification.
+/// The observer only observes. It is not called for the catalog or for a
+/// check-only request, and it cannot change the selected source or plan.
+///
+/// Each primary or mirror attempt starts with `downloaded == 0`. Actual body
+/// reads are reported with the plan's exact size as `total`, and the one-byte
+/// oversize probe is never reported. [`ArtifactProgressObserver::verified`]
+/// fires only after the final bytes pass exact-size, SHA-256, and signature
+/// verification; a completed count or a successful HTTP status is not a
+/// verification claim.
+pub fn fetch_verified_artifact_with_progress<T, P>(
+    plan: &UpdatePlan,
+    sources: &ReleaseSources,
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    progress: &mut P,
+) -> Result<ArtifactDownload, CheckError>
+where
+    T: HttpTransport + ?Sized,
+    P: ArtifactProgressObserver,
+{
     let limit = plan.artifact().size;
     if limit > TRIAL_MAX_IN_MEMORY_BYTES {
         // Terminal before any artifact request: this is a trial in-memory
@@ -705,15 +849,21 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
     }
     let [primary, fallback] = sources.download_targets(plan);
 
-    let primary_error = match fetch_bounded(
-        transport,
-        config,
-        &primary.url,
-        route_for(primary.source),
-        "application/octet-stream",
-        limit,
-    ) {
-        Ok(bytes) => return verify(plan, bytes, key),
+    let primary_result = {
+        let mut attempt = AttemptProgress::start(&mut *progress, primary.source, limit);
+        fetch_bounded(
+            transport,
+            config,
+            &primary.url,
+            route_for(primary.source),
+            "application/octet-stream",
+            limit,
+            Some(&mut attempt),
+        )
+    };
+
+    let primary_error = match primary_result {
+        Ok(bytes) => return verify(plan, bytes, key, &mut *progress),
         Err(error)
             if error.is_availability_failure() || matches!(error, DownloadError::NotFound) =>
         {
@@ -722,15 +872,21 @@ pub fn fetch_verified_artifact<T: HttpTransport + ?Sized>(
         Err(error) => return Err(error.into()),
     };
 
-    match fetch_bounded(
-        transport,
-        config,
-        &fallback.url,
-        route_for(fallback.source),
-        "application/octet-stream",
-        limit,
-    ) {
-        Ok(bytes) => verify(plan, bytes, key),
+    let fallback_result = {
+        let mut attempt = AttemptProgress::start(&mut *progress, fallback.source, limit);
+        fetch_bounded(
+            transport,
+            config,
+            &fallback.url,
+            route_for(fallback.source),
+            "application/octet-stream",
+            limit,
+            Some(&mut attempt),
+        )
+    };
+
+    match fallback_result {
+        Ok(bytes) => verify(plan, bytes, key, &mut *progress),
         Err(DownloadError::NotFound) if matches!(primary_error, DownloadError::NotFound) => {
             Ok(ArtifactDownload::MissingFromBoth)
         }
@@ -769,6 +925,43 @@ where
     T: HttpTransport + ?Sized,
     P: FnOnce(LastAcceptedCatalog) -> Result<(), AcceptanceError>,
 {
+    check_and_download_update_with_progress(
+        transport,
+        config,
+        key,
+        sources,
+        target,
+        trust,
+        persist_acceptance,
+        &mut (),
+    )
+}
+
+/// [`check_and_download_update`] with bounded progress for the actual artifact
+/// download.
+///
+/// The accepted catalog identity is still persisted before any artifact
+/// request, and a check that is current, incompatible, or check-only never
+/// calls the observer. Progress begins only when a selected artifact is
+/// actually requested after that consent boundary.
+// Keep the existing check call shape and append the observer, rather than
+// replacing the long-standing argument list with a new request type.
+#[allow(clippy::too_many_arguments)]
+pub fn check_and_download_update_with_progress<T, P, O>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    sources: &ReleaseSources,
+    target: Target,
+    trust: &UpdateTrust,
+    persist_acceptance: P,
+    progress: &mut O,
+) -> Result<CheckOutcome, CheckError>
+where
+    T: HttpTransport + ?Sized,
+    P: FnOnce(LastAcceptedCatalog) -> Result<(), AcceptanceError>,
+    O: ArtifactProgressObserver,
+{
     let catalog = fetch_verified_catalog(transport, config, key)?;
     let selection = select_update(&catalog, target, trust)?;
 
@@ -778,7 +971,9 @@ where
         CheckStatus::UpToDate => Ok(CheckOutcome::UpToDate),
         CheckStatus::NoCompatibleRelease => Ok(CheckOutcome::NoCompatibleRelease),
         CheckStatus::Available(plan) => {
-            match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+            match fetch_verified_artifact_with_progress(
+                &plan, sources, transport, config, key, progress,
+            )? {
                 ArtifactDownload::Verified(bytes) => {
                     Ok(CheckOutcome::ArtifactReady { plan, bytes })
                 }
@@ -862,6 +1057,42 @@ pub fn check_and_download_update_persisted<T: HttpTransport + ?Sized>(
     installed_version: Version,
     store: &CatalogStateStore,
 ) -> Result<CheckOutcome, CheckError> {
+    check_and_download_update_persisted_with_progress(
+        transport,
+        config,
+        key,
+        sources,
+        target,
+        installed_version,
+        store,
+        &mut (),
+    )
+}
+
+/// [`check_and_download_update_persisted`] with bounded progress for the actual
+/// artifact download.
+///
+/// The catalog verification, replay check, compatibility selection, and durable
+/// acceptance are unchanged and complete before the observer can see any
+/// artifact progress. A check that is current, incompatible, or check-only never
+/// calls the observer.
+// Keep the existing persisted-check call shape and append the observer, rather
+// than replacing the long-standing argument list with a new request type.
+#[allow(clippy::too_many_arguments)]
+pub fn check_and_download_update_persisted_with_progress<T, O>(
+    transport: &T,
+    config: &TransportConfig,
+    key: &UpdateKey,
+    sources: &ReleaseSources,
+    target: Target,
+    installed_version: Version,
+    store: &CatalogStateStore,
+    progress: &mut O,
+) -> Result<CheckOutcome, CheckError>
+where
+    T: HttpTransport + ?Sized,
+    O: ArtifactProgressObserver,
+{
     let selection =
         check_update_persisted(transport, config, key, target, installed_version, store)?;
 
@@ -869,7 +1100,9 @@ pub fn check_and_download_update_persisted<T: HttpTransport + ?Sized>(
         CheckStatus::UpToDate => Ok(CheckOutcome::UpToDate),
         CheckStatus::NoCompatibleRelease => Ok(CheckOutcome::NoCompatibleRelease),
         CheckStatus::Available(plan) => {
-            match fetch_verified_artifact(&plan, sources, transport, config, key)? {
+            match fetch_verified_artifact_with_progress(
+                &plan, sources, transport, config, key, progress,
+            )? {
                 ArtifactDownload::Verified(bytes) => {
                     Ok(CheckOutcome::ArtifactReady { plan, bytes })
                 }
@@ -883,8 +1116,10 @@ fn verify(
     plan: &UpdatePlan,
     bytes: Vec<u8>,
     key: &UpdateKey,
+    progress: &mut dyn ArtifactProgressObserver,
 ) -> Result<ArtifactDownload, CheckError> {
     verify_artifact(plan, &bytes, key)?;
+    progress.verified(plan);
     Ok(ArtifactDownload::Verified(bytes))
 }
 
@@ -941,6 +1176,7 @@ fn fetch_bounded<T: HttpTransport + ?Sized>(
     route: Route,
     accept: &'static str,
     limit: u64,
+    progress: Option<&mut AttemptProgress<'_>>,
 ) -> Result<Vec<u8>, DownloadError> {
     let mut url = Url::parse(initial_url).map_err(|_| DownloadError::InvalidUrl {
         reason: "URL could not be parsed",
@@ -1001,7 +1237,7 @@ fn fetch_bounded<T: HttpTransport + ?Sized>(
         }
 
         let mut body = response.body;
-        return read_capped(&mut *body, limit);
+        return read_capped(&mut *body, limit, progress);
     }
 }
 
@@ -1032,12 +1268,19 @@ fn is_redirect(status: u16) -> bool {
 /// The read size is clamped to the remaining budget plus one byte, so an
 /// oversized response is rejected after buffering at most one byte beyond the
 /// cap. The extra probe byte is read into the fixed stack buffer only; it is
-/// never appended. No content length is read or trusted.
+/// never appended. A final read that includes the probe byte still reports the
+/// in-bounds prefix it carried before [`DownloadError::BodyTooLarge`], so the
+/// reported count is the same however the reader splits that chunk. No content
+/// length is read or trusted.
 ///
 /// All buffer reservation is fallible and bounded by [`TRIAL_MAX_IN_MEMORY_BYTES`].
 /// There is no `read_to_end`, no infallible capacity growth, and no disk
 /// streaming in this trial slice.
-fn read_capped(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, DownloadError> {
+fn read_capped(
+    reader: &mut dyn Read,
+    limit: u64,
+    mut progress: Option<&mut AttemptProgress<'_>>,
+) -> Result<Vec<u8>, DownloadError> {
     if limit > TRIAL_MAX_IN_MEMORY_BYTES {
         return Err(DownloadError::InMemoryBudgetExceeded {
             requested: limit,
@@ -1070,11 +1313,26 @@ fn read_capped(reader: &mut dyn Read, limit: u64) -> Result<Vec<u8>, DownloadErr
         match reader.read(&mut buffer[..read_len]) {
             Ok(0) => return Ok(bytes),
             Ok(read) => {
-                if read as u64 > remaining {
+                let read = read as u64;
+                if read > remaining {
+                    // This final read included the one-byte oversize probe.
+                    // Report only its in-bounds prefix before rejecting, so the
+                    // reported count reaches the cap regardless of where the
+                    // reader split the chunk.
+                    let in_bounds = remaining as usize;
+                    if in_bounds > 0 {
+                        bytes.extend_from_slice(&buffer[..in_bounds]);
+                        if let Some(progress) = progress.as_deref_mut() {
+                            progress.recorded(bytes.len() as u64);
+                        }
+                    }
                     return Err(DownloadError::BodyTooLarge { limit });
                 }
                 // Capacity was reserved above, so this copy cannot allocate.
-                bytes.extend_from_slice(&buffer[..read]);
+                bytes.extend_from_slice(&buffer[..read as usize]);
+                if let Some(progress) = progress.as_deref_mut() {
+                    progress.recorded(bytes.len() as u64);
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(DownloadError::BodyRead(error)),
@@ -1088,11 +1346,84 @@ mod tests {
 
     use super::*;
 
+    /// Delivers a fixed body in pieces no larger than `chunk`, so a test can
+    /// vary where a final oversized read is split.
+    struct ChunkedReader {
+        body: Vec<u8>,
+        position: usize,
+        chunk: usize,
+    }
+
+    impl Read for ChunkedReader {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let available = self.body.len() - self.position;
+            let len = buffer.len().min(self.chunk).min(available);
+            buffer[..len].copy_from_slice(&self.body[self.position..self.position + len]);
+            self.position += len;
+            Ok(len)
+        }
+    }
+
+    #[derive(Default)]
+    struct ProgressSink {
+        reported: Vec<u64>,
+    }
+
+    impl ArtifactProgressObserver for ProgressSink {
+        fn bytes_downloaded(&mut self, progress: ArtifactProgress) {
+            self.reported.push(progress.downloaded());
+        }
+    }
+
+    #[test]
+    fn read_capped_reports_the_in_bounds_prefix_before_body_too_large() {
+        let limit = 10_u64;
+        let body: Vec<u8> = (0..=limit).map(|byte| byte as u8).collect();
+
+        for chunk in [1, 3, 9, 10, 11, READ_CHUNK_BYTES] {
+            let mut reader = ChunkedReader {
+                body: body.clone(),
+                position: 0,
+                chunk,
+            };
+            let mut sink = ProgressSink::default();
+            let mut attempt = AttemptProgress::start(&mut sink, DownloadSource::Primary, limit);
+
+            let error = read_capped(&mut reader, limit, Some(&mut attempt))
+                .expect_err("a body one byte over the cap must be rejected");
+            drop(attempt);
+
+            assert!(
+                matches!(
+                    error,
+                    DownloadError::BodyTooLarge { limit: rejected } if rejected == limit
+                ),
+                "chunk {chunk}: {error:?}"
+            );
+            assert_eq!(
+                sink.reported.last(),
+                Some(&limit),
+                "chunk {chunk} must report the whole in-bounds prefix: {:?}",
+                sink.reported
+            );
+            assert!(
+                sink.reported.iter().all(|reported| *reported <= limit),
+                "chunk {chunk} must never report the probe byte: {:?}",
+                sink.reported
+            );
+            assert!(
+                sink.reported.windows(2).all(|pair| pair[0] <= pair[1]),
+                "chunk {chunk} progress must not go backwards: {:?}",
+                sink.reported
+            );
+        }
+    }
+
     #[test]
     fn read_capped_rejects_a_cap_above_the_trial_budget_without_reading() {
         let mut body = Cursor::new(vec![0_u8; 32]);
 
-        let error = read_capped(&mut body, TRIAL_MAX_IN_MEMORY_BYTES + 1)
+        let error = read_capped(&mut body, TRIAL_MAX_IN_MEMORY_BYTES + 1, None)
             .expect_err("an over-budget cap must be rejected");
 
         assert!(

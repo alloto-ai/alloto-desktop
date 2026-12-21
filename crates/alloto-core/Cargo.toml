@@ -7,9 +7,12 @@ publish.workspace = true
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# One-way managed-field binding for the read-only model catalog. Already in
-# the workspace lockfile.
+# File-content hashes and the one-way managed-field binding. Already in the
+# workspace lockfile; no new crypto provider is added.
 sha2 = "0.11"
+# Format-preserving edits for Codex's TOML config. Claude Code's JSONC is
+# edited by the small lossless parser in `setup/jsonc.rs`.
+toml_edit = "0.22"
 # One HTTP/1 connection over verified TLS. Do not enable Hyper's `tracing`
 # or Rustls's `logging` for this bearer transport. Use bundled roots and ring.
 hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1"] }
@@ -23,16 +26,21 @@ webpki-roots = "1"
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
+# The setup core's no-follow file access and advisory lock.
 libc = "0.2"
+# The install inventory's no-follow traversal.
+rustix = { version = "1", features = ["fs"] }
 
 [features]
 # Compiles the explicit literal loopback model-list endpoint used by hosted
 # isolation and integration tests. Production builds have no endpoint override
 # and always use the immutable HTTPS literal.
 test-endpoint = []
+# Private, nondefault, test-only entry point for the dormant D Claude-3p disk
+# trial. Ordinary builds and `cargo test` do not compile it. The entry point
+# still fails closed at runtime unless the harness-created synthetic tree is the
+# process working directory.
+d-disk-trial = []
 
 [target.'cfg(windows)'.dependencies]
 # Registry and no-follow filesystem access, using an already locked version.
@@ -41,7 +49,16 @@ windows-sys = { version = "0.61", features = [
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
+    "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Registry",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
 ] }
+
+[dev-dependencies]
+tempfile = "3"

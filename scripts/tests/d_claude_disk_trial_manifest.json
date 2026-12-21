@@ -1,0 +1,79 @@
+{
+  "schema": 1,
+  "kind": "alloto-desktop-d-claude-disk-trial",
+  "approved": true,
+  "candidate_execution": false,
+  "write_suite": false,
+  "isolation": {
+    "harness": "d_claude_isolation.py",
+    "manifest_sha256": "88dc5f76e85c8c1cdc7e70cd24a5d10ef3cda0e2401e317b179fc20224d7f984",
+    "fixture_sha256": "8c79f982f9aa7f57431b7c83e0d5321d6fcf92bbf34f8d88b31ed35b08c9221e"
+  },
+  "toolchain": {
+    "source": "scripts/tests/d1_toolchain_preflight.py",
+    "source_sha256": "adc9806c765f292115b0210803e303c148378954e2be6a0fefbb37b24651f990",
+    "rust_version": "1.100.1",
+    "host_triple": "aarch64-apple-darwin",
+    "rustc_commit": "20ddd01716a87c0fcf06ae4752d85a4abc15bcdf",
+    "cargo_commit": "3acc79c0c841844675bc53a605922dbfc441e750",
+    "channel_sha256": "5b7037aed7436905b9c8ebc5af92554df9e045408a294a8f08f216ff7687d273",
+    "archive_sha256": "d3ef86b9c27587497485824d8d485146c6759041c6f343e81f962213b3ea6752",
+    "components": [
+      "rustc",
+      "rust-std-aarch64-apple-darwin",
+      "cargo"
+    ]
+  },
+  "workload": {
+    "source": "crates/alloto-core/src/claude_desktop/transition/disk_trial.rs",
+    "source_sha256": "5fd67b161f3dad17fc40bd4f75d3cd765b4cb854e6114c3aca58a79cffd13ea7",
+    "package": "alloto-core",
+    "package_version": "0.1.0",
+    "manifest": "crates/alloto-core/Cargo.toml",
+    "source_root": "crates/alloto-core/src/lib.rs",
+    "test_name": "claude_desktop::transition::disk_trial::d_disk_round_trip",
+    "feature": "d-disk-trial",
+    "sealed": "sealed/workload",
+    "read_control": "read-control/canary"
+  },
+  "fixture": {
+    "seed_sha256": "69f6783c2470e0a955677a52c4803fd5b7e080dbcf31c1ebf87f3581052ccca6",
+    "applied_sha256": "d2a92b105ccd010c0908dff8e70ee58244c799282cbb91c5eae082e32dd09ecc",
+    "seed_field_hex": "5b2022636c617564652d70726576696f75732d6d6f64656c22205d",
+    "applied_field_hex": "5b7b22626568617665734173223a22636c617564652d6f6666696369616c222c226e616d65223a22636c617564652d61227d2c22636c617564652d62225d",
+    "stale_field_hex": "5b7b22626568617665734173223a22636c617564652d6f6666696369616c222c226e616d65223a22636c617564652d64227d5d",
+    "read_control_sha256": "c5c799287849863c1f6f0ff76ffb9b7d039ded3e6162a6fb0c62feecbc9bb7d1"
+  },
+  "allowed": {
+    "config_library": ".config/Claude-3p/configLibrary",
+    "config_file": "inferenceModels.json",
+    "backup_root": ".alloto/backups/Claude-3p/configLibrary"
+  },
+  "protected": {
+    "synthetic_host_home": "synthetic-host-home",
+    "home_read_deny_dirs": [
+      ".ssh",
+      ".claude",
+      ".config/Claude"
+    ],
+    "home_canaries": [
+      ".ssh/id_synthetic",
+      ".claude/settings.json",
+      ".config/Claude/settings.json"
+    ],
+    "host_canaries": [
+      ".ssh/id_synthetic",
+      ".config/Claude-3p/configLibrary/inferenceModels.json"
+    ]
+  },
+  "network": {
+    "loopback": "denied",
+    "external_host": "192.0.2.1",
+    "external_port": 9,
+    "external": "denied"
+  },
+  "trial": {
+    "isolation_env": "ALLOTO_D_CLAUDE_ISOLATION_TRIAL",
+    "disk_env": "ALLOTO_D_CLAUDE_DISK_TRIAL"
+  }
+}

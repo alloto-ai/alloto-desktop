@@ -40,6 +40,18 @@ def load_module(name: str, path: Path):
 
 dep = load_module("d1_dependency_inputs", HERE / "d1_dependency_inputs.py")
 
+
+def load_successor_module():
+    path = HERE / "d1_workspace_successor_inputs.py"
+    data = path.read_bytes()
+    module = types.ModuleType("d1_successor_for_42_tests")
+    module.__file__ = str(path)
+    module.__package__ = ""
+    sys.modules[module.__name__] = module
+    exec(compile(data, str(path), "exec"), module.__dict__)
+    return module
+
+
 GPUI_SOURCE = (
     f"git+{dep.GIT_ORIGIN_URL}?rev={dep.GIT_ORIGIN_REV}#{dep.GIT_ORIGIN_REV}"
 )
@@ -100,7 +112,12 @@ def derive_with_pin(text: str) -> dict:
 
 class TrustedLedgerTests(unittest.TestCase):
     def test_reviewed_lock_derives_the_pinned_ledger(self):
-        ledger = dep.derive_reviewed_ledger()
+        # The working lock is now the reviewed successor.  The historical
+        # ledger is reconstructed only through the explicit #83 successor
+        # proof; the legacy historical reading still rejects the same lock.
+        with self.assertRaises(dep.LedgerRejected):
+            dep.derive_reviewed_ledger()
+        ledger = load_successor_module().verified_historical_ledger()
         self.assertEqual(ledger["schema"], 1)
         self.assertEqual(ledger["lock_sha256"], dep.REVIEWED_LOCK_SHA256)
         self.assertEqual(ledger["counts"], dep.REVIEWED_COUNTS)

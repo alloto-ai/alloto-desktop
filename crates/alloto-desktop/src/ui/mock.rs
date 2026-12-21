@@ -247,6 +247,7 @@ impl CoreApi for FakeCore {
                 } else {
                     Ok(KeyValidation {
                         catalog: self.catalog.clone(),
+                        shared_catalog: None,
                         endpoint: None,
                     })
                 }

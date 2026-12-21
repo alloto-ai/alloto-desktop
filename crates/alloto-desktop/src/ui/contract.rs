@@ -127,8 +127,13 @@ pub struct Capabilities {
     pub configure: bool,
     /// `undo` restores real backups.
     pub undo: bool,
-    /// The settings screen can sync the model catalog.
+    /// The settings screen can sync the model catalog now, on demand.
     pub sync_models: bool,
+    /// The settings screen can persist an automatic sync-at-launch choice.
+    /// Kept separate from [`Capabilities::sync_models`]: the manual sync is
+    /// wired for the ordinary launch, but automatic sync is not implemented
+    /// yet and must stay disabled.
+    pub automatic_sync_models: bool,
     /// The settings screen can check for a newer release.
     pub check_updates: bool,
 }
@@ -140,6 +145,7 @@ impl Capabilities {
         configure: true,
         undo: true,
         sync_models: true,
+        automatic_sync_models: true,
         check_updates: true,
     };
 
@@ -149,17 +155,19 @@ impl Capabilities {
         configure: false,
         undo: false,
         sync_models: false,
+        automatic_sync_models: false,
         check_updates: false,
     };
 
     /// The ordinary launch today: the explicit Key lifecycle can run one
-    /// read-only model-list sync, while demo, writes, undo, and update checks
-    /// remain unavailable.
+    /// read-only model-list sync, while demo, writes, undo, update checks, and
+    /// automatic sync remain unavailable.
     pub const ORDINARY: Self = Self {
         demo_token: false,
         configure: false,
         undo: false,
         sync_models: true,
+        automatic_sync_models: false,
         check_updates: false,
     };
 }
@@ -358,7 +366,14 @@ pub enum NetworkState {
 /// The catalog and, when wired, service evidence from one request using the
 /// supplied key. A demo or an adapter without request-scoped evidence uses `None`.
 pub struct KeyValidation {
+    /// The display list drawn by the Key screen.
     pub catalog: Catalog,
+    /// The actual `alloto_core::models::Catalog` that this one request produced,
+    /// still bound to the key that fetched it. A demo or fixture leaves this
+    /// `None`; it must never be rebuilt from [`Catalog`] or another presentation
+    /// copy, because only the transport's catalog carries the key association a
+    /// configuration write needs.
+    pub shared_catalog: Option<alloto_core::models::Catalog>,
     pub endpoint: Option<ValidatedEndpoint>,
 }
 
@@ -613,6 +628,25 @@ pub trait CoreApi {
     fn status(&self) -> Report;
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue>;
     fn configure(&mut self, key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report;
+
+    /// Configure from the actual catalog that an accepted explicit Test
+    /// produced, together with the key that produced it.
+    ///
+    /// The default returns `None`, so a core that cannot write — including the
+    /// ordinary launch whose `capabilities().configure` is false — never falls
+    /// back to a presentation catalog. A synthetic recording core uses this
+    /// boundary to prove which key and catalog reach configuration without
+    /// touching the filesystem. A future real adapter must still keep its
+    /// public writes disabled until isolation is proven.
+    fn configure_validated(
+        &mut self,
+        _key: &ApiKey,
+        _catalog: &alloto_core::models::Catalog,
+        _targets: &[Target],
+    ) -> Option<Report> {
+        None
+    }
+
     fn undo(&mut self, selection: Selection) -> Report;
 
     /// What this core can actually do. Every core states it explicitly so a
