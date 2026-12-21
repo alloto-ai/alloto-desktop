@@ -1,0 +1,29 @@
+{
+  "schema": "alloto-hosted-macos-archive-input/v1",
+  "source": "reviewed-regular-build-pair",
+  "run": {
+    "repository": "alloto-ai/alloto-desktop",
+    "workflow": "desktop-hosted-arm64-acceptance",
+    "id": "9876543210",
+    "attempt": "2"
+  },
+  "old": {
+    "version": "0.1.64",
+    "commit": "1111111111111111111111111111111111111111",
+    "dmg": {
+      "file_name": "Alloto_0.1.64_aarch64.dmg",
+      "sha256": "3333333333333333333333333333333333333333333333333333333333333333",
+      "size": 100000000
+    }
+  },
+  "new": {
+    "version": "0.1.72",
+    "commit": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+    "archive": {
+      "file_name": "Alloto_0.1.72_aarch64.app.tar.gz",
+      "sha256": "3e0236dfda0d93f9c7ac2ca397768eac278a4517fec228db14f9905ae1de9009",
+      "size": 6401259,
+      "executable_sha256": "2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d"
+    }
+  }
+}

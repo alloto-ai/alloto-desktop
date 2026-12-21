@@ -256,6 +256,65 @@ marker」；原 Tart 路径与 #85 行为不变，两套 marker 同时出现时�
 这里没有任何生产 key、环境、更新源、签名、发布或部署路径。**真实 GitHub-hosted
 运行尚未发生**，所以下面的「已验证 / 未验证」不把它算作已验收。
 
+### hosted archive-only 输入与验收 CLI
+
+`macos_hosted_archive_input.example.json` 是可信 workflow 交给
+`macos_hosted_archive_trial.py` 的调用方示例：只有摘要/大小/版本事实，没有测试端点、
+签名信任层或生产 key。workflow 与 pair builder 由另一个在飞任务负责；本目录不编辑
+它们，只消费它们产出的 manifest。
+
+事实要求：`source` 固定为 `reviewed-regular-build-pair`；`run.id`/`run.attempt`
+必须等于本次 `GITHUB_RUN_ID`/`GITHUB_RUN_ATTEMPT`；`old`/`new` 的 `commit` 与
+`version` 各自不同且旧版更旧；`old.dmg` 记录 sha256/size；`new.archive` 记录
+sha256/size/executable_sha256，文件名必须是 `.app.tar.gz`。示例：
+
+```json
+{
+  "schema": "alloto-hosted-macos-archive-input/v1",
+  "source": "reviewed-regular-build-pair",
+  "run": { "repository": "alloto-ai/alloto-desktop",
+           "workflow": "desktop-hosted-arm64-acceptance",
+           "id": "9876543210", "attempt": "2" },
+  "old": { "version": "0.1.64", "commit": "1111…40 hex…",
+           "dmg": { "file_name": "Alloto_0.1.64_aarch64.dmg",
+                    "sha256": "…64 hex…", "size": 100000000 } },
+  "new": { "version": "0.1.72", "commit": "0a8c…64 hex…",
+           "archive": { "file_name": "Alloto_0.1.72_aarch64.app.tar.gz",
+                        "sha256": "…64 hex…", "size": 6401259,
+                        "executable_sha256": "…64 hex…" } }
+}
+```
+
+调用：
+
+```sh
+python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
+  --input "$RUNNER_TEMP/hosted-archive-input.json" \
+  --old-dmg "$RUNNER_TEMP/Alloto_0.1.64_aarch64.dmg" \
+  --archive "$RUNNER_TEMP/Alloto_0.1.72_aarch64.app.tar.gz" \
+  --scratch-parent "$RUNNER_TEMP"
+```
+
+行为：
+
+1. 为 success/failure 两条 lane 各建一个全新 0700 工作区，复制并逐字节核对旧 DMG
+   与新归档的 size/SHA-256；
+2. 在每条 lane 里运行零退出的 Rust staging（`cargo test --locked --manifest-path
+   crates/alloto-updater/Cargo.toml --lib -- --ignored --exact
+   proxy_tests::signing_trial::signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer`），
+   复用 signed-loopback 路径和进程内临时测试签名；该 lane 的 staging 父目录必须恰好
+   出现一个全新的 `signed-archive-facts-trial.json` receipt，且 workspace、staged
+   路径、size、SHA-256、版本与输入事实一致；
+3. 只有 receipt 通过后才调用 `macos_hosted_signed_trial.py` 的 bootstrap 与
+   apply/fail，用 receipt 的路径/大小/摘要完成真实安装和 exit-23 恢复。
+
+stdout 只有一个 JSON 文档。成功时 `signed_evidence: true`，并分别记录
+run/attempt、old/new 的 SHA/版本/old DMG/new archive + executable digest、两条
+lane 的 receipt 与 native 证据；Rust 的 synthetic catalog rollback 单列为
+`is_native_evidence: false`。直接给 `macos_hosted_signed_trial.py` 传
+`--staged-archive` 只是 raw-archive 宿主证据；本 CLI 绝不把它算作 signed evidence，
+缺少/陈旧/不匹配的 receipt 会在任何 native 阶段之前失败。
+
 ## 六、已验证 / 未验证
 
 本机（macOS 宿主）实际做到并可由下列命令复核：

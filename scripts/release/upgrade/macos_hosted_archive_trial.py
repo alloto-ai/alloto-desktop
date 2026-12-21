@@ -1,0 +1,739 @@
+#!/usr/bin/env python3
+"""Trial-only CLI for the hosted archive-only acceptance run.
+
+This is the single public acceptance entry point. It consumes the archive-only
+input facts the trusted GitHub-hosted workflow computes from its reviewed,
+regular (no test-endpoint) older/newer build pair, then for each independent
+lane:
+
+1. copies the verified old DMG and new ``.app.tar.gz`` into a fresh lane
+   workspace;
+2. runs the zero-exit Rust staging trial, which exercises the existing signed
+   loopback path with transient test signing only, and requires exactly one
+   fresh matching staged receipt (path, size, SHA-256, version) in that lane's
+   own staging parent;
+3. calls the existing GitHub-hosted native driver with that receipt for the
+   actual install and, in the second lane, the exact exit-23 fault and old
+   bundle recovery.
+
+Nothing here adds signing trust, provenance, or a production key. A raw
+``--staged-archive`` invocation of the native driver is host evidence only; it
+is never counted as signed evidence by this CLI. The Rust synthetic catalog
+rollback is reported separately from the native install/recovery evidence.
+
+Stdout is one machine JSON document; human status and tracebacks go to stderr.
+Exit status is non-zero whenever any input, receipt, or native proof is missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+import traceback
+import types
+from pathlib import Path
+
+SCHEMA = 1
+KIND = "alloto-macos-hosted-archive-trial"
+INPUT_SCHEMA = "alloto-hosted-macos-archive-input/v1"
+INPUT_SOURCE = "reviewed-regular-build-pair"
+RECEIPT_KIND = "alloto-macos-signed-archive-staging/v1"
+RECEIPT_SOURCE = "signed-loopback-archive-facts"
+RECEIPT_SCHEMA = "alloto-macos-signed-trial/v1"
+RECEIPT_FILE = "signed-archive-facts-trial.json"
+LANES = (("success", "apply"), ("failure", "fail"))
+CARGO_TEST = (
+    "proxy_tests::signing_trial::"
+    "signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer"
+)
+CARGO_MANIFEST = "crates/alloto-updater/Cargo.toml"
+HOSTED_PATH = Path(__file__).resolve().with_name("macos_hosted_signed_trial.py")
+REPO_ROOT = Path(__file__).resolve().parents[3]
+COPY_CHUNK = 1024 * 1024
+COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+RUN_ID = re.compile(r"[1-9]\d{0,19}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+VERSION = re.compile(r"\d+\.\d+\.\d+")
+
+
+def load_hosted(path: Path = HOSTED_PATH):
+    """Load the hosted native driver read-only, without writing bytecode."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"the hosted driver is missing or a symlink: {path}")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"could not read the hosted driver {path}: {exc}") from exc
+    module = types.ModuleType("alloto_macos_hosted_signed_trial_cli")
+    module.__file__ = str(path)
+    try:
+        exec(compile(source, str(path), "exec"), module.__dict__)
+    except Exception as exc:
+        raise RuntimeError(f"could not load the hosted driver {path}: {exc}") from exc
+    return module
+
+
+HOSTED = load_hosted()
+DriverError = HOSTED.DriverError
+fail = HOSTED.fail
+
+
+def _mapping(value, label: str) -> dict:
+    if not isinstance(value, dict):
+        fail(f"{label} must be a JSON object")
+    return value
+
+
+def _text(mapping: dict, key: str, label: str) -> str:
+    value = mapping.get(key)
+    if not isinstance(value, str) or not value:
+        fail(f"{label}.{key} must be a non-empty string")
+    return value
+
+
+def _digest(mapping: dict, key: str, label: str) -> str:
+    value = _text(mapping, key, label)
+    if SHA256.fullmatch(value) is None:
+        fail(f"{label}.{key} must be 64 lowercase hexadecimal characters")
+    return value
+
+
+def _commit(mapping: dict, key: str, label: str) -> str:
+    value = _text(mapping, key, label)
+    if COMMIT.fullmatch(value) is None:
+        fail(f"{label}.{key} must be a 40- or 64-character lowercase commit SHA")
+    return value
+
+
+def _version(mapping: dict, key: str, label: str) -> str:
+    value = _text(mapping, key, label)
+    if VERSION.fullmatch(value) is None:
+        fail(f"{label}.{key} must be a stable X.Y.Z version")
+    return value
+
+
+def _size(mapping: dict, key: str, label: str, maximum: int) -> int:
+    value = mapping.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        fail(f"{label}.{key} must be a decimal byte count")
+    if value <= 0 or value > maximum:
+        fail(f"{label}.{key} must be between 1 and {maximum} bytes")
+    return value
+
+
+def _safe_name(value: str, suffix: str, label: str) -> str:
+    if (
+        not value
+        or len(value) > 128
+        or value in {".", ".."}
+        or value.startswith(".")
+        or not value.endswith(suffix)
+        or any(
+            character not in "abcdefghijklmnopqrstuvwxyz"
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+            for character in value
+        )
+    ):
+        fail(f"{label} must be a safe {suffix} file name: {value!r}")
+    return value
+
+
+def _version_key(value: str) -> tuple[int, int, int]:
+    return tuple(int(part) for part in value.split("."))  # type: ignore[return-value]
+
+
+def load_input(path, environ) -> dict:
+    """Load and validate the trusted workflow's archive-only input facts."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        fail(f"the hosted archive input is missing or a symlink: {path}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"the hosted archive input is unreadable: {exc}")
+    raw = _mapping(raw, "the hosted archive input")
+    if raw.get("schema") != INPUT_SCHEMA:
+        fail(f"the hosted archive input schema must be {INPUT_SCHEMA!r}")
+    if raw.get("source") != INPUT_SOURCE:
+        fail(
+            "the hosted archive input must come from the reviewed regular build "
+            f"pair, not {raw.get('source')!r}"
+        )
+
+    run = _mapping(raw.get("run"), "run")
+    repository = _text(run, "repository", "run")
+    if repository != HOSTED.REPOSITORY:
+        fail(f"run.repository must be {HOSTED.REPOSITORY!r}")
+    run_id = _text(run, "id", "run")
+    if RUN_ID.fullmatch(run_id) is None:
+        fail(f"run.id is not a numeric run identifier: {run_id!r}")
+    attempt = _text(run, "attempt", "run")
+    if RUN_ID.fullmatch(attempt) is None:
+        fail(f"run.attempt is not a numeric attempt count: {attempt!r}")
+    markers = HOSTED.hosted_marker_proof(environ)
+    if (run_id, attempt) != (markers["run_id"], markers["run_attempt"]):
+        fail(
+            "the hosted archive input belongs to run "
+            f"{run_id}/{attempt}, not {markers['run_id']}/{markers['run_attempt']}"
+        )
+
+    old = _mapping(raw.get("old"), "old")
+    new = _mapping(raw.get("new"), "new")
+    old_version = _version(old, "version", "old")
+    new_version = _version(new, "version", "new")
+    if old_version == new_version:
+        fail("the old and new versions must be distinct")
+    if _version_key(old_version) >= _version_key(new_version):
+        fail(f"the old version {old_version} must be older than {new_version}")
+    old_commit = _commit(old, "commit", "old")
+    new_commit = _commit(new, "commit", "new")
+    if old_commit == new_commit:
+        fail("the old and new commit SHAs must be distinct")
+
+    dmg = _mapping(old.get("dmg"), "old.dmg")
+    old_name = _safe_name(_text(dmg, "file_name", "old.dmg"), ".dmg", "old.dmg.file_name")
+    old_sha = _digest(dmg, "sha256", "old.dmg")
+    old_size = _size(dmg, "size", "old.dmg", HOSTED.SIGNED.MAX_STAGED_BYTES)
+
+    archive = _mapping(new.get("archive"), "new.archive")
+    new_name = _safe_name(
+        _text(archive, "file_name", "new.archive"),
+        ".app.tar.gz",
+        "new.archive.file_name",
+    )
+    new_sha = _digest(archive, "sha256", "new.archive")
+    new_size = _size(
+        archive, "size", "new.archive", HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES
+    )
+    executable = _digest(archive, "executable_sha256", "new.archive")
+
+    return {
+        "schema": INPUT_SCHEMA,
+        "source": INPUT_SOURCE,
+        "run": {
+            "repository": repository,
+            "workflow": run.get("workflow") or None,
+            "id": run_id,
+            "attempt": attempt,
+        },
+        "old": {
+            "version": old_version,
+            "commit": old_commit,
+            "dmg": {"file_name": old_name, "sha256": old_sha, "size": old_size},
+        },
+        "new": {
+            "version": new_version,
+            "commit": new_commit,
+            "archive": {
+                "file_name": new_name,
+                "sha256": new_sha,
+                "size": new_size,
+                "executable_sha256": executable,
+            },
+        },
+    }
+
+
+def require_source_file(path, expected_name: str, maximum: int, label: str) -> Path:
+    raw = Path(path)
+    if not raw.is_absolute():
+        fail(f"{label} must be absolute: {path!r}")
+    if raw.is_symlink():
+        fail(f"{label} must not be a symlink: {raw}")
+    source = raw.resolve()
+    if not source.is_file():
+        fail(f"{label} is missing or not a regular file: {source}")
+    if source.name != expected_name:
+        fail(f"{label} must be named {expected_name!r}, not {source.name!r}")
+    if not 0 < source.stat().st_size <= maximum:
+        fail(f"{label} size is out of bounds: {source.stat().st_size}")
+    return source
+
+
+def _private_dir(path: Path, label: str) -> Path:
+    path = Path(path)
+    if path.exists() or path.is_symlink():
+        fail(f"{label} must be fresh: {path}")
+    path.mkdir(mode=0o700)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        fail(f"{label} is not a directory: {path}")
+    if info.st_uid != os.getuid():
+        fail(f"{label} is not owned by the current user: {path}")
+    os.chmod(path, 0o700)
+    return path
+
+
+def prepare_run(scratch_parent, environ) -> Path:
+    """Prove the run root is disposable runner scratch and create it."""
+    parent = Path(scratch_parent)
+    if not parent.is_absolute():
+        fail(f"--scratch-parent must be absolute: {scratch_parent!r}")
+    if parent.is_symlink() or not parent.is_dir():
+        fail(f"--scratch-parent is missing or a symlink: {parent}")
+    parent = parent.resolve()
+    if parent.stat().st_uid != os.getuid():
+        fail(f"--scratch-parent is not owned by the current user: {parent}")
+    run_root = parent / f"alloto-hosted-archive-{os.getpid()}-{time.time_ns()}"
+    HOSTED.hosted_scratch_proof(run_root, environ)
+    return _private_dir(run_root, "run root")
+
+
+def copy_verified(source: Path, destination: Path, *, sha256: str, size: int,
+                  maximum: int, label: str) -> Path:
+    """Copy one input with a streaming digest and reject any mismatch."""
+    if not 0 < size <= maximum:
+        fail(f"{label} size is out of bounds: {size}")
+    try:
+        descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        fail(f"{label} could not be opened without following symlinks: {exc}")
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            fail(f"{label} is not a regular file: {source}")
+        if info.st_size != size:
+            fail(f"{label} size {info.st_size} != trusted size {size}")
+        target = os.open(
+            destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(descriptor, "rb", closefd=False) as reader, \
+                    os.fdopen(target, "wb") as writer:
+                target = -1
+                while chunk := reader.read(COPY_CHUNK):
+                    digest.update(chunk)
+                    writer.write(chunk)
+                writer.flush()
+                os.fsync(writer.fileno())
+        finally:
+            if target >= 0:
+                os.close(target)
+    finally:
+        os.close(descriptor)
+    if digest.hexdigest() != sha256:
+        destination.unlink(missing_ok=True)
+        fail(f"{label} sha256 does not match the trusted input facts")
+    os.chmod(destination, 0o600)
+    return destination
+
+
+def rust_staging_command(archive: Path, facts: dict, staging_parent: Path,
+                         environ) -> tuple[list[str], dict]:
+    """Return the exact zero-exit Rust staging invocation and environment."""
+    command = [
+        "cargo", "test", "--locked",
+        "--manifest-path", str(REPO_ROOT / CARGO_MANIFEST),
+        "--lib", "--", "--ignored", "--nocapture", "--exact", CARGO_TEST,
+    ]
+    environment = dict(environ)
+    environment.update({
+        "ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL": "1",
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_PATH": str(archive),
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_SHA256": facts["new"]["archive"]["sha256"],
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_SIZE": str(facts["new"]["archive"]["size"]),
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_WORKSPACE": str(staging_parent),
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_VERSION": facts["new"]["version"],
+        "ALLOTO_SIGNED_ARCHIVE_FACTS_INSTALLED_VERSION": facts["old"]["version"],
+    })
+    return command, environment
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        while chunk := stream.read(COPY_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def read_staged_receipt(staging_parent: Path, facts: dict) -> dict:
+    """Require exactly one fresh matching staged receipt in this lane."""
+    staging_parent = Path(staging_parent).resolve()
+    entries = sorted(staging_parent.iterdir())
+    if len(entries) != 1:
+        fail(
+            f"the Rust staging must leave exactly one fresh workspace, "
+            f"found {len(entries)} in {staging_parent}"
+        )
+    child = entries[0]
+    if child.is_symlink() or not child.is_dir():
+        fail(f"the staged receipt workspace is not a plain directory: {child}")
+    child = child.resolve()
+    if child.parent != staging_parent:
+        fail(f"the staged receipt workspace escapes {staging_parent}: {child}")
+    receipt_path = child / RECEIPT_FILE
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        fail(f"the staged receipt is missing or a symlink: {receipt_path}")
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"the staged receipt is unreadable: {exc}")
+    receipt = _mapping(receipt, "staged receipt")
+
+    expected = facts["new"]["archive"]
+    checks = {
+        "schema": RECEIPT_SCHEMA,
+        "kind": RECEIPT_KIND,
+        "status": "ready",
+        "source": RECEIPT_SOURCE,
+        "artifact_kind": "app.tar.gz",
+        "archive": expected["file_name"],
+        "file_name": expected["file_name"],
+        "version": facts["new"]["version"],
+        "expected_version": facts["new"]["version"],
+        "installed_version": facts["old"]["version"],
+        "staged_sha256": expected["sha256"],
+        "staged_size": expected["size"],
+        "source_sha256": expected["sha256"],
+        "source_size": expected["size"],
+        "workspace": str(child),
+        "workspace_parent": str(staging_parent),
+        "trial_exit_required": 0,
+        "payload_reverified": True,
+        "production_key_absent": True,
+        "user_data_written": False,
+        "catalog_pending_rollback_is_synthetic": True,
+    }
+    for key, value in checks.items():
+        if receipt.get(key) != value:
+            fail(
+                f"the staged receipt {key} must be {value!r}, "
+                f"got {receipt.get(key)!r}"
+            )
+    staged = Path(str(receipt.get("staged_archive", "")))
+    if not staged.is_absolute() or staged.is_symlink():
+        fail(f"the staged archive must be an absolute non-symlink path: {staged}")
+    staged = staged.resolve()
+    if child not in staged.parents:
+        fail(f"the staged archive escapes its fresh workspace: {staged}")
+    if not staged.is_file():
+        fail(f"the staged archive is missing: {staged}")
+    if staged.stat().st_size != expected["size"]:
+        fail(f"the staged archive size differs from the receipt: {staged}")
+    if _sha256_file(staged) != expected["sha256"]:
+        fail(f"the staged archive sha256 differs from the receipt: {staged}")
+    trial_root = Path(str(receipt.get("trial_root", ""))).resolve()
+    if trial_root != child and child not in trial_root.parents:
+        fail(f"the receipt trial root escapes its fresh workspace: {trial_root}")
+    return {
+        "workspace": str(child),
+        "receipt": str(receipt_path),
+        "archive": str(staged),
+        "sha256": expected["sha256"],
+        "size": expected["size"],
+        "version": facts["new"]["version"],
+        "synthetic_catalog_rollback": True,
+    }
+
+
+def _forward(text: str) -> None:
+    if text:
+        sys.stderr.write(text if text.endswith("\n") else text + "\n")
+        sys.stderr.flush()
+
+
+def stage_with_rust(lane: Path, facts: dict, staging_parent: Path, environ) -> dict:
+    """Run the zero-exit Rust staging trial, then require its fresh receipt."""
+    staging_parent = Path(staging_parent)
+    if list(staging_parent.iterdir()):
+        fail(f"the lane staging parent must start empty: {staging_parent}")
+    archive = lane / facts["new"]["archive"]["file_name"]
+    command, environment = rust_staging_command(
+        archive, facts, staging_parent, environ
+    )
+    try:
+        completed = subprocess.run(
+            command, cwd=str(REPO_ROOT), env=environment,
+            capture_output=True, text=True, timeout=1800, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(f"the Rust staging could not complete: {exc}")
+    if completed.stderr:
+        _forward(completed.stderr)
+    if completed.returncode != 0:
+        fail(
+            "the Rust staging must exit zero, got "
+            f"{completed.returncode}: {completed.stdout[-1000:]}"
+        )
+    return read_staged_receipt(staging_parent, facts)
+
+
+def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
+                     path: Path, sha256: str, size: int, version: str,
+                     executable_sha256: str | None = None) -> dict:
+    """Run one existing hosted native-driver phase and parse its JSON."""
+    flag = "--staged-dmg" if artifact_kind == "dmg" else "--staged-archive"
+    command = [
+        sys.executable, "-B", str(HOSTED_PATH),
+        "--phase", phase,
+        flag, str(path),
+        "--staged-sha256", sha256,
+        "--staged-size", str(size),
+        "--workspace", str(workspace),
+        "--expected-version", version,
+    ]
+    if executable_sha256 is not None:
+        command.extend(["--expected-executable-sha256", executable_sha256])
+    try:
+        completed = subprocess.run(
+            command, capture_output=True, text=True, timeout=1800, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(f"the native {phase} phase could not complete: {exc}")
+    if completed.stderr:
+        _forward(completed.stderr)
+    if completed.returncode != 0:
+        fail(
+            f"the native {phase} phase failed with exit "
+            f"{completed.returncode}: {completed.stdout[-1000:]}"
+        )
+    try:
+        result = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"the native {phase} phase did not print one JSON document: {exc}")
+    return _mapping(result, f"the native {phase} result")
+
+
+def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
+                    path: Path, sha256: str, size: int, version: str,
+                    executable: str | None, facts: dict) -> dict:
+    expected_status = "restored" if phase == "fail" else "ready"
+    checks = {
+        "schema": HOSTED.SIGNED.SCHEMA,
+        "kind": HOSTED.KIND,
+        "phase": phase,
+        "status": expected_status,
+        "artifact_kind": kind,
+        "verified_version": version,
+        "staged": {
+            "kind": kind, "path": str(path), "sha256": sha256, "size": size,
+        },
+    }
+    for key, value in checks.items():
+        if result.get(key) != value:
+            fail(
+                f"the native {phase} {key} must be {value!r}, "
+                f"got {result.get(key)!r}"
+            )
+    host = _mapping(result.get("host"), f"the native {phase} host")
+    if (
+        host.get("kind") != "github-hosted"
+        or host.get("run_id") != facts["run"]["id"]
+        or host.get("run_attempt") != facts["run"]["attempt"]
+    ):
+        fail(f"the native {phase} did not run on this hosted attempt")
+    if phase == "apply":
+        if result.get("executable_sha256") != executable:
+            fail("the installed executable digest differs from the input facts")
+    elif phase == "fail":
+        if result.get("attempted_version") != version:
+            fail("the failed new version differs from the input facts")
+        failure = _mapping(
+            result.get("controlled_failure"), "the native fail controlled failure"
+        )
+        if (
+            failure.get("exit_code") != 23
+            or failure.get("window_after_failure") != "absent"
+        ):
+            fail("the native fail lane did not prove the exact exit-23 fault")
+        installation = _mapping(
+            result.get("installation"), "the native fail installation"
+        )
+        installed = _mapping(
+            installation.get("installed_app"), "the native fail installed app"
+        )
+        if installed.get("executable_sha256") != executable:
+            fail("the failed new executable digest differs from the input facts")
+        restore = _mapping(result.get("restore"), "the native fail restore")
+        restored = _mapping(restore.get("restored"), "the native fail restored app")
+        if restored.get("version") != facts["old"]["version"]:
+            fail("the restored old version differs from the input facts")
+    return result
+
+
+def _compact_native(result: dict, phase: str) -> dict:
+    record = {
+        "phase": result["phase"],
+        "status": result["status"],
+        "artifact_kind": result["artifact_kind"],
+        "verified_version": result["verified_version"],
+        "executable_sha256": result["executable_sha256"],
+        "installed_path": result["installed_path"],
+        "staged": result["staged"],
+        "host": {
+            "run_id": result["host"]["run_id"],
+            "run_attempt": result["host"]["run_attempt"],
+            "job": result["host"].get("job"),
+        },
+    }
+    if phase == "fail":
+        record["attempted_version"] = result["attempted_version"]
+        record["controlled_failure"] = {
+            "exit_code": result["controlled_failure"]["exit_code"],
+            "window_after_failure": result["controlled_failure"]["window_after_failure"],
+        }
+        record["restored"] = result["restore"]["restored"]
+    return record
+
+
+def run_lane(name: str, phase: str, run_root: Path, facts: dict,
+             old_source: Path, archive_source: Path, environ) -> dict:
+    """Stage, then install or fault/restore, in one fresh independent workspace."""
+    lane = run_root / f"lane-{name}"
+    HOSTED.hosted_scratch_proof(lane, environ)
+    lane = _private_dir(lane, f"{name} lane workspace")
+    print(f"hosted archive trial: {name} lane {lane}", file=sys.stderr, flush=True)
+
+    old = facts["old"]
+    new = facts["new"]
+    old_copy = copy_verified(
+        old_source, lane / old["dmg"]["file_name"],
+        sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+        maximum=HOSTED.SIGNED.MAX_STAGED_BYTES, label="old DMG",
+    )
+    copy_verified(
+        archive_source, lane / new["archive"]["file_name"],
+        sha256=new["archive"]["sha256"], size=new["archive"]["size"],
+        maximum=HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, label="new archive",
+    )
+    staging_parent = _private_dir(lane / "staging", f"{name} staging parent")
+    receipt = stage_with_rust(lane, facts, staging_parent, environ)
+    print(
+        f"hosted archive trial: {name} staged receipt {receipt['receipt']}",
+        file=sys.stderr, flush=True,
+    )
+
+    bootstrap = run_native_phase(
+        phase="bootstrap", workspace=lane, artifact_kind="dmg",
+        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+        version=old["version"],
+    )
+    _require_native(
+        bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
+        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+        version=old["version"], executable=None, facts=facts,
+    )
+    staged = run_native_phase(
+        phase=phase, workspace=lane, artifact_kind="app.tar.gz",
+        path=Path(receipt["archive"]), sha256=receipt["sha256"],
+        size=receipt["size"], version=new["version"],
+        executable_sha256=new["archive"]["executable_sha256"],
+    )
+    _require_native(
+        staged, phase=phase, workspace=lane, kind="app.tar.gz",
+        path=Path(receipt["archive"]), sha256=receipt["sha256"],
+        size=receipt["size"], version=new["version"],
+        executable=new["archive"]["executable_sha256"], facts=facts,
+    )
+    return {
+        "workspace": str(lane),
+        "staging": receipt,
+        "bootstrap": _compact_native(bootstrap, "bootstrap"),
+        phase: _compact_native(staged, phase),
+    }
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--input", required=True,
+                        help="archive-only facts from the trusted workflow")
+    parser.add_argument("--old-dmg", required=True,
+                        help="reviewed old DMG for the bootstrap lane")
+    parser.add_argument("--archive", required=True,
+                        help="reviewed new .app.tar.gz update archive")
+    parser.add_argument("--scratch-parent", default=None,
+                        help="RUNNER_TEMP descendant that holds fresh lanes")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    environ = os.environ
+    try:
+        facts = load_input(args.input, environ)
+        host = HOSTED.hosted_marker_proof(environ)
+        old = facts["old"]["dmg"]
+        new = facts["new"]["archive"]
+        old_source = require_source_file(
+            args.old_dmg, old["file_name"],
+            HOSTED.SIGNED.MAX_STAGED_BYTES, "the old DMG",
+        )
+        archive_source = require_source_file(
+            args.archive, new["file_name"],
+            HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, "the new archive",
+        )
+        scratch_parent = args.scratch_parent
+        if scratch_parent is None:
+            scratch_parent = environ.get("RUNNER_TEMP")
+            if not scratch_parent:
+                fail("--scratch-parent is required when RUNNER_TEMP is unset")
+        run_root = prepare_run(scratch_parent, environ)
+        lanes = {}
+        for name, phase in LANES:
+            lanes[name] = run_lane(
+                name, phase, run_root, facts, old_source, archive_source, environ
+            )
+        result = {
+            "schema": SCHEMA,
+            "kind": KIND,
+            "status": "ready",
+            "signed_evidence": True,
+            "raw_archive_phases_counted_as_signed": False,
+            "host": {
+                "run_id": host["run_id"],
+                "run_attempt": host["run_attempt"],
+                "job": host["job"],
+                "runner_environment": host["runner_environment"],
+                "runner_os": host["runner_os"],
+                "runner_arch": host["runner_arch"],
+                "proof": host["proof"],
+            },
+            "input": facts,
+            "run_root": str(run_root),
+            "lanes": lanes,
+            "native_evidence": {
+                "success": {
+                    "installed_version": lanes["success"]["apply"]["verified_version"],
+                    "executable_sha256": lanes["success"]["apply"]["executable_sha256"],
+                },
+                "failure": {
+                    "restored_version": lanes["failure"]["fail"]["verified_version"],
+                    "controlled_exit_code": lanes["failure"]["fail"]
+                    ["controlled_failure"]["exit_code"],
+                    "window_after_failure": lanes["failure"]["fail"]
+                    ["controlled_failure"]["window_after_failure"],
+                },
+            },
+            "rust_synthetic_catalog_rollback": {
+                "verified_by": "rust staging receipt",
+                "is_native_evidence": False,
+            },
+        }
+    except Exception as exc:
+        result = {
+            "schema": SCHEMA,
+            "kind": KIND,
+            "status": "failed",
+            "error": str(exc),
+            "signed_evidence": False,
+            "raw_archive_phases_counted_as_signed": False,
+        }
+        print(json.dumps(result, indent=2, sort_keys=True))
+        traceback.print_exc(file=sys.stderr)
+        return 1
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

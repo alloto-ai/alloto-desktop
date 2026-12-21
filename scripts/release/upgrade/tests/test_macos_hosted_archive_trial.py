@@ -1,0 +1,548 @@
+"""Offline tests for the hosted archive-only acceptance CLI.
+
+Nothing here runs on a GitHub runner, starts cargo, or launches an application.
+Input and receipt checks use temporary files; the orchestration tests replace the
+Rust staging call and the native driver call with fakes, and one test inspects
+the exact cargo command without running it.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
+MODULE_PATH = REPO_ROOT / "scripts" / "release" / "upgrade" / "macos_hosted_archive_trial.py"
+EXAMPLE = (
+    REPO_ROOT / "scripts" / "release" / "upgrade"
+    / "macos_hosted_archive_input.example.json"
+)
+OLD_SHA = "3333333333333333333333333333333333333333333333333333333333333333"
+OLD_EXECUTABLE = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+
+def load_module():
+    spec = importlib.util.spec_from_file_location(
+        "alloto_macos_hosted_archive_trial", MODULE_PATH
+    )
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+MODULE = load_module()
+
+
+def make_directory(case: unittest.TestCase) -> Path:
+    directory = Path(tempfile.mkdtemp(prefix="alloto-hosted-archive-"))
+    case.addCleanup(shutil.rmtree, directory, True)
+    return directory
+
+
+def hosted_environ(runner_temp: Path, source: Path, **overrides) -> dict:
+    environ = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "macOS",
+        "RUNNER_ARCH": "ARM64",
+        "GITHUB_REPOSITORY": "alloto-ai/alloto-desktop",
+        "GITHUB_RUN_ID": "9876543210",
+        "GITHUB_RUN_ATTEMPT": "2",
+        "GITHUB_JOB": "hosted-arm64-archive",
+        "GITHUB_WORKFLOW": "desktop-hosted-arm64-acceptance",
+        "RUNNER_NAME": "GitHub Actions 7",
+        "RUNNER_TEMP": str(runner_temp),
+        "GITHUB_WORKSPACE": str(source),
+    }
+    for name, value in overrides.items():
+        if value is None:
+            environ.pop(name, None)
+        else:
+            environ[name] = value
+    return environ
+
+
+def file_facts(directory: Path, name: str, payload: bytes = b"archive bytes\n"):
+    path = directory / name
+    path.write_bytes(payload)
+    os.chmod(path, 0o600)
+    return path, hashlib.sha256(payload).hexdigest(), len(payload)
+
+
+def manifest_for(
+    *,
+    old_sha: str = OLD_SHA,
+    old_size: int = 4096,
+    new_sha: str = "a" * 64,
+    new_size: int = 6401259,
+    executable: str = "c" * 64,
+    old_version: str = "0.1.64",
+    new_version: str = "0.1.72",
+    old_commit: str = "1" * 40,
+    new_commit: str = "2" * 40,
+    run_id: str = "9876543210",
+    attempt: str = "2",
+    source: str = "reviewed-regular-build-pair",
+    archive_name: str = "Alloto_0.1.72_aarch64.app.tar.gz",
+) -> dict:
+    return {
+        "schema": "alloto-hosted-macos-archive-input/v1",
+        "source": source,
+        "run": {
+            "repository": "alloto-ai/alloto-desktop",
+            "workflow": "desktop-hosted-arm64-acceptance",
+            "id": run_id,
+            "attempt": attempt,
+        },
+        "old": {
+            "version": old_version,
+            "commit": old_commit,
+            "dmg": {
+                "file_name": f"Alloto_{old_version}_aarch64.dmg",
+                "sha256": old_sha,
+                "size": old_size,
+            },
+        },
+        "new": {
+            "version": new_version,
+            "commit": new_commit,
+            "archive": {
+                "file_name": archive_name,
+                "sha256": new_sha,
+                "size": new_size,
+                "executable_sha256": executable,
+            },
+        },
+    }
+
+
+def write_manifest(directory: Path, manifest: dict) -> Path:
+    path = directory / "hosted-archive-input.json"
+    path.write_text(json.dumps(manifest), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return path
+
+
+class InputTests(unittest.TestCase):
+    def test_the_example_manifest_is_a_complete_archive_only_caller_input(self):
+        environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
+        facts = MODULE.load_input(EXAMPLE, environ)
+        self.assertEqual(facts["new"]["version"], "0.1.72")
+        self.assertEqual(facts["old"]["version"], "0.1.64")
+        self.assertEqual(
+            facts["new"]["archive"]["executable_sha256"],
+            "2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d",
+        )
+        self.assertEqual(facts["new"]["archive"]["size"], 6401259)
+        self.assertNotEqual(facts["old"]["commit"], facts["new"]["commit"])
+        self.assertNotEqual(
+            facts["old"]["version"], facts["new"]["version"]
+        )
+        self.assertEqual(facts["run"]["id"], "9876543210")
+        self.assertEqual(facts["run"]["attempt"], "2")
+
+    def test_the_input_must_name_this_run_and_a_reviewed_regular_build_pair(self):
+        directory = make_directory(self)
+        environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
+        for label, change in (
+            ("run-id", {"run_id": "123"}),
+            ("attempt", {"attempt": "3"}),
+            ("source", {"source": "test-endpoint"}),
+        ):
+            with self.subTest(label=label):
+                path = write_manifest(directory, manifest_for(**change))
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_input(path, environ)
+
+    def test_the_input_requires_distinct_commits_versions_and_an_older_dmg(self):
+        directory = make_directory(self)
+        environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
+        cases = (
+            {"old_commit": "2" * 40},
+            {"old_version": "0.1.72"},
+            {"old_version": "0.2.0"},
+        )
+        for change in cases:
+            with self.subTest(change=change):
+                path = write_manifest(directory, manifest_for(**change))
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_input(path, environ)
+
+    def test_the_input_requires_archive_digest_size_and_safe_file_names(self):
+        directory = make_directory(self)
+        environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
+        cases = (
+            {"new_sha": "A" * 64},
+            {"new_size": 0},
+            {"executable": "not-a-digest"},
+            {"archive_name": "Alloto_0.1.72_aarch64.dmg"},
+            {"archive_name": ".hidden.app.tar.gz"},
+        )
+        for change in cases:
+            with self.subTest(change=change):
+                path = write_manifest(directory, manifest_for(**change))
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_input(path, environ)
+
+    def test_a_local_shell_without_hosted_markers_is_refused(self):
+        directory = make_directory(self)
+        path = write_manifest(directory, manifest_for())
+        self.assertRaises(MODULE.DriverError, MODULE.load_input, path, {})
+
+
+class ReceiptTests(unittest.TestCase):
+    def setUp(self):
+        base = make_directory(self)
+        self.runner_temp = base / "work" / "_temp"
+        self.source = base / "work" / "source"
+        self.staging = self.runner_temp / "lane" / "staging"
+        for path in (self.staging, self.source):
+            path.mkdir(parents=True)
+        self.environ = hosted_environ(self.runner_temp, self.source)
+        self.payload = b"the staged archive bytes\n"
+        self.facts = MODULE.load_input(
+            write_manifest(base, manifest_for(
+                new_sha=hashlib.sha256(self.payload).hexdigest(),
+                new_size=len(self.payload),
+            )),
+            self.environ,
+        )
+
+    def write_receipt(self, *, child_name="alloto-signed-trial-1", **overrides):
+        child = (self.staging / child_name).resolve()
+        (child / "staged-trial" / "payloads" / "0.1.72").mkdir(parents=True)
+        staged = (
+            child / "staged-trial" / "payloads" / "0.1.72"
+            / "Alloto_0.1.72_aarch64.app.tar.gz"
+        )
+        staged.write_bytes(self.payload)
+        os.chmod(staged, 0o600)
+        report = {
+            "schema": "alloto-macos-signed-trial/v1",
+            "kind": MODULE.RECEIPT_KIND,
+            "status": "ready",
+            "source": MODULE.RECEIPT_SOURCE,
+            "artifact_kind": "app.tar.gz",
+            "archive": "Alloto_0.1.72_aarch64.app.tar.gz",
+            "version": "0.1.72",
+            "expected_version": "0.1.72",
+            "installed_version": "0.1.64",
+            "generation": 2,
+            "file_name": "Alloto_0.1.72_aarch64.app.tar.gz",
+            "staged_archive": str(staged),
+            "staged_sha256": hashlib.sha256(self.payload).hexdigest(),
+            "staged_size": len(self.payload),
+            "source_sha256": hashlib.sha256(self.payload).hexdigest(),
+            "source_size": len(self.payload),
+            "workspace": str(child),
+            "workspace_parent": str(self.staging.resolve()),
+            "trial_root": str(child / "staged-trial"),
+            "production_key_absent": True,
+            "user_data_written": False,
+            "payload_reverified": True,
+            "catalog_pending_rollback_is_synthetic": True,
+            "installer_executed": False,
+            "host_data_written": False,
+            "trial_exit_required": 0,
+        }
+        report.update(overrides)
+        path = child / MODULE.RECEIPT_FILE
+        path.write_text(json.dumps(report), encoding="utf-8")
+        os.chmod(path, 0o600)
+        return child, path, staged
+
+    def test_one_fresh_matching_receipt_yields_the_staged_path_size_and_hash(self):
+        child, path, staged = self.write_receipt()
+        receipt = MODULE.read_staged_receipt(self.staging, self.facts)
+        self.assertEqual(receipt["workspace"], str(child))
+        self.assertEqual(receipt["receipt"], str(path))
+        self.assertEqual(receipt["archive"], str(staged))
+        self.assertEqual(
+            receipt["sha256"], hashlib.sha256(self.payload).hexdigest()
+        )
+        self.assertEqual(receipt["size"], len(self.payload))
+        self.assertEqual(receipt["version"], "0.1.72")
+        self.assertTrue(receipt["synthetic_catalog_rollback"])
+
+    def test_a_receipt_with_the_wrong_size_hash_path_or_status_is_refused(self):
+        for key, value in (
+            ("staged_sha256", "0" * 64),
+            ("staged_size", 1),
+            ("source_sha256", "0" * 64),
+            ("status", "failed"),
+            ("kind", "not-a-staging-receipt"),
+            ("workspace_parent", "/elsewhere"),
+        ):
+            with self.subTest(key=key):
+                shutil.rmtree(self.staging)
+                self.staging.mkdir()
+                self.write_receipt(**{key: value})
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.read_staged_receipt(self.staging, self.facts)
+
+    def test_a_missing_second_foreign_or_stale_receipt_is_refused(self):
+        self.assertRaises(
+            MODULE.DriverError, MODULE.read_staged_receipt, self.staging, self.facts
+        )
+        self.write_receipt()
+        self.write_receipt(child_name="alloto-signed-trial-2")
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.read_staged_receipt(self.staging, self.facts)
+
+
+class OrchestrationTests(unittest.TestCase):
+    def setUp(self):
+        base = make_directory(self)
+        self.runner_temp = base / "work" / "_temp"
+        self.source = base / "work" / "alloto-desktop"
+        self.runner_temp.mkdir(parents=True)
+        self.source.mkdir(parents=True)
+        self.inputs = base / "inputs"
+        self.inputs.mkdir()
+        self.environ = hosted_environ(self.runner_temp, self.source)
+        self.old_dmg, old_sha, old_size = file_facts(
+            self.inputs, "Alloto_0.1.64_aarch64.dmg", b"old dmg bytes\n"
+        )
+        self.archive, new_sha, new_size = file_facts(
+            self.inputs, "Alloto_0.1.72_aarch64.app.tar.gz", b"new archive bytes\n"
+        )
+        self.manifest = manifest_for(
+            old_sha=old_sha,
+            old_size=old_size,
+            new_sha=new_sha,
+            new_size=new_size,
+        )
+        self.input_path = write_manifest(self.inputs, self.manifest)
+        self.new_sha = new_sha
+        self.new_size = new_size
+        self.old_sha = old_sha
+        self.old_size = old_size
+        self.calls: list[dict] = []
+
+    def native_result(self, phase: str, kind: str, path: Path, sha: str,
+                      size: int, version: str, workspace: Path) -> dict:
+        result = {
+            "schema": MODULE.HOSTED.SIGNED.SCHEMA,
+            "kind": MODULE.HOSTED.KIND,
+            "phase": phase,
+            "status": "restored" if phase == "fail" else "ready",
+            "verified_version": version,
+            "executable_sha256": "b" * 64 if phase == "fail" else "c" * 64,
+            "installed_path": str(workspace / "scratch" / "Applications" / "Alloto.app"),
+            "artifact_kind": kind,
+            "staged": {
+                "kind": kind,
+                "path": str(path),
+                "sha256": sha,
+                "size": size,
+            },
+            "host": {
+                "kind": "github-hosted",
+                "run_id": "9876543210",
+                "run_attempt": "2",
+                "workspace": str(workspace),
+            },
+        }
+        if phase in ("apply", "fail"):
+            result["old"] = {"version": "0.1.64"}
+            result["installation"] = {
+                "installed_app": {"executable_sha256": "c" * 64}
+            }
+        if phase == "fail":
+            result["attempted_version"] = "0.1.72"
+            result["controlled_failure"] = {
+                "exit_code": 23, "window_after_failure": "absent"
+            }
+            result["restore"] = {
+                "restored": {
+                    "version": "0.1.64",
+                    "executable_sha256": "b" * 64,
+                }
+            }
+        return result
+
+    def fake_native(self, *, phase, workspace, artifact_kind, path, sha256, size,
+                    version, executable_sha256=None):
+        self.calls.append({
+            "phase": phase, "workspace": workspace,
+            "artifact_kind": artifact_kind, "path": path, "sha256": sha256,
+            "size": size, "version": version,
+            "executable_sha256": executable_sha256,
+        })
+        return self.native_result(
+            phase, artifact_kind, path, sha256, size, version, workspace
+        )
+
+    def fake_staging(self, lane, facts, staging, environ):
+        staging = lane / "staging"
+        child = staging / "alloto-signed-trial-1"
+        child.mkdir(parents=True)
+        staged = (
+            child / "staged-trial" / "payloads" / "0.1.72"
+            / "Alloto_0.1.72_aarch64.app.tar.gz"
+        )
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(b"staged\n")
+        os.chmod(staged, 0o600)
+        return {
+            "workspace": str(child),
+            "receipt": str(child / MODULE.RECEIPT_FILE),
+            "archive": str(staged),
+            "sha256": self.new_sha,
+            "size": self.new_size,
+            "version": "0.1.72",
+            "synthetic_catalog_rollback": True,
+        }
+
+    def run_main(self, staging=None, native=None):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        staging = staging or self.fake_staging
+        native = native or self.fake_native
+        with mock.patch.dict(os.environ, self.environ, clear=True):
+            with mock.patch.object(MODULE, "stage_with_rust", side_effect=staging):
+                with mock.patch.object(MODULE, "run_native_phase", side_effect=native):
+                    with contextlib.redirect_stdout(stdout), \
+                            contextlib.redirect_stderr(stderr):
+                        code = MODULE.main([
+                            "--input", str(self.input_path),
+                            "--old-dmg", str(self.old_dmg),
+                            "--archive", str(self.archive),
+                            "--scratch-parent", str(self.runner_temp),
+                        ])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_the_run_root_must_be_runner_temp_scratch_and_is_not_written_on_refusal(self):
+        outside = self.inputs / "elsewhere"
+        outside.mkdir()
+        with mock.patch.dict(os.environ, self.environ, clear=True):
+            with self.assertRaises(MODULE.DriverError):
+                MODULE.prepare_run(outside, self.environ)
+        self.assertEqual([entry.name for entry in outside.iterdir()], [])
+
+    def test_two_independent_lanes_stage_then_install_from_the_fresh_receipt(self):
+        code, output, _ = self.run_main()
+        self.assertEqual(code, 0)
+        result = json.loads(output)
+        self.assertEqual(result["kind"], MODULE.KIND)
+        self.assertEqual(result["status"], "ready")
+        self.assertTrue(result["signed_evidence"])
+        self.assertFalse(result["raw_archive_phases_counted_as_signed"])
+        self.assertFalse(
+            result["rust_synthetic_catalog_rollback"]["is_native_evidence"]
+        )
+        self.assertEqual(
+            set(result["lanes"]), {"success", "failure"}
+        )
+        self.assertEqual(result["input"]["run"]["id"], "9876543210")
+        self.assertEqual(result["input"]["run"]["attempt"], "2")
+        self.assertEqual(result["input"]["old"]["commit"], "1" * 40)
+        self.assertEqual(result["input"]["new"]["commit"], "2" * 40)
+        self.assertEqual(result["input"]["old"]["dmg"]["sha256"], self.old_sha)
+        self.assertEqual(
+            result["input"]["new"]["archive"]["sha256"], self.new_sha
+        )
+        self.assertEqual(
+            result["input"]["new"]["archive"]["size"], self.new_size
+        )
+        self.assertEqual(
+            result["input"]["new"]["archive"]["executable_sha256"], "c" * 64
+        )
+        success = result["lanes"]["success"]
+        failure = result["lanes"]["failure"]
+        self.assertNotEqual(success["workspace"], failure["workspace"])
+        self.assertEqual(success["apply"]["status"], "ready")
+        self.assertEqual(failure["fail"]["status"], "restored")
+        native_calls = [call for call in self.calls if call["phase"] != "bootstrap"]
+        for call in native_calls:
+            lane = success if call["phase"] == "apply" else failure
+            self.assertEqual(str(call["path"]), lane["staging"]["archive"])
+            self.assertEqual(call["sha256"], self.new_sha)
+            self.assertEqual(call["size"], self.new_size)
+            self.assertEqual(call["executable_sha256"], "c" * 64)
+        for call in self.calls:
+            self.assertTrue(
+                Path(call["workspace"]).is_dir(),
+                "each native phase runs in its own existing workspace",
+            )
+        bootstraps = [call for call in self.calls if call["phase"] == "bootstrap"]
+        self.assertEqual(len(bootstraps), 2)
+        for call in bootstraps:
+            self.assertEqual(call["sha256"], self.old_sha)
+            self.assertEqual(call["size"], self.old_size)
+
+    def test_a_missing_or_stale_receipt_never_counts_a_raw_archive_as_signed(self):
+        def missing(lane, facts, staging, environ):
+            raise MODULE.DriverError("no fresh matching staged receipt")
+
+        code, output, _ = self.run_main(staging=missing)
+        self.assertEqual(code, 1)
+        result = json.loads(output)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["signed_evidence"])
+        self.assertFalse(result["raw_archive_phases_counted_as_signed"])
+        self.assertEqual(self.calls, [])
+
+    def test_native_evidence_must_name_the_receipt_path_size_and_hash(self):
+        def wrong_native(**kwargs):
+            result = self.native_result(
+                kwargs["phase"], kwargs["artifact_kind"], kwargs["path"],
+                kwargs["sha256"], kwargs["size"], kwargs["version"],
+                kwargs["workspace"],
+            )
+            if kwargs["phase"] != "bootstrap":
+                result["staged"]["path"] = str(self.archive)
+            return result
+
+        code, output, _ = self.run_main(native=wrong_native)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)["status"], "failed")
+        self.assertFalse(json.loads(output)["signed_evidence"])
+
+    def test_the_cargo_staging_command_is_exact_and_must_exit_zero(self):
+        lane = self.runner_temp / "lane-success"
+        lane.mkdir()
+        staging = lane / "staging"
+        staging.mkdir()
+        facts = MODULE.load_input(self.input_path, self.environ)
+        command, environment = MODULE.rust_staging_command(
+            self.archive, facts, staging, self.environ
+        )
+        self.assertEqual(command[0], "cargo")
+        self.assertIn(MODULE.CARGO_TEST, command)
+        self.assertIn("--ignored", command)
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_PATH"],
+                         str(self.archive))
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_SHA256"],
+                         self.new_sha)
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_SIZE"],
+                         str(self.new_size))
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_WORKSPACE"],
+                         str(staging))
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_VERSION"],
+                         "0.1.72")
+        self.assertEqual(
+            environment["ALLOTO_SIGNED_ARCHIVE_FACTS_INSTALLED_VERSION"],
+            "0.1.64",
+        )
+
+        completed = mock.Mock(returncode=1, stdout="", stderr="staging refused")
+        with mock.patch.object(MODULE.subprocess, "run",
+                               return_value=completed):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.stage_with_rust(lane, facts, staging, self.environ)
+
+
+if __name__ == "__main__":
+    unittest.main()
