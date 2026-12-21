@@ -19,8 +19,8 @@ edges and requires the result to match the pinned #42 ledger digest.  Any other
 record, count, identity or edge change fails closed.
 
 The pinned #42 inventory module is read only when verification needs it, with
-the same ordinary-file ``O_NOFOLLOW``, bounded-read and opened-descriptor
-identity check, and it is executed only after its exact SHA-256 matches.  The
+``O_NOFOLLOW | O_NONBLOCK``, ordinary-file descriptor checks before and after a
+bounded read, and it is executed only after its exact SHA-256 matches.  The
 CLI argument guard runs first, so an unexpected argument reads nothing.  The
 five fixed inputs are opened the same way.  Nothing is fetched, built or
 retained, no candidate input is accepted, and the report contains fixed
@@ -117,12 +117,26 @@ def _read_regular(path: Path, label: str, max_bytes: int) -> bytes:
     if before.st_size > max_bytes:
         raise SuccessorInputRejected(f"{label} is too large")
 
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    if not nofollow or not nonblock:
+        raise SuccessorInputRejected(f"safe open flags unavailable: {label}")
     try:
-        fd = os.open(path, flags)
+        fd = os.open(path, os.O_RDONLY | nofollow | nonblock)
     except OSError:
         raise SuccessorInputRejected(f"unreadable {label}") from None
+
+    def check_opened(total: int = 0) -> None:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise SuccessorInputRejected(f"not an ordinary file: {label}")
+        if total > max_bytes or opened.st_size > max_bytes:
+            raise SuccessorInputRejected(f"{label} is too large")
+        if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+            raise SuccessorInputRejected(f"{label} changed while opening")
+
     try:
+        check_opened()
         blocks: list[bytes] = []
         total = 0
         while total <= max_bytes:
@@ -131,25 +145,18 @@ def _read_regular(path: Path, label: str, max_bytes: int) -> bytes:
                 break
             blocks.append(block)
             total += len(block)
-        opened = os.fstat(fd)
+        check_opened(total)
     finally:
         os.close(fd)
 
-    if not stat.S_ISREG(opened.st_mode):
-        raise SuccessorInputRejected(f"not an ordinary file: {label}")
-    if total > max_bytes or opened.st_size > max_bytes:
-        raise SuccessorInputRejected(f"{label} is too large")
-    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
-        raise SuccessorInputRejected(f"{label} changed while opening")
     return b"".join(blocks)
 
 
 def load_verified_module(name: str, path: Path, expected_sha256: str):
     """Load a fixed module only after a bounded, no-follow read and exact hash.
 
-    ``_read_regular`` rejects a symlink, a special file, an oversize file or a
-    descriptor whose identity changed before any bytes are compiled or
-    executed.  The SHA-256 is checked over the bounded bytes before execution.
+    ``_read_regular`` checks the descriptor's type, size and identity before
+    reading.  The SHA-256 is checked over the bounded bytes before execution.
     """
     data = _read_regular(path, path.name, MAX_INPUT_BYTES)
     require(

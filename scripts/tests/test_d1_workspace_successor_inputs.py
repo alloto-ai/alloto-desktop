@@ -1,9 +1,8 @@
 """Synthetic tests for the successor workspace input pin.
 
 These tests never fetch, build, run Cargo, dispatch a workflow or modify the
-repository.  The accept cases read the exact real files; every reject case
-copies those bytes into a temporary tree and changes one fixed path or one
-reviewed pin, so the fixtures are deterministic and the real tree stays
+repository.  The accept cases read the exact real files; reject cases use
+temporary files, modified pins or mocked descriptors so the real tree stays
 untouched.
 """
 
@@ -17,10 +16,12 @@ import json
 import os
 import re
 import shutil
+import stat
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -314,6 +315,59 @@ class SuccessorInputTests(unittest.TestCase):
                 sha256(body),
             )
         self.assertIn("too large", str(caught.exception))
+
+    def test_legacy_module_loader_rejects_invalid_descriptor_without_reading(self):
+        path = self.root / "inventory.py"
+        before = dict(st_mode=stat.S_IFREG, st_dev=1, st_ino=2, st_size=8)
+        cases = (
+            ({"st_mode": stat.S_IFIFO}, "not an ordinary file"),
+            ({"st_ino": 3}, "changed while opening"),
+            ({"st_dev": 4}, "changed while opening"),
+            ({"st_size": intake.MAX_INPUT_BYTES + 1}, "too large"),
+        )
+        for change, reason in cases:
+            with self.subTest(change=change):
+                system = mock.Mock(
+                    spec=os,
+                    O_RDONLY=os.O_RDONLY,
+                    O_NOFOLLOW=os.O_NOFOLLOW,
+                    O_NONBLOCK=os.O_NONBLOCK,
+                )
+                system.lstat.return_value = SimpleNamespace(**before)
+                system.open.return_value = 42
+                system.fstat.return_value = SimpleNamespace(**(before | change))
+                system.read.return_value = b""
+                with mock.patch.object(intake, "os", system):
+                    with self.assertRaisesRegex(intake.SuccessorInputRejected, reason):
+                        intake.load_verified_module("unused_inventory", path, "0" * 64)
+                system.read.assert_not_called()
+                system.open.assert_called_once_with(
+                    path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                )
+                system.fstat.assert_called_once_with(42)
+                system.close.assert_called_once_with(42)
+
+    def test_legacy_module_loader_requires_safe_open_flags(self):
+        path = self.root / "inventory.py"
+        info = SimpleNamespace(st_mode=stat.S_IFREG, st_dev=1, st_ino=2, st_size=8)
+        for flag in ("O_NOFOLLOW", "O_NONBLOCK"):
+            with self.subTest(flag=flag):
+                system = mock.Mock(
+                    spec=os,
+                    O_RDONLY=os.O_RDONLY,
+                    O_NOFOLLOW=os.O_NOFOLLOW,
+                    O_NONBLOCK=os.O_NONBLOCK,
+                )
+                delattr(system, flag)
+                system.lstat.return_value = system.fstat.return_value = info
+                system.read.return_value = b""
+                with mock.patch.object(intake, "os", system):
+                    with self.assertRaisesRegex(
+                        intake.SuccessorInputRejected, "safe open"
+                    ):
+                        intake.load_verified_module("unused_inventory", path, "0" * 64)
+                system.open.assert_not_called()
+                system.read.assert_not_called()
 
     def test_import_and_argument_guard_do_not_load_legacy_module(self):
         fresh = load_module(
