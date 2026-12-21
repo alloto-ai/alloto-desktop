@@ -259,9 +259,10 @@ window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
 Persistence runs also record the parsed native file and directory chain. Each
 Settings witness (language, About version, and before/after edits) references
 its own window screenshot, upscaled OCR input, and OCR output JSON by path and
-SHA-256. A title-crop retry records the source screenshot, crop rectangle,
-scale, crop image, and OCR output as a separate witness; only an exact match is
-used. Keep
+SHA-256. Title- and row-crop retries record the source screenshot, crop
+rectangle, scale, crop image, and OCR output as separate witnesses; only an
+exact match is used for a title, and row candidates only center the crop before
+the exact row label and persisted field are checked. Keep
 the build manifest next to it so DMG checksums, commit IDs, and installed
 witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
