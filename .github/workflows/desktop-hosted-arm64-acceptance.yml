@@ -38,6 +38,17 @@
 # and a reviewed lowercase 40- or 64-hex SHA equal to the dispatch SHA. Only
 # then does it check out that exact SHA and verify HEAD and origin/main.
 #
+# The manual `lane` input selects exactly one independent job and defaults to
+# the ordinary Settings row above, which is otherwise unchanged. The
+# `signed-archive` lane builds the same old DMG plus the pinned packager's
+# actual new `.app.tar.gz` in one job, derives the archive-trial input facts
+# from that manifest and this exact run/attempt, and runs the existing
+# `macos_hosted_archive_trial.py` unchanged. Its success (apply) and failure
+# (exact exit-23 fault then old-bundle restore) lanes stay independent. That
+# lane claims only archive verification, install, launch, and restore: no Key
+# or Settings retention, and no live, production, updater-driven, release, or
+# deployment update.
+#
 # workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
 # no environment, no write token, no self-hosted or paid runner, no upload, and
 # no release or publication.
@@ -47,6 +58,14 @@ name: desktop-hosted-arm64-acceptance
 on:
   workflow_dispatch:
     inputs:
+      lane:
+        description: Which independent hosted ARM64 acceptance lane to run (only one).
+        required: true
+        default: settings
+        type: choice
+        options:
+          - settings
+          - signed-archive
       reviewed_sha:
         description: Independently reviewed lowercase 40- or 64-hex commit SHA (must equal the main dispatch SHA).
         required: true
@@ -67,6 +86,7 @@ concurrency:
 jobs:
   acceptance:
     name: hosted ARM64 installed ordinary Settings retention (macos-15)
+    if: inputs.lane != 'signed-archive'
     runs-on: macos-15
     timeout-minutes: 180
     steps:
@@ -229,3 +249,250 @@ jobs:
             echo "- Not attempted: any real endpoint, credential, client config, artifact upload, release, publication, or signed invocation driver."
             echo ""
           } >>"$GITHUB_STEP_SUMMARY"
+
+  signed_archive:
+    name: hosted ARM64 signed .app.tar.gz apply/failure (macos-15)
+    if: inputs.lane == 'signed-archive'
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Guard exact workflow, repository, main dispatch, and reviewed SHA
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-hosted-arm64-acceptance" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-hosted-arm64-acceptance.yml@refs/heads/main" ] ||
+            fail "workflow ref is not the exact protected main workflow: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this acceptance requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
+            fail "this acceptance must be dispatched from main: ${GITHUB_REF:-unset}"
+          case "${REVIEWED_SHA:-}" in
+            '' | *[!0-9a-f]*)
+              fail "reviewed_sha must be a full lowercase hexadecimal commit SHA"
+              ;;
+          esac
+          case "${#REVIEWED_SHA}" in
+            40 | 64) ;;
+            *) fail "reviewed_sha must be exactly 40 or 64 characters, got ${#REVIEWED_SHA}" ;;
+          esac
+          [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
+
+      - name: Checkout the reviewed commit and full tracked history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        id: verify
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
+            { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
+          test -z "$(git status --porcelain)" ||
+            { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
+          test "$(git rev-parse --verify 'origin/main^{commit}')" = "$REVIEWED_SHA" ||
+            { echo "FAIL: the reviewed commit is not origin/main" >&2; exit 1; }
+          echo "verified HEAD=$REVIEWED_SHA"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run the offline signed archive trial contract tests
+        id: contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/release/upgrade/tests \
+            -p 'test_macos_hosted_archive_trial.py' -v
+          python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
+            -p 'test_hosted_archive_input.py' -v
+          python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py --help >/dev/null
+          python3 -B scripts/upgrade-tests/macos-overlay/archive_input.py --help >/dev/null
+
+      - name: Install the pinned cargo-packager
+        id: packager
+        shell: bash
+        run: cargo install cargo-packager --version =0.11.8 --locked
+
+      - name: Build the trusted old DMG and new .app.tar.gz (old 0a8c74b to reviewed main)
+        id: pair
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/alloto-hosted-archive-pair"
+          work="$RUNNER_TEMP/alloto-hosted-archive-pair-work"
+          python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
+            --output "$pair" \
+            --work "$work" \
+            --cargo-packager-bin "$(command -v cargo-packager)" \
+            --old-commit 0a8c74b \
+            --old-version 0.1.0 \
+            --new-commit "$REVIEWED_SHA" \
+            --new-version 0.1.1 \
+            --retain-archive
+
+      - name: Generate the archive-trial input facts from the pair manifest
+        id: input
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/upgrade-tests/macos-overlay/archive_input.py \
+            --manifest "$RUNNER_TEMP/alloto-hosted-archive-pair/manifest.json" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --output "$RUNNER_TEMP/hosted-archive-input.json"
+
+      - name: Run the independent signed apply and exit-23 failure lanes
+        id: trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/alloto-hosted-archive-pair"
+          facts="$RUNNER_TEMP/hosted-archive-input.json"
+          result="$RUNNER_TEMP/hosted-archive-result.json"
+          old=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["old"]["dmg"]["file_name"])' "$facts")
+          new=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["archive"]["file_name"])' "$facts")
+          python3 scripts/release/upgrade/macos_hosted_archive_trial.py \
+            --input "$facts" \
+            --old-dmg "$pair/$old" \
+            --archive "$pair/$new" | tee "$result"
+
+      - name: Record the separate signed apply and failure outcomes and non-claims
+        if: always()
+        shell: bash
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          CONTRACT_OUTCOME: ${{ steps.contract.outcome }}
+          PACKAGER_OUTCOME: ${{ steps.packager.outcome }}
+          PAIR_OUTCOME: ${{ steps.pair.outcome }}
+          INPUT_OUTCOME: ${{ steps.input.outcome }}
+          TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+        run: |
+          set -euo pipefail
+          export RESULT_PATH="$RUNNER_TEMP/hosted-archive-result.json"
+          python3 - <<'PY' >>"$GITHUB_STEP_SUMMARY"
+          import json
+          import os
+
+          outcomes = {
+              name: os.environ.get(f"{name.upper()}_OUTCOME")
+              for name in ("guard", "verify", "contract", "packager", "pair",
+                           "input", "trial")
+          }
+          lines = ["### Hosted ARM64 signed archive apply/failure outcome", ""]
+          if outcomes["guard"] != "success" or outcomes["verify"] != "success":
+              lines.append(
+                  "- Not attempted: the exact main-dispatch reviewed-SHA guard or "
+                  "HEAD verification did not pass. No build, install, apply, "
+                  "failure, or update result is claimed."
+              )
+          elif any(outcomes[name] != "success"
+                   for name in ("contract", "packager", "pair", "input")):
+              lines.append(
+                  "- Not attempted: the offline tests, the pinned cargo-packager, "
+                  "the old DMG and new .app.tar.gz pair, or the input facts did not "
+                  "complete. Nothing was installed or launched and no apply, "
+                  "failure, or update result is claimed."
+              )
+          else:
+              try:
+                  with open(os.environ["RESULT_PATH"], encoding="utf-8") as stream:
+                      report = json.load(stream)
+              except (OSError, ValueError):
+                  report = None
+              if not isinstance(report, dict):
+                  lines.append(
+                      "- Not proven: the trial left no readable result document. "
+                      "No apply, failure, or update result is claimed."
+                  )
+              elif outcomes["trial"] != "success" or report.get("status") != "ready":
+                  lines.append(
+                      "- Not proven: the independent lanes exited non-zero; "
+                      f"status={report.get('status')!r} "
+                      f"error={report.get('error')!r}. No apply, failure, or "
+                      "update result is claimed."
+                  )
+              else:
+                  try:
+                      apply = report["lanes"]["success"]["apply"]
+                      failure = report["lanes"]["failure"]["fail"]
+                      lines.extend([
+                          "- Apply lane (independent signed receipt, actual new "
+                          f".app.tar.gz): status={apply['status']} "
+                          f"version={apply['verified_version']} "
+                          f"executable={apply['executable_sha256']}",
+                          "- Failure lane (independent, exact exit-23 fault then old "
+                          f"restore): status={failure['status']} "
+                          f"attempted={failure['attempted_version']} "
+                          f"restored={failure['restored']['version']} "
+                          f"exit={failure['controlled_failure']['exit_code']} "
+                          "window_after_failure="
+                          f"{failure['controlled_failure']['window_after_failure']}",
+                      ])
+                  except (KeyError, TypeError):
+                      lines.append(
+                          "- Not proven: the result document does not carry both "
+                          "independent lane records. No apply, failure, or update "
+                          "result is claimed."
+                      )
+                  if report.get("signed_evidence") is not True:
+                      lines.append(
+                          "- Not proven: signed_evidence is not true, so the two "
+                          "lanes are host-only evidence."
+                      )
+          lines.extend([
+              "",
+              "- Scope: this job proves only archive verification, installation, "
+              "launch, and the exact exit-23 failure with old-version restore in "
+              "two independent lanes. It makes no Settings or Key retention claim, "
+              "because no Settings edit, credential, loopback worker, test "
+              "endpoint, or signing trust is involved.",
+              "- Not a live or production update: the archive is unsigned, "
+              "locally built, and handed straight to the trial driver. No update "
+              "source, production key, artifact upload, release, publication, "
+              "deployment, or client config is involved.",
+              "- The Rust synthetic catalog rollback is reported separately and is not native evidence.",
+              "",
+          ])
+          print("\n".join(lines))
+          PY

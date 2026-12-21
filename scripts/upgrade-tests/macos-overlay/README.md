@@ -78,7 +78,8 @@ python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
   [--create-dmg /path/to/create-dmg] \
   [--old-commit <merged-old> --old-version <x.y.z>] \
   [--new-commit <merged-new> --new-version <x.y.z>] \
-  [--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json]
+  [--preferences-plan scripts/upgrade-tests/macos-overlay/preferences-plan.json] \
+  [--retain-archive]
 ```
 
 `cargo-packager` must be exactly `0.11.8`; the existing packaging guard checks
@@ -90,7 +91,10 @@ the exact asset pinned by cargo-packager `0.11.8` (upstream commit
 `d4be62531a0d4d4524d34fe0599b4ebdddd6f664931b4e0832536d1f0fd92b26`). The
 script verifies that digest and records it in `manifest.json`; do not silently
 replace the asset. The build does not install, mount, launch, sign, upload, or
-publish anything.
+publish anything. `--retain-archive` additionally copies the new side's actual
+`Alloto_<version>_aarch64.app.tar.gz` next to `manifest.json` and records its
+name, bytes, SHA-256, and executable digest; without the flag the output and
+manifest are unchanged.
 
 ## Run inside the disposable Tart guest
 
@@ -325,3 +329,13 @@ Key is out of scope, so an unavailable Key or signing cannot affect the result.
 It never edits TCC, automates a SecurityAgent dialog, changes the Dock, stops
 unrelated processes, or implements the signed invocation driver that is still
 pending.
+
+The same workflow's manual `lane: signed-archive` choice runs one independent
+job instead of the Settings row. It builds the same old DMG plus the pinned
+packager's actual new `.app.tar.gz` (`build_pair.py --retain-archive`), turns
+that manifest into the archive-trial input facts with
+`archive_input.py --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`,
+and runs `scripts/release/upgrade/macos_hosted_archive_trial.py` unchanged. Its
+success (apply) and failure (exact exit-23 then old restore) lanes stay
+separate; the summary claims no Key or Settings retention and no live or
+production update.
