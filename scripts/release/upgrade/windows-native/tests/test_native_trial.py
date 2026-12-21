@@ -20,6 +20,7 @@ if str(NATIVE_DIR) not in sys.path:
     sys.path.insert(0, str(NATIVE_DIR))
 
 import layout_contract as contract  # noqa: E402
+import preflight_windows as preflight  # noqa: E402
 import run_native_trial as trial  # noqa: E402
 from test_layout_contract import PLUGIN_DIGESTS  # noqa: E402
 
@@ -506,6 +507,141 @@ class NativeTrialTests(unittest.TestCase):
         self.assertIn("O_NOFOLLOW", source)
         self.assertIn("start_menu_destinations", source)
         self.assertIn("redirected_component", source)
+
+
+class PreflightTests(unittest.TestCase):
+    """The read-only lane must not require pins or reach package/install writes."""
+
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-preflight-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        environ = patch.dict(
+            os.environ,
+            {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": str(self.root)},
+        )
+        environ.start()
+        self.addCleanup(environ.stop)
+        self.output = self.root / "fresh" / "preflight.json"
+
+    def _run(
+        self, backend: FakeBackend | None = None
+    ) -> tuple[dict[str, object], list[str], FakeBackend]:
+        backend = backend or FakeBackend()
+        for method in (
+            "packaging_inputs",
+            "nsis_plugin_digests",
+            "packager_probe",
+            "create_witness",
+            "run_installer",
+        ):
+            self.enterContext(
+                patch.object(
+                    backend,
+                    method,
+                    side_effect=AssertionError(f"preflight must not call {method}"),
+                )
+            )
+        observation, errors = preflight.run_preflight(
+            REPO_ROOT, self.output, backend
+        )
+        return observation, errors, backend
+
+    def test_clean_host_writes_only_a_read_only_witness(self) -> None:
+        observation, errors, backend = self._run()
+        self.assertEqual(errors, [])
+        self.assertTrue(self.output.is_file())
+        self.assertEqual(backend.witness_bytes, None)
+        self.assertEqual(backend.run_calls, [])
+        self.assertIs(observation["package_bytes_read"], False)
+        self.assertIs(observation["installer_executed"], False)
+        self.assertIs(observation["runtime_app_launched"], False)
+        self.assertIs(observation["install_or_data_created"], False)
+        self.assertIs(observation["clean"], True)
+        self.assertEqual(observation["known_folder"]["path"], KNOWN)
+        self.assertEqual(observation["derived"]["default_install_root"], DEFAULT_ROOT)
+        self.assertEqual(observation["derived"]["data_root"], DATA_ROOT)
+        self.assertEqual(observation["paths"]["data_parent"]["exists"], False)
+        self.assertEqual(observation["paths"]["custom_target"]["exists"], False)
+        written = json.loads(self.output.read_text(encoding="utf-8"))
+        self.assertEqual(preflight.evaluate_preflight(written), [])
+        self.assertIn("not install-layout evidence", preflight.render_summary(written, []))
+
+    def test_existing_default_or_custom_location_is_recorded_and_refused(self) -> None:
+        for backend, needle in (
+            (FakeBackend(default_root_exists=True), "default_install_root_absent"),
+            (FakeBackend(custom_parent_exists=True), "custom_target_parent_absent"),
+        ):
+            with self.subTest(needle=needle):
+                if self.output.parent.exists():
+                    shutil.rmtree(self.output.parent)
+                observation, errors, _backend = self._run(backend)
+                self.assertTrue(any(needle in error for error in errors), errors)
+                self.assertIs(observation["clean"], False)
+                self.assertTrue(self.output.is_file())
+
+    def test_existing_registry_or_start_menu_state_is_refused(self) -> None:
+        for backend in (
+            FakeBackend(saved_key_exists=True),
+            FakeBackend(uninstall_key_exists=True),
+            FakeBackend(default_view_key_exists=True),
+            FakeBackend(
+                start_menu_destinations=[KNOWN + r"\Start Menu\Programs\Alloto.lnk"]
+            ),
+        ):
+            with self.subTest(backend=backend):
+                if self.output.parent.exists():
+                    shutil.rmtree(self.output.parent)
+                _observation, errors, _backend = self._run(backend)
+                self.assertTrue(errors)
+
+    def test_redirected_path_is_refused(self) -> None:
+        _observation, errors, _backend = self._run(
+            FakeBackend(redirected_paths=[KNOWN + r"\AllotoData"])
+        )
+        self.assertTrue(any("redirected" in error for error in errors), errors)
+
+    def test_environment_decoy_cannot_move_the_derived_paths(self) -> None:
+        observation, errors, _backend = self._run(
+            FakeBackend(env=r"D:\decoy\Local")
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(observation["known_folder"]["path"], KNOWN)
+        self.assertEqual(observation["derived"]["default_install_root"], DEFAULT_ROOT)
+        self.assertIn("differs from native", observation["env_note"])
+        self.assertNotIn(r"D:\decoy", json.dumps(observation["derived"]))
+
+    def test_hosted_lane_is_required_before_collection(self) -> None:
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "false"}):
+            with self.assertRaisesRegex(preflight.PreflightRefused, "GitHub Actions"):
+                preflight.run_preflight(
+                    REPO_ROOT, self.output, FakeBackend(), require_hosted_runner=True
+                )
+        self.assertFalse(self.output.parent.exists())
+
+    def test_direct_platform_guard_refuses_on_non_windows(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("this guard is for development hosts")
+        err = StringIO()
+        with redirect_stderr(err):
+            code = preflight.main(["--observation", str(self.output)])
+        self.assertEqual(code, 1)
+        self.assertIn("native Windows", err.getvalue())
+        self.assertFalse(self.output.exists())
+
+    def test_source_has_no_package_installer_or_data_write_call(self) -> None:
+        source = (NATIVE_DIR / "preflight_windows.py").read_text(encoding="utf-8")
+        for forbidden in (
+            "packaging_inputs",
+            "nsis_plugin_digests",
+            "packager_probe",
+            "run_installer",
+            "create_witness",
+            "package-windows.ps1",
+            "alloto-desktop_",
+        ):
+            self.assertNotIn(forbidden, source)
+        self.assertIn("FOLDERID_LOCAL_APPDATA", source)
+        self.assertIn("package_bytes_read", source)
 
 
 class ObservationPathTests(unittest.TestCase):

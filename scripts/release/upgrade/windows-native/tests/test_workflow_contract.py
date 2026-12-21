@@ -20,6 +20,7 @@ WORKFLOW = (
 )
 RUNNER = NATIVE_DIR / "run_native_trial.py"
 CONTRACT = NATIVE_DIR / "layout_contract.py"
+PREFLIGHT = NATIVE_DIR / "preflight_windows.py"
 
 
 class WorkflowContractTests(unittest.TestCase):
@@ -107,9 +108,21 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("nsis-3.09.zip", result.stderr)
         self.assertIn("ad7e5084c69342d8f9fa7c66c6a135ca04e3c284", result.stderr)
 
+    def test_read_only_preflight_runs_before_the_draft_gate_and_package(self) -> None:
+        preflight_step = "Record read-only native host preflight"
+        gate = "python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness"
+        package = "pwsh -NoProfile -File scripts/release/package-windows.ps1"
+        self.assertIn(preflight_step, self.text)
+        self.assertIn("preflight_windows.py", self.text)
+        self.assertLess(self.text.index(preflight_step), self.text.index(gate))
+        self.assertLess(self.text.index(preflight_step), self.text.index(package))
+        self.assertIn("--github-summary \"$env:GITHUB_STEP_SUMMARY\"", self.text)
+        self.assertIn("read-only native host preflight did not pass", self.text)
+
     def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
         runner = RUNNER.read_text(encoding="utf-8")
         helper = CONTRACT.read_text(encoding="utf-8")
+        preflight = PREFLIGHT.read_text(encoding="utf-8")
         self.assertIn("SHGetKnownFolderPath", runner)
         self.assertIn("FOLDERID_LocalAppData", helper)
         self.assertIn('"/S", "/NS"', runner)
@@ -117,6 +130,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn('"/R"', runner)
         self.assertIn("PINNED_CRATE_SHA256", helper)
         self.assertIn("PINNED_NSIS_TEMPLATE_SHA256", helper)
+        self.assertIn("package_bytes_read", preflight)
+        self.assertNotIn("packaging_inputs", preflight)
+        self.assertNotIn("run_installer", preflight)
 
 
 if __name__ == "__main__":

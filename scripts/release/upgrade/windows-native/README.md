@@ -24,9 +24,11 @@
 scripts/release/upgrade/windows-native/
   layout_contract.py      纯 Python 契约与裁决：Windows 路径语义、期望安装根/数据根、
                           试验专用的打包输入钉死表、草稿闸门、synthetic 见证与观测裁决
+  preflight_windows.py    Windows 专用只读预检：原生 FOLDERID_LocalAppData、默认/自定义位置
+                          及现有键/开始菜单/重定向状态；不读包字节、不装、不启动应用
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
-  tests/                  两者的离线回归和 workflow 静态契约
+  tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
 .github/workflows/desktop-windows-native-install-layout.yml
                           只能手动触发、仅 windows-2022、只读权限、无上传/发布
 ```
@@ -57,6 +59,28 @@ scripts/release/upgrade/windows-native/
 `layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
 的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
 
+## 独立只读主机预检（不受 NSIS 草稿闸门阻断）
+
+`preflight_windows.py` 是 #62 中单独的一条只读 lane，专门回答“这台一次性托管 Windows
+当前的原生 LocalAppData 是什么、默认/自定义安装位置是否为空”而不触碰安装包。它：
+
+- 只调用原生 `SHGetKnownFolderPath(FOLDERID_LocalAppData)` 得到基准路径，再用已提交的
+  `productName` 推导 `<LocalAppData>\Alloto` 与 `<LocalAppData>\AllotoData\desktop`；
+  `LOCALAPPDATA` 环境变量只记录说明，从不参与推导；
+- 记录 `RUNNER_TEMP` 下的自定义目标、四个路径是否存在、HKCU 两个 Alloto 安装键在
+  默认/32 位/64 位视图是否存在、每用户/公共开始菜单是否已有 Alloto 目标，以及安装/
+  数据路径上是否有 symlink/junction/reparse point；
+- **不读取任何安装包或 cargo-packager 缓存字节，不探测 packager，不运行安装器，不启动
+  应用，不创建 `AllotoData` 或 synthetic 见证文件**；唯一写入是 runner 临时根下一个全新
+  空目录中的 preflight observation（独占创建，拒绝覆盖/跟随 symlink）；
+- 非 Windows、非 `GITHUB_ACTIONS=true` 或没有 `RUNNER_TEMP` 时拒绝，因此这条 lane 只用于
+  手动托管的一次性 `windows-2022` 作业，不在开发机或真实用户账户上跑。
+
+workflow 在草稿闸门之前运行这条 lane；即使后面的完整试验仍因 NSIS 上游摘要缺口而拒绝，
+CLEAN 的 preflight 也能独立留下“该次运行的原生 LocalAppData 路径 + 默认/自定义位置为空”
+的只读观测。它**不能**证明 NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径、
+卸载/升级或真实用户数据安全；这些仍只由后续完整试验和 separate slices 负责。
+
 ## NSIS 插件与打包输入：上游可追溯性已核对，仍无可用 SHA-256，试验保持草稿
 
 2026-12-21 对钉死的 `cargo-packager 0.11.8` 归档源码和公开发布元数据做了只读核对。
@@ -74,8 +98,9 @@ scripts/release/upgrade/windows-native/
 
 因此 `layout_contract.py` 继续把两个插件 SHA-256 留为 `None`，并把上述上游身份记录在
 `NSIS_PLUGIN_PROVENANCE` / `NSIS_TOOLCHAIN_PROVENANCE` 中；拒绝信息会逐项列出缺失的
-来源。闸门在打包、准备观测目录、写见证或运行安装器之前失败关闭，直接调用
-`run_native_trial.py` 也拒绝。即使只补齐本机算出的两个摘要，闸门仍不会放行：还要另行
+来源。完整安装试验的闸门在打包、准备观测目录、写见证或运行安装器之前失败关闭，直接
+调用 `run_native_trial.py` 也拒绝。上面的只读 preflight 是独立 lane，不经过这个闸门。
+即使只补齐本机算出的两个摘要，闸门仍不会放行：还要另行
 复核并实现打包前验证/预置步骤，证明实际安装包来自已验证的插件，而不是仅在事后看到
 缓存匹配。现有共享打包入口及 workflow 不受影响。
 
@@ -141,8 +166,13 @@ python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests 
 python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 当前应拒绝（退出码 1）
 ```
 
-**草稿期间不要手动触发 `desktop-windows-native-install-layout`，也不要用共享打包入口尝试
-手动复现。** 该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
+`preflight_windows.py` 在非 Windows 或非托管 GitHub Actions 环境会拒绝；本地只能跑离线
+测试，不能伪造 native witness。需要真实的只读 preflight 观测时，只能在一次性托管的
+Windows 环境里手动触发 `desktop-windows-native-install-layout`：它先记录 preflight，随后
+必须在草稿闸门处拒绝，绝不进入打包或安装步骤。
+
+**完整安装试验仍处草稿：不要用共享打包入口尝试手动复现，也不要在真实在用账户上运行。**
+该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
 `windows-2022`、`contents: read`，无 secrets/environment/artifact 上传或发布。
 
 不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
