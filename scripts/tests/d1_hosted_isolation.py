@@ -747,22 +747,24 @@ def validate_runner_namespace(
     return home
 
 
-def snapshot(paths: list[Path]) -> list[tuple]:
+def snapshot(paths: list[Path], *, fail_closed: bool = False) -> list[tuple]:
+    """Snapshot trees; strict callers classify every entry with checked lstat."""
     entries: set[tuple] = set()
 
-    def record(item: Path) -> None:
+    def record(item: Path) -> bool:
         info = item.lstat()
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
             raise GuardFailed(f"redirected synthetic entry: {item}")
+        is_dir = stat.S_ISDIR(info.st_mode)
         digest = ""
         if stat.S_ISREG(info.st_mode):
             digest = hashlib.sha256(item.read_bytes()).hexdigest()
-        elif not stat.S_ISDIR(info.st_mode):
+        elif not is_dir:
             raise GuardFailed(f"unsupported synthetic entry: {item}")
         entries.add(
             (
                 str(item),
-                "dir" if stat.S_ISDIR(info.st_mode) else "file",
+                "dir" if is_dir else "file",
                 info.st_dev,
                 info.st_ino,
                 info.st_uid,
@@ -774,9 +776,21 @@ def snapshot(paths: list[Path]) -> list[tuple]:
                 digest,
             )
         )
+        return is_dir
+
+    def record_tree(item: Path) -> None:
+        if record(item):
+            for entry in item.iterdir():
+                record_tree(entry)
 
     for path in paths:
         canonical_existing(path)
+        if fail_closed:
+            try:
+                record_tree(path)
+            except OSError:
+                raise GuardFailed("could not traverse a protected tree") from None
+            continue
         record(path)
         if not path.is_dir():
             continue

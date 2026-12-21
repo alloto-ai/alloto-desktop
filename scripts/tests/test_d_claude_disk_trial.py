@@ -943,6 +943,695 @@ class HostedGateTests(unittest.TestCase):
             )
 
 
+class ProbeGateTests(unittest.TestCase):
+    def base_env(self) -> dict[str, str]:
+        return {
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "GITHUB_REPOSITORY": "alloto-ai/alloto-desktop",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "ALLOTO_D_CLAUDE_ISOLATION_TRIAL": "1",
+            "ALLOTO_D_CLAUDE_DISK_TRIAL": "1",
+            "ALLOTO_D_CLAUDE_DISK_PROBE": "1",
+        }
+
+    def test_exact_hosted_main_probe_is_accepted(self):
+        disk.require_disk_startup_probe(
+            environ=self.base_env(), platform="darwin", euid=501
+        )
+
+    def test_missing_or_changed_probe_opt_in_is_refused(self):
+        for value in (None, "0", "true", "changed"):
+            env = self.base_env()
+            if value is None:
+                env.pop("ALLOTO_D_CLAUDE_DISK_PROBE")
+            else:
+                env["ALLOTO_D_CLAUDE_DISK_PROBE"] = value
+            with self.subTest(value=value):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    disk.require_disk_startup_probe(
+                        environ=env, platform="darwin", euid=501
+                    )
+
+    def test_every_existing_gate_still_applies_to_the_probe(self):
+        for key in self.base_env():
+            env = self.base_env()
+            env.pop(key)
+            with self.subTest(missing=key):
+                with self.assertRaises(isolation.IsolationUnavailable):
+                    disk.require_disk_startup_probe(
+                        environ=env, platform="darwin", euid=501
+                    )
+        with self.assertRaises(isolation.IsolationUnavailable):
+            disk.require_disk_startup_probe(
+                environ=self.base_env(), platform="linux", euid=501
+            )
+        with self.assertRaises(isolation.IsolationUnavailable):
+            disk.require_disk_startup_probe(
+                environ=self.base_env(), platform="darwin", euid=0
+            )
+
+
+class ProbeProfileTests(unittest.TestCase):
+    def profile(self, *, allow_writes: bool = True) -> str:
+        base = Path("/private/var/tmp/alloto-d-claude-abc")
+        scratch = base / "scratch"
+        return disk.build_disk_profile(
+            scratch=scratch,
+            config_library=scratch / "home/.config/Claude-3p/configLibrary",
+            backup_root=scratch / "home/.alloto/backups/Claude-3p/configLibrary",
+            synthetic_host_home=scratch / "synthetic-host-home",
+            read_control=base / "read-control/canary",
+            home_read_deny_dirs=[
+                scratch / "home/.ssh",
+                scratch / "home/.claude",
+            ],
+            allow_writes=allow_writes,
+        )
+
+    def test_probe_profile_keeps_the_read_policy_and_denies_every_write(self):
+        normal = self.profile()
+        probe = self.profile(allow_writes=False)
+        self.assertEqual(
+            probe.split("(deny file-write*)", 1)[0],
+            normal.split("(deny file-write*)", 1)[0],
+        )
+        suffix = probe.split("(deny file-write*)", 1)[1]
+        self.assertEqual(suffix, "\n(deny network*)\n")
+        self.assertNotIn("(allow file-write", probe)
+        self.assertNotIn("(allow network", probe)
+        self.assertNotIn("network-outbound", probe)
+        self.assertTrue(probe.endswith("(deny network*)\n"))
+
+    def test_probe_profile_still_refuses_a_read_control_inside_scratch(self):
+        scratch = Path("/private/var/tmp/alloto-d-claude-abc/scratch")
+        with self.assertRaises(disk.GuardFailed):
+            disk.build_disk_profile(
+                scratch=scratch,
+                config_library=scratch / "config",
+                backup_root=scratch / "backup",
+                synthetic_host_home=scratch / "host",
+                read_control=scratch / "read-control/canary",
+                home_read_deny_dirs=[],
+                allow_writes=False,
+            )
+
+
+class ProbeCommandTests(unittest.TestCase):
+    def test_command_is_the_fixed_list_exact_selection_only(self):
+        profile = Path("/private/var/tmp/alloto-d-claude-abc/run/probe.sb")
+        sealed = Path("/private/var/tmp/alloto-d-claude-abc/scratch/sealed/workload")
+        command = disk.build_probe_command(profile, sealed)
+        self.assertEqual(
+            command,
+            [
+                str(isolation.SANDBOX_EXEC),
+                "-f",
+                str(profile),
+                str(sealed),
+                "--list",
+                "--exact",
+                disk.TEST_NAME,
+            ],
+        )
+        for forbidden in ("--nocapture", "--test-threads", "--format"):
+            self.assertNotIn(forbidden, command)
+
+    def test_child_environment_has_no_disk_opt_in_or_loopback(self):
+        home = Path("/private/var/tmp/alloto-d-claude-abc/scratch/home")
+        paths = {
+            "home": home,
+            "config_library": home / ".config" / "Claude-3p" / "configLibrary",
+        }
+        env = disk.build_probe_environment(paths)
+        self.assertEqual(env["HOME"], str(home))
+        self.assertEqual(env["TMPDIR"], str(home / "tmp"))
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(paths["config_library"]))
+        for forbidden in (
+            "ALLOTO_D_CLAUDE_DISK_TRIAL",
+            "ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT",
+            "ALLOTO_D_CLAUDE_DISK_PROBE",
+        ):
+            self.assertNotIn(forbidden, env)
+
+
+class ProbeListingTests(unittest.TestCase):
+    def test_only_the_exact_bounded_listing_is_accepted(self):
+        accepted = disk.PROBE_EXPECTED_LISTING.encode()
+        self.assertTrue(
+            disk._probe_listed_exact_test(
+                accepted, stderr_present=False, termination="exit:0"
+            )
+        )
+        rejected = (
+            b"",
+            f"{disk.TEST_NAME}: test\n".encode(),
+            f"{disk.TEST_NAME}: test\n\n2 tests, 0 benchmarks\n".encode(),
+            f"{disk.TEST_NAME}: test\n\n1 test, 0 benchmarks\nextra\n".encode(),
+            f"other::test: test\n\n1 test, 0 benchmarks\n".encode(),
+            b"\xffprivate listing\n",
+            accepted[:-1] + b"x",
+            accepted + b"x" * disk.MAX_PROBE_OUTPUT_BYTES,
+        )
+        for stdout in rejected:
+            with self.subTest(stdout=stdout[:80]):
+                self.assertFalse(
+                    disk._probe_listed_exact_test(
+                        stdout, stderr_present=False, termination="exit:0"
+                    )
+                )
+
+    def test_stderr_nonzero_and_abnormal_termination_are_not_listed(self):
+        accepted = disk.PROBE_EXPECTED_LISTING.encode()
+        for termination in ("exit:1", "signal:6", "timeout", "launch-error"):
+            with self.subTest(termination=termination):
+                self.assertFalse(
+                    disk._probe_listed_exact_test(
+                        accepted, stderr_present=False, termination=termination
+                    )
+                )
+        self.assertFalse(
+            disk._probe_listed_exact_test(
+                accepted, stderr_present=True, termination="exit:0"
+            )
+        )
+
+    def test_diagnostic_format_is_capped_and_redacted(self):
+        message = disk._format_probe_diagnostic(
+            {
+                "termination": "signal:6",
+                "test_listed": "no",
+                "snapshot_match": "yes",
+                "postcondition": "verified",
+            }
+        )
+        self.assertEqual(
+            message,
+            "termination=signal:6; test_listed=no; snapshot_match=yes; "
+            "postcondition=verified",
+        )
+        for private in ("/private", "/Users", "libc", "stdout", "stderr"):
+            self.assertNotIn(private, message)
+
+
+class ProbeRunTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-d-probe-run-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+
+    def run_fixture(
+        self,
+        *,
+        stdout: bytes = b"",
+        stderr: bytes = b"",
+        returncode: int = 0,
+        timeout: bool = False,
+        snapshot=None,
+        postcondition=None,
+    ):
+        if timeout:
+            script = (
+                f"import time; print({disk.PROBE_EXPECTED_LISTING!r}, end='', flush=True); "
+                "time.sleep(5)"
+            )
+        else:
+            script = (
+                "import sys; "
+                f"sys.stdout.buffer.write({stdout!r}); "
+                f"sys.stdout.buffer.flush(); "
+                f"sys.stderr.buffer.write({stderr!r}); "
+                f"sys.stderr.buffer.flush(); "
+            )
+            if returncode < 0:
+                script += (
+                    "import os, signal; "
+                    f"os.kill(os.getpid(), {-returncode})"
+                )
+            else:
+                script += f"sys.exit({returncode})"
+        check_snapshot = mock.Mock(side_effect=snapshot)
+        check_postcondition = mock.Mock(side_effect=postcondition)
+        with mock.patch.object(
+            disk, "TRIAL_TIMEOUT_SECONDS", 0.3 if timeout else 5
+        ):
+            observation = disk._run_confined_probe(
+                [sys.executable, "-c", script],
+                env={"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"},
+                cwd=str(self.root),
+                work_dir=self.root,
+                check_snapshot=check_snapshot,
+                check_postcondition=check_postcondition,
+            )
+        return observation, check_snapshot, check_postcondition
+
+    def test_child_uses_closed_stdin_and_pipes_without_file_targets(self):
+        real_popen = subprocess.Popen
+        with (
+            mock.patch.object(disk.subprocess, "Popen", side_effect=real_popen) as popen,
+            mock.patch.object(
+                disk.tempfile,
+                "TemporaryFile",
+                side_effect=AssertionError("the probe must not use file targets"),
+            ),
+        ):
+            observation, _, _ = self.run_fixture(
+                stdout=disk.PROBE_EXPECTED_LISTING.encode()
+            )
+        self.assertEqual(observation["test_listed"], "yes")
+        kwargs = popen.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.PIPE)
+        self.assertIs(kwargs["stdout"], subprocess.PIPE)
+        self.assertIs(kwargs["stderr"], subprocess.PIPE)
+        self.assertTrue(kwargs["start_new_session"])
+        self.assertTrue(kwargs["close_fds"])
+
+    def test_stdin_is_empty_and_process_is_cleaned_up_after_timeout(self):
+        script = (
+            "import os, stat, sys; "
+            "sys.exit(0 if stat.S_ISFIFO(os.fstat(0).st_mode) "
+            "and not sys.stdin.buffer.read() else 1)"
+        )
+        observation = disk._run_confined_probe(
+            [sys.executable, "-c", script],
+            env={"PATH": "/usr/bin:/bin"},
+            cwd=str(self.root),
+            work_dir=self.root,
+            check_snapshot=mock.Mock(),
+            check_postcondition=mock.Mock(),
+        )
+        self.assertEqual(observation["termination"], "exit:0")
+
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        disk._stop_probe_process(process)
+        self.assertIsNotNone(process.poll())
+
+    def test_exact_listing_runs_independent_snapshot_and_postcondition(self):
+        observation, snapshot, postcondition = self.run_fixture(
+            stdout=disk.PROBE_EXPECTED_LISTING.encode()
+        )
+        self.assertEqual(
+            observation,
+            {
+                "termination": "exit:0",
+                "test_listed": "yes",
+                "snapshot_match": "yes",
+                "postcondition": "verified",
+            },
+        )
+        snapshot.assert_called_once_with()
+        postcondition.assert_called_once_with()
+
+    def test_abort_is_reported_without_child_output_or_paths(self):
+        observation, snapshot, postcondition = self.run_fixture(
+            stdout=b"\xffprivate stdout\n",
+            stderr=b"/private/libc stderr\n",
+            returncode=-15,
+        )
+        self.assertEqual(observation["termination"], "signal:15")
+        self.assertEqual(observation["test_listed"], "no")
+        self.assertEqual(observation["snapshot_match"], "yes")
+        self.assertEqual(observation["postcondition"], "verified")
+        message = disk._format_probe_diagnostic(observation)
+        for private in ("/private", "libc", "stdout", "stderr"):
+            self.assertNotIn(private, message)
+        snapshot.assert_called_once_with()
+        postcondition.assert_called_once_with()
+
+    def test_timeout_and_snapshot_failure_do_not_check_postcondition(self):
+        observation, snapshot, postcondition = self.run_fixture(
+            timeout=True, snapshot=disk.GuardFailed("/private/snapshot")
+        )
+        self.assertEqual(observation["termination"], "timeout")
+        self.assertEqual(observation["test_listed"], "no")
+        self.assertEqual(observation["snapshot_match"], "no")
+        self.assertEqual(observation["postcondition"], "not-checked")
+        snapshot.assert_called_once_with()
+        postcondition.assert_not_called()
+
+    def test_postcondition_failure_is_reported_without_verifier_details(self):
+        observation, snapshot, postcondition = self.run_fixture(
+            stdout=disk.PROBE_EXPECTED_LISTING.encode(),
+            postcondition=disk.GuardFailed("/private/state"),
+        )
+        self.assertEqual(observation["snapshot_match"], "yes")
+        self.assertEqual(observation["postcondition"], "not-verified")
+        snapshot.assert_called_once_with()
+        postcondition.assert_called_once_with()
+
+    def test_overflow_after_exact_prefix_is_never_a_listing(self):
+        listing = disk.PROBE_EXPECTED_LISTING.encode()
+        oversized = b"x" * (len(listing) + 1)
+        popen = subprocess.Popen
+
+        def exited_child(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            # Keep output below the kernel pipe capacity but above the probe cap.
+            self.assertEqual(process.wait(timeout=5), 0)
+            return process
+
+        for pipe, output in (
+            ("stdout", {"stdout": listing + b"x"}),
+            ("stderr", {"stdout": listing, "stderr": oversized}),
+        ):
+            with (
+                self.subTest(pipe=pipe),
+                mock.patch.object(disk, "MAX_PROBE_OUTPUT_BYTES", len(listing)),
+                mock.patch.object(disk, "PROBE_PIPE_READ_BYTES", len(listing)),
+                mock.patch.object(subprocess, "Popen", side_effect=exited_child),
+            ):
+                observation, snapshot, postcondition = self.run_fixture(**output)
+                self.assertEqual(observation["termination"], "overflow")
+                self.assertEqual(observation["test_listed"], "no")
+                self.assertNotIn("x" * 16, disk._format_probe_diagnostic(observation))
+                snapshot.assert_called_once_with()
+                postcondition.assert_called_once_with()
+
+    def test_read_errors_after_exact_prefix_are_never_eof(self):
+        listing = disk.PROBE_EXPECTED_LISTING.encode()
+        read = disk.os.read
+        for error in (OSError, BlockingIOError):
+            with self.subTest(error=error.__name__):
+                def fail_on_eof(fd, size):
+                    chunk = read(fd, size)
+                    if size == disk.PROBE_PIPE_READ_BYTES and not chunk:
+                        raise error("private read detail")
+                    return chunk
+
+                with mock.patch.object(disk.os, "read", side_effect=fail_on_eof):
+                    observation, _, _ = self.run_fixture(stdout=listing)
+                self.assertEqual(observation["termination"], "pipe-error")
+                self.assertEqual(observation["test_listed"], "no")
+
+    def test_group_cleanup_error_refuses_an_exact_listing(self):
+        with mock.patch.object(disk.os, "killpg", side_effect=PermissionError("private group")):
+            observation, snapshot, postcondition = self.run_fixture(
+                stdout=disk.PROBE_EXPECTED_LISTING.encode()
+            )
+        self.assertEqual(observation["termination"], "cleanup-error")
+        self.assertEqual(observation["test_listed"], "no")
+        snapshot.assert_called_once_with()
+        postcondition.assert_called_once_with()
+
+    def test_final_reap_error_is_not_silenced(self):
+        wait = subprocess.Popen.wait
+
+        def fail_cleanup_wait(process, *, timeout):
+            if timeout == disk.PROBE_STOP_TIMEOUT_SECONDS:
+                raise subprocess.TimeoutExpired("private process", timeout)
+            return wait(process, timeout=timeout)
+
+        with mock.patch.object(subprocess.Popen, "wait", fail_cleanup_wait):
+            observation, _, _ = self.run_fixture(stdout=disk.PROBE_EXPECTED_LISTING.encode())
+        self.assertEqual(observation["termination"], "cleanup-error")
+        self.assertEqual(observation["test_listed"], "no")
+
+
+class ProbePostconditionTests(unittest.TestCase):
+    def prepare(self):
+        manifest = disk.load_manifest()
+        paths = disk._prepare_tree(manifest)
+        self.addCleanup(shutil.rmtree, paths["base"], ignore_errors=True)
+        source_root = Path(
+            tempfile.mkdtemp(
+                prefix="alloto-d-probe-source-", dir=isolation.DEFAULT_PARENT
+            )
+        )
+        self.addCleanup(shutil.rmtree, source_root, ignore_errors=True)
+        source = source_root / "workload"
+        source.write_bytes(b"synthetic probe executable")
+        source.chmod(0o755)
+        sealed = disk.seal_workload(source, paths["scratch"], manifest)
+        sealed_path = paths["scratch"] / manifest["workload"]["sealed"]
+        return paths, sealed, sealed_path
+
+    def test_accepts_the_sealed_empty_fixture_tree(self):
+        paths, sealed, sealed_path = self.prepare()
+        disk.verify_probe_postcondition(paths, sealed, sealed_path)
+
+    def test_probe_snapshot_fails_closed_on_a_traversal_error(self):
+        root = Path(tempfile.mkdtemp(prefix="alloto-d-probe-snapshot-")).resolve()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        nested = root / "nested"
+        nested.mkdir()
+        iterdir = Path.iterdir
+
+        def broken_iterdir(path):
+            if path == nested:
+                raise PermissionError("private traversal detail")
+            return iterdir(path)
+
+        with mock.patch.object(Path, "iterdir", broken_iterdir):
+            with self.assertRaises(disk.GuardFailed) as caught:
+                disk._probe_snapshot([root])
+        self.assertNotIn("private traversal detail", str(caught.exception))
+
+    def test_probe_snapshot_visits_descendants_even_if_walk_skips_them(self):
+        root = Path(tempfile.mkdtemp(prefix="alloto-d-probe-snapshot-")).resolve()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        nested = root / "nested"
+        nested.mkdir()
+        leaf = nested / "leaf"
+        leaf.write_bytes(b"synthetic bytes")
+
+        # os.walk can classify a directory as a file without calling onerror.
+        with mock.patch.object(disk.hosted.os, "walk", return_value=[(root, [], [nested.name])]):
+            strict = disk._probe_snapshot([root])
+            ordinary = disk.hosted.snapshot([root])
+        self.assertEqual([entry[0] for entry in strict], [str(root), str(nested), str(leaf)])
+        self.assertEqual([entry[0] for entry in ordinary], [str(root), str(nested)])
+
+    def test_probe_snapshot_refuses_a_descendant_lstat_error(self):
+        root = Path(tempfile.mkdtemp(prefix="alloto-d-probe-snapshot-")).resolve()
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        leaf = root / "leaf"
+        leaf.touch()
+        lstat = Path.lstat
+
+        def broken_lstat(path):
+            if path == leaf:
+                raise FileNotFoundError("private stat detail")
+            return lstat(path)
+
+        with mock.patch.object(Path, "lstat", broken_lstat):
+            with self.assertRaises(disk.GuardFailed):
+                disk._probe_snapshot([root])
+
+    def test_refuses_a_fixture_or_state_write(self):
+        for relative in ("config_file", "state_file", "sequence"):
+            paths, sealed, sealed_path = self.prepare()
+            with self.subTest(relative=relative):
+                isolation._write_private(paths[relative], b"probe write")
+                with self.assertRaises(disk.GuardFailed):
+                    disk.verify_probe_postcondition(paths, sealed, sealed_path)
+
+    def test_refuses_a_changed_control_or_sealed_artifact(self):
+        paths, sealed, sealed_path = self.prepare()
+        paths["read_control"].write_bytes(b"changed control\n")
+        paths["read_control"].chmod(0o600)
+        with self.assertRaises(disk.GuardFailed):
+            disk.verify_probe_postcondition(paths, sealed, sealed_path)
+
+        paths, sealed, sealed_path = self.prepare()
+        sealed_path.chmod(0o700)
+        with self.assertRaises(disk.GuardFailed):
+            disk.verify_probe_postcondition(paths, sealed, sealed_path)
+
+
+class ProbeStartupTests(unittest.TestCase):
+    def prepare(self):
+        manifest = disk.load_manifest()
+        paths = disk._prepare_tree(manifest)
+        self.addCleanup(shutil.rmtree, paths["base"], ignore_errors=True)
+        source_root = Path(
+            tempfile.mkdtemp(
+                prefix="alloto-d-probe-source-", dir=isolation.DEFAULT_PARENT
+            )
+        )
+        self.addCleanup(shutil.rmtree, source_root, ignore_errors=True)
+        source = source_root / "workload"
+        source.write_bytes(b"synthetic probe executable")
+        source.chmod(0o755)
+        sealed = disk.seal_workload(source, paths["scratch"], manifest)
+        sealed_path = paths["scratch"] / manifest["workload"]["sealed"]
+        return manifest, paths, sealed, sealed_path
+
+    def test_probe_uses_only_the_list_selection_and_never_writes_the_fixture(self):
+        manifest, paths, sealed, sealed_path = self.prepare()
+        captured = {}
+
+        def fake_run(command, *, env, cwd, work_dir, check_snapshot, check_postcondition):
+            captured["command"] = command
+            captured["env"] = env
+            captured["cwd"] = cwd
+            captured["profile"] = Path(command[2]).read_text(encoding="utf-8")
+            check_snapshot()
+            captured["fixture_entries"] = (
+                list(paths["config_library"].iterdir()),
+                list(paths["backup_root"].iterdir()),
+            )
+            check_postcondition()
+            return {
+                "termination": "exit:0",
+                "test_listed": "yes",
+                "snapshot_match": "yes",
+                "postcondition": "verified",
+            }
+
+        setup = (
+            {"evidence": {"rustc_sha256": "0" * 64}},
+            {"features": ["d-disk-trial"], "artifact_bytes": 1},
+            paths,
+            sealed,
+            sealed_path,
+        )
+        proof = {
+            "status": "passed",
+            "candidate_execution": False,
+            "write_suite": False,
+            "manifest_sha256": "0" * 64,
+            "fixture_sha256": "0" * 64,
+            "checks": {},
+        }
+        with (
+            mock.patch.object(disk, "require_disk_startup_probe"),
+            mock.patch.object(disk, "load_toolchain"),
+            mock.patch.object(disk, "_require_passed_boundary", return_value=proof),
+            mock.patch.object(disk, "_stage_sealed_workload", return_value=setup),
+            mock.patch.object(disk, "_run_confined_probe", side_effect=fake_run),
+            mock.patch.object(disk, "_run_confined_workload") as disk_runner,
+            mock.patch.object(disk, "verify_trial_state") as trial_state,
+        ):
+            report = disk.probe_startup()
+
+        disk_runner.assert_not_called()
+        trial_state.assert_not_called()
+        self.assertEqual(captured["command"][4:], ["--list", "--exact", disk.TEST_NAME])
+        self.assertNotIn("--nocapture", captured["command"])
+        self.assertNotIn("--test-threads=1", captured["command"])
+        for forbidden in (
+            "ALLOTO_D_CLAUDE_DISK_TRIAL",
+            "ALLOTO_D_CLAUDE_DISK_LOOPBACK_PORT",
+            "ALLOTO_D_CLAUDE_DISK_PROBE",
+        ):
+            self.assertNotIn(forbidden, captured["env"])
+        self.assertEqual(captured["fixture_entries"], ([], []))
+        self.assertIn("(deny file-write*)", captured["profile"])
+        self.assertNotIn("(allow file-write", captured["profile"])
+        self.assertIn("(deny network*)", captured["profile"])
+        self.assertEqual(report["mode"], "startup-probe")
+        self.assertTrue(report["diagnostic_only"])
+        self.assertFalse(report["candidate_execution"])
+        self.assertFalse(report["write_suite"])
+        self.assertFalse(report["test_body_executed"])
+        self.assertFalse(report["fixture_writes"])
+        self.assertEqual(report["command_args"], ["--list", "--exact", disk.TEST_NAME])
+        self.assertEqual(report["termination"], "exit:0")
+        self.assertEqual(report["test_listed"], "yes")
+        self.assertEqual(report["snapshot_match"], "yes")
+        self.assertEqual(report["postcondition"], "verified")
+
+    def test_nested_setup_errors_use_fixed_sanitized_codes(self):
+        proof = {
+            "status": "passed",
+            "candidate_execution": False,
+            "write_suite": False,
+            "manifest_sha256": "0" * 64,
+            "fixture_sha256": "0" * 64,
+            "checks": {},
+        }
+        with (
+            mock.patch.object(disk, "require_disk_startup_probe"),
+            mock.patch.object(disk, "load_toolchain"),
+            mock.patch.object(disk, "_require_passed_boundary", return_value=proof),
+            mock.patch.object(
+                disk,
+                "_stage_sealed_workload",
+                side_effect=RuntimeError("/private/toolchain output"),
+            ),
+            self.assertRaises(disk.GuardFailed) as caught,
+        ):
+            disk.probe_startup()
+        message = str(caught.exception)
+        self.assertIn("termination=setup-error; phase=stage", message)
+        for private in ("/private", "toolchain output", "stdout", "stderr"):
+            self.assertNotIn(private, message)
+
+    def test_boundary_unavailable_is_redacted_at_the_cli(self):
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(disk, "require_disk_startup_probe"),
+            mock.patch.object(isolation, "prove_boundary", side_effect=disk.IsolationUnavailable(
+                "/private/backend detail"
+            )),
+            mock.patch.object(disk, "load_toolchain") as load_toolchain,
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(disk.main(["--probe-startup"]), disk.EXIT_ISOLATION_UNAVAILABLE)
+        load_toolchain.assert_not_called()
+        self.assertEqual(stderr.getvalue(), (
+            "REFUSED: the fixed D startup probe failed: termination=setup-error; phase=boundary\n"
+        ))
+
+    def test_probe_failure_reports_only_bounded_fields(self):
+        manifest, paths, sealed, sealed_path = self.prepare()
+        setup = (
+            {"evidence": {"rustc_sha256": "0" * 64}},
+            {"features": ["d-disk-trial"], "artifact_bytes": 1},
+            paths,
+            sealed,
+            sealed_path,
+        )
+        proof = {
+            "status": "passed",
+            "candidate_execution": False,
+            "write_suite": False,
+            "manifest_sha256": "0" * 64,
+            "fixture_sha256": "0" * 64,
+            "checks": {},
+        }
+        failure = {
+            "termination": "signal:6",
+            "test_listed": "no",
+            "snapshot_match": "yes",
+            "postcondition": "verified",
+        }
+        with (
+            mock.patch.object(disk, "require_disk_startup_probe"),
+            mock.patch.object(disk, "load_toolchain"),
+            mock.patch.object(disk, "_require_passed_boundary", return_value=proof),
+            mock.patch.object(disk, "_stage_sealed_workload", return_value=setup),
+            mock.patch.object(disk, "_run_confined_probe", return_value=failure),
+            self.assertRaises(disk.GuardFailed) as caught,
+        ):
+            disk.probe_startup()
+        message = str(caught.exception)
+        self.assertIn("phase=listing", message)
+        self.assertIn("termination=signal:6", message)
+        self.assertIn("test_listed=no", message)
+        self.assertIn("snapshot_match=yes", message)
+        self.assertIn("postcondition=verified", message)
+        for private in ("/private", "/Users", "libc", "stdout", "stderr"):
+            self.assertNotIn(private, message)
+
+    def test_main_routes_probe_without_the_disk_round_trip(self):
+        output = io.StringIO()
+        with (
+            mock.patch.object(disk, "probe_startup", return_value={"status": "passed"}) as probe,
+            mock.patch.object(disk, "prove_disk_round_trip") as disk_run,
+            contextlib.redirect_stdout(output),
+        ):
+            self.assertEqual(disk.main(["--probe-startup"]), disk.EXIT_OK)
+        probe.assert_called_once()
+        disk_run.assert_not_called()
+        self.assertEqual(json.loads(output.getvalue())["status"], "passed")
+
+
 class BoundaryOrderTests(unittest.TestCase):
     def test_boundary_proof_runs_before_toolchain_or_workload(self):
         with (
@@ -999,6 +1688,45 @@ class CliRefusalTests(unittest.TestCase):
                 disk.EXIT_ISOLATION_UNAVAILABLE,
             )
         self.assertIn("hosted macOS trial", stderr.getvalue())
+
+    def test_probe_startup_refuses_without_the_exact_hosted_trial(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(
+                disk.main(
+                    ["--probe-startup"],
+                    environ={},
+                    platform="darwin",
+                    euid=501,
+                ),
+                disk.EXIT_ISOLATION_UNAVAILABLE,
+            )
+        self.assertIn("termination=setup-error; phase=guard", stderr.getvalue())
+
+    def test_probe_startup_requires_the_explicit_probe_opt_in(self):
+        env = {
+            "GITHUB_ACTIONS": "true",
+            "RUNNER_ENVIRONMENT": "github-hosted",
+            "GITHUB_REPOSITORY": "alloto-ai/alloto-desktop",
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "ALLOTO_D_CLAUDE_ISOLATION_TRIAL": "1",
+            "ALLOTO_D_CLAUDE_DISK_TRIAL": "1",
+        }
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            self.assertEqual(
+                disk.main(
+                    ["--probe-startup"], environ=env, platform="darwin", euid=501
+                ),
+                disk.EXIT_ISOLATION_UNAVAILABLE,
+            )
+        self.assertIn("termination=setup-error; phase=guard", stderr.getvalue())
+
+    def test_probe_and_disk_modes_are_mutually_exclusive(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                disk.main(["--prove-disk-round-trip", "--probe-startup"])
 
     def test_candidate_or_arbitrary_command_is_not_an_accepted_argument(self):
         with contextlib.redirect_stderr(io.StringIO()):
@@ -1117,14 +1845,31 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn('ALLOTO_D_CLAUDE_DISK_TRIAL: "1"', self.active)
         self.assertIn("d_claude_disk_trial.py --check-manifest", self.active)
 
-    def test_dispatch_only_no_inputs_no_secrets_no_write_permissions(self):
+    def test_probe_check_name_is_distinct_from_the_disk_round_trip(self):
+        self.assertIn(
+            "D Claude-3p real-disk round trip (main only)", self.active
+        )
+        self.assertIn(
+            "D Claude-3p sealed startup probe (diagnostic only)", self.active
+        )
+        name_line = next(
+            line for line in self.active.splitlines() if line.strip().startswith("name: ${{")
+        )
+        self.assertIn("inputs.probe_startup", name_line)
+        self.assertIn("&&", name_line)
+        self.assertIn("||", name_line)
+
+    def test_dispatch_has_only_the_explicit_diagnostic_input_and_no_write_permissions(self):
         self.assertIn("workflow_dispatch:", self.active)
+        self.assertIn("inputs:\n      probe_startup:", self.active)
+        self.assertIn("required: false", self.active)
+        self.assertIn("type: boolean", self.active)
+        self.assertIn("default: false", self.active)
         for forbidden in (
             "pull_request:",
             "pull_request_target:",
             "push:",
             "schedule:",
-            "inputs:",
             "secrets.",
             "contents: write",
             "sudo",
@@ -1132,6 +1877,31 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(forbidden, self.active)
         self.assertIn("contents: read", self.active)
         self.assertIn("timeout-minutes: 60", self.active)
+
+    def test_probe_step_is_explicit_and_mutually_exclusive_with_the_disk_run(self):
+        probe_step = self.active.split(
+            "- name: Probe the sealed libtest startup", 1
+        )[1].split("- name:", 1)[0]
+        self.assertIn("if: ${{ inputs.probe_startup }}", probe_step)
+        for required in (
+            'ALLOTO_D_CLAUDE_ISOLATION_TRIAL: "1"',
+            'ALLOTO_D_CLAUDE_DISK_TRIAL: "1"',
+            'ALLOTO_D_CLAUDE_DISK_PROBE: "1"',
+            "--probe-startup",
+        ):
+            self.assertIn(required, probe_step)
+        self.assertNotIn("--prove-disk-round-trip", probe_step)
+        self.assertNotIn("--check-manifest", probe_step)
+
+        disk_step = self.active.split(
+            "- name: Prove the boundary, install #40 pins, build, seal and round trip",
+            1,
+        )[1]
+        self.assertIn("if: ${{ !inputs.probe_startup }}", disk_step)
+        self.assertIn("--prove-disk-round-trip", disk_step)
+        self.assertIn("--check-manifest", disk_step)
+        self.assertNotIn("--probe-startup", disk_step)
+        self.assertNotIn("ALLOTO_D_CLAUDE_DISK_PROBE", disk_step)
 
 
 class DocumentationTests(unittest.TestCase):
@@ -1147,6 +1917,13 @@ class DocumentationTests(unittest.TestCase):
             "read allowlist",
             "sealed",
             "#40",
+            "Diagnostic-only startup probe",
+            "--probe-startup",
+            "probe_startup",
+            "test_listed",
+            "snapshot_match",
+            "never chains into the disk",
+            "Raw stdout",
         ):
             self.assertIn(phrase, text)
 
