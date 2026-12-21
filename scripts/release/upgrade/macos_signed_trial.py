@@ -8,10 +8,11 @@ This is the I-side macOS trial seam for the update contract agreed with U:
   executable, bundle version, and PID-owned window, stops it, and records the
   verified old bundle for the later phases.
 * ``--phase apply`` stops any old process and stages a verified sibling candidate
-  from a private re-verified snapshot of the new DMG. It atomically exchanges
-  the installed bundle for the candidate, retaining the old bundle, then launches
-  with zero arguments and proves the bundle version, installed path, and PID-owned
-  window.
+  from a private re-verified snapshot of the new DMG or from a bounded
+  no-follow extraction of the new ``.app.tar.gz`` payload. It atomically
+  exchanges the installed bundle for the candidate, retaining the old bundle,
+  then launches with zero arguments and proves the bundle version, installed
+  path, and PID-owned window.
 * ``--phase fail`` performs the same replacement, injects one exact controlled
   first-launch failure (exit 23 with a positively proven absent window) into the
   installed copy only, then automatically restores the verified old bundle to
@@ -19,16 +20,22 @@ This is the I-side macOS trial seam for the update contract agreed with U:
   version is proven again; any uncertainty fails closed and keeps the verified
   old bundle in the workspace.
 
-Only the DMG named by ``--staged-dmg`` is used. It must be a regular file inside
-``--workspace`` whose size and SHA-256 match ``--staged-size`` and
-``--staged-sha256``; there is no fallback to a source tree, build output, or any
-other package. The workspace is owned by the current user and every write is
-confined to it.
+Exactly one staged artifact is used: the DMG named by ``--staged-dmg`` or the
+supported update payload named by ``--staged-archive``. It must be a regular
+file inside ``--workspace``; there is no fallback to a source tree, build
+output, or any other package. The DMG lane hashes its source during preflight
+and allows up to the 4 GiB DMG ceiling. An ``.app.tar.gz`` preflight instead
+reads no payload bytes and refuses anything above the archive validator's
+128 MiB ceiling; its size and SHA-256 are proven only on the validator's bounded
+``O_NOFOLLOW`` snapshot, then it is extracted into a private same-volume
+candidate and published through the same atomic swap as the DMG lane. The
+workspace is owned by the current user and every write is confined to it.
 
 The controller runs one workspace per independent scenario:
 
-* ``bootstrap(old)`` then ``apply(new)``;
-* ``bootstrap(old)`` then ``fail(new)`` in a second workspace.
+* success lane: ``bootstrap(old DMG)`` then ``apply(new .app.tar.gz)``;
+* failure lane: ``bootstrap(old DMG)`` then ``fail(new .app.tar.gz)`` in a
+  second workspace.
 
 ``apply`` and ``fail`` require the workspace still to hold the verified old
 bundle recorded by ``bootstrap``; they refuse a workspace that was already
@@ -79,6 +86,7 @@ VERSION = re.compile(r"\d+\.\d+\.\d+")
 MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HELPERS_PATH = REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay" / "guest_trial.py"
+ARCHIVE_HELPERS_PATH = REPO_ROOT / "scripts" / "release" / "upgrade" / "macos_archive_stage.py"
 
 
 class DriverError(Exception):
@@ -129,7 +137,32 @@ def load_helpers(path: Path = HELPERS_PATH):
     return module
 
 
+def load_archive_helpers(path: Path = ARCHIVE_HELPERS_PATH):
+    """Load the validated macOS archive extractor read-only.
+
+    The same source the standalone archive validator uses is executed by path so
+    its no-follow snapshot, bounds, tar-shape checks, and bundle verification
+    cannot drift from the apply path. It is compiled in memory so loading it
+    cannot write a ``__pycache__`` entry before the disposable-Tart guard runs.
+    """
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        fail(f"the macOS archive helpers are missing or a symlink: {path}")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        fail(f"could not read the macOS archive helpers {path}: {exc}")
+    module = types.ModuleType("alloto_macos_archive_stage_helpers")
+    module.__file__ = str(path)
+    try:
+        exec(compile(source, str(path), "exec"), module.__dict__)
+    except Exception as exc:
+        fail(f"could not load the macOS archive helpers {path}: {exc}")
+    return module
+
+
 HELPERS = load_helpers()
+ARCHIVE = load_archive_helpers()
 COPY_CHUNK = 1024 * 1024
 
 
@@ -259,30 +292,54 @@ def validate_workspace(value: str) -> Path:
     return workspace
 
 
+def select_staged_input(args: argparse.Namespace) -> tuple[str, str]:
+    """Require exactly one of ``--staged-dmg`` and ``--staged-archive``."""
+    dmg = getattr(args, "staged_dmg", None)
+    archive = getattr(args, "staged_archive", None)
+    if bool(dmg) == bool(archive):
+        fail("exactly one of --staged-dmg or --staged-archive is required")
+    return ("dmg", dmg) if dmg else ("archive", archive)
+
+
+def require_archive_name(path: Path) -> None:
+    name = Path(path).name
+    if name.startswith(".") or not name.endswith(".app.tar.gz"):
+        fail(f"--staged-archive must be named like an .app.tar.gz update payload: {name!r}")
+
+
 def validate_staged(workspace: Path, value: str, expected_sha256: str,
-                    expected_size: int) -> Path:
-    """Require the one staged artifact to be a verified regular file in-workspace."""
+                    expected_size: int, *, label: str = "--staged-dmg",
+                    maximum_bytes: int = MAX_STAGED_BYTES,
+                    verify_digest: bool = True) -> Path:
+    """Require the one staged artifact to be a verified regular file in-workspace.
+
+    The archive lane passes ``maximum_bytes=ARCHIVE.MAX_ARCHIVE_BYTES`` and
+    ``verify_digest=False``: preflight reads no payload bytes, and the archive
+    validator proves the digest on its own bounded ``O_NOFOLLOW`` snapshot
+    before extraction. The DMG lane keeps its existing preflight hash.
+    """
     workspace = Path(workspace).resolve()
     raw = Path(value)
     if not raw.is_absolute():
-        fail(f"--staged-dmg must be absolute: {value!r}")
+        fail(f"{label} must be absolute: {value!r}")
     if raw.is_symlink():
-        fail(f"--staged-dmg must not be a symlink: {raw}")
+        fail(f"{label} must not be a symlink: {raw}")
     staged = raw.resolve()
     if workspace != staged and workspace not in staged.parents:
-        fail(f"--staged-dmg escapes the owned workspace: {staged}")
+        fail(f"{label} escapes the owned workspace: {staged}")
     if not staged.is_file():
-        fail(f"--staged-dmg is missing or not a regular file: {staged}")
+        fail(f"{label} is missing or not a regular file: {staged}")
     info = staged.lstat()
     if not stat.S_ISREG(info.st_mode):
-        fail(f"--staged-dmg is not a regular file: {staged}")
+        fail(f"{label} is not a regular file: {staged}")
     if info.st_size != expected_size:
-        fail(f"--staged-dmg size {info.st_size} != --staged-size {expected_size}")
-    if info.st_size <= 0 or info.st_size > MAX_STAGED_BYTES:
-        fail(f"--staged-dmg size is out of bounds: {info.st_size}")
-    digest = HELPERS.sha256_file(staged)
-    if digest != expected_sha256:
-        fail(f"--staged-dmg sha256 {digest} != --staged-sha256 {expected_sha256}")
+        fail(f"{label} size {info.st_size} != --staged-size {expected_size}")
+    if info.st_size <= 0 or info.st_size > maximum_bytes:
+        fail(f"{label} size is out of bounds: {info.st_size}")
+    if verify_digest:
+        digest = HELPERS.sha256_file(staged)
+        if digest != expected_sha256:
+            fail(f"{label} sha256 {digest} != --staged-sha256 {expected_sha256}")
     return staged
 
 
@@ -376,9 +433,23 @@ class MacSignedTrial(HELPERS.Trial):
         self.phase = args.phase
         self.expected_version = args.expected_version
         self.workspace = validate_workspace(args.workspace)
-        self.staged = validate_staged(
-            self.workspace, args.staged_dmg, args.staged_sha256, args.staged_size
-        )
+        self.artifact_kind, staged_value = select_staged_input(args)
+        if self.artifact_kind == "archive":
+            require_archive_name(Path(staged_value))
+            self.staged = validate_staged(
+                self.workspace, staged_value, args.staged_sha256, args.staged_size,
+                label="--staged-archive",
+                maximum_bytes=ARCHIVE.MAX_ARCHIVE_BYTES,
+                verify_digest=False,
+            )
+            self.expected_executable_sha256 = getattr(
+                args, "expected_executable_sha256", None
+            )
+        else:
+            self.staged = validate_staged(
+                self.workspace, staged_value, args.staged_sha256, args.staged_size,
+            )
+            self.expected_executable_sha256 = None
         self.root = self.workspace / "scratch"
         self.install_app = self.root / "Applications" / "Alloto.app"
         self.retained_app = self.root / "retained" / "Alloto-old.app"
@@ -762,6 +833,8 @@ class MacSignedTrial(HELPERS.Trial):
     def install_staged(self, label: str, version: str, *, replacing: bool = False) -> dict:
         if not replacing and (self.install_app.exists() or self.install_app.is_symlink()):
             fail(f"{label}: the install target already exists")
+        if self.artifact_kind == "archive":
+            return self._install_archive_staged(label, version, replacing=replacing)
         snapshot = self._snapshot_staged(label)
         mount = self.root / "mnt" / label
         candidate = self._candidate_app(label)
@@ -799,6 +872,7 @@ class MacSignedTrial(HELPERS.Trial):
                  path=self.install_app, version=version)
         return {
             "staged": {
+                "kind": "dmg",
                 "path": str(self.staged),
                 "sha256": self.args.staged_sha256,
                 "size": self.args.staged_size,
@@ -806,6 +880,65 @@ class MacSignedTrial(HELPERS.Trial):
             "snapshot": str(snapshot),
             "mounted": mounted,
             "mounted_app": mounted_record,
+            "staged_candidate": candidate_record,
+            "installed_app": installed_record,
+            "install_path": str(self.install_app),
+        }
+
+    def _install_archive_staged(self, label: str, version: str, *,
+                                replacing: bool = False) -> dict:
+        """Extract the verified archive to a same-volume candidate, then swap.
+
+        The archive digest and size are proven again by the archive helper on a
+        no-follow snapshot; extraction happens in a private directory on the
+        workspace volume. The verified bundle is then published through the same
+        atomic candidate/retained swap the DMG lane uses.
+        """
+        candidate = self._candidate_app(label)
+        candidate_record = None
+        try:
+            try:
+                extraction = ARCHIVE.extract_archive_to_candidate(
+                    str(self.staged),
+                    self.args.staged_sha256,
+                    self.args.staged_size,
+                    version,
+                    str(candidate),
+                    str(self.workspace),
+                    self.expected_executable_sha256,
+                )
+            except ARCHIVE.ArchiveStageError as exc:
+                fail(f"{label}: the staged archive was refused: {exc}")
+            self._reject_escaping_symlinks(candidate, candidate, f"{label} candidate")
+            executable_sha256 = extraction["app"]["executable"]["sha256"]
+            candidate_record = self.inspect_app(
+                candidate, executable_sha256, version, f"{label} staged candidate"
+            )
+            self._publish_candidate(candidate, self.retained_app if replacing else None)
+            installed_record = self.inspect_app(
+                self.install_app, executable_sha256, version, f"{label} installed"
+            )
+        finally:
+            self._discard(candidate)
+        self.log("installed the verified extracted archive at the same path", label=label,
+                 path=self.install_app, version=version)
+        return {
+            "artifact": {
+                "kind": "app.tar.gz",
+                "path": str(self.staged),
+                "sha256": self.args.staged_sha256,
+                "size": self.args.staged_size,
+            },
+            "staged": {
+                "kind": "app.tar.gz",
+                "path": str(self.staged),
+                "sha256": self.args.staged_sha256,
+                "size": self.args.staged_size,
+            },
+            "extraction": extraction,
+            "snapshot": None,
+            "mounted": None,
+            "mounted_app": None,
             "staged_candidate": candidate_record,
             "installed_app": installed_record,
             "install_path": str(self.install_app),
@@ -972,7 +1105,9 @@ class MacSignedTrial(HELPERS.Trial):
             "installed_path": str(self.install_app),
             "executable_sha256": executable_sha256,
             "pid_proof": proof,
+            "artifact_kind": self.artifact_kind,
             "staged": {
+                "kind": self.artifact_kind,
                 "path": str(self.staged),
                 "sha256": self.args.staged_sha256,
                 "size": self.args.staged_size,
@@ -1133,10 +1268,14 @@ def _size_argument(value: str) -> int:
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--phase", required=True, choices=PHASES)
-    parser.add_argument("--staged-dmg", required=True,
+    parser.add_argument("--staged-dmg",
                         help="verified DMG staged inside --workspace")
+    parser.add_argument("--staged-archive",
+                        help="verified .app.tar.gz staged inside --workspace")
     parser.add_argument("--staged-sha256", required=True, type=_sha256_argument)
     parser.add_argument("--staged-size", required=True, type=_size_argument)
+    parser.add_argument("--expected-executable-sha256", type=_sha256_argument,
+                        help="optional pinned executable digest for --staged-archive")
     parser.add_argument("--workspace", required=True,
                         help="existing private directory this trial may mutate")
     parser.add_argument("--expected-version", required=True, type=_version_argument)

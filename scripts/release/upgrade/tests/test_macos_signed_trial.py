@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import errno
+import gzip
 import hashlib
 import importlib.util
 import io
@@ -21,6 +22,7 @@ import plistlib
 import shutil
 import stat
 import sys
+import tarfile
 import tempfile
 import types
 import unittest
@@ -285,6 +287,135 @@ def ditto_result(trial: CandidateTrial):
     return result
 
 
+def archive_executable(version: str) -> bytes:
+    return f"alloto-desktop {version}\n".encode()
+
+
+def archive_executable_sha(version: str) -> str:
+    return hashlib.sha256(archive_executable(version)).hexdigest()
+
+
+def archive_tarinfo(name: str, *, kind: bytes = tarfile.REGTYPE, size: int = 0,
+                    mode: int = 0o644) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = kind
+    info.size = size
+    info.mode = mode
+    info.mtime = 0
+    info.uid = os.getuid()
+    info.gid = os.getgid()
+    return info
+
+
+def build_app_archive(workspace: Path, version: str = "0.1.1") -> Path:
+    """Build a supported synthetic ``.app.tar.gz`` inside the trial workspace."""
+    values = {
+        "CFBundleIdentifier": MODULE.ARCHIVE.BUNDLE_IDENTIFIER,
+        "CFBundleExecutable": MODULE.ARCHIVE.EXECUTABLE_NAME,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "LSMinimumSystemVersion": MODULE.ARCHIVE.MINIMUM_SYSTEM_VERSION,
+    }
+    info = plistlib.dumps(values, fmt=plistlib.FMT_XML)
+    executable = archive_executable(version)
+    marker = version.encode()
+    entries = [
+        (archive_tarinfo("Alloto.app", kind=tarfile.DIRTYPE, mode=0o755), None),
+        (archive_tarinfo("Alloto.app/Contents", kind=tarfile.DIRTYPE, mode=0o755), None),
+        (archive_tarinfo("Alloto.app/Contents/MacOS", kind=tarfile.DIRTYPE, mode=0o755), None),
+        (archive_tarinfo("Alloto.app/Contents/Info.plist", size=len(info)), info),
+        (archive_tarinfo("Alloto.app/Contents/MacOS/alloto-desktop",
+                         size=len(executable), mode=0o700), executable),
+        (archive_tarinfo("Alloto.app/version.txt", size=len(marker), mode=0o644), marker),
+    ]
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for header, data in entries:
+            archive.addfile(header, io.BytesIO(data) if data is not None else None)
+    path = workspace / f"Alloto_{version}_aarch64.app.tar.gz"
+    path.write_bytes(gzip.compress(buffer.getvalue()))
+    os.chmod(path, 0o600)
+    return path
+
+
+def archive_arguments(workspace: Path, archive: Path, *, phase: str = "bootstrap",
+                      version: str) -> list[str]:
+    return [
+        "--phase", phase,
+        "--staged-archive", str(archive),
+        "--staged-sha256", hashlib.sha256(archive.read_bytes()).hexdigest(),
+        "--staged-size", str(archive.stat().st_size),
+        "--expected-executable-sha256", archive_executable_sha(version),
+        "--workspace", str(workspace),
+        "--expected-version", version,
+    ]
+
+
+class ArchiveCandidateTrial(MODULE.MacSignedTrial):
+    """Exercise the real archive extraction/swap/restore logic without a guest."""
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.corrupt_stage = False
+
+    def verify_guest(self) -> None:
+        self.guest = {"fake": True}
+
+    def network_control(self) -> str:
+        return "IPv4=EPERM IPv6=EPERM"
+
+    def home_snapshot(self):
+        return None
+
+    def check_isolation(self, before, after, home=None) -> dict:
+        return {}
+
+    def inspect_app(self, app, expected_sha, expected_version, label, *,
+                    check_minimum=True) -> dict:
+        app = Path(app)
+        marker = app / "version.txt"
+        if marker.is_symlink() or not marker.is_file():
+            MODULE.fail(f"{label}: bundle marker is missing: {marker}")
+        version = marker.read_text(encoding="utf-8").strip()
+        executable = app / "Contents" / "MacOS" / "alloto-desktop"
+        digest = MODULE.HELPERS.sha256_file(executable)
+        if digest != expected_sha:
+            MODULE.fail(f"{label}: executable digest mismatch")
+        if version != expected_version:
+            MODULE.fail(f"{label}: bundle version {version!r} != {expected_version!r}")
+        return {"app": str(app), "executable_sha256": digest,
+                "bundle_short_version": version}
+
+    def stop_installed(self, app):
+        return []
+
+    def launch_prove(self, label: str, version: str) -> dict:
+        marker = (self.install_app / "version.txt").read_text(encoding="utf-8").strip()
+        if marker != version:
+            MODULE.fail(f"{label}: running version {marker!r} != {version!r}")
+        return {
+            "pid": 4242,
+            "runtime_bundle_version": marker,
+            "proc_pidpath": str(self.install_app / "Contents" / "MacOS" / "alloto-desktop"),
+            "window": {"line": "7 4242 900 700 foreground=true",
+                       "window_id": "7", "foreground": True},
+            "stop": {"pid": 4242, "window_after_stop": "absent"},
+        }
+
+    def controlled_failure(self, label: str) -> dict:
+        return {"exit_code": 23, "window_after_failure": "absent"}
+
+
+def archive_candidate_trial(case: unittest.TestCase, *,
+                            version: str = "0.1.1") -> ArchiveCandidateTrial:
+    workspace = make_workspace(case)
+    archive = build_app_archive(workspace, version)
+    args = MODULE.parse_args(archive_arguments(
+        workspace, archive, phase="apply", version=version
+    ))
+    return ArchiveCandidateTrial(args)
+
+
 class HelperLoadTests(unittest.TestCase):
     def test_loading_helpers_writes_no_bytecode_before_the_guard(self):
         directory = make_workspace(self)
@@ -337,6 +468,35 @@ class CliContractTests(unittest.TestCase):
                         MODULE.parse_args(argv)
 
 
+    def test_archive_arguments_parse_and_exactly_one_input_is_required(self):
+        workspace = make_workspace(self)
+        archive = build_app_archive(workspace, "0.1.1")
+        argv = archive_arguments(workspace, archive, phase="apply", version="0.1.1")
+        args = MODULE.parse_args(argv)
+        self.assertEqual(args.staged_archive, str(archive))
+        self.assertIsNone(args.staged_dmg)
+        self.assertEqual(args.expected_executable_sha256, archive_executable_sha("0.1.1"))
+        trial = ArchiveCandidateTrial(args)
+        self.assertEqual(trial.artifact_kind, "archive")
+
+        with self.assertRaises(MODULE.DriverError):
+            ArchiveCandidateTrial(MODULE.parse_args(argv + ["--staged-dmg", str(archive)]))
+        without = list(argv)
+        index = without.index("--staged-archive")
+        del without[index:index + 2]
+        with self.assertRaises(MODULE.DriverError):
+            ArchiveCandidateTrial(MODULE.parse_args(without))
+
+    def test_an_archive_argument_must_use_the_supported_suffix(self):
+        workspace = make_workspace(self)
+        archive = build_app_archive(workspace, "0.1.1")
+        wrong = workspace / "Alloto-0.1.1.dmg"
+        shutil.copyfile(archive, wrong)
+        argv = archive_arguments(workspace, wrong, phase="apply", version="0.1.1")
+        with self.assertRaises(MODULE.DriverError):
+            ArchiveCandidateTrial(MODULE.parse_args(argv))
+
+
 class StagedArtifactTests(unittest.TestCase):
     def test_exact_regular_file_inside_workspace_is_accepted(self):
         workspace = make_workspace(self)
@@ -382,6 +542,41 @@ class StagedArtifactTests(unittest.TestCase):
         missing = workspace / "not-staged.dmg"
         with self.assertRaises(MODULE.DriverError):
             MODULE.validate_staged(workspace, str(missing), "a" * 64, 1)
+
+    def test_archive_preflight_reads_no_payload_bytes(self):
+        workspace = make_workspace(self)
+        archive = build_app_archive(workspace, "0.1.1")
+        argv = archive_arguments(workspace, archive, phase="apply", version="0.1.1")
+        with mock.patch.object(
+            MODULE.HELPERS, "sha256_file",
+            side_effect=AssertionError("archive preflight must not hash"),
+        ):
+            trial = ArchiveCandidateTrial(MODULE.parse_args(argv))
+        self.assertEqual(trial.artifact_kind, "archive")
+        self.assertEqual(trial.staged, archive.resolve())
+
+    def test_archive_preflight_uses_the_archive_bound_not_the_dmg_bound(self):
+        workspace = make_workspace(self)
+        archive = workspace / "Alloto_0.1.1_aarch64.app.tar.gz"
+        with archive.open("wb") as stream:
+            stream.truncate(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES + 1)
+        os.chmod(archive, 0o600)
+        argv = [
+            "--phase", "apply",
+            "--staged-archive", str(archive),
+            "--staged-sha256", "0" * 64,
+            "--staged-size", str(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES + 1),
+            "--workspace", str(workspace),
+            "--expected-version", "0.1.1",
+        ]
+        self.assertGreater(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES, 0)
+        self.assertLess(MODULE.ARCHIVE.MAX_ARCHIVE_BYTES, MODULE.MAX_STAGED_BYTES)
+        with mock.patch.object(
+            MODULE.HELPERS, "sha256_file",
+            side_effect=AssertionError("archive preflight must not hash"),
+        ):
+            with self.assertRaisesRegex(MODULE.DriverError, "out of bounds"):
+                ArchiveCandidateTrial(MODULE.parse_args(argv))
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -721,6 +916,92 @@ class SnapshotsAndCandidatesTests(unittest.TestCase):
         self.assertEqual((trial.retained_app / "version.txt").read_text().strip(), "0.1.0")
         self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.1")
         self.assertEqual(list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), [])
+
+
+class ArchiveInstallTests(unittest.TestCase):
+    def assert_no_candidate_leftovers(self, trial) -> None:
+        self.assertEqual(
+            list(trial.install_app.parent.glob(".Alloto.app.candidate-*")), []
+        )
+
+    def test_archive_install_extracts_and_publishes_the_verified_bundle(self):
+        trial = archive_candidate_trial(self, version="0.1.1")
+        trial.ensure_dirs()
+        record = trial.install_staged("bootstrap-archive", "0.1.1")
+        self.assertEqual(record["artifact"]["kind"], "app.tar.gz")
+        self.assertEqual(record["staged"]["kind"], "app.tar.gz")
+        self.assertEqual(record["extraction"]["status"], "extracted")
+        self.assertEqual(record["installed_app"]["bundle_short_version"], "0.1.1")
+        self.assertEqual(
+            (trial.install_app / "version.txt").read_text(encoding="utf-8"), "0.1.1"
+        )
+        self.assert_no_candidate_leftovers(trial)
+        leftovers = [
+            path.name for path in trial.workspace.iterdir()
+            if path.name.startswith(MODULE.ARCHIVE.CANDIDATE_PREFIX)
+        ]
+        self.assertEqual(leftovers, [])
+
+    def test_archive_install_reverifies_the_staged_digest_before_extraction(self):
+        trial = archive_candidate_trial(self, version="0.1.1")
+        trial.ensure_dirs()
+        tampered = bytearray(trial.staged.read_bytes())
+        tampered[-1] ^= 0xFF
+        trial.staged.write_bytes(bytes(tampered))
+        with self.assertRaisesRegex(MODULE.DriverError, "sha256"):
+            trial.install_staged("bootstrap-archive", "0.1.1")
+        self.assertFalse(trial.install_app.exists())
+        self.assert_no_candidate_leftovers(trial)
+
+    def test_archive_install_fails_closed_on_a_version_mismatch(self):
+        trial = archive_candidate_trial(self, version="0.1.1")
+        trial.ensure_dirs()
+        with self.assertRaisesRegex(MODULE.DriverError, "Info.plist"):
+            trial.install_staged("bootstrap-archive", "0.1.2")
+        self.assertFalse(trial.install_app.exists())
+        self.assert_no_candidate_leftovers(trial)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS directory exchange")
+    def test_archive_success_lane_installs_the_new_version_and_retains_the_old(self):
+        trial = archive_candidate_trial(self, version="0.1.1")
+        seed_old(trial, "0.1.0")
+        original_inode = trial.install_app.stat().st_ino
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            record = trial.apply()
+        self.assertEqual(record["status"], "ready")
+        self.assertEqual(record["verified_version"], "0.1.1")
+        self.assertEqual(record["artifact_kind"], "archive")
+        self.assertEqual(record["retained_old"]["version"], "0.1.0")
+        self.assertEqual(
+            (trial.install_app / "version.txt").read_text(encoding="utf-8"), "0.1.1"
+        )
+        self.assertEqual(
+            (trial.retained_app / "version.txt").read_text(encoding="utf-8"), "0.1.0"
+        )
+        self.assertEqual(trial.retained_app.stat().st_ino, original_inode)
+        self.assert_no_candidate_leftovers(trial)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS directory exchange")
+    def test_archive_failure_lane_restores_the_old_version_after_exit_23(self):
+        trial = archive_candidate_trial(self, version="0.1.1")
+        seed_old(trial, "0.1.0")
+        with mock.patch.object(MODULE.HELPERS, "result", side_effect=ditto_result(trial)):
+            result = trial.fail()
+        self.assertEqual(result["status"], "restored")
+        self.assertEqual(result["verified_version"], "0.1.0")
+        self.assertEqual(result["attempted_version"], "0.1.1")
+        self.assertEqual(result["controlled_failure"]["exit_code"], 23)
+        self.assertEqual(
+            (trial.install_app / "version.txt").read_text(encoding="utf-8"), "0.1.0"
+        )
+        self.assertEqual(
+            (trial.retained_app / "version.txt").read_text(encoding="utf-8"), "0.1.0"
+        )
+        failed = trial.root / "failed" / "Alloto-failed-0.1.1.app"
+        self.assertEqual(
+            (failed / "version.txt").read_text(encoding="utf-8"), "0.1.1"
+        )
+        self.assert_no_candidate_leftovers(trial)
 
 
 class PhaseTests(unittest.TestCase):
