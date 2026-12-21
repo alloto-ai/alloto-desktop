@@ -400,14 +400,20 @@ def open_private_sink(root: Path) -> int:
 class VerifiedArtifactSink:
     """Exclusive private sink for bytes that already matched the #42 lock.
 
-    A later same-job cold-compilation caller may construct this over an
-    existing directory that is owned by the current account and inaccessible
-    to group/other.  The sink is never reachable from the CLI, environment or
-    workflow.  It writes only the exact ``<name>-<version>.crate`` records
-    named by a bound reviewed registry plan.  Bytes become visible only after
-    the pinned SHA-256 has been checked, and a failed write removes its partial
-    record.  The sink does not extract, emit or commit an archive.
+    The caller owns the directory and its ancestors and must hand over a
+    private, stable location for the whole job.  Binding opens that directory
+    once, checks it is empty and owned by the current account, and keeps the
+    descriptor open through the last write.  Records are staged under a hidden
+    temporary name and the exact ``<name>-<version>.crate`` basename is
+    published only after the write, size, mode, digest and fsync checks pass;
+    publication uses a hard link, so an existing name is refused rather than
+    replaced.  A closed or failed sink accepts no further bytes.  The sink is
+    never reachable from the CLI, environment or workflow and does not extract,
+    emit or commit an archive.  A handoff must pass this bound sink (or its
+    ``binding`` record), not a mutable path.
     """
+
+    _STAGE_ATTEMPTS = 4
 
     def __init__(
         self,
@@ -432,6 +438,9 @@ class VerifiedArtifactSink:
             and self._max_total_bytes > 0,
             "artifact sink byte bound is invalid",
         )
+        self._state = "new"
+        self._descriptor = -1
+        self._binding: dict | None = None
         self._bound: dict[tuple[str, str], dict] | None = None
         self._records: dict[tuple[str, str], dict] = {}
         self._bytes = 0
@@ -445,153 +454,312 @@ class VerifiedArtifactSink:
         return self._bytes
 
     @property
+    def remaining_bytes(self) -> int:
+        return self._max_total_bytes - self._bytes
+
+    @property
+    def is_open(self) -> bool:
+        return self._state == "bound" and self._descriptor >= 0
+
+    @property
+    def binding(self) -> dict | None:
+        if self._binding is None:
+            return None
+        return dict(self._binding)
+
+    @property
     def records(self) -> tuple[dict, ...]:
         return tuple(dict(self._records[key]) for key in sorted(self._records))
 
+    def _require_open(self) -> None:
+        require(
+            self._state == "bound" and self._descriptor >= 0,
+            "artifact sink is not bound, closed or failed",
+        )
+        binding = self._binding
+        require(binding is not None, "artifact sink binding is missing")
+        info = os.fstat(self._descriptor)
+        require(
+            stat.S_ISDIR(info.st_mode),
+            "artifact sink binding is not a directory",
+        )
+        require(
+            info.st_dev == binding["dev"] and info.st_ino == binding["ino"],
+            "artifact sink binding changed",
+        )
+        require(
+            info.st_uid == os.geteuid(),
+            "artifact sink binding owner changed",
+        )
+        require(
+            info.st_mode & 0o077 == 0,
+            "artifact sink binding is not private",
+        )
+
+    def _fail(self) -> None:
+        self._state = "failed"
+        descriptor, self._descriptor = self._descriptor, -1
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        """Close the held directory descriptor; no later store can publish."""
+        descriptor, self._descriptor = self._descriptor, -1
+        if descriptor >= 0:
+            try:
+                os.close(descriptor)
+            except OSError:
+                pass
+        if self._state != "failed":
+            self._state = "closed"
+
     def bind(self, artifacts: list[dict]) -> None:
         """Bind once to the exact reviewed registry plan before any write."""
-        require(self._bound is None, "artifact sink was bound more than once")
         require(
-            isinstance(artifacts, list) and artifacts,
-            "artifact sink plan is empty",
+            self._state == "new",
+            "artifact sink was bound more than once or is closed",
         )
-        require(
-            len(artifacts) <= self._max_files,
-            "artifact sink plan exceeds its file bound",
-        )
-        planned: dict[tuple[str, str], dict] = {}
-        for artifact in artifacts:
-            checked = validate_artifact(artifact)
-            key = (checked["name"], checked["version"])
-            require(key not in planned, "artifact sink plan repeats an identity")
-            planned[key] = checked
-        descriptor = open_private_sink(self._root)
+        descriptor = -1
         try:
             require(
-                not os.listdir(descriptor),
-                "artifact sink directory is not empty",
+                isinstance(artifacts, list) and artifacts,
+                "artifact sink plan is empty",
             )
-        except OSError as exc:
-            raise PreflightError(
-                "artifact sink directory cannot be listed"
-            ) from exc
-        finally:
-            os.close(descriptor)
-        self._bound = planned
-
-    def store(self, artifact: dict, data: bytes | bytearray) -> dict:
-        """Write one exact verified record with an exclusive private create."""
-        require(
-            self._bound is not None,
-            "artifact sink is not bound to the reviewed plan",
-        )
-        require(
-            isinstance(data, (bytes, bytearray)),
-            "artifact sink bytes are not a byte string",
-        )
-        payload = bytes(data)
-        require(
-            0 < len(payload) <= MAX_ARCHIVE_BYTES,
-            "artifact sink record exceeds its byte bound",
-        )
-        checked = validate_artifact(artifact)
-        key = (checked["name"], checked["version"])
-        require(
-            key in self._bound,
-            "artifact is not in the reviewed registry plan",
-        )
-        planned = self._bound[key]
-        require(
-            checked["url"] == planned["url"]
-            and checked["checksum"] == planned["checksum"],
-            "artifact sink plan identity changed",
-        )
-        require(
-            sha256_bytes(payload) == planned["checksum"],
-            "refusing to retain bytes that do not match the #42 checksum",
-        )
-        require(key not in self._records, "artifact was already stored")
-        require(
-            len(self._records) < self._max_files,
-            "artifact sink exceeds its file bound",
-        )
-        total = self._bytes + len(payload)
-        require(
-            total <= self._max_total_bytes,
-            "artifact sink exceeds its total byte bound",
-        )
-        filename = f"{checked['name']}-{checked['version']}.crate"
-        descriptor = open_private_sink(self._root)
-        record_descriptor = -1
-        created = False
-        try:
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-            flags |= getattr(os, "O_CLOEXEC", 0)
-            try:
-                record_descriptor = os.open(
-                    filename, flags, 0o600, dir_fd=descriptor
+            require(
+                len(artifacts) <= self._max_files,
+                "artifact sink plan exceeds its file bound",
+            )
+            planned: dict[tuple[str, str], dict] = {}
+            for artifact in artifacts:
+                checked = validate_artifact(artifact)
+                key = (checked["name"], checked["version"])
+                require(
+                    key not in planned,
+                    "artifact sink plan repeats an identity",
                 )
-                created = True
+                planned[key] = checked
+            descriptor = open_private_sink(self._root)
+            info = os.fstat(descriptor)
+            try:
+                entries = os.listdir(descriptor)
             except OSError as exc:
                 raise PreflightError(
-                    "artifact sink could not create an exclusive record"
+                    "artifact sink directory cannot be listed"
                 ) from exc
-            try:
-                view = memoryview(payload)
-                while view:
-                    written = os.write(record_descriptor, view)
-                    require(written > 0, "artifact sink write made no progress")
-                    view = view[written:]
-                os.fsync(record_descriptor)
-            finally:
-                if record_descriptor >= 0:
-                    os.close(record_descriptor)
-                    record_descriptor = -1
-            info = os.stat(filename, dir_fd=descriptor, follow_symlinks=False)
             require(
-                stat.S_ISREG(info.st_mode),
-                "artifact sink record is not a regular file",
+                not entries,
+                "artifact sink directory is not empty",
             )
-            require(
-                info.st_uid == os.geteuid(),
-                "artifact sink record has an unexpected owner",
-            )
-            require(
-                info.st_mode & 0o077 == 0,
-                "artifact sink record is not private",
-            )
-            require(
-                info.st_size == len(payload),
-                "artifact sink record length changed",
-            )
-        except BaseException as exc:
-            if record_descriptor >= 0:
+        except BaseException:
+            if descriptor >= 0:
                 try:
-                    os.close(record_descriptor)
+                    os.close(descriptor)
                 except OSError:
                     pass
-                record_descriptor = -1
-            if created:
-                try:
-                    os.remove(filename, dir_fd=descriptor)
-                except OSError:
-                    pass
-            if isinstance(exc, OSError):
-                raise PreflightError(
-                    "artifact sink could not write an exclusive record"
-                ) from exc
+            self._state = "failed"
             raise
-        finally:
-            os.close(descriptor)
-        record = {
-            "name": checked["name"],
-            "version": checked["version"],
-            "sha256": planned["checksum"],
-            "bytes": len(payload),
+        self._descriptor = descriptor
+        self._binding = {
+            "dev": info.st_dev,
+            "ino": info.st_ino,
+            "uid": info.st_uid,
+            "mode": stat.S_IMODE(info.st_mode),
         }
-        self._records[key] = record
-        self._bytes = total
-        return dict(record)
+        self._bound = planned
+        self._state = "bound"
+
+    @staticmethod
+    def _write_all(descriptor: int, data: bytes | bytearray) -> None:
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            require(written > 0, "artifact sink write made no progress")
+            view = view[written:]
+
+    @staticmethod
+    def _staged_digest(descriptor: int, name: str) -> str:
+        digest = hashlib.sha256()
+        flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+        record_descriptor = os.open(name, flags, dir_fd=descriptor)
+        try:
+            for chunk in iter(lambda: os.read(record_descriptor, 64 * 1024), b""):
+                digest.update(chunk)
+        finally:
+            os.close(record_descriptor)
+        return digest.hexdigest()
+
+    def _create_stage(self, descriptor: int) -> tuple[str, int]:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        for _ in range(self._STAGE_ATTEMPTS):
+            name = f".retain-{os.urandom(16).hex()}.tmp"
+            try:
+                record_descriptor = os.open(
+                    name, flags, 0o600, dir_fd=descriptor
+                )
+            except FileExistsError:
+                continue
+            return name, record_descriptor
+        raise PreflightError("artifact sink could not allocate a staging name")
+
+    def store(self, artifact: dict, data: bytes | bytearray) -> dict:
+        """Stage one exact record and publish it only after all checks pass."""
+        self._require_open()
+        try:
+            require(
+                isinstance(data, (bytes, bytearray)),
+                "artifact sink bytes are not a byte string",
+            )
+            length = len(data)
+            require(
+                0 < length <= MAX_ARCHIVE_BYTES,
+                "artifact sink record exceeds its byte bound",
+            )
+            require(
+                length <= self.remaining_bytes,
+                "artifact sink exceeds its total byte bound",
+            )
+            checked = validate_artifact(artifact)
+            key = (checked["name"], checked["version"])
+            require(
+                key in self._bound,
+                "artifact is not in the reviewed registry plan",
+            )
+            planned = self._bound[key]
+            require(
+                checked["url"] == planned["url"]
+                and checked["checksum"] == planned["checksum"],
+                "artifact sink plan identity changed",
+            )
+            require(
+                sha256_bytes(data) == planned["checksum"],
+                "refusing to retain bytes that do not match the #42 checksum",
+            )
+            require(key not in self._records, "artifact was already stored")
+            require(
+                len(self._records) < self._max_files,
+                "artifact sink exceeds its file bound",
+            )
+            total = self._bytes + length
+            require(
+                total <= self._max_total_bytes,
+                "artifact sink exceeds its total byte bound",
+            )
+            filename = f"{checked['name']}-{checked['version']}.crate"
+            descriptor = self._descriptor
+            stage_name = ""
+            stage_descriptor = -1
+            stage_created = False
+            published = False
+            try:
+                stage_name, stage_descriptor = self._create_stage(descriptor)
+                stage_created = True
+                try:
+                    os.fchmod(stage_descriptor, 0o600)
+                    self._write_all(stage_descriptor, data)
+                    os.fsync(stage_descriptor)
+                finally:
+                    try:
+                        os.close(stage_descriptor)
+                    finally:
+                        stage_descriptor = -1
+                info = os.stat(
+                    stage_name, dir_fd=descriptor, follow_symlinks=False
+                )
+                require(
+                    stat.S_ISREG(info.st_mode),
+                    "artifact sink staging record is not a regular file",
+                )
+                require(
+                    info.st_uid == os.geteuid(),
+                    "artifact sink staging record has an unexpected owner",
+                )
+                require(
+                    stat.S_IMODE(info.st_mode) == 0o600,
+                    "artifact sink staging record mode changed",
+                )
+                require(
+                    info.st_size == length,
+                    "artifact sink staging record length changed",
+                )
+                require(
+                    self._staged_digest(descriptor, stage_name)
+                    == planned["checksum"],
+                    "artifact sink staging record digest changed",
+                )
+                try:
+                    os.link(
+                        stage_name,
+                        filename,
+                        src_dir_fd=descriptor,
+                        dst_dir_fd=descriptor,
+                        follow_symlinks=False,
+                    )
+                except FileExistsError as exc:
+                    raise PreflightError(
+                        "artifact sink record already exists; "
+                        "refusing to overwrite"
+                    ) from exc
+                published = True
+                os.remove(stage_name, dir_fd=descriptor)
+                stage_created = False
+                final_info = os.stat(
+                    filename, dir_fd=descriptor, follow_symlinks=False
+                )
+                require(
+                    stat.S_ISREG(final_info.st_mode),
+                    "artifact sink record is not a regular file",
+                )
+                require(
+                    final_info.st_uid == os.geteuid(),
+                    "artifact sink record has an unexpected owner",
+                )
+                require(
+                    stat.S_IMODE(final_info.st_mode) == 0o600,
+                    "artifact sink record mode changed",
+                )
+                require(
+                    final_info.st_size == length,
+                    "artifact sink record length changed",
+                )
+            except BaseException:
+                if stage_descriptor >= 0:
+                    try:
+                        os.close(stage_descriptor)
+                    except OSError:
+                        pass
+                    stage_descriptor = -1
+                if stage_created and stage_name:
+                    try:
+                        os.remove(stage_name, dir_fd=descriptor)
+                    except OSError:
+                        pass
+                if published:
+                    try:
+                        os.remove(filename, dir_fd=descriptor)
+                    except OSError:
+                        pass
+                raise
+            record = {
+                "name": checked["name"],
+                "version": checked["version"],
+                "sha256": planned["checksum"],
+                "bytes": length,
+            }
+            self._records[key] = record
+            self._bytes = total
+            return dict(record)
+        except OSError as exc:
+            self._fail()
+            raise PreflightError(
+                "artifact sink could not stage or publish an exclusive record"
+            ) from exc
+        except BaseException:
+            self._fail()
+            raise
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -725,10 +893,27 @@ def download_registry_artifact(
         isinstance(max_bytes, int) and max_bytes > 0,
         "archive byte bound is invalid",
     )
-    require(
-        sink is None or callable(getattr(sink, "store", None)),
-        "artifact sink interface changed",
-    )
+    if sink is not None:
+        require(
+            callable(getattr(sink, "store", None)),
+            "artifact sink interface changed",
+        )
+        require(
+            isinstance(getattr(sink, "remaining_bytes", None), int),
+            "artifact sink interface changed",
+        )
+        require(
+            getattr(sink, "is_open", False) is True,
+            "artifact sink is not open",
+        )
+        require(
+            max_bytes <= MAX_ARCHIVE_BYTES,
+            "retention byte bound exceeds the per-file cap",
+        )
+        require(
+            max_bytes <= sink.remaining_bytes,
+            "retention byte bound exceeds the sink budget",
+        )
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     digest = hashlib.sha256()
     retained = bytearray() if sink is not None else None
@@ -935,14 +1120,15 @@ def run_intake(report: dict, *, sink: VerifiedArtifactSink | None = None) -> Non
 
     report["stage"] = "plan"
     artifacts = plan_registry_artifacts(ledger)
+    plan_digest = artifacts_digest(artifacts)
     if sink is not None:
         require(
             callable(getattr(sink, "bind", None))
-            and callable(getattr(sink, "store", None)),
+            and callable(getattr(sink, "store", None))
+            and callable(getattr(sink, "close", None)),
             "artifact sink interface changed",
         )
         sink.bind(artifacts)
-    plan_digest = artifacts_digest(artifacts)
     report["plan"] = {
         "count": len(artifacts),
         "origin": REGISTRY_DOWNLOAD_ORIGIN,
@@ -961,27 +1147,31 @@ def run_intake(report: dict, *, sink: VerifiedArtifactSink | None = None) -> Non
         "bytes": total_bytes,
         "retained": sink is not None,
     }
-    opener = build_downloader()
-    for artifact in artifacts:
-        report["registry"]["current"] = {
-            "name": artifact["name"],
-            "version": artifact["version"],
-            "url": artifact["url"],
-        }
-        remaining = MAX_TOTAL_BYTES - total_bytes
-        require(remaining > 0, "registry intake exceeded its total byte bound")
-        download_arguments = {
-            "artifact": artifact,
-            "opener": opener,
-            "max_bytes": min(MAX_ARCHIVE_BYTES, remaining),
-        }
+    try:
+        opener = build_downloader()
+        for artifact in artifacts:
+            report["registry"]["current"] = {
+                "name": artifact["name"],
+                "version": artifact["version"],
+                "url": artifact["url"],
+            }
+            remaining = MAX_TOTAL_BYTES - total_bytes
+            require(remaining > 0, "registry intake exceeded its total byte bound")
+            download_arguments = {
+                "artifact": artifact,
+                "opener": opener,
+                "max_bytes": min(MAX_ARCHIVE_BYTES, remaining),
+            }
+            if sink is not None:
+                download_arguments["sink"] = sink
+            info = download_registry_artifact(**download_arguments)
+            total_bytes += info["bytes"]
+            verified += 1
+            report["registry"]["verified"] = verified
+            report["registry"]["bytes"] = total_bytes
+    finally:
         if sink is not None:
-            download_arguments["sink"] = sink
-        info = download_registry_artifact(**download_arguments)
-        total_bytes += info["bytes"]
-        verified += 1
-        report["registry"]["verified"] = verified
-        report["registry"]["bytes"] = total_bytes
+            sink.close()
     require(
         verified == len(artifacts) == REVIEWED_COUNTS["registry"],
         "registry intake did not verify the reviewed count",
