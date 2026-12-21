@@ -292,3 +292,26 @@ the build manifest next to it so DMG checksums, commit IDs, and installed
 witnesses can be re-checked independently. The separate `gui-probe.py` method
 probe writes `gui-probe/probe.json` and its screenshots under the same artifacts
 root.
+
+## Hosted ARM64 first row (manual)
+
+`desktop-hosted-arm64-acceptance.yml` is the disposable GitHub-hosted
+`macos-15` companion. It builds the old pinned commit (`0a8c74b`) and the
+reviewed `origin/main` commit with `hosted_pair.py` into two unsigned app
+bundles, then drives the installed ordinary window with the same bounded
+window-only screenshot, Vision OCR, and synthetic click helpers used above.
+No Tart guest, DMG mount, artifact upload, release, or real endpoint is used.
+
+The pair is built with the stable `alloto-desktop/test-endpoint` feature. The
+acceptance starts the existing synthetic loopback worker and launches the app
+with `ALLOTO_TEST_ENDPOINT_PORT=<nonzero bare decimal>`; the sandbox allows
+only that literal localhost port and denies every other network destination.
+The regular native GUI input and Settings-retention lanes are independent of
+that contract. A build that does not yet consume the contract is recorded as
+`pending-key-save`, not as silent or authorization-needed Key retention.
+Session-only credential success is never reported as persistence.
+
+The workflow prints separate `gui_input`, `settings_retention`, and
+`key_retention` outcomes. It never edits TCC, automates a SecurityAgent
+dialog, stops unrelated processes, or implements the signed invocation driver
+that is still pending.

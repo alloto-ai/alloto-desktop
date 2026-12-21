@@ -1,0 +1,214 @@
+# Manual ARM64 first-row acceptance on a disposable GitHub-hosted runner.
+#
+# This is not a release workflow and it is not part of ci.yml. The hosted
+# macos-15 runner is the Round 5 isolation boundary. The job builds two reviewed
+# tracked app bundles, installs them at the same throwaway Applications path,
+# and drives the installed ordinary window with window-only screenshots, Vision
+# OCR, and synthetic CoreGraphics input.
+#
+# It proves, independently and in separate output sections:
+#   * the regular native GUI input lane: a real Settings change through the
+#     installed window, and a synthetic API key pasted into the Key field;
+#   * Settings retention across the same-path overlay;
+#   * Key retention as silent / missing / authorization-needed, never inferred
+#     from a session-only success.
+#
+# The only Key Test destination is the in-process synthetic loopback worker from
+# scripts/client-verification/loopback_server.py. The pair is built with the
+# stable `alloto-desktop/test-endpoint` feature and the app receives
+# `ALLOTO_TEST_ENDPOINT_PORT=<nonzero bare decimal>`. The launch sandbox denies
+# every network destination except that literal localhost port, so an inspected
+# build that does not consume the contract cannot reach a real endpoint. In that
+# case Test/Save is recorded as pending rather than claimed.
+#
+# A runner that needs a human SecurityAgent or TCC decision records
+# authorization-needed and leaves the dialog alone. This workflow never edits
+# TCC, automates a dialog, stops unrelated processes, or supplies a real
+# credential, client config, release, deployment, or signed invocation driver.
+#
+# Every job starts with a case-sensitive guard before checkout and before any
+# repository code: exact workflow name/ref, repository, manual main dispatch,
+# and a reviewed lowercase 40- or 64-hex SHA equal to the dispatch SHA. Only
+# then does it check out that exact SHA and verify HEAD.
+#
+# workflow_dispatch only; contents: read; standard hosted macos-15; no secrets,
+# no environment, no write token, no self-hosted or paid runner, no upload, and
+# no release or publication.
+
+name: desktop-hosted-arm64-acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Independently reviewed lowercase 40- or 64-hex commit SHA (must equal the main dispatch SHA).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-hosted-arm64-acceptance-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    name: hosted ARM64 GUI, Settings, and Key acceptance (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - name: Guard exact workflow, repository, main dispatch, and reviewed SHA
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-hosted-arm64-acceptance" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-hosted-arm64-acceptance.yml@refs/heads/main" ] ||
+            fail "workflow ref is not the exact protected main workflow: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "this acceptance requires a manual workflow_dispatch: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/main" ] ||
+            fail "this acceptance must be dispatched from main: ${GITHUB_REF:-unset}"
+          case "${REVIEWED_SHA:-}" in
+            '' | *[!0-9a-f]*)
+              fail "reviewed_sha must be a full lowercase hexadecimal commit SHA"
+              ;;
+          esac
+          case "${#REVIEWED_SHA}" in
+            40 | 64) ;;
+            *) fail "reviewed_sha must be exactly 40 or 64 characters, got ${#REVIEWED_SHA}" ;;
+          esac
+          [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the main dispatch GITHUB_SHA"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF sha=$REVIEWED_SHA"
+
+      - name: Checkout the reviewed commit and full tracked history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify checked-out HEAD is the reviewed commit
+        id: verify
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
+            { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
+          test -z "$(git status --porcelain)" ||
+            { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
+          test "$(git rev-parse --verify 'origin/main^{commit}')" = "$REVIEWED_SHA" ||
+            { echo "FAIL: the reviewed commit is not origin/main" >&2; exit 1; }
+          echo "verified HEAD=$REVIEWED_SHA"
+
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run offline acceptance contract tests
+        id: contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
+            -p 'test_hosted_arm64_acceptance.py' -v
+          python3 -B scripts/upgrade-tests/macos-overlay/hosted_pair.py --help >/dev/null
+          python3 -B scripts/upgrade-tests/macos-overlay/hosted_key_settings.py --help >/dev/null
+
+      - name: Build the two reviewed tracked app bundles
+        id: pair
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/alloto-hosted-pair"
+          work="$RUNNER_TEMP/alloto-hosted-pair-work"
+          python3 scripts/upgrade-tests/macos-overlay/hosted_pair.py \
+            --output "$pair" \
+            --work "$work" \
+            --old-commit 0a8c74b \
+            --old-version 0.1.0 \
+            --new-commit "$REVIEWED_SHA" \
+            --new-version 0.1.1 \
+            --features alloto-desktop/test-endpoint
+
+      - name: Run the installed GUI, Settings, and Key acceptance
+        id: acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/upgrade-tests/macos-overlay/hosted_key_settings.py \
+            --manifest "$RUNNER_TEMP/alloto-hosted-pair/manifest.json" \
+            --evidence "$RUNNER_TEMP/alloto-hosted-acceptance"
+
+      - name: Record separate outcomes and non-claims
+        if: always()
+        shell: bash
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          CONTRACT_OUTCOME: ${{ steps.contract.outcome }}
+          PAIR_OUTCOME: ${{ steps.pair.outcome }}
+          ACCEPTANCE_OUTCOME: ${{ steps.acceptance.outcome }}
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/alloto-hosted-acceptance/evidence.json"
+          {
+            echo "### Hosted ARM64 acceptance outcomes"
+            echo ""
+            if [ "$GUARD_OUTCOME" != "success" ] || [ "$VERIFY_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the exact main-dispatch reviewed-SHA guard or HEAD verification did not pass. No build, install, GUI input, Settings, or Key result is claimed."
+            elif [ "$CONTRACT_OUTCOME" != "success" ] || [ "$PAIR_OUTCOME" != "success" ]; then
+              echo "- Not attempted: the offline contract tests or the two tracked app bundles did not complete. Nothing was installed or launched and no retention result is claimed."
+            elif [ "$ACCEPTANCE_OUTCOME" != "success" ]; then
+              echo "- Not proven: the pair built, but the installed GUI acceptance did not complete. No Settings or Key retention result is claimed."
+            elif [ -f "$evidence" ]; then
+              if ! python3 scripts/upgrade-tests/macos-overlay/hosted_key_settings.py --summary "$evidence"; then
+                echo "- Not proven: evidence.json exists but its separate outcome lines could not be parsed. No retention result is claimed."
+              fi
+            else
+              echo "- Not proven: the acceptance step completed but no evidence.json was found. No retention result is claimed."
+            fi
+            echo "- The regular native GUI lane and the Key/Settings outputs are separate; a session-only credential success is never reported as persistence."
+            echo "- No TCC setting was edited, no SecurityAgent dialog was automated, and no unrelated process was stopped."
+            echo "- Not attempted: any real endpoint, credential, client config, artifact upload, release, publication, or signed invocation driver."
+            echo ""
+          } >>"$GITHUB_STEP_SUMMARY"
