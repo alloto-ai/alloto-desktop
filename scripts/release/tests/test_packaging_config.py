@@ -376,6 +376,57 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(archives[0].read_bytes(), b"archive")
             self.assertFalse((archives[0].parent / "Alloto.app.tar.gz").exists())
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
+    def test_test_endpoint_package_builds_the_explicit_feature_without_an_archive(self):
+        runner = CHECKER_MODULE
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            packager = Path("/fixture/cargo-packager")
+            cargo = Path("/fixture/cargo")
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if argv[0] == cargo:
+                    self.assertIn("--features", argv)
+                    self.assertEqual(
+                        argv[argv.index("--features") + 1], "alloto-desktop/test-endpoint"
+                    )
+                    build = argv[argv.index("--target-dir") + 1]
+                    exe = build / "aarch64-apple-darwin/release/alloto-desktop"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fresh build")
+                elif argv[0] == packager:
+                    out = kwargs["cwd"] / "out"
+                    app = out / "Alloto.app/Contents/MacOS"
+                    app.mkdir(parents=True)
+                    (app / "alloto-desktop").write_bytes(b"fresh build")
+                    (out / "Alloto_0.1.0_aarch64.dmg").write_bytes(b"dmg")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(runner, "STAGE_ROOT", stage), patch.object(runner.sys, "platform", "darwin"),
+                  patch.object(runner, "executable", return_value=cargo),
+                  patch.object(runner, "packager_executable", return_value=packager),
+                  patch.object(runner.subprocess, "check_output", return_value="1\n"),
+                  patch.object(runner.subprocess, "run", side_effect=run),
+                  patch.object(runner, "verify_macos_binary")):
+                runner.package("macos", test_endpoint=True)
+            dmg = list(stage.glob("macos-*/out/Alloto_0.1.0_aarch64-test-endpoint.dmg"))
+            self.assertEqual(len(dmg), 1)
+            self.assertFalse(list(stage.glob("macos-*/out/*.app.tar.gz")))
+            self.assertEqual(
+                [argv[0] for argv in commands if argv[0] in (cargo, packager)],
+                [cargo, packager],
+            )
+
+    def test_test_endpoint_packaging_is_macos_only(self):
+        with patch.object(CHECKER_MODULE.sys, "platform", "win32"), patch.object(
+            CHECKER_MODULE, "executable"
+        ):
+            with self.assertRaisesRegex(ValueError, "macOS-only"):
+                CHECKER_MODULE.package("windows", test_endpoint=True)
+
     def test_wrong_or_fat_mach_o_is_rejected_before_the_d0_check(self):
         for reported in ("x86_64", "x86_64 arm64"):
             with self.subTest(reported=reported), patch.object(CHECKER_MODULE.subprocess, "check_output", return_value=reported):

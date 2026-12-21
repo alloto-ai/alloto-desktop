@@ -16,6 +16,12 @@
 //! the store by itself. That module touches the platform store only after a
 //! user reads or saves the key.
 //!
+//! An installed build compiled with the explicit `test-endpoint` feature can
+//! point the same Key Test at the existing `Endpoint::test_loopback` through
+//! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port,
+//! reads no other environment or command-line value, binds no platform
+//! preferences or credential store, and fails closed to Disabled.
+//!
 //! The setup handoff is prepared but still closed: a direct
 //! `configure`, `configure_validated`, or `undo` call returns the known
 //! unavailable report before parsing a key, reading inventory, validating a
@@ -401,6 +407,19 @@ impl OrdinaryCore {
         })
     }
 
+    /// Fail-closed test build with no model route. It never falls back to
+    /// Production, so an absent or malformed test port cannot perform
+    /// production I/O.
+    #[cfg(any(test, feature = "test-endpoint"))]
+    fn test_endpoint_disabled() -> Self {
+        Self {
+            detection: Some(empty_detection()),
+            validator: Arc::new(ModelValidator::disabled()),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: false,
+        }
+    }
+
     /// The report every direct setup request returns while the write gate is
     /// closed. It is the known "automatic replacement is unavailable" state,
     /// built without reading the install inventory, parsing the key, validating
@@ -419,6 +438,16 @@ impl Default for OrdinaryCore {
 fn current_detection() -> Detection {
     let platform = Platform::current();
     install::detect(platform, &install::NativeHost::new(platform))
+}
+
+/// A deterministic, I/O-free install snapshot for the explicit test build.
+/// The acceptance window must not probe the host inventory.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn empty_detection() -> Detection {
+    Detection {
+        rows: Vec::new(),
+        issues: Vec::new(),
+    }
 }
 
 /// Build the honest starting report: one row per client with the evidence the
@@ -630,6 +659,63 @@ impl CoreApi for OrdinaryCore {
     }
 }
 
+/// The opt-in environment variable that selects the literal loopback endpoint
+/// for an installed ordinary acceptance build.
+///
+/// It is compiled only with the explicit desktop `test-endpoint` feature.
+/// Default release builds never read it and have no environment or
+/// command-line endpoint override.
+#[cfg(feature = "test-endpoint")]
+pub const TEST_ENDPOINT_PORT_ENV: &str = "ALLOTO_TEST_ENDPOINT_PORT";
+
+/// Accept only a port. The host is the fixed literal `127.0.0.1`, so the whole
+/// input is a bare base-10 `u16`; a nonzero check is repeated by
+/// `Endpoint::test_loopback`.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn parse_test_endpoint_port(value: Option<&std::ffi::OsStr>) -> Option<u16> {
+    let text = value?.to_str()?;
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u16>().ok().filter(|port| *port != 0)
+}
+
+/// Build the test core for an optional port. `Some(port)` uses the literal
+/// loopback endpoint; anything else is Disabled. Production is unreachable
+/// here by construction.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn test_endpoint_core(port: Option<u16>) -> OrdinaryCore {
+    match port {
+        Some(port) => OrdinaryCore::with_test_endpoint(empty_detection(), port)
+            .unwrap_or_else(|_| OrdinaryCore::test_endpoint_disabled()),
+        None => OrdinaryCore::test_endpoint_disabled(),
+    }
+}
+
+/// The installed acceptance session.
+///
+/// It never probes the host inventory and never binds the platform preferences
+/// or credential store: those are production I/O. The Key screen still works
+/// through the explicit Test action because the session-only credential entry
+/// keeps the draft in memory, and a successful Test uses the same
+/// [`ModelValidator`] route as the ordinary window.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn test_endpoint_session(port: Option<u16>) -> UiSession {
+    UiSession::new(Box::new(test_endpoint_core(port)), detect_system_language()).with_key_entry(
+        Arc::new(super::credentials::SyntheticCredentials::session_only()),
+    )
+}
+
+/// Translate one present-or-absent environment value into an optional test
+/// session. `None` means "no test endpoint requested"; a present but malformed
+/// value still returns a Disabled session rather than falling through to
+/// production.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn test_endpoint_session_from_value(value: Option<&std::ffi::OsStr>) -> Option<UiSession> {
+    let value = value?;
+    Some(test_endpoint_session(parse_test_endpoint_port(Some(value))))
+}
+
 /// Build the session the ordinary window starts on.
 ///
 /// This zero-argument production start is the only caller that binds the
@@ -638,7 +724,19 @@ impl CoreApi for OrdinaryCore {
 /// are explicit test/acceptance entry points and never resolve that path; a
 /// caller that needs persisted values injects its own temporary store with
 /// [`UiSession::with_preferences`].
+///
+/// An installed build compiled with the explicit `test-endpoint` feature may
+/// instead select the existing `alloto-core` literal loopback endpoint with
+/// `ALLOTO_TEST_ENDPOINT_PORT`. That branch does not bind preferences or the
+/// platform credential store, and a malformed value fails closed to Disabled.
+/// A default release build compiles no environment read at all.
 pub fn ordinary_session() -> UiSession {
+    #[cfg(feature = "test-endpoint")]
+    if let Some(session) =
+        test_endpoint_session_from_value(std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref())
+    {
+        return session;
+    }
     attach_platform_preferences(
         UiSession::new(Box::new(OrdinaryCore::new()), detect_system_language())
             .with_key_entry(super::credentials::platform_credentials()),
@@ -1346,5 +1444,82 @@ mod tests {
             report.outcomes[0].issue.as_ref().expect("row issue").code,
             ErrorCode::Conflict
         );
+    }
+
+    // --- Installed test-endpoint seam -------------------------------------
+
+    use std::ffi::OsStr;
+
+    #[test]
+    fn test_endpoint_port_accepts_only_a_bare_nonzero_u16() {
+        assert_eq!(
+            parse_test_endpoint_port(Some(OsStr::new("47831"))),
+            Some(47831)
+        );
+        assert_eq!(parse_test_endpoint_port(Some(OsStr::new("0042"))), Some(42));
+        for rejected in [
+            "", "0", "00", " 1", "1 ", "+1", "-1", "65536", "abc", "47831\n",
+        ] {
+            assert_eq!(
+                parse_test_endpoint_port(Some(OsStr::new(rejected))),
+                None,
+                "must reject {rejected:?}"
+            );
+        }
+        assert_eq!(parse_test_endpoint_port(None), None);
+    }
+
+    #[test]
+    fn a_valid_port_selects_the_literal_loopback_route() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a loopback port");
+        let port = listener.local_addr().expect("loopback address").port();
+        drop(listener);
+        let core = test_endpoint_core(Some(port));
+        // Nothing listens on the released literal loopback port now, so the
+        // transport reports a network failure. The Disabled route would
+        // instead report UnsupportedReplace before any connection attempt.
+        let issue = match core
+            .validator
+            .validate(&ApiKey::new("synthetic-test-key".to_owned()))
+        {
+            Ok(_) => panic!("a closed loopback port must not validate"),
+            Err(issue) => issue,
+        };
+        assert_eq!(issue.code, ErrorCode::Network);
+    }
+
+    #[test]
+    fn malformed_or_absent_test_endpoint_fails_closed_to_disabled() {
+        // The Disabled route rejects before parsing transport input or making a
+        // request, so a malformed port can never fall back to Production.
+        let core = test_endpoint_core(None);
+        let issue = match core
+            .validator
+            .validate(&ApiKey::new("synthetic-test-key".to_owned()))
+        {
+            Ok(_) => panic!("the Disabled route must not validate"),
+            Err(issue) => issue,
+        };
+        assert_eq!(issue.code, ErrorCode::UnsupportedReplace);
+    }
+
+    #[test]
+    fn test_endpoint_session_binds_no_platform_preferences_or_store() {
+        use crate::ui::credentials::CredentialAvailability;
+
+        assert!(test_endpoint_session_from_value(None).is_none());
+        for value in ["0", "abc", "47831"] {
+            let session = test_endpoint_session_from_value(Some(OsStr::new(value)))
+                .expect("a present value selects a test session");
+            assert_eq!(
+                session.key_entry_availability(),
+                Some(CredentialAvailability::SessionOnly),
+                "{value:?} must not bind the platform credential store"
+            );
+            assert!(
+                !session.remember_key_available(),
+                "{value:?} must not load the platform preferences"
+            );
+        }
     }
 }

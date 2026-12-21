@@ -169,11 +169,23 @@ if (unset GITHUB_ACTIONS; bash "$script" --nonsense) >"$work/bad-arg.txt" 2>&1; 
 fi
 grep -q 'unknown argument' "$work/bad-arg.txt" || fail "missing unknown-argument diagnostic"
 if (unset GITHUB_ACTIONS; bash "$script" --mode test-endpoint --screenshot "$work/disabled.png") \
-  >"$work/disabled-mode.txt" 2>&1; then
-  fail "the script accepted a test-only mode"
+  >"$work/endpoint-mode.txt" 2>&1; then
+  fail "the script accepted test-endpoint without a port"
 fi
-grep -q -- '--mode must be probe or ordinary' "$work/disabled-mode.txt" ||
-  fail "the test-only mode did not stop at argument parsing"
+grep -q -- '--test-endpoint-port must be a bare decimal port' "$work/endpoint-mode.txt" ||
+  fail "the test-endpoint mode did not require a bare decimal port"
+if (unset GITHUB_ACTIONS; bash "$script" --mode test-endpoint --test-endpoint-port x1 \
+  --screenshot "$work/disabled.png") >"$work/endpoint-bad-port.txt" 2>&1; then
+  fail "the script accepted a non-decimal test-endpoint port"
+fi
+grep -q -- '--test-endpoint-port must be a bare decimal port' "$work/endpoint-bad-port.txt" ||
+  fail "the malformed test-endpoint port did not stop at argument parsing"
+if (unset GITHUB_ACTIONS; bash "$script" --mode unknown --screenshot "$work/disabled.png") \
+  >"$work/unknown-mode.txt" 2>&1; then
+  fail "the script accepted an unknown mode"
+fi
+grep -q -- '--mode must be probe, ordinary, or test-endpoint' "$work/unknown-mode.txt" ||
+  fail "the unknown mode did not stop at argument parsing"
 
 # 7. End-to-end fixture run with fake mount/copy/capture tools. No DMG, app,
 # installer, or network is real; the fixture app only writes the D0 marker.

@@ -55,6 +55,8 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
          --mode probe --validator PATH --screenshot PATH [--github-summary PATH]
        bash scripts/release/smoke-installed-macos.sh \
          --mode ordinary --screenshot PATH [--github-summary PATH]
+       bash scripts/release/smoke-installed-macos.sh \
+         --mode test-endpoint --test-endpoint-port PORT --screenshot PATH [--github-summary PATH]
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
@@ -68,6 +70,12 @@ Modes:
             foreground main window and capture it twice. The sandbox is
             configured to deny inbound and outbound network; live controls
             verify outbound IPv4 and IPv6 loopback connect denials.
+  test-endpoint
+            Launch an installed alloto-desktop/test-endpoint build with
+            ALLOTO_TEST_ENDPOINT_PORT set to PORT. The same deny-all network
+            profile proves the seam makes no production or loopback request on
+            its own. PORT is a bare decimal; 0 is the explicit malformed case
+            that must fail closed to Disabled.
 
 The test-only interaction/rendered-model/OCR trial remains pending. The strict
 IPv4-only loopback boundary has not been demonstrated and is not relaxed.
@@ -382,19 +390,33 @@ require_png_dimensions() {
   printf '%sx%s\n' "$width" "$height"
 }
 
-# The only hosted non-probe launch. It always uses the installed regular copy,
-# zero arguments, an isolated HOME, and the network deny profile. Two
-# window-only captures are each surrounded by installed-digest/foreground proofs.
+# The only hosted non-probe launch. It always uses the installed copy, zero
+# arguments, an isolated HOME, and the network deny profile. Two window-only
+# captures are each surrounded by installed-digest/foreground proofs. The
+# test-endpoint variant adds only ALLOTO_TEST_ENDPOINT_PORT to the environment.
 run_ordinary_window() {
   local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
   local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
   local screenshot_path=${10} summary=${11}
+  local variant=${12:-regular} endpoint_port=${13:-}
   local home_root="$root/home" state_root="$root/app-state" tmp_root="$root/tmp"
   local out_log="$root/app.out.log" err_log="$root/app.err.log"
   local profile="$root/deny-network.sb"
   local after_screenshot="$root/after-window.png"
   local fg_before network_observed
   local screenshot_bytes after_bytes screenshot_digest after_digest dimensions1 dimensions2
+  local -a launch_env=(
+    "HOME=$home_root"
+    "CFFIXED_USER_HOME=$home_root"
+    "TMPDIR=$tmp_root/"
+    "XDG_CONFIG_HOME=$state_root/config"
+    "XDG_CACHE_HOME=$state_root/cache"
+    "XDG_DATA_HOME=$state_root/data"
+    "XDG_STATE_HOME=$state_root/state"
+  )
+  if [ -n "$endpoint_port" ]; then
+    launch_env+=("ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port")
+  fi
 
   require_sandbox || fail "the OS egress proof is unavailable"
   write_network_sandbox "$profile"
@@ -404,17 +426,9 @@ run_ordinary_window() {
   [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
     fail "the installed executable digest changed before launch"
 
-  echo "Launching the installed regular copy with zero arguments under isolated HOME roots and the network deny profile"
+  echo "Launching the installed $variant copy with zero arguments under isolated HOME roots and the network deny profile"
   (
-    exec env \
-      HOME="$home_root" \
-      CFFIXED_USER_HOME="$home_root" \
-      TMPDIR="$tmp_root/" \
-      XDG_CONFIG_HOME="$state_root/config" \
-      XDG_CACHE_HOME="$state_root/cache" \
-      XDG_DATA_HOME="$state_root/data" \
-      XDG_STATE_HOME="$state_root/state" \
-      "$SANDBOX_EXEC" -f "$profile" "$installed_path"
+    exec env "${launch_env[@]}" "$SANDBOX_EXEC" -f "$profile" "$installed_path"
   ) >"$out_log" 2>"$err_log" &
   APP_PID=$!
 
@@ -457,9 +471,14 @@ run_ordinary_window() {
 
   if [ -n "$summary" ]; then
     {
-      echo "### Installed ordinary-window smoke: regular"
+      echo "### Installed ordinary-window smoke: $variant"
       echo ""
-      echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+      if [ "$variant" = "test-endpoint" ]; then
+        echo "Variant: installed alloto-desktop/test-endpoint package, zero arguments, ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port, no synthetic input."
+        echo "The seam selected a literal 127.0.0.1 loopback route (or Disabled for a malformed port) and bound no platform preferences or credential store. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
+      else
+        echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+      fi
       echo "Configured launch profile: deny network-inbound and network-outbound without exceptions."
       echo "Observed with that profile: outbound loopback TCP connect denials (\`$network_observed\`); the same IPv4 and IPv6 listeners were reachable without the profile both before and after. Inbound and non-loopback traffic were not measured."
       echo ""
@@ -489,7 +508,7 @@ run_ordinary_window() {
     } >>"$summary"
   fi
 
-  echo "ok    launched only the installed regular copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
+  echo "ok    launched only the installed $variant copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
   echo "      no upload, publication, updater activation, synthetic input, or real user data was used"
 }
 
@@ -532,7 +551,7 @@ write_summary() {
 
 main() {
   set -euo pipefail
-  local validator="" screenshot="" summary="" mode="probe"
+  local validator="" screenshot="" summary="" mode="probe" test_endpoint_port=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --validator)
@@ -548,6 +567,11 @@ main() {
       --mode)
         [ "$#" -ge 2 ] || { usage >&2; return 2; }
         mode=$2
+        shift 2
+        ;;
+      --test-endpoint-port)
+        [ "$#" -ge 2 ] || { usage >&2; return 2; }
+        test_endpoint_port=$2
         shift 2
         ;;
       --github-summary)
@@ -567,14 +591,25 @@ main() {
     esac
   done
   case "$mode" in
-    probe | ordinary) ;;
-    *) echo "FAIL: --mode must be probe or ordinary: $mode" >&2; return 2 ;;
+    probe | ordinary | test-endpoint) ;;
+    *) echo "FAIL: --mode must be probe, ordinary, or test-endpoint: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
     [ -n "$validator" ] || { echo "FAIL: --validator is required for --mode probe" >&2; return 2; }
   else
     [ -z "$validator" ] ||
       { echo "FAIL: --validator is only valid with --mode probe" >&2; return 2; }
+  fi
+  if [ "$mode" = "test-endpoint" ]; then
+    case "$test_endpoint_port" in
+      '' | *[!0-9]*)
+        echo "FAIL: --test-endpoint-port must be a bare decimal port: '$test_endpoint_port'" >&2
+        return 2
+        ;;
+    esac
+  else
+    [ -z "$test_endpoint_port" ] ||
+      { echo "FAIL: --test-endpoint-port is only valid with --mode test-endpoint" >&2; return 2; }
   fi
   [ -n "$screenshot" ] || { echo "FAIL: --screenshot is required" >&2; return 2; }
   case "$screenshot" in
@@ -672,10 +707,12 @@ main() {
   bash "$repo_root/scripts/check-macos-minimum.sh" "$installed_path" ||
     fail "installed executable did not pass the D0 macOS 12.0.0 minimum check"
 
-  if [ "$mode" = "ordinary" ]; then
+  if [ "$mode" = "ordinary" ] || [ "$mode" = "test-endpoint" ]; then
+    local window_variant=regular
+    [ "$mode" = "test-endpoint" ] && window_variant=test-endpoint
     run_ordinary_window "$repo_root" "$root" "$installed_path" "$installed_digest" \
       "$packaged_digest" "$mounted_digest" "$dmg" "$dmg_bytes" "$dmg_digest" \
-      "$screenshot_path" "$summary"
+      "$screenshot_path" "$summary" "$window_variant" "$test_endpoint_port"
     echo "Run root retained for inspection: $root"
     return 0
   fi

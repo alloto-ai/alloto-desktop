@@ -37,5 +37,7 @@ alloto-core = { workspace = true, features = ["test-endpoint"] }
 [features]
 # Explicit opt-in for hosted isolation/integration builds. The ordinary UI
 # tests get the same endpoint through the dev-dependency above. Production never
-# enables this feature.
+# enables this feature. When it is enabled, the zero-argument installed launch
+# reads only the port in ALLOTO_TEST_ENDPOINT_PORT and never binds platform
+# preferences or credentials; a malformed or zero port remains Disabled.
 test-endpoint = ["alloto-core/test-endpoint"]
