@@ -18,7 +18,7 @@
 //! request can never look like a successful setup.
 
 use std::ffi::OsString;
-use std::io::Read;
+use std::io::{self, Read};
 
 use alloto_core::models::{self, MAX_KEY_BYTES};
 use alloto_core::setup::{self, ApiKey, ErrorCode, Issue, Report, Selection, Target};
@@ -80,7 +80,7 @@ fn perform(command: &Command) -> Report {
 }
 
 fn configure(request: &ConfigureRequest) -> Report {
-    let (target, key) = match prepare_configure(request, &mut std::io::stdin()) {
+    let (target, key) = match prepare_configure(request, &mut DirectStdin) {
         Ok(prepared) => prepared,
         Err(issue) => return Report::failed("configure", issue),
     };
@@ -89,6 +89,38 @@ fn configure(request: &ConfigureRequest) -> Report {
         Err(issue) => return Report::failed("configure", issue),
     };
     setup::configure(&key, &catalog, std::slice::from_ref(&target))
+}
+
+/// A stateless reader so constructing it before target preflight does no I/O.
+struct DirectStdin;
+
+impl Read for DirectStdin {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::ffi::{c_int, c_void};
+
+            const STDIN_FILENO: c_int = 0;
+            unsafe extern "C" {
+                fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+            }
+
+            // Bypass Rust's shared stdin read-ahead buffer. SAFETY: the slice
+            // is writable for its length; POSIX read retains neither the
+            // pointer nor ownership of fd 0 and errors if the descriptor is invalid.
+            let count = unsafe { read(STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(count as usize)
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            let _ = buffer;
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
 }
 
 /// Validate the request against the shared pure support policy, then read the
@@ -131,20 +163,26 @@ fn check_selection(selection: &Selection) -> Result<(), Issue> {
 /// end-of-file, and it is cleared on every outcome: a short or failed read, an
 /// over-long payload, invalid text, or a rejected key.
 fn read_key_from(input: &mut impl Read) -> Result<ApiKey, Issue> {
-    let mut raw = Zeroizing::new(Vec::with_capacity(RAW_KEY_LIMIT + 1));
-    input
-        .take((RAW_KEY_LIMIT as u64) + 1)
-        .read_to_end(&mut raw)
-        .map_err(|_| {
-            Issue::new(
-                ErrorCode::PermissionDenied,
-                "The API key could not be read from standard input.",
-            )
-        })?;
-    if raw.len() > RAW_KEY_LIMIT {
+    // One extra byte detects overflow. Every read writes into this allocation.
+    let mut raw = Zeroizing::new(vec![0; RAW_KEY_LIMIT + 1]);
+    let mut used = 0;
+    while used < raw.len() {
+        match input.read(&mut raw[used..]) {
+            Ok(0) => break,
+            Ok(count) => used += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return Err(Issue::new(
+                    ErrorCode::PermissionDenied,
+                    "The API key could not be read from standard input.",
+                ));
+            }
+        }
+    }
+    if used > RAW_KEY_LIMIT {
         return Err(too_long());
     }
-    let text = std::str::from_utf8(&raw)
+    let text = std::str::from_utf8(&raw[..used])
         .map_err(|_| Issue::new(ErrorCode::InvalidKey, "The API key is not valid text."))?;
     ApiKey::parse(text.to_owned()).map_err(setup_issue)
 }
@@ -461,9 +499,10 @@ mod tests {
 
     #[test]
     fn input_over_the_allowance_is_rejected_not_truncated() {
-        let payload = "a".repeat(MAX_KEY_BYTES + 3);
+        let payload = "a".repeat(MAX_KEY_BYTES + 16);
         let mut input = io::Cursor::new(payload.into_bytes());
         let error = read_key_from(&mut input).expect_err("over-long input is rejected");
+        assert_eq!(input.position(), (MAX_KEY_BYTES + 3) as u64);
         assert_eq!(error.code, ErrorCode::InvalidKey);
         let canonical = ApiKey::parse("a".repeat(MAX_KEY_BYTES + 1)).expect_err("core rejects");
         assert_eq!(error.message, canonical.message);
