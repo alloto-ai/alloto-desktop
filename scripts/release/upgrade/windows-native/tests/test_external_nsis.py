@@ -67,6 +67,18 @@ class FakeMakensis:
             (script.parent / "nsis-output.exe").write_bytes(self.output)
 
 
+class InertBackend:
+    """A deterministic WindowsBackend stand-in; never reads env, home or shell folders."""
+
+    def __init__(self, local_app_data: Path) -> None:
+        self.local_app_data = local_app_data
+        self.lookups: list[str | None] = []
+
+    def resolve_known_folder(self, folder_id: str | None = None) -> str:
+        self.lookups.append(folder_id)
+        return str(self.local_app_data)
+
+
 class Fixture:
     def __init__(self, root: Path) -> None:
         self.repo = root / "repo"
@@ -99,11 +111,12 @@ class RebuildTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
         self.fixture = Fixture(self.root)
         self.compiler = FakeMakensis()
+        self.backend = InertBackend(self.fixture.local_app_data)
         self.enterContext(patch.dict(os.environ, RUNNER_TEMP=str(self.root)))
-        self.enterContext(patch.object(
-            external.trial.WindowsBackend, "resolve_known_folder",
-            return_value=str(self.fixture.local_app_data),
-        ))
+        # Replace the whole backend; its constructor would derive a real home.
+        self.enterContext(
+            patch.object(external.trial, "WindowsBackend", return_value=self.backend)
+        )
         # The evidence records native Windows paths; these fixtures are POSIX
         # temp directories, so compare path text without the Windows grammar.
         parse = patch.object(
@@ -130,21 +143,25 @@ class RebuildTests(unittest.TestCase):
         env = {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}
         if runner_temp is not None:
             env["RUNNER_TEMP"] = runner_temp
+        backend = InertBackend(fixture.local_app_data)
         with (
             patch.dict(os.environ, env, clear=True),
             patch.object(external, "REPO_ROOT", fixture.repo),
             patch.object(external.trial, "is_windows_host", return_value=True),
             patch.object(
-                external.trial.WindowsBackend, "resolve_known_folder",
-                return_value=str(fixture.local_app_data),
-            ) as known_folder,
+                external.trial, "WindowsBackend", return_value=backend
+            ) as backend_factory,
             patch.object(external, "Makensis", return_value=self.compiler) as compiler,
         ):
             self.assertEqual(external.main(["--target", "windows-x64"]), expected)
         if expected:
-            known_folder.assert_not_called()
+            backend_factory.assert_not_called()
+            self.assertEqual(backend.lookups, [])
             compiler.assert_not_called()
             self.assertEqual(self.compiler.calls, [])
+        else:
+            backend_factory.assert_called_once_with()
+            self.assertEqual(backend.lookups, [None])
 
     def assert_no_rebuild(self, fixture: Fixture) -> None:
         self.assertEqual(fixture.installer.read_bytes(), CARGO_PACKAGER_BYTES)
@@ -191,6 +208,18 @@ class RebuildTests(unittest.TestCase):
 
     def test_entry_rebuilds_from_the_trial_checkout_under_runner_temp(self) -> None:
         self.run_entry(self.fixture, str(self.root), expected=0)
+        self.assertEqual(self.fixture.installer.read_bytes(), REBUILT_BYTES)
+        self.assertEqual(len(self.compiler.calls), 1)
+
+    def test_entry_rebuilds_without_reading_the_real_home_directory(self) -> None:
+        # The cleared environment in run_entry models the hosted lane; without
+        # USERPROFILE Windows cannot derive a home directory at all.
+        with patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            self.run_entry(self.fixture, str(self.root), expected=0)
         self.assertEqual(self.fixture.installer.read_bytes(), REBUILT_BYTES)
         self.assertEqual(len(self.compiler.calls), 1)
 
