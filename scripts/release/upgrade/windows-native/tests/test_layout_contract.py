@@ -505,11 +505,15 @@ class VerdictTests(unittest.TestCase):
 
         self.assert_rejected(mutate, "NSIS installer template digest")
 
-    def test_old_observation_without_plugin_digests_cannot_pass(self) -> None:
+    def test_observation_without_plugin_digests_still_passes_and_is_logged(self) -> None:
         def mutate(observation):
             del observation["packager"]["nsis_plugin_sha256"]
 
-        self.assert_rejected(mutate, "NSIS plugin NSIS/Plugins/x86-unicode/ApplicationID.dll")
+        errors, _facts, notes = self.errors(mutate)
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            any("plugin digests were not observed" in note for note in notes), notes
+        )
 
     def test_installer_must_be_the_external_compiler_rebuild(self) -> None:
         def mutate(observation):
@@ -574,14 +578,18 @@ class VerdictTests(unittest.TestCase):
 
         self.assert_rejected(mutate, ".cargo-packager\\NSIS\\Plugins\\x86-unicode")
 
-    def test_evidence_plugin_digests_must_match_the_observed_bytes(self) -> None:
+    def test_evidence_plugin_digests_are_observed_not_a_match_gate(self) -> None:
         def mutate(observation):
             built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
             built["plugin_search"]["sha256"] = {  # type: ignore[index]
                 path: "0" * 64 for path in PLUGIN_DIGESTS
             }
 
-        self.assert_rejected(mutate, "plugin digest")
+        errors, _facts, notes = self.errors(mutate)
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            any("different trial-only plugin digests" in note for note in notes), notes
+        )
 
     def test_pinned_compiler_build_is_reported_as_a_fact(self) -> None:
         errors, facts, _notes = contract.evaluate(make_observation(), CONFIG)
@@ -608,17 +616,17 @@ class VerdictTests(unittest.TestCase):
             facts,
         )
 
-    def test_observed_plugin_digest_is_required_even_without_a_pin(self) -> None:
+    def test_missing_observed_plugin_digest_is_logged_not_required(self) -> None:
         observation = make_observation()
         del observation["packager"]["nsis_plugin_sha256"]  # type: ignore[index]
         with patch.dict(
             contract.NSIS_PLUGIN_PINS,
             {path: None for path in contract.NSIS_PLUGIN_PINS},
         ):
-            errors, _facts, _notes = contract.evaluate(observation, CONFIG)
+            errors, _facts, notes = contract.evaluate(observation, CONFIG)
+        self.assertEqual(errors, [])
         self.assertTrue(
-            any("is missing or is not a sha256 digest" in error for error in errors),
-            errors,
+            any("not observed" in note for note in notes), notes
         )
 
     def test_mismatched_pin_is_not_reported_as_matched(self) -> None:

@@ -35,11 +35,24 @@ scripts/release/upgrade/windows-native/
   external_nsis.py        Windows 专用（仅托管试验）：用镜像/钉死 Chocolatey 的 makensis 重新编译
                           cargo-packager 已渲染的钉死模板（`!addplugindir` 引入独立插件），
                           隔离 cargo-packager 自己的构建，写出外部编译器证据
+  build_overlay_pair.py   Windows 专用（仅托管试验）：把钉死的旧 commit 与当前新 commit
+                          各自快照到独立 scratch，注入 0.1.0/0.1.1，跑未改动的
+                          package-windows.ps1，再用 external_nsis.py 重建；旧侧完成后移走
+                          `.cargo-packager` 缓存，让新侧使用全新缓存；写出两版本 manifest
+  run_overlay_trial.py    Windows 专用：装旧版、读注册版本/路径和已装 EXE 摘要、零参数启动
+                          普通可见窗口并按精确 PID 结束、在计划的原生数据布局放合成 settings
+                          文件、同路径覆盖新版、再启动新版普通可见窗口；从不启动 probe、
+                          从不传 /R 或 /D=
+  overlay_contract.py     纯 Python 两版本 overlay 契约与裁决：PE 架构、两版 digest、
+                          注册版本/路径、已装 EXE 摘要、普通可见窗口、合成 settings 文件
+                          存活；只报告文件存活，不声称 Windows 应用级 settings
   tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
 .github/workflows/desktop-windows-native-preflight.yml
                           手动、无输入、只读、仅 windows-2022 的原生主机预检 lane（默认手动预检）
 .github/workflows/desktop-windows-native-install-layout.yml
-                          只能手动触发、仅 windows-2022、只读权限、无上传/发布；安装试验与打包路径
+                          只能手动触发、只读权限、无上传/发布；现在在 windows-2022 x64 与
+                          windows-11-arm ARM64 上分别跑两版本 overlay（旧装/普通可见启动/
+                          合成 settings/同路径新版覆盖/新版普通可见启动/摘要裁决）
 ```
 
 ## 事实来源：钉死的 NSIS 模板
@@ -131,9 +144,52 @@ SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再
 
 插件字节仍没有复核过的上游 SHA-256：`ApplicationID.dll` 没有任何上游摘要，
 `nsis_tauri_utils.dll` 只有 SHA-1 `53A7CFAE…130A`。这些插件字节仍只是**试验观测值**，
-不是复核过的 pin，也不在验证后声称它们来自已验证的插件。
+不是复核过的 pin，也不在验证后声称它们来自已验证的插件。按 2026-12-22 的验收要求，
+插件 SHA-256 已**不再**是 readiness 或 match 闸门：观测到的摘要只写进证据/日志；
+编译器路径/版本、渲染模板、crate 归档、产物和已装 EXE 的检查仍然保留。
 
-## 试验步骤（同一次全新 runner 内）
+## 两版本 overlay 试验（item 6；当前 workflow 运行的 lane）
+
+`desktop-windows-native-install-layout.yml` 现在在 `windows-2022` x64 和
+`windows-11-arm` ARM64 上**分别独立**跑两版本 overlay。每个目标只使用匹配 PE 架构的
+本轮原生 runner；不使用交叉编译产物。
+
+1. **两版本独立 scratch**：`build_overlay_pair.py` 把钉死旧 commit（0.1.0）和当前
+   HEAD 的新 commit 分别 `git archive` 到 `RUNNER_TEMP` 下的独立目录，只在快照内
+   注入 0.1.1（旧侧保持 0.1.0）。两侧都调用未改动的
+   `scripts/release/package-windows.ps1`，再调用 `external_nsis.py` 用镜像/钉死
+   Chocolatey 3.10.0 的 `makensis` 重建实际安装包。旧侧完成后把
+   `%LOCALAPPDATA%\.cargo-packager` 移到 scratch 旁，让新侧使用全新缓存（打包校验器
+   拒绝同账户第二次运行非空缓存）。
+2. **旧版安装**：`setup.exe /S /NS`（不传 `/R`、不传 `/D=`）。从
+   `HKCU\...\Uninstall\Alloto` 读 `DisplayVersion`/`InstallLocation`，并与
+   `HKCU\Software\Alloto\Alloto` 对照；记录已装 `alloto-desktop.exe` 的 SHA-256 和 PE 架构。
+3. **普通可见启动**：零参数启动已装 `alloto-desktop.exe`，用 Win32
+   `EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible` 找**精确 PID** 的
+   可见顶层窗口，要求标题是普通窗口 `Alloto Desktop`（不是 probe），记录 PID/hwnd/标题，
+   再按精确 PID 结束进程。
+4. **合成 settings 文件**：在
+   `<FOLDERID_LocalAppData>\AllotoData\desktop\preferences` 写入明确标注
+   `synthetic_trial = true` 的计划原生格式记录，并记录随机 nonce、SHA-256 和字节数。
+5. **同路径新版覆盖**：旧进程退出后，`<new>setup.exe /S /NS` 覆盖同一默认路径；观察
+   注册版本变成 0.1.1、`InstallLocation` 不变、已装 EXE 摘要变成新版构建产物。
+6. **新版普通可见启动**：同样零参数启动、精确 PID 可见窗口、精确 PID 结束；settings
+   摘要必须仍与初始值一致。
+7. **独立裁决**：`overlay_contract.py` 重算两版本 digest 不同、PE 架构匹配、编译器/模板/
+   crate/产物检查、注册版本/路径、已装 EXE 摘要、普通可见窗口，以及 synthetic settings
+   文件在每一步的 SHA-256/字节数不变。
+
+**只声称什么**：两版真实安装包、同架构旧装→普通可见启动→合成 settings→同路径新版覆盖→
+普通可见启动，以及注册版本/路径、已装 EXE 摘要和合成文件存活。**不声称**应用级 Windows
+settings 持久化：两版都没有普通 Windows preferences provider，合成文件只证明文件级存活。
+也**不声称**自动更新、更新器交接、回滚、中断恢复、卸载清理、跨架构/OS 最低版本升级、
+签名、上传或发布。
+
+## 旧单版本安装布局试验步骤（保留 helper 与离线契约）
+
+以下四步静默安装布局仍由 `run_native_trial.py`/`layout_contract.py` 和离线测试保留，
+用于安装根/数据根/覆盖修改时间的独立契约；当前 workflow 不再运行它，托管 lane 已改为
+上面的两版本 overlay。
 
 1. **托管 lane 与前置检查**：先要求 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`
    和非空 `RUNNER_TEMP`，并把观测目录限制在该临时根下的全新空目录（独占创建）；之后才读取
@@ -166,29 +222,34 @@ SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再
 
 ## 绿了能说明什么 / 仍不能说明什么
 
-**一次托管运行的 PASS 只说明（且都来自该次真实观测）：**
+**一次托管 overlay 运行的 PASS 只说明（且都来自该次真实观测）：**
 
-- 这台 Windows 上原生 `FOLDERID_LocalAppData` 的实际路径；
-- 默认 `/S /NS` 安装真的落在 `<原生 LocalAppData>\Alloto`；
-- 自定义 `/S /NS /D=...` 安装真的落在给定目录；
-- 两次不带 `/D=` 的普通覆盖都恢复了上一次位置（默认和自定义各一次）；
-- 数据根 `<原生 LocalAppData>\AllotoData\desktop` 与默认/自定义安装根都互不包含；
-- synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
-- 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
-  打包工具产出的真实载荷；
-- 安装的安装包是外部编译器重建的：`layout_contract.py` 用这次运行的证据核对编译器路径、
-  `v3.x` 版本、`!addplugindir`、已渲染模板摘要、隔离的 cargo-packager 构建摘要，
-  并确认安装的安装包摘要等于重建摘要、且不等于 cargo-packager 自己的构建；
-- 使用的 cargo-packager 版本、crate 归档摘要和 NSIS 模板摘要精确匹配本目录的钉死值；
-  插件摘要作为本次观测记录，**不是**复核过的 pin。
+- 本轮构建了钉死旧 0.1.0 与当前新 0.1.1 两个**不同**安装包，旧/新安装包与暂存
+  `alloto-desktop.exe` 摘要不同，且两个 PE 架构都与本 runner 目标一致；
+- 两侧安装包都由 witnessed 镜像/钉死 Chocolatey `makensis` 从 cargo-packager 渲染的
+  钉死模板重建，cargo-packager 自己的构建被隔离、从未安装；cargo-packager 版本、crate
+  归档摘要和 NSIS 模板摘要精确匹配钉死值，插件摘要只记录、不是 pin；
+- 旧版 `/S /NS` 安装落在 `<原生 LocalAppData>\Alloto`，注册版本/路径与已装 EXE 摘要
+  等于旧版构建产物；
+- 零参数启动已装旧版，找到**精确 PID** 的普通可见窗口 `Alloto Desktop`（不是 probe），
+  并按精确 PID 结束；
+- 计划的原生数据布局 `<原生 LocalAppData>\AllotoData\desktop\preferences` 中的合成
+  settings 文件（明确标注 synthetic）在旧版安装、旧版启动、新版覆盖、新版启动后
+  SHA-256 和字节数不变；
+- 新版 `/S /NS` 覆盖同一路径后，注册版本/路径和已装 EXE 摘要变成新版构建产物；
+- 新版零参数启动也出现精确 PID 的普通可见窗口，并按精确 PID 结束。
+
+**旧单版本布局 helper 的 PASS 另外说明：** 默认/自定义 `/S /NS` 安装根、四次覆盖恢复、
+数据根与安装根互不包含，以及 `synthetic-witness.json` 摘要不变；它不启动应用。
 
 **没有做、不能从绿结果推断：**
 
-- 没有启动打包后的应用。应用实际使用的运行时数据根、#17 采用后的路径、真实用户
-  配置/凭据都没有验证；这里的数据根是试验自己创建的合成目录。
+- 两版都没有普通 Windows preferences provider。合成 settings 文件只证明文件级存活，
+  不证明应用读取或写入 Windows settings；#17 采用后的路径也没有验证。
 - 没有运行卸载器，因此卸载清理、`appdataPaths` 勾选删除、回退都没有验证。
-- 没有跨版本升级、更新器交接、重启确认或回滚；四次都是同一未签名版本的安装/覆盖。
-- 只覆盖 `windows-2022` x64；Windows 11 ARM64 原生安装仍待实机。
+- 没有自动更新、更新器交接、中断恢复或回滚；只做同一架构、同一路径的手动 NSIS 覆盖。
+- 只覆盖 `windows-2022` x64 与 `windows-11-arm` ARM64 的各自原生结果；没有跨架构或
+  OS 最低版本升级。
 - 没有签名、公证、上传、发布或生产请求；没有证明 SmartScreen/Gatekeeper 行为。
 - 没有修改 #46/#49/#17 的任何文件；本试验通过只读地复用现有打包入口和当前配置工作。
 
@@ -199,17 +260,19 @@ SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再
 ```sh
 python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
 python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 现在打印策略并返回 0
+python3 -B scripts/release/upgrade/windows-native/overlay_contract.py --help
 ```
 
-`preflight_windows.py` 与 `run_native_trial.py` 在非 Windows、非托管 GitHub Actions、
-`RUNNER_ENVIRONMENT` 不是 `github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；本地只能跑离线
-测试，不能伪造 native witness。需要真实的只读 preflight 观测时，只能在一次性托管的
-Windows 环境里手动触发无输入的 `desktop-windows-native-preflight` workflow：它不安装
-Rust、不打包、不运行安装器，在干净主机上正常完成。
+`preflight_windows.py`、`run_native_trial.py` 与 `run_overlay_trial.py` 在非 Windows、非托管
+GitHub Actions、`RUNNER_ENVIRONMENT` 不是 `github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；
+本地只能跑离线测试，不能伪造 native witness 或可见窗口。需要真实观测时，只能在一次性托管的
+Windows 环境里手动触发无输入的 `desktop-windows-native-preflight`（只读预检）或
+`desktop-windows-native-install-layout`（两版本 overlay）。
 
-**完整安装试验现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
-该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
-`windows-2022`、`contents: read`，无 secrets/environment/artifact 上传或发布。
+**两版本 overlay 现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
+该 lane 只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准 `windows-2022` /
+`windows-11-arm`、`contents: read`，无 secrets/environment/artifact 上传或发布。旧配置的
+`windows-2022` 自定义 `/D=` 步骤只保留在离线 helper/契约中。
 
 不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
 `/NS` 只抑制静默模式额外创建的桌面/开始菜单快捷方式；钉死模板的 GUI 分支仍会写

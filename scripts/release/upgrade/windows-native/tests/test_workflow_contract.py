@@ -28,8 +28,9 @@ PREFLIGHT_WORKFLOW = (
     / "workflows"
     / "desktop-windows-native-preflight.yml"
 )
-RUNNER = NATIVE_DIR / "run_native_trial.py"
-CONTRACT = NATIVE_DIR / "layout_contract.py"
+BUILDER = NATIVE_DIR / "build_overlay_pair.py"
+RUNNER = NATIVE_DIR / "run_overlay_trial.py"
+CONTRACT = NATIVE_DIR / "overlay_contract.py"
 PREFLIGHT = NATIVE_DIR / "preflight_windows.py"
 
 
@@ -42,19 +43,24 @@ class WorkflowContractTests(unittest.TestCase):
         for forbidden in ("pull_request:", "push:", "schedule:", "workflow_run:"):
             self.assertNotIn(forbidden, self.text)
 
-    def test_read_only_standard_hosted_windows_runner(self) -> None:
+    def test_read_only_standard_hosted_windows_runners(self) -> None:
         self.assertIn("permissions:\n  contents: read", self.text)
         self.assertIn("runs-on: ${{ matrix.os }}", self.text)
         self.assertIn("os: windows-2022", self.text)
+        self.assertIn("os: windows-11-arm", self.text)
         runner_lines = [
             line.strip().removeprefix("- ")
             for line in self.text.splitlines()
             if line.strip().removeprefix("- ").startswith(("runs-on:", "os:"))
         ]
-        self.assertEqual(sorted(runner_lines), ["os: windows-2022", "runs-on: ${{ matrix.os }}"])
+        self.assertEqual(
+            sorted(runner_lines),
+            ["os: windows-11-arm", "os: windows-2022", "runs-on: ${{ matrix.os }}"],
+        )
         for forbidden in ("self-hosted", "xlarge"):
             self.assertNotIn(forbidden, " ".join(runner_lines))
         self.assertIn("persist-credentials: false", self.text)
+        self.assertIn("fetch-depth: 0", self.text)
 
     def test_no_secrets_environment_upload_or_publication(self) -> None:
         for forbidden in (
@@ -78,38 +84,32 @@ class WorkflowContractTests(unittest.TestCase):
                     f"action is not pinned to a full commit SHA: {reference}",
                 )
 
-    def test_pins_and_runs_the_guarded_packaging_path(self) -> None:
+    def test_builds_runs_and_verdicts_the_overlay_in_order(self) -> None:
         self.assertIn(
             "cargo install cargo-packager --version '=0.11.8' --locked", self.text
         )
-        self.assertIn("pwsh -NoProfile -File scripts/release/package-windows.ps1", self.text)
-        self.assertIn("scripts/release/upgrade/windows-native/run_native_trial.py", self.text)
-        self.assertIn("scripts/release/upgrade/windows-native/layout_contract.py", self.text)
-        self.assertIn("scripts/release/upgrade/windows-native/external_nsis.py", self.text)
+        self.assertIn("scripts/release/upgrade/windows-native/build_overlay_pair.py", self.text)
+        self.assertIn("scripts/release/upgrade/windows-native/run_overlay_trial.py", self.text)
+        self.assertIn("scripts/release/upgrade/windows-native/overlay_contract.py", self.text)
         self.assertIn("windows-native/tests", self.text)
-        # The external rebuild runs after packaging and before any install.
-        package = "pwsh -NoProfile -File scripts/release/package-windows.ps1"
-        rebuild = "scripts/release/upgrade/windows-native/external_nsis.py"
-        trial = "scripts/release/upgrade/windows-native/run_native_trial.py"
-        self.assertLess(self.text.index(package), self.text.index(rebuild))
-        self.assertLess(self.text.index(rebuild), self.text.index(trial))
+        build = "scripts/release/upgrade/windows-native/build_overlay_pair.py"
+        trial = "scripts/release/upgrade/windows-native/run_overlay_trial.py"
+        verdict = "scripts/release/upgrade/windows-native/overlay_contract.py"
+        self.assertLess(self.text.index(build), self.text.index(trial))
+        self.assertLess(self.text.index(trial), self.text.index(verdict))
 
-    def test_packages_rebuilds_and_installs_from_the_same_runner_temp_checkout(self) -> None:
-        package, rebuild, trial = [
-            step for step in self.text.split("      - name: ")
-            if any(command in step for command in (
-                "pwsh -NoProfile -File scripts/release/package-windows.ps1",
-                "python -B scripts/release/upgrade/windows-native/external_nsis.py",
-                "python -B scripts/release/upgrade/windows-native/run_native_trial.py",
-            ))
-        ]
-        checkout = r"${{ runner.temp }}\alloto-windows-native-src"
-        self.assertIn(f"TRIAL_CHECKOUT: {checkout}", package)
-        self.assertIn('git worktree add --detach "$env:TRIAL_CHECKOUT" HEAD', package)
-        self.assertLess(package.index('Set-Location -LiteralPath $env:TRIAL_CHECKOUT'),
-                        package.index("pwsh -NoProfile -File"))
-        self.assertIn(f"working-directory: {checkout}", rebuild)
-        self.assertIn(f"working-directory: {checkout}", trial)
+    def test_build_and_trial_share_the_runner_temp_scratch(self) -> None:
+        self.assertIn(
+            "OVERLAY_WORK: ${{ runner.temp }}\\alloto-windows-overlay-build", self.text
+        )
+        self.assertIn(
+            "OVERLAY_MANIFEST: ${{ runner.temp }}\\alloto-windows-overlay\\build\\manifest.json",
+            self.text,
+        )
+        self.assertIn(
+            "OBSERVATION: ${{ runner.temp }}\\alloto-windows-overlay\\observation\\observation.json",
+            self.text,
+        )
 
     def test_never_sets_localappdata_or_reuses_other_slices(self) -> None:
         self.assertNotRegex(self.text, r"(?i)\$env:LOCALAPPDATA\s*=")
@@ -120,35 +120,31 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertNotIn("scripts/upgrade-tests", self.text)
 
     def test_evaluation_step_runs_even_if_the_trial_fails(self) -> None:
-        self.assertIn("name: Evaluate observed layout, pins and synthetic witness\n        id: verdict\n        if: always()", self.text)
+        self.assertIn(
+            "name: Evaluate the observed overlay, digests and synthetic file\n        id: verdict\n        if: always()",
+            self.text,
+        )
         self.assertIn("if ($LASTEXITCODE -ne 0)", self.text)
 
     def test_hosted_acceptance_supersedes_the_nsis_provenance_gate(self) -> None:
-        self.assertIn("Hosted acceptance policy (supersedes", self.text)
-        self.assertIn("prefers the NSIS already on the", self.text)
-        self.assertIn("pinned Chocolatey", self.text)
-        self.assertIn("/NS does not", self.text)
+        self.assertIn("Hosted acceptance policy keeps the earlier NSIS adaptation", self.text)
+        self.assertIn("prefer the image", self.text)
+        self.assertIn("pinned Chocolatey nsis 3.10.0", self.text)
+        self.assertIn("observed plugin digests are logged only", self.text)
+        self.assertIn("no reviewed upstream SHA-256 pin is required", self.text)
         # The old hard gate must be gone, including from the package path.
         self.assertNotIn("Check native trial readiness before packaging", self.text)
         self.assertNotIn("must not package or run", self.text)
-        # The policy reports the exact residual blocker rather than faking a pin.
-        self.assertIn("NSIS-ApplicationID.dll has no upstream digest", self.text)
-        # The provisioning is consumed by a witnessed trial-only rebuild, never
-        # presented as cargo-packager's own supported toolchain.
-        self.assertIn("re-invokes the selected image/Chocolatey makensis", self.text)
-        self.assertIn("quarantines cargo-packager's own build", self.text)
-        self.assertIn("never falls back to cargo-packager's", self.text)
+        # The adaptation is explicit and re-verified rather than presented as
+        # cargo-packager's own supported toolchain.
+        self.assertIn("external_nsis.py", self.text)
+        self.assertIn("quarantines", self.text)
         self.assertNotIn("supported minimal way", self.text)
-        # The image/choco preference step still precedes packaging, and the
-        # readiness report no longer refuses.
-        provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
-        self.assertIn(provision, self.text)
-        self.assertLess(self.text.index(provision), self.text.index("- name: Install pinned cargo-packager"))
-        self.assertLess(self.text.index(provision), self.text.index("- name: Build the guarded Windows package"))
-        self.assertLess(self.text.index(provision), self.text.index("scripts/release/upgrade/windows-native/external_nsis.py"))
         result = subprocess.run(
-            [sys.executable, "-B", str(CONTRACT), "--check-trial-readiness"],
-            capture_output=True, text=True, check=False,
+            [sys.executable, "-B", str(NATIVE_DIR / "layout_contract.py"), "--check-trial-readiness"],
+            capture_output=True,
+            text=True,
+            check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("superseded", result.stdout)
@@ -168,18 +164,19 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("& $env:MAKENSIS /VERSION", self.text)
         self.assertNotIn("cargo-packager-bundled", self.text)
 
-    def test_matrix_stays_windows_x64_only(self) -> None:
+    def test_matrix_selects_x64_and_arm64_independently(self) -> None:
         self.assertIn("target: windows-x64", self.text)
-        self.assertNotIn("target: windows-arm64", self.text)
-        self.assertNotIn("os: windows-11-arm", self.text)
+        self.assertIn("target: windows-arm64", self.text)
+        self.assertIn("os: windows-2022", self.text)
+        self.assertIn("os: windows-11-arm", self.text)
 
     def test_read_only_preflight_is_a_separate_input_free_lane(self) -> None:
         self.assertNotIn("preflight_windows.py", self.text)
         self.assertNotIn("PREFLIGHT_OBSERVATION", self.text)
         provision = "Prefer image NSIS, else pinned Chocolatey NSIS"
-        package = "pwsh -NoProfile -File scripts/release/package-windows.ps1"
+        build = "scripts/release/upgrade/windows-native/build_overlay_pair.py"
         self.assertLess(self.text.index(provision), self.text.index("- name: Install pinned cargo-packager"))
-        self.assertLess(self.text.index(provision), self.text.index(package))
+        self.assertLess(self.text.index(provision), self.text.index(build))
 
         preflight = PREFLIGHT_WORKFLOW.read_text(encoding="utf-8")
         self.assertIn("scripts/release/upgrade/windows-native/preflight_windows.py", preflight)
@@ -196,23 +193,26 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertNotIn(forbidden, preflight)
 
     def test_scripts_are_the_expected_mergeable_helpers(self) -> None:
+        builder = BUILDER.read_text(encoding="utf-8")
         runner = RUNNER.read_text(encoding="utf-8")
         helper = CONTRACT.read_text(encoding="utf-8")
         preflight = PREFLIGHT.read_text(encoding="utf-8")
-        external = (NATIVE_DIR / "external_nsis.py").read_text(encoding="utf-8")
+        self.assertIn("scripts/release/package-windows.ps1", builder)
+        self.assertIn("external_nsis.py", builder)
+        self.assertIn("move_packager_cache_aside", builder)
+        self.assertIn("EnumWindows", runner)
+        self.assertIn("GetWindowThreadProcessId", runner)
+        self.assertIn("IsWindowVisible", runner)
+        self.assertIn('["/S", "/NS"]', runner)
+        self.assertNotIn('"/R"', runner)
+        self.assertNotIn('"/D=', runner)
         self.assertIn("SHGetKnownFolderPath", runner)
         self.assertIn("FOLDERID_LocalAppData", helper)
-        self.assertIn('"/S", "/NS"', runner)
-        self.assertIn('f"/D={custom}"', runner)
-        self.assertNotIn('"/R"', runner)
-        self.assertIn("PINNED_CRATE_SHA256", helper)
-        self.assertIn("PINNED_NSIS_TEMPLATE_SHA256", helper)
+        self.assertIn("PE_MACHINE_ARCH", helper)
+        self.assertIn("ordinary Windows preferences provider", helper)
         self.assertIn("package_bytes_read", preflight)
         self.assertNotIn("packaging_inputs", preflight)
         self.assertNotIn("run_installer", preflight)
-        self.assertIn("!addplugindir", external)
-        self.assertIn("fallback_to_cargo_packager_toolchain", external)
-        self.assertNotIn("run_installer", external)
 
 
 class PreflightWorkflowContractTests(unittest.TestCase):
@@ -266,9 +266,12 @@ class PreflightWorkflowContractTests(unittest.TestCase):
         self.assertIn("trial.hosted_runner_errors()", source)
         self.assertIn(
             'os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"',
-            RUNNER.read_text(encoding="utf-8"),
+            (NATIVE_DIR / "run_native_trial.py").read_text(encoding="utf-8"),
         )
-        self.assertIn('os.environ.get("GITHUB_ACTIONS") != "true"', RUNNER.read_text(encoding="utf-8"))
+        self.assertIn(
+            'os.environ.get("GITHUB_ACTIONS") != "true"',
+            (NATIVE_DIR / "run_native_trial.py").read_text(encoding="utf-8"),
+        )
         self.assertIn("RUNNER_TEMP", source)
         self.assertNotIn("github-summary", source)
         self.assertIn("render_summary", source)

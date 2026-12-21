@@ -438,13 +438,20 @@ class WindowsBackend:
             "template_sha256": sha256_file(templates[0]),
         }
 
-    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
+    def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str | None]:
+        """Record the observed plugin bytes; never a readiness or match gate.
+
+        The external compiler still needs the files to exist, and that is checked
+        by the rebuild. Here a missing or redirected plugin is recorded as None
+        instead of refusing, because no reviewed SHA-256 pin exists.
+        """
         cache = Path(local_app_data) / ".cargo-packager"
-        digests = {}
+        digests: dict[str, str | None] = {}
         for relative in contract.NSIS_PLUGIN_PINS:
             plugin = cache / relative
             if self.redirected_component(str(plugin)) is not None or not plugin.is_file():
-                raise TrialRefused(f"NSIS plugin must be a regular, non-redirected file: {plugin}")
+                digests[relative] = None
+                continue
             digests[relative] = sha256_file(plugin)
         return digests
 
@@ -744,13 +751,9 @@ def run_trial(
     digest_errors = contract.packager_digest_errors({**inputs, "nsis_plugin_sha256": plugin_digests})
     if digest_errors:
         raise TrialRefused("; ".join(digest_errors))
-    evidence_plugins = (inputs.get("external_build") or {}).get("plugin_search", {}).get(
-        "sha256"
-    )
-    if evidence_plugins != plugin_digests:
-        raise TrialRefused(
-            "the rebuild evidence plugin digests do not match the plugin bytes on disk"
-        )
+    # Plugin digests are observed and logged only. There is no reviewed upstream
+    # SHA-256 pin, so the rebuild evidence and the live cache are not required to
+    # match; a difference is a logged observation, not a refusal.
     probe = backend.packager_probe()
     probe_errors = contract.packager_probe_errors(probe)
     if probe_errors:

@@ -340,15 +340,9 @@ def external_build_errors(evidence: Any, installer_name: Any) -> list[str]:
                 f"plugin_search.directory {plugin_path} must be cargo-packager's "
                 ".cargo-packager\\NSIS\\Plugins\\x86-unicode cache directory"
             )
-    plugin_digests = plugin_search.get("sha256")
-    if not isinstance(plugin_digests, dict):
-        errors.append("external_build.plugin_search.sha256 must be an object")
-        plugin_digests = {}
-    for relative in NSIS_PLUGIN_PINS:
-        if not is_sha256(plugin_digests.get(relative)):
-            errors.append(
-                f"plugin digest for {relative} is missing or is not a sha256 digest"
-            )
+    # plugin_search.sha256 is observed evidence, not a review gate. The plugin
+    # bytes have no reviewed SHA-256 upstream pin, so a missing or differing
+    # digest is logged by the observation and never refuses the rebuild here.
 
     rendered = evidence.get("rendered_template")
     if not isinstance(rendered, dict):
@@ -403,17 +397,11 @@ def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
             "the NSIS installer template digest does not match the pinned "
             f"{PINNED_NSIS_TEMPLATE_SHA256}"
         )
-    plugins = packager.get("nsis_plugin_sha256")
-    if not isinstance(plugins, dict):
-        plugins = {}
-    for path, pin in NSIS_PLUGIN_PINS.items():
-        observed = plugins.get(path)
-        if not is_sha256(observed):
-            errors.append(f"NSIS plugin {path} is missing or is not a sha256 digest")
-        elif is_sha256(pin) and observed != pin:
-            errors.append(
-                f"NSIS plugin {path} digest does not match the pinned {pin}"
-            )
+    # Plugin digests are observed and logged by the trial, but they are not a
+    # readiness or match gate: ApplicationID.dll publishes no upstream digest and
+    # nsis_tauri_utils.dll publishes only SHA-1. The hosted acceptance run
+    # supersedes the earlier provenance gate, so a missing or differing plugin
+    # digest is recorded by the observation, never turned into a refusal here.
     return errors
 
 
@@ -798,12 +786,15 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         )
         observed_digests = packager.get("nsis_plugin_sha256")
         if isinstance(evidence_digests, dict) and isinstance(observed_digests, dict):
-            for relative in NSIS_PLUGIN_PINS:
-                if evidence_digests.get(relative) != observed_digests.get(relative):
-                    errors.append(
-                        f"external_build plugin digest for {relative} does not match the "
-                        "observed plugin bytes; the rebuild and the observation disagree"
-                    )
+            if any(
+                evidence_digests.get(relative) != observed_digests.get(relative)
+                for relative in NSIS_PLUGIN_PINS
+            ):
+                notes.append(
+                    "the rebuild evidence and the observation recorded different "
+                    "trial-only plugin digests; both are logged as observed bytes and "
+                    "neither is a reviewed pin, so this is not a readiness failure"
+                )
 
     known_folder = _mapping(obs.get("known_folder"), "observation.known_folder", errors)
     if str(known_folder.get("folder_id", "")).upper() != FOLDERID_LOCAL_APPDATA:
@@ -1083,15 +1074,20 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         facts.append(
             "cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
         )
-    if any(is_sha256(pin) for pin in NSIS_PLUGIN_PINS.values()):
-        if not digest_errors:
-            facts.append("NSIS plugin digests matched the committed pins")
+    observed_plugins = packager.get("nsis_plugin_sha256")
+    if isinstance(observed_plugins, dict) and observed_plugins:
+        notes.append(
+            "NSIS plugin digests were observed and logged only; they have no committed "
+            "SHA-256 pin, so they are trial-only and not a trust claim. The hosted "
+            "acceptance run supersedes the earlier provenance gate and feeds those bytes "
+            "to the witnessed external makensis with !addplugindir instead of treating "
+            "them as a pin."
+        )
     else:
         notes.append(
-            "NSIS plugin digests were observed but have no committed SHA-256 pin; they "
-            "are trial-only and not a trust claim. The hosted acceptance run supersedes "
-            "the earlier provenance gate and feeds those bytes to the witnessed external "
-            "makensis with !addplugindir instead of treating them as a pin."
+            "NSIS plugin digests were not observed; the trial no longer requires them as "
+            "a readiness gate. The witnessed external makensis still needs the plugin "
+            "bytes to compile, and any observed digest is logged only, never a pin."
         )
     return errors, facts, notes
 

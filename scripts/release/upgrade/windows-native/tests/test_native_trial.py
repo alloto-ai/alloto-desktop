@@ -447,8 +447,6 @@ class NativeTrialTests(unittest.TestCase):
             ("packaging_inputs", "template_sha256", None, "NSIS installer template digest"),
             ("packager_probe", "tool_version", "cargo-packager 0.11.9", "tool version"),
             ("packager_probe", "tool_probe_exit_code", 1, "did not exit 0"),
-            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), "f" * 64, "NSIS plugin.*does not match"),
-            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), None, "NSIS plugin.*missing"),
         ):
             observed = {
                 "packaging_inputs": backend.packaging_inputs(REPO_ROOT, "windows-x64"),
@@ -608,7 +606,9 @@ class NativeTrialTests(unittest.TestCase):
         self.assertIn("native Windows", err.getvalue())
         self.assertFalse(observation_path.exists())
 
-    def test_rebuild_evidence_plugin_digests_must_match_the_plugin_bytes(self) -> None:
+    def test_rebuild_evidence_plugin_digests_are_logged_not_matched(self) -> None:
+        # No reviewed upstream SHA-256 pin exists, so a differing evidence digest
+        # is an observation, not a refusal.
         backend = FakeBackend()
         backend.external_build["plugin_search"]["sha256"] = {
             path: "0" * 64 for path in PLUGIN_DIGESTS
@@ -616,10 +616,23 @@ class NativeTrialTests(unittest.TestCase):
         directory = tempfile.mkdtemp(prefix="alloto-native-evidence-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         observation_path = Path(directory) / "observation.json"
-        with self.assertRaisesRegex(trial.TrialRefused, "plugin digests"):
-            trial.run_trial(REPO_ROOT, "windows-x64", observation_path, backend)
-        self.assertEqual(backend.run_calls, [])
-        self.assertFalse(observation_path.exists())
+        observation, run_errors = trial.run_trial(
+            REPO_ROOT, "windows-x64", observation_path, backend
+        )
+        self.assertEqual(run_errors, [])
+        self.assertEqual(
+            observation["packager"]["nsis_plugin_sha256"], dict(PLUGIN_DIGESTS)
+        )
+        self.assertEqual(
+            observation["nsis_provisioning"]["external_build"]["plugin_search"]["sha256"],
+            {path: "0" * 64 for path in PLUGIN_DIGESTS},
+        )
+
+    def test_missing_plugin_bytes_are_recorded_as_none_without_a_gate(self) -> None:
+        local_app_data = Path(tempfile.mkdtemp(prefix="alloto-plugin-cache-"))
+        self.addCleanup(shutil.rmtree, local_app_data, ignore_errors=True)
+        digests = trial.WindowsBackend().nsis_plugin_digests(str(local_app_data))
+        self.assertEqual(digests, {path: None for path in PLUGIN_DIGESTS})
 
     def test_step_plan_never_auto_runs_the_app(self) -> None:
         for name, args, _settle in trial.STEP_PLAN:
@@ -973,7 +986,7 @@ class PackagingInputTests(unittest.TestCase):
             json.dumps(evidence), encoding="utf-8"
         )
 
-    def test_reads_plugin_bytes_from_native_cache_and_refuses_missing_plugin(self) -> None:
+    def test_reads_plugin_bytes_from_native_cache_and_records_missing_as_none(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             local_app_data = Path(directory).resolve()
             cache = local_app_data / ".cargo-packager"
@@ -984,9 +997,14 @@ class PackagingInputTests(unittest.TestCase):
             backend = trial.WindowsBackend(cargo_home=local_app_data / "unused")
             with patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data / "wrong")}):
                 self.assertEqual(backend.nsis_plugin_digests(str(local_app_data)), PLUGIN_DIGESTS)
-            (cache / "NSIS/Plugins/x86-unicode/ApplicationID.dll").unlink()
-            with self.assertRaisesRegex(trial.TrialRefused, "ApplicationID.dll"):
-                backend.nsis_plugin_digests(str(local_app_data))
+            missing = "NSIS/Plugins/x86-unicode/ApplicationID.dll"
+            (cache / missing).unlink()
+            digests = backend.nsis_plugin_digests(str(local_app_data))
+            self.assertIsNone(digests[missing])
+            self.assertEqual(
+                digests["NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll"],
+                PLUGIN_DIGESTS["NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll"],
+            )
 
     def test_locate_inputs_from_a_fresh_attempt_and_cargo_registry(self) -> None:
         fixture = self.make_attempt()
