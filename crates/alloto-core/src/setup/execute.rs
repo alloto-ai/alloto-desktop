@@ -14,9 +14,10 @@ use super::types::{
     Selection, SetupMode, Target,
 };
 
-// Do not expose the draft transaction paths until retention and recovery are proven.
-const SETUP_WRITES_AVAILABLE: bool = false;
-const _: () = assert!(!SETUP_WRITES_AVAILABLE);
+// Retention, recovery and isolation evidence for this build has landed, so the
+// reviewed activation change opens the write path here and in the CLI and
+// ordinary-window gates together.
+const SETUP_WRITES_AVAILABLE: bool = true;
 
 fn writes_disabled(command: &str) -> Report {
     Report::failed(
@@ -190,8 +191,8 @@ pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report 
     configure_internal(key, catalog, targets)
 }
 
-/// Internal route used by unit and hosted tests. The public entry point above
-/// stays disabled in every build; this function is not exported.
+/// Internal route used by unit, hosted and CLI tests after the public entry
+/// point's reviewed activation check. This function is not exported.
 pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
     if !catalog.belongs_to(key) {
         return Report::failed(
@@ -848,7 +849,7 @@ pub fn undo(selection: Selection) -> Report {
     undo_internal(selection)
 }
 
-/// Internal undo route. It is not reachable through the public CLI guard.
+/// Internal undo route sharing the public entry point's activation check.
 pub(crate) fn undo_internal(selection: Selection) -> Report {
     match selection {
         Selection::All => {
@@ -1565,19 +1566,39 @@ mod tests {
     }
 
     #[test]
-    fn public_mutation_entry_points_refuse_before_resolving_targets() {
-        // Empty selections keep the test free of filesystem access even if
-        // the guard is removed.
+    fn public_mutation_entry_points_delegate_once_writes_are_available() {
+        // This build unlocks setup writes. Every assertion stays on the pure
+        // argument-validation path and resolves no target, so it never reads
+        // or writes a client configuration or the real home directory.
+        assert!(
+            SETUP_WRITES_AVAILABLE,
+            "the public entry points must reach the executor in this build"
+        );
+
         let key = ApiKey::parse("synthetic-test-input").unwrap();
-        for (command, report) in [
-            ("configure", configure(&key, &catalog(&key), &[])),
-            ("undo", undo(Selection::Targets(Vec::new()))),
-        ] {
-            assert_eq!(report.command, command);
-            assert_eq!(report.exit_code(), 1);
-            assert!(report.results.is_empty());
-            assert_eq!(report.error.unwrap().code, ErrorCode::PermissionDenied);
-        }
+        let catalog = catalog(&key);
+
+        // `configure` reaches the executor instead of the disabled report, and
+        // the empty selection is rejected before any target resolution.
+        let report = configure(&key, &catalog, &[]);
+        assert_eq!(report.command, "configure");
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.results.is_empty());
+        assert_eq!(report.error.unwrap().code, ErrorCode::InvalidConfig);
+
+        // A catalog bound to another key is still rejected first, without
+        // touching a target.
+        let other = ApiKey::parse("synthetic-test-other").unwrap();
+        let report = configure(&other, &catalog, &[]);
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.error.unwrap().code, ErrorCode::InvalidKey);
+
+        // An empty target selection is a clean no-op rather than a denied write.
+        let report = undo(Selection::Targets(Vec::new()));
+        assert_eq!(report.command, "undo");
+        assert!(report.results.is_empty());
+        assert!(report.error.is_none());
+        assert_eq!(report.exit_code(), 0);
     }
 
     fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {
