@@ -124,4 +124,93 @@ else {
     FileHandle.standardError.write(Data("scroll after an event: \(partial)\n".utf8))
     exit(1)
 }
+
+// The AppKit mouse-down hit test is read-only and only runs at the point the
+// guard already refused. It flips the Quartz top-left event point into AppKit
+// screen space using the primary screen height, accepts the mapping only when
+// exactly one screen contains it, and reports a category only.
+func hitFailure(_ label: String, _ detail: String) -> Never {
+    FileHandle.standardError.write(Data("hit test \(label): \(detail)\n".utf8))
+    exit(1)
+}
+let primaryScreen = CGRect(x: 0, y: 0, width: 1600, height: 1000)
+let secondScreen = CGRect(x: 1600, y: 0, width: 1200, height: 900)
+guard let flipped = appKitScreenPoint(quartz: CGPoint(x: 10, y: 20),
+                                      primaryFrame: primaryScreen,
+                                      screens: [primaryScreen, secondScreen]),
+      flipped == CGPoint(x: 10, y: 980)
+else { hitFailure("flip", "quartz (10,20) did not land at AppKit (10,980)") }
+guard appKitScreenPoint(quartz: CGPoint(x: 10, y: 5000), primaryFrame: primaryScreen,
+                        screens: [primaryScreen, secondScreen]) == nil
+else { hitFailure("off screen", "an off-display point was accepted") }
+guard appKitScreenPoint(quartz: CGPoint(x: 10, y: 20), primaryFrame: primaryScreen,
+                        screens: [primaryScreen, primaryScreen]) == nil
+else { hitFailure("ambiguous", "two screens containing the point were accepted") }
+
+func checkCategory(_ label: String, hit: Int, known: Set<CGWindowID>, expected: HitCategory) {
+    guard classifyHitCategory(hit: hit, expected: 42, earlierOverlaps: known) == expected else {
+        hitFailure(label, "hit \(hit) was not \(expected.rawValue)")
+    }
+}
+checkCategory("expected", hit: 42, known: [60], expected: .expectedWindow)
+checkCategory("known overlap", hit: 60, known: [60], expected: .earlierOverlap)
+checkCategory("no window", hit: 0, known: [60], expected: .inconclusive)
+checkCategory("unknown window", hit: 77, known: [60], expected: .inconclusive)
+
+// Exactly one AppKit query, at the converted point, and only when the point
+// mapping is proven. Missing screens never reach the native query.
+func checkHit(_ label: String, entryPoint: CGPoint, screens: [CGRect],
+              expectedCalls: Int, hit: Int, known: Set<CGWindowID>,
+              expected: HitCategory) {
+    var calls: [CGPoint] = []
+    let category = appKitHitCategory(
+        quartzPoint: entryPoint, expected: 42, earlierOverlaps: known,
+        primaryFrame: primaryScreen, screens: screens,
+        windowNumberAt: { point, below in
+            calls.append(point)
+            guard below == 0 else { hitFailure(label, "hit test excluded windows \(below)") }
+            return hit
+        })
+    guard category == expected, calls.count == expectedCalls else {
+        hitFailure(label, "category \(category.rawValue), calls \(calls.count)")
+    }
+    if expectedCalls == 1, calls[0] != CGPoint(x: entryPoint.x, y: primaryScreen.maxY - entryPoint.y) {
+        hitFailure(label, "queried \(calls[0]) not the converted point")
+    }
+}
+checkHit("one query at the point", entryPoint: CGPoint(x: 410, y: 320),
+         screens: [primaryScreen, secondScreen], expectedCalls: 1, hit: 42, known: [],
+         expected: .expectedWindow)
+checkHit("no screen, no query", entryPoint: CGPoint(x: 10, y: 5000),
+         screens: [primaryScreen], expectedCalls: 0, hit: 42, known: [], expected: .inconclusive)
+checkHit("ambiguous screen, no query", entryPoint: CGPoint(x: 10, y: 20),
+         screens: [primaryScreen, primaryScreen], expectedCalls: 0, hit: 42, known: [],
+         expected: .inconclusive)
+
+// The known overlap set is read-only and front-to-back: only windows in front of
+// the target that cover the point, never the target's own or windows behind it.
+let diagCapture = CGRect(x: 10, y: 20, width: 800, height: 600)
+let diagPoint = CGPoint(x: 100, y: 100)
+let frontOverlap = window(60, 99, 20, CGRect(x: 80, y: 80, width: 80, height: 80))
+let awayOverlap = window(61, 99, 20, CGRect(x: 700, y: 500, width: 20, height: 20))
+func occluders(_ windows: [[String: Any]]) -> Set<CGWindowID>? {
+    occludingWindowNumbers(pid: 123, windowID: 42, bounds: diagCapture, point: diagPoint,
+                           windows: windows)
+}
+guard occluders([frontOverlap, target]) == [60],
+      occluders([awayOverlap, target]) == [],
+      occluders([target, frontOverlap]) == [],
+      occluders([frontOverlap]) == nil
+else { hitFailure("occluders", "front-to-back overlap set was not exact") }
+
+// The diagnostic prints only the category plus the mouse-down label; it carries
+// no window numbers, names, titles, or captures.
+for category in [HitCategory.expectedWindow, .earlierOverlap, .inconclusive] {
+    let line = hitCategoryLine(category)
+    guard line.contains("category=\(category.rawValue)"),
+          line.contains("mouse-down hit test"),
+          line.contains("not proof of scroll delivery"),
+          !line.contains(where: { $0.isNumber })
+    else { hitFailure("line", "unsafe or incomplete diagnostic line") }
+}
 print("inert input fixtures passed")
