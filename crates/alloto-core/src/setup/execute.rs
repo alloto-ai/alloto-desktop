@@ -29,6 +29,43 @@ fn writes_disabled(command: &str) -> Report {
     )
 }
 
+/// Whether native setup mutation is supported on this host. The executor's
+/// no-follow staging and advisory locks are implemented and tested on macOS and
+/// Linux only; every other platform stays read-only so it cannot create a lock
+/// or attempt an unsupported staging step. Front ends use this same authority
+/// for their visible options and routes.
+fn mutations_supported_on(platform: Platform) -> bool {
+    matches!(platform, Platform::MacOs | Platform::Linux)
+}
+
+pub fn mutations_supported() -> bool {
+    mutations_supported_on(Platform::current())
+}
+
+fn platform_read_only(command: &str) -> Report {
+    Report::failed(
+        command,
+        Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "Setup writes are not supported on this platform; no configuration was read or changed.",
+        ),
+    )
+}
+
+/// In an explicit acceptance build, prove the hosted root before any setup IO.
+/// The core's own unit tests use synthetic temporary contexts and run with
+/// `cfg(test)`, so this real-environment proof is compiled only into the
+/// shipped feature build.
+#[cfg(all(feature = "test-endpoint", not(test)))]
+fn hosted_root_guard() -> Result<(), Issue> {
+    super::hosted::HostedRoot::validate().map(|_| ())
+}
+
+#[cfg(not(all(feature = "test-endpoint", not(test))))]
+fn hosted_root_guard() -> Result<(), Issue> {
+    Ok(())
+}
+
 /// Pure support policy for one target: a native scope and a client that has an
 /// adapter in this batch. It applies the same rules as the executor with the
 /// same structured errors, and it reads no file, environment variable,
@@ -187,6 +224,14 @@ pub fn fetch_models(key: &ApiKey) -> Result<Catalog, Issue> {
 pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return writes_disabled("configure");
+    }
+    // Answer before target resolution, lock creation, or staging on a platform
+    // this build cannot mutate.
+    if !mutations_supported() {
+        return platform_read_only("configure");
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return Report::failed("configure", issue);
     }
     configure_internal(key, catalog, targets)
 }
@@ -845,6 +890,14 @@ fn commit_transaction(
 pub fn undo(selection: Selection) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return writes_disabled("undo");
+    }
+    // Answer before target resolution, lock creation, or staging on a platform
+    // this build cannot mutate.
+    if !mutations_supported() {
+        return platform_read_only("undo");
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return Report::failed("undo", issue);
     }
     undo_internal(selection)
 }
@@ -1566,17 +1619,38 @@ mod tests {
     }
 
     #[test]
+    fn platform_gate_keeps_unsupported_hosts_read_only() {
+        // Behavior, not a constant: macOS and Linux may mutate; Windows is
+        // refused before target resolution, lock creation, or staging.
+        assert!(super::mutations_supported_on(Platform::MacOs));
+        assert!(super::mutations_supported_on(Platform::Linux));
+        assert!(!super::mutations_supported_on(Platform::Windows));
+    }
+
+    #[test]
     fn public_mutation_entry_points_delegate_once_writes_are_available() {
         // This build unlocks setup writes. Every assertion stays on the pure
         // argument-validation path and resolves no target, so it never reads
         // or writes a client configuration or the real home directory.
-        assert!(
-            SETUP_WRITES_AVAILABLE,
-            "the public entry points must reach the executor in this build"
-        );
-
         let key = ApiKey::parse("synthetic-test-input").unwrap();
         let catalog = catalog(&key);
+
+        if !super::mutations_supported() {
+            // On an unsupported host the platform gate answers first, with no
+            // lock, target, or staging work. This branch runs on Windows CI.
+            for report in [
+                configure(&key, &catalog, &[]),
+                undo(Selection::Targets(Vec::new())),
+            ] {
+                assert!(report.results.is_empty());
+                assert_eq!(report.exit_code(), 1);
+                assert_eq!(
+                    report.error.expect("platform gate").code,
+                    ErrorCode::UnsupportedReplace
+                );
+            }
+            return;
+        }
 
         // `configure` reaches the executor instead of the disabled report, and
         // the empty selection is rejected before any target resolution.

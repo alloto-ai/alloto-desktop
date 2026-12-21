@@ -19,9 +19,12 @@
 //! An installed build compiled with the explicit `test-endpoint` feature can
 //! point the same Key Test at the existing `Endpoint::test_loopback` through
 //! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port on
-//! a GitHub-hosted macOS ARM64 runner and reads no other environment or
-//! command-line value. Any other input fails closed to Disabled instead of
-//! Production. Neither test launch attaches preferences or a credential store.
+//! a GitHub-hosted macOS ARM64 runner, and before it reads install inventory it
+//! also requires the shared Core proof of the disposable
+//! `RUNNER_TEMP/alloto-installed-smoke-*` root. No ambient home or client
+//! directory override is accepted. Any other input fails closed to Disabled
+//! instead of Production. Neither test launch attaches preferences or a
+//! credential store.
 //!
 //! The production launch opens the setup handoff: a validated
 //! `configure_validated` or `undo` call routes the key-bound catalog and the
@@ -371,6 +374,12 @@ pub struct OrdinaryCore {
     /// the closed test-endpoint launch, and the test-only recording helper keep
     /// it shut so they can never write a user configuration.
     setup_writes_enabled: bool,
+    /// The validated hosted root for an explicit acceptance build. A shipped
+    /// test-endpoint launch always holds `Some`; the UI re-proves it before
+    /// every mutation. Test fixtures may hold `None` because they only route to
+    /// a recording backend.
+    #[cfg(feature = "test-endpoint")]
+    hosted_root: Option<alloto_core::setup::hosted::HostedRoot>,
 }
 
 impl OrdinaryCore {
@@ -380,6 +389,8 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::production()),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: true,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
         }
     }
 
@@ -393,6 +404,8 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::disabled()),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: false,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
         }
     }
 
@@ -408,14 +421,15 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::loopback(endpoint)),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: false,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
         })
     }
 
-    /// The valid hosted test-endpoint launch. It uses the same literal loopback
-    /// model route and opens the setup routes for the guarded acceptance
-    /// window; the caller supplies a detection read from the runner-provided
-    /// synthetic home, and the public setup core confines writes to that home.
-    #[cfg(any(test, feature = "test-endpoint"))]
+    /// The test-only hosted fixture. It opens the setup routes so a routing
+    /// test can reach a recording backend, but holds no validated real-root
+    /// proof, so a shipped launch must use the validated constructor below.
+    #[cfg(test)]
     fn with_hosted_test_endpoint(detection: Detection, port: u16) -> Result<Self, Issue> {
         let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
         Ok(Self {
@@ -423,6 +437,27 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::loopback(endpoint)),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: true,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
+        })
+    }
+
+    /// The valid hosted test-endpoint launch. It can only be built with a root
+    /// already validated by the shared Core guard; the UI re-proves that exact
+    /// root before every mutation.
+    #[cfg(feature = "test-endpoint")]
+    fn with_validated_hosted_endpoint(
+        detection: Detection,
+        port: u16,
+        root: alloto_core::setup::hosted::HostedRoot,
+    ) -> Result<Self, Issue> {
+        let endpoint = model_api::Endpoint::test_loopback(port).map_err(map_models_issue)?;
+        Ok(Self {
+            detection: Some(detection),
+            validator: Arc::new(ModelValidator::loopback(endpoint)),
+            routes: Arc::new(PublicSetupRoutes),
+            setup_writes_enabled: true,
+            hosted_root: Some(root),
         })
     }
 
@@ -436,15 +471,47 @@ impl OrdinaryCore {
             validator: Arc::new(ModelValidator::disabled()),
             routes: Arc::new(PublicSetupRoutes),
             setup_writes_enabled: false,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
         }
     }
 
     /// The report every direct setup request returns while the write gate is
     /// closed. It is the known "automatic replacement is unavailable" state,
     /// built without reading the install inventory, parsing the key, validating
-    /// a native target, or calling a route.
+    /// a native target, or calling a route. A platform this build cannot mutate,
+    /// or a test build without a validated hosted root, uses the same answer so
+    /// the visible option and the route agree.
     fn disabled_setup_report(&self) -> Option<Report> {
-        (!self.setup_writes_enabled).then(setup_unavailable_report)
+        (!self.setup_active()).then(setup_unavailable_report)
+    }
+
+    /// Whether the visible option and the route may mutate: the compile-time
+    /// gate, the Core platform authority, and, in a test build, a validated
+    /// hosted root. Test fixtures may omit the root because they only route to
+    /// a recording backend.
+    #[cfg(feature = "test-endpoint")]
+    fn setup_active(&self) -> bool {
+        self.setup_writes_enabled
+            && setup_api::mutations_supported()
+            && (self.hosted_root.is_some() || cfg!(test))
+    }
+
+    #[cfg(not(feature = "test-endpoint"))]
+    fn setup_active(&self) -> bool {
+        self.setup_writes_enabled && setup_api::mutations_supported()
+    }
+
+    /// Re-prove the validated hosted root before a UI mutation. A shipped
+    /// test-endpoint launch always has one; a test fixture routes to a recording
+    /// backend and may omit it.
+    #[cfg(feature = "test-endpoint")]
+    fn recheck_hosted_root(&self) -> Result<(), Issue> {
+        match &self.hosted_root {
+            Some(root) => root.verify().map_err(map_setup_issue),
+            None if cfg!(test) => Ok(()),
+            None => Err(Issue::new(ErrorCode::UnsupportedReplace)),
+        }
     }
 }
 
@@ -603,6 +670,14 @@ impl CoreApi for OrdinaryCore {
         if let Some(report) = self.disabled_setup_report() {
             return Some(report);
         }
+        // The shared hosted guard is re-proved before any inventory or route.
+        #[cfg(feature = "test-endpoint")]
+        if let Err(issue) = self.recheck_hosted_root() {
+            return Some(Report {
+                issue: Some(issue),
+                ..Report::default()
+            });
+        }
         let base = self.status();
         let targets = match setup_targets(targets) {
             Ok(targets) => targets,
@@ -647,6 +722,14 @@ impl CoreApi for OrdinaryCore {
         if let Some(report) = self.disabled_setup_report() {
             return report;
         }
+        // The shared hosted guard is re-proved before any inventory or route.
+        #[cfg(feature = "test-endpoint")]
+        if let Err(issue) = self.recheck_hosted_root() {
+            return Report {
+                issue: Some(issue),
+                ..Report::default()
+            };
+        }
         let base = self.status();
         // A single explicit target is the results-screen undo button. The
         // session keeps the previous result row and reads only the report-level
@@ -670,7 +753,7 @@ impl CoreApi for OrdinaryCore {
     }
 
     fn capabilities(&self) -> Capabilities {
-        if self.setup_writes_enabled {
+        if self.setup_active() {
             Capabilities {
                 demo_token: false,
                 configure: true,
@@ -714,7 +797,7 @@ fn parse_test_endpoint_port(value: Option<&std::ffi::OsStr>) -> Option<u16> {
 /// loopback endpoint and opens the guarded setup routes; anything else is
 /// Disabled with no setup capability. Production is unreachable here by
 /// construction.
-#[cfg(any(test, feature = "test-endpoint"))]
+#[cfg(test)]
 fn test_endpoint_core(port: Option<u16>) -> OrdinaryCore {
     match port {
         Some(port) => OrdinaryCore::with_hosted_test_endpoint(empty_detection(), port)
@@ -779,23 +862,44 @@ fn test_endpoint_launch(value: Option<&std::ffi::OsStr>, hosted: bool) -> TestEn
 
 /// The compiled acceptance start can exercise Test without persistent stores.
 ///
-/// A valid hosted launch reads the runner-provided synthetic home for its
-/// deterministic install rows; the public setup core then confines its state
-/// and writes to that same home. The closed launch reads no home at all.
+/// The shared Core guard validates the disposable installed-smoke root before
+/// any install inventory is read. A valid hosted launch then reads the runner's
+/// synthetic home for its deterministic rows; the public setup core confines
+/// its state and writes to that same home. The closed launch reads no home at
+/// all.
 #[cfg(feature = "test-endpoint")]
 fn test_endpoint_session() -> UiSession {
     let launch = test_endpoint_launch(
         std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
         hosted_acceptance(),
     );
-    let detection = match launch {
-        TestEndpointLaunch::Hosted(_) => current_detection(),
-        TestEndpointLaunch::Closed => empty_detection(),
+    let language = detect_system_language();
+    let TestEndpointLaunch::Hosted(port) = launch else {
+        return session_for_core(OrdinaryCore::test_endpoint_disabled(), language);
     };
-    test_endpoint_session_for_launch(launch, detection, detect_system_language())
+    // The root proof runs before the inventory read. A failure is the same
+    // closed launch, never Production.
+    let Ok(root) = alloto_core::setup::hosted::HostedRoot::validate() else {
+        return session_for_core(OrdinaryCore::test_endpoint_disabled(), language);
+    };
+    let detection = current_detection();
+    let core = OrdinaryCore::with_validated_hosted_endpoint(detection, port, root)
+        .unwrap_or_else(|_| OrdinaryCore::test_endpoint_disabled());
+    session_for_core(core, language)
 }
 
+/// The explicit test/acceptance session. It never binds a durable store.
 #[cfg(any(test, feature = "test-endpoint"))]
+fn session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
+    // Legacy Keychain item creation can fall back to the default when an
+    // explicit handle stops resolving. Leave both durable stores detached.
+    UiSession::new(Box::new(core), language)
+        .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
+}
+
+/// The test-only hosted fixture session. It exercises the closed/guarded launch
+/// shapes without a real validated root; it is never a shipped entry point.
+#[cfg(test)]
 fn test_endpoint_session_for_launch(
     launch: TestEndpointLaunch,
     detection: Detection,
@@ -808,10 +912,7 @@ fn test_endpoint_session_for_launch(
         }
         TestEndpointLaunch::Closed => OrdinaryCore::test_endpoint_disabled(),
     };
-    // Legacy Keychain item creation can fall back to the default when an
-    // explicit handle stops resolving. Leave both durable stores detached.
-    UiSession::new(Box::new(core), language)
-        .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
+    session_for_core(core, language)
 }
 
 /// The regular window alone binds the platform preferences and credential store.
@@ -1154,6 +1255,8 @@ mod tests {
             // Only the injected recording route opens the setup path. The
             // production constructors keep it closed.
             setup_writes_enabled: true,
+            #[cfg(feature = "test-endpoint")]
+            hosted_root: None,
         }
     }
 
@@ -1201,6 +1304,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_all_routes_the_true_all_selection() {
         // Even with visible rows present, `all_recorded_changes` must reach the
@@ -1229,6 +1333,7 @@ mod tests {
         assert!(report.issue.is_none());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_one_routes_validated_targets() {
         let routes = Arc::new(RecordingRoutes::new(
@@ -1243,6 +1348,7 @@ mod tests {
         assert!(report.outcomes.is_empty());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_rejects_an_unsupported_target_without_routing() {
         let routes = Arc::new(RecordingRoutes::new(
@@ -1418,16 +1524,21 @@ mod tests {
 
     #[test]
     fn ordinary_production_core_opens_only_the_setup_capabilities() {
-        // The real launch may now write client configuration and undo it. The
-        // read-only sync stays wired and every fake, automatic, or update
-        // action stays unavailable.
+        // The real launch may write client configuration and undo it only on a
+        // platform the Core executor supports. The read-only sync stays wired
+        // and every fake, automatic, or update action stays unavailable.
         let capabilities = OrdinaryCore::new().capabilities();
-        assert!(capabilities.configure);
-        assert!(capabilities.undo);
+        assert_eq!(capabilities.configure, setup_api::mutations_supported());
+        assert_eq!(capabilities.undo, setup_api::mutations_supported());
         assert!(capabilities.sync_models);
         assert!(!capabilities.demo_token);
         assert!(!capabilities.automatic_sync_models);
         assert!(!capabilities.check_updates);
+        assert_eq!(
+            OrdinaryCore::new().disabled_setup_report().is_none(),
+            setup_api::mutations_supported(),
+            "the visible option and the route share the Core platform authority"
+        );
     }
 
     #[test]
@@ -1478,6 +1589,7 @@ mod tests {
         assert!(routes.calls().is_empty(), "the route must not be reached");
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_scoped_undo_failure_surfaces_its_issue_once() {
         let claude_code = setup::ClientId::parse("claude-code").expect("registered");
@@ -1515,6 +1627,7 @@ mod tests {
         assert!(report.outcomes[0].backup.is_none());
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn ordinary_undo_all_keeps_scoped_failures_in_their_rows() {
         let claude_code = setup::ClientId::parse("claude-code").expect("registered");
@@ -1705,6 +1818,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn valid_hosted_launch_uses_synthetic_rows_and_opens_only_guarded_writes() {
         use crate::ui::credentials::CredentialAvailability;
@@ -1760,6 +1874,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn forged_hosted_markers_with_a_valid_port_cannot_bind_default_stores() {
         use crate::ui::credentials::CredentialAvailability;

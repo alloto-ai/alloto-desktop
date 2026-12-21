@@ -196,26 +196,55 @@ pub fn verify_private_directory(path: &Path) -> Result<(), Issue> {
     PinnedParent::open(path)?.verify_private()
 }
 
+/// Verify, through one pinned descriptor, an existing directory that may be
+/// group/other-readable (an owned `0755` product directory). It must be owned
+/// by the effective user, grant no group or other write, carry no setuid,
+/// setgid or sticky bit, and have no native ACL. The path is opened without
+/// following a symlink in any component and is never chmodded.
+#[cfg(feature = "test-endpoint")]
+pub fn verify_owned_directory(path: &Path) -> Result<(), Issue> {
+    PinnedParent::open(path)?.verify_owned()
+}
+
 pub fn verify_private_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
     PinnedParent::open_checked(chain)?.verify_private()
 }
 
 impl PinnedParent {
     fn verify_private(&self) -> Result<(), Issue> {
+        self.verify_directory(true)
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    fn verify_owned(&self) -> Result<(), Issue> {
+        self.verify_directory(false)
+    }
+
+    fn verify_directory(&self, owner_only: bool) -> Result<(), Issue> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let stat =
                 rustix::fs::fstat(&self.dir).map_err(|error| io_issue(self.path(), error))?;
             let euid = unsafe { libc::geteuid() } as u32;
+            let mode = stat.st_mode & 0o7777;
+            let mode_ok = if owner_only {
+                mode == 0o700
+            } else {
+                mode & 0o022 == 0 && mode & 0o7000 == 0
+            };
             if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
                 || stat.st_uid != euid
-                || stat.st_mode & 0o7777 != 0o700
+                || !mode_ok
                 || !native_acl_is_clear(self.dir.as_raw_fd())
                 || !default_acl_is_clear(self.dir.as_raw_fd())
             {
                 return Err(Issue::new(
                     ErrorCode::UnsafePath,
-                    "The private rollback directory is not owner-only with no ACL.",
+                    if owner_only {
+                        "The private rollback directory is not owner-only with no ACL."
+                    } else {
+                        "The directory is not owned safely with no ACL."
+                    },
                 )
                 .at_path(self.path().display().to_string()));
             }
@@ -223,6 +252,7 @@ impl PinnedParent {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
+            let _ = owner_only;
             Err(Issue::code(ErrorCode::UnsupportedReplace))
         }
     }

@@ -1,0 +1,433 @@
+//! Hosted `test-endpoint` root validation.
+//!
+//! A build compiled with the explicit `test-endpoint` feature is only ever an
+//! acceptance build. Before it reads install inventory, reads a key from
+//! standard input, or performs a setup write it must prove that the process is
+//! confined to the disposable installed-smoke root created by the #91 fixture:
+//!
+//! ```text
+//! $R    = $RUNNER_TEMP/alloto-installed-smoke-XXXXXX
+//! HOME  = CFFIXED_USER_HOME = $R/home
+//! TMPDIR = $R/tmp[/]
+//! XDG_{CONFIG,CACHE,DATA,STATE}_HOME = $R/app-state/{config,cache,data,state}
+//! ```
+//!
+//! `RUNNER_TEMP` is absolute and canonical (no symlink component). `$R` is an
+//! owned `0700` direct child. `HOME` and `TMPDIR` are owner-only. The app-state
+//! directories are owned, grant no group or other write, and carry no ACL. No
+//! `CLAUDE_CONFIG_DIR` or `CODEX_HOME` override may be supplied. The effective
+//! Core state directory must be
+//! `$HOME/Library/Application Support/Alloto/desktop`, so a test build cannot
+//! fall back to the real home or recover state outside this root.
+//!
+//! The path contract is pure and tested with an injected environment. The
+//! filesystem proof reuses [`super::fsops`]' pinned-descriptor ownership, mode
+//! and native-ACL checks; it never creates, chmods or reads a client file.
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
+
+use super::paths::{self, Platform};
+use super::types::{ErrorCode, Issue};
+
+/// The exact template the #91 installed-smoke fixture creates under
+/// `RUNNER_TEMP`.
+pub const SMOKE_PREFIX: &str = "alloto-installed-smoke-";
+const SMOKE_SUFFIX_LEN: usize = 6;
+
+const HOME: &str = "HOME";
+const CFFIXED_USER_HOME: &str = "CFFIXED_USER_HOME";
+const RUNNER_TEMP: &str = "RUNNER_TEMP";
+const TMPDIR: &str = "TMPDIR";
+
+/// Client directory overrides would move a target's allowed roots outside the
+/// validated home, so any supplied value is refused, including an empty one.
+const CLIENT_OVERRIDES: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+
+const XDG: [(&str, &str); 4] = [
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_STATE_HOME", "state"),
+];
+
+/// A validated hosted acceptance root. Created only by [`HostedRoot::validate`]
+/// or [`HostedRoot::verify`]; every field is an exact, checked path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostedRoot {
+    runner_temp: PathBuf,
+    root: PathBuf,
+    home: PathBuf,
+    temp: PathBuf,
+    app_state: PathBuf,
+    core_state: PathBuf,
+}
+
+impl HostedRoot {
+    /// Validate the real process environment and filesystem once, before any
+    /// inventory read, standard input read, or setup IO.
+    pub fn validate() -> Result<Self, Issue> {
+        let root = Self::from_env(Platform::current(), &mut |name| std::env::var_os(name))?;
+        root.prove()?;
+        Ok(root)
+    }
+
+    /// Re-prove the exact same root before a mutation. A changed environment,
+    /// path, owner, mode, link, ACL, or Core state fails closed.
+    pub fn verify(&self) -> Result<(), Issue> {
+        let now = Self::from_env(Platform::current(), &mut |name| std::env::var_os(name))?;
+        if &now != self {
+            return Err(refused(
+                "The hosted setup root changed after it was validated.",
+            ));
+        }
+        now.prove()
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    pub fn temp(&self) -> &Path {
+        &self.temp
+    }
+
+    pub fn app_state(&self) -> &Path {
+        &self.app_state
+    }
+
+    /// The directory the setup core uses for its records and rollback state.
+    pub fn core_state(&self) -> &Path {
+        &self.core_state
+    }
+
+    fn from_env(
+        platform: Platform,
+        env: &mut impl FnMut(&str) -> Option<OsString>,
+    ) -> Result<Self, Issue> {
+        if CLIENT_OVERRIDES.iter().any(|name| env(name).is_some()) {
+            return Err(refused(
+                "A client directory override is not allowed in a hosted test build.",
+            ));
+        }
+
+        let runner_temp = absolute_env(env, RUNNER_TEMP)?;
+        let home = absolute_env(env, HOME)?;
+        let fixed_home = absolute_env(env, CFFIXED_USER_HOME)?;
+        if home != fixed_home {
+            return Err(refused(
+                "HOME and CFFIXED_USER_HOME must name the same hosted root home.",
+            ));
+        }
+        let temp = absolute_env(env, TMPDIR)?;
+
+        // HOME must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/home. Deriving
+        // $R from HOME keeps the check on the path the Core will actually use.
+        let relative = home
+            .strip_prefix(&runner_temp)
+            .map_err(|_| refused("HOME must be inside the runner temporary directory."))?;
+        let mut parts = relative.components();
+        let (Some(Component::Normal(child)), Some(Component::Normal(name))) =
+            (parts.next(), parts.next())
+        else {
+            return Err(refused(
+                "HOME must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/home.",
+            ));
+        };
+        if name != OsStr::new("home") || parts.next().is_some() || !smoke_child(child) {
+            return Err(refused(
+                "HOME must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/home.",
+            ));
+        }
+        let root = runner_temp.join(child);
+
+        if temp != root.join("tmp") {
+            return Err(refused(
+                "TMPDIR must be $RUNNER_TEMP/alloto-installed-smoke-XXXXXX/tmp.",
+            ));
+        }
+
+        let app_state = root.join("app-state");
+        for (variable, child) in XDG {
+            let value = absolute_env(env, variable)?;
+            if value != app_state.join(child) {
+                return Err(refused(
+                    "An XDG directory is not the hosted app-state path.",
+                ));
+            }
+        }
+
+        let expected_core = home
+            .join("Library")
+            .join("Application Support")
+            .join("Alloto")
+            .join("desktop");
+        let core_state = paths::state_root(&home, platform);
+        if core_state != expected_core {
+            return Err(refused(
+                "The effective Core state is not under the hosted home.",
+            ));
+        }
+
+        Ok(Self {
+            runner_temp,
+            root,
+            home,
+            temp,
+            app_state,
+            core_state,
+        })
+    }
+
+    fn prove(&self) -> Result<(), Issue> {
+        // A symlinked ancestor would let RUNNER_TEMP resolve elsewhere after the
+        // lexical contract passed, so require the canonical path itself.
+        let canonical = std::fs::canonicalize(&self.runner_temp)
+            .map_err(|error| Issue::io(&self.runner_temp, &error))?;
+        if canonical != self.runner_temp {
+            return Err(refused(
+                "RUNNER_TEMP must be a canonical path with no symlink.",
+            ));
+        }
+
+        super::fsops::verify_private_directory(&self.root)?;
+        super::fsops::verify_private_directory(&self.home)?;
+        super::fsops::verify_private_directory(&self.temp)?;
+        super::fsops::verify_owned_directory(&self.app_state)?;
+        for (_, child) in XDG {
+            super::fsops::verify_owned_directory(&self.app_state.join(child))?;
+        }
+
+        // The Core state may not exist before the first write, but every
+        // existing ancestor must stay under the validated home with no link and
+        // no `..`, so recovery can never reach the real home.
+        paths::ensure_safe_path(std::slice::from_ref(&self.home), &self.core_state)?;
+        Ok(())
+    }
+}
+
+/// Read one required environment path. It must be absolute and contain no
+/// parent traversal. The value itself is never echoed into an issue.
+fn absolute_env(
+    env: &mut impl FnMut(&str) -> Option<OsString>,
+    name: &'static str,
+) -> Result<PathBuf, Issue> {
+    let raw =
+        env(name).ok_or_else(|| refused("A required hosted environment value is missing."))?;
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err(refused("A hosted environment path must be absolute."));
+    }
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir => {
+                return Err(refused(
+                    "A hosted environment path must not contain '.' or '..'.",
+                ));
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// The direct child name must be exactly the fixture prefix plus six
+/// alphanumeric characters, as `mktemp -d` produces.
+fn smoke_child(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    let Some(suffix) = text.strip_prefix(SMOKE_PREFIX) else {
+        return false;
+    };
+    suffix.len() == SMOKE_SUFFIX_LEN && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn refused(message: &'static str) -> Issue {
+    Issue::new(ErrorCode::UnsafePath, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    const ROOT: &str = "/runner/alloto-installed-smoke-Ab12cd";
+
+    fn valid() -> BTreeMap<String, OsString> {
+        let runner_temp = Path::new(ROOT).parent().expect("runner temp").to_owned();
+        BTreeMap::from([
+            ("RUNNER_TEMP".to_owned(), runner_temp.into_os_string()),
+            ("HOME".to_owned(), OsString::from(format!("{ROOT}/home"))),
+            (
+                "CFFIXED_USER_HOME".to_owned(),
+                OsString::from(format!("{ROOT}/home")),
+            ),
+            ("TMPDIR".to_owned(), OsString::from(format!("{ROOT}/tmp/"))),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                OsString::from(format!("{ROOT}/app-state/config")),
+            ),
+            (
+                "XDG_CACHE_HOME".to_owned(),
+                OsString::from(format!("{ROOT}/app-state/cache")),
+            ),
+            (
+                "XDG_DATA_HOME".to_owned(),
+                OsString::from(format!("{ROOT}/app-state/data")),
+            ),
+            (
+                "XDG_STATE_HOME".to_owned(),
+                OsString::from(format!("{ROOT}/app-state/state")),
+            ),
+        ])
+    }
+
+    fn layout(map: &BTreeMap<String, OsString>) -> Result<HostedRoot, Issue> {
+        HostedRoot::from_env(Platform::MacOs, &mut |name| map.get(name).cloned())
+    }
+
+    fn with(
+        map: &BTreeMap<String, OsString>,
+        name: &str,
+        value: &str,
+    ) -> BTreeMap<String, OsString> {
+        let mut copy = map.clone();
+        copy.insert(name.to_owned(), OsString::from(value));
+        copy
+    }
+
+    fn without(map: &BTreeMap<String, OsString>, name: &str) -> BTreeMap<String, OsString> {
+        let mut copy = map.clone();
+        copy.remove(name);
+        copy
+    }
+
+    #[test]
+    fn accepts_the_exact_installed_smoke_layout() {
+        let root = layout(&valid()).expect("the fixture layout is valid");
+        assert_eq!(root.root(), Path::new(ROOT));
+        assert_eq!(
+            root.home(),
+            Path::new("/runner/alloto-installed-smoke-Ab12cd/home")
+        );
+        assert_eq!(
+            root.temp(),
+            Path::new("/runner/alloto-installed-smoke-Ab12cd/tmp")
+        );
+        assert_eq!(
+            root.app_state(),
+            Path::new("/runner/alloto-installed-smoke-Ab12cd/app-state")
+        );
+        assert_eq!(
+            root.core_state(),
+            Path::new(
+                "/runner/alloto-installed-smoke-Ab12cd/home/Library/Application Support/Alloto/desktop"
+            )
+        );
+    }
+
+    #[test]
+    fn accepts_an_optional_trailing_slash_on_tmpdir() {
+        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/tmp"));
+        assert!(layout(&map).is_ok());
+        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/tmp/"));
+        assert!(layout(&map).is_ok());
+    }
+
+    #[test]
+    fn refuses_any_client_directory_override() {
+        for name in CLIENT_OVERRIDES {
+            assert_eq!(
+                layout(&with(&valid(), name, "/tmp/elsewhere"))
+                    .expect_err("absolute override is refused")
+                    .code,
+                ErrorCode::UnsafePath
+            );
+            assert_eq!(
+                layout(&with(&valid(), name, ""))
+                    .expect_err("an empty override is still supplied")
+                    .code,
+                ErrorCode::UnsafePath
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_missing_relative_or_traversing_paths() {
+        for name in [
+            "RUNNER_TEMP",
+            "HOME",
+            "CFFIXED_USER_HOME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+        ] {
+            assert!(
+                layout(&without(&valid(), name)).is_err(),
+                "{name} must be required"
+            );
+        }
+        for (name, value) in [
+            ("RUNNER_TEMP", "runner"),
+            ("RUNNER_TEMP", "/runner/../etc"),
+            ("HOME", &format!("{ROOT}/home/../home")),
+        ] {
+            let map = with(&valid(), name, value);
+            assert!(layout(&map).is_err(), "{name}={value:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn refuses_a_home_outside_the_smoke_child() {
+        for home in [
+            format!("{ROOT}/elsewhere"),
+            "/runner/web/alloto-installed-smoke-Ab12cd/home".to_owned(),
+            "/runner/alloto-installed-smoke-Ab12cd".to_owned(),
+            "/runner/alloto-installed-smoke-short/home".to_owned(),
+            "/runner/alloto-installed-smoke-Ab12c!/home".to_owned(),
+            "/runner/other-Ab12cd/home".to_owned(),
+        ] {
+            let map = with(&valid(), "HOME", &home);
+            let map = with(&map, "CFFIXED_USER_HOME", &home);
+            assert!(layout(&map).is_err(), "HOME={home:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn refuses_mismatched_or_redirected_roots() {
+        let map = with(&valid(), "CFFIXED_USER_HOME", "/runner/other/home");
+        assert!(layout(&map).is_err(), "the two home names must match");
+
+        let map = with(&valid(), "TMPDIR", &format!("{ROOT}/not-tmp"));
+        assert!(layout(&map).is_err(), "TMPDIR must be $R/tmp");
+
+        for (name, value) in [
+            ("XDG_CONFIG_HOME", format!("{ROOT}/app-state/other")),
+            ("XDG_CACHE_HOME", format!("{ROOT}/elsewhere/cache")),
+            ("XDG_DATA_HOME", "/tmp/data".to_owned()),
+            ("XDG_STATE_HOME", format!("{ROOT}/app-state/state/..")),
+        ] {
+            let map = with(&valid(), name, &value);
+            assert!(layout(&map).is_err(), "{name} must stay in app-state");
+        }
+    }
+
+    #[test]
+    fn proves_the_effective_core_state_is_the_macos_hosted_path() {
+        // The effective platform is what the Core will actually use. Only macOS
+        // produces the Library path, so a Linux or Windows test build fails
+        // closed instead of resolving state under a different layout.
+        for platform in [Platform::Linux, Platform::Windows] {
+            let error = HostedRoot::from_env(platform, &mut |name| valid().get(name).cloned())
+                .expect_err("a non-macOS Core state is refused");
+            assert_eq!(error.code, ErrorCode::UnsafePath);
+        }
+    }
+}

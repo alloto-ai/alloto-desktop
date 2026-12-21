@@ -4,8 +4,10 @@
 //! `status` prints a read-only JSON install report and exits without opening a
 //! window or reading a key. `configure` and `undo` apply a setup request
 //! through the reviewed, compile-time-gated core; `configure` reads the key
-//! only from standard input after target preflight. A `test-endpoint` build
-//! instead requires the shared hosted loopback guard before any IO.
+//! only from a non-interactive standard-input pipe or file after target
+//! preflight, and rejects a terminal before any read. A `test-endpoint` build
+//! instead requires the shared hosted loopback and disposable-root guard before
+//! any inventory, standard input, or setup IO.
 //! `--probe-ready-file` and
 //! `--probe-hold-seconds` let a hosted CI job capture the desktop while the
 //! app runs. The marker file only gates when to capture. The probe window
@@ -179,7 +181,7 @@ fn print_help() {
          \n\
          status                   Print one read-only JSON install report and exit; no window.\n\
          configure, undo          Configure or undo a supported native client; no window.\n\
-         configure --key-stdin    Read the key only from standard input after target preflight.\n\
+         configure --key-stdin    Read the key from a non-interactive pipe or file only; a terminal is rejected before any read.\n\
          --probe-ready-file PATH  Write a marker after the frame callback (gates the screenshot; the captured PNG is still validated).\n\
          --probe-hold-seconds N   Exit after N seconds (default {DEFAULT_PROBE_HOLD_SECONDS}).\n\
          --help                   Show this help.\n\

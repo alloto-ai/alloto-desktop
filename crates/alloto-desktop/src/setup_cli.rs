@@ -12,18 +12,25 @@
 //! Two independent gates open setup writes together: the compile-time
 //! constant below, and the matching gate inside `alloto_core::setup`. The
 //! reviewed activation also lands the isolation and owner-only recovery
-//! evidence. The production route keeps the immutable HTTPS model endpoint.
+//! evidence. The production route keeps the immutable HTTPS model endpoint and
+//! is read-only on a platform the Core executor cannot mutate.
 //!
 //! A build compiled with the explicit `test-endpoint` feature does not reach
 //! production: `configure` and `undo` both require the four GitHub-hosted
-//! macOS ARM64 markers and a bare nonzero `ALLOTO_TEST_ENDPOINT_PORT`, and
-//! `configure` uses only the fixed literal loopback endpoint. A missing or
-//! malformed marker closes the route before standard input is read, before a
-//! target is resolved, and before any file or network access, so a test build
-//! never falls back to production or an arbitrary URL.
+//! macOS ARM64 markers, a bare nonzero `ALLOTO_TEST_ENDPOINT_PORT`, and the
+//! shared Core proof of the disposable `RUNNER_TEMP/alloto-installed-smoke-*`
+//! root. `configure` uses only the fixed literal loopback endpoint. A missing
+//! or malformed marker, an unvalidated root, or an ambient client-directory
+//! override closes the route before standard input is read, before a target is
+//! resolved, and before any file or network access, so a test build never
+//! falls back to production, the real home, or an arbitrary URL.
+//!
+//! `--key-stdin` reads a non-interactive pipe or file only. A terminal is
+//! rejected before the first byte is read or any request is made, so a typed
+//! key is never left visible by terminal echo.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 
 use alloto_core::models::{self, MAX_KEY_BYTES};
 use alloto_core::setup::{self, ApiKey, ErrorCode, Issue, Report, Selection, Target};
@@ -70,10 +77,17 @@ fn report(args: &[OsString]) -> Report {
 }
 
 /// The only route a parsed request takes: the disabled report, or the live
-/// setup core after the build's one compile-time and test-endpoint guard.
+/// setup core after the build's one compile-time, platform, and test-endpoint
+/// guard.
 fn dispatch(command: &Command) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return unavailable(command);
+    }
+    // The Core executor only mutates on macOS and Linux. Answer before select,
+    // standard input, the network, or any lock so the visible option and the
+    // route agree on every platform.
+    if !setup::mutations_supported() {
+        return Report::failed(command_name(command), platform_read_only());
     }
     let backend = match LiveSetup::select() {
         Ok(backend) => backend,
@@ -89,11 +103,38 @@ fn command_name(command: &Command) -> &'static str {
     }
 }
 
+fn platform_read_only() -> Issue {
+    Issue::new(
+        ErrorCode::UnsupportedReplace,
+        "Setup writes are not supported on this platform; no configuration was read or changed.",
+    )
+}
+
 /// The live route to `alloto_core::setup::{configure, undo}`.
 fn perform(command: &Command, backend: &dyn SetupBackend) -> Report {
     match command {
-        Command::Configure(request) => configure_with(request, &mut DirectStdin, backend),
+        Command::Configure(request) => {
+            // A terminal would echo each typed byte. Refuse before the first
+            // read and before any request; only a pipe or file is accepted.
+            if let Err(issue) = require_noninteractive(io::stdin().is_terminal()) {
+                return Report::failed("configure", issue);
+            }
+            configure_with(request, &mut DirectStdin, backend)
+        }
         Command::Undo(request) => undo_with(request, backend),
+    }
+}
+
+/// Reject an interactive standard input before any byte is read or any request
+/// is made. This is pure so it can be tested without a terminal.
+fn require_noninteractive(is_terminal: bool) -> Result<(), Issue> {
+    if is_terminal {
+        Err(Issue::new(
+            ErrorCode::PermissionDenied,
+            "The API key must be piped to standard input; an interactive terminal is not read.",
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -129,13 +170,18 @@ struct LiveSetup {
 
 impl LiveSetup {
     /// Production selects HTTPS directly. The explicit test feature instead
-    /// requires the one shared hosted guard and builds only the fixed literal
-    /// loopback endpoint; a closed guard returns before any I/O.
+    /// requires the one shared hosted guard, proves the disposable root, and
+    /// builds only the fixed literal loopback endpoint; a closed guard returns
+    /// before standard input, the network, or any setup IO.
     fn select() -> Result<Self, Issue> {
         #[cfg(feature = "test-endpoint")]
         {
+            let root = || alloto_core::setup::hosted::HostedRoot::validate().map(|_| ());
             Ok(Self {
-                route: test_route(alloto_desktop::ui::ordinary::hosted_test_endpoint_port())?,
+                route: guarded_route(
+                    alloto_desktop::ui::ordinary::hosted_test_endpoint_port(),
+                    root,
+                )?,
             })
         }
         #[cfg(not(feature = "test-endpoint"))]
@@ -147,8 +193,22 @@ impl LiveSetup {
     }
 }
 
-/// The compiled test build accepts only the shared hosted guard's port. No
-/// production route is a variant here, so a closed guard cannot fall back.
+/// The compiled test build accepts only the shared hosted guard's port and a
+/// validated Core root. The root proof runs only after the markers and port are
+/// present, so a closed guard touches no file. No production route is a variant
+/// here, so a closed guard cannot fall back.
+#[cfg(feature = "test-endpoint")]
+fn guarded_route(
+    port: Option<u16>,
+    root: impl FnOnce() -> Result<(), Issue>,
+) -> Result<ModelRoute, Issue> {
+    let port = port.ok_or_else(|| Issue::new(ErrorCode::PermissionDenied, TEST_WRITES_CLOSED))?;
+    root()?;
+    test_route(Some(port))
+}
+
+/// Build only the fixed literal loopback endpoint for a nonzero port. No
+/// production route is a variant here.
 #[cfg(feature = "test-endpoint")]
 fn test_route(port: Option<u16>) -> Result<ModelRoute, Issue> {
     let port = port.ok_or_else(|| Issue::new(ErrorCode::PermissionDenied, TEST_WRITES_CLOSED))?;
@@ -363,7 +423,7 @@ fn emit(report: Report) -> i32 {
 mod tests {
     use super::{
         SetupBackend, check_selection, configure_with, prepare_configure, read_key_from, report,
-        selection, target, undo_with,
+        require_noninteractive, selection, target, undo_with,
     };
     use crate::cli::{ConfigureRequest, UndoRequest};
     use alloto_core::models::{ApiKey, MAX_KEY_BYTES};
@@ -383,6 +443,17 @@ mod tests {
             super::SETUP_WRITES_AVAILABLE,
             "the reviewed activation opens the CLI gate with the core gate"
         );
+    }
+
+    #[test]
+    fn a_terminal_stdin_is_rejected_before_any_read() {
+        // A terminal would echo a typed key; only a non-interactive pipe or
+        // file is accepted. The refusal happens before `read_key_from`.
+        assert!(require_noninteractive(false).is_ok());
+        let issue = require_noninteractive(true).expect_err("a terminal is refused");
+        assert_eq!(issue.code, ErrorCode::PermissionDenied);
+        assert!(issue.message.contains("piped"));
+        assert!(!issue.message.contains("sk-"));
     }
 
     /// Records the route arguments and never touches a client file, credential,
@@ -824,6 +895,36 @@ mod tests {
     }
 
     // --- Compiled test-endpoint guard and loopback route -------------------
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn test_route_requires_the_shared_root_proof_before_a_port() {
+        // A closed marker/port fails before the root proof runs, so no ambient
+        // file or client override is consulted.
+        let mut proofed = false;
+        let issue = super::guarded_route(None, || {
+            proofed = true;
+            Ok(())
+        })
+        .expect_err("a closed guard has no route");
+        assert_eq!(issue.code, ErrorCode::PermissionDenied);
+        assert!(!proofed, "a closed guard touches no root proof");
+
+        // A valid port still fails closed when the root proof fails.
+        let issue = super::guarded_route(Some(47831), || {
+            Err::<(), setup::Issue>(setup::Issue::new(
+                ErrorCode::UnsafePath,
+                "synthetic root refusal",
+            ))
+        })
+        .expect_err("an invalid root closes the route");
+        assert_eq!(issue.code, ErrorCode::UnsafePath);
+
+        assert!(matches!(
+            super::guarded_route(Some(47831), || Ok(())),
+            Ok(super::ModelRoute::Loopback(_))
+        ));
+    }
 
     #[cfg(feature = "test-endpoint")]
     #[test]
