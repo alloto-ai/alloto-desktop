@@ -24,12 +24,12 @@ Scenarios, in the same guest, account, and APFS volume:
      old bundle to the same install path and prove the old version launches
      again with the same isolated state inventory.
 
-It never touches /Applications, a real client config, a real credential, or a
-real keychain item, and it never requests a production update or gateway. The
-only writes outside the disposable trial root are copies of evidence/logs in
-``TART_CI_ARTIFACTS_DIR``. Product launches use a sandbox profile that denies
-network traffic; a live loopback control observes IPv4/IPv6 denial before and
-after the run (external network paths are not tested).
+The harness does not install into /Applications, supply any credential or use
+a production update source or gateway. With a preferences plan, it exercises
+the disposable guest's approved native record and adjusts the guest Dock for
+GUI geometry. The product sandbox constrains the launched subprocess, not
+independent guest services. The historical profile's network denial is checked
+with an IPv4/IPv6 loopback control (external network paths are not tested).
 
 Usage (inside the guest):
     python3 scripts/upgrade-tests/macos-overlay/guest_trial.py \
@@ -96,7 +96,7 @@ EXPECTED_NATIVE_APP_SUPPORT_ENTRIES = {
     "Alloto",
     *(f"Alloto/{entry}" for entry in EXPECTED_NATIVE_ALLOTO_ENTRIES),
 }
-# The final native Alloto inventory is bounded. A tree larger than this fails
+# The native Alloto inventory is bounded. A tree larger than this fails
 # closed instead of being silently pruned to a prefix; only the four paths above
 # are ever allowed, so any bound above a handful is already generous.
 NATIVE_APP_SUPPORT_LIMIT = 64
@@ -585,60 +585,59 @@ def keychain_churn_observation(before: object, after: object) -> dict | None:
     }
 
 
-def isolated_sandbox_profile(root: Path, real_home: Path) -> str:
-    """The isolated-HOME launch profile: deny network and every write outside scratch."""
+def sandbox_profile(root: Path, real_home: Path, *, native: bool) -> str:
+    """Constrain direct subprocess writes and deny access to known credential stores."""
+    def quote(path: Path | str) -> str:
+        return json.dumps(str(path), ensure_ascii=False)
+
+    keychains = [real_home / "Library/Keychains", Path("/Library/Keychains"),
+                 Path("/private/var/root/Library/Keychains"), Path("/private/var/db/Keychains"),
+                 Path("/private/var/Keychains")]
+    keychains += [DATA_VOLUME / path.relative_to("/") for path in keychains]
+    keychains.append(Path("/System/Library/Keychains"))
+    system_key = Path("/private/var/db/SystemKey")
+
+    writes = ['(allow file-write* (subpath "/private/var/folders"))']
+    if native:
+        preferences = real_home.joinpath(*APPROVED_PREFERENCES_COMPONENTS)
+        # The store uses an atomic sibling temporary, not an unrestricted desktop subtree.
+        # SBPL regex literals preserve backslashes, unlike SBPL path strings.
+        prefix = re.escape(str(preferences.parent)).replace(r"\ ", " ").replace('"', r'\"')
+        writes = [
+            *(f'(allow file-write* (literal {quote(path)}))'
+              for path in (preferences.parent.parent, preferences.parent, preferences,
+                           preferences.with_name(".preferences.lock"))),
+            f'(allow file-write* (regex #"^{prefix}/[.]preferences[.]tmp-[0-9]+-[0-9]+$"))',
+        ]
     return "\n".join([
         "(version 1)",
         "(allow default)",
         "(deny network-outbound)",
         "(deny network-inbound)",
-        # Product writes are confined to this disposable root (plus the
-        # system temp tree); real user preferences, app support, and
-        # client configs cannot be created or changed.
         "(deny file-write*)",
-        f'(allow file-write* (subpath "{root}"))',
-        '(allow file-write* (subpath "/private/var/folders"))',
+        f'(allow file-write* (subpath {quote(root)}))',
         '(allow file-write* (literal "/dev/null"))',
-        f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
-        # Keychain access through securityd does not need a direct file
-        # read, so deny the daemon services too.
-        '(deny mach-lookup (global-name "com.apple.securityd"))',
-        '(deny mach-lookup (global-name "com.apple.trustd"))',
-        '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
-        f'(deny file-read* (subpath "{real_home}/.claude"))',
-        f'(deny file-read* (subpath "{real_home}/.codex"))',
-        f'(deny file-read* (subpath "{real_home}/.config"))',
-        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
-        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
+        *writes,
+        *(f'(deny {action} (subpath {quote(path)}))'
+          for path in keychains for action in ("file-read*", "file-write*")),
+        *(f'(deny {action} (literal {quote(path)}))'
+          for path in (system_key, DATA_VOLUME / system_key.relative_to("/"))
+          for action in ("file-read*", "file-write*")),
+        # Block these lookups as well as the direct file operations above.
+        *(f'(deny mach-lookup (global-name "{name}"))'
+          for name in ("com.apple.securityd", "com.apple.trustd", "com.apple.trustd.agent")),
+        *(f'(deny file-read* (subpath {quote(real_home / path)}))'
+          for path in (".claude", ".codex", ".config", "Library/Application Support/Claude",
+                       "Library/Application Support/Claude-3p")),
     ]) + "\n"
 
 
-def native_sandbox_profile(real_home: Path) -> str:
-    """The native-account launch profile: deny network and protected local data.
+def isolated_sandbox_profile(root: Path, real_home: Path) -> str:
+    return sandbox_profile(root, real_home, native=False)
 
-    Writes stay allowed only because the disposable guest account must be able
-    to create its own approved ``~/Library/Application Support/Alloto`` record.
-    Direct Keychain reads *and* writes are denied on the protected paths, and the
-    daemon services that would broker them are denied as well.
-    """
-    return "\n".join([
-        "(version 1)",
-        "(allow default)",
-        "(deny network-outbound)",
-        "(deny network-inbound)",
-        f'(deny file-read* (subpath "{real_home}/Library/Keychains"))',
-        f'(deny file-write* (subpath "{real_home}/Library/Keychains"))',
-        # Keychain access through securityd does not need a direct file
-        # read, so deny the daemon services too.
-        '(deny mach-lookup (global-name "com.apple.securityd"))',
-        '(deny mach-lookup (global-name "com.apple.trustd"))',
-        '(deny mach-lookup (global-name "com.apple.trustd.agent"))',
-        f'(deny file-read* (subpath "{real_home}/.claude"))',
-        f'(deny file-read* (subpath "{real_home}/.codex"))',
-        f'(deny file-read* (subpath "{real_home}/.config"))',
-        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude"))',
-        f'(deny file-read* (subpath "{real_home}/Library/Application Support/Claude-3p"))',
-    ]) + "\n"
+
+def native_sandbox_profile(root: Path, real_home: Path) -> str:
+    return sandbox_profile(root, real_home, native=True)
 
 
 class Trial:
@@ -665,7 +664,10 @@ class Trial:
             "scenario_failed_first_launch_recovery": {},
             "scenario_persistence_upgrade": {},
             "scenario_persistence_failed_recovery": {},
-            "isolation": {},
+            "isolation": {"product_sandbox_scope":
+                          "Launched subprocess: direct file operations, network rules, and "
+                          "the named Mach lookups. Independent guest services, including "
+                          "cfprefsd, and the harness's GUI helpers are outside this sandbox."},
             "non_claims": [],
         }
         self.lines: list[str] = []
@@ -706,12 +708,10 @@ class Trial:
         self.profile.write_text(isolated_sandbox_profile(self.root, real_home),
                                 encoding="utf-8")
         # Native-persistence launches use the disposable guest account's real
-        # home so the product resolves the approved path through getpwuid. Only
-        # network, protected local data, and the Keychain (direct reads and
-        # writes) are sandboxed; the guest is the disposable Tart clone proven
-        # above, and the product may write only its own approved state.
-        self.native_profile = self.root / "native-network-only.sb"
-        self.native_profile.write_text(native_sandbox_profile(real_home), encoding="utf-8")
+        # home so the product resolves the approved path through getpwuid.
+        self.native_profile = self.root / "native-restricted.sb"
+        self.native_profile.write_text(native_sandbox_profile(self.root, real_home),
+                                       encoding="utf-8")
         self.foreground_helper = regular_file(
             self.source / "scripts" / "release" / "macos-window-foreground.swift",
             "foreground window helper",
@@ -982,9 +982,10 @@ class Trial:
         """Prove the approved native path starts absent; never prefill it."""
         path = self.native_preferences
         with self.native_preferences_parent("initial baseline", allow_missing=True) as (_, ancestors):
-            alloto_root = path.parent.parent
-            if any(entry["path"] == str(alloto_root) for entry in ancestors):
-                fail(f"the disposable guest account already has Alloto state: {alloto_root}")
+            inventory = self.native_inventory()
+            self.record("isolation", "native_preferences_before", inventory)
+            if inventory["exists"]:
+                fail(f"the disposable guest account already has Alloto state: {inventory['root']}")
         record = {
             "path": str(path),
             "path_from_account_home": APPROVED_PREFERENCES_COMPONENTS,
@@ -1088,7 +1089,7 @@ class Trial:
     def native_inventory(self) -> dict:
         """Inventory the full native Alloto tree, enforcing only the allowed paths.
 
-        This is the final real-home check for the native scenario: every entry
+        This is the before/after real-home check for the native scenario: every entry
         below ``~/Library/Application Support/Alloto`` is listed without a
         depth cut or prefix cap, and anything outside the approved persistence
         paths fails the trial instead of being pruned from the evidence.
@@ -1241,16 +1242,25 @@ class Trial:
                  sha256=record["sha256"], dimensions=f"{record['width']}x{record['height']}")
         return record
 
-    def gui_ocr_image(self, label: str, source: Path) -> tuple[list[dict], dict]:
-        input_digest = sha256_file(source)
+    def export_ocr_input(self, source: Path) -> dict:
         exported = self.shots_dir / source.name
         if not exported.exists():
             shutil.copyfile(source, exported)
+        return {"file": f"screenshots/{source.name}", "sha256": sha256_file(source)}
+
+    def gui_ocr_image(self, label: str, source: Path, *,
+                      witness: dict | None = None) -> tuple[list[dict], dict]:
+        if witness is None:
+            witness = {}
+        if "input" not in witness:
+            witness["input"] = self.export_ocr_input(source)
         completed = self.gui_swift(self.ocr_helper, str(source), "zh-Hans", "en-US", timeout=180)
         output = self.shots_dir / f"{label}.ocr.json"
         with output.open("xb") as stream:
             payload = completed.stdout.encode("utf-8")
             stream.write(payload)
+        witness["output"] = {"file": f"screenshots/{output.name}",
+                             "sha256": sha256_file_bytes(payload)}
         if completed.returncode != 0:
             fail(f"{label}: OCR failed: {completed.stderr.strip()[-400:]}")
         try:
@@ -1260,10 +1270,7 @@ class Trial:
         if not isinstance(entries, list):
             fail(f"{label}: OCR returned a non-list")
         self.log(f"OCR {label}: " + " | ".join(entry.get("text", "") for entry in entries)[:1200])
-        return entries, {
-            "input": {"file": f"screenshots/{source.name}", "sha256": input_digest},
-            "output": {"file": f"screenshots/{output.name}", "sha256": sha256_file_bytes(payload)},
-        }
+        return entries, witness
 
     def gui_ocr(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
         source = self.root / "shots" / Path(screenshot["file"]).name
@@ -1277,22 +1284,10 @@ class Trial:
         return self.gui_ocr_image(label, upscaled)
 
     def gui_ocr_crop(self, label: str, screenshot: dict, region: dict[str, int],
-                     scale: int) -> tuple[list[dict], dict]:
+                     scale: int, *, witness: dict | None = None) -> tuple[list[dict], dict]:
         """OCR one high-resolution crop and translate pixels back to the source."""
-        source = self.root / "shots" / Path(screenshot["file"]).name
-        cropped = source.with_name(f"{label}-crop.png")
-        if cropped.exists():
-            fail(f"{label}: crop already exists")
-        completed = self.gui_swift(
-            self.crop_helper, str(source), str(cropped),
-            str(region["x"]), str(region["y"]), str(region["width"]),
-            str(region["height"]), str(scale), timeout=60,
-        )
-        if (completed.returncode != 0 or not cropped.is_file()
-                or cropped.stat().st_size == 0):
-            fail(f"{label}: high-resolution crop failed: "
-                 f"{completed.stderr.strip()[-400:]}")
-        entries, witness = self.gui_ocr_image(label, cropped)
+        if witness is None:
+            witness = {}
         witness["crop"] = {
             "source": screenshot["file"],
             "source_sha256": screenshot["sha256"],
@@ -1300,29 +1295,40 @@ class Trial:
             "scale": scale,
             "exact_only": True,
         }
+        source = self.root / "shots" / Path(screenshot["file"]).name
+        cropped = source.with_name(f"{label}-crop.png")
+        if cropped.exists() or cropped.is_symlink():
+            fail(f"{label}: crop already exists")
+        try:
+            completed = self.gui_swift(
+                self.crop_helper, str(source), str(cropped),
+                str(region["x"]), str(region["y"]), str(region["width"]),
+                str(region["height"]), str(scale), timeout=60,
+            )
+        finally:
+            if cropped.is_file() and not cropped.is_symlink():
+                witness["input"] = self.export_ocr_input(cropped)
+        if completed.returncode != 0 or "input" not in witness or cropped.stat().st_size == 0:
+            fail(f"{label}: high-resolution crop failed: "
+                 f"{completed.stderr.strip()[-400:]}")
+        entries, witness = self.gui_ocr_image(label, cropped, witness=witness)
         return crop_entries_to_source(entries, region, scale), witness
 
-    def gui_ocr_title_crop(self, label: str, screenshot: dict) -> tuple[list[dict], dict]:
-        """Retry one exact title/nav label on a high-resolution crop.
-
-        The crop excludes the leading icon so Vision reads the text alone. OCR
-        entries are translated back to original screenshot pixels so the same
-        synthetic click path still applies.
-        """
-        region = title_crop_region(screenshot["width"], screenshot["height"])
-        return self.gui_ocr_crop(label, screenshot, region, TITLE_CROP_SCALE)
-
     def gui_title_retry(self, page: dict, labels: list[str], label: str) -> tuple[dict | None, dict]:
-        entries, witness = self.gui_ocr_title_crop(label, page["screenshot"])
+        screenshot = page["screenshot"]
+        region = title_crop_region(screenshot["width"], screenshot["height"])
+        witness = {"label": label, "requested": labels}
+        self.title_crops.append(witness)
+        try:
+            entries, _ = self.gui_ocr_crop(label, screenshot, region, TITLE_CROP_SCALE,
+                                          witness=witness)
+        except Exception as exc:
+            witness["error"] = str(exc)
+            raise
         match = find_exact_text(entries, labels)
-        witness["requested"] = labels
         witness["matched_text"] = None if match is None else match.get("text")
         witness["observed"] = [entry.get("text", "") for entry in entries]
         witness["entries"] = entries
-        # The crop's source screenshot, rectangle, scale, and hashes are kept as
-        # one record so the final evidence can reference every title crop, not
-        # only the page that happened to consume its match.
-        self.title_crops.append({"label": label, **witness})
         self.log("retried an exact title label on a high-resolution crop",
                  label=label, matched=witness["matched_text"],
                  observed=witness["observed"][:20])
@@ -2687,7 +2693,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                                                  after.get("login.keychain-db"))
         if observation is not None:
             self.record("isolation", "login_keychain_observation", observation)
-            self.log("recorded guest login keychain metadata churn as background churn "
+            self.log("recorded guest login keychain metadata churn consistent with idle churn "
                      "with attribution undetermined",
                      before=observation["before"], after=observation["after"])
         known_appkit = {}
@@ -2720,8 +2726,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 known_appkit = {
                     "path": "~/Library/Preferences/ai.alloto.desktop.plist",
                     "keys": values,
-                    "source": "the only real-home AppKit preference attributable to the app (its bundle id) "
-                              "in the disposable guest console account; other guest subsystem writes existed. "
+                    "source": "AppKit preference associated with the app's bundle ID in the "
+                              "disposable guest; not proof of a direct subprocess write. "
                               "It carries no product preference field and is not the native record",
                 }
         self.record("isolation", "real_home_known_appkit_preference", known_appkit)
@@ -2729,7 +2735,6 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                     {name: alloto_named(after[name]["entries"])
                      for name in ("Application Support", "Preferences", "Caches")})
         if self.preferences_plan is not None:
-            self.record("isolation", "title_crops", self.title_crops)
             self.record("isolation", "native_preferences_final", self.native_inventory())
         self.evidence["result"] = "passed"
         self.evidence["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -2761,8 +2766,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "account's actual ~/Library/Application Support/Alloto/desktop/preferences resolved "
                 "through getpwuid, on the account's APFS Data volume behind the firmlink (not the "
                 "sealed root snapshot).",
-                "The only real-home AppKit preference attributable to the app in the disposable guest "
-                "console account is ~/Library/Preferences/ai.alloto.desktop.plist "
+                "The observed AppKit preference associated with the app's bundle ID in the disposable "
+                "guest is ~/Library/Preferences/ai.alloto.desktop.plist "
                 "(NSAutoFillHeuristicControllerEnabled=false); it is not a product setting, Key, client "
                 "config, or host file.",
                 "Packages were unsigned and unpublished; Gatekeeper/quarantine behavior was not tested.",
@@ -2778,7 +2783,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 "The disposable guest's login.keychain-db metadata can change while the image is "
                 "idle; if it changes during the trial it is reported as consistent with background "
                 "guest churn with attribution undetermined, never as a product write.",
-                "The only real-home write attributable to the app in the disposable guest console account was "
+                "The observed AppKit preference associated with the app's bundle ID in the disposable guest was "
                 "~/Library/Preferences/ai.alloto.desktop.plist (NSAutoFillHeuristicControllerEnabled=false); "
                 "it is not a product setting, Key, client config, or host file. Other guest subsystem writes "
                 "existed during the run and are not attributed to the app.",
@@ -2799,6 +2804,8 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
                 pass
 
     def write(self) -> None:
+        if self.preferences_plan is not None:
+            self.record("isolation", "title_crops", self.title_crops)
         self.evidence["finished_at"] = self.evidence.get(
             "finished_at", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         self.evidence["log"] = self.lines

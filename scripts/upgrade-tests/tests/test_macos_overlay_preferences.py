@@ -193,16 +193,101 @@ class NativeApplicationSupportTests(unittest.TestCase):
         self.assertFalse(record["exists"])
         self.assertEqual(record["count"], 0)
 
+    def baseline_trial(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        trial = validator_for(load_plan())
+        trial.native_home = home
+        trial.native_preferences = home.joinpath(*guest_trial.APPROVED_PREFERENCES_COMPONENTS)
+        trial.account_volume = {"apfs": True, "st_dev": home.stat().st_dev}
+        trial.evidence = {"isolation": {}}
+        trial.log = lambda *args, **kwargs: None
+        return trial
+
+    def test_baseline_records_an_absent_root(self) -> None:
+        trial = self.baseline_trial()
+        trial.native_preferences_baseline()
+        before = trial.evidence["isolation"]["native_preferences_before"]
+        self.assertEqual(before["root"], str(trial.native_preferences.parent.parent))
+        self.assertFalse(before["exists"])
+        self.assertEqual(before["entries"], [])
+
+    def test_baseline_records_existing_approved_entries_but_refuses_to_start(self) -> None:
+        trial = self.baseline_trial()
+        path = trial.native_preferences
+        path.parent.mkdir(parents=True, mode=0o700)
+        path.parent.parent.chmod(0o700)
+        path.touch()
+        path.with_name(".preferences.lock").touch()
+        with self.assertRaisesRegex(guest_trial.TrialError, "already has Alloto state"):
+            trial.native_preferences_baseline()
+        before = trial.evidence["isolation"]["native_preferences_before"]
+        self.assertEqual([entry["path"] for entry in before["entries"]],
+                         ["desktop", "desktop/.preferences.lock", "desktop/preferences"])
+
 
 class SandboxProfileTests(unittest.TestCase):
     home = Path("/Users/guest")
+    root = Path("/private/var/tmp/alloto-trial")
 
-    def test_native_profile_denies_keychain_reads_and_direct_writes(self) -> None:
-        profile = guest_trial.native_sandbox_profile(self.home)
-        keychains = f"{self.home}/Library/Keychains"
-        self.assertIn(f'(deny file-read* (subpath "{keychains}"))', profile)
-        self.assertIn(f'(deny file-write* (subpath "{keychains}"))', profile)
-        self.assertIn('(deny mach-lookup (global-name "com.apple.securityd"))', profile)
+    def test_both_profiles_deny_account_system_and_admin_keychain_paths(self) -> None:
+        for make_profile in (guest_trial.native_sandbox_profile,
+                             guest_trial.isolated_sandbox_profile):
+            profile = make_profile(self.root, self.home)
+            for keychains in ("/Users/guest/Library/Keychains", "/Library/Keychains",
+                              "/System/Library/Keychains", "/private/var/db/Keychains",
+                              "/private/var/root/Library/Keychains",
+                              "/System/Volumes/Data/Library/Keychains"):
+                with self.subTest(profile=make_profile.__name__, keychains=keychains):
+                    for action in ("read", "write"):
+                        self.assertIn(f'(deny file-{action}* (subpath "{keychains}"))', profile)
+            for action in ("read", "write"):
+                self.assertIn(f'(deny file-{action}* (literal "/private/var/db/SystemKey"))', profile)
+            self.assertIn('(deny mach-lookup (global-name "com.apple.securityd"))', profile)
+
+    @unittest.skipUnless(guest_trial.SANDBOX_EXEC.is_file(), "requires macOS sandbox-exec")
+    def test_native_profile_allows_atomic_preference_write_but_not_other_guest_writes(self) -> None:
+        fixture = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        scratch = fixture / "scratch"
+        scratch.mkdir()
+        home = fixture / "account.test"
+        app_support = home / "Library/Application Support"
+        app_support.mkdir(parents=True)
+        keychain = home / "Library/Keychains/fixture.db"
+        keychain.parent.mkdir()
+        keychain.write_text("fixture only")
+        profile = guest_trial.native_sandbox_profile(scratch, home)
+        completed = subprocess.run([str(guest_trial.SANDBOX_EXEC), "-p", profile,
+                                    sys.executable, "-IB", "-c", """
+import os, sys
+from pathlib import Path
+scratch, home, support, keychain = map(Path, sys.argv[1:])
+for operation in (keychain.read_bytes, lambda: os.close(os.open(keychain, os.O_WRONLY)),
+                  lambda: (home / '.config').mkdir(),
+                  lambda: (support / 'Unrelated').mkdir()):
+    try:
+        operation()
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError('protected path was accessible')
+(scratch / 'temp').touch()
+desktop = support / 'Alloto/desktop'
+desktop.mkdir(parents=True)
+(desktop / '.preferences.lock').touch()
+temporary = desktop / '.preferences.tmp-123-0'
+temporary.write_text('fixture preferences')
+temporary.replace(desktop / 'preferences')
+try:
+    (desktop / 'unexpected').touch()
+except PermissionError:
+    pass
+else:
+    raise AssertionError('unapproved native file was writable')
+""", str(scratch), str(home), str(app_support), str(keychain)],
+                                   capture_output=True, text=True, timeout=15)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual((app_support / "Alloto/desktop/preferences").read_text(),
+                         "fixture preferences")
 
     def test_isolated_profile_denies_every_write_outside_its_root(self) -> None:
         root = Path("/private/var/tmp/alloto-trial")
@@ -451,6 +536,23 @@ class RecoverySeedTests(unittest.TestCase):
 
 
 class TitleRetryTests(unittest.TestCase):
+    def crop_trial(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        trial = validator_for(load_plan())
+        trial.root = root / "work"
+        trial.evidence_dir = root / "evidence"
+        trial.shots_dir = trial.evidence_dir / "screenshots"
+        trial.shots_dir.mkdir(parents=True)
+        (trial.root / "shots").mkdir(parents=True)
+        for directory in (trial.shots_dir, trial.root / "shots"):
+            (directory / "page.png").write_bytes(b"source screenshot fixture")
+        trial.crop_helper = Path("crop.swift")
+        trial.ocr_helper = Path("ocr.swift")
+        trial.log = lambda *args, **kwargs: None
+        screenshot = {"file": "screenshots/page.png", "width": 1200, "height": 800,
+                      "sha256": digest(b"source screenshot fixture")}
+        return trial, {"screenshot": screenshot}
+
     def test_title_crop_excludes_the_leading_icon_column(self) -> None:
         region = guest_trial.title_crop_region(1200, 800)
         self.assertEqual(region["y"], 0)
@@ -467,18 +569,19 @@ class TitleRetryTests(unittest.TestCase):
         self.assertEqual(translated[0]["y"], 800)
 
     def test_title_retry_matches_only_exact_text_and_keeps_its_crop_witness(self) -> None:
-        trial = validator_for(load_plan())
-        trial.log = lambda *args, **kwargs: None
-        page = {"screenshot": {"file": "screenshots/page.png", "sha256": "a" * 64}}
-        crop = {"source": "screenshots/page.png", "source_sha256": "a" * 64,
+        trial, page = self.crop_trial()
+        crop = {"source": "screenshots/page.png", "source_sha256": page["screenshot"]["sha256"],
                 "region": {"x": 36, "y": 0, "width": 324, "height": 800}, "scale": 6,
                 "exact_only": True}
-        trial.gui_ocr_title_crop = lambda *args: (
-            [{"text": "Settinas", "x": 50, "y": 780, "width": 70, "height": 14}],
-            {"input": {"file": "screenshots/crop.png", "sha256": "b" * 64},
-             "output": {"file": "screenshots/crop.ocr.json", "sha256": "c" * 64},
-             "crop": crop},
-        )
+        ocr = '[{"text":"Settinas","x":50,"y":780,"width":70,"height":14}]'
+
+        def swift(helper, source, *args, **kwargs):
+            if helper == trial.crop_helper:
+                Path(args[0]).write_bytes(b"crop fixture")
+                return subprocess.CompletedProcess([], 0, "", "")
+            return subprocess.CompletedProcess([], 0, ocr, "")
+
+        trial.gui_swift = swift
         match, witness = trial.gui_title_retry(page, ["Settings", "设置"], "page-title")
         self.assertIsNone(match)
         self.assertEqual(witness["observed"], ["Settinas"])
@@ -486,8 +589,43 @@ class TitleRetryTests(unittest.TestCase):
         kept = trial.title_crops[0]
         self.assertEqual(kept["label"], "page-title")
         self.assertEqual(kept["crop"], crop)
-        self.assertEqual(kept["input"]["sha256"], "b" * 64)
-        self.assertEqual(kept["output"]["sha256"], "c" * 64)
+        self.assertEqual(kept["input"]["sha256"], digest(b"crop fixture"))
+        self.assertEqual(kept["output"]["sha256"], digest(ocr.encode()))
+
+    def test_failed_trial_exports_crop_provenance_available_at_each_failure_stage(self) -> None:
+        trial, page = self.crop_trial()
+        trial.native_preferences = trial.root / "preferences"
+        trial.manifest = {side: {"version": "0.1.0", "commit": "fixture", "dmg_sha256": "fixture"}
+                          for side in ("old", "new")}
+        trial.evidence = {"result": "failed", "guest": {}, "isolation": {}}
+        trial.lines = []
+
+        def swift(helper, source, *args, **kwargs):
+            if helper == trial.crop_helper:
+                destination = Path(args[0])
+                destination.write_bytes(b"crop fixture")
+                if destination.name.startswith("failed-crop"):
+                    return subprocess.CompletedProcess([], 1, "", "synthetic crop failure")
+                return subprocess.CompletedProcess([], 0, "", "")
+            return subprocess.CompletedProcess([], 1, "partial OCR", "synthetic OCR failure")
+
+        trial.gui_swift = swift
+        for label in ("failed-crop", "failed-ocr"):
+            with self.assertRaises(guest_trial.TrialError):
+                trial.gui_title_retry(page, ["Settings"], label)
+        trial.write()
+        report = json.loads((trial.evidence_dir / "evidence.json").read_text())
+        crop, ocr = report["isolation"]["title_crops"]
+        self.assertIn("synthetic crop failure", crop["error"])
+        self.assertNotIn("output", crop)
+        self.assertIn("synthetic OCR failure", ocr["error"])
+        for witness in (crop, ocr):
+            self.assertEqual(witness["crop"]["source_sha256"], page["screenshot"]["sha256"])
+            self.assertEqual(witness["crop"]["scale"], 6)
+            image = witness["input"]
+            self.assertEqual(digest((trial.evidence_dir / image["file"]).read_bytes()), image["sha256"])
+        self.assertEqual(ocr["output"]["sha256"], digest(b"partial OCR"))
+        self.assertEqual((trial.evidence_dir / ocr["output"]["file"]).read_bytes(), b"partial OCR")
 
 
 class RowRetryTests(unittest.TestCase):
@@ -512,7 +650,7 @@ class RowRetryTests(unittest.TestCase):
         self.assertIsNone(guest_trial.find_exact_text(
             entries, ["在此设备上记住 API Key"]))
 
-    def test_row_anchor_requires_a_whole_label_match_before_and_after_crop(self) -> None:
+    def test_loose_row_candidate_requires_a_whole_label_match_in_the_crop(self) -> None:
         trial = validator_for(load_plan())
         trial.log = lambda *args, **kwargs: None
         labels = ["在此设备上记住 API Key"]

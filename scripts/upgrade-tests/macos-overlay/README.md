@@ -18,17 +18,17 @@ leg seeded byte-for-byte from the old-GUI baseline before any new-version launch
 there. The historical missing-state pair in the original matrix is kept as a
 separate mode.
 
-This is **not** a release, updater, or automatic-rollback harness. It never
-touches `/Applications`, a real client config, a real credential, or a real
-keychain item, and it never contacts a production update source or gateway. Both
-sandbox profiles deny direct Keychain file reads and the `securityd`/`trustd`
-Mach services, so a launch cannot cause real keychain access; the isolated
-profile denies every write outside its scratch root, and the native-account
-profile also denies direct Keychain writes on `~/Library/Keychains` while
-allowing only its own approved persistence path. In
-the persistence mode it uses only the disposable guest account's actual
-`~/Library/Application Support/Alloto/desktop/preferences`, resolved through
-Darwin's account database (not `HOME`), and it never prepopulates that file.
+This is **not** a release, updater, or automatic-rollback harness. It does not
+install into `/Applications`, use real credentials or client configs, or target
+a production update source or gateway. Both sandbox profiles deny direct file
+reads and writes at the protected account, system and admin Keychain paths, and
+deny `com.apple.securityd`, `com.apple.trustd`, and `com.apple.trustd.agent`
+Mach lookups. The rules constrain the launched subprocess, not independent
+services in the disposable guest; they do not prove universal Keychain or
+filesystem isolation. In persistence mode the product uses the guest account's
+actual `~/Library/Application Support/Alloto/desktop/preferences`, resolved
+through Darwin's account database (not `HOME`). The harness never prepopulates
+the initial file.
 
 ## Inputs and version derivation
 
@@ -149,10 +149,9 @@ The proven method is:
   under the documented normalization (leading/trailing whitespace trimmed and
   Unicode casefolded; nothing else), and rejects substring, internal-space, or
   glyph substitutes;
-- one bounded high-resolution row crop: a row must match the plan's whole label
-  both before and after the crop. The loose, whitespace-insensitive matcher only
-  centers the crop on a candidate; it is never evidence, and if the crop does not
-  return the whole label the row is not used;
+- a row is accepted on an exact whole-label full-window match **or** on an exact
+  whole-label match in one bounded high-resolution crop. A loose full-window
+  candidate is used only to locate that crop and is never accepted as evidence;
 - synthetic clicks through `macos-input.swift` (CGEvents posted from the trusted
   helper) at OCR-derived points;
 - normal quit through `NSRunningApplication.terminate` (observed exit status 0)
@@ -244,8 +243,7 @@ manifest carries the preferences plan.
   and the final record must both match that baseline digest.
 - No updater, signature, notarization, Gatekeeper/quarantine, Windows, or
   macOS x64 coverage.
-- The only real-home write attributable to the app in the historical disposable
-  guest console account is AppKit/cfprefsd's
+- The trial observed an AppKit/cfprefsd update associated with the app's bundle ID:
   `~/Library/Preferences/ai.alloto.desktop.plist`
   (`NSAutoFillHeuristicControllerEnabled=false`). It is not a product setting,
   Key, client config, or host file. In the persistence mode the product's
@@ -256,15 +254,20 @@ manifest carries the preferences plan.
   while the image is idle: a 420-second no-product control changed the same size
   and timestamp, so the trial reports any such change as consistent with
   background guest churn with attribution undetermined, never as a product
-  write. Both sandbox profiles deny direct Keychain file reads and the
-  `securityd`/`trustd` Mach services; the isolated profile denies every write
-  outside its scratch root and the native-account profile additionally denies
-  direct Keychain writes on `~/Library/Keychains`. Other guest subsystem writes
-  existed during the run (for example AddressBook and CloudKit WALs,
-  `keychain-2.db-wal`, SharedFileList, and assorted `com.apple.*` preferences);
-  none is attributed to the product. The host and the user's own data are never
-  touched; the guest system writes above are confined to the disposable guest
-  account.
+  write. The subprocess profiles both allow direct writes to trial scratch and
+  `/dev/null`; the historical profile also allows `/private/var/folders`. The
+  native profile adds only `Alloto`, `Alloto/desktop`, the preferences file,
+  its sibling lock, and the store's narrowly named atomic temporary files.
+  Direct Keychain denials cover the account's `Library/Keychains`,
+  `/Library/Keychains`, `/System/Library/Keychains`,
+  `/private/var/root/Library/Keychains`, `/private/var/Keychains`,
+  `/private/var/db/Keychains`, and `/private/var/db/SystemKey`, including the
+  corresponding APFS Data paths for writable-volume locations. These rules do
+  not sandbox `cfprefsd`, other independent platform services, or the harness's
+  own GUI helpers. Observed guest subsystem changes (including AddressBook and
+  CloudKit WALs, `keychain-2.db-wal`, and assorted `com.apple.*` preferences)
+  are not proof of product access, or proof that no service-mediated access
+  occurred. No host user data is supplied to the trial.
 
 ## Evidence
 
@@ -273,14 +276,14 @@ window-only `screenshots/` under `TART_CI_ARTIFACTS_DIR/macos-overlay-trial/`.
 Persistence runs also record the parsed native file and directory chain. Each
 Settings witness (language, About version, and before/after edits) references
 its own window screenshot, upscaled OCR input, and OCR output JSON by path and
-SHA-256. Every title-crop retry is retained through the final evidence in
-`isolation.title_crops` with its source screenshot and hash, crop rectangle,
-scale, crop image hash, and OCR output hash; without that record a crop witness
-would be lost when its page is not the returned witness. Row-crop retries record
-the same crop fields; only a whole-label exact title match is used, and row
-candidates only center the crop before the whole row label is required both
-before and after the crop and the persisted field is checked. The final native
-inventory (`isolation.native_preferences_final`) walks the complete
+SHA-256. Every title-crop retry is retained in `isolation.title_crops` even
+when the trial fails. It includes the source screenshot and hash, crop rectangle
+and scale, and any crop image or OCR output that was produced, with hashes and
+an error on failure. Row-crop witnesses record the same crop fields; the row
+still needs an exact full-window match or an exact crop match, and the persisted
+field is checked separately. The native inventories before the first launch
+(`isolation.native_preferences_before`, including an absent-root witness) and
+after the trial (`isolation.native_preferences_final`) walk the complete
 `~/Library/Application Support/Alloto` tree without depth pruning or prefix
 truncation, enforces that every entry is one of the approved persistence paths
 (no symlinks), and fails closed if the tree exceeds its entry bound or contains
