@@ -75,6 +75,7 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn('--input "$facts"', self.job)
         self.assertIn('--old-dmg "$pair/$old"', self.job)
         self.assertIn('--archive "$pair/$new"', self.job)
+        self.assertIn('--new-dmg "$pair/$new_dmg"', self.job)
         for forbidden in ("--staged-archive", "--staged-dmg", "--phase",
                           "--scratch-parent", "--skip", "--no-verify"):
             self.assertNotIn(forbidden, self.job)
@@ -106,6 +107,9 @@ class SignedArchiveLaneTests(unittest.TestCase):
         self.assertIn("Retained settings lane", tail)
         self.assertIn("success_old_bootstrap", tail)
         self.assertIn("failure_restored_old", tail)
+        self.assertIn("Manual overlay lane", tail)
+        self.assertIn("same_path=true artifact=dmg", tail)
+        self.assertIn("archive staging or Developer ID", tail)
         self.assertIn("no Settings-edit", tail)
         self.assertIn("Key retention claim", tail)
         self.assertIn("missing screenshot or OCR", tail)
@@ -207,6 +211,29 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                     "controlled_failure": {"exit_code": 23,
                                            "window_after_failure": "absent"},
                 }},
+                "manual_overlay": {
+                    "lane": "manual-overlay",
+                    "independent": True,
+                    "archive_staging": False,
+                    "developer_id": False,
+                    "signed_evidence": False,
+                    "same_path": True,
+                    "bootstrap": {"status": "ready", "verified_version": "0.1.0",
+                                  "artifact_kind": "dmg"},
+                    "apply": {"status": "ready", "verified_version": "0.1.1",
+                              "artifact_kind": "dmg",
+                              "executable_sha256": "e" * 64},
+                },
+            },
+            "manual_overlay_retention": {
+                "status": "proven",
+                "seed_sha256": "f" * 64,
+                "seed_equal_across_phases": True,
+                "file_sha_unchanged": True,
+                "windows": {
+                    "manual_overlay_old_bootstrap": window("0.1.0", 301, "seeded"),
+                    "manual_overlay_new_apply": window("0.1.1", 302, "preserved"),
+                },
             },
             "retention": {
                 "status": "proven",
@@ -238,6 +265,9 @@ class SignedArchiveSummaryTests(unittest.TestCase):
         self.assertIn("success_old_bootstrap: status=proven", summary)
         self.assertIn("success_new_apply: status=proven", summary)
         self.assertIn("failure_restored_old: status=proven", summary)
+        self.assertIn("Manual overlay lane", summary)
+        self.assertIn("same_path=true artifact=dmg", summary)
+        self.assertIn("signed=false", summary)
         self.assertIn("ocr=proven", summary)
         self.assertIn("no Settings-edit", summary)
         self.assertIn("Not a live or production update", summary)
@@ -280,6 +310,29 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                 self.assertIn("not proven", summary)
                 self.assertIn("no Settings-edit", summary)
 
+    def test_a_manual_overlay_mislabelled_as_staging_or_unsigned_is_not_proven(self) -> None:
+        mutations = (
+            lambda report: report["lanes"]["manual_overlay"].update(
+                archive_staging=True),
+            lambda report: report["lanes"]["manual_overlay"].update(
+                developer_id=True),
+            lambda report: report["lanes"]["manual_overlay"].update(
+                independent=False),
+            lambda report: report["lanes"]["manual_overlay"].update(
+                same_path=False),
+            lambda report: report["lanes"]["manual_overlay"]["apply"].update(
+                artifact_kind="archive"),
+            lambda report: report.pop("manual_overlay_retention"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                report = self.ready()
+                mutate(report)
+                summary = self.render(report)
+                self.assertIn("Manual overlay lane", summary)
+                self.assertIn("not proven", summary)
+                self.assertIn("no Settings-edit", summary)
+
     def test_a_failed_trial_claims_no_lane_result(self) -> None:
         failed = {"status": "failed", "error": "the hosted archive input is missing",
                   "signed_evidence": False}
@@ -310,7 +363,7 @@ class SignedArchiveSummaryTests(unittest.TestCase):
                 self.assertIn("Not attempted", summary)
                 self.assertNotIn("Not proven", summary)
                 self.assert_lane_rows(summary, apply=False, failure=False)
-                self.assertEqual(summary.count("not attempted"), 3)
+                self.assertEqual(summary.count("not attempted"), 4)
 
     def test_a_skipped_trial_step_marks_lanes_not_attempted(self) -> None:
         summary = self.render(None, trial="skipped")

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Derive the hosted signed-archive trial's input facts from a build_pair manifest.
 
-The trusted workflow builds the old DMG and the new side's actual
-``.app.tar.gz`` with ``build_pair.py --retain-archive``, then hands the exact
-run identity and package facts to ``macos_hosted_archive_trial.py``. This
+The trusted workflow builds the old DMG, the new side's actual ``.app.tar.gz``
+with ``build_pair.py --retain-archive``, and the reviewed new DMG, then hands the
+exact run identity and package facts to ``macos_hosted_archive_trial.py``. This
 script only reads that manifest and writes the archive-only input document it
 consumes. It never builds, installs, mounts, launches, signs, uploads, or
-publishes anything, and it refuses a manifest that lacks the retained archive
-or that disagrees with itself.
+publishes anything, and it refuses a manifest that lacks the retained archive or
+the reviewed new DMG, or that disagrees with itself.
 """
 
 from __future__ import annotations
@@ -133,8 +133,20 @@ def archive_input_facts(manifest: dict, *, run_id: str, run_attempt: str,
 
     new_dmg = _safe_name(_text(new, "dmg", "new"), ".dmg", "new.dmg")
     new_dmg_sha = _digest(new, "dmg_sha256", "new")
-    _size(new, "dmg_bytes", "new")
+    new_dmg_size = _size(new, "dmg_bytes", "new")
     executable = _digest(new, "app_executable_sha256", "new")
+    new_arch = _text(new, "artifact_arch", "new")
+    if new_arch not in ("aarch64", "x64"):
+        fail(f"new.artifact_arch must be aarch64 or x64, got {new_arch!r}")
+    if not new_dmg.endswith(f"-{new_arch}.dmg"):
+        fail(
+            f"new.dmg must carry its {new_arch!r} architecture: {new_dmg!r}"
+        )
+    if new_commit[:12] not in new_dmg:
+        fail(
+            "new.dmg must carry the reviewed new commit prefix "
+            f"{new_commit[:12]}: {new_dmg!r}"
+        )
     if new_dmg == old_name or new_dmg_sha == old_sha:
         fail("the old and new DMGs must be distinct")
     if executable == old_executable:
@@ -169,6 +181,13 @@ def archive_input_facts(manifest: dict, *, run_id: str, run_attempt: str,
         "new": {
             "version": new_version,
             "commit": new_commit,
+            "dmg": {
+                "file_name": new_dmg,
+                "sha256": new_dmg_sha,
+                "size": new_dmg_size,
+                "executable_sha256": executable,
+                "artifact_arch": new_arch,
+            },
             "archive": {
                 "file_name": new_name,
                 "sha256": new_sha,

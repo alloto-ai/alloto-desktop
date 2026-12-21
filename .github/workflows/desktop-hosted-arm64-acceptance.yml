@@ -24,6 +24,12 @@
 # change, or Settings automation. A missing screenshot or OCR result is reported
 # as not proven; an English window is a contradiction and fails.
 #
+# A third, independent lane installs the reviewed new DMG over the bootstrap's
+# bundle at the same path and repeats the same seeded old/new window and exact
+# file-digest witness. It is labelled manual-overlay/independent: it uses no
+# Rust archive staging receipt and claims neither signed-archive evidence nor
+# Developer ID signing.
+#
 # The pair is built with the ordinary (non-test) Cargo feature set. There is no
 # test endpoint, loopback worker, or Key/Test/Save action in this job, and the
 # only signing is the #90 in-process transient test signing described below: no
@@ -44,13 +50,15 @@
 # SHA and verify HEAD and origin/main.
 #
 # The single `signed_archive` job builds the same old DMG plus the pinned
-# packager's actual new `.app.tar.gz`, derives the archive-trial input facts
-# from that manifest and this exact run/attempt, and runs the existing
-# `macos_hosted_archive_trial.py`. Its success (apply) and failure (exact
-# exit-23 fault then old-bundle restore) lanes stay independent. It claims only
-# archive verification, install, launch, restore, and the seeded preferences
-# read-back described above: no Settings edit or Key retention, and no live,
-# production, updater-driven, release, or deployment update.
+# packager's actual new `.app.tar.gz` and the reviewed new DMG, derives the
+# archive-trial input facts from that manifest and this exact run/attempt, and
+# runs the existing `macos_hosted_archive_trial.py`. Its success (apply) and
+# failure (exact exit-23 fault then old-bundle restore) lanes stay independent,
+# and a third independent manual-overlay lane installs the reviewed new DMG over
+# the old bundle at the same path. It claims only archive verification, install,
+# launch, restore, same-path DMG overlay, and the seeded preferences read-back
+# described above: no Settings edit or Key retention, and no live, production,
+# updater-driven, release, deployment, or Developer ID update.
 #
 # workflow_dispatch only; contents: read; standard hosted macOS runners; no
 # secrets, no environment, no write token, no self-hosted or paid runner, no
@@ -237,10 +245,12 @@ jobs:
           result="$RUNNER_TEMP/hosted-archive-result.json"
           old=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["old"]["dmg"]["file_name"])' "$facts")
           new=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["archive"]["file_name"])' "$facts")
+          new_dmg=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["dmg"]["file_name"])' "$facts")
           python3 scripts/release/upgrade/macos_hosted_archive_trial.py \
             --input "$facts" \
             --old-dmg "$pair/$old" \
-            --archive "$pair/$new" | tee "$result"
+            --archive "$pair/$new" \
+            --new-dmg "$pair/$new_dmg" | tee "$result"
 
       - name: Record the separate signed apply and failure outcomes and non-claims
         if: always()
@@ -447,6 +457,65 @@ jobs:
               return rows
 
 
+          def manual_overlay_lines(document):
+              label = ("Manual overlay lane (independent reviewed new DMG, same "
+                       "install path, not archive staging or Developer ID)")
+              if blocked is not None:
+                  return [f"- {label}: not attempted: setup did not complete, so "
+                          "no manual overlay result is claimed."]
+              record = document.get("manual_overlay") if isinstance(document, dict) else None
+              if not isinstance(record, dict) and isinstance(document, dict):
+                  lanes = document.get("lanes")
+                  if isinstance(lanes, dict):
+                      record = lanes.get("manual_overlay")
+              if not isinstance(record, dict):
+                  return [unproven(label, "this run left no independent manual overlay record")]
+              if outcomes["trial"] != "success":
+                  return [unproven(label, "the trial step did not succeed")]
+              if (
+                  record.get("independent") is not True
+                  or record.get("archive_staging") is not False
+                  or record.get("developer_id") is not False
+                  or record.get("signed_evidence") is not False
+              ):
+                  return [unproven(label, "the manual overlay lane is not labelled "
+                                          "independent of archive staging/Developer ID")]
+              apply = record.get("apply")
+              if not isinstance(apply, dict):
+                  return [unproven(label, "this run left no manual overlay apply record")]
+              version = text_of(apply, "verified_version")
+              executable = text_of(apply, "executable_sha256")
+              if (
+                  apply.get("status") != "ready"
+                  or apply.get("artifact_kind") != "dmg"
+                  or version is None
+                  or executable is None
+                  or record.get("same_path") is not True
+              ):
+                  return [unproven(label, f"its record status={apply.get('status')!r} "
+                                          "is not a complete same-path DMG record")]
+              retention = document.get("manual_overlay_retention")
+              if not isinstance(retention, dict):
+                  return [unproven(label, "this run left no manual overlay retention record")]
+              windows = retention.get("windows")
+              expected_windows = (
+                  "manual_overlay_old_bootstrap", "manual_overlay_new_apply",
+              )
+              if not isinstance(windows, dict) or any(
+                      not isinstance(windows.get(key), dict) for key in expected_windows):
+                  return [unproven(label, "the manual overlay retention witnesses are incomplete")]
+              if (
+                  retention.get("seed_equal_across_phases") is not True
+                  or retention.get("file_sha_unchanged") is not True
+              ):
+                  return [unproven(label, "the manual overlay seeded file digest was not "
+                                          "identical across its phases")]
+              return [f"- {label}: version={version} status=ready "
+                      f"executable={executable} same_path=true artifact=dmg "
+                      f"seed={retention.get('seed_sha256')} "
+                      "lifecycle=seeded|preserved signed=false"]
+
+
           document = None
           if blocked is None:
               try:
@@ -481,6 +550,7 @@ jobs:
           lines.extend(apply_lines(document if blocked is None else None))
           lines.extend(failure_lines(document if blocked is None else None))
           lines.extend(retention_lines(document))
+          lines.extend(manual_overlay_lines(document))
 
           if (
               document is not None

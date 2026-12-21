@@ -87,6 +87,8 @@ def manifest_for(
     old_size: int = 4096,
     new_sha: str = "a" * 64,
     new_size: int = 6401259,
+    new_dmg_sha: str = "d" * 64,
+    new_dmg_size: int = 8192,
     executable: str = "c" * 64,
     old_version: str = "0.1.64",
     new_version: str = "0.1.72",
@@ -118,6 +120,13 @@ def manifest_for(
         "new": {
             "version": new_version,
             "commit": new_commit,
+            "dmg": {
+                "file_name": f"Alloto-new-{new_version}-{new_commit[:12]}-aarch64.dmg",
+                "sha256": new_dmg_sha,
+                "size": new_dmg_size,
+                "executable_sha256": executable,
+                "artifact_arch": "aarch64",
+            },
             "archive": {
                 "file_name": archive_name,
                 "sha256": new_sha,
@@ -146,6 +155,13 @@ class InputTests(unittest.TestCase):
             "2b0b5f3db0c5b23506bfcb404a8946080231966ca8423d970c05e1b33e5d938d",
         )
         self.assertEqual(facts["new"]["archive"]["size"], 6401259)
+        self.assertEqual(
+            facts["new"]["dmg"]["executable_sha256"],
+            facts["new"]["archive"]["executable_sha256"],
+        )
+        self.assertEqual(facts["new"]["dmg"]["artifact_arch"], "aarch64")
+        self.assertNotEqual(facts["new"]["dmg"]["sha256"],
+                            facts["new"]["archive"]["sha256"])
         self.assertNotEqual(facts["old"]["commit"], facts["new"]["commit"])
         self.assertNotEqual(
             facts["old"]["version"], facts["new"]["version"]
@@ -318,15 +334,23 @@ class OrchestrationTests(unittest.TestCase):
         self.archive, new_sha, new_size = file_facts(
             self.inputs, "Alloto_0.1.72_aarch64.app.tar.gz", b"new archive bytes\n"
         )
+        self.new_dmg, new_dmg_sha, new_dmg_size = file_facts(
+            self.inputs, "Alloto-new-0.1.72-222222222222-aarch64.dmg",
+            b"reviewed new dmg bytes\n"
+        )
         self.manifest = manifest_for(
             old_sha=old_sha,
             old_size=old_size,
             new_sha=new_sha,
             new_size=new_size,
+            new_dmg_sha=new_dmg_sha,
+            new_dmg_size=new_dmg_size,
         )
         self.input_path = write_manifest(self.inputs, self.manifest)
         self.new_sha = new_sha
         self.new_size = new_size
+        self.new_dmg_sha = new_dmg_sha
+        self.new_dmg_size = new_dmg_size
         self.old_sha = old_sha
         self.old_size = old_size
         self.calls: list[dict] = []
@@ -336,6 +360,32 @@ class OrchestrationTests(unittest.TestCase):
         expected = "0.1.64" if phase in ("bootstrap", "fail") else version
         seed_sha = hashlib.sha256(MODULE.HOSTED.RETENTION_SEED).hexdigest()
         seeded_here = phase == "bootstrap"
+        checkpoint = str(
+            Path(workspace).resolve() / MODULE.HOSTED.RETENTION_CHECKPOINT
+        )
+        ownership = {
+            "account": {"home": "/Users/runner", "uid": 501,
+                        "device": 16777234},
+            "root": {"device": 16777234, "inode": 100,
+                     "mode": "0700", "uid": 501},
+            "desktop": {"device": 16777234, "inode": 101,
+                        "mode": "0700", "uid": 501},
+            "file_identity": {
+                "device": 16777234, "inode": 102, "mode": "0600", "uid": 501,
+                "size": len(MODULE.HOSTED.RETENTION_SEED),
+            },
+            "created": [] if not seeded_here else [
+                {"path": "Alloto", "kind": "dir", "device": 16777234,
+                 "inode": 100, "mode": "0700", "uid": 501},
+                {"path": "desktop", "kind": "dir", "device": 16777234,
+                 "inode": 101, "mode": "0700", "uid": 501},
+                {"path": MODULE.HOSTED.PREFERENCES_FILE, "kind": "file",
+                 "device": 16777234, "inode": 102, "mode": "0600",
+                 "uid": 501, "size": len(MODULE.HOSTED.RETENTION_SEED)},
+            ],
+            "workspace": str(Path(workspace).resolve()),
+            "checkpoint": checkpoint,
+        }
         return {
             "schema": 1,
             "mode": MODULE.RETENTION_MODE,
@@ -348,6 +398,8 @@ class OrchestrationTests(unittest.TestCase):
             "volume": {"filesystem": "apfs", "mount_point": "/System/Volumes/Data",
                        "device": "disk3s5", "apfs_container": "disk3"},
             "root_absent_before": seeded_here,
+            "ownership": ownership,
+            "checkpoint": checkpoint,
             "seed": {
                 "path": "/Users/runner/Library/Application Support/Alloto/desktop/preferences",
                 "sha256": seed_sha,
@@ -393,8 +445,9 @@ class OrchestrationTests(unittest.TestCase):
         }
 
     def native_result(self, phase: str, path: Path, sha: str,
-                      size: int, version: str, workspace: Path) -> dict:
-        kind = "dmg" if phase == "bootstrap" else "archive"
+                      size: int, version: str, workspace: Path,
+                      kind: str | None = None) -> dict:
+        kind = kind or ("dmg" if phase == "bootstrap" else "archive")
         result = {
             "schema": MODULE.HOSTED.SIGNED.SCHEMA,
             "kind": MODULE.HOSTED.KIND,
@@ -416,6 +469,7 @@ class OrchestrationTests(unittest.TestCase):
                 "kind": "github-hosted",
                 "run_id": "9876543210",
                 "run_attempt": "2",
+                "artifact_arch": "aarch64",
                 "workspace": str(workspace),
             },
             "retention": self.retention_result(phase, version, workspace),
@@ -447,7 +501,8 @@ class OrchestrationTests(unittest.TestCase):
             "executable_sha256": executable_sha256,
         })
         return self.native_result(
-            phase, path, sha256, size, version, workspace
+            phase, path, sha256, size, version, workspace,
+            kind=artifact_kind,
         )
 
     def fake_staging(self, lane, facts, staging, environ):
@@ -510,6 +565,7 @@ class OrchestrationTests(unittest.TestCase):
             "--input", str(self.input_path),
             "--old-dmg", str(self.old_dmg),
             "--archive", str(self.archive),
+            "--new-dmg", str(self.new_dmg),
         ]
         if scratch_parent is not None:
             argv.extend(["--scratch-parent", str(scratch_parent)])
@@ -563,7 +619,7 @@ class OrchestrationTests(unittest.TestCase):
             result["rust_synthetic_catalog_rollback"]["is_native_evidence"]
         )
         self.assertEqual(
-            set(result["lanes"]), {"success", "failure"}
+            set(result["lanes"]), {"success", "failure", "manual_overlay"}
         )
         self.assertEqual(result["input"]["run"]["id"], "9876543210")
         self.assertEqual(result["input"]["run"]["attempt"], "2")
@@ -579,14 +635,41 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(
             result["input"]["new"]["archive"]["executable_sha256"], "c" * 64
         )
+        self.assertEqual(
+            result["input"]["new"]["dmg"]["sha256"], self.new_dmg_sha
+        )
+        self.assertEqual(
+            result["input"]["new"]["dmg"]["size"], self.new_dmg_size
+        )
+        self.assertEqual(
+            result["input"]["new"]["dmg"]["executable_sha256"], "c" * 64
+        )
         success = result["lanes"]["success"]
         failure = result["lanes"]["failure"]
+        overlay = result["lanes"]["manual_overlay"]
         self.assertNotEqual(success["workspace"], failure["workspace"])
+        self.assertNotEqual(overlay["workspace"], success["workspace"])
+        self.assertNotEqual(overlay["workspace"], failure["workspace"])
         self.assertEqual(success["apply"]["status"], "ready")
         self.assertEqual(failure["fail"]["status"], "restored")
         self.assertEqual(failure["fail"]["attempted_version"], "0.1.72")
         self.assertEqual(result["native_evidence"]["failure"]["restored_version"], "0.1.64")
-        self.assertEqual(result["retention"]["status"], "proven")
+        self.assertEqual(overlay["bootstrap"]["artifact_kind"], "dmg")
+        self.assertEqual(overlay["apply"]["artifact_kind"], "dmg")
+        self.assertEqual(overlay["apply"]["verified_version"], "0.1.72")
+        self.assertTrue(overlay["same_path"])
+        self.assertTrue(overlay["independent"])
+        self.assertFalse(overlay["archive_staging"])
+        self.assertFalse(overlay["developer_id"])
+        self.assertFalse(overlay["signed_evidence"])
+        self.assertFalse(result["manual_overlay_evidence"]["signed_evidence"])
+        self.assertEqual(
+            set(result["manual_overlay_retention"]["windows"]),
+            {"manual_overlay_old_bootstrap", "manual_overlay_new_apply"},
+        )
+        self.assertEqual(
+            result["retention"]["status"], "proven"
+        )
         self.assertEqual(
             set(result["retention"]["windows"]),
             {"success_old_bootstrap", "success_new_apply",
@@ -605,21 +688,37 @@ class OrchestrationTests(unittest.TestCase):
                 set(lane["retention"]), {"old-bootstrap", "new-apply"} if lane is success
                 else {"old-bootstrap", "restored-old"},
             )
-        native_calls = [call for call in self.calls if call["phase"] != "bootstrap"]
-        for call in native_calls:
+        self.assertEqual(
+            set(overlay["retention"]), {"old-bootstrap", "new-apply"}
+        )
+        archive_calls = [
+            call for call in self.calls
+            if call["phase"] != "bootstrap" and call["artifact_kind"] == "archive"
+        ]
+        for call in archive_calls:
             lane = success if call["phase"] == "apply" else failure
-            self.assertEqual(call["artifact_kind"], "archive")
             self.assertEqual(str(call["path"]), lane["staging"]["archive"])
             self.assertEqual(call["sha256"], self.new_sha)
             self.assertEqual(call["size"], self.new_size)
             self.assertEqual(call["executable_sha256"], "c" * 64)
+        overlay_apply = [
+            call for call in self.calls
+            if call["phase"] == "apply" and call["artifact_kind"] == "dmg"
+        ]
+        self.assertEqual(len(overlay_apply), 1)
+        self.assertEqual(str(overlay_apply[0]["path"]),
+                         str(Path(overlay["workspace"]) /
+                             "Alloto-new-0.1.72-222222222222-aarch64.dmg"))
+        self.assertEqual(overlay_apply[0]["sha256"], self.new_dmg_sha)
+        self.assertEqual(overlay_apply[0]["size"], self.new_dmg_size)
+        self.assertEqual(overlay_apply[0]["executable_sha256"], "c" * 64)
         for call in self.calls:
             self.assertTrue(
                 Path(call["workspace"]).is_dir(),
                 "each native phase runs in its own existing workspace",
             )
         bootstraps = [call for call in self.calls if call["phase"] == "bootstrap"]
-        self.assertEqual(len(bootstraps), 2)
+        self.assertEqual(len(bootstraps), 3)
         for call in bootstraps:
             self.assertEqual(call["sha256"], self.old_sha)
             self.assertEqual(call["size"], self.old_size)
@@ -640,7 +739,7 @@ class OrchestrationTests(unittest.TestCase):
         def wrong_native(**kwargs):
             result = self.native_result(
                 kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
-                kwargs["version"], kwargs["workspace"],
+                kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
             )
             if kwargs["phase"] != "bootstrap":
                 result["staged"]["path"] = str(self.archive)
@@ -655,7 +754,7 @@ class OrchestrationTests(unittest.TestCase):
         def without_retention(**kwargs):
             result = self.native_result(
                 kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
-                kwargs["version"], kwargs["workspace"],
+                kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
             )
             if kwargs["phase"] != "bootstrap":
                 result.pop("retention")
@@ -667,6 +766,36 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertFalse(result["signed_evidence"])
         self.assertIn("retention", result["error"])
+
+    def test_a_rejected_bootstrap_witness_cleans_only_its_owned_seed(self) -> None:
+        def rejected(**kwargs):
+            result = self.native_result(
+                kwargs["phase"], kwargs["path"], kwargs["sha256"], kwargs["size"],
+                kwargs["version"], kwargs["workspace"], kind=kwargs["artifact_kind"],
+            )
+            if kwargs["phase"] == "bootstrap":
+                result["retention"]["status"] = "rejected"
+            return result
+
+        cleaned = {"paths_absent_after": True}
+        with mock.patch.object(
+            MODULE.HOSTED, "cleanup_native_preferences", return_value=cleaned
+        ) as cleanup:
+            code, output, stderr = self.run_main(native=rejected)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(output)["status"], "failed")
+        cleanup.assert_called_once()
+        args, kwargs = cleanup.call_args
+        self.assertEqual(args[0], Path("/Users/runner"))
+        self.assertEqual(
+            kwargs["ownership"]["account"]["home"], "/Users/runner"
+        )
+        self.assertTrue(
+            kwargs["ownership"]["checkpoint"].endswith(
+                MODULE.HOSTED.RETENTION_CHECKPOINT
+            )
+        )
+        self.assertIn("cleaned the rejected bootstrap seed", stderr)
 
     def test_the_native_driver_is_invoked_with_the_retention_flag(self) -> None:
         workspace = self.runner_temp / "lane-success"

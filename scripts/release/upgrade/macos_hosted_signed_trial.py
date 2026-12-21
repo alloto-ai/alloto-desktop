@@ -93,6 +93,9 @@ PREFERENCES_FILE = "preferences"
 PREFERENCES_LOCK = ".preferences.lock"
 RETENTION_MODE = "seeded-native-preferences-no-click"
 RETENTION_SCHEMA = 1
+RETENTION_CHECKPOINT = "retention-seed-checkpoint.json"
+CHECKPOINT_SCHEMA = 1
+CHECKPOINT_KIND = "alloto-macos-hosted-retention-seed/v1"
 # Exactly the canonical v1 record this build writes: Chinese, both switches
 # false, no explicit model, native scope. It never contains a key or catalog.
 RETENTION_SEED = (
@@ -348,7 +351,10 @@ def resolve_account_home() -> Path:
     """Resolve the effective account home from Darwin's account database.
 
     The product resolves this same way and never uses ``HOME``, so the seed and
-    the launched process must agree on this exact path.
+    the launched process must agree on this exact path. The inherited ``HOME``
+    must also resolve to that same directory before anything is seeded: the
+    final real-home isolation guard reads ``HOME`` while the launch uses the
+    passwd home, so a disagreement would inspect a different account.
     """
     try:
         raw = pwd.getpwuid(os.geteuid()).pw_dir
@@ -366,6 +372,21 @@ def resolve_account_home() -> Path:
         fail(f"the effective account home is not a real directory: {home}")
     if home.stat().st_uid != os.geteuid():
         fail(f"the effective account home is not owned by this user: {home}")
+    inherited = os.environ.get("HOME")
+    if not isinstance(inherited, str) or not inherited:
+        fail("the inherited HOME is not set; refusing to seed or launch")
+    inherited_path = Path(inherited)
+    if not inherited_path.is_absolute() or ".." in inherited_path.parts:
+        fail(f"the inherited HOME is not a usable absolute path: {inherited!r}")
+    try:
+        inherited_home = inherited_path.resolve(strict=True)
+    except OSError as exc:
+        fail(f"the inherited HOME could not be resolved: {exc}")
+    if inherited_home != home.resolve():
+        fail(
+            "the inherited HOME does not resolve to the verified passwd account "
+            f"home: {inherited_home} != {home.resolve()}"
+        )
     return home
 
 
@@ -453,17 +474,36 @@ def _open_child(parent_fd: int, name: str, label: str, device: int) -> int:
     return descriptor
 
 
-def _descriptor_record(parent_fd: int, relative: str, descriptor: int) -> dict:
-    info = os.fstat(descriptor)
+def _identity(info: os.stat_result) -> dict:
+    """A stable dev/inode/mode/uid witness for one directory or file."""
     return {
-        "path": relative,
+        "device": info.st_dev,
+        "inode": info.st_ino,
         "mode": f"{stat.S_IMODE(info.st_mode):04o}",
         "uid": info.st_uid,
-        "device": info.st_dev,
     }
 
 
-def _fresh_preferences_descriptor(desktop_fd: int, action):
+def _file_identity(info: os.stat_result) -> dict:
+    return {**_identity(info), "size": info.st_size}
+
+
+def _identity_matches(info: os.stat_result, expected: dict) -> bool:
+    if not isinstance(expected, dict):
+        return False
+    if info.st_dev != expected.get("device") or info.st_ino != expected.get("inode"):
+        return False
+    if "size" in expected and info.st_size != expected.get("size"):
+        return False
+    return True
+
+
+def _descriptor_record(parent_fd: int, relative: str, descriptor: int) -> dict:
+    info = os.fstat(descriptor)
+    return {"path": relative, **_identity(info)}
+
+
+def _fresh_preferences_descriptor(desktop_fd: int, action, created: list[dict]):
     """Create ``preferences`` atomically and verify the exact seed descriptor."""
 
     temporary = f".{PREFERENCES_FILE}.tmp-{os.getpid()}-{os.urandom(6).hex()}"
@@ -486,6 +526,8 @@ def _fresh_preferences_descriptor(desktop_fd: int, action):
             src_dir_fd=desktop_fd, dst_dir_fd=desktop_fd,
         )
         os.fsync(desktop_fd)
+        info = os.stat(PREFERENCES_FILE, dir_fd=desktop_fd, follow_symlinks=False)
+        created.append({"path": PREFERENCES_FILE, "kind": "file", **_file_identity(info)})
     except BaseException:
         try:
             os.unlink(temporary, dir_fd=desktop_fd)
@@ -503,23 +545,24 @@ def seed_native_preferences(home: Path) -> dict:
     The ``Alloto`` root must be absent before anything is created. Only the two
     product directories are made (0700); the record is written through a fresh
     0600 no-follow descriptor and renamed into place. Nothing else is read or
-    written. A failure removes only the exact partial tree this call made.
+    written. Creation is journalled from the exclusive ``mkdir``/``rename`` so
+    a failure removes only the exact entries this call created; a pre-existing
+    ``Alloto`` tree, even an empty or byte-identical one, is never adopted or
+    cleaned.
     """
     home = Path(home)
+    created: list[dict] = []
     try:
-        return _seed_native_preferences(home)
+        return _seed_native_preferences(home, created)
     except BaseException:
         try:
-            cleanup_native_preferences(
-                home, hashlib.sha256(RETENTION_SEED).hexdigest(),
-                allow_missing_preferences=True,
-            )
+            _discard_created_seed(home, created)
         except Exception:
             pass
         raise
 
 
-def _seed_native_preferences(home: Path) -> dict:
+def _seed_native_preferences(home: Path, created: list[dict]) -> dict:
     home = Path(home)
     device = home.stat().st_dev
     path = preferences_path(home)
@@ -541,26 +584,42 @@ def _seed_native_preferences(home: Path) -> dict:
         finally:
             os.close(library_fd)
         try:
-            os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
+            occupied = os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
         except OSError as exc:
             fail(f"the Alloto root could not be inspected: {exc}")
         else:
+            witness = _identity(occupied)
             fail(
                 "the Alloto root must be absent before seeding: "
-                f"{path.parent.parent}"
+                f"{path.parent.parent} (observed device={witness['device']} "
+                f"inode={witness['inode']}; inspected only and left unchanged)"
             )
-        os.mkdir("Alloto", 0o700, dir_fd=app_support_fd)
+        try:
+            os.mkdir("Alloto", 0o700, dir_fd=app_support_fd)
+        except FileExistsError:
+            fail("the Alloto root appeared while seeding; refusing to adopt it")
+        alloto_info = os.stat("Alloto", dir_fd=app_support_fd, follow_symlinks=False)
+        created.append({"path": "Alloto", "kind": "dir", **_identity(alloto_info)})
         os.fsync(app_support_fd)
         alloto_fd = _open_child(app_support_fd, "Alloto", "the seeded Alloto root", device)
+        if not _identity_matches(os.fstat(alloto_fd), created[-1]):
+            fail("the created Alloto root changed identity while seeding")
         if stat.S_IMODE(os.fstat(alloto_fd).st_mode) != 0o700:
             fail("the seeded Alloto root is not 0700")
         chain.append(_descriptor_record(app_support_fd, "Library/Application Support/Alloto",
                                         alloto_fd))
-        os.mkdir("desktop", 0o700, dir_fd=alloto_fd)
+        try:
+            os.mkdir("desktop", 0o700, dir_fd=alloto_fd)
+        except FileExistsError:
+            fail("the desktop root appeared while seeding; refusing to adopt it")
+        desktop_info = os.stat("desktop", dir_fd=alloto_fd, follow_symlinks=False)
+        created.append({"path": "desktop", "kind": "dir", **_identity(desktop_info)})
         os.fsync(alloto_fd)
         desktop_fd = _open_child(alloto_fd, "desktop", "the seeded desktop root", device)
+        if not _identity_matches(os.fstat(desktop_fd), created[-1]):
+            fail("the created desktop root changed identity while seeding")
         if stat.S_IMODE(os.fstat(desktop_fd).st_mode) != 0o700:
             fail("the seeded desktop root is not 0700")
         chain.append(_descriptor_record(alloto_fd, "Library/Application Support/Alloto/desktop",
@@ -568,16 +627,95 @@ def _seed_native_preferences(home: Path) -> dict:
         record = _fresh_preferences_descriptor(
             desktop_fd,
             lambda: _read_seeded_preferences(desktop_fd, path),
+            created,
         )
         os.fsync(app_support_fd)
+        record["root"] = _identity(os.fstat(alloto_fd))
+        record["desktop"] = _identity(os.fstat(desktop_fd))
     finally:
         for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
             if descriptor >= 0:
                 os.close(descriptor)
     record["dir_chain"] = chain
     record["root_absent_before"] = True
-    record["created"] = ["Alloto", "desktop", PREFERENCES_FILE]
+    record["created"] = [entry["path"] for entry in created]
+    record["created_identity"] = list(created)
+    record["account"] = {
+        "home": str(home), "uid": os.geteuid(), "device": device,
+    }
     return record
+
+
+def _discard_created_seed(home: Path, created: list[dict]) -> None:
+    """Remove only the exact entries this seed call created, if still ours."""
+    if not created:
+        return
+    by_path = {entry["path"]: entry for entry in created}
+    home = Path(home)
+    try:
+        device = home.stat().st_dev
+        fd = os.open(home, _dir_flags())
+    except OSError:
+        return
+    library_fd = app_support_fd = alloto_fd = desktop_fd = -1
+    try:
+        try:
+            library_fd = os.open("Library", _dir_flags(), dir_fd=fd)
+            app_support_fd = os.open(
+                "Application Support", _dir_flags(), dir_fd=library_fd
+            )
+        except OSError:
+            return
+        alloto_entry = by_path.get("Alloto")
+        desktop_entry = by_path.get("desktop")
+        file_entry = by_path.get(PREFERENCES_FILE)
+        if alloto_entry is None:
+            return
+        try:
+            alloto_fd = os.open("Alloto", _dir_flags(), dir_fd=app_support_fd)
+        except OSError:
+            return
+        if not _identity_matches(os.fstat(alloto_fd), alloto_entry):
+            return
+        if desktop_entry is not None or file_entry is not None:
+            try:
+                desktop_fd = os.open("desktop", _dir_flags(), dir_fd=alloto_fd)
+            except OSError:
+                desktop_fd = -1
+            if desktop_fd >= 0:
+                if desktop_entry is not None and not _identity_matches(
+                    os.fstat(desktop_fd), desktop_entry
+                ):
+                    return
+                if file_entry is not None:
+                    try:
+                        info = os.stat(
+                            PREFERENCES_FILE, dir_fd=desktop_fd, follow_symlinks=False
+                        )
+                    except FileNotFoundError:
+                        info = None
+                    if info is not None and _identity_matches(info, file_entry):
+                        os.unlink(PREFERENCES_FILE, dir_fd=desktop_fd)
+                        os.fsync(desktop_fd)
+                if desktop_entry is not None and not os.listdir(desktop_fd):
+                    os.close(desktop_fd)
+                    desktop_fd = -1
+                    os.rmdir("desktop", dir_fd=alloto_fd)
+                    os.fsync(alloto_fd)
+        if not os.listdir(alloto_fd):
+            os.close(alloto_fd)
+            alloto_fd = -1
+            os.rmdir("Alloto", dir_fd=app_support_fd)
+            os.fsync(app_support_fd)
+    except OSError:
+        return
+    finally:
+        for descriptor in (desktop_fd, alloto_fd, app_support_fd, library_fd, fd):
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
 
 
 def _read_seeded_preferences(desktop_fd: int, path: Path) -> dict:
@@ -618,15 +756,133 @@ def _read_seeded_preferences(desktop_fd: int, path: Path) -> dict:
         "bytes": len(RETENTION_SEED),
         "file_mode": "0600",
         "uid": os.geteuid(),
+        "identity": _file_identity(info),
         "values": values,
     }
 
 
-def load_native_preferences(home: Path) -> dict:
-    """Load the exact seed a previous phase left; never create or rewrite it."""
+def retention_checkpoint_path(workspace) -> Path:
+    return Path(workspace) / RETENTION_CHECKPOINT
+
+
+def write_retention_checkpoint(workspace, checkpoint: dict) -> Path:
+    """Persist the seed ownership checkpoint inside its own lane workspace."""
+    workspace = Path(workspace)
+    path = retention_checkpoint_path(workspace)
+    SIGNED.write_state(path, workspace, checkpoint)
+    return path
+
+
+def read_retention_checkpoint(workspace) -> dict:
+    """Read the lane-bound seed checkpoint, or refuse to adopt an unknown seed."""
+    workspace = Path(workspace).resolve()
+    path = retention_checkpoint_path(workspace)
+    if path.is_symlink() or not path.is_file():
+        fail(
+            "refusing to adopt a seeded preferences record without the "
+            f"lane checkpoint {RETENTION_CHECKPOINT}: {path}"
+        )
+    info = os.lstat(path)
+    if (
+        info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) & 0o077
+        or not stat.S_ISREG(info.st_mode)
+    ):
+        fail(f"the retention checkpoint is not an owned private file: {path}")
+    try:
+        checkpoint = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"the retention checkpoint is unreadable: {exc}")
+    if not isinstance(checkpoint, dict):
+        fail("the retention checkpoint must be a JSON object")
+    if (
+        checkpoint.get("schema") != CHECKPOINT_SCHEMA
+        or checkpoint.get("kind") != CHECKPOINT_KIND
+        or checkpoint.get("mode") != RETENTION_MODE
+    ):
+        fail("the retention checkpoint is not the expected lane format")
+    if Path(str(checkpoint.get("workspace", ""))).resolve() != workspace:
+        fail("the retention checkpoint belongs to a different lane workspace")
+    account = checkpoint.get("account")
+    if not isinstance(account, dict):
+        fail("the retention checkpoint has no account binding")
+    if account.get("uid") != os.geteuid():
+        fail("the retention checkpoint belongs to a different account")
+    for key in ("root", "desktop", "file"):
+        entry = checkpoint.get(key)
+        if not isinstance(entry, dict):
+            fail(f"the retention checkpoint has no {key} identity")
+        if (
+            isinstance(entry.get("device"), bool)
+            or not isinstance(entry.get("device"), int)
+            or isinstance(entry.get("inode"), bool)
+            or not isinstance(entry.get("inode"), int)
+        ):
+            fail(f"the retention checkpoint {key} identity is not numeric")
+    return checkpoint
+
+
+def checkpoint_record(home: Path, workspace, phase: str, role: str, seed: dict) -> dict:
+    return {
+        "schema": CHECKPOINT_SCHEMA,
+        "kind": CHECKPOINT_KIND,
+        "mode": RETENTION_MODE,
+        "phase": phase,
+        "role": role,
+        "workspace": str(Path(workspace).resolve()),
+        "account": {
+            "home": str(Path(home).resolve()),
+            "uid": os.geteuid(),
+            "device": seed["account"]["device"],
+        },
+        "root": seed["root"],
+        "desktop": seed["desktop"],
+        "file": {**seed["identity"], "path": seed["path"], "values": seed["values"]},
+        "created": seed["created_identity"],
+        "seed_sha256": seed["sha256"],
+    }
+
+
+def _require_open_identity(descriptor: int, expected: dict, label: str) -> None:
+    if not _identity_matches(os.fstat(descriptor), expected):
+        fail(f"{label} is not the identity the checkpoint recorded")
+
+
+def _require_preferences_identity(desktop_fd: int, expected: dict) -> None:
+    try:
+        info = os.stat(PREFERENCES_FILE, dir_fd=desktop_fd, follow_symlinks=False)
+    except OSError as exc:
+        fail(f"the seeded preferences identity could not be read: {exc}")
+    if not _identity_matches(info, expected):
+        fail("the seeded preferences is not the identity the checkpoint recorded")
+
+
+def _require_desktop_entries(desktop_fd: int, label: str) -> None:
+    entries = sorted(os.listdir(desktop_fd))
+    unexpected = [
+        entry for entry in entries if entry not in (PREFERENCES_FILE, PREFERENCES_LOCK)
+    ]
+    if unexpected:
+        fail(f"{label} contains unexpected entries: {unexpected}")
+
+
+def load_native_preferences(home: Path, workspace) -> dict:
+    """Load the exact seed a previous phase left; never create or rewrite it.
+
+    A missing, foreign, or mismatched checkpoint is refused rather than treated
+    as ours. The passwd home, the seeded directory/file dev+inode identities,
+    the pinned bytes, and the lane workspace must all still agree.
+    """
     home = Path(home)
     device = home.stat().st_dev
     path = preferences_path(home)
+    checkpoint = read_retention_checkpoint(workspace)
+    if Path(str(checkpoint["account"].get("home", ""))).resolve() != home.resolve():
+        fail("the retention checkpoint binds a different passwd account home")
+    if checkpoint["account"].get("device") != device:
+        fail("the retention checkpoint binds a different account-home volume")
+    if checkpoint.get("seed_sha256") != hashlib.sha256(RETENTION_SEED).hexdigest():
+        fail("the retention checkpoint does not bind the pinned seed digest")
     fd = _open_directory(home, "the account home", device)
     library_fd = app_support_fd = alloto_fd = desktop_fd = -1
     chain: list[dict] = []
@@ -645,28 +901,63 @@ def load_native_preferences(home: Path) -> dict:
         alloto_fd = _open_child(
             app_support_fd, "Alloto", "the seeded Alloto root", device
         )
+        if sorted(os.listdir(alloto_fd)) != ["desktop"]:
+            fail("the seeded Alloto root is not the checkpoint's tree")
+        _require_open_identity(alloto_fd, checkpoint["root"], "the seeded Alloto root")
         chain.append(_descriptor_record(
             app_support_fd, "Library/Application Support/Alloto", alloto_fd
         ))
         desktop_fd = _open_child(
             alloto_fd, "desktop", "the seeded desktop root", device
         )
+        _require_open_identity(desktop_fd, checkpoint["desktop"], "the seeded desktop root")
+        _require_desktop_entries(desktop_fd, "the seeded desktop root")
+        _require_preferences_identity(desktop_fd, checkpoint["file"])
         chain.append(_descriptor_record(
             alloto_fd, "Library/Application Support/Alloto/desktop", desktop_fd
         ))
         record = _read_seeded_preferences(desktop_fd, path)
+        if not _identity_matches_files(record["identity"], checkpoint["file"]):
+            fail("the seeded preferences identity changed before reuse")
     finally:
         for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
             if descriptor >= 0:
                 os.close(descriptor)
+    if record["sha256"] != checkpoint["seed_sha256"]:
+        fail("the seeded preferences digest changed before reuse")
+    if record["values"] != checkpoint["file"].get("values"):
+        fail("the seeded preferences values changed before reuse")
     record["dir_chain"] = chain
     record["root_absent_before"] = False
     record["created"] = []
+    record["created_identity"] = []
+    record["root"] = checkpoint["root"]
+    record["desktop"] = checkpoint["desktop"]
+    record["account"] = {
+        "home": str(home), "uid": os.geteuid(), "device": device,
+    }
+    record["checkpoint"] = str(retention_checkpoint_path(workspace))
     return record
 
 
-def recheck_native_preferences(home: Path, expected_sha256: str) -> dict:
-    """Prove the exact seeded file is still present and byte-identical."""
+def _identity_matches_files(recorded: dict, expected: dict) -> bool:
+    """Compare a read-back file identity to the checkpoint's file identity."""
+    if not isinstance(recorded, dict) or not isinstance(expected, dict):
+        return False
+    for key in ("device", "inode", "size"):
+        if key in expected and recorded.get(key) != expected[key]:
+            return False
+    return True
+
+
+def recheck_native_preferences(home: Path, expected_sha256: str,
+                               expected_identity: dict | None = None) -> dict:
+    """Prove the exact seeded file is still present, byte-identical, and unchanged.
+
+    ``expected_identity`` binds the exact dev+inode+size+mode+uid read before
+    the launch, so an app that replaces the record with identical bytes, or
+    rewrites it in place, is detected as a write rather than accepted.
+    """
     home = Path(home)
     device = home.stat().st_dev
     path = preferences_path(home)
@@ -688,6 +979,14 @@ def recheck_native_preferences(home: Path, expected_sha256: str) -> dict:
                 "the seeded preferences changed during the phase: "
                 f"{record['sha256']} != {expected_sha256}"
             )
+        if expected_identity is not None:
+            if not _identity_matches(os.stat(
+                PREFERENCES_FILE, dir_fd=desktop_fd, follow_symlinks=False
+            ), expected_identity):
+                fail("the seeded preferences was replaced or rewritten during the phase")
+            for key in ("mode", "uid"):
+                if record["identity"].get(key) != expected_identity.get(key):
+                    fail("the seeded preferences metadata changed during the phase")
     finally:
         for descriptor in (desktop_fd, alloto_fd, app_support_fd, fd):
             if descriptor >= 0:
@@ -697,22 +996,66 @@ def recheck_native_preferences(home: Path, expected_sha256: str) -> dict:
         "bytes": record["bytes"],
         "mode": record["file_mode"],
         "uid": record["uid"],
+        "identity": record["identity"],
         "unchanged": True,
     }
 
 
+def _require_cleanup_ownership(account_home: Path, ownership) -> None:
+    if not isinstance(ownership, dict):
+        fail("refusing to delete a seed without its ownership record")
+    account = ownership.get("account")
+    if not isinstance(account, dict):
+        fail("the seed ownership record has no account binding")
+    if Path(str(account.get("home", ""))).resolve() != Path(account_home).resolve():
+        fail("the seed ownership record binds a different account home")
+    if account.get("uid") != os.geteuid():
+        fail("the seed ownership record binds a different account")
+    for key in ("root", "desktop"):
+        entry = ownership.get(key)
+        if not isinstance(entry, dict):
+            fail(f"the seed ownership record has no {key} identity")
+        if (
+            isinstance(entry.get("device"), bool)
+            or not isinstance(entry.get("device"), int)
+            or isinstance(entry.get("inode"), bool)
+            or not isinstance(entry.get("inode"), int)
+        ):
+            fail(f"the seed ownership record {key} identity is not numeric")
+    file_entry = ownership.get("file_identity", ownership.get("identity"))
+    if not isinstance(file_entry, dict):
+        fail("the seed ownership record has no file identity")
+    if (
+        isinstance(file_entry.get("device"), bool)
+        or not isinstance(file_entry.get("device"), int)
+        or isinstance(file_entry.get("inode"), bool)
+        or not isinstance(file_entry.get("inode"), int)
+    ):
+        fail("the seed ownership record file identity is not numeric")
+
+
 def cleanup_native_preferences(home: Path, expected_sha256: str, *,
-                               allow_missing_preferences: bool = False) -> dict:
+                               allow_missing_preferences: bool = False,
+                               ownership=None) -> dict:
     """Remove only the seeded ``Alloto`` tree; refuse anything else.
 
     The record must still be byte-identical to the pinned seed. The only other
     entry accepted is the product's documented sibling ``.preferences.lock``;
-    an unexpected file means the tree is not ours to delete. A failed seed may
-    remove a partial, pre-record tree when ``allow_missing_preferences`` is set.
+    an unexpected file means the tree is not ours to delete. ``ownership``
+    binds the exact account home, root/desktop directory dev+inode, and file
+    dev+inode of the seed this phase created; without a matching identity the
+    tree is neither adopted nor deleted.
     """
     home = Path(home)
     device = home.stat().st_dev
     path = preferences_path(home)
+    if ownership is not None:
+        _require_cleanup_ownership(home, ownership)
+        if ownership["account"].get("device") != device:
+            fail("the seed ownership record binds a different account-home volume")
+        expected_file = ownership.get("file_identity", ownership.get("identity"))
+    else:
+        expected_file = None
     fd = _open_directory(home, "the account home", device)
     library_fd = app_support_fd = alloto_fd = desktop_fd = -1
     removed: list[str] = []
@@ -731,6 +1074,8 @@ def cleanup_native_preferences(home: Path, expected_sha256: str, *,
                 "removed": [], "paths_absent_after": True, "refused": False,
             }
         alloto_fd = _open_child(app_support_fd, "Alloto", "the seeded Alloto root", device)
+        if ownership is not None:
+            _require_open_identity(alloto_fd, ownership["root"], "the seeded Alloto root")
         entries = sorted(os.listdir(alloto_fd))
         if not entries:
             os.rmdir("Alloto", dir_fd=app_support_fd)
@@ -743,12 +1088,18 @@ def cleanup_native_preferences(home: Path, expected_sha256: str, *,
         if entries != ["desktop"]:
             fail(f"the seeded Alloto root contains unexpected entries: {entries}")
         desktop_fd = _open_child(alloto_fd, "desktop", "the seeded desktop root", device)
+        if ownership is not None:
+            _require_open_identity(
+                desktop_fd, ownership["desktop"], "the seeded desktop root"
+            )
         entries = sorted(os.listdir(desktop_fd))
         unexpected = [entry for entry in entries
                       if entry not in (PREFERENCES_FILE, PREFERENCES_LOCK)]
         if unexpected:
             fail(f"the seeded desktop root contains unexpected entries: {unexpected}")
         if PREFERENCES_FILE in entries:
+            if expected_file is not None:
+                _require_preferences_identity(desktop_fd, expected_file)
             record = _read_seeded_preferences(desktop_fd, path)
             if record["sha256"] != expected_sha256:
                 fail("the preferences digest changed; refusing to delete data that "
@@ -867,6 +1218,7 @@ class HostedTrial(SIGNED.MacSignedTrial):
         self.retention_cleaned = False
         self.retention_finished = False
         self.retention_lifecycle: str | None = None
+        self.completed = False
 
     def verify_guest(self) -> None:
         host = verify_hosted_runner(self.workspace)
@@ -940,12 +1292,13 @@ class HostedTrial(SIGNED.MacSignedTrial):
                 sha256=self.retention_seed["sha256"],
             )
         else:
-            self.retention_seed = load_native_preferences(home)
+            self.retention_seed = load_native_preferences(home, self.workspace)
             self.retention_lifecycle = "preserved"
             self.log(
                 "reused the bootstrap's pinned Chinese v1 preferences",
                 path=self.retention_seed["path"],
                 sha256=self.retention_seed["sha256"],
+                checkpoint=self.retention_seed["checkpoint"],
             )
 
     def retention_launch_env(self) -> dict[str, str]:
@@ -1098,7 +1451,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
         if self.retention_seed is None:
             fail("the retention seed was not recorded before the launch")
         self.retention_file = recheck_native_preferences(
-            self.retention_home(), self.retention_seed["sha256"]
+            self.retention_home(), self.retention_seed["sha256"],
+            self.retention_seed["identity"],
         )
         record = dict(launch["record"])
         record["stop"] = stopped
@@ -1111,7 +1465,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
         if self.retention_cleaned and self.retention_cleanup_record is not None:
             return self.retention_cleanup_record
         record = cleanup_native_preferences(
-            self.retention_home(), self.retention_seed["sha256"]
+            self.retention_home(), self.retention_seed["sha256"],
+            ownership=self.retention_seed,
         )
         record["performed"] = True
         self.retention_cleanup_record = record
@@ -1145,6 +1500,28 @@ class HostedTrial(SIGNED.MacSignedTrial):
         if window is None:
             fail(f"the retention window {role} was not witnessed")
         status = "proven" if window["ocr"]["verdict"] == "proven" else "unproven"
+        if self.retention_file["sha256"] != self.retention_seed["sha256"]:
+            fail("the seeded preferences file changed during the phase")
+        checkpoint_path = retention_checkpoint_path(self.workspace)
+        ownership = {
+            "account": self.retention_seed["account"],
+            "root": self.retention_seed["root"],
+            "desktop": self.retention_seed["desktop"],
+            "file_identity": self.retention_seed["identity"],
+            "created": self.retention_seed["created_identity"],
+            "workspace": str(Path(self.workspace).resolve()),
+            "checkpoint": str(checkpoint_path),
+        }
+        if self.phase == "bootstrap":
+            checkpoint = checkpoint_record(
+                self.retention_home(), self.workspace, self.phase, role,
+                self.retention_seed,
+            )
+            write_retention_checkpoint(self.workspace, checkpoint)
+            self.log(
+                "wrote the lane-bound retention seed checkpoint",
+                checkpoint=str(checkpoint_path),
+            )
         result["retention"] = {
             "schema": RETENTION_SCHEMA,
             "mode": RETENTION_MODE,
@@ -1165,6 +1542,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
                 "values": self.retention_seed["values"],
                 "dir_chain": self.retention_seed["dir_chain"],
             },
+            "ownership": ownership,
+            "checkpoint": str(self.retention_seed.get("checkpoint", checkpoint_path)),
             "locale": {
                 "LANG": "en_US.UTF-8",
                 "LC_ALL": "en_US.UTF-8",
@@ -1176,8 +1555,6 @@ class HostedTrial(SIGNED.MacSignedTrial):
             "file": self.retention_file,
             "cleanup": cleanup,
         }
-        if self.retention_file["sha256"] != self.retention_seed["sha256"]:
-            fail("the seeded preferences file changed during the phase")
         self.retention_finished = True
         self.log("retention phase recorded", role=role, status=status,
                  lifecycle=self.retention_lifecycle)
@@ -1186,7 +1563,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
         if (
             self.retention_enabled
             and self.retention_seed is not None
-            and not self.retention_finished
+            and not self.retention_cleaned
+            and (not self.retention_finished or not self.completed)
         ):
             try:
                 self.retention_cleanup()
@@ -1218,6 +1596,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         trial = HostedTrial(args)
         result = trial.run()
+        trial.completed = True
     except Exception as exc:
         result = {
             "schema": SIGNED.SCHEMA,

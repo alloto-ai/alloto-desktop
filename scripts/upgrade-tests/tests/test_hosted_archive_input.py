@@ -50,6 +50,7 @@ def sample_manifest() -> dict:
             "dmg_bytes": 5120,
             "dmg_sha256": "3c" * 32,
             "app_executable_sha256": "4d" * 32,
+            "artifact_arch": "aarch64",
             "archive": NEW_ARCHIVE,
             "archive_bytes": 6401259,
             "archive_sha256": "5e" * 32,
@@ -76,6 +77,13 @@ def expected_facts() -> dict:
         "new": {
             "version": "0.1.1",
             "commit": NEW_COMMIT,
+            "dmg": {
+                "file_name": "Alloto-new-0.1.1-bbbbbbbbbbbb-aarch64.dmg",
+                "sha256": "3c" * 32,
+                "size": 5120,
+                "executable_sha256": "4d" * 32,
+                "artifact_arch": "aarch64",
+            },
             "archive": {
                 "file_name": NEW_ARCHIVE,
                 "sha256": "5e" * 32,
@@ -162,6 +170,9 @@ class FactsTests(unittest.TestCase):
             ("old", "dmg", "/tmp/Alloto.dmg"),
             ("old", "dmg", ""),
             ("old", "dmg", "Alloto_0.1.0_aarch64.app.tar.gz"),
+            ("new", "dmg", "../Alloto.dmg"),
+            ("new", "dmg", "/tmp/Alloto.dmg"),
+            ("new", "dmg", ""),
             ("new", "archive", "Alloto_0.1.1_aarch64.dmg"),
             ("new", "archive", "a/b.app.tar.gz"),
             ("new", "archive", ".hidden.app.tar.gz"),
@@ -169,6 +180,22 @@ class FactsTests(unittest.TestCase):
             with self.subTest(side=side, key=key, value=value):
                 bad = sample_manifest()
                 bad[side][key] = value
+                with self.assertRaises(SystemExit):
+                    self.build(bad)
+
+    def test_the_new_dmg_must_name_its_reviewed_commit_and_architecture(self) -> None:
+        for mutation in (
+            lambda m: m["new"].update(artifact_arch="universal"),
+            lambda m: m["new"].update(
+                artifact_arch="x64"),  # name still ends -aarch64.dmg
+            lambda m: m["new"].update(
+                dmg="Alloto-new-0.1.1-cccccccccccc-aarch64.dmg"),
+            lambda m: m["new"].update(
+                dmg="Alloto-new-0.1.1-bbbbbbbbbbbb-x64.dmg"),
+        ):
+            with self.subTest(mutation=mutation):
+                bad = sample_manifest()
+                mutation(bad)
                 with self.assertRaises(SystemExit):
                     self.build(bad)
 

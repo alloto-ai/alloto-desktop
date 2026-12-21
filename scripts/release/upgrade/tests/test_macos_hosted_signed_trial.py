@@ -411,6 +411,13 @@ class RetentionSeedTests(unittest.TestCase):
             [entry["mode"] for entry in record["dir_chain"][-2:]],
             ["0700", "0700"],
         )
+        self.assertEqual(
+            [entry["path"] for entry in record["created_identity"]],
+            ["Alloto", "desktop", MODULE.PREFERENCES_FILE],
+        )
+        self.assertEqual(record["identity"]["inode"], path.stat().st_ino)
+        self.assertEqual(record["root"]["inode"],
+                         (home / "Library" / "Application Support" / "Alloto").stat().st_ino)
         info = path.stat()
         self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
         self.assertEqual(info.st_uid, os.geteuid())
@@ -427,6 +434,40 @@ class RetentionSeedTests(unittest.TestCase):
             self.seed(home)
         self.assertEqual((alloto / "keep").read_text(encoding="utf-8"), "foreign\n")
 
+    def test_an_occupied_empty_or_byte_identical_profile_is_never_cleaned(self):
+        for label, populate in (
+            ("empty-root", lambda alloto: None),
+            ("identical-record", lambda alloto: self.populate_identical(alloto)),
+        ):
+            with self.subTest(label=label):
+                home = self.home()
+                alloto = home / "Library" / "Application Support" / "Alloto"
+                alloto.mkdir()
+                populate(alloto)
+                before = self.tree_witness(alloto)
+                with self.assertRaises(MODULE.DriverError):
+                    self.seed(home)
+                self.assertTrue(alloto.is_dir(), "the occupied root must survive")
+                self.assertEqual(self.tree_witness(alloto), before)
+
+    def populate_identical(self, alloto: Path) -> None:
+        desktop = alloto / "desktop"
+        desktop.mkdir(mode=0o700)
+        path = desktop / MODULE.PREFERENCES_FILE
+        path.write_bytes(MODULE.RETENTION_SEED)
+        os.chmod(path, 0o600)
+
+    def tree_witness(self, root: Path) -> dict:
+        witness = {}
+        for current, dirs, files in os.walk(root):
+            for name in sorted(dirs + files):
+                path = Path(current) / name
+                info = path.lstat()
+                witness[str(path.relative_to(root))] = (
+                    info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns
+                )
+        return witness
+
     def test_a_second_lane_can_seed_independently_after_own_cleanup(self):
         home = self.home()
         first = self.seed(home)
@@ -437,19 +478,91 @@ class RetentionSeedTests(unittest.TestCase):
         self.assertEqual(second["sha256"], first["sha256"])
         self.assertEqual(second["values"], first["values"])
 
+    def seed_with_checkpoint(self, home: Path) -> tuple[dict, Path]:
+        workspace = Path(make_workspace(self)).resolve()
+        record = self.seed(home)
+        payload = MODULE.checkpoint_record(
+            home, workspace, "bootstrap", "old-bootstrap", record
+        )
+        MODULE.write_retention_checkpoint(workspace, payload)
+        return record, workspace
+
     def test_the_next_phase_loads_the_same_record_without_rewriting_it(self):
         home = self.home()
-        seeded = self.seed(home)
-        loaded = MODULE.load_native_preferences(home)
+        seeded, workspace = self.seed_with_checkpoint(home)
+        loaded = MODULE.load_native_preferences(home, workspace)
         self.assertEqual(loaded["sha256"], seeded["sha256"])
         self.assertEqual(loaded["values"], MODULE.RETENTION_VALUES)
         self.assertEqual(loaded["file_mode"], "0600")
         self.assertFalse(loaded["root_absent_before"])
+        self.assertEqual(loaded["identity"], seeded["identity"])
+        self.assertEqual(loaded["root"], seeded["root"])
+        self.assertEqual(loaded["desktop"], seeded["desktop"])
+        self.assertEqual(
+            loaded["checkpoint"], str(MODULE.retention_checkpoint_path(workspace))
+        )
         path = home / "Library" / "Application Support" / "Alloto" / "desktop" / "preferences"
         self.assertEqual(path.read_bytes(), MODULE.RETENTION_SEED)
-        MODULE.cleanup_native_preferences(home, seeded["sha256"])
+        MODULE.cleanup_native_preferences(home, seeded["sha256"], ownership=seeded)
         with self.assertRaises(MODULE.DriverError):
-            MODULE.load_native_preferences(home)
+            MODULE.load_native_preferences(home, workspace)
+
+    def test_a_missing_or_unknown_checkpoint_is_refused_without_adopting(self):
+        home = self.home()
+        seeded = self.seed(home)
+        empty = Path(make_workspace(self)).resolve()
+        with self.assertRaises(MODULE.DriverError) as missing:
+            MODULE.load_native_preferences(home, empty)
+        self.assertIn(MODULE.RETENTION_CHECKPOINT, str(missing.exception))
+        foreign = Path(make_workspace(self)).resolve()
+        payload = MODULE.checkpoint_record(
+            home, foreign, "bootstrap", "old-bootstrap", seeded
+        )
+        payload["workspace"] = "/somewhere/else"
+        MODULE.write_retention_checkpoint(foreign, payload)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_native_preferences(home, foreign)
+
+    def test_reuse_and_cleanup_refuse_a_replaced_file_identity(self):
+        home = self.home()
+        seeded, workspace = self.seed_with_checkpoint(home)
+        path = home / "Library" / "Application Support" / "Alloto" / "desktop" / "preferences"
+        replacement = path.parent / "replacement"
+        replacement.write_bytes(MODULE.RETENTION_SEED)
+        os.chmod(replacement, 0o600)
+        os.replace(replacement, path)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_native_preferences(home, workspace)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.cleanup_native_preferences(
+                home, seeded["sha256"], ownership=seeded
+            )
+        self.assertEqual(path.read_bytes(), MODULE.RETENTION_SEED)
+
+    def test_a_no_write_relaunch_must_keep_the_exact_file_identity(self):
+        home = self.home()
+        seeded = self.seed(home)
+        rechecked = MODULE.recheck_native_preferences(
+            home, seeded["sha256"], seeded["identity"]
+        )
+        self.assertEqual(rechecked["identity"], seeded["identity"])
+        path = home / "Library" / "Application Support" / "Alloto" / "desktop" / "preferences"
+        replacement = path.parent / "replacement"
+        replacement.write_bytes(MODULE.RETENTION_SEED)
+        os.chmod(replacement, 0o600)
+        os.replace(replacement, path)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.recheck_native_preferences(
+                home, seeded["sha256"], seeded["identity"]
+            )
+
+    def test_reuse_refuses_an_extra_entry_in_the_seeded_desktop(self):
+        home = self.home()
+        seeded, workspace = self.seed_with_checkpoint(home)
+        desktop = home / "Library" / "Application Support" / "Alloto" / "desktop"
+        (desktop / "unexpected").write_text("x", encoding="utf-8")
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_native_preferences(home, workspace)
 
     def test_cleanup_refuses_changed_bytes_permissions_and_extra_entries(self):
         for mutation in ("bytes", "mode", "extra"):
@@ -524,6 +637,26 @@ class RetentionSeedTests(unittest.TestCase):
             {"text": f"{MODULE.CHINESE_TITLE} extra"}
         ])
         self.assertEqual(substring["verdict"], "unproven")
+
+
+class AccountHomeTests(unittest.TestCase):
+    def test_the_inherited_home_must_resolve_to_the_passwd_home(self):
+        root = Path(make_workspace(self))
+        passwd_home = root / "passwd-home"
+        other_home = root / "other-home"
+        for path in (passwd_home, other_home):
+            path.mkdir(mode=0o700)
+        account = types.SimpleNamespace(pw_dir=str(passwd_home))
+        with mock.patch.object(MODULE.pwd, "getpwuid", return_value=account):
+            with mock.patch.dict(os.environ, {"HOME": str(passwd_home)}, clear=False):
+                self.assertEqual(MODULE.resolve_account_home(), passwd_home)
+            with mock.patch.dict(os.environ, {"HOME": str(other_home)}, clear=False):
+                with self.assertRaises(MODULE.DriverError) as raised:
+                    MODULE.resolve_account_home()
+                self.assertIn("inherited HOME", str(raised.exception))
+            with mock.patch.dict(os.environ, {"HOME": ""}, clear=False):
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.resolve_account_home()
 
 
 class RetentionContractTests(unittest.TestCase):

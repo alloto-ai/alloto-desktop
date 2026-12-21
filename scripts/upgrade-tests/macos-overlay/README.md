@@ -301,31 +301,48 @@ root.
 
 `desktop-hosted-arm64-acceptance.yml` is the disposable GitHub-hosted
 `macos-15` (ARM64) and `macos-15-intel` (x86_64) companion for the
-signed-archive lane only. Each matrix leg builds the old pinned commit
-(`0a8c74b`) plus the pinned packager's actual new `.app.tar.gz`
-(`build_pair.py --retain-archive`) natively for that runner with the pinned
-`cargo-packager` `0.11.8`; `build_pair.py` normalizes the runner, Mach-O slice
-and artifact suffix (`arm64`/`aarch64`, `x86_64`/`x64`) and refuses a bundle
-whose single native slice does not match. `archive_input.py` turns that manifest
-into the archive-trial input facts with `archive_input.py --run-id
+signed-archive and independent manual-overlay lanes. Each matrix leg builds the
+old pinned commit (`0a8c74b`) plus the pinned packager's actual new
+`.app.tar.gz` and the reviewed new DMG (`build_pair.py --retain-archive`)
+natively for that runner with the pinned `cargo-packager` `0.11.8`;
+`build_pair.py` normalizes the runner, Mach-O slice and artifact suffix
+(`arm64`/`aarch64`, `x86_64`/`x64`) and refuses a bundle whose single native
+slice does not match. `archive_input.py` turns that manifest into the
+archive-trial input facts with `archive_input.py --run-id
 "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT"`, and the workflow runs
 `scripts/release/upgrade/macos_hosted_archive_trial.py`. Its success (apply) and
-failure (exact exit-23 then old restore) lanes stay separate.
+failure (exact exit-23 then old restore) lanes stay separate, and its
+manual-overlay lane installs the reviewed new DMG at the same path.
 
 The same job also runs the no-click retention witness: each lane's bootstrap
 phase requires the account's `Library/Application Support/Alloto` tree to be
 absent and seeds the pinned Chinese v1 preferences there (0700 product
-directories, 0600 record). The later apply/fail phase reuses that same record
-without rewriting it, launches the real installed app under an English locale,
-captures the proven PID's window and reads it with the system Vision OCR helper,
-then checks the exact file SHA-256 again after the process stops. The record is
-removed only at the end of that lane. A missing screenshot or OCR result is
-reported as not proven; an English window is a contradiction and fails. Only the
-seeded tree is removed again; no click, key input, Accessibility prompt, TCC
-change, or Settings automation is used. The summary claims no Settings edit or
-Key retention and no live or production update. It also states that staging is
-the #90 signed-loopback path with in-process transient test signing only, so it
-is not a production key and not the Key test endpoint or a Key loopback.
+directories, 0600 record). An occupied `Alloto` tree, even an empty or
+byte-identical one, is inspected only and never adopted or cleaned. Seeding
+journals each entry from its exclusive create; a partial seed removes only the
+exact dev/inode it created. The later apply/fail phase reuses that same record
+without rewriting it only when the lane's `retention-seed-checkpoint.json`
+binds the passwd home, root/desktop/file dev+inode, and exact digest; a missing
+or foreign checkpoint is refused, not adopted. The inherited `HOME` must resolve
+to the verified passwd home before seeding, so the launch and the final home
+guard inspect the same account. At each launch the real installed PID's window
+is captured and read with the system Vision OCR helper, then the exact file
+SHA-256 and dev/inode are checked again after the process stops. The record is
+removed only at the end of that lane, and only when its ownership matches. A
+missing screenshot or OCR result is reported as not proven; an English window is
+a contradiction and fails. No click, key input, Accessibility prompt, TCC
+change, or Settings automation is used.
+
+A third, independent manual-overlay lane installs the reviewed new DMG over the
+bootstrap's bundle at the same path. It re-verifies the new DMG size, SHA-256,
+executable, and architecture, then repeats the old/new seeded window and exact
+file witness. It is labelled `manual-overlay`/`independent` with
+`archive_staging: false`, `developer_id: false`, and `signed_evidence: false`:
+it consumes no Rust archive staging receipt and claims neither signed-archive
+evidence nor Developer ID signing. The summary claims no Settings edit or Key
+retention and no live or production update. It also states that staging is the
+#90 signed-loopback path with in-process transient test signing only, so it is
+not a production key and not the Key test endpoint or a Key loopback.
 
 The workflow is dispatched from `main` with only `reviewed_sha`; it has no
 `lane` choice and no Settings job. The former hosted Settings clicking row
