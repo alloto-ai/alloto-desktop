@@ -3560,6 +3560,14 @@ mod tests {
     fn a_completed_replacement_keeps_saves_made_through_an_open_handle() {
         use std::os::unix::fs::PermissionsExt;
         let dir = super::super::execute::isolated_mutation_test_tempdir();
+        // Legacy sibling retention requires an owner-only fixture parent; the
+        // tempdir inherits the runner umask and is typically group/other
+        // readable (0755).
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
         let target = dir.path().join("settings.json");
         let displaced = dir.path().join(".alloto-displaced-test");
         std::fs::write(&target, b"previous").unwrap();
