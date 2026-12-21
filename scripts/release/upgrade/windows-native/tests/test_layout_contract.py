@@ -36,6 +36,43 @@ PLUGIN_DIGESTS = {
     f"NSIS/Plugins/x86-unicode/{name}": hashlib.sha256(name.encode()).hexdigest()
     for name in ("nsis_tauri_utils.dll", "ApplicationID.dll")
 }
+INSTALLER_NAME = "alloto-desktop_0.1.0_x64-setup.exe"
+ATTEMPT = r"C:\repo\target\packager\windows-abc"
+RENDERED_TEMPLATE = ATTEMPT + r"\out\.cargo-packager\nsis\x64\installer.nsi"
+PLUGIN_DIR = KNOWN + r"\.cargo-packager\NSIS\Plugins\x86-unicode"
+CARGO_PACKAGER_BUILT_SHA = "6" * 64
+
+
+def make_external_build() -> dict[str, object]:
+    return {
+        "schema": contract.NSIS_EXTERNAL_BUILD_SCHEMA,
+        "mode": contract.EXTERNAL_NSIS_MODE,
+        "installer_name": INSTALLER_NAME,
+        "compiler": {
+            "path": contract.NSIS_IMAGE_MAKENSIS,
+            "version": "v3.10",
+            "probe_exit_code": 0,
+            "fallback_to_cargo_packager_toolchain": False,
+        },
+        "plugin_search": {
+            "mechanism": "!addplugindir",
+            "directory": PLUGIN_DIR,
+            "sha256": dict(PLUGIN_DIGESTS),
+        },
+        "rendered_template": {"path": RENDERED_TEMPLATE, "sha256": "5" * 64},
+        "cargo_packager_built": {
+            "name": INSTALLER_NAME,
+            "sha256": CARGO_PACKAGER_BUILT_SHA,
+            "bytes": 8123456,
+            "quarantined_path": (
+                ATTEMPT
+                + r"\out\.cargo-packager\nsis\x64\cargo-packager-built"
+                + "\\"
+                + INSTALLER_NAME
+            ),
+        },
+        "rebuilt": {"name": INSTALLER_NAME, "sha256": INSTALLER_SHA, "bytes": 8123456},
+    }
 
 
 def observation_view(root: str) -> dict[str, object]:
@@ -125,15 +162,26 @@ def make_observation() -> dict[str, object]:
             "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
         },
         "installer": {
-            "path": r"C:\repo\target\packager\windows-abc\out\alloto-desktop_0.1.0_x64-setup.exe",
-            "name": "alloto-desktop_0.1.0_x64-setup.exe",
+            "path": ATTEMPT + "\\out\\" + INSTALLER_NAME,
+            "name": INSTALLER_NAME,
             "bytes": 8123456,
             "sha256": INSTALLER_SHA,
-            "staged_binary_path": r"C:\repo\target\packager\windows-abc\bin\alloto-desktop.exe",
+            "staged_binary_path": ATTEMPT + r"\bin\alloto-desktop.exe",
             "staged_binary_sha256": STAGED_SHA,
         },
         "known_folder": {"folder_id": contract.FOLDERID_LOCAL_APPDATA, "path": KNOWN},
         "env_local_appdata": KNOWN,
+        "nsis_provisioning": {
+            "preferred_order": ["image", "choco"],
+            "image_makensis": contract.NSIS_IMAGE_MAKENSIS,
+            "image_present": True,
+            "choco_package": "nsis",
+            "choco_version": "3.10.0",
+            "cargo_packager_external_input": False,
+            "compiler_selection": contract.EXTERNAL_NSIS_MODE,
+            "external_build": make_external_build(),
+            "residual_plugin_gap": contract.NSIS_EXTERNAL_NSIS_BLOCKER,
+        },
         "data_root": {"path": DATA_ROOT, "existed_before": False, "created": True},
         "witness": {
             "path": WITNESS,
@@ -269,11 +317,13 @@ class ProvenanceTests(unittest.TestCase):
     def test_readiness_reports_image_then_choco_without_refusing(self) -> None:
         policy = contract.trial_readiness()
         self.assertEqual(policy["preferred_order"], ["image", "choco"])
-        self.assertFalse(policy["external_consumable"])
-        self.assertEqual(policy["actual_toolchain"], "cargo-packager-bundled")
+        self.assertFalse(policy["cargo_packager_external_input"])
+        self.assertEqual(policy["trial_compiler_selection"], contract.EXTERNAL_NSIS_MODE)
+        self.assertIn("!addplugindir", policy["residual_blocker"])
         self.assertIn("cargo-packager 0.11.8", policy["residual_blocker"])
         self.assertIn("ApplicationID.dll", policy["residual_blocker"])
         self.assertIn("nsis_tauri_utils.dll", policy["residual_blocker"])
+        self.assertIn("Production packaging", policy["residual_blocker"])
 
     def test_provenance_gaps_stay_documented_but_do_not_gate(self) -> None:
         text = "\n".join(contract.provenance_gaps())
@@ -460,6 +510,89 @@ class VerdictTests(unittest.TestCase):
             del observation["packager"]["nsis_plugin_sha256"]
 
         self.assert_rejected(mutate, "NSIS plugin NSIS/Plugins/x86-unicode/ApplicationID.dll")
+
+    def test_installer_must_be_the_external_compiler_rebuild(self) -> None:
+        def mutate(observation):
+            observation["installer"]["sha256"] = CARGO_PACKAGER_BUILT_SHA  # type: ignore[index]
+
+        self.assert_rejected(mutate, "not the external-compiler rebuild")
+
+    def test_installed_installer_must_not_be_cargo_packagers_own_build(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["cargo_packager_built"]["sha256"] = INSTALLER_SHA  # type: ignore[index]
+
+        self.assert_rejected(mutate, "cargo-packager's own build")
+
+    def test_observation_must_record_the_trial_only_compiler_selection(self) -> None:
+        def mutate(observation):
+            observation["nsis_provisioning"]["compiler_selection"] = "cargo-packager-bundled"  # type: ignore[index]
+
+        self.assert_rejected(mutate, "compiler_selection")
+
+    def test_external_build_evidence_is_required(self) -> None:
+        def mutate(observation):
+            del observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+
+        self.assert_rejected(mutate, "external_build")
+
+    def test_compiler_must_be_the_image_or_pinned_choco_makensis(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["compiler"]["path"] = r"C:\Users\trial\.cargo-packager\NSIS\makensis.exe"  # type: ignore[index]
+
+        self.assert_rejected(mutate, "must be the image or pinned Chocolatey makensis")
+
+    def test_unknown_compiler_version_is_rejected(self) -> None:
+        for version in ("v4.0", "v3", "banana", ""):
+            with self.subTest(version=version):
+
+                def mutate(observation, version=version):
+                    built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+                    built["compiler"]["version"] = version  # type: ignore[index]
+
+                self.assert_rejected(mutate, "makensis version")
+
+    def test_fallback_to_the_private_downloaded_compiler_is_rejected(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["compiler"]["fallback_to_cargo_packager_toolchain"] = True  # type: ignore[index]
+
+        self.assert_rejected(mutate, "cargo-packager's downloaded compiler")
+
+    def test_plugin_search_must_use_addplugindir(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["plugin_search"]["mechanism"] = "copied-into-image"  # type: ignore[index]
+
+        self.assert_rejected(mutate, "!addplugindir")
+
+    def test_plugin_search_must_point_at_the_cargo_packager_cache(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["plugin_search"]["directory"] = r"C:\other\plugins"  # type: ignore[index]
+
+        self.assert_rejected(mutate, ".cargo-packager\\NSIS\\Plugins\\x86-unicode")
+
+    def test_evidence_plugin_digests_must_match_the_observed_bytes(self) -> None:
+        def mutate(observation):
+            built = observation["nsis_provisioning"]["external_build"]  # type: ignore[index]
+            built["plugin_search"]["sha256"] = {  # type: ignore[index]
+                path: "0" * 64 for path in PLUGIN_DIGESTS
+            }
+
+        self.assert_rejected(mutate, "plugin digest")
+
+    def test_pinned_compiler_build_is_reported_as_a_fact(self) -> None:
+        errors, facts, _notes = contract.evaluate(make_observation(), CONFIG)
+        self.assertEqual(errors, [])
+        self.assertTrue(
+            any("compiled by v3.10" in fact and "!addplugindir" in fact for fact in facts),
+            facts,
+        )
+        self.assertTrue(
+            any("quarantined and not installed" in fact for fact in facts), facts
+        )
 
     def test_unpinned_plugin_digests_are_observed_but_not_a_trust_claim(self) -> None:
         observation = make_observation()

@@ -1,8 +1,9 @@
 # Windows 原生 NSIS 安装位置与 synthetic 见证试验（I 切片）
 
 本目录只做一件事：在**一次性托管的 Windows 主机**上，用仓库当前钉死的
-`cargo-packager 0.11.8` 产出的真实未签名 NSIS 安装包，实测 per-user 安装器的
-**默认**和**自定义**安装目录，并与
+`cargo-packager 0.11.8` 打包真实 Alloto，再由**实际镜像/钉死 Chocolatey 的 `makensis`**
+重新编译 cargo-packager 已渲染的钉死 NSIS 模板（仅试验适配），安装这个未签名安装包，
+实测 per-user 安装器的**默认**和**自定义**安装目录，并与
 `FOLDERID_LocalAppData\AllotoData\desktop` 这个私有数据根对照，确认二者互不包含；
 同时在数据根放一个合成 synthetic 见证文件，确认**普通覆盖安装不会删除或改写它**。
 
@@ -12,8 +13,10 @@
   `scripts/release/upgrade/check-install-layout.py`、`rehearse-replace.py` 或它们的测试；
 - 不修改 `.github/workflows/desktop-upgrade.yml` 或 `scripts/upgrade-tests/`；
 - 不修改 #17 的路径或运行时状态根；
-- 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。检测到已有
-  Alloto 安装目录、`AllotoData` 目录、HKCU 安装键、原生开始菜单 Alloto 目标，或任何
+- 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。安装试验在任何读取
+  账户状态或写入之前，先要求 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted` 和
+  非空 `RUNNER_TEMP`，因此普通 Windows 账户和自托管机器即使溯源闸门已取消也会被拒绝；
+  检测到已有 Alloto 安装目录、`AllotoData` 目录、HKCU 安装键、原生开始菜单 Alloto 目标，或任何
   安装/数据路径上的 symlink/junction/reparse point 时，原生脚本在**任何写入之前拒绝**，
   不碰真实用户数据。观测文件只能写到 runner 临时根下的全新空目录，并以独占方式创建，
   拒绝路径也不会跟随 symlink 覆盖调用方指定的文件。
@@ -29,6 +32,9 @@ scripts/release/upgrade/windows-native/
                           及现有键/开始菜单/重定向状态；不读包字节、不装、不启动应用
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
+  external_nsis.py        Windows 专用（仅托管试验）：用镜像/钉死 Chocolatey 的 makensis 重新编译
+                          cargo-packager 已渲染的钉死模板（`!addplugindir` 引入独立插件），
+                          隔离 cargo-packager 自己的构建，写出外部编译器证据
   tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
 .github/workflows/desktop-windows-native-preflight.yml
                           手动、无输入、只读、仅 windows-2022 的原生主机预检 lane（默认手动预检）
@@ -104,31 +110,38 @@ NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径�
 `NSIS_TOOLCHAIN_PROVENANCE` 和 `provenance_gaps()` 继续记录“没有可钉死的
 SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再拒绝。
 
-**仍不能把镜像/Chocolatey 的 NSIS 直接喂给 cargo-packager。** 钉死的
-`cargo-packager 0.11.8` 没有外部 NSIS 输入：它总是把工具链和插件下载到
-`<LocalAppData>\.cargo-packager\NSIS`，再用自己的 `makensis.exe`、
-`ApplicationID.dll` 和 `nsis_tauri_utils.dll` 编译。因此标准工具（镜像/Chocolatey
-的 `makensis`）**不能消费** cargo-packager 的这两个独立插件输入，本试验改用
-cargo-packager 自己的下载作为**受支持的最小方式**，并如实记录剩余缺口：
+**镜像/Chocolatey 的 NSIS 不能作为 cargo-packager 的输入，但可作为本次试验的编译器。**
+钉死的 `cargo-packager 0.11.8` 没有外部 NSIS 输入：它总是把工具链和插件下载到
+`<LocalAppData>\.cargo-packager\NSIS`，再用自己的 `makensis.exe` 编译。因此：
 
-- `ApplicationID.dll` 没有任何上游摘要；
-- `nsis_tauri_utils.dll` 只有 SHA-1 `53A7CFAE…130A`；
-- 这些插件字节仍只是**试验观测值**，不是复核过的 pin，也不在验证后声称它们来自
-  已验证的插件。
+- 打包仍走未改动的 `scripts/release/package-windows.ps1`，它用钉死模板渲染出
+  `<attempt>\out\.cargo-packager\nsis\x64\installer.nsi`，并用 cargo-packager 自己的编译器
+  产出一个构建；
+- 随后 `external_nsis.py`（仅托管试验）用镜像优先、其次钉死 Chocolatey `nsis 3.10.0`
+  的 `C:\Program Files (x86)\NSIS\makensis.exe`，对**同一份已渲染脚本**重新编译，
+  用 `!addplugindir` 指向 cargo-packager 已下载的独立插件；
+- cargo-packager 自己的构建被移动到 `cargo-packager-built\` 隔离，**从不安装**；
+  试验只安装外部编译器重建的那个包，并记录编译器路径、`/VERSION` 观测值、已渲染模板摘要、
+  两个安装包摘要；
+- 编译器路径、版本、产品名或布局不符时整条 lane 直接失败（fail closed），
+  不会回退到 cargo-packager 的私有下载编译器；
+- 该选择只是**试验适配**：生产打包、`Packager.toml`、pin 与发布路径都不变。
 
-这也意味着完整试验不再被该闸门挡在打包之前；workflow 会在同一次 runner 内实际
-打出当前 Alloto，再安装观测。若后续要改用镜像/Chocolatey 的 `makensis`，需要先
-在 cargo-packager 之外实现并复核一条受支持的外部工具链路径（当前不存在）。
+插件字节仍没有复核过的上游 SHA-256：`ApplicationID.dll` 没有任何上游摘要，
+`nsis_tauri_utils.dll` 只有 SHA-1 `53A7CFAE…130A`。这些插件字节仍只是**试验观测值**，
+不是复核过的 pin，也不在验证后声称它们来自已验证的插件。
 
 ## 试验步骤（同一次全新 runner 内）
 
-1. 前置检查，全部必须为真：crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要
-   以及 cargo-packager 版本探测全部匹配后，才准备观测目录。插件摘要
-   只是本机观测值，没有复核过的 pin，不再据此拒绝。安装前还要求：
-   `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
+1. **托管 lane 与前置检查**：先要求 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`
+   和非空 `RUNNER_TEMP`，并把观测目录限制在该临时根下的全新空目录（独占创建）；之后才读取
+   账户状态。crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要以及 cargo-packager 版本
+   探测全部匹配后，才准备观测目录。插件摘要只是本机观测值，没有复核过的 pin，不再据此拒绝。
+   还要求：`AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
    不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
    （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point
-   别名。
+   别名；并且外部编译器证据（模板摘要、编译器路径/版本、隔离的 cargo-packager 构建）必须
+   与实际文件一致。
 2. 显式创建 `<LocalAppData>\AllotoData\desktop` 和
    `synthetic-witness.json`（含随机 nonce，内容明确标注
    synthetic 测试数据），记录 SHA-256 与字节数。
@@ -161,6 +174,9 @@ cargo-packager 自己的下载作为**受支持的最小方式**，并如实记�
 - synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
 - 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
   打包工具产出的真实载荷；
+- 安装的安装包是外部编译器重建的：`layout_contract.py` 用这次运行的证据核对编译器路径、
+  `v3.x` 版本、`!addplugindir`、已渲染模板摘要、隔离的 cargo-packager 构建摘要，
+  并确认安装的安装包摘要等于重建摘要、且不等于 cargo-packager 自己的构建；
 - 使用的 cargo-packager 版本、crate 归档摘要和 NSIS 模板摘要精确匹配本目录的钉死值；
   插件摘要作为本次观测记录，**不是**复核过的 pin。
 
@@ -183,11 +199,11 @@ python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests 
 python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 现在打印策略并返回 0
 ```
 
-`preflight_windows.py` 在非 Windows、非托管 GitHub Actions、`RUNNER_ENVIRONMENT` 不是
-`github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；本地只能跑离线测试，不能伪造 native
-witness。需要真实的只读 preflight 观测时，只能在一次性托管的 Windows 环境里手动触发无
-输入的 `desktop-windows-native-preflight` workflow：它不安装 Rust、不打包、不运行安装器，
-在干净主机上正常完成。
+`preflight_windows.py` 与 `run_native_trial.py` 在非 Windows、非托管 GitHub Actions、
+`RUNNER_ENVIRONMENT` 不是 `github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；本地只能跑离线
+测试，不能伪造 native witness。需要真实的只读 preflight 观测时，只能在一次性托管的
+Windows 环境里手动触发无输入的 `desktop-windows-native-preflight` workflow：它不安装
+Rust、不打包、不运行安装器，在干净主机上正常完成。
 
 **完整安装试验现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
 该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准

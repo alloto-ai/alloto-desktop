@@ -27,6 +27,11 @@
 #   * the packaged app is never launched. The installer runs only silently
 #     (/S /NS); /R is never passed. No runtime Windows app, real profile,
 #     credential, production endpoint, or uninstaller run is exercised.
+#   * the install trial refuses outside the approved disposable hosted lane:
+#     GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted and a non-empty
+#     RUNNER_TEMP are required, and the observation path must stay in a fresh
+#     directory below that temp root, before any account state is read or any
+#     install runs. An ordinary Windows account is refused.
 #   * the harness refuses if any Alloto install/data registry key, native Start
 #     Menu Alloto destination, or symlink/junction/reparse install path already
 #     exists, and never sets LOCALAPPDATA to fake isolation. /NS does not
@@ -48,15 +53,17 @@
 # cargo-packager 0.11.8 exposes no supported input for an external NSIS: it
 # always downloads and runs its own toolset under
 # %LOCALAPPDATA%\.cargo-packager\NSIS with its own ApplicationID.dll and
-# nsis_tauri_utils.dll. The image/Chocolatey makensis cannot consume those
-# separate plugin inputs, so the guarded packaging step uses cargo-packager's
-# own toolchain as the supported minimal way. That is the exact remaining
-# blocker: ApplicationID.dll publishes no upstream digest and
-# nsis_tauri_utils.dll publishes only SHA-1, so plugin bytes stay trial-only and
-# are never presented as a reviewed pin. The trial still packages the actual
-# Alloto app in this same run and reports only what it observes; it never
-# fabricates install evidence. The existing production packaging entry point,
-# Packager.toml, and workflows are unaffected.
+# nsis_tauri_utils.dll. The adaptation is explicit, trial-only and witnessed:
+# after the guarded package step renders the pinned template, external_nsis.py
+# re-invokes the selected image/Chocolatey makensis on that exact rendered
+# installer.nsi with !addplugindir for the separately downloaded plugin bytes,
+# quarantines cargo-packager's own build, and the install trial only ever
+# installs the external-compiler rebuild. An unknown compiler path, version,
+# product or layout fails closed; the lane never falls back to cargo-packager's
+# private downloaded compiler. The residual blocker stays: ApplicationID.dll
+# publishes no upstream digest and nsis_tauri_utils.dll only SHA-1, so plugin
+# bytes stay trial-only and are never presented as a reviewed pin. Production
+# packaging, Packager.toml, and every release/upload path are untouched.
 #
 # Not claimed even on a green run: the app's runtime data root (#17), uninstall
 # cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
@@ -74,6 +81,8 @@ env:
   CARGO_TERM_COLOR: always
   # The trial package is unsigned and disposable; skip DWARF.
   CARGO_PROFILE_RELEASE_DEBUG: 0
+  # The selected external compiler; must match layout_contract.NSIS_IMAGE_MAKENSIS.
+  MAKENSIS: 'C:\Program Files (x86)\NSIS\makensis.exe'
 
 concurrency:
   group: desktop-windows-native-install-layout-${{ github.run_id }}
@@ -164,17 +173,23 @@ jobs:
           CHOCO_NSIS_VERSION: '3.10.0'
         run: |
           $ErrorActionPreference = "Stop"
-          $image = "C:\Program Files (x86)\NSIS\makensis.exe"
-          if (Test-Path -LiteralPath $image) {
-            $source = "image NSIS"
-            $sourceDetail = $image
-          } else {
+          if (-not (Test-Path -LiteralPath $env:MAKENSIS)) {
             $source = "pinned Chocolatey NSIS"
             $sourceDetail = "choco install nsis --version=$env:CHOCO_NSIS_VERSION"
             choco install nsis --version=$env:CHOCO_NSIS_VERSION -y --no-progress
             if ($LASTEXITCODE -ne 0) {
               throw "pinned Chocolatey NSIS fallback failed"
             }
+          } else {
+            $source = "image NSIS"
+            $sourceDetail = $env:MAKENSIS
+          }
+          if (-not (Test-Path -LiteralPath $env:MAKENSIS)) {
+            throw "no selected makensis at $env:MAKENSIS; the trial-only rebuild would have no compiler"
+          }
+          $version = & $env:MAKENSIS /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "selected makensis /VERSION failed"
           }
           python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness
           if ($LASTEXITCODE -ne 0) {
@@ -182,11 +197,12 @@ jobs:
           }
           $lines = @(
             "",
-            "### Windows native NSIS provisioning preference",
+            "### Windows native NSIS provisioning (trial-only compiler)",
             "",
             "- preferred order: image NSIS, else pinned Chocolatey ``nsis`` $env:CHOCO_NSIS_VERSION",
-            "- available source: $source ($sourceDetail)",
-            "- cargo-packager 0.11.8 has no supported external-NSIS input: it downloads and runs its own toolset and plugins as the supported minimal way",
+            "- selected source: $source ($sourceDetail)",
+            "- selected compiler: $env:MAKENSIS ($version)",
+            "- the trial-only rebuild compiles cargo-packager's rendered installer.nsi with this makensis and ``!addplugindir``; cargo-packager's own build is quarantined, not installed",
             "- remaining blocker: NSIS-ApplicationID.dll has no upstream digest and nsis_tauri_utils.dll only SHA-1, so plugin bytes are trial-only, not a reviewed pin",
             ""
           )
@@ -208,6 +224,18 @@ jobs:
           pwsh -NoProfile -File scripts/release/package-windows.ps1
           if ($LASTEXITCODE -ne 0) {
             throw "guarded Windows packaging failed"
+          }
+
+      - name: Rebuild the pinned rendered installer with the selected makensis
+        id: rebuild
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $report = python -B scripts/release/upgrade/windows-native/external_nsis.py `
+            --target "${{ matrix.target }}" 2>&1 | Out-String
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          if ($LASTEXITCODE -ne 0) {
+            throw "external-compiler rebuild refused or failed"
           }
 
       - name: Run native default/custom install-layout trial
@@ -248,8 +276,9 @@ jobs:
         run: |
           $lines = @("", "### Windows native install-layout trial capability record", "")
           if ($env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
-            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 crate and NSIS template facts, observed (trial-only) plugin digests, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
-            $lines += "NSIS toolchain source: cargo-packager 0.11.8 uses its own downloaded toolset as the supported minimal way. The image/Chocolatey NSIS cannot consume its separate plugins, and the plugin bytes have no reviewed SHA-256 (ApplicationID.dll publishes none, nsis_tauri_utils.dll only SHA-1). This residual trust gap is recorded, not presented as a pin."
+            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 crate and NSIS template facts, a witnessed image/Chocolatey makensis build of cargo-packager's rendered pinned template with !addplugindir for the separate plugin bytes, the quarantined cargo-packager build digest, observed (trial-only) plugin digests, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
+            $lines += "Compiler selection is trial-only: the installer the trial installed was compiled by the witnessed external makensis, never by cargo-packager's private downloaded compiler. The plugin bytes have no reviewed SHA-256 (ApplicationID.dll publishes none, nsis_tauri_utils.dll only SHA-1), so that residual trust gap is recorded, not presented as a pin. Production packaging still uses cargo-packager's toolchain."
+            $lines += "The install trial requires GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted and RUNNER_TEMP, and a fresh observation directory below that temp root, before it reads account state or installs anything."
             $lines += "Not claimed: app launch, runtime data-root adoption by the app or #17, uninstaller behavior, cross-version upgrade, updater integration, Windows 11 ARM64 native installation, signing, upload, or any real user data."
           } else {
             $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. Helper tests or packaging may also have passed without proving an installed layout. The separate read-only preflight workflow is not install-layout evidence."

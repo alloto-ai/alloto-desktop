@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Offline tests for the trial-only external-NSIS rebuild (fake compiler)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+TESTS_DIR = Path(__file__).resolve().parent
+NATIVE_DIR = TESTS_DIR.parent
+if str(NATIVE_DIR) not in sys.path:
+    sys.path.insert(0, str(NATIVE_DIR))
+
+import external_nsis as external  # noqa: E402
+import layout_contract as contract  # noqa: E402
+from test_layout_contract import PLUGIN_DIGESTS  # noqa: E402
+
+CONFIG = contract.load_config()
+NAME = f"alloto-desktop_{CONFIG['version']}_x64-setup.exe"
+RENDERED = (
+    'Unicode true\r\n'
+    '!define PRODUCTNAME "Alloto"\r\n'
+    '!define OUTFILE "nsis-output.exe"\r\n'
+    '!include "FileAssociation.nsh"\r\n'
+    'OutFile "${OUTFILE}"\r\n'
+)
+CARGO_PACKAGER_BYTES = b"cargo-packager build"
+REBUILT_BYTES = b"external makensis build"
+
+
+def write_rendered(path: Path, text: str = RENDERED) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\xff\xfe" + text.encode("utf-16-le"))
+
+
+class FakeMakensis:
+    """Stand-in for the selected external compiler; no subprocess."""
+
+    def __init__(
+        self,
+        output: bytes | None = REBUILT_BYTES,
+        version: str = "v3.10",
+        probe_exit_code: int = 0,
+    ) -> None:
+        self.output = output
+        self.version = version
+        self.probe_exit_code = probe_exit_code
+        self.calls: list[tuple[Path, str]] = []
+
+    def probe(self) -> dict[str, object]:
+        return {
+            "path": contract.NSIS_IMAGE_MAKENSIS,
+            "version": self.version,
+            "probe_exit_code": self.probe_exit_code,
+        }
+
+    def compile(self, script: Path, plugin_dir: Path) -> None:
+        self.calls.append((script, str(plugin_dir)))
+        if self.output is not None:
+            (script.parent / "nsis-output.exe").write_bytes(self.output)
+
+
+class Fixture:
+    def __init__(self, root: Path) -> None:
+        self.repo = root / "repo"
+        (self.repo / "packaging" / "windows").mkdir(parents=True)
+        shutil.copyfile(TESTS_DIR.parents[4] / "Cargo.toml", self.repo / "Cargo.toml")
+        shutil.copyfile(
+            TESTS_DIR.parents[4] / "packaging" / "windows" / "Packager.toml",
+            self.repo / "packaging" / "windows" / "Packager.toml",
+        )
+        self.attempt = self.repo / "target" / "packager" / "windows-abc"
+        (self.attempt / "out").mkdir(parents=True)
+        self.installer = self.attempt / "out" / NAME
+        self.installer.write_bytes(CARGO_PACKAGER_BYTES)
+        (self.attempt / "bin").mkdir()
+        (self.attempt / "bin" / "alloto-desktop.exe").write_bytes(b"staged binary")
+        self.rendered = self.attempt / "out" / ".cargo-packager" / "nsis" / "x64" / "installer.nsi"
+        write_rendered(self.rendered)
+        self.local_app_data = root / "Local"
+        for relative in PLUGIN_DIGESTS:
+            plugin = self.local_app_data / ".cargo-packager" / relative
+            plugin.parent.mkdir(parents=True, exist_ok=True)
+            plugin.write_bytes(plugin.name.encode())
+
+
+class RebuildTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(tempfile.mkdtemp(prefix="alloto-external-nsis-"))
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        self.fixture = Fixture(self.root)
+        self.compiler = FakeMakensis()
+        # The evidence records native Windows paths; these fixtures are POSIX
+        # temp directories, so compare path text without the Windows grammar.
+        parse = patch.object(
+            contract, "parse_windows_path", side_effect=lambda raw, label: Path(raw)
+        )
+        parse.start()
+        self.addCleanup(parse.stop)
+        same = patch.object(
+            contract,
+            "same_path",
+            side_effect=lambda left, right: str(left).casefold() == str(right).casefold(),
+        )
+        same.start()
+        self.addCleanup(same.stop)
+
+    def rebuild(self) -> dict:
+        return external.rebuild(
+            self.fixture.repo,
+            "windows-x64",
+            str(self.fixture.local_app_data),
+            self.compiler,
+        )
+
+    def test_rebuild_records_the_external_compiler_and_quarantines_the_other_build(self) -> None:
+        evidence = self.rebuild()
+        self.assertEqual(evidence["schema"], contract.NSIS_EXTERNAL_BUILD_SCHEMA)
+        self.assertEqual(evidence["mode"], contract.EXTERNAL_NSIS_MODE)
+        self.assertEqual(evidence["compiler"]["version"], "v3.10")
+        self.assertIs(evidence["compiler"]["fallback_to_cargo_packager_toolchain"], False)
+        self.assertEqual(evidence["plugin_search"]["mechanism"], "!addplugindir")
+        self.assertEqual(evidence["plugin_search"]["sha256"], PLUGIN_DIGESTS)
+        self.assertEqual(
+            evidence["rendered_template"]["sha256"],
+            hashlib.sha256(self.fixture.rendered.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            self.fixture.installer.read_bytes(),
+            REBUILT_BYTES,
+        )
+        quarantined = (
+            self.fixture.rendered.parent / contract.CARGO_PACKAGER_BUILT_DIR / NAME
+        )
+        self.assertEqual(quarantined.read_bytes(), CARGO_PACKAGER_BYTES)
+        self.assertEqual(
+            evidence["cargo_packager_built"]["sha256"],
+            hashlib.sha256(CARGO_PACKAGER_BYTES).hexdigest(),
+        )
+        self.assertEqual(
+            evidence["cargo_packager_built"]["quarantined_path"], str(quarantined)
+        )
+        self.assertEqual(
+            evidence["rebuilt"]["sha256"], hashlib.sha256(REBUILT_BYTES).hexdigest()
+        )
+        self.assertEqual(len(self.compiler.calls), 1)
+        self.assertEqual(contract.external_build_errors(evidence, NAME), [])
+        written = json.loads(
+            (
+                self.fixture.attempt
+                / "out"
+                / ".cargo-packager"
+                / contract.EXTERNAL_BUILD_EVIDENCE_NAME
+            ).read_text(encoding="utf-8")
+        )
+        self.assertEqual(written["rebuilt"]["sha256"], evidence["rebuilt"]["sha256"])
+
+    def test_refuses_an_unknown_compiler_version(self) -> None:
+        self.compiler.version = "v4.2"
+        with self.assertRaisesRegex(external.BuildRefused, "makensis version"):
+            self.rebuild()
+        self.assertEqual(self.fixture.installer.read_bytes(), CARGO_PACKAGER_BYTES)
+
+    def test_refuses_when_the_compiler_produced_no_output(self) -> None:
+        self.compiler.output = None
+        with self.assertRaisesRegex(external.BuildRefused, "no compiler output"):
+            self.rebuild()
+        self.assertEqual(self.fixture.installer.read_bytes(), CARGO_PACKAGER_BYTES)
+
+    def test_refuses_identical_bytes_from_the_external_compiler(self) -> None:
+        self.compiler.output = CARGO_PACKAGER_BYTES
+        with self.assertRaisesRegex(external.BuildRefused, "identical"):
+            self.rebuild()
+
+    def test_refuses_missing_rendered_template(self) -> None:
+        self.fixture.rendered.unlink()
+        with self.assertRaisesRegex(external.BuildRefused, "rendered installer.nsi"):
+            self.rebuild()
+
+    def test_refuses_a_rendered_template_that_still_has_template_markers(self) -> None:
+        write_rendered(self.fixture.rendered, RENDERED + "!define VERSION \"{{version}}\"\r\n")
+        with self.assertRaisesRegex(external.BuildRefused, "template markers"):
+            self.rebuild()
+
+    def test_refuses_rendered_bytes_that_are_not_utf16_with_bom(self) -> None:
+        self.fixture.rendered.write_text(RENDERED, encoding="utf-8")
+        with self.assertRaisesRegex(external.BuildRefused, "UTF-16LE"):
+            self.rebuild()
+
+    def test_refuses_a_rendered_template_for_another_product(self) -> None:
+        write_rendered(
+            self.fixture.rendered,
+            RENDERED.replace('"Alloto"', '"Other"'),
+        )
+        with self.assertRaisesRegex(external.BuildRefused, "PRODUCTNAME"):
+            self.rebuild()
+
+    def test_refuses_a_missing_plugin(self) -> None:
+        (
+            self.fixture.local_app_data
+            / ".cargo-packager"
+            / "NSIS/Plugins/x86-unicode/ApplicationID.dll"
+        ).unlink()
+        with self.assertRaisesRegex(external.BuildRefused, "plugin"):
+            self.rebuild()
+
+    def test_refuses_a_preexisting_compiler_output(self) -> None:
+        (self.fixture.rendered.parent / "nsis-output.exe").write_bytes(b"stale")
+        with self.assertRaisesRegex(external.BuildRefused, "refusing to overwrite"):
+            self.rebuild()
+
+    def test_refuses_an_unknown_attempt_layout(self) -> None:
+        shutil.rmtree(self.fixture.attempt)
+        with self.assertRaisesRegex(external.BuildRefused, "packaging attempt"):
+            self.rebuild()
+
+    def test_rendered_out_file_must_be_a_plain_name(self) -> None:
+        for text, needle in (
+            ('!define OUTFILE "nsis-output.exe"', "nsis-output.exe"),
+            ('!define OUTFILE "../escape.exe"', "plain"),
+            ('!define OUTFILE ""', "plain"),
+        ):
+            with self.subTest(text=text):
+                if "plain" in needle:
+                    with self.assertRaisesRegex(external.BuildRefused, "plain"):
+                        external.rendered_out_file(text)
+                else:
+                    self.assertEqual(external.rendered_out_file(text), needle)
+
+
+class CompilerArgumentTests(unittest.TestCase):
+    def test_addplugindir_points_at_the_separate_plugin_directory(self) -> None:
+        script = Path("C:/repo/out/.cargo-packager/nsis/x64/installer.nsi")
+        arguments = external.compiler_arguments(
+            script, r"C:\Users\x\AppData\Local\.cargo-packager\NSIS\Plugins\x86-unicode"
+        )
+        self.assertEqual(
+            arguments,
+            [
+                '/X!addplugindir /x86-unicode '
+                r'"C:\Users\x\AppData\Local\.cargo-packager\NSIS\Plugins\x86-unicode"',
+                "installer.nsi",
+            ],
+        )
+
+    def test_compiler_runs_in_the_intermediates_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "installer.nsi"
+            script.write_bytes(b"\xff\xfe")
+            compiler = external.Makensis(contract.NSIS_IMAGE_MAKENSIS)
+            with patch.object(external.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                run.return_value.stdout = "ok"
+                run.return_value.stderr = ""
+                compiler.compile(script, Path(r"C:\plugins"))
+            arguments, keywords = run.call_args
+            self.assertEqual(keywords["cwd"], Path(directory))
+            self.assertEqual(arguments[0][0], contract.NSIS_IMAGE_MAKENSIS)
+            self.assertIn("!addplugindir", arguments[0][1])
+            self.assertEqual(arguments[0][2], "installer.nsi")
+
+
+if __name__ == "__main__":
+    unittest.main()
