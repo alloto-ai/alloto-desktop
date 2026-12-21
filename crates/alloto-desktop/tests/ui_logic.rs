@@ -3425,7 +3425,7 @@ fn first_save_failure_states_unconfirmed_and_no_loaded_old_key() {
 }
 
 #[test]
-fn windows_session_only_key_is_not_saved_and_asks_for_reentry() {
+fn synthetic_session_only_key_is_not_saved_and_asks_for_reentry() {
     let api = Arc::new(SyntheticCredentials::session_only());
     let mut session = key_entry_session(api.clone());
     session
@@ -3519,7 +3519,7 @@ fn interaction_required_status_is_neutral_and_suggests_load_or_reentry() {
 }
 
 #[test]
-fn windows_session_only_test_failure_is_neutral_and_asks_for_reentry() {
+fn synthetic_session_only_test_failure_is_neutral_and_asks_for_reentry() {
     for language in [Language::English, Language::Chinese] {
         let copy = Copy::new(language);
         let error = copy.key_entry_test_failure(
@@ -4095,7 +4095,7 @@ fn ordinary_test_action_validates_private_unsaved_draft_without_store_or_key_cop
 }
 
 #[test]
-fn windows_session_only_no_op_save_keeps_test_evidence() {
+fn synthetic_session_only_no_op_save_keeps_test_evidence() {
     let (port, count, handle) = loopback_sequence(vec![json_reply(r#"{"data":[{"id":"alpha"}]}"#)]);
     let api = Arc::new(SyntheticCredentials::session_only());
     let mut session = ordinary_loopback_session(port, api.clone());
@@ -4913,4 +4913,36 @@ fn about_version_is_the_built_package_version() {
     let copy = Copy::new(Language::English);
     assert_eq!(copy.about_version(), env!("CARGO_PKG_VERSION"));
     assert!(!copy.about_version().is_empty());
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_persistent_key_copy_names_credential_manager_scope_and_load() {
+    let english =
+        Copy::new(Language::English).key_entry_storage_note(CredentialAvailability::Persistent);
+    assert!(english.contains("Windows Credential Manager"));
+    assert!(english.contains("current Windows account"));
+    assert!(english.contains("not app-level isolation"));
+    assert!(english.contains("Load saved key"));
+
+    let chinese =
+        Copy::new(Language::Chinese).key_entry_storage_note(CredentialAvailability::Persistent);
+    assert!(chinese.contains("Windows 凭据管理器"));
+    assert!(chinese.contains("当前 Windows 账户"));
+    assert!(chinese.contains("不是应用级隔离"));
+    assert!(chinese.contains("载入已保存的 Key"));
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn non_windows_persistent_key_copy_keeps_keychain_wording() {
+    let english =
+        Copy::new(Language::English).key_entry_storage_note(CredentialAvailability::Persistent);
+    assert!(english.contains("system keychain"));
+    assert!(!english.contains("Windows Credential Manager"));
+
+    let chinese =
+        Copy::new(Language::Chinese).key_entry_storage_note(CredentialAvailability::Persistent);
+    assert!(chinese.contains("系统钥匙串"));
+    assert!(!chinese.contains("Windows 凭据管理器"));
 }

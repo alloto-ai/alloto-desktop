@@ -960,9 +960,9 @@ impl UiSession {
     ///
     /// This is allowed only when the loaded remember-key preference is on and
     /// the platform persists keys. A missing or unreadable preference record,
-    /// an explicit off, and Windows session-only all prevent the read. The
-    /// caller runs it on the background executor; a failure never retries by
-    /// itself.
+    /// an explicit off, and a build without a loaded preference store (such as
+    /// Windows today) all prevent the read. The caller runs it on the
+    /// background executor; a failure never retries by itself.
     pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
         if !self.remember_key_on() {
             return None;

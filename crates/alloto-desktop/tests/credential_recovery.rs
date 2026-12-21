@@ -416,7 +416,7 @@ fn wrong_kind_and_duplicate_completions_are_ignored_without_releasing_the_slot()
 }
 
 #[test]
-fn windows_session_only_never_touches_the_native_store() {
+fn synthetic_session_only_never_touches_the_native_store() {
     let api = Arc::new(SyntheticCredentials::session_only());
     let mut policy = RecoveryPolicy::new(api.availability());
 

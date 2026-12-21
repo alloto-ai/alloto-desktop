@@ -432,10 +432,19 @@ impl Copy {
     /// keeps the older session-only note through [`Copy::key_storage_note`].
     pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
         match availability {
-            CredentialAvailability::Persistent => self.text(
-                "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
-                "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
-            ),
+            CredentialAvailability::Persistent => {
+                if cfg!(target_os = "windows") {
+                    self.text(
+                        "Key 保存在 Windows 凭据管理器的 Alloto 专用条目中，属于当前 Windows 账户和本机。同一账户下的其他程序可能读取该条目，这不是应用级隔离。重启后仍需选择“载入已保存的 Key”。",
+                        "The key is saved in Windows Credential Manager under Alloto's fixed item, for the current Windows account on this computer. Other programs running as the same Windows user may read it; this is not app-level isolation. After a restart, choose Load saved key again.",
+                    )
+                } else {
+                    self.text(
+                        "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
+                        "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
+                    )
+                }
+            }
             CredentialAvailability::SessionOnly => self.text(
                 "Key 只在本次运行中使用；重启后需要重新输入，不会写入文件或其他存储。",
                 "The key is used only for this run. After a restart you must re-enter it; it is never written to a file or another store.",

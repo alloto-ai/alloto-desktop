@@ -1,10 +1,10 @@
 # `alloto_credentials`
 
-Native storage for **one** value: the Alloto API key. The crate owns only the
-macOS Keychain access; persistent Windows storage is disabled by default
-because a Credential Manager generic credential is per-user, not app-isolated.
-It does not own the GPUI app, client configuration, packaging, or network
-validation.
+Native storage for **one** value: the Alloto API key. The crate owns the macOS
+Keychain access and one fixed current-user Windows Credential Manager generic
+target. The Windows credential is persistent for the current machine and user,
+but it is per-user rather than app-isolated. It does not own the GPUI app,
+client configuration, packaging, or network validation.
 
 ## What is implemented
 
@@ -13,11 +13,12 @@ validation.
     password), service `ai.alloto.desktop`, account `api-key`; local only,
     non-synchronized, no Data Protection entitlement assumption;
   - Windows: the fixed Credential Manager generic target
-    `ai.alloto.desktop/api-key` remains defined for a future app-bound
-    implementation, but persistent storage is disabled by default.
+    `ai.alloto.desktop/api-key`, persisted with
+    `CRED_PERSIST_LOCAL_MACHINE` for the current Windows user on this machine.
 - `CredentialStore::native()` pins the macOS file keychain once and records its
   path. All queries use that exact `SecKeychain`, never the default search
-  list. Resolution failure fails closed.
+  list. Resolution failure fails closed. On Windows, construction succeeds with
+  the fixed target and performs no credential I/O.
 - A small synchronous API: `read`, `read_noninteractive`, `store`, `remove`,
   and `status` on `CredentialStore`.
 - Two read paths. `read_noninteractive` is for automatic load at startup or
@@ -80,34 +81,32 @@ unconfirmed save can leave a placeholder that is not a valid API key; the
 backend never deletes an item to roll back a save, searches another keychain,
 or writes the API key there. There is no plaintext fallback.
 
-## Windows: disabled by default
+## Windows: fixed current-user generic target
 
-A Windows Credential Manager generic credential is scoped to the logged-in
-user, not to an application. Until Alloto has a packaged/signed app identity
-with app-bound protection, `CredentialStore::native()` returns
-`CredentialError::Unavailable` on Windows and does not read, write, or delete a
-credential. The fixed-target backend code is kept for a future explicit opt-in
-once an app identity exists; it is not reachable by default. Windows
-persistence therefore remains **unpassed**; the app stays session-only, which
-is a deliberate limitation rather than a fallback.
+`CredentialStore::native()` succeeds on Windows and uses only the fixed
+`CRED_TYPE_GENERIC` target `ai.alloto.desktop/api-key` with
+`CRED_PERSIST_LOCAL_MACHINE`. The value is retained for the current Windows
+user on this machine, and a restart opens the same fixed target. Installed
+cross-version reuse remains separate and is not claimed here. There is no
+migration from another target or store, and no file, environment-variable, or
+alternate-store fallback.
 
-Blockers that must be closed before enabling persistent Windows storage:
+This is **not** an app-bound isolation guarantee. A generic credential is
+scoped to the logged-in user, not to an application. Any process running as the
+same Windows user could read or replace the target; the crate does not add a
+per-application ACL or claim one. That limitation is deliberate: it provides
+persistence for the ordinary desktop flow, not a same-user cross-app denial
+property. DPAPI and environment variables have the same per-user scope and are
+not used. Do not treat this credential as protected from another process under
+the same account.
 
-- No packaged or signed Alloto application identity. The current installer
-  target starts an unsigned executable, so there is no package identity,
-  publisher identity, or stable app-bound principal to key protection to.
-- A generic credential (`CRED_TYPE_GENERIC`) is per-user and readable by any
-  process running as that user. It has no per-application ACL, so another app
-  under the same account could read the API key.
-- DPAPI `CryptProtectData` and environment variables are also scoped to the
-  user, not to the Alloto app, and an environment variable or file would be a
-  plaintext-equivalent fallback. Neither is acceptable.
-- Windows Hello / certificate-backed protection still needs a verified Alloto
-  identity and an end-to-end close/reopen, sign-out/sign-in, package-update,
-  and cross-app-denial test on a hosted Windows guest.
-
-Do not enable the fixed-target backend, relax its ACL, or add a file/env
-fallback until those capabilities exist and have synthetic evidence.
+Credential Manager does not show a per-item authorization prompt, so
+`read_noninteractive` uses the same fixed query as `read`. The desktop app still
+requires an explicit **Load saved key** after a reopen. The current build has no
+Windows preference store, so it does not schedule an automatic startup read.
+Replacement remains explicit **Test** plus **Save**, and deletion uses the same
+`remove` call and Windows Credential Manager target. No setup-write gate is
+opened by this backend.
 
 ## Deliberately absent
 
@@ -126,9 +125,9 @@ fallback until those capabilities exist and have synthetic evidence.
 ```rust
 use alloto_credentials::{ApiKey, CredentialStore, ReadOutcome};
 
-let store = CredentialStore::native()?; // Windows: Unavailable by default
+let store = CredentialStore::native()?; // macOS Keychain or Windows generic target
 let key = ApiKey::parse(user_input)?;
-store.store(&key)?; // macOS first save creates; later calls replace
+store.store(&key)?; // first save creates; later calls replace in place
 
 // Startup / background: never prompts; a locked or unauthorized item is a
 // typed error and the stored item is left untouched.
@@ -157,8 +156,8 @@ The desktop adapter must:
 
 1. Resolve `CredentialStore::native()?` once and keep it as one
    `Arc<CredentialStore>` for the process. Construction can fail closed on
-   macOS if the keychain is unavailable, and on Windows it always fails closed
-   until an app identity exists.
+   macOS if the keychain is unavailable. On Windows it succeeds with the fixed
+   current-user generic target and is inert until the first operation.
 2. Call it from a background task (`cx.background_executor()` or equivalent),
    never from a GPUI render/update closure, and deliver the typed result back
    to the foreground through a channel.
@@ -177,10 +176,10 @@ The desktop adapter must:
    A background read cannot distinguish a locked keychain from an item that
    this build is not yet authorized to decrypt, so after an app update also
    offer the explicit Authorize or re-enter actions. Treat `AccessDenied` as a
-   refusal or cancelled prompt; it can mean the user must reauthorize the item
-   or re-enter the key. On Windows,
-   `Unavailable` from `native()` means persistent storage is intentionally
-   disabled. Never fall back to a file, environment variable, or another store.
+   refusal or cancelled prompt; on macOS it can mean the user must reauthorize
+   the item or re-enter the key. `Unavailable` from `native()` means this
+   target has no native Alloto store. Never fall back to a file, environment
+   variable, or another store.
 6. Map outcomes into the UI without adding the key or the stored bytes to
    reports. The UI's `ApiKey` and this crate's `ApiKey` are distinct on purpose;
    expose the secret only at the HTTP call site.
@@ -197,7 +196,8 @@ cargo fmt --all --check
 
 The normal macOS/Windows desktop CI covers the inert unit tests through
 `cargo nextest --workspace`. The dedicated `credentials-native` workflow covers
-the native tests and the app-bound cross-build denial check.
+the native tests, the Windows synthetic Credential Manager lifecycle, and the
+macOS app-bound cross-build denial check.
 
 ## Native tests (disposable environment only)
 
@@ -206,7 +206,10 @@ environment. They refuse to run unless `ALLOTO_NATIVE_CREDENTIAL_TEST=1` is set
 and either:
 
 - `GITHUB_ACTIONS=true` with `RUNNER_ENVIRONMENT=github-hosted`, or
-- `ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1` inside a disposable macOS VM.
+- `ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1` inside a disposable macOS VM
+  for the macOS tests.
+
+The Windows test accepts only the GitHub-hosted form.
 
 The macOS test creates a temporary keychain with a test-only password, makes it
 the user default, disables interaction, removes the item at the start, and
@@ -301,8 +304,22 @@ captures a dialog and performs no GUI input. Ordinary-window save/test also
 remains unverified; it needs an approved isolated endpoint. The real application
 path and reauthorization remain unproven.
 
-The Windows test checks that `CredentialStore::native()` returns
-`CredentialError::Unavailable` and does not touch Credential Manager.
+The Windows test runs only on a GitHub-hosted Windows runner with
+`ALLOTO_NATIVE_CREDENTIAL_TEST=1`:
+
+```sh
+cargo test --locked -p alloto-credentials --test windows_native \
+  -- --test-threads=1 --nocapture
+```
+
+It removes only the fixed Alloto target at the start, verifies Missing, saves a
+synthetic key, reads it in this process and in a fresh test process, replaces
+it with a second synthetic key, deletes it, and verifies Missing again. A drop
+guard removes only that owned target. It never enumerates Credential Manager,
+reads another target, or cleans anything else. This is same-build plus
+fresh-process evidence. It does not prove installed cross-version reuse: that
+still requires two distinct persistence-capable pins and an installed upgrade
+run, which remains separate.
 
 Do not run these tests on a developer machine. For a disposable Tart guest
 without a Rust toolchain or network, build the test binary and the three helper

@@ -6,7 +6,7 @@
 //! | Platform | Native store | Identity |
 //! | --- | --- | --- |
 //! | macOS | pinned user-domain default file Keychain | service [`SERVICE`], account [`ACCOUNT`] |
-//! | Windows | disabled by default; the generic target is per-user, not app-isolated | target `ai.alloto.desktop/api-key` |
+//! | Windows | current-user generic Credential Manager credential, `CRED_PERSIST_LOCAL_MACHINE` | target `ai.alloto.desktop/api-key` |
 //!
 //! There is no file, environment-variable, CLI-argument, or alternate-store
 //! fallback. On other targets construction fails closed with
@@ -47,10 +47,13 @@
 //! backend returns an error without looking for or deleting a rollback target.
 //! There is no plaintext fallback.
 //!
-//! Windows Credential Manager generic credentials are scoped to the logged-in
-//! user, not to an application. Until Alloto has a packaged/signed app identity
-//! with app-bound protection, [`CredentialStore::native`] fails closed on
-//! Windows and does not persist a key.
+//! On Windows, [`CredentialStore::native`] succeeds and uses only the fixed
+//! generic target with `CRED_PERSIST_LOCAL_MACHINE` for the current machine and
+//! user. Construction is inert; a read, status, save, or remove call opens the
+//! target. The backend does not enumerate credentials, migrate from another
+//! store, or fall back. A generic credential is scoped to the logged-in Windows
+//! user, not to an application: another process under the same user could read
+//! or replace it. This is persistence, not an app-bound isolation guarantee.
 //!
 //! # Blocking and GPUI integration
 //!
@@ -73,10 +76,9 @@
 //! 4. Treat [`CredentialError::InteractionRequired`] as "ask the user to unlock
 //!    and retry later", not as a reason to read a file or fall back. Treat
 //!    [`CredentialError::AccessDenied`] as a refusal or cancelled prompt; on a
-//!    different app build it can mean the user must reauthorize or re-enter the
-//!    key. On Windows, [`CredentialError::Unavailable`] from
-//!    [`CredentialStore::native`] means persistent storage is intentionally
-//!    disabled.
+//!    different macOS app build it can mean the user must reauthorize or
+//!    re-enter the key. [`CredentialError::Unavailable`] from
+//!    [`CredentialStore::native`] means this target has no native Alloto store.
 //!
 //! # Secret handling
 //!
@@ -106,7 +108,7 @@ pub use backend::{CredentialStatus, ReadOutcome, RemoveOutcome};
 pub use error::{CredentialError, KeyIssue};
 pub use secret::{ApiKey, MAX_SECRET_BYTES};
 
-/// Fixed Keychain service / Credential Manager target prefix.
+/// Fixed Keychain service and Credential Manager target.
 ///
 /// This identity belongs to Alloto only. Do not derive it from a client name,
 /// a URL, an account name, or user input.
@@ -171,9 +173,11 @@ impl CredentialStore {
     /// Create the store for the current platform.
     ///
     /// On macOS this resolves the user-domain default file keychain once,
-    /// records its path, and fails closed if it is unavailable. It does not
-    /// read, store, or delete a key. On Windows and on any other target it
-    /// fails closed with [`CredentialError::Unavailable`].
+    /// records its path, and fails closed if it is unavailable. On Windows
+    /// this succeeds with the fixed current-user generic target and touches no
+    /// credential. On any other target it fails closed with
+    /// [`CredentialError::Unavailable`]. Construction never reads, stores, or
+    /// deletes a key.
     pub fn native() -> Result<Self, CredentialError> {
         Ok(Self {
             backend: Box::new(platform::NativeBackend::new()?),
@@ -205,9 +209,11 @@ impl CredentialStore {
     /// [`CredentialError::AccessDenied`]; the stored item is left unchanged and
     /// the user can then choose to authorize access or re-enter the key.
     ///
-    /// If interaction was already disabled by the caller, this method leaves it
-    /// disabled. Missing and found remain outcomes, not errors. There is no
-    /// fallback store and nothing is written.
+    /// On Windows, Credential Manager has no per-item authorization prompt, so
+    /// this is the same fixed read as [`read`](Self::read). If interaction was
+    /// already disabled by the caller, this method leaves it disabled. Missing
+    /// and found remain outcomes, not errors. There is no fallback store and
+    /// nothing is written.
     pub fn read_noninteractive(&self) -> Result<ReadOutcome, CredentialError> {
         let _gate = lock_native();
         self.backend.read_noninteractive()
@@ -221,6 +227,10 @@ impl CredentialStore {
     /// that item. A different app build may be denied or require
     /// reauthorization; the caller must then ask the user to allow access or
     /// re-enter the key.
+    ///
+    /// On Windows the first call creates the fixed generic target and later
+    /// calls replace it in place for the current machine and user. There is no
+    /// import from another target and no rollback delete.
     ///
     /// If the operating system cannot create or update the item, the call
     /// returns a typed error and never writes a file, an environment variable,
@@ -245,10 +255,10 @@ impl CredentialStore {
 
     /// Check whether the fixed Alloto key exists without returning it.
     ///
-    /// On macOS this uses an attributes-only Keychain query. On Windows the
-    /// persistent backend is disabled by default; if a future build enables it,
-    /// the fixed blob is read into the OS buffer and immediately freed without
-    /// parsing or exposing it.
+    /// On macOS this uses an attributes-only Keychain query. On Windows
+    /// Credential Manager has no metadata-only presence call, so the fixed blob
+    /// is read into the OS buffer, scrubbed, and freed without parsing or
+    /// exposing it. Neither path enumerates another item.
     pub fn status(&self) -> Result<CredentialStatus, CredentialError> {
         let _gate = lock_native();
         self.backend.status()
