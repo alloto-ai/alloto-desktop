@@ -2,8 +2,9 @@
 //!
 //! The backend uses one fixed generic target, `ai.alloto.desktop/api-key`,
 //! with `CRED_PERSIST_LOCAL_MACHINE` for the current machine and user. It
-//! calls `CredReadW`, `CredWriteW`, and `CredDeleteW` for that target only;
-//! this module never calls `CredEnumerateW` and never reads or deletes another
+//! calls `CredReadW`, `CredWriteW`, and `CredDeleteW` for that target only in
+//! the product; an ignored unit-test fixture uses a disjoint target instead.
+//! This module never calls `CredEnumerateW` and never reads or deletes another
 //! application's credential.
 //!
 //! A generic credential is scoped to the logged-in Windows user, not to an
@@ -34,19 +35,36 @@ use crate::error::{CredentialError, KeyIssue};
 use crate::secret::{ApiKey, MAX_SECRET_BYTES};
 use crate::{ACCOUNT, WINDOWS_TARGET};
 
-pub(crate) struct NativeBackend;
+#[cfg(test)]
+mod native_test;
+
+pub(crate) struct NativeBackend {
+    #[cfg(test)]
+    test_target: Option<String>,
+}
 
 impl NativeBackend {
     pub(crate) fn new() -> Result<Self, CredentialError> {
         // Construction is inert. The fixed target is opened only by an
         // explicit read, status, save, or remove call.
-        Ok(Self)
+        Ok(Self {
+            #[cfg(test)]
+            test_target: None,
+        })
+    }
+
+    fn target(&self) -> &str {
+        #[cfg(test)]
+        if let Some(target) = &self.test_target {
+            return target;
+        }
+        WINDOWS_TARGET
     }
 }
 
 impl Backend for NativeBackend {
     fn read(&self) -> Result<ReadOutcome, CredentialError> {
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let mut raw: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
         if ok == 0 {
@@ -87,7 +105,7 @@ impl Backend for NativeBackend {
     }
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
-        let mut target = wide(WINDOWS_TARGET);
+        let mut target = wide(self.target());
         let mut user = wide(ACCOUNT);
         let size = u32::try_from(key.expose().len())
             .map_err(|_| CredentialError::InvalidKey(KeyIssue::TooLong))?;
@@ -111,7 +129,7 @@ impl Backend for NativeBackend {
     }
 
     fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         if ok != 0 {
             return Ok(RemoveOutcome::Removed);
@@ -127,9 +145,9 @@ impl Backend for NativeBackend {
 
     fn status(&self) -> Result<CredentialStatus, CredentialError> {
         // Credential Manager has no metadata-only presence call. Read the
-        // fixed target and let the guard free the blob; never parse or expose
+        // target and let the guard free the blob; never parse or expose
         // it here, so presence does not depend on the stored bytes being valid.
-        let target = wide(WINDOWS_TARGET);
+        let target = wide(self.target());
         let mut raw: *mut CREDENTIALW = ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
         if ok == 0 {
@@ -217,7 +235,8 @@ mod tests {
 
     #[test]
     fn construction_is_available_without_touching_credential_manager() {
-        assert!(NativeBackend::new().is_ok());
+        let backend = NativeBackend::new().expect("inert native backend");
+        assert_eq!(backend.target(), "ai.alloto.desktop/api-key");
     }
 
     #[test]

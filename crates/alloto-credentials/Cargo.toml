@@ -38,3 +38,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Security_Credentials",
 ] }
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+# OS randomness for the disjoint, per-run native fixture target.
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography"] }

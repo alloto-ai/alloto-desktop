@@ -1261,19 +1261,14 @@ impl Copy {
     /// for the current Windows account, but this build has no Windows
     /// preference store, so there is no automatic remember choice to show.
     pub fn settings_native_windows_heading(self) -> &'static str {
-        self.text(
-            "Windows 账户中已保存的 Key",
-            "Saved key on this Windows account",
-        )
+        self.text("Windows API Key 存储", "Windows API key storage")
     }
 
-    /// Replaces the disabled remember-key switch on native Windows with the
-    /// true behavior: the key is saved for the current Windows account, and a
-    /// reopen loads it only after the explicit action.
+    /// Explains how to load a key after restart without assuming one exists.
     pub fn settings_native_windows_load_note(self) -> &'static str {
         self.text(
-            "Key 保存在当前 Windows 账户的凭据管理器中；重启后请在连接页手动选择“载入已保存的 Key”。这里没有自动记住开关。",
-            "The key is saved in Credential Manager for the current Windows account. After a restart, choose Load saved key on the connect screen; there is no automatic remember switch here.",
+            "如果已保存 Key，重启后请在连接页选择“载入已保存的 Key”，从当前 Windows 账户的凭据管理器中手动载入。此版本不会自动载入。",
+            "If you saved a key, choose Load saved key on the connect screen after restarting to load it from Credential Manager for the current Windows account. This build does not load it automatically.",
         )
     }
 

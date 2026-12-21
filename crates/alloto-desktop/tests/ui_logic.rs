@@ -4948,25 +4948,36 @@ fn non_windows_persistent_key_copy_keeps_keychain_wording() {
 }
 
 #[test]
-fn native_windows_settings_load_note_is_bilingual_and_names_manual_load() {
-    let english = Copy::new(Language::English).settings_native_windows_load_note();
+fn native_windows_settings_storage_copy_does_not_assume_a_saved_key() {
+    let copy = Copy::new(Language::English);
+    let english = copy.settings_native_windows_load_note();
     assert!(english.contains("Credential Manager"));
     assert!(english.contains("current Windows account"));
-    assert!(english.contains("Load saved key"));
+    assert!(
+        english.starts_with("If you saved a key, choose Load saved key"),
+        "manual Load must be conditional on a previously saved key"
+    );
     assert!(!english.to_lowercase().contains("disabled"));
+    assert!(!copy.settings_native_windows_heading().contains("Saved key"));
 
-    let chinese = Copy::new(Language::Chinese).settings_native_windows_load_note();
+    let copy = Copy::new(Language::Chinese);
+    let chinese = copy.settings_native_windows_load_note();
     assert!(chinese.contains("Windows 账户"));
     assert!(chinese.contains("凭据管理器"));
-    assert!(chinese.contains("载入已保存的 Key"));
+    assert!(
+        chinese.starts_with("如果已保存 Key，重启后请在连接页选择“载入已保存的 Key”"),
+        "只有已保存 Key 才需要手动载入"
+    );
+    assert!(!copy.settings_native_windows_heading().contains("已保存"));
 }
 
 #[cfg(target_os = "windows")]
 #[test]
 fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch() {
     for language in [Language::English, Language::Chinese] {
+        let credentials = Arc::new(SyntheticCredentials::persistent(None));
         let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), language)
-            .with_key_entry(Arc::new(SyntheticCredentials::persistent(None)));
+            .with_key_entry(credentials.clone());
         assert_eq!(
             session.key_entry_availability(),
             Some(CredentialAvailability::Persistent),
@@ -5001,6 +5012,10 @@ fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch
                 .iter()
                 .any(|line| line == copy.settings_remember_note()),
             "there is no automatic remember choice to promise"
+        );
+        assert!(
+            credentials.calls().is_empty(),
+            "Settings must not read the store"
         );
     }
 }

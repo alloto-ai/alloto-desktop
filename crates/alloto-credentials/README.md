@@ -201,9 +201,10 @@ macOS app-bound cross-build denial check.
 
 ## Native tests (disposable environment only)
 
-The native tests write the fixed Alloto identity only in a disposable
-environment. They refuse to run unless `ALLOTO_NATIVE_CREDENTIAL_TEST=1` is set
-and either:
+The native tests write only in a disposable environment: macOS uses the fixed
+Alloto identity inside a temporary keychain, and Windows uses a disjoint
+test-only target. They refuse to run unless `ALLOTO_NATIVE_CREDENTIAL_TEST=1`
+is set and either:
 
 - `GITHUB_ACTIONS=true` with `RUNNER_ENVIRONMENT=github-hosted`, or
 - `ALLOTO_NATIVE_CREDENTIAL_TEST_DISPOSABLE_VM=1` inside a disposable macOS VM
@@ -304,26 +305,30 @@ captures a dialog and performs no GUI input. Ordinary-window save/test also
 remains unverified; it needs an approved isolated endpoint. The real application
 path and reauthorization remain unproven.
 
-The Windows test runs only on a GitHub-hosted Windows runner with
-`ALLOTO_NATIVE_CREDENTIAL_TEST=1`:
+The ignored Windows unit-test fixture runs only on a GitHub-hosted Windows
+runner with `ALLOTO_NATIVE_CREDENTIAL_TEST=1`:
 
 ```sh
-cargo test --locked -p alloto-credentials --test windows_native \
-  -- --test-threads=1 --nocapture
+cargo test --locked -p alloto-credentials --lib -- \
+  --exact platform::windows::native_test::windows_credential_lifecycle --ignored --nocapture
 ```
 
-It first reads the fixed Alloto target. If that target is already present or
-unreadable, it refuses without deleting anything. Otherwise it verifies
-Missing, saves a synthetic key, reads it in this process and in a fresh test
-process that must print the exact `fresh_process_read=MATCH` marker, replaces
-it with a second synthetic key, deletes it, and verifies Missing again. Cleanup
-is armed only after the first save is confirmed, and the guard deletes only
-when the current value is one of the two synthetic keys; it never removes an
-unknown or concurrently replaced value. It never enumerates Credential Manager,
-reads another target, or cleans anything else. This is same-build, same-logon
-plus fresh-process evidence. It does not prove installed cross-version reuse:
-that still requires two distinct persistence-capable pins and an installed
-upgrade run, which remains separate.
+The fixed product target must report Missing before and after the run; it is
+never written or deleted. The fixture uses the same backend operations with a
+target under the disjoint `alloto-ci-credential-fixture/v1/` prefix and a fresh
+128-bit nonce from the Windows system RNG. Only the reading child receives
+that nonce. The alternate target is compiled into unit tests only; the product
+has no target override.
+
+The parent verifies Missing, saves a synthetic key, and requires the fresh
+child to exit successfully and print one exact `fresh_process_read=MATCH` line.
+It then replaces the value, deletes the fixture target, and verifies Missing.
+`CredDeleteW` cannot compare and delete. There is no rollback or sweep; a failed
+run can leave a synthetic item on the disposable runner. The Windows CI step
+requires both Cargo success and one exact `windows_credential_lifecycle=COMPLETE`
+line from the parent before reporting success. No key values are logged. This
+is test-only, same-build, same-logon and fresh-process evidence, not installed
+cross-version reuse.
 
 Do not run these tests on a developer machine. For a disposable Tart guest
 without a Rust toolchain or network, build the test binary and the three helper
