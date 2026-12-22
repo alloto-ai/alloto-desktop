@@ -946,14 +946,27 @@ def failure_markers(parsed: dict) -> list[str]:
 
 def grouped_failure_marks(parsed: dict) -> str:
     # Report only the product's fixed mark vocabulary, never the trigger log's raw suffixes.
-    marks = {
-        f"{MARKER_REFUSED} {entry}" if re.fullmatch(
+    marks = set()
+    for entry in parsed["refused"]:
+        refusal, _, detail = entry.partition(" detail=")
+        if not re.fullmatch(
             r"stage=(guard|check|download|restart) reason="
             r"(Guard|Command|Network|FileBusy|PermissionDenied|Conflict|UnsafePath|"
-            r"UnsupportedReplace|RecoveryRequired|Unknown)", entry
-        ) else MARKER_REFUSED
-        for entry in parsed["refused"]
-    }
+            r"UnsupportedReplace|RecoveryRequired|Unknown)", refusal
+        ):
+            marks.add(MARKER_REFUSED)
+            continue
+        if refusal == "stage=restart reason=Conflict" and re.fullmatch(
+            r"staged-mismatch|archive-(app|checksum|decoded|destination|duplicate|empty|escape|"
+            r"executable|expanded|extension|extract|file-size|format|gzip|headers|link|members|"
+            r"mode|owner|path|plist|shape|size|terminator|trailing|tree|truncated|type)|"
+            r"preflight-(UnsupportedPlatform|InvalidOfferedVersion|UnsafePath|TeamMismatch|"
+            r"WrongIdentifier|WrongExecutable|WrongPackageType|WrongVersion|UnsupportedMinimumOs|"
+            r"ArchitectureMismatch|Signature\((Unavailable|Rejected|IdentityUnreadable|TeamMissing|"
+            r"TeamMismatch|MetadataUnreadable|MetadataInvalid)\))", detail
+        ):
+            refusal = entry
+        marks.add(f"{MARKER_REFUSED} {refusal}")
     marks.update(marker for key, marker in (
         ("integrity_rejected_stages", MARKER_INTEGRITY_REJECTED),
         ("no_ready", MARKER_NO_READY),

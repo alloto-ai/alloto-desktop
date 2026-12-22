@@ -14,10 +14,10 @@ the product-owned, nondefault coverage fixture enabled. The real
 ``cargo-packager 0.11.8`` run must still emit the ordinary
 ``Alloto_<version>_x64.app.tar.gz`` update payload. The disposable fixture
 helper and app are then ad-hoc signed and the archive is rebuilt with the
-same recipe. The script verifies the single native x86_64 Mach-O slice,
-the bundle version/identifier/minimum, the embedded macOS 12.0 build command,
-and that the archive contains exactly that app bundle with the same
-executable and helper digests.
+named-output tar recipe used for sealed packages. The script verifies the
+single native x86_64 Mach-O slice, the bundle version/identifier/minimum,
+the embedded macOS 12.0 build command, and that the archive contains exactly
+that app bundle with the same executable and helper digests.
 
 It never installs, mounts, launches, upgrades, rolls back, uploads, or
 publishes a package, and it never reads a real client config, credential,
@@ -420,9 +420,9 @@ def seal_fixture_payload(app: Path, archive: Path) -> None:
     for path, identifier in ((helper, f"{BUNDLE_IDENTIFIER}.update-helper"), (app, BUNDLE_IDENTIFIER)):
         run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
              "--identifier", identifier, str(path)], env={})
-    with archive.open("wb") as stream:
-        subprocess.run(["/usr/bin/tar", "-czf", "-", app.name], cwd=app.parent,
-                       stdout=stream, env={"COPYFILE_DISABLE": "1"}, check=True)
+    # A '-' output adds zero padding after the gzip member, rejected by the updater.
+    run(["/usr/bin/tar", "-czf", str(archive), app.name], cwd=app.parent,
+        env={"COPYFILE_DISABLE": "1"})
 
 
 def build_side(

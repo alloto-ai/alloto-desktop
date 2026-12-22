@@ -129,8 +129,10 @@ that begin with `--`) and the real `cargo-packager 0.11.8` executable.
 
 The Intel packager output is unsigned. In each disposable attempt, `build.py`
 ad-hoc signs the nested helper first, then the outer app, and rebuilds the
-trial archive with the same tar recipe. The manifest and fixture signer use
-these exact sealed bytes; the unused DMG and release packaging are unchanged.
+trial archive using tar's named-output form, as for sealed release packages.
+This avoids stdout's zero padding after the gzip member. The manifest and
+fixture signer use these exact sealed bytes; the unused DMG and release
+packaging are unchanged.
 
 For each side it verifies:
 

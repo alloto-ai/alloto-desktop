@@ -581,7 +581,7 @@ fn preflight_arch(arch: Arch) -> Architecture {
 #[cfg(target_os = "macos")]
 fn map_activation_error(error: inplace::ActivationError) -> Issue {
     use inplace::ActivationError;
-    let code = match error {
+    let code = match &error {
         ActivationError::Unsupported(_) => ErrorCode::UnsupportedReplace,
         ActivationError::UnsafePath => ErrorCode::UnsafePath,
         ActivationError::PermissionDenied => ErrorCode::PermissionDenied,
@@ -596,7 +596,15 @@ fn map_activation_error(error: inplace::ActivationError) -> Issue {
         ActivationError::Helper(_) => ErrorCode::UnsupportedReplace,
         ActivationError::Io(_) => ErrorCode::Unknown,
     };
-    Issue::new(code)
+    let issue = Issue::new(code);
+    #[cfg(feature = "inplace-update-test")]
+    let issue = match error {
+        ActivationError::Preflight(reason) => issue.with_detail(format!("preflight-{reason:?}")),
+        ActivationError::StagedMismatch => issue.with_detail("staged-mismatch"),
+        ActivationError::Archive(reason) => issue.with_detail(format!("archive-{reason}")),
+        _ => issue,
+    };
+    issue
 }
 
 /// Convert the transport's bounded artifact progress into the UI's clamped
@@ -1403,10 +1411,18 @@ pub mod hosted {
                 0
             }
             Err(issue) => {
-                eprintln!(
-                    "ALLOTO_UPDATE_TEST_REFUSED stage=restart reason={:?}",
-                    issue.code
-                );
+                // Restart only supplies detail for fixed activation refusal tags.
+                if let Some(detail) = issue.detail {
+                    eprintln!(
+                        "ALLOTO_UPDATE_TEST_REFUSED stage=restart reason={:?} detail={detail}",
+                        issue.code
+                    );
+                } else {
+                    eprintln!(
+                        "ALLOTO_UPDATE_TEST_REFUSED stage=restart reason={:?}",
+                        issue.code
+                    );
+                }
                 1
             }
         }
