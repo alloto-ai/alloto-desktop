@@ -51,14 +51,15 @@ use windows_sys::Win32::Security::{
     WinLocalSystemSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ALL_ACCESS, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
-    FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
-    FILE_WRITE_DATA, FILE_WRITE_EA, FileDispositionInfo, FileDispositionInfoEx, GetDriveTypeW,
-    GetFileInformationByHandle, GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE,
-    SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS,
+    FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DELETE_CHILD, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+    FileDispositionInfo, FileDispositionInfoEx, GetDriveTypeW, GetFileInformationByHandle,
+    GetVolumeInformationByHandleW, READ_CONTROL, SYNCHRONIZE, SetFileInformationByHandle,
+    WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemServices::{
@@ -69,8 +70,23 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 use super::{CapturedRead, DirectoryIdentity, ErrorCode, FileIdentity, Issue, ObjectIdentity};
 
-// No public constant is exported by windows-sys for this access mask.
-const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+// Directory handles are never opened with DELETE or MAXIMUM_ALLOWED.
+// `FILE_RENAME_INFORMATION` documents the rename root as `traverse |
+// read-attribute`, and the I/O manager then opens the target directory again
+// relative to it with `FILE_WRITE_DATA | SYNCHRONIZE` while sharing read and
+// write only (no delete). A retained directory handle that also holds DELETE
+// therefore collides with that second open (`STATUS_SHARING_VIOLATION`);
+// `MAXIMUM_ALLOWED` silently grants DELETE on an owner-controlled directory.
+// Ancestors only need to be traversed and identified. The retained parent also
+// reads its owner/DACL and creates files and private subdirectories;
+// `FILE_ADD_FILE` is `FILE_WRITE_DATA`, which `NtFlushBuffersFile` also
+// requires to flush the directory after a rename.
+const DIR_TRAVERSE_ACCESS: u32 = FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+const DIR_PARENT_ACCESS: u32 =
+    DIR_TRAVERSE_ACCESS | READ_CONTROL | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY;
+// A directory created only to return its verified handle never resolves
+// children or creates entries through it.
+const DIR_CREATED_ACCESS: u32 = FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 const OBJECT_INHERIT_ACE: u8 = 0x01;
 const CONTAINER_INHERIT_ACE: u8 = 0x02;
 const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -674,7 +690,7 @@ pub(super) fn create_private_directory(path: &Path) -> Result<(), Issue> {
         &parent.dir,
         name,
         path,
-        MAXIMUM_ALLOWED | SYNCHRONIZE,
+        DIR_CREATED_ACCESS,
         FILE_ATTRIBUTE_NORMAL,
         FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
         FILE_CREATE,
@@ -857,7 +873,7 @@ impl PinnedParent {
         let mut dir = nt_open(
             None,
             OsStr::new(&device_root),
-            MAXIMUM_ALLOWED | SYNCHRONIZE,
+            DIR_TRAVERSE_ACCESS,
             DIR_OPTIONS,
         )
         .map_err(|status| status_issue(path, status))?;
@@ -869,11 +885,19 @@ impl PinnedParent {
             device: root.device,
             inode: root.inode,
         });
-        for component in relative.components() {
+        let mut components = relative.components().peekable();
+        while let Some(component) = components.next() {
             let Component::Normal(name) = component else {
                 return Err(unsafe_path(path));
             };
-            let next = match nt_open(Some(&dir), name, MAXIMUM_ALLOWED | SYNCHRONIZE, DIR_OPTIONS) {
+            // Only the retained directory is used to create entries and prove
+            // its owner; every ancestor is traversed and identified.
+            let access = if components.peek().is_none() {
+                DIR_PARENT_ACCESS
+            } else {
+                DIR_TRAVERSE_ACCESS
+            };
+            let next = match nt_open(Some(&dir), name, access, DIR_OPTIONS) {
                 Ok(next) => next,
                 Err(status) if missing(status) => return Ok(None),
                 Err(status) => return Err(status_issue(path, status)),
@@ -1321,6 +1345,34 @@ mod tests {
         assert_eq!(
             disk_path(Path::new(r"C:\dir\file")),
             Some((b'C', PathBuf::from(r"C:\"), PathBuf::from(r"dir\file")))
+        );
+    }
+
+    #[test]
+    fn directory_masks_never_request_delete_or_maximum_allowed() {
+        // A rename target open shares read and write only, so a retained
+        // directory handle that holds DELETE turns the rename into a sharing
+        // violation. MAXIMUM_ALLOWED would grant DELETE on an owner's folder.
+        const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+        for (name, mask) in [
+            ("traverse", DIR_TRAVERSE_ACCESS),
+            ("parent", DIR_PARENT_ACCESS),
+            ("created", DIR_CREATED_ACCESS),
+        ] {
+            assert_eq!(mask & (DELETE | MAXIMUM_ALLOWED), 0, "{name}");
+            assert_eq!(mask & SYNCHRONIZE, SYNCHRONIZE, "{name}");
+            assert_eq!(mask & FILE_READ_ATTRIBUTES, FILE_READ_ATTRIBUTES, "{name}");
+        }
+        // Relative opens need traverse; the retained parent also creates files
+        // and private subdirectories and reads its owner and DACL.
+        assert_eq!(DIR_TRAVERSE_ACCESS & FILE_TRAVERSE, FILE_TRAVERSE);
+        let parent = FILE_TRAVERSE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | READ_CONTROL;
+        assert_eq!(DIR_PARENT_ACCESS & parent, parent);
+        assert_eq!(DIR_CREATED_ACCESS & READ_CONTROL, READ_CONTROL);
+        assert_eq!(
+            DIR_CREATED_ACCESS & (FILE_TRAVERSE | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY),
+            0,
+            "a created directory handle cannot create children"
         );
     }
 
