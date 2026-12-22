@@ -20,9 +20,11 @@ Each of the 16 installed-upgrade cells records three independent checks:
 Settings, Key, and install/relaunch. A whole cell is `passed` only when every
 applicable check has sufficient evidence *and* all three checks cite one common
 exact old/new commit pair. Local and hosted checks may coexist in a cell, but
-differing pairs never make a whole pass. Until then a non-gated cell derives
-`pending`; the four post-upgrade-undo cells derive `blocked` while the setup
-write gate is closed. No Key pass is claimed for any historical probe.
+differing pairs never make a whole pass. Until then a cell derives `pending`;
+the four post-upgrade-undo cells derive `blocked` only while a setup write gate
+is closed. The committed matrix records that gate open on main baseline #97, so
+those four cells are `pending` for their own evidence and #17, not gate-blocked.
+No Key pass is claimed for any historical probe.
 
 On macOS, a Key check passes only on signed old/new isolated probes that use
 the synthetic identifier `ai.alloto.desktop.keychain-test`, read the same
@@ -35,10 +37,13 @@ may be used. Evidence is either an exact GitHub-hosted Actions run URL or a
 local evidence path, always paired with the exact source commits; an empty
 evidence reference is rejected. A build, a synthetic fixture (#87), or a hosted
 smoke (#91) is not ordinary cross-version Key proof. The four
-post-upgrade-undo cells stay blocked until the setup write gate is open (#89
-merged but the gate is false) and #17 lands, and imported evidence may not
-sneak a passing check into them. The per-macOS-architecture signing and
-notarization status is recorded outside the 16 cells because the user
+post-upgrade-undo cells stay `pending` until #17 and their own evidence land;
+the setup write gate itself is verified open at main baseline #97
+(e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0), where both
+core and desktop CLI `SETUP_WRITES_AVAILABLE` are true. Imported evidence still
+may not invent a passing check without that evidence. The
+per-macOS-architecture signing and notarization status is recorded outside the
+16 cells because the user
 macOS-signing environment and all its secrets are still outstanding; a
 transient #90 run is not Apple signing or notarization.
 """
@@ -106,11 +111,20 @@ KEY_PROBE_FIELDS = ("signed_old", "signed_new", "same_synthetic_item", "removal_
 SIGNING_TARGETS = ("macos-arm64", "macos-x64")
 VALID_SIGNING_STATUSES = {"blocked", "pending", "failed"}
 
-# A cell cannot pass while its product gate is closed. #89 is merged, but the
-# setup write gate is still false at this revision, so all four reversal cells
-# wait for #17 and the gate.
+# The setup write gate is a product flag, not matrix evidence. It is verified
+# open at main baseline #97, where both core and desktop CLI
+# SETUP_WRITES_AVAILABLE are true. This branch records that baseline without
+# changing product code. The four reversal cells are therefore pending for #17
+# and their own evidence, not gate-blocked; tests retain the closed-gate branch
+# with synthetic fixtures.
+SETUP_WRITE_GATE_BASELINE = {
+    "pr": 97,
+    "ref": "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0",
+    "core_setup_writes_available": True,
+    "desktop_cli_setup_writes_available": True,
+}
 MODE_GATES = {
-    "post-upgrade-undo": {"gate": "setup-write-gate", "open": False},
+    "post-upgrade-undo": {"gate": "setup-write-gate", "open": True},
 }
 
 MATRIX_CONSTRAINTS = {
@@ -507,8 +521,8 @@ def _validate_checks(
             check = checks.get(check_id)
             if isinstance(check, dict) and check.get("status") in {"passed", "passed-reauth"}:
                 errors.append(
-                    f"{where}.{check_id} cannot pass while the {gate['gate']} is closed "
-                    f"(#89 merged but the gate is false); keep it blocked"
+                    f"{where}.{check_id} cannot pass while the {gate['gate']} is closed; "
+                    "keep it blocked"
                 )
     return errors
 
@@ -807,8 +821,8 @@ def validate_evidence(evidence: Any, matrix: dict[str, Any]) -> list[str]:
                 check = merged.get(check_id)
                 if isinstance(check, dict) and check.get("status") in {"passed", "passed-reauth"}:
                     errors.append(
-                        f"evidence.cells[{key}].{check_id} cannot pass while the {gate['gate']} is closed "
-                        f"(#89 merged but the gate is false); keep it blocked"
+                        f"evidence.cells[{key}].{check_id} cannot pass while the {gate['gate']} is closed; "
+                        "keep it blocked"
                     )
     builds = _require_mapping(root.get("builds", {}), "evidence.builds", errors)
     for target, raw in builds.items():
@@ -1028,6 +1042,7 @@ def render_markdown(
     new = matrix["new"]
     targets = matrix["targets"]
     modes = matrix["modes"]
+    gate_baseline = SETUP_WRITE_GATE_BASELINE
     evidence_cells = (evidence or {}).get("cells", {})
     evidence_builds = (evidence or {}).get("builds", {})
     lines: list[str] = []
@@ -1085,7 +1100,10 @@ def render_markdown(
     lines.extend(
         [
             "",
-            "- a cell stays `pending` until every check passes, stays `blocked` while the setup write gate is closed, and never becomes a whole pass from checks with different old/new pairs.",
+            f"- setup write gate: **open** at main baseline #{gate_baseline['pr']} "
+            f"(`{gate_baseline['ref'][:7]}`); core and desktop CLI "
+            "`SETUP_WRITES_AVAILABLE=true`, and this matrix does not change product code.",
+            "- a cell stays `pending` until every check passes and never becomes a whole pass from checks with different old/new pairs; a synthetic closed-gate fixture still exercises the blocked branch.",
             "",
             "Evidence forms: `URL <https://github.com/.../actions/runs/<id>> @ <old>→<new>` or "
             "`local <relative path> @ <old>→<new>`; both carry exact source commits.",
@@ -1197,7 +1215,7 @@ def render_markdown(
             "- No installed package was launched, upgraded, or rolled back by this harness.",
             "- No real client config, credential, keychain item, or production update source is read or written.",
             "- Windows NSIS execution is not attempted because it writes outside the isolated roots.",
-            "- The four post-upgrade-undo cells remain blocked until the setup write gate opens and #17 lands.",
+            "- The four post-upgrade-undo cells remain `pending` (not passed): the setup write gate is verified open at main baseline #97, but #17 and per-check evidence are still outstanding.",
             "- A build, synthetic fixture (#87), or hosted smoke (#91) is not ordinary cross-version Key proof.",
             "- No macOS or Windows Key pass is claimed for any historical probe; macOS re-authorization, re-entry, or refusal stays a manual non-pass.",
             "- macOS signing/notarization is tracked outside the 16 cells; no Apple signing or notarization is claimed.",
@@ -1564,8 +1582,7 @@ def record(
         gate = MODE_GATES.get(mode)
         if gate and not gate["open"]:
             raise HarnessError(
-                f"cell {key} cannot record a passing check while the {gate['gate']} is closed "
-                "(#89 merged but the gate is false)"
+                f"cell {key} cannot record a passing check while the {gate['gate']} is closed"
             )
     if check == "key" and status in {"passed", "passed-reauth"}:
         if prompt not in KEY_PROMPT_VALUES:
