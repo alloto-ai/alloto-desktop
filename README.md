@@ -4,9 +4,37 @@ Desktop app for Alloto.
 
 Pull requests merge through the MergeSpan queue: add the `queue` label once CI passes.
 
-## 当前状态：D0 仓库骨架 + D1 安装状态
+## 下载与安装
 
-这是 D0 的仓库骨架，加上 D1 的**只读安装状态**里程碑，包含：
+只从官方来源下载：[GitHub Releases](https://github.com/alloto-ai/alloto-desktop/releases)
+或 [alloto.ai](https://alloto.ai) 的下载页。**目前还没有正式发布**：仓库里没有发布 tag，
+也没有正式发布流水线；在带版本号的 tag 发布之前，Releases 页面不会出现正式安装包。
+不要使用第三方镜像、转载链接或重新打包的安装器。
+
+一次正式发布包含四个安装包，按系统和架构选择：
+
+| 系统 | 架构 | 安装包 |
+| --- | --- | --- |
+| macOS 12.0 及以上 | Apple 芯片 | `.dmg` |
+| macOS 12.0 及以上 | Intel | `.dmg` |
+| Windows 10 1903 及以上 | x64 | per-user `-setup.exe` |
+| Windows 10 1903 及以上 | ARM64 | per-user `-setup.exe` |
+
+发布页会同时给出文件名和 SHA-256。下载后先核对：macOS 用
+`shasum -a 256 <下载的文件>`，Windows 用 PowerShell 的
+`Get-FileHash <下载的文件> -Algorithm SHA256`。和发布页的值不一致就停止：不要运行、
+不要安装，也不要用其它方式绕过系统保护。
+
+Windows 安装包目前没有代码签名，首次运行时 SmartScreen 可能显示「Windows 已保护你的
+电脑」。只有文件确实来自上面的官方来源、且 SHA-256 与发布页一致时，才点「更多信息」→
+「仍要运行」。不要全局关闭 SmartScreen 或 Defender，也不要对来源不明或校验失败的文件
+选择运行。
+
+安装后能配置的范围见下一节；Windows 目前只能查看安装状态，不能写入客户端配置。
+
+## 当前状态：安装状态与设置写入
+
+这是最初的 D0 仓库骨架，加上后续的安装检测和设置写入，包含：
 
 - 一个最小 Rust workspace；
 - 一个真实可运行的 GPUI 窗口（`cargo run -p alloto-desktop`）；
@@ -15,20 +43,20 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
   其中五个镜像还必须抓到并校验一张真实窗口截图。
 
-**这是安装状态里程碑，不是完整产品。** 目前唯一受支持的安装证据是 Windows 卸载注册表中
-匹配的 `DisplayName`（只读，分别查询当前用户、本机的 32/64 位视图）。不会探测任何文件系统
-路径，包括应用程序包和 `PATH` 上的命令：只有能在查找前确认路径位于本地文件系统、并能用
-固定的句柄逐级查找且不跟随链接时，才会启用这类探测。macOS 和 Linux 的 13 项均返回 `false`；
-Windows 上只有匹配到卸载注册表名称的客户端才返回 `true`。它不读客户端配置或凭据、不启动
-客户端、不联网、不写文件。
+**这是安装状态与设置写入的里程碑，不是完整产品。** `status` 是只读的安装清单：macOS
+检查 `/Applications` 和 `~/Applications` 里的应用程序包、`PATH` 命令以及 VS Code 系
+扩展目录；Linux 检查 `PATH` 命令和 VS Code 系扩展目录；Windows 检查卸载注册表、
+`PATH`、VS Code 系扩展目录和 WSL2 注册状态。它不读客户端配置或凭据、不启动客户端、
+不联网、不写文件。
 
-`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。Cline、Roo Code 是
-VS Code 扩展，本里程碑没有经过验证的扩展清单，因此固定为 `false`，不根据 VS Code 或配置
-目录猜测。WSL2 清单同样是 `unsupported_or_unverified`，留给 D4 用真实的 WSL2 环境验证。
-配置写入和撤销在桌面应用和 `alloto-core` 的公开接口中均已禁用；自动更新和发布流程仍未接通。
-配置写入草案计划将被替换的旧文件保留在原目录，方便编辑器通过已打开的句柄继续写入。
-这些文件可能含凭据或稍后写入的编辑，不能自动清理。启用前仍需验证所有权和原生 ACL 检查
-确实适用于被移走的文件及其目录，并证明暂存文件能安全创建和清理。本仓库当前不声称能配置任何客户端。
+`installed: false` 表示**没有找到受支持的证据**，不是确认“没装”。某个来源读不全时，
+依赖它的客户端会从报告里省略并带 `error`，不会把“检测不完整”写成“没装”。WSL2 证据
+按发行版分别报告。
+
+配置写入和撤销只在 macOS 和 Linux 的原生范围对 Claude Code 和 Codex 启用；其余客户端
+没有写入路径，Claude 桌面端只有尚未启用的 profile 编辑准备，Windows 和 WSL 目标的写入
+返回不支持。自动更新和发布流程仍未接通。被替换的旧文件保留在原目录，方便编辑器通过
+已打开的句柄继续写入；这些文件可能含凭据或稍后写入的编辑，不能自动清理。
 `LICENSE` 是仓库初始文件，本里程碑没有改动它。
 
 ### 安装状态（命令行）
@@ -43,8 +71,8 @@ cargo run -p alloto-desktop -- status
 {"schema_version":1,"command":"status","results":[{"client_id":"claude-code","scope":"native","installed":false},{"client_id":"claude-desktop","scope":"native","installed":true},…]}
 ```
 
-`scope` 目前只有 `native`；WSL2 的发行版清单不在本里程碑猜测或预演。出错时保留同一
-外层结构并带 `error`，进程退出码为 1。
+`scope` 是 `native`，或在 Windows 上为 `wsl:<发行版>`；WSL2 只报告已注册的发行版，
+不扫描发行版内部文件系统。出错时保留同一外层结构并带 `error`，进程退出码为 1。
 
 ## 目标客户端（13 个）
 
