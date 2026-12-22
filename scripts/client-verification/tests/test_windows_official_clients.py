@@ -13,6 +13,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 VERIFY_DIR = Path(__file__).resolve().parents[1]
@@ -286,6 +287,136 @@ class HostedRootTests(unittest.TestCase):
                     windows.require_hosted_windows(broken)
         with self.assertRaises(windows.AcceptanceError):
             windows.require_hosted_windows({**valid, "OPENAI_API_KEY": "x"})
+
+
+class WindowsPrivateDirectoryTests(unittest.TestCase):
+    SID = "S-1-5-21-1000-2000-3000-1001"
+    PATH = Path(r"C:\runner\alloto-installed-smoke-Ab12cd")
+
+    @staticmethod
+    def _windows_os(name: str = "nt") -> SimpleNamespace:
+        return SimpleNamespace(
+            name=name,
+            path=SimpleNamespace(
+                join=lambda *parts: "\\".join(parts),
+                exists=lambda _path: True,
+            ),
+            environ={"SystemRoot": r"C:\Windows"},
+        )
+
+    def test_binds_exact_owner_and_protected_dacl_with_checked_icacls(self) -> None:
+        results = [mock.Mock(returncode=0), mock.Mock(returncode=0)]
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(
+                windows, "_windows_user_sid", return_value=self.SID
+            ) as user_sid,
+            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+        ):
+            windows._private_windows_directory(self.PATH)
+        user_sid.assert_called_once_with()
+        icacls = r"C:\Windows\System32\icacls.exe"
+        self.assertEqual(
+            [call.args[0] for call in run.call_args_list],
+            [
+                [
+                    icacls,
+                    str(self.PATH),
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"*{self.SID}:(OI)(CI)F",
+                ],
+                [icacls, str(self.PATH), "/setowner", f"*{self.SID}"],
+            ],
+        )
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs["stdin"], windows.subprocess.DEVNULL)
+            self.assertTrue(call.kwargs["capture_output"])
+            self.assertTrue(call.kwargs["text"])
+            self.assertFalse(call.kwargs["check"])
+
+    def test_acl_failure_aborts_before_setowner(self) -> None:
+        results = [mock.Mock(returncode=5)]
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(windows, "_windows_user_sid", return_value=self.SID),
+            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+        ):
+            with self.assertRaisesRegex(
+                windows.AcceptanceError, "windows_private_acl_failed"
+            ):
+                windows._private_windows_directory(self.PATH)
+        self.assertEqual(run.call_count, 1)
+
+    def test_setowner_failure_aborts(self) -> None:
+        results = [mock.Mock(returncode=0), mock.Mock(returncode=5)]
+        with (
+            mock.patch.object(windows, "os", self._windows_os()),
+            mock.patch.object(windows, "_windows_user_sid", return_value=self.SID),
+            mock.patch.object(windows.subprocess, "run", side_effect=results) as run,
+        ):
+            with self.assertRaisesRegex(
+                windows.AcceptanceError, "windows_private_owner_failed"
+            ):
+                windows._private_windows_directory(self.PATH)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(
+            run.call_args_list[1].args[0][-2:],
+            ["/setowner", f"*{self.SID}"],
+        )
+
+    def test_is_a_noop_off_windows(self) -> None:
+        with (
+            mock.patch.object(windows, "os", SimpleNamespace(name="posix")),
+            mock.patch.object(windows, "_windows_user_sid") as user_sid,
+            mock.patch.object(windows.subprocess, "run") as run,
+        ):
+            windows._private_windows_directory(self.PATH)
+        user_sid.assert_not_called()
+        run.assert_not_called()
+
+    def test_hosted_root_binds_only_its_generated_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            calls: list[Path] = []
+            with mock.patch.object(
+                windows, "_private_windows_directory", side_effect=calls.append
+            ):
+                root = windows.HostedRoot.create(base)
+            self.assertEqual(
+                calls,
+                [
+                    root.root,
+                    root.home,
+                    root.temp,
+                    root.app_data,
+                    root.roaming,
+                    root.local,
+                ],
+            )
+            for path in calls:
+                self.assertNotEqual(path, base)
+                self.assertIn(base, path.parents)
+                self.assertTrue(path == root.root or root.root in path.parents)
+            self.assertEqual(windows.HostedRoot.verify(base, root.root), root)
+            self.assertEqual(root.home, root.root / "home")
+            self.assertEqual(root.roaming, root.home / "AppData" / "Roaming")
+            self.assertEqual(root.local, root.home / "AppData" / "Local")
+
+    def test_hosted_root_creation_aborts_when_owner_binding_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            failure = windows.AcceptanceError("windows_private_owner_failed")
+            with mock.patch.object(
+                windows, "_private_windows_directory", side_effect=[None, failure]
+            ) as bind:
+                with self.assertRaisesRegex(
+                    windows.AcceptanceError, "windows_private_owner_failed"
+                ):
+                    windows.HostedRoot.create(base)
+            self.assertEqual(bind.call_count, 2)
+            for call in bind.call_args_list:
+                self.assertIn(base, call.args[0].parents)
 
 
 class FixtureTests(unittest.TestCase):
