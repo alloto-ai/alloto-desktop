@@ -173,21 +173,54 @@ class MatrixValidationTests(unittest.TestCase):
         self.assertIn("OCR", settings["reason"])
         self.assertIn("连接你的 Alloto 账号", settings["reason"])
         self.assertIn("71d56f7", settings["reason"])
+        x64_manual = by_key[("macos-x64", "manual-overlay")]["checks"]["settings"]
+        self.assertEqual(x64_manual["status"], "blocked")
+        self.assertIn("unproven", x64_manual["reason"])
         for target in ("macos-arm64", "macos-x64"):
-            for mode in ("manual-overlay", "auto-update-restart", "interrupted-recovery"):
+            manual = by_key[(target, "manual-overlay")]["checks"]["install-relaunch"]
+            self.assertEqual(manual["status"], "passed")
+            self.assertEqual(manual["evidence"]["run_url"], HOSTED_50949185554_URL)
+            self.assertEqual(manual["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+            self.assertEqual(manual["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            for mode in ("auto-update-restart", "interrupted-recovery"):
                 check = by_key[(target, mode)]["checks"]["install-relaunch"]
-                self.assertEqual(check["status"], "passed")
-                self.assertEqual(check["evidence"]["run_url"], HOSTED_50949185554_URL)
-                self.assertEqual(check["evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
-                self.assertEqual(check["evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
-        for mode in ("manual-overlay", "auto-update-restart", "interrupted-recovery"):
+                self.assertEqual(check["status"], "pending")
+                self.assertNotIn("evidence", check)
+                supplemental = check["supplemental_evidence"]
+                self.assertEqual(supplemental["run_url"], HOSTED_50949185554_URL)
+                self.assertEqual(supplemental["source"]["old_ref"], HOSTED_50949185554_OLD)
+                self.assertEqual(supplemental["source"]["new_ref"], HOSTED_50949185554_NEW)
+                self.assertIn("script", supplemental["scope"])
+                self.assertIn("product-owned", supplemental["scope"])
+                self.assertIn("脚本", check["reason"])
+                self.assertIn("产品", check["reason"])
+                self.assertIn("check/download/install/restart/recovery", check["reason"])
+        for mode in ("auto-update-restart", "interrupted-recovery"):
             arm = by_key[("macos-arm64", mode)]["checks"]["settings"]
             x64 = by_key[("macos-x64", mode)]["checks"]["settings"]
-            self.assertEqual(arm["status"], "passed")
+            self.assertEqual(arm["status"], "pending")
+            self.assertNotIn("evidence", arm)
+            self.assertEqual(arm["supplemental_evidence"]["run_url"], HOSTED_50949185554_URL)
+            self.assertEqual(arm["supplemental_evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+            self.assertEqual(arm["supplemental_evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+            self.assertIn("脚本", arm["reason"])
             self.assertEqual(x64["status"], "blocked")
             self.assertIn("6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018", x64["reason"])
             self.assertIn("OCR", x64["reason"])
             self.assertIn("unproven", x64["reason"])
+            self.assertNotIn("evidence", x64)
+            self.assertEqual(x64["supplemental_evidence"]["run_url"], HOSTED_50949185554_URL)
+            self.assertEqual(x64["supplemental_evidence"]["source"]["old_ref"], HOSTED_50949185554_OLD)
+            self.assertEqual(x64["supplemental_evidence"]["source"]["new_ref"], HOSTED_50949185554_NEW)
+        for target in ("macos-arm64", "macos-x64"):
+            for mode in ("auto-update-restart", "interrupted-recovery"):
+                cell = by_key[(target, mode)]
+                self.assertIn("脚本", cell["reason"])
+                self.assertIn("产品", cell["reason"])
+                for check_id in ("settings", "install-relaunch"):
+                    self.assertNotIn(
+                        cell["checks"][check_id]["status"], {"passed", "passed-reauth"}
+                    )
         for cell in self.matrix["cells"]:
             self.assertEqual(cell["checks"]["key"]["status"], "blocked")
             self.assertNotEqual(cell["status"], "passed-reauth")
