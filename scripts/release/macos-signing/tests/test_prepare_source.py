@@ -496,6 +496,39 @@ class SingleVersionProducerTests(unittest.TestCase):
                 self.assertIn("FAIL:", stderr)
                 self.assertFalse(out.exists())
 
+    def test_accepts_the_intel_to_arm_cross_producer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, "arm64")
+            out = root / "out"
+            env = self.env(arch="arm64")
+            env["RUNNER_ARCH"] = "X64"
+            code, stderr = self.main(
+                app, "arm64", out, env, native=self.fake_native("arm64"),
+                machine="x86_64")
+            self.assertEqual(code, 0, stderr)
+            manifest = json.loads(
+                (out / contract.SINGLE_MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["arch"], "arm64")
+            self.assertEqual(manifest["run"],
+                             {"id": "1234567890", "attempt": "1", "arch": "arm64"})
+            self.assertEqual(manifest["producer"],
+                             {"hosted": True, "native": False, "arch": "x86_64"})
+            self.assertEqual(manifest["app"]["architectures"], "arm64")
+
+    def test_refuses_any_other_cross_direction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, "x86_64")
+            out = root / "out"
+            env = self.env(arch="x86_64")
+            env["RUNNER_ARCH"] = "ARM64"
+            code, _ = self.main(
+                app, "x86_64", out, env, machine="arm64",
+                native=mock.Mock(side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2)
+            self.assertFalse(out.exists())
+
     def test_refuses_a_native_machine_that_does_not_match_the_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

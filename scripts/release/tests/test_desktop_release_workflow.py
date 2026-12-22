@@ -6,6 +6,10 @@ GitHub, sign, publish, upload, or touch a secret.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -111,6 +115,79 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("GITHUB_TOKEN: ${{ github.token }}", seal)
         publish = section(self.text, "publish")
         self.assertIn("--prefix desktop-release-stage", publish)
+
+    def test_both_macos_builders_and_the_sealer_use_the_intel_host(self):
+        native = section(self.text, "native")
+        self.assertEqual(native.count("os: macos-15-intel"), 2)
+        self.assertNotIn("os: macos-15\n", native)
+        self.assertIn("os: windows-2022", native)
+        self.assertIn("os: windows-11-arm", native)
+        arm = native.index("target: macos-aarch64")
+        arm_row = native[:arm]
+        self.assertIn("- os: macos-15-intel", arm_row)
+        self.assertIn("runner_arch: X64", native[arm:arm + 400])
+        self.assertIn("package_target_arch: arm64", native[arm:arm + 400])
+        self.assertEqual(native.count("package_target_arch: arm64"), 1)
+        seal = section(self.text, "macos-seal")
+        self.assertIn("\n    runs-on: macos-15-intel\n", seal)
+        self.assertIn('[ "$RUNNER_ARCH_VALUE" = "X64" ]', seal)
+        publish = section(self.text, "publish")
+        self.assertIn("\n    runs-on: macos-15-intel\n", publish)
+        self.assertNotIn("runs-on: macos-15\n", self.text)
+        # The artifact helper resolves these exact job names, including the ARM
+        # target whose job now runs on the Intel cross host.
+        self.assertIn("name: native (${{ matrix.target }})", native)
+        self.assertIn("name: seal, verify, and rehearse (macos-signing)", seal)
+
+    def test_only_the_arm_row_installs_and_passes_the_explicit_target(self):
+        native = section(self.text, "native")
+        add = native.split("Add the aarch64 target for the Intel ARM cross build", 1)[1]
+        add = add.split("\n      - name:", 1)[0]
+        self.assertIn("if: matrix.target == 'macos-aarch64'", add)
+        self.assertIn("rustup target add aarch64-apple-darwin", add)
+        self.assertNotIn("x86_64-apple-darwin", add)
+        build = native.split("Build the guarded macOS package", 1)[1]
+        build = build.split("\n      - name:", 1)[0]
+        self.assertIn("PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}", build)
+        self.assertIn('if [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then', build)
+        self.assertIn('bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"', build)
+        self.assertIn(
+            "else\n            bash scripts/release/package-macos.sh\n          fi", build)
+        # macOS still runs the shipped Bash 3.2, which cannot expand an empty
+        # array under `set -u`; keep the argument handling explicit.
+        self.assertNotIn("args=(", build)
+        self.assertNotIn("${args[@]}", build)
+
+    def test_macos_package_command_has_no_empty_array_expansion(self):
+        native = section(self.text, "native")
+        build = native.split("Build the guarded macOS package", 1)[1]
+        build = build.split("\n      - name:", 1)[0]
+        body = textwrap.dedent(build.split("        run: |\n", 1)[1])
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            stub = root / "scripts" / "release" / "package-macos.sh"
+            stub.parent.mkdir(parents=True)
+            stub.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$#" -eq 0 ]; then : > "$ARGV_OUT"; '
+                'else printf \'%s\\n\' "$@" > "$ARGV_OUT"; fi\n',
+                encoding="utf-8",
+            )
+            out = root / "argv.txt"
+
+            def run(target_arch: str) -> list[str]:
+                env = os.environ.copy()
+                env["PACKAGE_TARGET_ARCH"] = target_arch
+                env["ARGV_OUT"] = str(out)
+                completed = subprocess.run(
+                    ["/bin/bash", "-c", body], cwd=root, env=env,
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(completed.returncode, 0, completed.stderr)
+                return out.read_text(encoding="utf-8").splitlines() if out.exists() else []
+
+            self.assertEqual(run(""), [])
+            self.assertEqual(run("arm64"), ["--target-arch", "arm64"])
 
     def test_no_live_release_action_is_hidden_in_the_file(self):
         self.assertNotIn("gh release create", self.text)

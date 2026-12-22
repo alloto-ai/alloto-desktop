@@ -73,6 +73,10 @@ SELECTION_SCHEMA = "alloto-desktop-release-selection/v1"
 SELECTION_KIND = "alloto-desktop-release-selection"
 
 MACOS_TARGETS = {"macos-aarch64": ("aarch64", "arm64"), "macos-x86_64": ("x86_64", "x86_64")}
+# The exact `native (macos-aarch64)` job is the only cross producer: its thin
+# ARM app is built on the true X64 `macos-15-intel` host. The x86_64 target is
+# native, and no arm64-to-x86_64 or other cross direction is accepted.
+MACOS_ARM_CROSS_HOST = "x86_64"
 WINDOWS_TARGETS = {"windows-x86_64": "x86_64", "windows-aarch64": "aarch64"}
 PACKAGE_ARCH = {"x86_64": "x64", "aarch64": "arm64"}
 TARGETS = (*MACOS_TARGETS, *WINDOWS_TARGETS)
@@ -230,6 +234,8 @@ def write_json(path: Path, value: dict) -> None:
 
 
 JOB_NAMES = {
+    # These are the workflow's exact job names. The macOS ARM target is still
+    # `native (macos-aarch64)` even when that job runs on the Intel cross host.
     "macos-aarch64": "native (macos-aarch64)",
     "macos-x86_64": "native (macos-x86_64)",
     "windows-x86_64": "native (windows-x86_64)",
@@ -676,6 +682,28 @@ def verify_mac_app(app: Path, expected_arch: str, version: str) -> dict:
     }
 
 
+def validate_macos_producer(producer: dict, *, arch: str, label: str) -> dict:
+    """Accept a native producer or only the exact Intel-to-ARM cross producer."""
+    producer = require_mapping(producer, label)
+    if set(producer) != {"hosted", "native", "arch"}:
+        fail(f"the {label} record has unexpected fields")
+    if producer.get("hosted") is not True:
+        fail(f"the {label} does not prove a hosted producer")
+    producer_arch = require_string(producer, "arch", label)
+    if producer_arch not in ("arm64", "x86_64"):
+        fail(f"the {label} architecture is not a known macOS architecture")
+    native = producer.get("native")
+    if native is True:
+        if producer_arch != arch:
+            fail(f"the {label} native architecture does not match this target")
+    elif native is False:
+        if not (arch == "arm64" and producer_arch == MACOS_ARM_CROSS_HOST):
+            fail(f"the {label} is not the permitted Intel-to-ARM cross build")
+    else:
+        fail(f"the {label} must record native true or false")
+    return producer
+
+
 def validate_source_manifest(data: dict, app_root: Path, *, version: str, ref: str,
                              sha: str, signing_arch: str, origin_main: str) -> dict:
     data = require_mapping(data, "single source manifest")
@@ -699,13 +727,8 @@ def validate_source_manifest(data: dict, app_root: Path, *, version: str, ref: s
     require_run_marker(run, "attempt", "single source run")
     if require_string(run, "arch", "single source run") != signing_arch:
         fail("the source manifest run architecture does not match this target")
-    producer = require_mapping(data.get("producer"), "single source producer")
-    if set(producer) != {"hosted", "native", "arch"}:
-        fail("the source manifest producer record has unexpected fields")
-    if producer.get("hosted") is not True or producer.get("native") is not True:
-        fail("the source manifest does not prove a hosted native producer")
-    if producer.get("arch") != signing_arch:
-        fail("the source manifest producer architecture does not match this target")
+    producer = validate_macos_producer(data.get("producer"), arch=signing_arch,
+                                       label="single source producer")
     build = require_mapping(data.get("build"), "single source build")
     if set(build) != {"origin_main", "secret_free"}:
         fail("the source manifest build record has unexpected fields")
@@ -1136,6 +1159,8 @@ def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
         fail("the source slice does not match this release")
     if meta.get("arch") != signing_arch:
         fail("the source slice architecture does not match this target")
+    validate_macos_producer(meta.get("producer"), arch=signing_arch,
+                            label="source slice producer")
     archive = require_regular(slice_dir / meta.get("archive", {}).get("name", ""), "source slice archive")
     require_digest(meta.get("archive", {}), "sha256", "slice archive")
     if sha256_file(archive) != meta["archive"]["sha256"]:
@@ -1366,10 +1391,14 @@ def materialize(selection: Path, *, version: str, ref: str, sha: str, run_id: st
         ):
             fail(f"the {target} source manifest digest does not match its slice metadata")
         manifest = read_json(extracted / MANIFEST_NAME, "source-manifest.json")
-        validate_source_manifest(
+        manifest = validate_source_manifest(
             manifest, extracted / APP_NAME, version=version, ref=ref, sha=sha,
             signing_arch=signing_arch, origin_main=origin_main,
         )
+        # Both records were validated above; they must still name the exact same
+        # native or Intel-to-ARM producer before this slice reaches the sealer.
+        if meta.get("producer") != manifest.get("producer"):
+            fail(f"the {target} slice metadata and source manifest producers disagree")
         run = require_mapping(manifest.get("run"), "source run")
         if run.get("attempt") != candidate.get("attempt") or run.get("id") != run_id:
             fail(f"the {target} source manifest run does not match its artifact")
@@ -1686,6 +1715,8 @@ def command_pack_slice(args: argparse.Namespace) -> int:
             fail("the source manifest version does not match")
         if manifest.get("arch") != args.signing_arch:
             fail("the source manifest architecture does not match")
+        validate_macos_producer(manifest.get("producer"), arch=args.signing_arch,
+                                label="source manifest producer")
         run = require_mapping(manifest.get("run"), "source manifest run")
         if run.get("id") != args.run_id or run.get("attempt") != args.run_attempt:
             fail("the source manifest run/attempt does not match")

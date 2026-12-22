@@ -1245,8 +1245,8 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
                         "nothing was uploaded or released.",
                         "No built binary was installed, launched, mounted, or executed.",
                         "Gatekeeper/TCC were not modified; code/data separation is unchanged.",
-                        "This sealer proves its own hosted native architecture; the other "
-                        "target rests on its own recorded native producer attempt.",
+                        "This sealer proves its own hosted runner architecture; each "
+                        "target rests on its own recorded hosted producer attempt.",
                         "Probes are not part of the single-version handoff.",
                     ],
                 }

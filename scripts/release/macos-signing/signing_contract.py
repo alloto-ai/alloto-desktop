@@ -41,10 +41,14 @@ The opt-in single-version contract (``schema``
 
 Each ``<arch>/source-manifest.json`` records ``repository``, a tag-or-main
 ``ref`` (``refs/heads/main`` or ``refs/tags/...``), the dispatched ``sha``,
-the reviewed ``version``, the target ``arch``, the native producer ``run``
-(``id``/``attempt``/``arch``), the producer's own hosted native facts
+the reviewed ``version``, the target ``arch``, the producer ``run``
+(``id``/``attempt``/``arch``), the producer's own hosted facts
 (``hosted``/``native``/``arch``), the secret-free ``build`` provenance
 (``origin_main``/``secret_free``), and the ``app`` executable/tree digests.
+``native`` is true only when the target equals the host architecture. The one
+permitted non-native producer is the regular ``arm64`` target cross-built on the
+true Intel ``x86_64`` host: it records ``native: false`` and ``arch: x86_64``,
+and no other cross direction is accepted.
 There is no pair digest on this contract: a first release has no old version.
 Both target records must agree on repository, ref, SHA, origin main and
 version; each app executable is a thin Mach-O for its own target and its
@@ -97,6 +101,9 @@ SINGLE_APP_NAME = "Alloto.app"
 SINGLE_REF_MAIN = "refs/heads/main"
 SINGLE_REF_TAG = re.compile(r"refs/tags/[A-Za-z0-9_][A-Za-z0-9._/+-]{0,127}")
 SINGLE_PRODUCER_KEYS = frozenset({"hosted", "native", "arch"})
+# The only accepted non-native producer: the regular arm64 target on an Intel
+# hosted x86_64 runner. No arm64-to-x86_64 or other cross direction is allowed.
+SINGLE_CROSS_HOST = {"arm64": "x86_64"}
 SINGLE_BUILD_KEYS = frozenset({"origin_main", "secret_free"})
 SINGLE_APP_KEYS = frozenset({
     "bundle_identifier",
@@ -482,6 +489,29 @@ def _verify_single_app(root: Path, record: dict, version: str) -> None:
         fail(f"single app CFBundleShortVersionString is not {version!r}")
 
 
+def validate_single_producer(producer: dict, arch: str) -> dict:
+    """Accept a native producer or only the exact Intel-to-ARM cross producer."""
+    producer = mapping(producer, "single source producer")
+    if set(producer) != SINGLE_PRODUCER_KEYS:
+        fail(f"single source producer must name exactly {sorted(SINGLE_PRODUCER_KEYS)!r}")
+    if producer.get("hosted") is not True:
+        fail("the single source producer is not a hosted producer")
+    producer_arch = text_value(producer, "arch", "single source producer")
+    if producer_arch not in ARCHES:
+        fail(f"single source producer.arch must be one of {sorted(ARCHES)!r}")
+    native = producer.get("native")
+    if native is True:
+        if producer_arch != arch:
+            fail("the native producer architecture does not match the target arch")
+    elif native is False:
+        if SINGLE_CROSS_HOST.get(arch) != producer_arch:
+            fail("the only permitted non-native producer is the regular "
+                 "Intel-to-ARM (x86_64 to arm64) cross build")
+    else:
+        fail("the single source producer must record native true or false")
+    return producer
+
+
 def validate_single_source_manifest(data: dict, app_root: Path, *,
                                     verify_files: bool = True) -> dict:
     """Validate one ``<arch>/source-manifest.json`` and optionally its app."""
@@ -511,14 +541,7 @@ def validate_single_source_manifest(data: dict, app_root: Path, *,
     run_marker(run, "id", "single source run")
     run_marker(run, "attempt", "single source run")
 
-    producer = mapping(data.get("producer"), "single source producer")
-    if set(producer) != SINGLE_PRODUCER_KEYS:
-        fail(f"single source producer must name exactly {sorted(SINGLE_PRODUCER_KEYS)!r}")
-    for key in ("hosted", "native"):
-        if producer.get(key) is not True:
-            fail(f"the native producer attempt does not prove {key}")
-    if producer.get("arch") != arch:
-        fail("the native producer architecture does not match the target arch")
+    producer = validate_single_producer(data.get("producer"), arch)
 
     build = mapping(data.get("build"), "single source build")
     if set(build) != SINGLE_BUILD_KEYS:

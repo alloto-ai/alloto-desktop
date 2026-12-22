@@ -93,6 +93,51 @@ class SingleContractTests(unittest.TestCase):
                 self.assertEqual(manifest["app"]["executable_sha256"],
                                  SEAL_MODULE.contract.digest_file(executable))
 
+    def test_accepts_only_the_intel_to_arm_cross_producer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_single(root)
+            rewrite(root, "arm64", lambda record: record["producer"].update(
+                {"hosted": True, "native": False, "arch": "x86_64"}))
+            source = self.load(root, "0.1.1")
+            self.assertEqual(source["targets"]["arm64"]["manifest"]["producer"],
+                             {"hosted": True, "native": False, "arch": "x86_64"})
+            self.assertEqual(source["targets"]["arm64"]["manifest"]["run"]["arch"],
+                             "arm64")
+            self.assertEqual(source["targets"]["arm64"]["manifest"]["app"]["architectures"],
+                             "arm64")
+
+    def test_rejects_a_cross_producer_for_the_intel_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "source"
+            support.make_single(root)
+            rewrite(root, "x86_64", lambda record: record["producer"].update(
+                {"hosted": True, "native": False, "arch": "x86_64"}))
+            with self.assertRaises(SEAL_MODULE.contract.GuardError):
+                self.load(root)
+
+    def test_rejects_mismatched_or_unproven_cross_producers(self):
+        cases = {
+            "arm native on intel": ("arm64", {"hosted": True, "native": True,
+                                              "arch": "x86_64"}),
+            "arm cross on arm": ("arm64", {"hosted": True, "native": False,
+                                           "arch": "arm64"}),
+            "unhosted cross": ("arm64", {"hosted": False, "native": False,
+                                         "arch": "x86_64"}),
+            "non-boolean native": ("arm64", {"hosted": True, "native": "no",
+                                             "arch": "x86_64"}),
+            "unknown producer arch": ("arm64", {"hosted": True, "native": False,
+                                                "arch": "aarch64"}),
+        }
+        for label, (arch, producer) in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "source"
+                support.make_single(root)
+                rewrite(root, arch, lambda record, producer=producer:
+                        record.update(producer=producer))
+                with self.assertRaises(SEAL_MODULE.contract.GuardError):
+                    self.load(root)
+
     def test_requires_exactly_the_two_target_directories(self):
         for label in ("missing", "extra", "wrong"):
             with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
