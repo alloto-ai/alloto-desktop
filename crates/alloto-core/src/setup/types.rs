@@ -248,6 +248,57 @@ pub enum Selection {
     All,
 }
 
+/// An immutable reference to one exact applied backup record.
+///
+/// The mutation id names one recorded generation, and the target names the
+/// exact client + scope. A request is accepted only while that same record is
+/// still the current applied one; a later generation at the same client is a
+/// different backup and must never be substituted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BackupRef {
+    pub mutation_id: String,
+    pub target: Target,
+}
+
+/// One currently eligible applied backup, safe to display before a restore.
+///
+/// `created_at` is the record's Unix nanosecond timestamp. `path` names the
+/// immutable baseline (or the managed file when the client file did not exist
+/// before Alloto wrote it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EligibleBackup {
+    pub mutation_id: String,
+    pub client_id: String,
+    pub scope: String,
+    pub path: String,
+    pub created_at: u128,
+}
+
+impl EligibleBackup {
+    pub fn reference(&self) -> Result<BackupRef, Issue> {
+        let client = ClientId::parse(&self.client_id)?;
+        let scope = match self.scope.strip_prefix("wsl:") {
+            Some(distro) if !distro.is_empty() => Scope::Wsl {
+                distro: distro.to_owned(),
+            },
+            Some(_) => return Err(Issue::code(ErrorCode::UnsafePath)),
+            None => Scope::Native,
+        };
+        Ok(BackupRef {
+            mutation_id: self.mutation_id.clone(),
+            target: Target::new(client, scope),
+        })
+    }
+}
+
+/// A read-only inventory. Good entries are returned even when another record
+/// could not be read or proved, so one damaged target cannot hide the rest.
+#[derive(Debug, Clone, Default)]
+pub struct BackupInventory {
+    pub backups: Vec<EligibleBackup>,
+    pub issues: Vec<Issue>,
+}
+
 /// How a client is configured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupMode {

@@ -2996,15 +2996,21 @@ impl AllotoApp {
                     None,
                 ));
                 for backup in &state.status.backups {
-                    let target = Target::native(backup.client);
-                    let restore_id = format!("btn-restore-{}", sanitize(&backup.id));
+                    let restore_id =
+                        format!("btn-restore-{}", sanitize(&backup.reference.mutation_id));
+                    let restore_backup = backup.clone();
                     let restore_focus = self.focus_for(&restore_id, cx);
                     let restore_probe = self.focus_probe(&restore_id);
                     card = card.child(divider(theme)).child(settings_row(
                         theme,
                         assets::ICON_UNDO,
-                        copy.client_name(backup.client).to_owned(),
-                        format!("{} · {}", backup.created_at, backup.path),
+                        copy.client_name(backup.reference.target.client).to_owned(),
+                        format!(
+                            "{} · {} · {}",
+                            copy.backup_scope_label(&backup.reference.target.scope),
+                            backup.created_at,
+                            backup.path
+                        ),
                         Some(link_button(
                             restore_id,
                             restore_focus,
@@ -3014,7 +3020,7 @@ impl AllotoApp {
                             theme.accent_text,
                             theme,
                             cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                this.session.undo_target(target.clone());
+                                this.session.restore_backup(restore_backup.clone());
                                 cx.notify();
                             }),
                         )),
@@ -3130,6 +3136,26 @@ impl AllotoApp {
                 copy.text("更新与备份", "Updates and backups"),
             ))
             .child(updates)
+            .when_some(state.status.issue.as_ref(), |this, issue| {
+                this.child(guidance_panel(
+                    theme,
+                    copy.text("备份状态", "Backup status"),
+                    &copy.error(issue).combined(),
+                    theme.warn,
+                ))
+            })
+            .when_some(self.session.settings_restore(), |this, feedback| {
+                this.child(guidance_panel(
+                    theme,
+                    copy.text("恢复结果", "Restore result"),
+                    feedback.message.as_str(),
+                    if feedback.restored {
+                        theme.accent_text
+                    } else {
+                        theme.warn
+                    },
+                ))
+            })
             .child(section_label(theme, copy.text("通用", "General")))
             .child(general);
 

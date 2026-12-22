@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::contract::{
-    ApiKey, Backup, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod, CoreApi,
-    ErrorCode, InstallDetection, Issue, KeyValidation, Model, NetworkState, OutcomeStatus, Report,
-    Scope, Selection, Target, TargetOutcome,
+    ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientId, ClientStatus, ConfigureMethod,
+    CoreApi, ErrorCode, InstallDetection, Issue, KeyValidation, Model, NetworkState, OutcomeStatus,
+    Report, Scope, Selection, Target, TargetOutcome,
 };
 use super::copy::{LanguageSetting, detect_system_language};
 use super::model::{Screen, UiSession};
@@ -96,6 +96,7 @@ pub struct FakeStats {
     pub last_configure_catalog_model_ids: Vec<String>,
     pub last_configure_targets: Vec<Target>,
     pub last_undo_targets: Vec<Target>,
+    pub last_undo_backups: Vec<BackupRef>,
     pub recorded_targets: Vec<Target>,
 }
 
@@ -135,14 +136,18 @@ pub fn expected_method(client: ClientId) -> ConfigureMethod {
 fn fake_backups() -> Vec<Backup> {
     vec![
         Backup {
-            id: "backup-codex-20261219-1012".to_owned(),
-            client: ClientId::from_static("codex"),
+            reference: BackupRef {
+                mutation_id: "backup-codex-20261219-1012".to_owned(),
+                target: Target::native(ClientId::from_static("codex")),
+            },
             path: "~/.alloto/backups/codex/2026-12-19T10-12-00.toml".to_owned(),
             created_at: "2026-12-19 10:12".to_owned(),
         },
         Backup {
-            id: "backup-claude-code-20261219-1012".to_owned(),
-            client: ClientId::from_static("claude-code"),
+            reference: BackupRef {
+                mutation_id: "backup-claude-code-20261219-1012".to_owned(),
+                target: Target::native(ClientId::from_static("claude-code")),
+            },
             path: "~/.alloto/backups/claude-code/2026-12-19T10-12-00.json".to_owned(),
             created_at: "2026-12-19 10:12".to_owned(),
         },
@@ -189,6 +194,7 @@ pub struct FakeCore {
     status: Report,
     catalog: Catalog,
     stats: Rc<RefCell<FakeStats>>,
+    status_issue: Option<Issue>,
 }
 
 impl FakeCore {
@@ -202,7 +208,15 @@ impl FakeCore {
             status: fake_status(scenario),
             catalog: fake_catalog(),
             stats,
+            status_issue: None,
         }
+    }
+
+    /// Inject a report-level status issue, used to prove a refresh error stays
+    /// visible beside a genuine restore result.
+    pub fn with_status_issue(mut self, issue: Option<Issue>) -> Self {
+        self.status_issue = issue;
+        self
     }
 
     pub fn stats(&self) -> Rc<RefCell<FakeStats>> {
@@ -215,8 +229,10 @@ impl FakeCore {
             Scope::Wsl { distro } => format!("wsl-{distro}"),
         };
         Backup {
-            id: format!("backup-{}-{scope}", target.client.as_str()),
-            client: target.client,
+            reference: BackupRef {
+                mutation_id: format!("backup-{}-{scope}", target.client.as_str()),
+                target: target.clone(),
+            },
             path: format!(
                 "~/.alloto/backups/{}/{scope}/2026-12-19T10-12-00.bak",
                 target.client.as_str()
@@ -229,7 +245,9 @@ impl FakeCore {
 impl CoreApi for FakeCore {
     fn status(&self) -> Report {
         self.stats.borrow_mut().status_calls += 1;
-        self.status.clone()
+        let mut status = self.status.clone();
+        status.issue = self.status_issue.clone();
+        status
     }
 
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
@@ -386,7 +404,11 @@ impl CoreApi for FakeCore {
 
     fn undo(&mut self, selection: Selection) -> Report {
         if self.scenario == Scenario::ActionRequestFailed {
-            self.stats.borrow_mut().undo_calls += 1;
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.undo_calls += 1;
+                stats.last_undo_backups = selection.backups.clone();
+            }
             return Report {
                 key_present: true,
                 network: self.status.network,
@@ -400,24 +422,43 @@ impl CoreApi for FakeCore {
                 install_detection: self.status.install_detection,
             };
         }
-        let effective_targets = {
+        let (effective_targets, exact_backups) = {
             let mut stats = self.stats.borrow_mut();
             stats.undo_calls += 1;
-            let targets = if selection.all_recorded_changes {
-                stats.recorded_targets.clone()
-            } else {
-                selection.targets.clone()
-            };
-            stats.last_undo_targets = targets.clone();
-            if selection.all_recorded_changes {
-                stats.recorded_targets.clear();
-            } else {
+            stats.last_undo_backups = selection.backups.clone();
+            if !selection.backups.is_empty() {
+                let targets: Vec<Target> = selection
+                    .backups
+                    .iter()
+                    .map(|backup| backup.target.clone())
+                    .collect();
+                stats.last_undo_targets = targets.clone();
                 stats
                     .recorded_targets
                     .retain(|recorded| !targets.contains(recorded));
+                (targets, selection.backups.clone())
+            } else {
+                let targets = if selection.all_recorded_changes {
+                    stats.recorded_targets.clone()
+                } else {
+                    selection.targets.clone()
+                };
+                stats.last_undo_targets = targets.clone();
+                if selection.all_recorded_changes {
+                    stats.recorded_targets.clear();
+                } else {
+                    stats
+                        .recorded_targets
+                        .retain(|recorded| !targets.contains(recorded));
+                }
+                (targets, Vec::new())
             }
-            targets
         };
+        if !exact_backups.is_empty() {
+            self.status
+                .backups
+                .retain(|backup| !exact_backups.contains(&backup.reference));
+        }
         let outcomes = effective_targets
             .iter()
             .map(|target| TargetOutcome {

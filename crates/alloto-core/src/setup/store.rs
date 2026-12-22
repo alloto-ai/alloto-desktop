@@ -831,6 +831,113 @@ impl Store {
         Ok(records)
     }
 
+    /// Read each target record independently. A record that cannot be read or
+    /// parsed is reported in the returned issues while the other records stay
+    /// available; only the target directory itself failing to enumerate is a
+    /// directory-level error. Display-only callers use this so one damaged
+    /// target cannot hide the rest.
+    pub fn list_records_collected(&self) -> Result<(Vec<Record>, Vec<Issue>), Issue> {
+        let directory = self.targets_dir();
+        if !directory.exists() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut records: Vec<Record> = Vec::new();
+        let mut issues = Vec::new();
+        for entry in fs::read_dir(&directory).map_err(|error| Issue::io(&directory, &error))? {
+            let entry = entry.map_err(|error| Issue::io(&directory, &error))?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let parsed = fsops::read_private(&path).and_then(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        format!("A target record cannot be read: {error}"),
+                    )
+                    .at_path(path.display().to_string())
+                })
+            });
+            match parsed {
+                Ok(record) => records.push(record),
+                Err(issue) => issues.push(issue),
+            }
+        }
+        records.sort_by(|left, right| left.target_key.cmp(&right.target_key));
+        Ok((records, issues))
+    }
+
+    /// Journal targets with an unfinished mutation. This is a read-only probe:
+    /// it never rewrites the journal, finalizes a transaction, or touches a
+    /// client file. A caller deciding whether to restore an exact backup uses
+    /// it to refuse a target whose state is still in flight.
+    ///
+    /// A trailing append without its final newline is refused rather than
+    /// ignored: another writer may be in the middle of that record, so an
+    /// exact restore must not decide the journal is settled. The tail is never
+    /// truncated or repaired here; CLI recovery keeps its own path.
+    pub fn pending_target_keys(&self) -> Result<std::collections::BTreeSet<String>, Issue> {
+        let path = self.journal_path();
+        let Some(bytes) = fsops::read_optional(&path)? else {
+            return Ok(std::collections::BTreeSet::new());
+        };
+        let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
+            Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal contains an unreadable line.",
+            )
+            .at_path(path.display().to_string())
+        })?;
+        if complete < bytes.len() {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal ends with an incomplete entry; nothing was changed.",
+            )
+            .at_path(path.display().to_string()));
+        }
+        Ok(unfinished
+            .values()
+            .map(|line| line.target_key.clone())
+            .collect())
+    }
+
+    /// Prove an applied record's immutable baseline and retained official
+    /// credential are still exactly the recorded objects. This reads but never
+    /// writes. `false` means the record is no longer eligible to list or
+    /// restore; an error means the proof itself could not be read.
+    pub fn verify_eligible_baseline(&self, record: &Record) -> Result<bool, Issue> {
+        for file in &record.files {
+            if file.existed && !file.baseline_matches()? {
+                return Ok(false);
+            }
+            // A credential file is verified by its live object identity, never
+            // by reading its bytes. If that proof is missing or the object was
+            // replaced, the record is no longer eligible to list or restore.
+            if file.credential {
+                let Some(identity) = file.after_identity() else {
+                    return Ok(false);
+                };
+                if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
+                    return Ok(false);
+                }
+            }
+        }
+        for opaque in &record.opaque {
+            let Some(identity) = opaque.identity() else {
+                return Ok(false);
+            };
+            if !fsops::verify_retained_opaque_file(
+                &opaque.backup_path(),
+                record.opaque_backup_parents(opaque),
+                identity,
+                record.is_v2(),
+            )? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub fn save_record(&self, record: &Record) -> Result<(), Issue> {
         self.ensure_dirs()?;
         let bytes = serde_json::to_vec_pretty(record)

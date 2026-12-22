@@ -20,10 +20,10 @@ use alloto_core::install::{
 use alloto_core::models as model_api;
 use alloto_credentials::{ApiKey as StoredApiKey, CredentialError};
 use ui::contract::{
-    ApiKey, AvailableUpdate, Capabilities, Catalog, ClientId, ConfigureMethod, CoreApi, ErrorCode,
-    InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus,
-    Report, ReportStats, Scope, Selection, StagedUpdate, Target, TargetOutcome, UpdateAvailability,
-    UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
+    ApiKey, AvailableUpdate, Backup, BackupRef, Capabilities, Catalog, ClientId, ConfigureMethod,
+    CoreApi, ErrorCode, InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState,
+    OutcomeStatus, Report, ReportStats, Scope, Selection, StagedUpdate, Target, TargetOutcome,
+    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_language_from_env};
 use ui::credential_recovery::RecoveryReadKind;
@@ -2686,6 +2686,210 @@ fn restart_and_cherry_notices_are_formal_in_results() {
             || line.contains("模拟")
             || line.contains("Alloto 会打开 Cherry Studio")),
         "notice must not claim Alloto opens Cherry Studio"
+    );
+}
+
+#[test]
+fn settings_restore_uses_the_exact_selected_generation_and_refreshes_the_list() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let backup = session
+        .state
+        .status
+        .backups
+        .iter()
+        .find(|backup| {
+            backup.reference.target.client.as_str() == "codex"
+                && backup.reference.target.scope.is_native()
+        })
+        .expect("codex native backup")
+        .clone();
+    let untouched = session
+        .state
+        .status
+        .backups
+        .iter()
+        .find(|other| other.reference != backup.reference)
+        .cloned()
+        .expect("another backup");
+    let status_calls = stats.borrow().status_calls;
+    session.set_screen(Screen::Settings);
+
+    session.restore_backup(backup.clone());
+
+    assert_eq!(
+        stats.borrow().last_undo_backups,
+        vec![backup.reference.clone()]
+    );
+    let feedback = session.settings_restore().expect("keyed restore result");
+    assert!(feedback.restored);
+    assert_eq!(feedback.backup, backup);
+    assert!(
+        feedback.message.contains("已恢复所选备份") && feedback.message.contains("Codex"),
+        "{}",
+        feedback.message
+    );
+    assert!(
+        stats.borrow().status_calls > status_calls,
+        "the Settings list must be refreshed after terminal completion"
+    );
+    assert!(
+        !session
+            .state
+            .status
+            .backups
+            .iter()
+            .any(|candidate| candidate.reference == backup.reference),
+        "the restored generation must leave the list"
+    );
+    assert!(
+        session
+            .state
+            .status
+            .backups
+            .iter()
+            .any(|candidate| candidate.reference == untouched.reference),
+        "an unselected backup must stay listed"
+    );
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("已恢复所选备份")),
+        "the result is visible on the Settings snapshot"
+    );
+}
+
+#[test]
+fn settings_restore_failure_keeps_the_list_and_retries_only_from_the_list() {
+    let (mut session, stats) = session_with_key(Scenario::ActionRequestFailed);
+    let backup = session
+        .state
+        .status
+        .backups
+        .first()
+        .expect("a listed backup")
+        .clone();
+    let listed = session.state.status.backups.clone();
+    session.set_screen(Screen::Settings);
+
+    session.restore_backup(backup.clone());
+
+    let feedback = session.settings_restore().expect("keyed restore result");
+    assert!(!feedback.restored, "a failure must never claim a restore");
+    assert_eq!(feedback.backup, backup);
+    assert!(
+        feedback.message.contains("未恢复") && feedback.message.contains("权限"),
+        "{}",
+        feedback.message
+    );
+    assert_eq!(session.state.status.backups, listed);
+    assert_eq!(
+        stats.borrow().last_undo_backups,
+        vec![backup.reference.clone()]
+    );
+
+    // A retry is a new explicit click on the still-listed fresh selection; it
+    // is never an automatic replay of the stale reference.
+    session.restore_backup(
+        session
+            .state
+            .status
+            .backups
+            .first()
+            .expect("still listed")
+            .clone(),
+    );
+    assert_eq!(stats.borrow().undo_calls, 2);
+    assert!(!session.settings_restore().expect("result").restored);
+}
+
+#[test]
+fn settings_list_keeps_same_client_scopes_exact_and_restores_only_the_wsl_entry() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let wsl = Backup {
+        reference: BackupRef {
+            mutation_id: "synthetic-wsl-generation".to_owned(),
+            target: Target::wsl(ClientId::from_static("claude-code"), "Ubuntu-22.04"),
+        },
+        path: "~/.alloto/backups/claude-code/wsl-Ubuntu-22.04/baseline".to_owned(),
+        created_at: "2026-12-19 10:12".to_owned(),
+    };
+    let native = session
+        .state
+        .status
+        .backups
+        .iter()
+        .find(|backup| {
+            backup.reference.target.client.as_str() == "claude-code"
+                && backup.reference.target.scope.is_native()
+        })
+        .expect("same client native backup")
+        .clone();
+    session.state.status.backups.push(wsl.clone());
+    session.set_screen(Screen::Settings);
+
+    assert!(
+        session
+            .text_snapshot()
+            .iter()
+            .any(|line| line.contains("WSL · Ubuntu-22.04")),
+        "the WSL scope is shown exactly, not as native"
+    );
+
+    session.restore_backup(wsl.clone());
+
+    assert_eq!(
+        stats.borrow().last_undo_backups,
+        vec![wsl.reference.clone()]
+    );
+    assert!(
+        !session
+            .state
+            .status
+            .backups
+            .iter()
+            .any(|backup| backup.reference == wsl.reference)
+    );
+    assert!(
+        session
+            .state
+            .status
+            .backups
+            .iter()
+            .any(|backup| backup.reference == native.reference),
+        "the same client's native backup is untouched"
+    );
+    let outcome_target = &wsl.reference.target;
+    assert_eq!(
+        outcome_target,
+        &Target::wsl(ClientId::from_static("claude-code"), "Ubuntu-22.04")
+    );
+}
+
+#[test]
+fn settings_restore_keeps_both_success_and_refresh_error_visible() {
+    let stats = Rc::new(RefCell::new(FakeStats::default()));
+    let core = FakeCore::with_stats(Scenario::Full, stats).with_status_issue(Some(
+        Issue::new(ErrorCode::PermissionDenied).with_detail("synthetic refresh failure"),
+    ));
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    let backup = session
+        .state
+        .status
+        .backups
+        .first()
+        .expect("a listed backup")
+        .clone();
+
+    session.restore_backup(backup.clone());
+
+    let feedback = session.settings_restore().expect("keyed restore result");
+    assert!(feedback.restored, "the restore itself succeeded");
+    assert!(
+        feedback.message.contains("已恢复所选备份")
+            && feedback.message.contains("刷新备份列表失败"),
+        "both the genuine result and the refresh error stay visible: {}",
+        feedback.message
     );
 }
 
