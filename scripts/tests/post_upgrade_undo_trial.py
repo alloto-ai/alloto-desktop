@@ -77,6 +77,13 @@ GATE_FILES = (
     "crates/alloto-desktop/src/setup_cli.rs",
 )
 GATE_TRUE = re.compile(r"const SETUP_WRITES_AVAILABLE: bool = true;")
+# The compiled test-endpoint CLI gate. The pinned e1c2f25 snapshot accepts only
+# RUNNER_ARCH=ARM64 here, so its installed configure/undo refuses native Intel.
+# Later reviewed commits add an ARM64-or-X64 setup-CLI gate; the preflight below
+# reads the pinned snapshot itself so a selection can only pass when that
+# snapshot's own gate accepts the selected architecture.
+DESKTOP_ORDINARY_GATE = "crates/alloto-desktop/src/ui/ordinary.rs"
+GATE_SOME_ARCH = re.compile(r"Some\(([^)\n]*)\)")
 FORBIDDEN_ENV = (
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
@@ -424,6 +431,38 @@ def assert_write_gates(source: Path) -> None:
             fail(f"the two setup write gates are not open in {relative}")
 
 
+def accepted_cli_arches(text: str) -> set[str]:
+    """Return the RUNNER_ARCH tokens some `Some(...)` expression accepts.
+
+    This reads the pinned test-endpoint source, so the preflight reflects the
+    snapshot the trial actually builds rather than a hard-coded assumption.
+    """
+    arches: set[str] = set()
+    for match in GATE_SOME_ARCH.finditer(text):
+        body = match.group(1)
+        for token in ("ARM64", "X64"):
+            if f'"{token}"' in body:
+                arches.add(token)
+    return arches
+
+
+def assert_cli_arch_gate(source: Path, side: str, sha: str, machine: str) -> None:
+    path = source / DESKTOP_ORDINARY_GATE
+    if path.is_symlink() or not path.is_file():
+        fail(f"{side} snapshot is missing the test-endpoint CLI gate: {DESKTOP_ORDINARY_GATE}")
+    token = "ARM64" if machine == "arm64" else "X64"
+    arches = accepted_cli_arches(path.read_text(encoding="utf-8"))
+    if token not in arches:
+        fail(
+            f"{side} snapshot {sha} test-endpoint CLI gate "
+            f"({DESKTOP_ORDINARY_GATE}) accepts {sorted(arches) or 'no architecture token'}, "
+            f"not RUNNER_ARCH={token}; its installed configure/undo cannot run on this "
+            "native host. The pinned e1c2f25 baseline is ARM64-only: re-pin "
+            "reviewed_old_sha to a reviewed commit whose setup CLI accepts ARM64 or "
+            "X64, or dispatch macos-15 (ARM64) for this cell."
+        )
+
+
 def native_architectures(path: Path) -> list[str]:
     result = subprocess.run(
         ["/usr/bin/xcrun", "lipo", "-archs", str(path)],
@@ -501,6 +540,7 @@ def build_side(
     destination = root / "build" / f"{side}-src"
     source, source_digest = btv.snapshot_source(repo, sha, destination)
     assert_write_gates(source)
+    assert_cli_arch_gate(source, side, sha, expected_machine)
     before = workspace_version(source)
     if before != OLD_VERSION:
         fail(f"{side} snapshot workspace version is {before!r}, expected {OLD_VERSION!r}")

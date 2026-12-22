@@ -115,6 +115,15 @@ native Intel x86_64 or ARM64 Rust target from the running host, and the existing
 version injection still patches the successor copy only, so this selection does
 not patch pinned source beyond that injection.
 
+The pinned `e1c2f25` snapshot predates the ARM64-or-X64 setup-CLI gate: its
+compiled test-endpoint CLI accepts only `RUNNER_ARCH=ARM64`
+(`crates/alloto-desktop/src/ui/ordinary.rs`), even though its packager and Core
+build Intel. The harness therefore preflights the pinned snapshot's own gate and
+stops an Intel selection with a precise message instead of building. A reviewed
+main commit (`b95fb55`, #108) carries the ARM64-or-X64 setup-CLI gate;
+re-pinning `reviewed_old_sha` to it would enable the Intel cell. Until that pin
+is approved, dispatch `macos-15` (ARM64) for this cell.
+
 `scripts/tests/post_upgrade_undo_trial.py` snapshots both commits with
 `git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
 child. The old snapshot stays version `0.1.0`; the new snapshot is patched to

@@ -7,6 +7,12 @@
 # exact native host and machine architecture, so a mislabelled or emulated
 # runner fails closed.
 #
+# The pinned e1c2f25 snapshot's test-endpoint CLI accepts only RUNNER_ARCH=ARM64,
+# so an Intel dispatch stops at the harness preflight before building until a
+# reviewed old pin with the ARM64-or-X64 setup-CLI gate is approved. That is
+# pinned behavior, not a harness limit: the packager and Core still build both
+# architectures.
+#
 # This workflow proves one CLI-only cell: an installed old test-endpoint build
 # configures both Claude Code and Codex, a reviewed successor is installed over
 # the same scratch Alloto.app path, and that successor's installed CLI restores

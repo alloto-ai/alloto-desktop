@@ -270,6 +270,36 @@ class GateAndDmgTests(unittest.TestCase):
             with self.assertRaises(trial.TrialError):
                 trial.find_test_endpoint_dmg(source, "0.1.1", "aarch64")
 
+    def test_pinned_cli_arch_gate_preflights_the_selected_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary)
+            gate = source / trial.DESKTOP_ORDINARY_GATE
+            gate.parent.mkdir(parents=True)
+            # The pinned e1c2f25 snapshot accepts only ARM64. A tuple literal
+            # such as ("RUNNER_ARCH", "X64") is a negative test value, not a gate.
+            write_private(
+                gate,
+                'let closed = [("RUNNER_ARCH", "X64")];\n'
+                'value("RUNNER_ARCH").as_deref() == Some("ARM64")\n',
+            )
+            self.assertEqual(trial.accepted_cli_arches(gate.read_text()), {"ARM64"})
+            trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "arm64")
+            with self.assertRaises(trial.TrialError):
+                trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "x86_64")
+            # The reviewed successor adds an ARM64-or-X64 setup-CLI gate.
+            write_private(
+                gate,
+                'matches!(value("RUNNER_ARCH").as_deref(), Some("ARM64" | "X64"))\n',
+            )
+            self.assertEqual(
+                trial.accepted_cli_arches(gate.read_text()), {"ARM64", "X64"}
+            )
+            trial.assert_cli_arch_gate(source, "new", "b" * 64, "x86_64")
+            trial.assert_cli_arch_gate(source, "new", "b" * 64, "arm64")
+            gate.unlink()
+            with self.assertRaises(trial.TrialError):
+                trial.assert_cli_arch_gate(source, "old", trial.PINNED_OLD_SHA, "arm64")
+
     def test_native_macho_requires_exactly_one_selected_architecture(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             executable = Path(temporary) / "alloto-desktop"
