@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
 import re
 import stat
 import sys
@@ -336,6 +337,47 @@ class GateAndDmgTests(unittest.TestCase):
                     else:
                         with self.assertRaises(trial.TrialError):
                             trial.require_native_macho(executable, expected, "test")
+
+
+class BundleVersionTests(unittest.TestCase):
+    def _app_with_versions(self, root: Path, short, build) -> Path:
+        info: dict[str, object] = {}
+        if short is not None:
+            info["CFBundleShortVersionString"] = short
+        if build is not None:
+            info["CFBundleVersion"] = build
+        write_private(root / "Alloto.app" / "Contents" / "Info.plist", plistlib.dumps(info))
+        return root / "Alloto.app"
+
+    def test_marketing_version_is_read_separately_from_the_packager_build_number(self) -> None:
+        # cargo-packager writes CFBundleShortVersionString="0.1.0" and a UTC
+        # timestamp CFBundleVersion such as "20261222.114252" in the same bundle.
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self._app_with_versions(Path(temporary), "0.1.0", "20261222.114252")
+            self.assertEqual(trial.read_bundle_version(app), "0.1.0")
+
+    def test_bundle_requires_a_marketing_string_and_a_packager_build_number(self) -> None:
+        cases = (
+            ("0.1.1", None),
+            (None, "20261222.114252"),
+            ("0.1.1", ""),
+            ("0.1.1", "0.1.1"),
+            ("0.1.1", 20261222),
+            (0.1, "20261222.114252"),
+        )
+        for short, build in cases:
+            with (
+                self.subTest(short=short, build=build),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                app = self._app_with_versions(Path(temporary), short, build)
+                with self.assertRaises(trial.TrialError):
+                    trial.read_bundle_version(app)
+
+    def test_missing_info_plist_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaises(trial.TrialError):
+                trial.read_bundle_version(Path(temporary) / "Alloto.app")
 
 
 class BackupPathTests(unittest.TestCase):

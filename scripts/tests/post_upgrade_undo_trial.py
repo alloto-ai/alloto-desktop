@@ -72,6 +72,10 @@ FULL_SHA = re.compile(r"[0-9a-f]{64}")
 BACKUP_ID = re.compile(r"[A-Za-z0-9-]{1,80}")
 BASELINE_NAME = re.compile(r"[0-9]+\.baseline")
 OFFICIAL_NAME = re.compile(r"official-[A-Za-z0-9-]{1,80}")
+# cargo-packager 0.11.8 writes a UTC `[year][month][day].[hour][minute][second]`
+# timestamp as CFBundleVersion, independent of the semantic marketing version it
+# writes to CFBundleShortVersionString.
+PACKAGER_BUILD_NUMBER = re.compile(r"[0-9]{8}\.[0-9]{6}")
 GATE_FILES = (
     "crates/alloto-core/src/setup/execute.rs",
     "crates/alloto-desktop/src/setup_cli.rs",
@@ -505,17 +509,24 @@ def find_test_endpoint_dmg(source: Path, version: str, arch: str) -> Path:
 
 
 def read_bundle_version(app: Path) -> str:
+    """Return the marketing version, validating the packager build number.
+
+    cargo-packager 0.11.8 derives ``CFBundleVersion`` from a UTC timestamp, so
+    it intentionally differs from the semantic ``CFBundleShortVersionString``.
+    The expected marketing version stays checked against the caller's argument;
+    the build number only has to be present and well-formed.
+    """
     info_path = app / "Contents" / "Info.plist"
     if info_path.is_symlink() or not info_path.is_file():
         fail(f"missing Info.plist: {info_path}")
     with info_path.open("rb") as stream:
         info = plistlib.load(stream)
     short = info.get("CFBundleShortVersionString")
-    bundle = info.get("CFBundleVersion")
-    if short != bundle:
-        fail(f"bundle versions disagree: {short!r} vs {bundle!r}")
+    build = info.get("CFBundleVersion")
     if not isinstance(short, str):
-        fail("bundle version is not a string")
+        fail("bundle marketing version is not a string")
+    if not isinstance(build, str) or PACKAGER_BUILD_NUMBER.fullmatch(build) is None:
+        fail(f"bundle build number is not a packager timestamp: {build!r}")
     return short
 
 
