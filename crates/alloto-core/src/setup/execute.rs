@@ -14,9 +14,10 @@ use super::types::{
     Selection, SetupMode, Target,
 };
 
-// Do not expose the draft transaction paths until retention and recovery are proven.
-const SETUP_WRITES_AVAILABLE: bool = false;
-const _: () = assert!(!SETUP_WRITES_AVAILABLE);
+// Retention, recovery and isolation evidence for this build has landed, so the
+// reviewed activation change opens the write path here and in the CLI and
+// ordinary-window gates together.
+const SETUP_WRITES_AVAILABLE: bool = true;
 
 fn writes_disabled(command: &str) -> Report {
     Report::failed(
@@ -26,6 +27,43 @@ fn writes_disabled(command: &str) -> Report {
             "Setup writes are disabled in this build; no configuration was read or changed.",
         ),
     )
+}
+
+/// Whether native setup mutation is supported on this host. The executor's
+/// no-follow staging and advisory locks are implemented and tested on macOS and
+/// Linux only; every other platform stays read-only so it cannot create a lock
+/// or attempt an unsupported staging step. Front ends use this same authority
+/// for their visible options and routes.
+fn mutations_supported_on(platform: Platform) -> bool {
+    matches!(platform, Platform::MacOs | Platform::Linux)
+}
+
+pub fn mutations_supported() -> bool {
+    mutations_supported_on(Platform::current())
+}
+
+fn platform_read_only(command: &str) -> Report {
+    Report::failed(
+        command,
+        Issue::new(
+            ErrorCode::UnsupportedReplace,
+            "Setup writes are not supported on this platform; no configuration was read or changed.",
+        ),
+    )
+}
+
+/// In an explicit acceptance build, prove the hosted root before any setup IO.
+/// The core's own unit tests use synthetic temporary contexts and run with
+/// `cfg(test)`, so this real-environment proof is compiled only into the
+/// shipped feature build.
+#[cfg(all(feature = "test-endpoint", not(test)))]
+fn hosted_root_guard() -> Result<(), Issue> {
+    super::hosted::HostedRoot::validate().map(|_| ())
+}
+
+#[cfg(not(all(feature = "test-endpoint", not(test))))]
+fn hosted_root_guard() -> Result<(), Issue> {
+    Ok(())
 }
 
 /// Pure support policy for one target: a native scope and a client that has an
@@ -187,11 +225,19 @@ pub fn configure(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report 
     if !SETUP_WRITES_AVAILABLE {
         return writes_disabled("configure");
     }
+    // Answer before target resolution, lock creation, or staging on a platform
+    // this build cannot mutate.
+    if !mutations_supported() {
+        return platform_read_only("configure");
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return Report::failed("configure", issue);
+    }
     configure_internal(key, catalog, targets)
 }
 
-/// Internal route used by unit and hosted tests. The public entry point above
-/// stays disabled in every build; this function is not exported.
+/// Internal route used by unit, hosted and CLI tests after the public entry
+/// point's reviewed activation check. This function is not exported.
 pub(crate) fn configure_internal(key: &ApiKey, catalog: &Catalog, targets: &[Target]) -> Report {
     if !catalog.belongs_to(key) {
         return Report::failed(
@@ -845,10 +891,18 @@ pub fn undo(selection: Selection) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return writes_disabled("undo");
     }
+    // Answer before target resolution, lock creation, or staging on a platform
+    // this build cannot mutate.
+    if !mutations_supported() {
+        return platform_read_only("undo");
+    }
+    if let Err(issue) = hosted_root_guard() {
+        return Report::failed("undo", issue);
+    }
     undo_internal(selection)
 }
 
-/// Internal undo route. It is not reachable through the public CLI guard.
+/// Internal undo route sharing the public entry point's activation check.
 pub(crate) fn undo_internal(selection: Selection) -> Report {
     match selection {
         Selection::All => {
@@ -1565,19 +1619,60 @@ mod tests {
     }
 
     #[test]
-    fn public_mutation_entry_points_refuse_before_resolving_targets() {
-        // Empty selections keep the test free of filesystem access even if
-        // the guard is removed.
+    fn platform_gate_keeps_unsupported_hosts_read_only() {
+        // Behavior, not a constant: macOS and Linux may mutate; Windows is
+        // refused before target resolution, lock creation, or staging.
+        assert!(super::mutations_supported_on(Platform::MacOs));
+        assert!(super::mutations_supported_on(Platform::Linux));
+        assert!(!super::mutations_supported_on(Platform::Windows));
+    }
+
+    #[test]
+    fn public_mutation_entry_points_delegate_once_writes_are_available() {
+        // This build unlocks setup writes. Every assertion stays on the pure
+        // argument-validation path and resolves no target, so it never reads
+        // or writes a client configuration or the real home directory.
         let key = ApiKey::parse("synthetic-test-input").unwrap();
-        for (command, report) in [
-            ("configure", configure(&key, &catalog(&key), &[])),
-            ("undo", undo(Selection::Targets(Vec::new()))),
-        ] {
-            assert_eq!(report.command, command);
-            assert_eq!(report.exit_code(), 1);
-            assert!(report.results.is_empty());
-            assert_eq!(report.error.unwrap().code, ErrorCode::PermissionDenied);
+        let catalog = catalog(&key);
+
+        if !super::mutations_supported() {
+            // On an unsupported host the platform gate answers first, with no
+            // lock, target, or staging work. This branch runs on Windows CI.
+            for report in [
+                configure(&key, &catalog, &[]),
+                undo(Selection::Targets(Vec::new())),
+            ] {
+                assert!(report.results.is_empty());
+                assert_eq!(report.exit_code(), 1);
+                assert_eq!(
+                    report.error.expect("platform gate").code,
+                    ErrorCode::UnsupportedReplace
+                );
+            }
+            return;
         }
+
+        // `configure` reaches the executor instead of the disabled report, and
+        // the empty selection is rejected before any target resolution.
+        let report = configure(&key, &catalog, &[]);
+        assert_eq!(report.command, "configure");
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.results.is_empty());
+        assert_eq!(report.error.unwrap().code, ErrorCode::InvalidConfig);
+
+        // A catalog bound to another key is still rejected first, without
+        // touching a target.
+        let other = ApiKey::parse("synthetic-test-other").unwrap();
+        let report = configure(&other, &catalog, &[]);
+        assert_eq!(report.exit_code(), 1);
+        assert_eq!(report.error.unwrap().code, ErrorCode::InvalidKey);
+
+        // An empty target selection is a clean no-op rather than a denied write.
+        let report = undo(Selection::Targets(Vec::new()));
+        assert_eq!(report.command, "undo");
+        assert!(report.results.is_empty());
+        assert!(report.error.is_none());
+        assert_eq!(report.exit_code(), 0);
     }
 
     fn wire<'a>(key: &'a ApiKey, catalog: &'a Catalog) -> Wire<'a> {

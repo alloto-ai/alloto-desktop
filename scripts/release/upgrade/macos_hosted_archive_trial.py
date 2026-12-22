@@ -16,6 +16,12 @@ lane:
    actual install and, in the second lane, the exact exit-23 fault and old
    bundle recovery.
 
+It also runs one independent manual-overlay lane: the reviewed new DMG is
+copied and re-verified, then installed over the bootstrap's old bundle at the
+same path. That lane is labelled ``manual-overlay``/``independent`` with
+``archive_staging: false`` and ``developer_id: false``; it consumes no Rust
+staging receipt and is never counted as signed-archive or Developer ID evidence.
+
 Nothing here adds signing trust, provenance, or a production key. A raw
 ``--staged-archive`` invocation of the native driver is host evidence only; it
 is never counted as signed evidence by this CLI. The Rust synthetic catalog
@@ -49,6 +55,7 @@ RECEIPT_SOURCE = "signed-loopback-archive-facts"
 RECEIPT_SCHEMA = "alloto-macos-signed-trial/v1"
 RECEIPT_FILE = "signed-archive-facts-trial.json"
 LANES = (("success", "apply"), ("failure", "fail"))
+OCR_VERDICTS = ("proven", "unproven")
 CARGO_TEST = (
     "proxy_tests::signing_trial::"
     "signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer"
@@ -84,6 +91,10 @@ def load_hosted(path: Path = HOSTED_PATH):
 HOSTED = load_hosted()
 DriverError = HOSTED.DriverError
 fail = HOSTED.fail
+RETENTION_MODE = HOSTED.RETENTION_MODE
+RETENTION_ROLES = dict(HOSTED.ROLES)
+RETENTION_VALUES = HOSTED.RETENTION_VALUES
+PREFERENCES_SUFFIX = HOSTED.PREFERENCES_COMPONENTS
 
 
 def _mapping(value, label: str) -> dict:
@@ -215,6 +226,31 @@ def load_input(path, environ) -> dict:
     )
     executable = _digest(archive, "executable_sha256", "new.archive")
 
+    new_dmg = _mapping(new.get("dmg"), "new.dmg")
+    new_dmg_name = _safe_name(
+        _text(new_dmg, "file_name", "new.dmg"), ".dmg", "new.dmg.file_name"
+    )
+    new_dmg_sha = _digest(new_dmg, "sha256", "new.dmg")
+    new_dmg_size = _size(
+        new_dmg, "size", "new.dmg", HOSTED.SIGNED.MAX_STAGED_BYTES
+    )
+    new_dmg_executable = _digest(new_dmg, "executable_sha256", "new.dmg")
+    if new_dmg_executable != executable:
+        fail("new.dmg.executable_sha256 must be the reviewed new app executable digest")
+    artifact_arch = _text(new_dmg, "artifact_arch", "new.dmg")
+    if artifact_arch not in ("aarch64", "x64"):
+        fail(f"new.dmg.artifact_arch must be aarch64 or x64, got {artifact_arch!r}")
+    if not new_dmg_name.endswith(f"-{artifact_arch}.dmg"):
+        fail(
+            f"new.dmg.file_name must carry its {artifact_arch!r} architecture: "
+            f"{new_dmg_name!r}"
+        )
+    if new_commit[:12] not in new_dmg_name:
+        fail(
+            f"new.dmg.file_name must carry the reviewed commit {new_commit[:12]!r}: "
+            f"{new_dmg_name!r}"
+        )
+
     return {
         "schema": INPUT_SCHEMA,
         "source": INPUT_SOURCE,
@@ -232,6 +268,13 @@ def load_input(path, environ) -> dict:
         "new": {
             "version": new_version,
             "commit": new_commit,
+            "dmg": {
+                "file_name": new_dmg_name,
+                "sha256": new_dmg_sha,
+                "size": new_dmg_size,
+                "executable_sha256": new_dmg_executable,
+                "artifact_arch": artifact_arch,
+            },
             "archive": {
                 "file_name": new_name,
                 "sha256": new_sha,
@@ -482,6 +525,7 @@ def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
         "--staged-size", str(size),
         "--workspace", str(workspace),
         "--expected-version", version,
+        "--retention-seed",
     ]
     if executable_sha256 is not None:
         command.extend(["--expected-executable-sha256", executable_sha256])
@@ -507,7 +551,8 @@ def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
 
 def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
                     path: Path, sha256: str, size: int, version: str,
-                    executable: str | None, facts: dict) -> dict:
+                    executable: str | None, facts: dict,
+                    artifact_arch: str | None = None) -> dict:
     expected_status = "restored" if phase == "fail" else "ready"
     checks = {
         "schema": HOSTED.SIGNED.SCHEMA,
@@ -533,6 +578,11 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
         or host.get("run_attempt") != facts["run"]["attempt"]
     ):
         fail(f"the native {phase} did not run on this hosted attempt")
+    if artifact_arch is not None and host.get("artifact_arch") != artifact_arch:
+        fail(
+            f"the native {phase} artifact architecture is "
+            f"{host.get('artifact_arch')!r}, expected {artifact_arch!r}"
+        )
     if phase == "apply":
         if result.get("executable_sha256") != executable:
             fail("the installed executable digest differs from the input facts")
@@ -562,6 +612,205 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
     return result
 
 
+def _require_retention(result: dict, *, phase: str, facts: dict,
+                       workspace: Path | None = None) -> dict:
+    """Require the no-click seeded-preferences witness for this native phase."""
+    retention = _mapping(result.get("retention"), f"the native {phase} retention")
+    role = RETENTION_ROLES[phase]
+    expected_version = facts["old"]["version"] if phase in ("bootstrap", "fail") \
+        else facts["new"]["version"]
+    seeded_here = phase == "bootstrap"
+    checks = {
+        "schema": 1,
+        "mode": RETENTION_MODE,
+        "enabled": True,
+        "phase": phase,
+        "role": role,
+        "lifecycle": "seeded" if seeded_here else "preserved",
+        "root_absent_before": seeded_here,
+    }
+    for key, value in checks.items():
+        if retention.get(key) != value:
+            fail(
+                f"the native {phase} retention {key} must be {value!r}, "
+                f"got {retention.get(key)!r}"
+            )
+    if retention.get("status") not in OCR_VERDICTS:
+        fail(
+            f"the native {phase} retention status must be one of {OCR_VERDICTS}, "
+            f"got {retention.get('status')!r}"
+        )
+    home = _text(retention, "account_home", f"the native {phase} retention")
+    if not Path(home).is_absolute():
+        fail(f"the native {phase} retention account home is not absolute: {home!r}")
+    volume = _mapping(retention.get("volume"), f"the native {phase} retention volume")
+    if volume.get("filesystem") != "apfs" or not isinstance(
+        volume.get("apfs_container"), str
+    ):
+        fail(f"the native {phase} retention did not prove the account APFS volume")
+
+    ownership = _mapping(
+        retention.get("ownership"), f"the native {phase} retention ownership"
+    )
+    account = _mapping(ownership.get("account"), f"the native {phase} retention account")
+    if Path(str(account.get("home", ""))).resolve() != Path(home).resolve():
+        fail(f"the native {phase} retention ownership binds a different account home")
+    if (
+        isinstance(account.get("uid"), bool)
+        or not isinstance(account.get("uid"), int)
+    ):
+        fail(f"the native {phase} retention ownership has no numeric account uid")
+    for key in ("root", "desktop", "file_identity"):
+        identity = _mapping(
+            ownership.get(key), f"the native {phase} retention {key} identity"
+        )
+        for field in ("device", "inode"):
+            value = identity.get(field)
+            if isinstance(value, bool) or not isinstance(value, int):
+                fail(
+                    f"the native {phase} retention {key}.{field} must be an integer"
+                )
+    lane_workspace = _text(
+        ownership, "workspace", f"the native {phase} retention ownership"
+    )
+    checkpoint = _text(
+        ownership, "checkpoint", f"the native {phase} retention ownership"
+    )
+    if workspace is not None and lane_workspace != str(workspace):
+        fail(f"the native {phase} retention checkpoint belongs to another lane")
+    if not Path(lane_workspace).is_absolute() or checkpoint != str(
+        HOSTED.retention_checkpoint_path(lane_workspace)
+    ):
+        fail(f"the native {phase} retention checkpoint is not at its known lane path")
+    if retention.get("checkpoint") != checkpoint:
+        fail(f"the native {phase} retention checkpoint witness disagrees")
+
+    seed = _mapping(retention.get("seed"), f"the native {phase} retention seed")
+    path = _text(seed, "path", f"the native {phase} retention seed")
+    if Path(path) != Path(home).joinpath(*PREFERENCES_SUFFIX):
+        fail(f"the native {phase} retention seed is not the approved account path: {path!r}")
+    _digest(seed, "sha256", f"the native {phase} retention seed")
+    if seed.get("file_mode") != "0600":
+        fail(f"the native {phase} retention seed mode is not 0600")
+    if isinstance(seed.get("uid"), bool) or not isinstance(seed.get("uid"), int):
+        fail(f"the native {phase} retention seed has no numeric owner")
+    if seed.get("values") != RETENTION_VALUES:
+        fail(f"the native {phase} retention seed values are not the pinned v1 record")
+    if not isinstance(seed.get("bytes"), int) or seed["bytes"] <= 0:
+        fail(f"the native {phase} retention seed has no byte count")
+
+    locale = _mapping(retention.get("locale"), f"the native {phase} retention locale")
+    if (
+        locale.get("LANG") != "en_US.UTF-8"
+        or locale.get("LC_ALL") != "en_US.UTF-8"
+        or locale.get("LC_MESSAGES") is not None
+        or locale.get("system_language") != "english"
+        or locale.get("selected_language") != "chinese"
+    ):
+        fail(f"the native {phase} retention locale is not English with a Chinese selection")
+
+    window = _mapping(retention.get("window"), f"the native {phase} retention window")
+    if (
+        window.get("role") != role
+        or window.get("phase") != phase
+        or window.get("version") != expected_version
+    ):
+        fail(f"the native {phase} retention window does not match this phase")
+    pid_proof = _mapping(result.get("pid_proof"), f"the native {phase} pid proof")
+    if window.get("pid") != pid_proof.get("pid"):
+        fail(f"the native {phase} retention window is not the proven PID")
+    if window.get("environment_mode") != "native":
+        fail(f"the native {phase} retention launch is not the native-account mode")
+    environment = _mapping(
+        window.get("environment_witness"),
+        f"the native {phase} retention environment witness",
+    )
+    if environment.get("HOME") not in (None, home):
+        fail(f"the native {phase} retention HOME is not the account home: "
+             f"{environment.get('HOME')!r}")
+    if environment.get("CFFIXED_USER_HOME") not in (None, home):
+        fail(f"the native {phase} retention redirected CFFIXED_USER_HOME: "
+             f"{environment.get('CFFIXED_USER_HOME')!r}")
+    ocr = _mapping(window.get("ocr"), f"the native {phase} retention OCR")
+    verdict = ocr.get("verdict")
+    if verdict not in OCR_VERDICTS:
+        fail(f"the native {phase} retention OCR verdict is {verdict!r}")
+    if verdict == "proven":
+        if not ocr.get("chinese") or ocr.get("english"):
+            fail(f"the native {phase} retention OCR is not a pure Chinese witness")
+    screenshot = _mapping(window.get("screenshot"), f"the native {phase} retention screenshot")
+    if verdict == "proven":
+        if screenshot.get("ok") is not True:
+            fail(f"the native {phase} retention claims OCR without a screenshot")
+        _digest(screenshot, "sha256", f"the native {phase} retention screenshot")
+        if not isinstance(screenshot.get("dimensions"), str):
+            fail(f"the native {phase} retention screenshot has no dimensions")
+
+    file_record = _mapping(retention.get("file"), f"the native {phase} retention file")
+    digest = _digest(file_record, "sha256", f"the native {phase} retention file")
+    if (
+        file_record.get("unchanged") is not True
+        or digest != seed["sha256"]
+        or file_record.get("mode") != "0600"
+    ):
+        fail(f"the native {phase} retention file is not byte-identical to the seed")
+    cleanup = _mapping(retention.get("cleanup"), f"the native {phase} retention cleanup")
+    if seeded_here:
+        if (
+            cleanup.get("performed") is not False
+            or cleanup.get("retained_for_next_phase") is not True
+            or cleanup.get("paths_absent_after") is not False
+        ):
+            fail(f"the native {phase} retention seed was not retained for the next phase")
+    else:
+        if (
+            cleanup.get("performed") is not True
+            or cleanup.get("paths_absent_after") is not True
+        ):
+            fail(f"the native {phase} retention seed was not removed from the account home")
+
+    return {
+        "role": role,
+        "status": retention["status"],
+        "version": window["version"],
+        "pid": window["pid"],
+        "state": "seeded-chinese-v1",
+        "lifecycle": retention["lifecycle"],
+        "root_absent_before": seeded_here,
+        "seed_sha256": seed["sha256"],
+        "seed_bytes": seed["bytes"],
+        "seed_path": path,
+        "account_home": home,
+        "checkpoint": checkpoint,
+        "ownership": {
+            "account": account,
+            "root": ownership["root"],
+            "desktop": ownership["desktop"],
+            "file_identity": ownership["file_identity"],
+            "created": ownership.get("created") or [],
+            "workspace": lane_workspace,
+            "checkpoint": checkpoint,
+        },
+        "environment_mode": window["environment_mode"],
+        "home_env": environment.get("HOME"),
+        "file_sha256": digest,
+        "file_unchanged": True,
+        "screenshot": {
+            "sha256": screenshot.get("sha256") if screenshot.get("ok") is True else None,
+            "dimensions": screenshot.get("dimensions") if screenshot.get("ok") is True else None,
+        },
+        "ocr": {
+            "verdict": verdict,
+            "reason": ocr.get("reason"),
+            "chinese": ocr.get("chinese") or [],
+            "english": ocr.get("english") or [],
+            "observed": len(ocr.get("observed") or []),
+        },
+        "retained_for_next_phase": seeded_here,
+        "cleanup_absent": (not seeded_here) and cleanup["paths_absent_after"] is True,
+    }
+
+
 def _compact_native(result: dict, phase: str) -> dict:
     record = {
         "phase": result["phase"],
@@ -585,6 +834,26 @@ def _compact_native(result: dict, phase: str) -> dict:
         }
         record["restored"] = result["restore"]["restored"]
     return record
+
+
+def _recover_bootstrap_seed(lane: Path, home: Path) -> None:
+    """Recover from the pre-launch checkpoint, never from subprocess stdout."""
+    try:
+        seed = HOSTED.load_native_preferences(home, lane)
+        record = HOSTED.cleanup_native_preferences(
+            home, seed["sha256"], ownership=seed,
+        )
+    except Exception as exc:
+        print(
+            f"hosted archive trial: refused to recover the bootstrap seed: {exc}",
+            file=sys.stderr,
+        )
+        return
+    print(
+        "hosted archive trial: recovered the bootstrap seed "
+        f"(absent_after={record.get('paths_absent_after')})",
+        file=sys.stderr,
+    )
 
 
 def run_lane(name: str, phase: str, run_root: Path, facts: dict,
@@ -614,34 +883,212 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         file=sys.stderr, flush=True,
     )
 
-    bootstrap = run_native_phase(
-        phase="bootstrap", workspace=lane, artifact_kind="dmg",
-        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-        version=old["version"],
-    )
-    _require_native(
-        bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
-        path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-        version=old["version"], executable=None, facts=facts,
-    )
-    staged = run_native_phase(
-        phase=phase, workspace=lane, artifact_kind="archive",
-        path=Path(receipt["archive"]), sha256=receipt["sha256"],
-        size=receipt["size"], version=new["version"],
-        executable_sha256=new["archive"]["executable_sha256"],
-    )
-    _require_native(
-        staged, phase=phase, workspace=lane, kind="archive",
-        path=Path(receipt["archive"]), sha256=receipt["sha256"],
-        size=receipt["size"], version=new["version"],
-        executable=new["archive"]["executable_sha256"], facts=facts,
-    )
+    home = HOSTED.resolve_account_home()
+    try:
+        bootstrap = run_native_phase(
+            phase="bootstrap", workspace=lane, artifact_kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"],
+        )
+        _require_native(
+            bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"], executable=None, facts=facts,
+        )
+        bootstrap_retention = _require_retention(
+            bootstrap, phase="bootstrap", facts=facts, workspace=lane
+        )
+        staged = run_native_phase(
+            phase=phase, workspace=lane, artifact_kind="archive",
+            path=Path(receipt["archive"]), sha256=receipt["sha256"],
+            size=receipt["size"], version=new["version"],
+            executable_sha256=new["archive"]["executable_sha256"],
+        )
+        _require_native(
+            staged, phase=phase, workspace=lane, kind="archive",
+            path=Path(receipt["archive"]), sha256=receipt["sha256"],
+            size=receipt["size"], version=new["version"],
+            executable=new["archive"]["executable_sha256"], facts=facts,
+        )
+        staged_retention = _require_retention(
+            staged, phase=phase, facts=facts, workspace=lane
+        )
+        bootstrap_record = _compact_native(bootstrap, "bootstrap")
+        staged_record = _compact_native(staged, phase)
+    except Exception:
+        _recover_bootstrap_seed(lane, home)
+        raise
+    bootstrap_record["retention"] = bootstrap_retention
+    staged_record["retention"] = staged_retention
     return {
         "workspace": str(lane),
         "staging": receipt,
-        "bootstrap": _compact_native(bootstrap, "bootstrap"),
-        phase: _compact_native(staged, phase),
+        "bootstrap": bootstrap_record,
+        phase: staged_record,
+        "retention": {
+            bootstrap_retention["role"]: bootstrap_retention,
+            staged_retention["role"]: staged_retention,
+        },
     }
+
+
+def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
+                     new_dmg_source: Path, environ) -> dict:
+    """Install the reviewed new DMG over the old bundle at the same path.
+
+    This is its own independent lane. It never uses the Rust archive staging
+    receipt, and it is not a Developer ID or signed-archive claim: the reviewed
+    new DMG bytes are copied and re-verified, installed by the ordinary native
+    driver, and witnessed by the same seeded-language/read-back record.
+    """
+    lane = run_root / "lane-manual-overlay"
+    HOSTED.hosted_scratch_proof(lane, environ)
+    lane = _private_dir(lane, "manual overlay lane workspace")
+    print(f"hosted archive trial: manual overlay lane {lane}",
+          file=sys.stderr, flush=True)
+
+    old = facts["old"]
+    new = facts["new"]
+    old_copy = copy_verified(
+        old_source, lane / old["dmg"]["file_name"],
+        sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+        maximum=HOSTED.SIGNED.MAX_STAGED_BYTES, label="old DMG",
+    )
+    new_copy = copy_verified(
+        new_dmg_source, lane / new["dmg"]["file_name"],
+        sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
+        maximum=HOSTED.SIGNED.MAX_STAGED_BYTES, label="reviewed new DMG",
+    )
+
+    home = HOSTED.resolve_account_home()
+    try:
+        bootstrap = run_native_phase(
+            phase="bootstrap", workspace=lane, artifact_kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"],
+        )
+        _require_native(
+            bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
+            path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
+            version=old["version"], executable=None, facts=facts,
+        )
+        bootstrap_retention = _require_retention(
+            bootstrap, phase="bootstrap", facts=facts, workspace=lane
+        )
+        overlay = run_native_phase(
+            phase="apply", workspace=lane, artifact_kind="dmg",
+            path=new_copy, sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
+            version=new["version"],
+            executable_sha256=new["dmg"]["executable_sha256"],
+        )
+        _require_native(
+            overlay, phase="apply", workspace=lane, kind="dmg",
+            path=new_copy, sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
+            version=new["version"], executable=new["dmg"]["executable_sha256"],
+            facts=facts, artifact_arch=new["dmg"]["artifact_arch"],
+        )
+        overlay_retention = _require_retention(
+            overlay, phase="apply", facts=facts, workspace=lane
+        )
+        same_path = Path(bootstrap["installed_path"]) == Path(overlay["installed_path"])
+        if not same_path:
+            fail("the reviewed new DMG did not install at the bootstrap's install path")
+        if overlay["artifact_kind"] != "dmg":
+            fail("the manual overlay lane did not install a DMG artifact")
+        bootstrap_record = _compact_native(bootstrap, "bootstrap")
+        overlay_record = _compact_native(overlay, "apply")
+    except Exception:
+        _recover_bootstrap_seed(lane, home)
+        raise
+    bootstrap_record["retention"] = bootstrap_retention
+    overlay_record["retention"] = overlay_retention
+    return {
+        "workspace": str(lane),
+        "lane": "manual-overlay",
+        "independent": True,
+        "archive_staging": False,
+        "developer_id": False,
+        "signed_evidence": False,
+        "same_path": same_path,
+        "bootstrap": bootstrap_record,
+        "apply": overlay_record,
+        "retention": {
+            bootstrap_retention["role"]: bootstrap_retention,
+            overlay_retention["role"]: overlay_retention,
+        },
+    }
+
+
+def _aggregate_windows(lanes: dict, lane_names, pairs) -> dict:
+    windows: dict[str, dict] = {}
+    for lane_name in lane_names:
+        records = _mapping(lanes[lane_name].get("retention"),
+                           f"the {lane_name} lane retention")
+        for record in records.values():
+            key = f"{lane_name}_{record['role'].replace('-', '_')}"
+            if key in windows:
+                fail(f"the {lane_name} lane duplicated the retention role {key}")
+            windows[key] = record
+    expected = {key for pair in pairs for key in pair}
+    if set(windows) != expected:
+        fail(f"the retention witnesses are incomplete: {sorted(windows)}")
+    seeds = {record["seed_sha256"] for record in windows.values()}
+    files = {record["file_sha256"] for record in windows.values()}
+    if len(seeds) != 1:
+        fail("the independently seeded lanes did not use the same v1 record")
+    if len(files) != 1 or files != seeds:
+        fail("a seeded preferences file was not byte-identical across the phases")
+    for bootstrap_key, final_key in pairs:
+        bootstrap = windows[bootstrap_key]
+        final = windows[final_key]
+        if (
+            bootstrap["lifecycle"] != "seeded"
+            or bootstrap["retained_for_next_phase"] is not True
+            or final["lifecycle"] != "preserved"
+            or final["cleanup_absent"] is not True
+        ):
+            fail(
+                f"the {bootstrap_key} seed was not preserved into the "
+                f"{final_key} phase and cleaned only at the end"
+            )
+        if (
+            bootstrap["seed_sha256"] != final["seed_sha256"]
+            or bootstrap["file_sha256"] != final["file_sha256"]
+        ):
+            fail(f"the {bootstrap_key} record changed in the {final_key} phase")
+    proven = all(record["ocr"]["verdict"] == "proven" for record in windows.values())
+    return {
+        "schema": 1,
+        "mode": RETENTION_MODE,
+        "status": "proven" if proven else "unproven",
+        "seed_sha256": next(iter(seeds)),
+        "seed_equal_across_phases": True,
+        "preserved_across_upgrade": True,
+        "lanes_independent": True,
+        "file_sha_unchanged": True,
+        "windows": windows,
+    }
+
+
+def aggregate_retention(lanes: dict) -> dict:
+    """Combine the four independent archive-lane retention witnesses."""
+    return _aggregate_windows(
+        lanes,
+        ("success", "failure"),
+        (
+            ("success_old_bootstrap", "success_new_apply"),
+            ("failure_old_bootstrap", "failure_restored_old"),
+        ),
+    )
+
+
+def aggregate_overlay_retention(lanes: dict) -> dict:
+    """Combine the manual-overlay lane's own old/new retention witnesses."""
+    return _aggregate_windows(
+        lanes,
+        ("manual_overlay",),
+        (("manual_overlay_old_bootstrap", "manual_overlay_new_apply"),),
+    )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -652,6 +1099,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="reviewed old DMG for the bootstrap lane")
     parser.add_argument("--archive", required=True,
                         help="reviewed new .app.tar.gz update archive")
+    parser.add_argument("--new-dmg", required=True,
+                        help="reviewed new DMG for the independent manual overlay lane")
     parser.add_argument("--scratch-parent", default=None,
                         help="RUNNER_TEMP descendant that holds fresh lanes")
     return parser.parse_args(argv)
@@ -665,6 +1114,7 @@ def main(argv: list[str] | None = None) -> int:
         host = HOSTED.hosted_marker_proof(environ)
         old = facts["old"]["dmg"]
         new = facts["new"]["archive"]
+        new_dmg = facts["new"]["dmg"]
         old_source = require_source_file(
             args.old_dmg, old["file_name"],
             HOSTED.SIGNED.MAX_STAGED_BYTES, "the old DMG",
@@ -672,6 +1122,10 @@ def main(argv: list[str] | None = None) -> int:
         archive_source = require_source_file(
             args.archive, new["file_name"],
             HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, "the new archive",
+        )
+        new_dmg_source = require_source_file(
+            args.new_dmg, new_dmg["file_name"],
+            HOSTED.SIGNED.MAX_STAGED_BYTES, "the reviewed new DMG",
         )
         scratch_parent = args.scratch_parent
         if scratch_parent is None:
@@ -684,12 +1138,24 @@ def main(argv: list[str] | None = None) -> int:
             lanes[name] = run_lane(
                 name, phase, run_root, facts, old_source, archive_source, environ
             )
+        retention = aggregate_retention(lanes)
+        lanes["manual_overlay"] = run_overlay_lane(
+            run_root, facts, old_source, new_dmg_source, environ
+        )
+        overlay_retention = aggregate_overlay_retention(lanes)
         result = {
             "schema": SCHEMA,
             "kind": KIND,
             "status": "ready",
             "signed_evidence": True,
             "raw_archive_phases_counted_as_signed": False,
+            "manual_overlay_evidence": {
+                "lane": "manual-overlay",
+                "independent": True,
+                "archive_staging": False,
+                "developer_id": False,
+                "signed_evidence": False,
+            },
             "host": {
                 "run_id": host["run_id"],
                 "run_attempt": host["run_attempt"],
@@ -702,6 +1168,8 @@ def main(argv: list[str] | None = None) -> int:
             "input": facts,
             "run_root": str(run_root),
             "lanes": lanes,
+            "retention": retention,
+            "manual_overlay_retention": overlay_retention,
             "native_evidence": {
                 "success": {
                     "installed_version": lanes["success"]["apply"]["verified_version"],
@@ -713,6 +1181,11 @@ def main(argv: list[str] | None = None) -> int:
                     ["controlled_failure"]["exit_code"],
                     "window_after_failure": lanes["failure"]["fail"]
                     ["controlled_failure"]["window_after_failure"],
+                },
+                "manual_overlay": {
+                    "installed_version": lanes["manual_overlay"]["apply"]["verified_version"],
+                    "executable_sha256": lanes["manual_overlay"]["apply"]["executable_sha256"],
+                    "same_path": lanes["manual_overlay"]["same_path"],
                 },
             },
             "rust_synthetic_catalog_rollback": {

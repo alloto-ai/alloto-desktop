@@ -1812,6 +1812,16 @@ class Trial:
     def record(self, section: str, key: str, value: object) -> None:
         self.evidence[section][key] = value
 
+    def expected_executable_architectures(self) -> list[str]:
+        """Mach-O slices a verified bundle must contain.
+
+        The disposable Tart path is a native arm64 guest, so its default stays
+        exactly ``["arm64"]``. The GitHub-hosted adapter overrides this with the
+        single native slice of its runner (arm64 or x86_64); a bundle with any
+        other slice set is refused.
+        """
+        return ["arm64"]
+
     def inspect_app(self, app: Path, expected_sha: str, expected_version: str,
                     label: str, *, check_minimum: bool = True) -> dict:
         app = app.resolve()
@@ -1830,10 +1840,12 @@ class Trial:
             fail(f"{label}: unexpected CFBundleIdentifier {info.get('CFBundleIdentifier')!r}")
         if info.get("LSMinimumSystemVersion") != "12.0":
             fail(f"{label}: LSMinimumSystemVersion is {info.get('LSMinimumSystemVersion')!r}")
+        expected_architectures = self.expected_executable_architectures()
         architectures = must([str(XCRUN), "lipo", "-archs", str(executable)],
                              env=self.launch_env()).stdout.split()
-        if architectures != ["arm64"]:
-            fail(f"{label}: executable architectures are {architectures!r}, expected ['arm64']")
+        if architectures != expected_architectures:
+            fail(f"{label}: executable architectures are {architectures!r}, "
+                 f"expected {expected_architectures!r}")
         record = {
             "app": str(app),
             "executable": str(executable),

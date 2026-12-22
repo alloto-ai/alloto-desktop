@@ -2,12 +2,16 @@
 
 本目录只做**准备和证据框架**：两个版本号不同的实际打包构建、空白与已有数据两套合成基线、本地清单与测试签名、可记录的四平台 × 四种升级方式结果表。它**不安装、不启动、不升级、不回退**任何产品包，也不读写真实客户端配置、凭据、钥匙串或生产更新源。
 
-已安装路径的真实升级、Windows NSIS 执行、真实 Claude Code/Codex 配置与跨版本撤销都还没有可验收的产品能力。它们分别等 I、U、J 和 #17 合入；目前所有 16 个已安装升级格子都明确标为 `blocked`，不是 `passed`。合成基线、构建摘要、探针截图或 payload 摘要都不能单独判通过。
+已安装路径的结果现在可以验收，但必须按每格的 **Settings / Key / 安装·重启** 三项独立证据判断；整格只有在所有适用项都充分、且三项引用**同一个精确的旧/新提交对**时才通过。当前已记录的是部分证据：托管 50949185554 的 macOS ARM64/x64 三个独立 lane（同路径 DMG 手动覆盖、signed archive apply、精确 exit-23 故障后旧包恢复），全部使用旧 `0a8c74b`（0.1.0）→ 新 `75d85af`（0.1.1）；macOS ARM64 三个 lane 的 Settings 均由 no-click seed 文件、原 SHA-256 与中文窗口 OCR 证明，macOS x64 的 seed digest 虽未变但 OCR 未 proven，Settings 保持 blocked；Windows x64 与 ARM64 手动覆盖仍引用托管 50929679660（合成设置文件字节存活不是应用 Settings）；Key 仍无签名隔离探针证据，因此整格通过数为 0。历史 Tart 证据（旧 `71d56f7` → 新 `0a8c74b`）与旧托管 run 50809380157（旧 `0a8c74b` → 新 `8a5fc78`）是不同提交对，只作非资格补充，不混入 50949185554 的行。主基线 #97（`e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0`）已验证 core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`，所以推导结果是 **0 passed、0 failed、16 格 pending、0 格等待 setup write gate**。四个撤销格仍为 pending，等 #17 与各自的撤销证据，不判通过。合成基线、构建摘要、#87 固定夹具、#91 托管烟测或 payload 摘要都不能单独判通过。
+
+Key 的 macOS 通过**只**接受签名旧/新隔离探针：标识 `ai.alloto.desktop.keychain-test`、同一合成条目在两个签名版本间静默读取、删除后缺失证明。重新授权、重新输入或拒绝保留旧 Key 在 macOS 上是**人工非通过**（记为 blocked/pending 并写原因），`通过（需重新授权）` 分类只保留给非 macOS 的 Key 检查。`passed`/`passed-reauth` 都必须证明旧 Key 条目仍在；静默通过不得带人工提示；系统提示是人工步骤，只允许合成 Key/隔离环境，不得使用生产用户输入。历史探针不主张 macOS 或 Windows 的 Key 通过。
+
+macOS 签名/公证按架构单独记录（不是新增矩阵格）：等待用户提供 macos-signing 环境与全部 secrets，临时的 #90 运行不计为 Apple 签名或公证。
 
 ## 文件
 
 ```text
-scripts/upgrade-tests/matrix.json             四平台 × 四方式的运行矩阵、旧/新版本、阻断原因
+scripts/upgrade-tests/matrix.json             四平台 × 四方式的运行矩阵、旧/新版本、推导状态与阻断原因、macOS 分架构签名状态
 scripts/upgrade-tests/upgrade_matrix.py       校验/渲染/准备合成基线/记录单格结果
 scripts/upgrade-tests/build_two_versions.py   仅在托管 runner 上构建两个版本不同的载荷（不安装）
 scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、版本注入、workflow 约束
@@ -23,6 +27,14 @@ scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、�
 
 两个版本号必须不同；校验器拒绝相同版本、相同提交、缺格、重复格和未知目标。旧提交固定写在矩阵里，workflow 不接受 dispatch 输入的任意 ref、URL 或路径。
 
+每格固定三项检查：
+
+- `settings`：旧版设置经退出重开、同路径覆盖后仍保留；
+- `key`：旧 Key 条目的静默沿用；macOS 只接受 `ai.alloto.desktop.keychain-test` 的签名旧/新隔离探针（同一合成条目静默跨版本读取 + 删除后缺失）；重新授权/重输/拒绝在 macOS 是人工非通过；非 macOS 的提示保留 `通过（需重新授权）` 分类（旧条目在、界面提示授权/重输、拒绝保留旧 Key），提示不得记成静默通过；
+- `install-relaunch`：安装或覆盖后从同一路径以新版本启动；故障恢复另记自动或手动。
+
+整格状态由三项推导，不能手写一个与证据矛盾的 `passed`：有 `failed` 才是 failed；撤销格在 write gate 关闭时是 blocked（当前主基线 #97 已开启，故撤销格为 pending，不判通过）；其余只要还有未通过的检查就是 pending；三项都通过但引用了不同的旧/新提交对时仍是 blocked，**不算整格通过**（本地与托管检查可以并存，但必须共享同一对提交）。每项通过证据只能是**精确的 GitHub Actions 运行 URL**或**相对本地证据路径**，并同时记录精确的旧/新（以及可选的 harness）提交。没有证据的 `passed`、空的证据引用、用 URL/版本号冒充的通过、只给一侧提交、绝对路径或 `..` 都会被拒绝。
+
 失败注入计划（断网、404、签名/清单被拒、包损坏、系统不兼容、进程占用、首次启动失败）也逐项标记为 `blocked`，没有用一个笼统结果代替。
 
 ## 安全边界
@@ -34,7 +46,7 @@ scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、�
 - 测试签名是 HMAC-SHA256 测试见证，明确标为 `not-updater-ed25519`；不是更新器 Ed25519 签名，也不证明更新包真实性。
 - 构建只调用仓库已有的 `scripts/release/package-macos.sh` / `package-windows.ps1`，不改打包脚本。源快照和版本注入只发生在临时副本里。
 - 旧版与新版**分别**在独立的、全新的托管 runner 上构建（矩阵按 target + side 标注）。这是必须的：Windows 打包校验器会保留 `%LOCALAPPDATA%\.cargo-packager`，同一账户里第二次原生构建会被拒绝。本切片绝不在同一账户里连续构建两版，也不复用或清理真实缓存。
-- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 从不执行。证据按 target + side 配对，单独一侧不算完成两版构建。
+- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 在本 workflow 中从不执行（两版本 overlay 证据来自独立的托管 Windows 试验）。证据按 target + side 配对，单独一侧不算完成两版构建。
 - workflow 只有 `workflow_dispatch`、`permissions: contents: read`、无 `secrets`、无 `environment`、无 artifact 上传、无 Release/R2/DNS。它拒绝 PR head ref 和 `pull_request` 事件。
 
 ## 本地检查（不构建、不安装、不联网）
@@ -82,28 +94,68 @@ python3 scripts/upgrade-tests/upgrade_matrix.py render --local
 
 ## 结果记录
 
-committed 的 `matrix.json` 不会被运行改写。运行结果写到单独的 evidence JSON：
+committed 的 `matrix.json` 不会被运行改写。运行结果写到单独的 evidence JSON，一次记录一项检查：
 
 ```sh
 python3 scripts/upgrade-tests/upgrade_matrix.py record \
   --evidence "$RUNNER_TEMP/evidence.json" \
   --target macos-arm64 \
-  --mode auto-update-restart \
-  --status blocked \
-  --reason "U/I/J not merged"
+  --mode manual-overlay \
+  --check settings \
+  --status passed \
+  --run-url "https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157" \
+  --source-old-ref <40-or-64-hex> \
+  --source-new-ref <40-or-64-hex>
+
+python3 scripts/upgrade-tests/upgrade_matrix.py record \
+  --evidence "$RUNNER_TEMP/evidence.json" \
+  --target macos-arm64 \
+  --mode manual-overlay \
+  --check key \
+  --status passed \
+  --run-url "https://github.com/alloto-ai/alloto-desktop/actions/runs/<id>" \
+  --source-old-ref <40-or-64-hex> \
+  --source-new-ref <40-or-64-hex> \
+  --prompt none \
+  --old-item-present \
+  --key-probe-signed-old \
+  --key-probe-signed-new \
+  --key-probe-same-item \
+  --key-probe-removal-absent
+
+python3 scripts/upgrade-tests/upgrade_matrix.py record \
+  --evidence "$RUNNER_TEMP/evidence.json" \
+  --target windows-x64 \
+  --mode manual-overlay \
+  --check key \
+  --status passed-reauth \
+  --evidence-path artifacts/<evidence-dir> \
+  --source-old-ref <40-or-64-hex> \
+  --source-new-ref <40-or-64-hex> \
+  --old-item-present \
+  --prompt authorization \
+  --denial-preserves-old \
+  --manual-prompt
 
 python3 scripts/upgrade-tests/upgrade_matrix.py render \
   --evidence "$RUNNER_TEMP/evidence.json" \
   --github-summary "$GITHUB_STEP_SUMMARY"
 ```
 
-`blocked`/`pending`/`failed` 必须有原因；`failed` 还要有 GitHub `--run-url`。`passed` 在本切片被**完全拒绝**：这里没有任何路径能真正安装、启动并升级产品包，所以即使给出任意 GitHub `--run-url` 和与新版匹配的 semver，也不是验收证据。录制器、矩阵/证据校验和渲染都会把它当成 `blocked`，格子保持未通过。这样合成 fixture、构建摘要或 mock 不会被记成产品通过。
+`blocked`/`pending`/`failed` 必须有原因。`passed`/`passed-reauth`/`failed` 必须给 `--run-url` 或 `--evidence-path` 之一，并给出精确的 `--source-old-ref`/`--source-new-ref`；空的证据引用会被拒绝。所有 Key 通过都必须带 `--old-item-present`。macOS 的 Key `passed` 还必须带四个 `--key-probe-*` 标志（`ai.alloto.desktop.keychain-test` 的签名旧/新隔离探针、同一合成条目、删除后缺失）；macOS 不能用 `passed-reauth`，重新授权/重输/拒绝要按人工非通过记 blocked/pending。非 macOS 的 `passed-reauth` 仍必须有授权/重输 `--prompt`、`--denial-preserves-old` 和 `--manual-prompt`；带提示却没有这些证明的 Key 不能被接受，静默通过也不能带 `--manual-prompt`。`passed-reauth` 只属于 Key 检查。录完一项后整格状态由三项合并推导；撤销格只有在 #17 与逐项撤销证据齐备时才可能通过。当前主基线 #97 已开启 setup write gate，但撤销格仍保持 pending，不能记录或导入任何缺少证据的通过检查。
 
-## 当前未验项
+## 当前计数与证据（不追加新试验）
 
-- 自动下载并重启：等 U 的下载/验签/激活和 I 的替换/重启，J 接入后才有可跑路径。
-- 手动覆盖：macOS 的旧/新 DMG 覆盖编排、启动版本见证和回退尚未合入；Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前无法限制在隔离根内，明确不执行。
-- 中断或失败恢复：等 I 的替换/回退和 U 的已验证更新交接；没有做故障注入。
-- 升级后撤销旧配置：等 #17 的备份/撤销和 J 的客户端配置接入。合成基线不代表真实 Claude Code/Codex 配置。
-- 真实客户端请求、会话可见性、钥匙串无交互读取：属于 K/J 和第四轮平台验收，不在本切片。
-- 两个版本的源码行为差异：本切片用固定旧提交和 `HEAD`，主要证明版本注入、两个实际构建和证据链；产品升级行为要等对应能力合入后重跑。
+- 16 格 × 3 项 = 48 项检查；整格通过 **0**，`通过（需重新授权）` **0**；主基线 #97（`e1c2f25`）已验证 core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`，推导为 **0 passed / 0 failed / 16 pending / 0 等待 setup write gate**。
+- Settings：通过 **3**（macOS ARM64 的 manual-overlay、auto-update-restart、interrupted-recovery 三个 lane，均来自托管 50949185554；旧 v1 preferences 的 seed SHA-256=`6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018` 在 bootstrap→apply/restored-old 两阶段 `file_unchanged=true`、`seed_equal_across_phases=true`，窗口 OCR `verdict=proven`、`chinese=连接你的 Alloto 账号`、`english=[]`）。这是 seeded ordinary preferences 的 no-click 读回，不是 Settings UI 编辑或点击。macOS x64 同一 run 的 seed digest 未变，但 OCR `verdict=unproven`（observed=17，chinese/english 为空），三个 Settings 检查保持 **blocked**，不以 digest 替代 OCR。Windows 50929679660 只见证合成设置文件字节存活，不是应用 Settings，Windows Settings 通过数仍为 **0**。历史 Tart 的 Settings（旧 `71d56f7` → 新 `0a8c74b`，`artifacts/macos-overlay-item1.rbgCHN6X`）只作非资格补充，不计入 50949185554 的 3 项。
+- 历史非资格补充：Tart 本地证据 `artifacts/macos-overlay-item1.rbgCHN6X`（artifact `tart-trial/guest/macos-overlay-trial/evidence.json`，harness `7bb427c…`，旧 `71d56f7` → 新 `0a8c74b`）与旧托管 run 50809380157（旧 `0a8c74b` → 新 `8a5fc78`）保留为不同提交对的补充证据，不与 50949185554 的 `0a8c74b` → `75d85af` 混用。
+- Key：通过 **0**；`#87` 合成固定夹具和 `#91` 托管烟测不是签名隔离探针证据，历史探针也不主张 macOS 或 Windows 的 Key 通过；Windows overlay 的 50929679660 与 50949185554 均未验证 Key。
+- 安装/重启：通过 **8**；macOS ARM64 与 macOS x64 各 3 项来自托管 [50949185554](https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554)（ARM64 job 157284063710 / x64 job 157284064278；旧 `0a8c74b` → 新 `75d85af`；ARM64 新 archive `415c043a…`、exe `643c25f7…`，x64 新 archive `aa1802ae…`、exe `9a98c56c…`；manual-overlay 用 DMG 同路径覆盖，success lane 用 signed archive，failure lane 精确 exit-23 后恢复旧包；仅测试签名，不主张生产更新器或 Apple 签名/公证）；Windows x64 与 Windows ARM64 手动覆盖仍引用托管 [50929679660](https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660)（旧 `9beb297` → 新 `981822a`，0.1.0→0.1.1；两个架构各自记录同路径安装与普通可见启动，不主张应用 Settings、Key、签名或发布）。历史托管 50809380157（旧 `0a8c74b` → 新 `8a5fc78`）与历史 Tart 安装/启动只作非资格补充。
+- 自动下载并重启：macOS ARM64 的 success/archive apply lane 记录同路径安装/启动，并以 seed 原 digest + 中文 OCR 证明 Settings 保留；macOS x64 同一 lane 的安装/启动通过，但 Settings 因 OCR unproven 保持 blocked；Key 无证据。仍不是 U 的真实下载/验签/激活，等 U 与 J 接入。
+- 手动覆盖：macOS ARM64/x64 的 DMG 同路径覆盖与启动已由托管 50949185554 记录；ARM64 Settings 通过，x64 因 OCR unproven 保持 blocked；Windows x64/ARM64 的安装/启动由托管 50929679660 的两个架构 job 记录，但合成设置文件字节存活不是应用 Settings，Key 未验证。该 Windows 试用中的失败恢复是**手动还原**，属于手动 Settings 还原证据，不是自动恢复的数据保留。Windows 安装只在一次性托管 runner 的隔离账户里执行，仍不在真实在用账户上运行。
+- 中断或失败恢复：macOS ARM64/x64 的 failure lane 记录精确 exit-23 自动恢复旧 0.1.0；ARM64 在恢复后 seed digest 不变且中文 OCR proven，Settings 通过；x64 seed digest 不变但 OCR unproven，Settings 保持 blocked；Key 无证据。本地手动恢复不能替代自动恢复。
+- 升级后撤销旧配置：四格保持 **pending（不是 passed）**；setup write gate 已在主基线 #97（`e1c2f25`，core 与 desktop CLI 的 `SETUP_WRITES_AVAILABLE=true`）验证开启，但 #17 与各自的撤销证据仍未完成，导入 evidence 也不能凭空判通过。合成基线不代表真实 Claude Code/Codex 配置。
+- 非升级旁证：Windows 同一构建的 synthetic 生命周期 50926760246/job 157208700915（安装与普通覆盖，不启动应用）只是布局/生命周期 smoke，不是跨版本升级，也不计入任何矩阵项。
+- macOS 签名/公证：macOS ARM64 与 macOS x64 都记 **blocked**，`apple_signed`/`notarized` 恒为 false，等待用户提供 macos-signing 环境与全部 secrets；没有 Apple 签名或公证结果，临时 #90 运行不计入（不新增矩阵格）。
+- 真实客户端请求、会话可见性、钥匙串无交互读取：属于 K/J 和后续平台验收，不在本矩阵。
+- 两个版本的源码行为差异：矩阵用固定旧提交和 `HEAD`；引用证据时按证据自己的精确提交记录，不把不同提交的证据拼成整格通过。

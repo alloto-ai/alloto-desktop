@@ -332,11 +332,16 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         ):
             self.assertIn(marker, text)
         # The feature build never falls through to the production core.
-        feature_start = text.index('#[cfg(feature = "test-endpoint")]\nfn test_endpoint_session')
-        default_start = text.index('#[cfg(not(feature = "test-endpoint"))]')
+        feature_start = text.index('#[cfg(feature = "test-endpoint")]\nfn test_endpoint_session()')
+        default_start = text.index('#[cfg(not(feature = "test-endpoint"))]\nfn production_session(')
         self.assertLess(feature_start, default_start)
         self.assertIn(
-            '#[cfg(not(feature = "test-endpoint"))]\n    production_session(Box::new(OrdinaryCore::new()))',
+            'pub fn ordinary_session() -> UiSession {\n'
+            '    #[cfg(feature = "test-endpoint")]\n'
+            '    return test_endpoint_session();\n'
+            '    #[cfg(not(feature = "test-endpoint"))]\n'
+            '    production_session(Box::new(OrdinaryCore::new()))\n'
+            '}',
             text,
         )
         # No CLI parsing and no unconditional environment read in this file.

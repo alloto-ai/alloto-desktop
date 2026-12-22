@@ -1123,6 +1123,12 @@ impl UiSession {
 
     fn init_selection_from_status(&mut self) {
         self.state.selected.clear();
+        // The preview core is a fixed demonstration and may present every
+        // target. The real setup core only pre-selects targets it can actually
+        // write: one unsupported row in the batch makes the configure route
+        // reject every valid row. Unsupported installed clients stay listed and
+        // remain manually selectable.
+        let auto_only_supported = !self.capabilities().demo_token;
         for client in self
             .state
             .status
@@ -1131,10 +1137,14 @@ impl UiSession {
             .filter(|client| client.installed)
         {
             for scope in &client.scopes {
-                self.state.selected.insert(Target {
+                let target = Target {
                     client: client.client,
                     scope: scope.clone(),
-                });
+                };
+                if auto_only_supported && !auto_setup_supported(&target) {
+                    continue;
+                }
+                self.state.selected.insert(target);
             }
         }
     }
@@ -2564,6 +2574,18 @@ impl UiSession {
 /// Scopes a result row can show, flattened and de-duplicated for rendering.
 pub fn scope_chips(status: &ClientStatus) -> Vec<Scope> {
     status.scopes.clone()
+}
+
+/// Whether automatic setup selection may pre-select this target.
+///
+/// It reuses the setup core's exported support policy, so pre-selection cannot
+/// drift from the configure route: a native Claude Code or Codex target passes,
+/// while a WSL scope or an unimplemented client is rejected. The route applies
+/// the same predicate, and rejects the whole batch if any row fails.
+fn auto_setup_supported(target: &Target) -> bool {
+    target.scope.is_native()
+        && alloto_core::setup::Target::native(target.client.as_str())
+            .is_ok_and(|target| alloto_core::setup::supported(&target).is_ok())
 }
 
 /// The completion time recorded only after a verified model-list response.

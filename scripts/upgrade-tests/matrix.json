@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "kind": "alloto-desktop-upgrade-matrix",
-  "slice": "V first slice: two distinct builds, synthesized baseline, explicit blocked installed-upgrade cells",
+  "slice": "V matrix: 16 cells with separate Settings, Key, and install/relaunch checks; whole-cell pass requires all applicable checks and one common exact old/new pair",
   "old": {
     "ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
     "version": "0.1.0"
@@ -9,6 +9,25 @@
   "new": {
     "ref": "HEAD",
     "version": "0.1.1"
+  },
+  "constraints": {
+    "production_user_data": false,
+    "manual_authorization_separate": true,
+    "system_prompt": "manual"
+  },
+  "signing": {
+    "macos-arm64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    },
+    "macos-x64": {
+      "status": "blocked",
+      "apple_signed": false,
+      "notarized": false,
+      "reason": "等待用户提供 macos-signing 环境与全部 secrets；当前没有 Apple 签名或公证，临时 #90 运行不计为 Apple 签名/公证。"
+    }
   },
   "targets": [
     {
@@ -52,120 +71,445 @@
     {
       "id": "auto-update-restart",
       "label": "自动下载并重启 (auto-download+restart)",
-      "requires": ["U", "I", "J"]
+      "requires": [
+        "U",
+        "I",
+        "J"
+      ]
     },
     {
       "id": "manual-overlay",
       "label": "手动覆盖 (manual overlay)",
-      "requires": ["I", "J"]
+      "requires": [
+        "I",
+        "J"
+      ]
     },
     {
       "id": "interrupted-recovery",
       "label": "中断或失败恢复 (interrupted/failed recovery)",
-      "requires": ["U", "I"]
+      "requires": [
+        "U",
+        "I"
+      ]
     },
     {
       "id": "post-upgrade-undo",
       "label": "升级后撤销旧配置 (post-upgrade undo)",
-      "requires": ["#17", "J"]
+      "requires": [
+        "#17",
+        "J"
+      ]
     }
   ],
   "cells": [
     {
       "target": "macos-arm64",
-      "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "mode": "manual-overlay",
+      "status": "pending",
+      "reason": "托管 50949185554 的独立 manual-overlay lane 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）同路径 DMG 覆盖与启动；Settings 由 no-click seed 文件与窗口 OCR 证明，Key 仍无签名隔离探针证据，整格 pending。历史 Tart 证据（旧 71d56f7 → 新 0a8c74b，artifacts/macos-overlay-item1.rbgCHN6X）仅作非资格补充，不混入本行 0a8c74b → 75d85af。",
+      "checks": {
+        "settings": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          },
+          "reason": "托管 50949185554（macOS ARM64 job 157284063710）manual-overlay lane：旧 DMG 以 0.1.0 启动后，新 DMG 0.1.1 覆盖同一路径。旧 v1 preferences 的 seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap 与 apply 两阶段均为 file_unchanged=true、seed_equal_across_phases=true；窗口 OCR verdict=proven（chinese=连接你的 Alloto 账号，english 为空；screenshot f9dc79dd…）。这是 seeded ordinary preferences 的 no-click 读回，不是 Settings UI 编辑或点击证据。历史 Tart 证据（旧 71d56f7 → 新 0a8c74b）仅作非资格补充。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          },
+          "reason": "托管 50949185554（ARM64 job 157284063710）manual-overlay lane：旧 DMG 0.1.0（exe 99d25103b3072e9f661faf4f9f927b808796edaa4fdd05c6b9da01f8154f922c）安装并启动；新 DMG 0.1.1（exe 643c25f7012c003f855f1c1326ed40db9a45b21659ed98d4568ff1014f4eef32）覆盖同一路径后以新 PID/版本启动，same_path=true。该 lane developer_id=false、signed_evidence=false，仅测试签名，不主张 Apple 签名或公证。历史 Tart 的安装/启动（旧 71d56f7 → 新 0a8c74b）仅作非资格补充。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
-      "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+      "mode": "auto-update-restart",
+      "status": "pending",
+      "reason": "托管 50949185554 的 success/archive apply lane 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）安装与启动，并以 no-click seed 文件与原 digest + 中文窗口 OCR 证明 Settings 保留；Key 无签名隔离探针证据，整格 pending。仅测试签名，不是生产更新器或 Apple 签名/公证。",
+      "checks": {
+        "settings": {
+          "status": "passed",
+          "reason": "托管 50949185554（macOS ARM64 job 157284063710）success lane：旧 0.1.0 启动后安装 0.1.1 archive。旧 v1 preferences 的 seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 old-bootstrap 与 new-apply 均为 file_unchanged=true、seed_equal_across_phases=true；窗口 OCR verdict=proven（chinese=连接你的 Alloto 账号，english 为空；screenshot 8c5a7c12…）。这是 seeded ordinary preferences 的 no-click 读回，不是 Settings UI 编辑或点击证据。历史托管 50809380157（旧 0a8c74b → 新 8a5fc78）是不同提交对，仅作非资格补充。",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          }
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          },
+          "reason": "托管 50949185554（ARM64 job 157284063710）success lane：signed archive apply 从同一路径安装并启动新 0.1.1（archive SHA-256=415c043ab6ab77b76d0f9693d02bfec2f8c8e80ad809785e31b86daf38a0bd5e，exe 643c25f7012c003f855f1c1326ed40db9a45b21659ed98d4568ff1014f4eef32）；旧 0.1.0 exe 99d25103b3072e9f661faf4f9f927b808796edaa4fdd05c6b9da01f8154f922c。archive 由 #90 临时测试签名路径签名，不是生产 key，也不主张生产更新器或 Apple 签名/公证。历史托管 50809380157（旧 0a8c74b → 新 8a5fc78）仅作非资格补充。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "托管 50949185554 的 failure lane 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）安装、精确 exit 23 故障与旧 0.1.0 自动恢复，并以 no-click seed 原 digest + 中文窗口 OCR 证明恢复后 Settings 保留；Key 无签名隔离探针证据，整格 pending。仅测试签名。",
+      "checks": {
+        "settings": {
+          "status": "passed",
+          "reason": "托管 50949185554（macOS ARM64 job 157284063710）failure lane：0.1.1 触发精确 exit 23 且 window_after_failure=absent，随后旧 0.1.0 自动恢复到同一路径。旧 v1 preferences 的 seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap 与 restored-old 均为 file_unchanged=true、seed_equal_across_phases=true；窗口 OCR verdict=proven（chinese=连接你的 Alloto 账号，english 为空；screenshot 2697234a…）。这是 seeded ordinary preferences 的 no-click 读回，不是 Settings UI 编辑或点击证据。历史托管 50809380157（旧 0a8c74b → 新 8a5fc78）是不同提交对，仅作非资格补充；本地手动还原不计为自动恢复。",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          }
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          },
+          "reason": "托管 50949185554（ARM64 job 157284063710）failure lane：尝试新 0.1.1（archive exe 643c25f7012c003f855f1c1326ed40db9a45b21659ed98d4568ff1014f4eef32）后出现精确 exit 23、window_after_failure=absent，再自动恢复旧 0.1.0（exe 99d25103b3072e9f661faf4f9f927b808796edaa4fdd05c6b9da01f8154f922c）到同一路径。仅 #90 临时测试签名，不主张生产更新器、Apple 签名或公证。历史托管 50809380157（旧 0a8c74b → 新 8a5fc78）仅作非资格补充。"
+        }
+      }
     },
     {
       "target": "macos-arm64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "托管 50949185554 的 macOS x64 success/archive apply lane 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）安装与启动，install/relaunch 通过；Settings 的 seed digest 未变但窗口 OCR 未 proven，Key 无签名隔离探针证据，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）success lane：旧 0.1.0 启动后安装 0.1.1 archive，seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 old-bootstrap/new-apply 均 file_unchanged=true；但窗口 OCR verdict=unproven（observed=17，chinese/english 为空，reason=OCR text did not contain enough exact Chinese labels；screenshot 6b46f573… / 2ae9aa1e…）。digest 未变不能替代缺失 OCR，所以 Settings 不判通过。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）success lane：signed archive apply 从同一路径安装并启动新 0.1.1（archive SHA-256=aa1802ae690a81fa01d51623f6fc92a670c0af2afa12045e8aba1312133e4013，exe 9a98c56cd72eeda60291e68bfdc1860e3460c587068fefc827fcf15553c40f30）；旧 0.1.0 exe 03715b732cc19fd7f2301fcd85678d36072863bc7fbe2fd670e6f359e05f33a8。仅 #90 临时测试签名，不主张生产更新器、Apple 签名或公证。",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          }
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: no merged old/new DMG overlay orchestration, launch-version witness, or rollback path. Copying an app into a throwaway root would not prove upgrade retention."
+      "status": "pending",
+      "reason": "托管 50949185554 的 macOS x64 job 157284064278 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）同路径 DMG 覆盖与启动，install/relaunch 通过；但 Settings 的 seed digest 虽未变、窗口 OCR 未 proven，Key 也无签名隔离探针证据，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）manual-overlay lane 实际执行旧 0.1.0 → 新 0.1.1 同路径覆盖，seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap/apply 两阶段 file_unchanged=true、seed_equal_across_phases=true；但窗口 OCR verdict=unproven（observed=17，chinese/english 为空，reason=OCR text did not contain enough exact Chinese labels；screenshot 02d24ac8… / 805c035c…）。digest 未变不能替代缺失 OCR，所以 Settings 不判通过。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）manual-overlay lane：旧 DMG 0.1.0（exe 03715b732cc19fd7f2301fcd85678d36072863bc7fbe2fd670e6f359e05f33a8）安装并启动；新 DMG 0.1.1（exe 9a98c56cd72eeda60291e68bfdc1860e3460c587068fefc827fcf15553c40f30）覆盖同一路径后以新 PID/版本启动，same_path=true。该 lane developer_id=false、signed_evidence=false，仅测试签名，不主张 Apple 签名或公证。",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          }
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "托管 50949185554 的 macOS x64 failure lane 记录 old 0a8c74b（0.1.0）→ new 75d85af（0.1.1）安装、精确 exit 23 与旧 0.1.0 自动恢复，install/relaunch 通过；Settings 的 seed digest 未变但窗口 OCR 未 proven，Key 无签名隔离探针证据，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）failure lane：0.1.1 触发精确 exit 23 且 window_after_failure=absent，随后旧 0.1.0 自动恢复到同一路径；seed SHA-256=6803ddc754598de020e9c61d4f7f7bcc08eab1d8b8c299f2ce4cbb2f889c9018 在 bootstrap/restored-old 均 file_unchanged=true；但窗口 OCR verdict=unproven（observed=17，chinese/english 为空，reason=OCR text did not contain enough exact Chinese labels；screenshot 25700fec… / 6ae74dfe…）。digest 未变不能替代缺失 OCR，所以 Settings 不判通过。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：macOS Key 通过只接受签名旧/新隔离探针（标识 ai.alloto.desktop.keychain-test）、同一合成条目静默跨签名版本读取与删除后缺失证明；重新授权、重输或拒绝只是人工非通过。历史探针不主张 Key 通过，#87 固定夹具与 #91 烟测也不是签名隔离探针证据。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "reason": "托管 50949185554（macOS x64 job 157284064278）failure lane：尝试新 0.1.1（archive exe 9a98c56cd72eeda60291e68bfdc1860e3460c587068fefc827fcf15553c40f30）后出现精确 exit 23、window_after_failure=absent，再自动恢复旧 0.1.0（exe 03715b732cc19fd7f2301fcd85678d36072863bc7fbe2fd670e6f359e05f33a8）到同一路径。仅 #90 临时测试签名，不主张生产更新器、Apple 签名或公证。",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50949185554",
+            "source": {
+              "old_ref": "0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f",
+              "new_ref": "75d85af85ed9d92486022a5187c6bf045c3e7caa2a1b4120563b2b4bbc61bf51"
+            }
+          }
+        }
+      }
     },
     {
       "target": "macos-x64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "无 Windows x64 自动下载/重启、Settings 或 Key 证据；手动覆盖的托管安装/启动不替代自动更新，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows x64 自动下载/重启后的 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows x64 自动下载并重启路径未执行；手动覆盖的同路径安装/启动不能替代。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+      "status": "pending",
+      "reason": "Windows x64 手动覆盖：托管 50929679660（windows-2022 job 157218584443）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "source": {
+              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
+              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+            }
+          },
+          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "无 Windows x64 故障/恢复、Settings 或 Key 证据；手动覆盖证据不涵盖故障恢复，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows x64 故障恢复 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 Windows x64 故障恢复或自动回退证据。"
+        }
+      }
     },
     {
       "target": "windows-x64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "auto-update-restart",
-      "status": "blocked",
-      "reason": "Blocked: no merged U download/verify/activate path and no I replace/relaunch; J has not wired the updater. This harness never installs or launches a package."
+      "status": "pending",
+      "reason": "无 Windows ARM64 自动下载/重启、Settings 或 Key 证据；手动覆盖的托管安装/启动不替代自动更新，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 自动下载/重启后的 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "Windows ARM64 自动下载并重启路径未执行；手动覆盖的同路径安装/启动不能替代。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "manual-overlay",
-      "status": "blocked",
-      "reason": "Blocked: the per-user NSIS installer writes HKCU/%LOCALAPPDATA% and a Start Menu shortcut outside the isolated roots; executing it is unsafe in this harness."
+      "status": "pending",
+      "reason": "Windows ARM64 手动覆盖：托管 50929679660（windows-11-arm job 157218584925）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "source": {
+              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
+              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+            }
+          },
+          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "interrupted-recovery",
-      "status": "blocked",
-      "reason": "Blocked: requires the I replace/rollback helper plus U's verified-update handoff; neither is merged. No fault injection was run."
+      "status": "pending",
+      "reason": "无 Windows ARM64 故障/恢复、Settings 或 Key 证据；手动覆盖证据不涵盖故障恢复，整格 pending。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 故障恢复 Settings 证据。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "无 Windows ARM64 故障恢复或自动回退证据。"
+        }
+      }
     },
     {
       "target": "windows-arm64",
       "mode": "post-upgrade-undo",
-      "status": "blocked",
-      "reason": "Blocked: #17 backup/undo and J client-config integration are not in main. The synthesized baseline is not real client config and is not counted as product behavior."
+      "status": "pending",
+      "reason": "setup write gate 已在主基线 #97（e1c2f25，core 与 desktop CLI 的 SETUP_WRITES_AVAILABLE=true）验证开启；撤销证据与 #17 仍未完成，故整格 pending，不判通过。",
+      "checks": {
+        "settings": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "key": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        },
+        "install-relaunch": {
+          "status": "blocked",
+          "reason": "setup write gate 已在主基线 #97（e1c2f25）验证开启，但本项撤销证据与 #17 仍未完成，保持 pending。"
+        }
+      }
     }
   ],
   "failure_modes": [
@@ -173,7 +517,7 @@
       "id": "offline",
       "label": "断网 (offline)",
       "status": "blocked",
-      "reason": "Blocked: requires U's real transport and I's staging/install; no network fault injection is possible in this harness."
+      "reason": "Blocked: requires U's real transport and I's staging/install; no network fault injection is available in this matrix."
     },
     {
       "id": "http-404",
@@ -185,13 +529,13 @@
       "id": "bad-signature",
       "label": "signature or manifest rejected",
       "status": "blocked",
-      "reason": "Blocked: U signature verification is not merged; the HMAC fixture is explicitly not updater Ed25519."
+      "reason": "Blocked: U signature verification is not merged; the hosted signed-archive lane uses transient in-process test signing only."
     },
     {
       "id": "corrupt-package",
       "label": "corrupt package bytes",
       "status": "blocked",
-      "reason": "Blocked: I replacement/verification is not merged; no package bytes are installed."
+      "reason": "Blocked: no corrupt package bytes were installed; the signed-archive lane uses pinned, verified inputs."
     },
     {
       "id": "incompatible-system",
@@ -203,22 +547,28 @@
       "id": "process-in-use",
       "label": "old process holds the install path",
       "status": "blocked",
-      "reason": "Blocked: I replacement/relaunch is not merged; no running app or install path is exercised."
+      "reason": "Blocked: no live old-process replacement fault was injected; the hosted install/restart is a controlled test path."
     },
     {
       "id": "first-launch-failure",
       "label": "new version fails its first launch",
       "status": "blocked",
-      "reason": "Blocked: I launch confirmation/rollback is not merged; no installed app is launched."
+      "reason": "Blocked: the hosted lane injects exact exit 23 then restores; it is not a real new-version first-launch failure product pass."
     }
   ],
   "builds": {
     "status": "pending",
-    "reason": "No hosted two-version build has been recorded in this first slice. The manual desktop-upgrade workflow can build the pinned old version and the checked-out new version without installing them.",
+    "reason": "The committed matrix does not claim a four-target two-version build. Existing local and hosted trial artifacts are cited only by their own cells and exact commits.",
     "non_claims": [
-      "No package is installed, launched, or upgraded by this slice.",
+      "No package is installed, launched, or upgraded by this matrix's prepare/build jobs.",
       "A build or payload digest is not upgrade evidence.",
-      "Synthetic baseline files are not product preference or client-config formats."
+      "Synthetic baseline files are not product preference or client-config formats.",
+      "The historical local macOS ARM64 Tart evidence (old 71d56f7 -> new 0a8c74b) is retained as non-qualifying supplemental evidence; current macOS rows cite the hosted 50949185554 pair old 0a8c74b -> new 75d85af.",
+      "Hosted 50949185554 proves seeded ordinary preferences read-back without input automation, not a Settings UI edit, production updater, Apple signing, or notarization; its macOS x64 OCR is unproven.",
+      "Hosted 50809380157 is retained as non-qualifying historical evidence for the older 0a8c74b -> 8a5fc78 pair; Windows 50929679660 remains the current Windows manual-overlay evidence for its own 9beb297 -> 981822a pair. Neither is mixed into the 50949185554 rows.",
+      "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof.",
+      "Windows 50929679660 witnessed a synthetic settings file's byte survival only, not application Settings or Key.",
+      "Windows 50926760246/job 157208700915 is a same-build synthetic lifecycle, not a cross-version upgrade, and is not pass evidence."
     ]
   }
 }
