@@ -1535,13 +1535,7 @@ impl AllotoApp {
             ));
         }
 
-        let has_wsl = installed.iter().any(|status| {
-            status
-                .scopes
-                .iter()
-                .any(|scope| matches!(scope, Scope::Wsl { .. }))
-        });
-        if has_wsl {
+        if self.session.has_wsl_scopes() {
             content = content.child(
                 div()
                     .flex()
@@ -1552,7 +1546,7 @@ impl AllotoApp {
                     .line_height(px(18.))
                     .text_color(color(theme.muted))
                     .child(icon(assets::ICON_INFO, 15.0, theme.muted))
-                    .child(copy.wsl_note()),
+                    .child(copy.wsl_note(self.session.wsl_setup_selectable())),
             );
         }
 
@@ -1838,7 +1832,7 @@ impl AllotoApp {
                     .truncate()
                     .text_size(px(12.))
                     .text_color(color(theme.muted))
-                    .child(copy.scope_note(scope))
+                    .child(copy.scope_note(scope, scope_method))
                     .into_any_element(),
             );
 
@@ -2379,6 +2373,7 @@ impl AllotoApp {
 
     fn screen_steps(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let key = self.session.has_key();
+        let has_results = self.session.state.results.is_some();
         let manual = self.session.manual_config();
         let focus = self
             .session
@@ -2615,19 +2610,21 @@ impl AllotoApp {
                                 cx.notify();
                             }),
                         ))
-                        .child(link_button(
-                            "btn-back-results-link".to_owned(),
-                            self.focus_for("btn-back-results-link", cx),
-                            self.focus_probe("btn-back-results-link"),
-                            ButtonLabel::BackToResults.text(copy.language),
-                            None,
-                            theme.muted,
-                            theme,
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.session.back_to_results();
-                                cx.notify();
-                            }),
-                        )),
+                        .when(has_results, |this| {
+                            this.child(link_button(
+                                "btn-back-results-link".to_owned(),
+                                self.focus_for("btn-back-results-link", cx),
+                                self.focus_probe("btn-back-results-link"),
+                                ButtonLabel::BackToResults.text(copy.language),
+                                None,
+                                theme.muted,
+                                theme,
+                                cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.session.back_to_results();
+                                    cx.notify();
+                                }),
+                            ))
+                        }),
                 )
                 .child(primary_button(
                     "btn-back-results".to_owned(),

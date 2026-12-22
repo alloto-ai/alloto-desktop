@@ -330,16 +330,28 @@ impl Copy {
         }
     }
 
-    pub fn scope_note(self, scope: &Scope) -> &'static str {
+    pub fn scope_note(self, scope: &Scope, method: ConfigureMethod) -> &'static str {
         match scope {
             Scope::Native => self.text(
                 "写入当前系统的用户配置目录。",
                 "Writes to the current system's user configuration directory.",
             ),
-            Scope::Wsl { .. } => self.text(
-                "通过 \\\\wsl.localhost 写入该发行版内的配置。",
-                "Writes inside this distribution through \\\\wsl.localhost.",
-            ),
+            Scope::Wsl { .. } => match method {
+                ConfigureMethod::Steps => self.text(
+                    "Alloto 不写入该发行版；请按步骤在应用中手动填写。",
+                    "Alloto does not write inside this distribution; follow the steps in the app.",
+                ),
+                ConfigureMethod::Unsupported => self.text(
+                    "这个版本还不能配置该发行版，也不会改动它的文件。",
+                    "This build cannot configure this distribution and will not change its files.",
+                ),
+                ConfigureMethod::Automatic
+                | ConfigureMethod::AutomaticRestart
+                | ConfigureMethod::Confirm => self.text(
+                    "通过 \\\\wsl.localhost 写入该发行版内的配置。",
+                    "Writes inside this distribution through \\\\wsl.localhost.",
+                ),
+            },
         }
     }
 
@@ -804,11 +816,18 @@ impl Copy {
         self.text("WSL2 发行版", "WSL2 distributions")
     }
 
-    pub fn wsl_note(self) -> &'static str {
-        self.text(
-            "勾选发行版会一并配置装在 WSL2 里的命令行工具。",
-            "Selecting a distribution also configures the command-line tool installed inside WSL2.",
-        )
+    pub fn wsl_note(self, selectable: bool) -> &'static str {
+        if selectable {
+            self.text(
+                "勾选发行版会一并配置装在 WSL2 里的命令行工具。",
+                "Selecting a distribution also configures the command-line tool installed inside WSL2.",
+            )
+        } else {
+            self.text(
+                "这里只列出检测到的 WSL2 发行版；这个版本不会写入发行版内的配置。",
+                "WSL2 distributions are listed for reference; this build does not write inside them yet.",
+            )
+        }
     }
 
     /// Only the selected count: the list above already shows how many clients

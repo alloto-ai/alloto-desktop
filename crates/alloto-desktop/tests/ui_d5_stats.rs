@@ -199,7 +199,7 @@ fn assert_rows_and_summary_agree(session: &UiSession) -> Report {
 }
 
 #[test]
-fn cherry_only_selection_shows_one_awaiting_row_and_a_nonzero_summary() {
+fn unsupported_cherry_only_selection_cannot_fabricate_an_awaiting_report() {
     let (mut session, stats) = session_with_key(Scenario::Full);
     let cherry = ClientId::from_static("cherry-studio");
 
@@ -207,69 +207,17 @@ fn cherry_only_selection_shows_one_awaiting_row_and_a_nonzero_summary() {
     session.toggle_client(cherry);
     assert_eq!(
         session.selected_target_count(),
-        1,
-        "only Cherry Studio is selected"
+        0,
+        "Cherry Studio is not a supported write target"
     );
 
-    let report = session.configure().expect("cherry-only report").clone();
-    assert_eq!(stats.borrow().configure_calls, 1);
-    assert_eq!(
-        stats.borrow().last_configure_targets,
-        vec![Target::native(cherry)],
-        "the adapter received exactly the one selected client"
-    );
-    assert_eq!(report.outcomes.len(), 1);
-    let outcome = &report.outcomes[0];
-    assert_eq!(outcome.target, Target::native(cherry));
-    assert_eq!(outcome.status, OutcomeStatus::AwaitingConfirmation);
     assert!(
-        !outcome.can_undo,
-        "awaiting confirmation is not a successful write"
+        session.configure().is_none(),
+        "an unsupported selection must not produce a report"
     );
-
-    let stats = report.stats();
-    assert_eq!(stats.total(), 1);
-    assert_eq!(stats.awaiting, 1);
-    assert_eq!(
-        (
-            stats.configured,
-            stats.failed,
-            stats.manual,
-            stats.undone,
-            stats.skipped
-        ),
-        (0, 0, 0, 0, 0),
-        "no other status may absorb the pending row"
-    );
-
-    let checked = assert_rows_and_summary_agree(&session);
-    let summary = session.copy().results_summary(&checked.stats());
-    assert!(
-        summary.contains("共 1 项目标") && summary.contains("待确认 1 项"),
-        "the only selected client must not produce an all-zero summary: {summary}"
-    );
-    assert!(
-        !summary.contains("共 0 项目标"),
-        "an awaiting row must never look like zero work: {summary}"
-    );
-    assert!(
-        !summary.contains("完成 1 项"),
-        "awaiting confirmation must not be counted as completed: {summary}"
-    );
-
-    let snapshot = session.text_snapshot();
-    let cherry_row = format!(
-        "{} — {}",
-        session.copy().client_name(cherry),
-        session
-            .copy()
-            .result_status(OutcomeStatus::AwaitingConfirmation)
-    );
-    assert_eq!(
-        snapshot.iter().filter(|line| *line == &cherry_row).count(),
-        1,
-        "Cherry Studio appears once with the awaiting status: {snapshot:?}"
-    );
+    assert_eq!(stats.borrow().configure_calls, 0);
+    assert!(session.state.results.is_none());
+    assert_eq!(session.state.screen, Screen::Clients);
 }
 
 #[test]
@@ -308,7 +256,7 @@ fn empty_selection_never_fabricates_a_zero_result_report() {
 }
 
 #[test]
-fn default_nine_targets_match_rows_summary_and_snapshot() {
+fn default_supported_targets_match_rows_summary_and_snapshot() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let report = session.configure().expect("full report").clone();
     let stats = report.stats();
@@ -320,24 +268,28 @@ fn default_nine_targets_match_rows_summary_and_snapshot() {
             stats.manual,
             stats.awaiting,
         ),
-        (9, 8, 0, 0, 1)
+        (2, 2, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 1);
+    assert_eq!(stats.needs_restart, 0);
 
     let checked = assert_rows_and_summary_agree(&session);
-    assert_eq!(checked.outcomes.len(), 9);
+    assert_eq!(checked.outcomes.len(), 2);
     assert_eq!(
         checked
-            .outcome_for(&Target::native(ClientId::from_static("cherry-studio")))
+            .outcome_for(&Target::native(ClientId::from_static("claude-code")))
             .map(|outcome| outcome.status),
-        Some(OutcomeStatus::AwaitingConfirmation),
-        "the pending Cherry Studio row stays visible beside automatic rows"
+        Some(OutcomeStatus::Configured)
     );
     assert_eq!(
         checked
-            .outcome_for(&Target::native(ClientId::from_static("claude-desktop")))
+            .outcome_for(&Target::native(ClientId::from_static("codex")))
             .map(|outcome| outcome.status),
-        Some(OutcomeStatus::NeedsRestart)
+        Some(OutcomeStatus::Configured)
+    );
+    assert_eq!(
+        checked.outcome_for(&Target::native(ClientId::from_static("cherry-studio"))),
+        None,
+        "unsupported rows are never routed"
     );
 }
 
@@ -354,7 +306,7 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
             stats.manual,
             stats.awaiting,
         ),
-        (9, 5, 3, 0, 1)
+        (2, 1, 1, 0, 0)
     );
     assert_rows_and_summary_agree(&session);
 }
@@ -376,12 +328,12 @@ fn retry_replaces_only_the_retried_row_and_the_summary_follows() {
         row.can_undo = false;
     }
     let failed_stats = session.state.results.as_ref().expect("results").stats();
-    assert_eq!((failed_stats.total(), failed_stats.failed), (9, 1));
+    assert_eq!((failed_stats.total(), failed_stats.failed), (2, 1));
     assert_rows_and_summary_agree(&session);
 
     session.retry_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 9);
+    assert_eq!(report.outcomes.len(), 2);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -398,7 +350,7 @@ fn undo_moves_only_the_selected_row_and_the_summary_follows() {
 
     session.undo_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 9);
+    assert_eq!(report.outcomes.len(), 2);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Undone)

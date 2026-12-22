@@ -451,7 +451,9 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
     }
     for scope in [Scope::Native, Scope::wsl("Ubuntu-22.04")] {
         strings.push(copy.scope_label(&scope));
-        strings.push(copy.scope_note(&scope).to_owned());
+        for method in methods {
+            strings.push(copy.scope_note(&scope, method).to_owned());
+        }
     }
     for status in [
         OutcomeStatus::Configured,
@@ -521,7 +523,8 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         copy.installed_note(),
         copy.configured_note(),
         copy.wsl_heading(),
-        copy.wsl_note(),
+        copy.wsl_note(true),
+        copy.wsl_note(false),
         copy.no_selection_guidance(),
         copy.results_empty_title(),
         copy.results_empty_guidance(),
@@ -635,6 +638,43 @@ fn formal_chinese_copy_drops_trial_wording_and_keeps_parentheses_for_third_party
         "API Provider（接口提供方）",
     ] {
         assert!(steps.contains(term), "missing third-party term: {term}");
+    }
+}
+
+#[test]
+fn wsl_copy_matches_supported_manual_and_unsupported_states() {
+    for language in [Language::Chinese, Language::English] {
+        let copy = Copy::new(language);
+        let wsl = Scope::wsl("Ubuntu-22.04");
+
+        let unsupported = copy.scope_note(&wsl, ConfigureMethod::Unsupported);
+        assert!(
+            matches!(
+                language,
+                Language::Chinese if unsupported.contains("不会改动")
+            ) || matches!(
+                language,
+                Language::English if unsupported.contains("will not change")
+            )
+        );
+        assert!(!unsupported.contains("wsl.localhost"));
+        assert!(!copy.wsl_note(false).contains("一并配置"));
+        assert!(!copy.wsl_note(false).contains("also configures"));
+
+        let manual = copy.scope_note(&wsl, ConfigureMethod::Steps);
+        assert!(
+            matches!(
+                language,
+                Language::Chinese if manual.contains("手动")
+            ) || matches!(
+                language,
+                Language::English if manual.contains("follow the steps")
+            )
+        );
+        assert!(!manual.contains("wsl.localhost"));
+
+        let supported = copy.scope_note(&wsl, ConfigureMethod::Automatic);
+        assert!(supported.contains("wsl.localhost"));
     }
 }
 
@@ -779,12 +819,9 @@ fn warnings_appear_on_both_the_list_and_results_screens() {
     session.configure().expect("configuration report");
     assert_eq!(session.state.screen, Screen::Results);
     let result_warnings = session.visible_warnings();
-    assert_eq!(result_warnings.len(), 2);
-    assert!(
-        result_warnings
-            .iter()
-            .any(|warning| warning.starts_with("Claude 桌面端："))
-    );
+    // Only the supported native Codex row reaches Results; Claude Desktop and
+    // its WSL scopes are not selectable in the preview.
+    assert_eq!(result_warnings.len(), 1);
     assert!(
         result_warnings
             .iter()
@@ -792,14 +829,12 @@ fn warnings_appear_on_both_the_list_and_results_screens() {
     );
 
     let snapshot = session.text_snapshot();
-    // One Claude Desktop row + native Codex + WSL Codex row, each carrying the
-    // same exact warning text on its own result row.
     assert_eq!(
         snapshot
             .iter()
             .filter(|line| line.contains("什么都不会删"))
             .count(),
-        3
+        1
     );
 }
 
@@ -994,14 +1029,15 @@ fn continuing_with_an_already_validated_key_does_not_fetch_again() {
 }
 
 #[test]
-fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
+fn results_show_only_the_supported_preview_rows() {
     let (mut session, _) = session_with_key(Scenario::PartialFailure);
     session.configure().expect("report");
 
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.failed_count(), 3);
+    assert_eq!(report.failed_count(), 1);
     assert_eq!(report.manual_count(), 0);
-    assert_eq!(report.configured_count(), 5);
+    assert_eq!(report.configured_count(), 1);
+    assert_eq!(report.stats().awaiting, 0);
 
     let codex = report
         .outcomes
@@ -1015,36 +1051,27 @@ fn results_distinguish_manual_steps_restart_confirmation_and_failures() {
         Some(ErrorCode::PermissionDenied)
     );
 
-    for client in ["cursor", "cline"] {
+    for client in [
+        "cursor",
+        "cline",
+        "claude-desktop",
+        "cherry-studio",
+        "opencode",
+        "kilo-code",
+    ] {
         assert!(
             report
                 .outcomes
                 .iter()
                 .all(|outcome| outcome.target.client.as_str() != client),
-            "manual clients are opened from their own step action, never selected"
+            "{client} is not a supported preview target and must never route"
         );
     }
-
-    let claude = report
-        .outcomes
-        .iter()
-        .find(|outcome| outcome.target.client.as_str() == "claude-desktop")
-        .expect("claude outcome");
-    assert_eq!(claude.status, OutcomeStatus::NeedsRestart);
-    assert!(claude.can_undo);
-
-    let cherry = report
-        .outcomes
-        .iter()
-        .find(|outcome| outcome.target.client.as_str() == "cherry-studio")
-        .expect("cherry outcome");
-    assert_eq!(cherry.status, OutcomeStatus::AwaitingConfirmation);
-    assert!(!cherry.can_undo);
 
     let snapshot = session.text_snapshot();
     assert!(snapshot.iter().any(|line| line.contains("没有权限")));
     assert!(
-        snapshot
+        !snapshot
             .iter()
             .any(|line| line.contains("配置文件格式错误"))
     );
@@ -1114,11 +1141,13 @@ fn stable_ids_scopes_and_error_codes_match_the_frozen_contract() {
 
     let (mut session, _) = session_with_key(Scenario::Full);
     let wsl_target = Target::wsl(ClientId::from_static("claude-code"), "Debian");
-    assert!(session.is_scope_selected(&wsl_target));
-    session.toggle_scope(wsl_target.clone());
+    assert!(
+        !session.is_setup_supported(&wsl_target),
+        "the synthetic WSL scope is listed but never writable"
+    );
     assert!(!session.is_scope_selected(&wsl_target));
     session.toggle_scope(wsl_target.clone());
-    assert!(session.is_scope_selected(&wsl_target));
+    assert!(!session.is_scope_selected(&wsl_target));
 }
 
 #[test]
@@ -1137,6 +1166,14 @@ fn screen_transitions_and_settings_language_work() {
     assert!(steps.iter().any(|line| line.contains("Cursor")));
     assert!(steps.iter().any(|line| line.contains("Cline")));
 
+    session.back_to_results();
+    assert_eq!(
+        session.state.screen,
+        Screen::Clients,
+        "manual steps without a report must return to Clients"
+    );
+    session.configure().expect("supported report");
+    session.open_steps(ClientId::from_static("cline"));
     session.back_to_results();
     assert_eq!(session.state.screen, Screen::Results);
     session.back_to_clients();
@@ -1160,6 +1197,31 @@ fn screen_transitions_and_settings_language_work() {
         session.text_snapshot()
     };
     assert!(chinese.iter().any(|line| line.contains("设置")));
+}
+
+#[test]
+fn manual_steps_return_to_clients_until_a_report_exists() {
+    let (mut session, _) = session_with_key(Scenario::Full);
+    let cursor = ClientId::from_static("cursor");
+
+    session.open_steps(cursor);
+    assert_eq!(session.state.screen, Screen::Steps);
+    session.back_to_results();
+    assert_eq!(
+        session.state.screen,
+        Screen::Clients,
+        "finishing steps from Clients must not open an empty Results screen"
+    );
+    assert!(session.state.results.is_none());
+
+    session.configure().expect("supported report");
+    session.open_steps(cursor);
+    session.back_to_results();
+    assert_eq!(
+        session.state.screen,
+        Screen::Results,
+        "a real report keeps the existing result navigation"
+    );
 }
 
 #[test]
@@ -2635,22 +2697,35 @@ fn preview_view_has_no_keyboard_or_clipboard_key_input() {
 }
 
 #[test]
-fn result_warnings_are_scoped_to_rows_that_actually_ran() {
-    let (mut session, _) = session_with_key(Scenario::Full);
-    session.clear_selection();
-    session.toggle_client(ClientId::from_static("opencode"));
-    session.configure().expect("opencode-only report");
+fn unsupported_preview_targets_are_never_selected_or_routed() {
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let claude_code = ClientId::from_static("claude-code");
+    let claude = Target::native(claude_code);
+    let codex = Target::native(ClientId::from_static("codex"));
+    let opencode = ClientId::from_static("opencode");
+    let wsl = Target::wsl(claude_code, "Debian");
 
-    let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 1);
-    assert_eq!(report.outcomes[0].target.client.as_str(), "opencode");
-    assert!(session.visible_warnings().is_empty());
-    assert!(
-        !session
-            .text_snapshot()
-            .iter()
-            .any(|line| line.contains("什么都不会删"))
+    assert_eq!(
+        session.selected_targets(),
+        vec![claude.clone(), codex],
+        "only native supported clients are pre-selected"
     );
+    assert!(!session.is_setup_supported(&Target::native(opencode)));
+    assert!(!session.is_setup_supported(&wsl));
+
+    session.clear_selection();
+    session.toggle_client(opencode);
+    session.toggle_scope(wsl);
+    assert!(session.selected_targets().is_empty());
+    assert!(session.configure().is_none());
+    assert_eq!(session.state.screen, Screen::Clients);
+    assert!(session.state.results.is_none());
+    assert_eq!(stats.borrow().configure_calls, 0);
+
+    // The supported demo still reaches the simulated write boundary.
+    session.toggle_client(claude_code);
+    session.configure().expect("supported preview target");
+    assert_eq!(stats.borrow().last_configure_targets, vec![claude]);
 }
 
 #[test]
@@ -2901,33 +2976,34 @@ fn settings_restore_keeps_both_success_and_refresh_error_visible() {
 
 #[test]
 fn undo_all_restores_only_successful_writes_across_configure_runs() {
-    let (mut session, stats) = session_with_key(Scenario::PartialFailure);
-    let partial = session.configure().expect("partial-failure report");
+    let (mut session, stats) = session_with_key(Scenario::Full);
+    let claude_code = ClientId::from_static("claude-code");
     let codex = ClientId::from_static("codex");
-    for target in [Target::native(codex), Target::wsl(codex, "Ubuntu-22.04")] {
-        assert_eq!(
-            partial.outcome_for(&target).unwrap().status,
-            OutcomeStatus::Failed
-        );
-    }
+    let claude = Target::native(claude_code);
+    let codex_target = Target::native(codex);
 
-    let opencode = ClientId::from_static("opencode");
+    let first = session.configure().expect("first report");
+    assert_eq!(
+        first.outcome_for(&claude).map(|outcome| outcome.status),
+        Some(OutcomeStatus::Configured)
+    );
+    assert_eq!(
+        first
+            .outcome_for(&codex_target)
+            .map(|outcome| outcome.status),
+        Some(OutcomeStatus::Configured)
+    );
+
     session.back_to_clients();
     session.clear_selection();
-    session.toggle_client(opencode);
-    let latest = session.configure().expect("OpenCode-only report");
+    session.toggle_client(claude_code);
+    let latest = session.configure().expect("second report");
     assert_eq!(latest.outcomes.len(), 1);
-    assert_eq!(latest.outcomes[0].target, Target::native(opencode));
+    assert_eq!(latest.outcomes[0].target, claude);
 
-    let claude_code = ClientId::from_static("claude-code");
-    let expected = [
-        Target::native(claude_code),
-        Target::wsl(claude_code, "Debian"),
-        Target::wsl(claude_code, "Ubuntu-22.04"),
-        Target::native(ClientId::from_static("claude-desktop")),
-        Target::native(opencode),
-    ];
+    let expected = vec![claude.clone(), codex_target.clone()];
     let recorded = stats.borrow().recorded_targets.clone();
+    assert_eq!(recorded, expected);
 
     session.undo_all();
     let report = session.state.results.as_ref().expect("results");
@@ -2940,7 +3016,9 @@ fn undo_all_restores_only_successful_writes_across_configure_runs() {
         })
         .collect();
     restored.sort();
-    assert_eq!(restored, expected);
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort();
+    assert_eq!(restored, expected_sorted);
     assert_eq!(recorded, expected);
     let stats = stats.borrow();
     assert_eq!(stats.undo_calls, 1);
@@ -3016,7 +3094,7 @@ fn report_stats_count_each_target_once_and_keep_statuses_exclusive() {
 }
 
 #[test]
-fn full_results_summary_and_snapshot_share_one_count_of_nine_targets() {
+fn full_results_summary_and_snapshot_share_one_count_of_supported_targets() {
     let (mut session, _) = session_with_key(Scenario::Full);
     session.configure().expect("report");
     let report = session.state.results.as_ref().expect("results");
@@ -3029,42 +3107,39 @@ fn full_results_summary_and_snapshot_share_one_count_of_nine_targets() {
             stats.manual,
             stats.awaiting
         ),
-        (9, 8, 0, 0, 1)
+        (2, 2, 0, 0, 0)
     );
-    assert_eq!(stats.needs_restart, 1);
-    assert_eq!(
-        stats.configured + stats.needs_restart,
-        9,
-        "the restart row is already included in configured"
-    );
+    assert_eq!(stats.needs_restart, 0);
 
     let unique: BTreeSet<Target> = report.outcomes.iter().map(|o| o.target.clone()).collect();
-    assert_eq!(unique.len(), 9, "each client + scope appears once");
+    assert_eq!(unique.len(), 2, "each client + scope appears once");
 
     let summary = session.copy().results_summary(&stats);
     for fragment in [
-        "共 9 项目标",
-        "完成 8 项",
+        "共 2 项目标",
+        "完成 2 项",
         "失败 0 项",
         "需手动 0 项",
-        "待确认 1 项",
+        "待确认 0 项",
     ] {
         assert!(summary.contains(fragment), "missing {fragment}: {summary}");
     }
     assert!(session.text_snapshot().iter().any(|line| line == &summary));
 
-    let claude = report
-        .outcome_for(&Target::native(ClientId::from_static("claude-desktop")))
-        .expect("claude desktop row");
-    assert_eq!(claude.status, OutcomeStatus::NeedsRestart);
+    let claude_code = report
+        .outcome_for(&Target::native(ClientId::from_static("claude-code")))
+        .expect("claude code row");
+    assert_eq!(claude_code.status, OutcomeStatus::Configured);
     assert!(
-        session.copy().result_next_step(claude).contains("重启"),
-        "the row keeps its inline restart hint"
+        session
+            .copy()
+            .result_next_step(claude_code)
+            .contains("已写入")
     );
 }
 
 #[test]
-fn partial_failure_summary_still_adds_up_to_nine() {
+fn partial_failure_summary_adds_up_for_supported_targets() {
     let (mut session, _) = session_with_key(Scenario::PartialFailure);
     session.configure().expect("report");
     let stats = session.state.results.as_ref().expect("results").stats();
@@ -3076,7 +3151,7 @@ fn partial_failure_summary_still_adds_up_to_nine() {
             stats.manual,
             stats.awaiting
         ),
-        (9, 5, 3, 0, 1)
+        (2, 1, 1, 0, 0)
     );
 }
 
@@ -3085,7 +3160,7 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
     let (mut session, _) = session_with_key(Scenario::Full);
     session.configure().expect("report");
     let codex = Target::native(ClientId::from_static("codex"));
-    let untouched = Target::native(ClientId::from_static("opencode"));
+    let untouched = Target::native(ClientId::from_static("claude-code"));
     let untouched_before = session
         .state
         .results
@@ -3093,7 +3168,7 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
         .expect("results")
         .outcome_for(&untouched)
         .cloned()
-        .expect("opencode row");
+        .expect("claude code row");
 
     {
         let report = session.state.results.as_mut().expect("results");
@@ -3109,9 +3184,9 @@ fn retry_replaces_only_its_own_row_and_keeps_the_total() {
 
     let report = session.state.results.as_ref().expect("results");
     let stats = report.stats();
-    assert_eq!(stats.total(), 9);
+    assert_eq!(stats.total(), 2);
     assert_eq!(stats.failed, 0);
-    assert_eq!(stats.configured, 8);
+    assert_eq!(stats.configured, 2);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)

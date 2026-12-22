@@ -381,10 +381,10 @@ impl CoreApi for FakeCore {
     }
 
     fn setup_supported(&self, target: &Target) -> bool {
-        // The preview simulates the automatic targets so every result state
-        // stays demonstrable, but Cursor and Cline are deliberately manual and
-        // are never selectable even in the fake.
-        expected_method(target.client) != ConfigureMethod::Steps
+        // The preview answers with the same pure support policy as the setup
+        // core. Its synthetic WSL scopes and unimplemented clients stay inert:
+        // the fake may simulate a write, but never invents a supported target.
+        super::ordinary::setup_target_supported(target)
     }
 
     fn capabilities(&self) -> Capabilities {

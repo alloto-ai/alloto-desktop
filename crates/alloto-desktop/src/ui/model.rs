@@ -1197,6 +1197,31 @@ impl UiSession {
             && self.core.setup_supported(target)
     }
 
+    /// Whether any installed row has a WSL2 scope to explain.
+    pub fn has_wsl_scopes(&self) -> bool {
+        self.installed_clients().iter().any(|status| {
+            status
+                .scopes
+                .iter()
+                .any(|scope| matches!(scope, Scope::Wsl { .. }))
+        })
+    }
+
+    /// Whether any listed WSL2 scope is a real write target. The footer and
+    /// row notes use this to promise a write only when the same policy would
+    /// actually allow one.
+    pub fn wsl_setup_selectable(&self) -> bool {
+        self.installed_clients().iter().any(|status| {
+            status.scopes.iter().any(|scope| {
+                matches!(scope, Scope::Wsl { .. })
+                    && self.is_setup_supported(&Target {
+                        client: status.client,
+                        scope: scope.clone(),
+                    })
+            })
+        })
+    }
+
     /// Whether the client row has at least one selectable scope. A row with
     /// only unsupported/WSL/manual scopes must not mount a checkbox or toggle.
     pub fn client_has_setup_supported(&self, client: ClientId) -> bool {
@@ -1579,7 +1604,14 @@ impl UiSession {
     }
 
     pub fn back_to_results(&mut self) {
-        self.state.screen = Screen::Results;
+        // Manual steps can be opened from Clients before any configure report
+        // exists. Finishing there must not land on an empty Results screen;
+        // only a real report makes the results route meaningful.
+        self.state.screen = if self.state.results.is_some() {
+            Screen::Results
+        } else {
+            Screen::Clients
+        };
         self.state.notice = None;
     }
 
@@ -2608,11 +2640,13 @@ impl UiSession {
                             .iter()
                             .filter(|scope| matches!(scope, Scope::Wsl { .. }))
                         {
+                            let method = self.scope_method(status, scope);
                             lines.push(format!(
                                 "{} — {}",
                                 copy.scope_label(scope),
-                                copy.method_badge(self.scope_method(status, scope))
+                                copy.method_badge(method)
                             ));
+                            lines.push(copy.scope_note(scope, method).to_owned());
                         }
                     }
                 }
@@ -2638,6 +2672,9 @@ impl UiSession {
                     self.selected_target_count(),
                     self.installed_clients().len(),
                 ));
+                if self.has_wsl_scopes() {
+                    lines.push(copy.wsl_note(self.wsl_setup_selectable()).to_owned());
+                }
                 if self.selected_target_count() == 0 {
                     lines.push(copy.no_selection_guidance().to_owned());
                 }

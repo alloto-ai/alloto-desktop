@@ -444,7 +444,7 @@ async fn key_validation_and_configure_rerender_without_refetching(cx: &mut TestA
             assert_eq!(app.session().state.screen, Screen::Results);
             assert_eq!(stats.borrow().fetch_calls, 1);
             assert_eq!(stats.borrow().configure_calls, 1);
-            assert_eq!(app.session().visible_warnings().len(), 2);
+            assert_eq!(app.session().visible_warnings().len(), 1);
         })
         .expect("window update/read");
 }
@@ -674,44 +674,42 @@ async fn restart_and_cherry_notices_draw_in_results(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn opencode_only_results_have_no_session_warnings(cx: &mut TestAppContext) {
+async fn unsupported_preview_client_stays_inert(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
     window
         .update(cx, |app, _window, cx| {
             app.session_mut().clear_selection();
-            app.session_mut()
-                .toggle_client(ui::ClientId::from_static("opencode"));
-            app.session_mut().configure().expect("opencode report");
             cx.notify();
         })
         .expect("window update/read");
     draw(&window, cx);
+
+    click(cx, &window, "client-header-opencode");
+    draw(&window, cx);
+    window
+        .update(cx, |app, _window, cx| {
+            assert!(app.session().selected_targets().is_empty());
+            assert!(app.session_mut().configure().is_none());
+            cx.notify();
+        })
+        .expect("window update/read");
+    draw(&window, cx);
+
     window
         .read_with(cx, |app, _| {
-            assert_eq!(app.session().state.screen, Screen::Results);
-            assert!(app.session().visible_warnings().is_empty());
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().state.results.is_none());
+            assert!(app.session().selected_targets().is_empty());
             assert!(
-                !app.session()
+                app.session()
                     .text_snapshot()
                     .iter()
-                    .any(|line| line.contains("什么都不会删"))
+                    .any(|line| line == "OpenCode — 暂不支持")
             );
         })
         .expect("window update/read");
-    #[cfg(target_os = "macos")]
-    {
-        assert!(!has_debug_bounds(
-            cx,
-            &window,
-            "result-warning-codex-native"
-        ));
-        assert!(!has_debug_bounds(
-            cx,
-            &window,
-            "result-warning-claude-desktop-native"
-        ));
-    }
 }
 
 #[gpui::test]
@@ -820,26 +818,26 @@ async fn tab_and_space_toggle_a_client_row(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn tab_reaches_the_last_client_row_below_the_fold(cx: &mut TestAppContext) {
+async fn tab_reaches_the_last_supported_client_row(cx: &mut TestAppContext) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
-    // Five sidebar stops, then the installed rows and their WSL scopes in
-    // render order. Cherry Studio is the last installed row (16th stop).
-    keystrokes(
-        cx,
-        &window,
-        "tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab",
-    );
+    // Five sidebar stops, then Claude Code and native Codex. Unsupported
+    // clients and WSL scopes stay listed but are not tab stops.
+    keystrokes(cx, &window, "tab tab tab tab tab tab tab");
     let last_row = window
-        .read_with(cx, |app, _| {
-            app.focus_handle_for("client-row-cherry-studio")
-        })
+        .read_with(cx, |app, _| app.focus_handle_for("client-row-codex"))
         .expect("window update/read")
-        .expect("last row has a focus handle");
+        .expect("last supported row has a focus handle");
     assert!(last_row.tab_stop);
     assert_eq!(focused(cx, &window), Some(last_row));
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.focus_handle_for("client-row-cherry-studio").is_none());
+            assert!(app.is_focus_mounted("client-row-codex"));
+        })
+        .expect("window update/read");
 }
 
 #[gpui::test]
@@ -1054,30 +1052,30 @@ async fn uninstalled_disclosure_keeps_focus_and_tab_continues(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-async fn tabbing_to_a_below_fold_client_row_scrolls_it_into_view(cx: &mut TestAppContext) {
+async fn tabbing_to_the_below_fold_uninstalled_disclosure_scrolls_it_into_view(
+    cx: &mut TestAppContext,
+) {
     let session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::English);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     let handle: gpui::AnyWindowHandle = *window;
     // The default test window is tall enough for the whole list; shrink it so
-    // the last row really starts below the fold.
+    // the disclosure after the installed rows really starts below the fold.
     {
         let visual = gpui::VisualTestContext::from_window(handle, cx);
         visual.simulate_resize(gpui::size(gpui::px(900.), gpui::px(480.)));
     }
     draw(&window, cx);
 
-    keystrokes(
-        cx,
-        &window,
-        "tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab tab",
-    );
-    let last_row = window
+    // Five sidebar stops, two supported client rows, two manual-steps
+    // actions, then the disclosure.
+    keystrokes(cx, &window, "tab tab tab tab tab tab tab tab tab tab");
+    let disclosure = window
         .read_with(cx, |app, _| {
-            app.focus_handle_for("client-row-cherry-studio")
+            app.focus_handle_for("btn-uninstalled-disclosure")
         })
         .expect("window update/read")
-        .expect("last row has a focus handle");
-    assert_eq!(focused(cx, &window), Some(last_row));
+        .expect("disclosure has a focus handle");
+    assert_eq!(focused(cx, &window), Some(disclosure));
 
     draw(&window, cx);
     let offset = window
@@ -1085,15 +1083,15 @@ async fn tabbing_to_a_below_fold_client_row_scrolls_it_into_view(cx: &mut TestAp
         .expect("window update/read");
     assert!(
         offset.y < gpui::px(0.),
-        "content must scroll to reveal the focused row, got {offset:?}"
+        "content must scroll to reveal the focused disclosure, got {offset:?}"
     );
 
     #[cfg(target_os = "macos")]
     {
         let mut visual = gpui::VisualTestContext::from_window(handle, cx);
         let bounds = visual
-            .debug_bounds("client-row-cherry-studio")
-            .expect("last row was painted");
+            .debug_bounds("btn-expand-uninstalled")
+            .expect("disclosure was painted");
         let viewport = cx
             .update_window(handle, |_, window, _| window.viewport_size())
             .expect("window open");
@@ -1110,7 +1108,40 @@ async fn tabbing_to_a_below_fold_client_row_scrolls_it_into_view(cx: &mut TestAp
 
 #[gpui::test]
 async fn duplicate_client_results_render_scope_labels(cx: &mut TestAppContext) {
-    let session = preview_session(Scenario::Full, Screen::Results, LanguageSetting::Chinese);
+    // A rendering fixture, not a routed write: the report carries two rows for
+    // one client so the scope label stays visible beside the shared name.
+    let mut session = preview_session(Scenario::Full, Screen::Clients, LanguageSetting::Chinese);
+    let claude = ui::ClientId::from_static("claude-code");
+    session.state.results = Some(Report {
+        outcomes: vec![
+            TargetOutcome {
+                target: Target::native(claude),
+                status: OutcomeStatus::Configured,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: false,
+            },
+            TargetOutcome {
+                target: Target::wsl(claude, "Ubuntu-22.04"),
+                status: OutcomeStatus::Failed,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: false,
+            },
+            TargetOutcome {
+                target: Target::wsl(claude, "Debian"),
+                status: OutcomeStatus::Failed,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: false,
+            },
+        ],
+        ..Report::default()
+    });
+    session.set_screen(Screen::Results);
     let window = cx.add_window(|_, _| AllotoApp::new(session));
     draw(&window, cx);
 
@@ -2763,7 +2794,7 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
                     stats.manual,
                     stats.awaiting
                 ),
-                (9, 8, 0, 0, 1)
+                (2, 2, 0, 0, 0)
             );
             assert_eq!(
                 app.session()
@@ -2852,7 +2883,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
             )
         })
         .expect("window update/read");
-    assert_eq!(before_len, 9);
+    assert_eq!(before_len, 2);
 
     window
         .update(cx, |app, _window, cx| {
@@ -3209,6 +3240,31 @@ async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut T
                     "missing synthetic label {line}: {snapshot:?}"
                 );
             }
+            let copy = app.session().copy();
+            let unsupported = copy.scope_note(
+                &ui::contract::Scope::wsl("Ubuntu-22.04"),
+                ui::contract::ConfigureMethod::Unsupported,
+            );
+            let manual = copy.scope_note(
+                &ui::contract::Scope::wsl("Debian"),
+                ui::contract::ConfigureMethod::Steps,
+            );
+            assert!(
+                snapshot.iter().any(|value| value == unsupported),
+                "unsupported WSL row kept write copy: {snapshot:?}"
+            );
+            assert!(
+                snapshot.iter().any(|value| value == manual),
+                "manual WSL row kept write copy: {snapshot:?}"
+            );
+            assert!(
+                snapshot.iter().any(|value| value == copy.wsl_note(false)),
+                "footer kept write copy: {snapshot:?}"
+            );
+            assert!(
+                !snapshot.iter().any(|value| value.contains("wsl.localhost")),
+                "no unsupported WSL row may promise a write: {snapshot:?}"
+            );
             for id in [
                 "client-row-cursor",
                 "client-cursor-check",
@@ -3257,6 +3313,17 @@ async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut T
                 app.session().state.steps_focus,
                 Some(ui::ClientId::from_static("cursor"))
             );
+        })
+        .expect("window read");
+
+    // No configure report exists for this manual route, so finishing must
+    // return to Clients instead of painting the empty Results prompt.
+    click(cx, &window, "btn-back-results");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Clients);
+            assert!(app.session().state.results.is_none());
         })
         .expect("window read");
 }
