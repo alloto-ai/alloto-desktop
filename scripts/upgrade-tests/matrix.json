@@ -303,11 +303,11 @@
       "target": "windows-x64",
       "mode": "auto-update-restart",
       "status": "pending",
-      "reason": "无 Windows x64 安装、设置或 Key 证据；Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前不执行，整格 pending。",
+      "reason": "无 Windows x64 自动下载/重启、Settings 或 Key 证据；手动覆盖的托管安装/启动不替代自动更新，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "无 Windows x64 Settings 证据；Windows NSIS 未执行。"
+          "reason": "无 Windows x64 自动下载/重启后的 Settings 证据。"
         },
         "key": {
           "status": "blocked",
@@ -315,7 +315,7 @@
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "Windows NSIS 未执行，无安装/启动证据。"
+          "reason": "Windows x64 自动下载并重启路径未执行；手动覆盖的同路径安装/启动不能替代。"
         }
       }
     },
@@ -323,19 +323,27 @@
       "target": "windows-x64",
       "mode": "manual-overlay",
       "status": "pending",
-      "reason": "无 Windows x64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "reason": "Windows x64 手动覆盖：托管 50929679660（windows-2022 job 157218584443）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "无 Windows x64 Settings 证据；Windows NSIS 未执行。"
+          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
         },
         "install-relaunch": {
-          "status": "blocked",
-          "reason": "Windows NSIS 未执行，无同路径覆盖/启动证据。"
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "source": {
+              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
+              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+            }
+          },
+          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
         }
       }
     },
@@ -343,7 +351,7 @@
       "target": "windows-x64",
       "mode": "interrupted-recovery",
       "status": "pending",
-      "reason": "无 Windows x64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "reason": "无 Windows x64 故障/恢复、Settings 或 Key 证据；手动覆盖证据不涵盖故障恢复，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -383,11 +391,11 @@
       "target": "windows-arm64",
       "mode": "auto-update-restart",
       "status": "pending",
-      "reason": "无 Windows ARM64 安装、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "reason": "无 Windows ARM64 自动下载/重启、Settings 或 Key 证据；手动覆盖的托管安装/启动不替代自动更新，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "无 Windows ARM64 Settings 证据；Windows NSIS 未执行。"
+          "reason": "无 Windows ARM64 自动下载/重启后的 Settings 证据。"
         },
         "key": {
           "status": "blocked",
@@ -395,7 +403,7 @@
         },
         "install-relaunch": {
           "status": "blocked",
-          "reason": "Windows NSIS 未执行，无安装/启动证据。"
+          "reason": "Windows ARM64 自动下载并重启路径未执行；手动覆盖的同路径安装/启动不能替代。"
         }
       }
     },
@@ -403,19 +411,27 @@
       "target": "windows-arm64",
       "mode": "manual-overlay",
       "status": "pending",
-      "reason": "无 Windows ARM64 手动覆盖、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "reason": "Windows ARM64 手动覆盖：托管 50929679660（windows-11-arm job 157218584925）记录旧 0.1.0 同路径安装、普通可见启动、新版 0.1.1 覆盖与再次启动，仅安装/重启通过；合成设置文件字节存活只是部分证据，不是应用 Settings；Key 未验证，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
-          "reason": "无 Windows ARM64 Settings 证据；Windows NSIS 未执行。"
+          "reason": "应用 Settings 未验证：50929679660 只见证合成设置文件字节存活（非应用 Settings），故不判通过。"
         },
         "key": {
           "status": "blocked",
-          "reason": "Key 未验证：Windows 没有普通跨版本 Key 证据；#87/#91 是 macOS ARM64 合成夹具或烟测，不能外推到 Windows。历史探针不主张 Key 通过。"
+          "reason": "Key 未验证：50929679660 未测试 Key；Windows 没有普通跨版本 Key 证据，历史探针也不主张 Key 通过。"
         },
         "install-relaunch": {
-          "status": "blocked",
-          "reason": "Windows NSIS 未执行，无同路径覆盖/启动证据。"
+          "status": "passed",
+          "evidence": {
+            "kind": "hosted-actions",
+            "run_url": "https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660",
+            "source": {
+              "old_ref": "9beb297645ec7c97485bffe08283dfecc159bec6cf58e1a4010a649f36ebaeb3",
+              "new_ref": "981822abc82a8499c6479e30e07be558e0b892a7c156a285b8c0e565f49fb113"
+            }
+          },
+          "reason": "旧 0.1.0 安装到默认路径并零参数启动普通可见窗口；新版 0.1.1 覆盖同一路径后再次启动，由 overlay 契约裁决。"
         }
       }
     },
@@ -423,7 +439,7 @@
       "target": "windows-arm64",
       "mode": "interrupted-recovery",
       "status": "pending",
-      "reason": "无 Windows ARM64 故障/恢复、设置或 Key 证据；Windows NSIS 未执行，整格 pending。",
+      "reason": "无 Windows ARM64 故障/恢复、Settings 或 Key 证据；手动覆盖证据不涵盖故障恢复，整格 pending。",
       "checks": {
         "settings": {
           "status": "blocked",
@@ -512,7 +528,9 @@
       "A build or payload digest is not upgrade evidence.",
       "Synthetic baseline files are not product preference or client-config formats.",
       "The local macOS ARM64 evidence is a disposable-guest manual-overlay trial, not an automatic updater or automatic rollback.",
-      "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof."
+      "#87 synthetic pinned fixtures and #91 hosted smoke are not ordinary cross-version Key proof.",
+      "Windows 50929679660 witnessed a synthetic settings file's byte survival only, not application Settings or Key.",
+      "Windows 50926760246/job 157208700915 is a same-build synthetic lifecycle, not a cross-version upgrade, and is not pass evidence."
     ]
   }
 }

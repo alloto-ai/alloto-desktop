@@ -2,7 +2,7 @@
 
 本目录只做**准备和证据框架**：两个版本号不同的实际打包构建、空白与已有数据两套合成基线、本地清单与测试签名、可记录的四平台 × 四种升级方式结果表。它**不安装、不启动、不升级、不回退**任何产品包，也不读写真实客户端配置、凭据、钥匙串或生产更新源。
 
-已安装路径的结果现在可以验收，但必须按每格的 **Settings / Key / 安装·重启** 三项独立证据判断；整格只有在所有适用项都充分、且三项引用**同一个精确的旧/新提交对**时才通过。当前已记录的是部分证据：macOS ARM64 手动覆盖的 Settings 与同路径安装/启动（一次性 Tart 来宾）、以及托管 signed archive 的安装/启动与精确 exit-23 自动恢复；Key 仍无签名隔离探针证据，因此整格通过数为 0。推导结果是 **12 格 pending、4 格 blocked（等 setup write gate）**，failed 为 0。四个撤销格继续等 setup write gate（#89 已合并但 gate 仍为 false）和 #17。合成基线、构建摘要、#87 固定夹具、#91 托管烟测或 payload 摘要都不能单独判通过。
+已安装路径的结果现在可以验收，但必须按每格的 **Settings / Key / 安装·重启** 三项独立证据判断；整格只有在所有适用项都充分、且三项引用**同一个精确的旧/新提交对**时才通过。当前已记录的是部分证据：macOS ARM64 手动覆盖的 Settings 与同路径安装/启动（一次性 Tart 来宾）；Windows x64 与 ARM64 手动覆盖的安装/启动（托管 50929679660，两个架构分别记录同路径新旧版安装与普通可见启动，合成设置文件字节存活不是应用 Settings）；以及托管 signed archive 的安装/启动与精确 exit-23 自动恢复；Key 仍无签名隔离探针证据，因此整格通过数为 0。推导结果是 **12 格 pending、4 格 blocked（等 setup write gate）**，failed 为 0。四个撤销格继续等 setup write gate（#89 已合并但 gate 仍为 false）和 #17。合成基线、构建摘要、#87 固定夹具、#91 托管烟测或 payload 摘要都不能单独判通过。
 
 Key 的 macOS 通过**只**接受签名旧/新隔离探针：标识 `ai.alloto.desktop.keychain-test`、同一合成条目在两个签名版本间静默读取、删除后缺失证明。重新授权、重新输入或拒绝保留旧 Key 在 macOS 上是**人工非通过**（记为 blocked/pending 并写原因），`通过（需重新授权）` 分类只保留给非 macOS 的 Key 检查。`passed`/`passed-reauth` 都必须证明旧 Key 条目仍在；静默通过不得带人工提示；系统提示是人工步骤，只允许合成 Key/隔离环境，不得使用生产用户输入。历史探针不主张 macOS 或 Windows 的 Key 通过。
 
@@ -46,7 +46,7 @@ scripts/upgrade-tests/tests/                  离线回归：矩阵、隔离、�
 - 测试签名是 HMAC-SHA256 测试见证，明确标为 `not-updater-ed25519`；不是更新器 Ed25519 签名，也不证明更新包真实性。
 - 构建只调用仓库已有的 `scripts/release/package-macos.sh` / `package-windows.ps1`，不改打包脚本。源快照和版本注入只发生在临时副本里。
 - 旧版与新版**分别**在独立的、全新的托管 runner 上构建（矩阵按 target + side 标注）。这是必须的：Windows 打包校验器会保留 `%LOCALAPPDATA%\.cargo-packager`，同一账户里第二次原生构建会被拒绝。本切片绝不在同一账户里连续构建两版，也不复用或清理真实缓存。
-- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 从不执行。证据按 target + side 配对，单独一侧不算完成两版构建。
+- 构建 job 默认关闭。开启后也只构建，不安装、不挂载、不启动；Windows NSIS 在本 workflow 中从不执行（两版本 overlay 证据来自独立的托管 Windows 试验）。证据按 target + side 配对，单独一侧不算完成两版构建。
 - workflow 只有 `workflow_dispatch`、`permissions: contents: read`、无 `secrets`、无 `environment`、无 artifact 上传、无 Release/R2/DNS。它拒绝 PR head ref 和 `pull_request` 事件。
 
 ## 本地检查（不构建、不安装、不联网）
@@ -147,13 +147,14 @@ python3 scripts/upgrade-tests/upgrade_matrix.py render \
 ## 当前计数与证据（不追加新试验）
 
 - 16 格 × 3 项 = 48 项检查；整格通过 **0**，`通过（需重新授权）` **0**；推导为 **12 格 pending、4 格 blocked**（撤销格等 write gate），failed **0**。
-- Settings：通过 **1**（macOS ARM64 手动覆盖，本地一次性 Tart 来宾证据 `artifacts/macos-overlay-item1.rbgCHN6X`，旧 `71d56f7` → 新 `0a8c74b`，同路径覆盖与正常重开）。这项 Settings 证据来自 Tart 来宾，不来自托管 signed archive 运行。
-- Key：通过 **0**；`#87` 合成固定夹具和 `#91` 托管烟测不是签名隔离探针证据，历史探针也不主张 macOS 或 Windows 的 Key 通过。
-- 安装/重启：通过 **3**；macOS ARM64 手动覆盖用同一 Tart 本地证据，macOS ARM64 自动下载/重启与中断恢复引用托管 [50809380157](https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157)（旧 `0a8c74b` → 新 `8a5fc78`，signed archive，仅测试签名；记录安装/启动与精确 exit-23 自动恢复，不主张 Settings 或 Key，也不主张 Apple 签名/公证）。
+- Settings：通过 **1**（macOS ARM64 手动覆盖，本地一次性 Tart 来宾证据 `artifacts/macos-overlay-item1.rbgCHN6X`，旧 `71d56f7` → 新 `0a8c74b`，同路径覆盖与正常重开）。这项 Settings 证据来自 Tart 来宾，不来自托管 signed archive 运行。Windows 托管 50929679660 只见证合成设置文件字节存活，不是应用 Settings，Windows Settings 通过数仍为 **0**。
+- Key：通过 **0**；`#87` 合成固定夹具和 `#91` 托管烟测不是签名隔离探针证据，历史探针也不主张 macOS 或 Windows 的 Key 通过；Windows overlay 的 50929679660 同样未验证 Key。
+- 安装/重启：通过 **5**；macOS ARM64 手动覆盖用同一 Tart 本地证据，macOS ARM64 自动下载/重启与中断恢复引用托管 [50809380157](https://github.com/alloto-ai/alloto-desktop/actions/runs/50809380157)（旧 `0a8c74b` → 新 `8a5fc78`，signed archive，仅测试签名；记录安装/启动与精确 exit-23 自动恢复，不主张 Settings 或 Key，也不主张 Apple 签名/公证）；Windows x64 与 Windows ARM64 手动覆盖引用托管 [50929679660](https://github.com/alloto-ai/alloto-desktop/actions/runs/50929679660)（旧 `9beb297` → 新 `981822a`，0.1.0→0.1.1；两个架构各自记录同路径安装与普通可见启动，不主张应用 Settings、Key、签名或发布）。
 - 自动下载并重启：托管 signed archive 记录安装/启动，但没有 Settings/Key 数据证据；等 U 的真实下载/验签/激活与 J 接入。
-- 手动覆盖：macOS ARM64 的 Settings 与同路径安装/启动已记录；Key 未验证。该试用中的失败恢复是**手动还原**，属于手动 Settings 还原证据，不是自动恢复的数据保留。Windows NSIS 会写 HKCU/%LOCALAPPDATA% 和开始菜单，当前无法限制在隔离根内，明确不执行。
+- 手动覆盖：macOS ARM64 的 Settings 与同路径安装/启动已记录；Windows x64/ARM64 的安装/启动已由托管 50929679660 的两个架构 job 记录，但合成设置文件字节存活不是应用 Settings，Key 未验证。该试用中的失败恢复是**手动还原**，属于手动 Settings 还原证据，不是自动恢复的数据保留。Windows 安装只在一次性托管 runner 的隔离账户里执行，仍不在真实在用账户上运行。
 - 中断或失败恢复：托管记录精确 exit-23 自动恢复；没有 Settings/Key 数据证据。本地手动恢复不能替代自动恢复，自动恢复也尚未与 Settings/Key 数据保留一起验证。
 - 升级后撤销旧配置：四格保持 blocked，等待 setup write gate（#89 已合并但 gate 仍为 false）和 #17；导入 evidence 同样不能绕过。合成基线不代表真实 Claude Code/Codex 配置。
+- 非升级旁证：Windows 同一构建的 synthetic 生命周期 50926760246/job 157208700915（安装与普通覆盖，不启动应用）只是布局/生命周期 smoke，不是跨版本升级，也不计入任何矩阵项。
 - macOS 签名/公证：macOS ARM64 与 macOS x64 都记 **blocked**，`apple_signed`/`notarized` 恒为 false，等待用户提供 macos-signing 环境与全部 secrets；没有 Apple 签名或公证结果，临时 #90 运行不计入（不新增矩阵格）。
 - 真实客户端请求、会话可见性、钥匙串无交互读取：属于 K/J 和后续平台验收，不在本矩阵。
 - 两个版本的源码行为差异：矩阵用固定旧提交和 `HEAD`；引用证据时按证据自己的精确提交记录，不把不同提交的证据拼成整格通过。
