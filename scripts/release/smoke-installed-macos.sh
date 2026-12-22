@@ -825,6 +825,7 @@ run_ordinary_window() {
         echo "Only a valid nonzero port with all hosted runner markers selects the literal 127.0.0.1 loopback route; otherwise the route stays Disabled. Neither route attaches durable preferences or a credential store. No user action was taken, so no model request was expected; the deny-all profile would refuse any such request."
       else
         echo "Variant: regular installed package, zero arguments, no endpoint override, no synthetic input."
+        echo "Fresh GitHub-hosted ARM64 runner: no user personal configs or credentials are provisioned. The regular app may read runner-local preferences, and its default remember-Key path may noninteractively query the runner-local Keychain."
       fi
       echo "Configured launch profile: deny network-inbound and network-outbound without exceptions."
       echo "Observed with that profile: outbound loopback TCP connect denials (\`$network_observed\`); the same IPv4 and IPv6 listeners were reachable without the profile both before and after. Inbound and non-loopback traffic were not measured."
@@ -849,14 +850,13 @@ run_ordinary_window() {
       echo "- no synthetic GPUI input, rendered-model observation, OCR, native keyboard/mouse, or accessibility proof is claimed"
       echo "- no updater staging, promotion, activation, two-version upgrade, or rollback"
       echo "- no signing, notarization, Gatekeeper/quarantine trial, image upload, log upload, installer upload, or publication"
-      echo "- no real client configuration, native keychain, or native clipboard is read"
       echo "- Windows installation/launch remains unproven"
       echo ""
     } >>"$summary"
   fi
 
   echo "ok    launched only the installed $variant copy with zero arguments, proved the frontmost PID-owned main window, and captured it twice"
-  echo "      no upload, publication, updater activation, synthetic input, or real user data was used"
+  echo "      no upload, publication, updater activation, or synthetic input was performed"
 }
 
 lookup_window_bounds() {

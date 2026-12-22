@@ -23,6 +23,20 @@
 # `prepare-source.py --single-version`, `seal.py --single-version`, and
 # `publish-desktop.py` own those contracts.
 #
+# A separate manual-main-only `macos-arm-smoke` job depends on the native matrix.
+# The native ARM row also uploads one rehearsal-only, unsigned DMG companion;
+# optional staging, upload, and reporting run only if their time caps fit
+# with grace before the native deadline. The smoke stages the exact same
+# successful producer attempt's source slice and companion under
+# `target/packager/macos-arm-rehearsal/out` and runs
+# the existing `--mode ordinary` installed smoke on a true `macos-15` ARM64
+# host. It never rebuilds on ARM, never runs for a tag, and neither the sealer
+# nor the publisher depends on it. The smoke runs on a disposable hosted ARM64
+# runner with no user personal configs or credentials provisioned and no signing
+# secret injected. The regular app's macOS default remember-Key path may
+# noninteractively query the runner-local Keychain; this lane makes no absolute
+# no-Keychain or no-local-preferences claim.
+#
 # Artifact resolution is by successful producer attempt from this same run. A
 # rerun of one failed job reuses an earlier successful attempt for every other
 # target; the consumer's own `github.run_attempt` is never substituted. Missing,
@@ -73,6 +87,7 @@ jobs:
       ref: ${{ steps.context.outputs.ref }}
       sha: ${{ steps.context.outputs.sha }}
       is_release: ${{ steps.context.outputs.is_release }}
+      arm_preflight_epoch: ${{ steps.context.outputs.arm_preflight_epoch }}
     steps:
       - name: Check out the exact dispatch commit and full tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -182,6 +197,10 @@ jobs:
             echo "is_release=$IS_RELEASE"
           } >> "$GITHUB_OUTPUT"
           echo "release context version=$VERSION tag=${TAG:-manual} sha=$SHA"
+          # This precedes the start of the native job even on a partial rerun.
+          if [ "$IS_RELEASE" = false ] && stamp=$(/bin/date +%s); then
+            printf 'arm_preflight_epoch=%s\n' "$stamp" >> "$GITHUB_OUTPUT" || true
+          fi
 
   native:
     name: native (${{ matrix.target }})
@@ -231,6 +250,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Guard event, runner, and secret-free build
+        id: native_guard
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -246,6 +266,8 @@ jobs:
           IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
           VERSION: ${{ needs.preflight.outputs.version }}
           PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          ARM_PREFLIGHT_EPOCH: ${{ needs.preflight.outputs.arm_preflight_epoch }}
         run: |
           set -euo pipefail
           fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -276,6 +298,26 @@ jobs:
             [ -z "${!name:-}" ] || fail "$name must not be present in a native build"
           done
           [ -n "$VERSION" ] || fail "the preflight version is empty"
+          # Use preflight rather than the first native step as the bound: it
+          # charges queue/setup time and cannot give a late-starting guard extra time.
+          if [ "$IS_RELEASE" = false ] && [ "$TARGET" = macos-aarch64 ]; then
+            if cutoff=$(python3 -B - "$ARM_PREFLIGHT_EPOCH" 2>/dev/null <<'PY'
+          import sys
+          import time
+
+          # On macOS this clock advances even during sleep and ignores wall-clock jumps.
+          monotonic_now = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+          age = time.time() - int(sys.argv[1])
+          # 120 min minus 5+5+2 min for stage/upload/log and 8 min for clock skew and runner wrap-up.
+          budget = (120 - 5 - 5 - 2 - 8) * 60
+          if not 0 <= age < budget:
+              sys.exit(1)
+          print(int(monotonic_now + budget - age))
+          PY
+            ); then
+              printf 'arm_companion_cutoff=%s\n' "$cutoff" >> "$GITHUB_OUTPUT" || true
+            fi
+          fi
 
       - name: Check out the exact release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -544,6 +586,83 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Stage the rehearsal-only unsigned ARM DMG companion
+        id: companion
+        if: github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARM_COMPANION_CUTOFF: ${{ steps.native_guard.outputs.arm_companion_cutoff }}
+        run: |
+          set -euo pipefail
+          if [ -z "$ARM_COMPANION_CUTOFF" ] || ! python3 -B -c \
+            'import sys, time; sys.exit(time.clock_gettime(time.CLOCK_MONOTONIC_RAW) >= int(sys.argv[1]))' \
+            "$ARM_COMPANION_CUTOFF"; then
+            echo '::notice::Skipping the optional ARM DMG companion: insufficient or unverified time before the native job deadline'
+            exit 0
+          fi
+          echo 'admitted=true' >> "$GITHUB_OUTPUT"
+          attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
+            --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
+          companion="$RUNNER_TEMP/alloto-dmg-companion"
+          test ! -e "$companion"
+          mkdir -m 700 "$companion"
+          dmg="$attempt/out/Alloto_${VERSION}_aarch64.dmg"
+          python3 -B scripts/release/desktop-release-inputs.py record-dmg \
+            --dmg "$dmg" \
+            --app "$attempt/out/Alloto.app" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --producer-arch x86_64 \
+            --out "$companion/companion.json"
+          cp "$dmg" "$companion/"
+          chmod 600 "$companion/Alloto_${VERSION}_aarch64.dmg" "$companion/companion.json"
+
+      - name: Upload the rehearsal-only unsigned ARM DMG companion
+        id: companion_upload
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' &&
+          steps.companion.outputs.admitted == 'true' &&
+          steps.companion.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/alloto-dmg-companion/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record the companion nonblocking scope
+        if: >-
+          !cancelled() && github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' && steps.companion.outputs.admitted == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          COMPANION_OUTCOME: ${{ steps.companion.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.companion_upload.outcome }}
+        run: |
+          {
+            echo "### Rehearsal-only ARM DMG companion"
+            echo ""
+            echo "- manual-main only; never produced for a formal tag"
+            echo "- unsigned bytes only; the sealer and publisher do not consume or depend on it"
+            echo "- staging outcome: ${COMPANION_OUTCOME:-unknown}; upload outcome: ${UPLOAD_OUTCOME:-unknown}"
+            echo "- a failure here never gates signing or publication"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Record this native attempt
         if: always()
         shell: bash
@@ -556,6 +675,141 @@ jobs:
             echo ""
             echo "- outcome: $OUTCOME"
             echo "- unsigned source attempt only; no signing, upload of signed bytes, or publication here"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  macos-arm-smoke:
+    name: installed ARM64 window rehearsal (macos-15)
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      needs.preflight.outputs.is_release == 'false'
+    needs:
+      - preflight
+      - native
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Guard manual main, ARM64 host, and no signing secrets
+        id: guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          REPOSITORY: ${{ github.repository }}
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          RUNNER_OS_VALUE: ${{ runner.os }}
+          RUNNER_ARCH_VALUE: ${{ runner.arch }}
+          IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
+          PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || fail "the ARM window rehearsal needs a github-hosted runner"
+          [ "$RUNNER_OS_VALUE" = "macOS" ] || fail "the ARM window rehearsal requires macOS"
+          [ "$RUNNER_ARCH_VALUE" = "ARM64" ] || fail "the ARM window rehearsal requires an ARM64 hosted runner"
+          [ "$REPOSITORY" = "alloto-ai/alloto-desktop" ] || fail "unexpected repository"
+          [ "$EVENT_NAME" = "workflow_dispatch" ] || fail "the ARM window rehearsal never runs for a tag"
+          [ "$REF" = "refs/heads/main" ] || fail "the ARM window rehearsal is manual-main only"
+          [ "$WORKFLOW_REF" = "alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@refs/heads/main" ] ||
+            fail "the ARM window rehearsal must use the exact main workflow ref"
+          [ "$IS_RELEASE" = "false" ] || fail "the ARM window rehearsal is not a formal release stage"
+          [ "$SHA" = "$PREFLIGHT_SHA" ] || fail "dispatch SHA drifted from preflight"
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY UPDATE_SIGNING_KEY \
+                      APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 \
+                      APPLE_API_KEY_ID APPLE_API_ISSUER CARGO_PACKAGER_SIGN_PRIVATE_KEY \
+                      CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD; do
+            [ -z "${!name:-}" ] || fail "$name must not be present in the ARM window rehearsal"
+          done
+
+      - name: Check out the exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.preflight.outputs.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Bind checkout to the preflight commit
+        shell: bash
+        env:
+          SHA: ${{ needs.preflight.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse --verify 'HEAD^{commit}')" = "$SHA" ]
+          [ -z "$(git status --porcelain)" ]
+
+      - name: Setup Python for the staging helper and smoke
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Stage the same-attempt ARM source slice and unsigned DMG companion
+        id: stage
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 -B scripts/release/desktop-release-inputs.py stage-arm-rehearsal \
+            --repo "$GITHUB_WORKSPACE" \
+            --download-root "$RUNNER_TEMP/alloto-arm-rehearsal-artifacts" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID"
+
+      - name: Run the existing installed ordinary-window smoke
+        id: smoke
+        shell: bash
+        env:
+          SMOKE_SCREENSHOT: ${{ runner.temp }}/alloto-arm-window-rehearsal.png
+        run: |
+          set -euo pipefail
+          bash scripts/release/smoke-installed-macos.sh \
+            --mode ordinary \
+            --screenshot "$SMOKE_SCREENSHOT" \
+            --github-summary "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the unsigned rehearsal staging even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          for path in \
+            "$GITHUB_WORKSPACE/target/packager/macos-arm-rehearsal" \
+            "$RUNNER_TEMP/alloto-arm-rehearsal-artifacts"; do
+            case "$path" in
+              "$GITHUB_WORKSPACE"/target/packager/macos-arm-rehearsal|"$RUNNER_TEMP"/alloto-arm-rehearsal-artifacts)
+                rm -rf -- "$path" ;;
+              *) echo "refusing to clean unexpected path: $path" >&2; exit 1 ;;
+            esac
+          done
+          rm -f -- "$RUNNER_TEMP/alloto-arm-window-rehearsal.png"
+
+      - name: Record the manual ARM window rehearsal scope
+        if: always()
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          STAGE_OUTCOME: ${{ steps.stage.outcome }}
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          {
+            echo "### Manual ARM64 installed window rehearsal"
+            echo ""
+            if [ "$GUARD_OUTCOME" = "success" ] && [ "$STAGE_OUTCOME" = "success" ] && [ "$SMOKE_OUTCOME" = "success" ]; then
+              echo "- Observed: the exact same-attempt Intel-produced ARM source slice and unsigned DMG companion were staged, then the regular installed app was launched with zero arguments on the true hosted ARM64 runner. The existing smoke proved the installed executable digest chain and the exact-PID frontmost window around two window-only captures."
+            else
+              echo "- Not proven: the guard, same-attempt staging, or installed ordinary-window smoke did not pass. No installed launch, window, or success is claimed."
+            fi
+            echo "- Manual main-only; this job never runs for a formal tag."
+            echo "- No rebuild on ARM64, no signing, notarization, or approval change; no screenshot, log, or installer upload."
+            echo "- Disposable hosted ARM64 runner: no user personal configs or credentials are provisioned and no signing secret is injected."
+            echo "- The macOS sealer and the publisher do not depend on this job; its failure cannot gate signing or publication."
           } >> "$GITHUB_STEP_SUMMARY"
 
   macos-seal:
