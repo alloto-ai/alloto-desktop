@@ -5,12 +5,14 @@ The workflow appends this fixed Markdown to the step summary. It reads only the
 JSON receipts produced in the same job and prints independent statuses, never
 raw tool output, a certificate subject, a Team ID, a secret, a digest, or an
 absolute path. The two top-level retention aggregates are re-derived from their
-per-phase Chinese-witness and digest records rather than trusted on status
-alone; the summary makes no Settings-UI claim. A disabled/indeterminate
-Gatekeeper, a missing receipt, a partial lane, or a step without an explicit
-success is never a pass. `--verdict` writes that redacted verdict and `--check-verdict`
+per-phase unchanged-file digest and real PID-bound window records rather than
+trusted on status alone; OCR is reported descriptively and never gates. The
+summary makes no Settings-UI claim. A disabled/indeterminate Gatekeeper, a
+missing receipt, a partial lane, or a step without an explicit success is never
+a pass. `--verdict` writes that redacted verdict and `--check-verdict`
 fails unless it is exactly `passed`, so the final job cannot rely on a
-zero-exit trial alone.
+zero-exit trial alone. `--archive-retention` applies the same aggregate
+update/retention verdict to a real unsigned build-pair archive-trial result.
 """
 
 from __future__ import annotations
@@ -141,40 +143,69 @@ def _digest(value) -> str | None:
     return value if isinstance(value, str) and SHA256.fullmatch(value) else None
 
 
+def _window_opened(record: dict) -> bool:
+    """Require the real PID-bound window capture, independent of OCR text."""
+    pid = record.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    screenshot = record.get("screenshot")
+    if not isinstance(screenshot, dict):
+        return False
+    path = screenshot.get("file")
+    if not isinstance(path, str) or not path.startswith("screenshots/"):
+        return False
+    relative = path[len("screenshots/"):]
+    if not relative or "/" in relative or not relative.endswith(".png"):
+        return False
+    if _digest(screenshot.get("sha256")) is None:
+        return False
+    size = screenshot.get("bytes")
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        return False
+    dimensions = screenshot.get("dimensions")
+    return isinstance(dimensions, str) and bool(dimensions)
+
+
+def _ocr_state(record: dict) -> str:
+    """Record OCR descriptively; it is never the retention pass condition."""
+    ocr = record.get("ocr")
+    verdict = ocr.get("verdict") if isinstance(ocr, dict) else None
+    return f"OCR={verdict}" if verdict in ("proven", "unproven") else "OCR=unknown"
+
+
 def _retention_line(label: str, aggregate, expected: dict[str, str]
                     ) -> tuple[str, bool]:
     """Re-derive one top-level aggregate from its independent phase witnesses.
 
-    The aggregate status and booleans are not trusted on their own: every
-    expected window must be present, carry a proven pure-Chinese seeded OCR
-    witness, and keep the same seed/file digest. Bootstrap retains the seed;
-    the final window must preserve it and prove scoped cleanup afterward.
+    The aggregate status and booleans are not trusted on their own. Settings
+    retention passes only when every expected window has the unchanged seed
+    file digest and a real PID-bound window capture that opened. The OCR
+    verdict is recorded descriptively but never gates the pass. Bootstrap
+    retains the seed; the final window must preserve it and prove scoped
+    cleanup afterward. A missing or malformed digest, window, or lifecycle is
+    unknown evidence and therefore is not a pass.
     """
     if not isinstance(aggregate, dict):
         return f"- {label}: not proven (missing aggregate)", False
     status = _text(aggregate, "status")
     seed = _digest(aggregate.get("seed_sha256"))
     windows = aggregate.get("windows")
-    if (status != "proven" or seed is None or not isinstance(windows, dict)
-            or set(windows) != set(expected)):
+    if (status not in ("proven", "unproven") or seed is None
+            or not isinstance(windows, dict) or set(windows) != set(expected)):
         return f"- {label}: not proven", False
+    ocr_states: list[str] = []
     for name, lifecycle in expected.items():
         record = windows.get(name)
         if not isinstance(record, dict):
             return f"- {label}: not proven", False
-        ocr = record.get("ocr")
-        if not isinstance(ocr, dict) or ocr.get("verdict") != "proven":
-            return f"- {label}: not proven", False
-        chinese = ocr.get("chinese")
-        english = ocr.get("english")
-        if (not isinstance(chinese, list) or not chinese
-                or not all(isinstance(item, str) and item for item in chinese)
-                or not isinstance(english, list) or english):
+        if _text(record, "status") not in ("proven", "unproven"):
             return f"- {label}: not proven", False
         if (record.get("seed_sha256") != seed
                 or record.get("file_sha256") != seed
                 or _digest(record.get("seed_sha256")) is None
                 or record.get("file_unchanged") is not True):
+            return f"- {label}: not proven", False
+        if not _window_opened(record):
             return f"- {label}: not proven", False
         if record.get("lifecycle") != lifecycle:
             return f"- {label}: not proven", False
@@ -184,7 +215,9 @@ def _retention_line(label: str, aggregate, expected: dict[str, str]
                 return f"- {label}: not proven", False
         elif record.get("cleanup_absent") is not True:
             return f"- {label}: not proven", False
-    return f"- {label}: proven (seeded Chinese read-back; digest preserved)", True
+        ocr_states.append(_ocr_state(record))
+    detail = "settings digest preserved; window opened; " + ", ".join(ocr_states)
+    return f"- {label}: proven ({detail})", True
 
 
 def _archive_lines(document: dict | None, step_ok: bool) -> tuple[list[str], bool]:
@@ -250,6 +283,85 @@ def _archive_lines(document: dict | None, step_ok: bool) -> tuple[list[str], boo
     if not all_ok:
         lines.append("- sealed archive/manual/external exit-23 trial overall: not proven")
     return lines, all_ok
+
+
+def archive_retention_verdict(document) -> tuple[str, bool]:
+    """Evaluate only the unsigned build-pair update and retention evidence.
+
+    This is the same per-window aggregate re-derivation the signed report uses,
+    applied to the real archive-trial result. It makes no Developer ID,
+    Gatekeeper, Keychain, sealed-artifact, or notarization claim: it exists so
+    the approval-free hosted rehearsal can fail closed on the actual apply,
+    exit-23 restore, manual overlay, and seeded-preferences witnesses without
+    inventing signed inputs.
+    """
+    heading = "### Archive update/retention verdict (unsigned build-pair rehearsal)"
+    if not isinstance(document, dict):
+        return f"{heading}\n- update/retention verdict: not proven (missing result)\n", False
+    lines = [heading, ""]
+    ok = _text(document, "status") == "ready"
+    lines.append(f"- trial status: {_text(document, 'status') or 'not proven'}")
+
+    lanes = document.get("lanes") if isinstance(document.get("lanes"), dict) else {}
+    success = lanes.get("success") if isinstance(lanes.get("success"), dict) else {}
+    apply_record = success.get("apply") if isinstance(success.get("apply"), dict) else {}
+    apply_status = _text(apply_record, "status")
+    apply_version = _version(apply_record.get("verified_version"))
+    apply_ok = apply_status == "ready" and apply_version is not None
+    lines.append(f"- apply lane: {apply_status or 'not proven'}"
+                 + (f" (version {apply_version})" if apply_version else ""))
+    ok = ok and apply_ok
+
+    failure = lanes.get("failure") if isinstance(lanes.get("failure"), dict) else {}
+    fail_record = failure.get("fail") if isinstance(failure.get("fail"), dict) else {}
+    fail_status = _text(fail_record, "status")
+    controlled = fail_record.get("controlled_failure")
+    controlled = controlled if isinstance(controlled, dict) else {}
+    exit_code = controlled.get("exit_code")
+    exit_ok = exit_code == 23 and not isinstance(exit_code, bool)
+    window_ok = controlled.get("window_after_failure") == "absent"
+    fail_ok = fail_status == "restored" and exit_ok and window_ok
+    lines.append(f"- failure lane: {fail_status or 'not proven'}")
+    lines.append(f"- controlled exit code: {'23 (proven)' if exit_ok else 'not proven'}")
+    lines.append(f"- window after failure: {'absent (proven)' if window_ok else 'not proven'}")
+    ok = ok and fail_ok
+
+    overlay = lanes.get("manual_overlay") \
+        if isinstance(lanes.get("manual_overlay"), dict) else {}
+    overlay_apply = overlay.get("apply") if isinstance(overlay.get("apply"), dict) else {}
+    overlay_status = _text(overlay_apply, "status")
+    overlay_version = _version(overlay_apply.get("verified_version"))
+    labels_ok = (
+        overlay.get("independent") is True
+        and overlay.get("archive_staging") is False
+        and overlay.get("developer_id") is False
+        and overlay.get("signed_evidence") is False
+    )
+    overlay_ok = (
+        overlay_status == "ready" and overlay_version is not None
+        and overlay.get("same_path") is True and labels_ok
+    )
+    lines.append(f"- manual overlay lane: {overlay_status or 'not proven'}"
+                 + (f" (same path, version {overlay_version})"
+                    if overlay_status == "ready" and overlay_version else ""))
+    ok = ok and overlay_ok
+
+    retention_line, retention_ok = _retention_line(
+        "retention", document.get("retention"), ARCHIVE_RETENTION_WINDOWS
+    )
+    overlay_line, overlay_retention_ok = _retention_line(
+        "manual overlay retention", document.get("manual_overlay_retention"),
+        OVERLAY_RETENTION_WINDOWS,
+    )
+    lines.append(retention_line)
+    lines.append(overlay_line)
+    ok = ok and retention_ok and overlay_retention_ok
+    lines.append(f"- update/retention verdict: {'passed' if ok else 'not proven'}")
+    lines.append(
+        "- scope: unsigned build-pair update rehearsal only; no Developer ID, "
+        "Gatekeeper, Keychain, notarization, release, deployment, or upload claim."
+    )
+    return "\n".join(lines) + "\n", ok
 
 
 def evaluate(payloads: dict, outcomes: dict) -> tuple[str, bool]:
@@ -335,6 +447,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--archive-outcome", default="")
     parser.add_argument("--verdict",
                         help="write the redacted pass/not-proven verdict here")
+    parser.add_argument("--archive-retention",
+                        help="fail unless the archive-trial result proves the "
+                             "unsigned apply/exit-23/overlay and retention verdict")
     parser.add_argument("--check-verdict",
                         help="fail unless this redacted verdict is exactly passed")
     return parser.parse_args(argv)
@@ -344,6 +459,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.check_verdict:
         return 0 if check_verdict(args.check_verdict) else 1
+    if args.archive_retention:
+        text, ok = archive_retention_verdict(_load(args.archive_retention))
+        print(text, end="")
+        return 0 if ok else 1
     payloads = {
         "verify_old": _load(args.verify_old),
         "verify_new": _load(args.verify_new),

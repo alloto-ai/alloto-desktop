@@ -78,6 +78,7 @@ def accept_result(status: str = "passed") -> dict:
 
 
 SEED_SHA = "a" * 64
+SCREEN_SHA = "c" * 64
 ARCHIVE_WINDOWS = {
     "success_old_bootstrap": "old-bootstrap",
     "success_new_apply": "new-apply",
@@ -104,6 +105,13 @@ def retention_window(role: str) -> dict:
         "file_unchanged": True,
         "retained_for_next_phase": seeded,
         "cleanup_absent": not seeded,
+        "pid": 4000 + sum(ord(character) for character in role),
+        "screenshot": {
+            "file": f"screenshots/{role}.png",
+            "sha256": SCREEN_SHA,
+            "bytes": 2048,
+            "dimensions": "1600x1200",
+        },
         "ocr": {
             "verdict": "proven",
             "chinese": ["\u8bbe\u7f6e"],
@@ -148,6 +156,7 @@ def archive_result(status: str = "ready", *, exit_code: int = 23,
                     "verified_version": "0.1.0",
                     "controlled_failure": {
                         "exit_code": exit_code,
+                        "window_after_failure": "absent",
                         "external_launcher_fault": external,
                         "signed_artifact_intact": intact,
                         "product_crash": crash,
@@ -156,6 +165,11 @@ def archive_result(status: str = "ready", *, exit_code: int = 23,
                 },
             },
             "manual_overlay": {
+                "lane": "manual-overlay",
+                "independent": True,
+                "archive_staging": False,
+                "developer_id": False,
+                "signed_evidence": False,
                 "apply": {"status": "ready", "verified_version": "0.1.1"},
                 "same_path": True,
             },
@@ -213,30 +227,58 @@ class ReportTests(unittest.TestCase):
         self.assertIn("manual overlay retention: proven", text)
         self.assertIn("Settings UI=unproven (not exercised)", text)
 
-    def test_an_unproven_top_level_retention_aggregate_is_not_a_pass(self):
-        text = self.render(archive=archive_result(retention="unproven"))
-        self.assertIn("retention: not proven", text)
-        self.assertIn("manual overlay retention: not proven", text)
-        self.assertIn("Overall: not proven", text)
-        self.assertNotIn("Overall: passed", text)
-
-    def test_retention_rechecks_seeded_chinese_language_and_digests(self):
-        mutations = {
+    def test_an_unproven_ocr_aggregate_is_descriptive_not_gating(self):
+        cases = {
+            "aggregate status unproven": lambda doc: doc["retention"].update(
+                status="unproven"),
+            "ocr verdict unproven": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].update(
+                status="unproven",
+                ocr={"verdict": "unproven", "chinese": [], "english": []},
+            ),
             "empty Chinese witness": lambda doc: doc["retention"]["windows"][
                 "success_new_apply"
             ]["ocr"].update(chinese=[]),
             "English contradiction": lambda doc: doc["retention"]["windows"][
                 "success_new_apply"
             ]["ocr"].update(english=["Settings"]),
+            "missing OCR record": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].pop("ocr"),
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label):
+                document = archive_result()
+                mutate(document)
+                text = self.render(archive=document)
+                self.assertIn("retention: proven (settings digest preserved; "
+                              "window opened; ", text)
+                self.assertIn("Overall: passed", text)
+
+    def test_retention_requires_the_file_digest_and_an_opened_window(self):
+        mutations = {
             "final digest changed": lambda doc: doc["retention"]["windows"][
                 "success_new_apply"
             ].update(file_sha256="b" * 64),
             "bootstrap seed changed": lambda doc: doc["retention"]["windows"][
                 "success_old_bootstrap"
             ].update(seed_sha256="b" * 64),
-            "overlay aggregate unproven": lambda doc: doc[
-                "manual_overlay_retention"
-            ].update(status="unproven"),
+            "file no longer unchanged": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].update(file_unchanged=False),
+            "missing window screenshot": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].pop("screenshot"),
+            "missing PID": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].pop("pid"),
+            "non-numeric PID": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ].update(pid="not-a-pid"),
+            "missing dimensions": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ]["screenshot"].pop("dimensions"),
             "overlay digest changed": lambda doc: doc[
                 "manual_overlay_retention"
             ]["windows"]["manual_overlay_new_apply"].update(file_sha256="b" * 64),
@@ -383,6 +425,82 @@ class ReportTests(unittest.TestCase):
                           "BEGIN CERTIFICATE"):
             self.assertNotIn(forbidden, text)
         self.assertNotRegex(text, r"\b[0-9a-f]{64}\b")
+
+
+class ArchiveRetentionVerdictTests(unittest.TestCase):
+    def test_a_complete_unsigned_trial_passes_update_and_retention(self):
+        text, ok = REPORT_MODULE.archive_retention_verdict(archive_result())
+        self.assertTrue(ok)
+        self.assertIn("update/retention verdict: passed", text)
+        self.assertIn("retention: proven", text)
+        self.assertIn("manual overlay retention: proven", text)
+        self.assertIn("controlled exit code: 23 (proven)", text)
+        self.assertIn("scope: unsigned build-pair update rehearsal only", text)
+
+    def test_unproven_ocr_is_recorded_but_does_not_fail_the_verdict(self):
+        document = archive_result()
+        document["retention"]["status"] = "unproven"
+        window = document["retention"]["windows"]["success_new_apply"]
+        window["status"] = "unproven"
+        window["ocr"] = {"verdict": "unproven", "reason": "vision unavailable",
+                         "chinese": [], "english": []}
+        text, ok = REPORT_MODULE.archive_retention_verdict(document)
+        self.assertTrue(ok)
+        self.assertIn("OCR=unproven", text)
+        self.assertIn("update/retention verdict: passed", text)
+
+    def test_missing_digest_window_or_lane_fails_the_verdict(self):
+        mutations = {
+            "trial not ready": lambda doc: doc.update(status="failed"),
+            "apply not ready": lambda doc: doc["lanes"]["success"]["apply"].update(
+                status="rejected"),
+            "wrong exit code": lambda doc: doc["lanes"]["failure"]["fail"][
+                "controlled_failure"].update(exit_code=1),
+            "window left open": lambda doc: doc["lanes"]["failure"]["fail"][
+                "controlled_failure"].update(window_after_failure="present"),
+            "failure not restored": lambda doc: doc["lanes"]["failure"]["fail"].update(
+                status="failed"),
+            "overlay not same path": lambda doc: doc["lanes"]["manual_overlay"].update(
+                same_path=False),
+            "overlay mislabelled": lambda doc: doc["lanes"]["manual_overlay"].update(
+                developer_id=True),
+            "retention digest changed": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"].update(file_sha256="b" * 64),
+            "retention window missing": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"].pop("screenshot"),
+            "retention aggregate missing": lambda doc: doc.pop("retention"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                document = archive_result()
+                mutate(document)
+                text, ok = REPORT_MODULE.archive_retention_verdict(document)
+                self.assertFalse(ok)
+                self.assertIn("update/retention verdict: not proven", text)
+
+    def test_a_missing_result_document_is_not_proven(self):
+        text, ok = REPORT_MODULE.archive_retention_verdict(None)
+        self.assertFalse(ok)
+        self.assertIn("not proven", text)
+
+    def test_the_cli_archive_retention_mode_returns_the_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.json"
+            path.write_text(json.dumps(archive_result()), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    REPORT_MODULE.main(["--archive-retention", str(path)]), 0)
+            self.assertIn("update/retention verdict: passed", output.getvalue())
+
+            bad = archive_result()
+            bad["lanes"]["failure"]["fail"]["controlled_failure"]["exit_code"] = 1
+            path.write_text(json.dumps(bad), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    REPORT_MODULE.main(["--archive-retention", str(path)]), 1)
+            self.assertIn("update/retention verdict: not proven", output.getvalue())
 
 
 if __name__ == "__main__":

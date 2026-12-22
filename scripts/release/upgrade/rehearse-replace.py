@@ -82,8 +82,12 @@ class InjectedFailure(Exception):
 
 
 def sha256_file(path: Path) -> str:
+    """Stream the exact SHA-256 with only the standard 3.9 hashlib API."""
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def unit_digest(path: Path) -> str:
