@@ -828,6 +828,41 @@ class RetentionContractTests(unittest.TestCase):
         self.assertIs(record["ok"], False)
         self.assertIn("screenshot unavailable", record["error"])
 
+    def test_a_contradicted_english_window_is_recorded_not_fatal(self):
+        workspace = make_workspace(self).resolve()
+        trial = MODULE.HostedTrial(
+            MODULE.parse_hosted_args(self.arguments(workspace, stage_file(workspace)))
+        )
+        source = trial.root / "shots" / "apply.png"
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"png bytes\n")
+        trial.shots_dir.mkdir(parents=True)
+        record = {
+            "pid": 4242,
+            "window": {"window_id": "7"},
+            "environment_mode": "native",
+            "environment_witness": {"HOME": "/Users/runner"},
+        }
+        screenshot = {"ok": True, "dimensions": "900x700", "bytes": 10,
+                      "sha256": "a" * 64}
+        record["screenshot"] = screenshot
+        scaled = types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        ocr = types.SimpleNamespace(
+            returncode=0, stderr="",
+            stdout=json.dumps([{"text": MODULE.ENGLISH_TITLE},
+                               {"text": "Continue"}]),
+        )
+        with mock.patch.object(MODULE.SIGNED.HELPERS, "result",
+                               side_effect=[scaled, ocr]), \
+                mock.patch.object(MODULE.HostedTrial, "swift_env", return_value={}):
+            trial.capture_retention_window("apply", "0.1.0", record)
+        witness = trial.retention_windows[MODULE.ROLES[trial.phase]]
+        self.assertEqual(witness["ocr"]["verdict"], "contradicted")
+        self.assertIn(MODULE.ENGLISH_TITLE, witness["ocr"]["english"])
+        self.assertIn("Continue", witness["ocr"]["english"])
+        self.assertEqual(witness["pid"], 4242)
+        self.assertEqual(witness["screenshot"], screenshot)
+
 
 class MainTests(unittest.TestCase):
     def arguments(self, workspace: Path, staged: Path) -> list[str]:
