@@ -27,6 +27,15 @@
 //! instead of Production. Neither test launch attaches preferences or a
 //! credential store.
 //!
+//! The same compiled feature also accepts one explicit manual opt-in,
+//! `--manual-synthetic-home R`, for a person running the ordinary window on
+//! their own Mac. It requires `R` to be the exact canonical synthetic root that
+//! the environment already proves, uses the fixed literal `127.0.0.1:47654`
+//! endpoint with the private #74 fixture, and ignores the hosted markers and
+//! `ALLOTO_TEST_ENDPOINT_PORT` entirely. A bad argument or environment exits
+//! before any inventory, key, preference, credential-store, or network access;
+//! the zero-argument and production launches are unchanged.
+//!
 //! The production launch opens the setup handoff: a validated
 //! `configure_validated` or `undo` call routes the key-bound catalog and the
 //! validated native target set to the public
@@ -963,6 +972,23 @@ impl CoreApi for OrdinaryCore {
 #[cfg(feature = "test-endpoint")]
 pub const TEST_ENDPOINT_PORT_ENV: &str = "ALLOTO_TEST_ENDPOINT_PORT";
 
+/// The explicit opt-in argument for a manual, user-run acceptance window.
+///
+/// It is compiled only with the explicit desktop `test-endpoint` feature, so a
+/// production build has no such argument and its unknown-argument path is
+/// unchanged. The value is one synthetic root; it never names a port, a
+/// client directory, or a hosted marker.
+#[cfg(feature = "test-endpoint")]
+pub const MANUAL_HOME_ARG: &str = "--manual-synthetic-home";
+
+/// The one fixed literal loopback port the manual window may reach.
+///
+/// The private #74 fixture binds exactly this port on `127.0.0.1`; the manual
+/// launch accepts no port argument and never reads `ALLOTO_TEST_ENDPOINT_PORT`,
+/// so a manual run cannot choose another endpoint.
+#[cfg(feature = "test-endpoint")]
+pub const MANUAL_WINDOW_PORT: u16 = 47654;
+
 /// Accept only a port. The host is the fixed literal `127.0.0.1`, so the whole
 /// input is a bare base-10 `u16`; a nonzero check is repeated by
 /// `Endpoint::test_loopback`.
@@ -1096,6 +1122,25 @@ fn session_for_core(core: OrdinaryCore, language: Language) -> UiSession {
     // explicit handle stops resolving. Leave both durable stores detached.
     UiSession::new(Box::new(core), language)
         .with_key_entry(Arc::new(super::credentials::SessionOnlyCredentials))
+}
+
+/// Build the manual acceptance window for one explicit synthetic root.
+///
+/// This is the only manual entry point. The shared Core proof of the exact
+/// canonical root and its environment runs first; a missing, redirected, or
+/// mismatched root returns an error so the caller exits before any install
+/// inventory read, key read, durable preference or credential store, or
+/// network request. Nothing falls back to Production or to the hosted marker
+/// launch. A valid root keeps the ordinary GUI and setup paths: real install
+/// detection, the ordinary setup routes, the hosted-root recheck before every
+/// mutation, the session-only credential store, and no preference provider.
+#[cfg(feature = "test-endpoint")]
+pub fn manual_window_session(root: &std::path::Path) -> Result<UiSession, Issue> {
+    let root =
+        alloto_core::setup::hosted::HostedRoot::validate_at(root).map_err(map_setup_issue)?;
+    let detection = current_detection();
+    let core = OrdinaryCore::with_validated_hosted_endpoint(detection, MANUAL_WINDOW_PORT, root)?;
+    Ok(session_for_core(core, detect_system_language()))
 }
 
 /// The test-only hosted fixture session. It exercises the closed/guarded launch

@@ -34,6 +34,7 @@
 #   bash scripts/release/smoke-installed-macos.sh --mode test-endpoint \
 #     --test-endpoint-port 0 --screenshot PATH
 #   bash scripts/release/smoke-installed-macos.sh --mode window-setup --screenshot PATH
+#   bash scripts/release/smoke-installed-macos.sh --mode local-window-setup
 #
 # The `window-setup` mode additionally reuses the reviewed hosted OCR helper and
 # the Tart-proven `macos-input.swift` click helper, starts the private #74
@@ -41,6 +42,17 @@
 # selected / Undo flow from the synthetic settings bytes, the private backups,
 # and the fixture's request record. Screenshots and OCR only locate controls
 # there; they never carry the result.
+#
+# The `local-window-setup` mode is the manual, non-hosted acceptance lane for a
+# person at the keyboard. It builds the checked worktree with the explicit
+# `test-endpoint` feature, starts the same private #74 fixture on the fixed
+# literal loopback port, seeds one owned synthetic root under the system
+# temporary directory, and launches the ordinary window with
+# `--manual-synthetic-home R`. The person clicks Paste -> Test key -> Clients ->
+# select Claude Code and Codex -> Configure selected -> Undo; this script only
+# waits for the authenticated Models request, the parsed managed fields, and
+# the restored bytes and modes. It reads no real home, Keychain, preference
+# store, or client file, and it refuses GitHub-hosted markers.
 #
 # The run root stays under RUNNER_TEMP for inspection; it contains the installed
 # app, the isolated HOME/XDG/TMPDIR roots, and the probe logs. The screenshot is
@@ -60,6 +72,11 @@ PBCOPY=${PBCOPY:-/usr/bin/pbcopy}
 PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
 TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
+# The fixed literal loopback port the manual window accepts. It must equal
+# `MANUAL_WINDOW_PORT` in crates/alloto-desktop/src/ui/ordinary.rs; the local
+# lane reads that constant from the checked source before it starts the fixture.
+LOCAL_WINDOW_PORT=47654
+MANUAL_HOME_ARG=--manual-synthetic-home
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
@@ -82,11 +99,13 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
          --mode test-endpoint --test-endpoint-port PORT --screenshot PATH [--github-summary PATH]
        bash scripts/release/smoke-installed-macos.sh \
          --mode window-setup --screenshot PATH [--github-summary PATH]
+       bash scripts/release/smoke-installed-macos.sh \
+         --mode local-window-setup --manual-binary PATH
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
 with an isolated HOME, and records the digest chain. Refuses to run outside a
-fresh GitHub-hosted arm64 macOS runner.
+fresh GitHub-hosted arm64 macOS runner, except for `local-window-setup`.
 
 Modes:
   probe     Existing D0 behaviour: launch with the probe marker flags and
@@ -113,6 +132,21 @@ Modes:
             HOME with a private file and private backups, and that Undo restored
             the original bytes and mode. Screenshots and OCR only locate
             controls; the result rests on those file facts.
+  local-window-setup
+            The manual, non-hosted lane. Builds the checked worktree with the
+            explicit test-endpoint feature, starts the private #74 fixture on
+            the fixed 127.0.0.1:47654 port, seeds one owned private synthetic
+            root (Claude settings, Codex config and auth, two discovery stubs),
+            and launches the ordinary window with --manual-synthetic-home.
+            It puts only the synthetic fixture key on the pasteboard, so
+            Paste cannot pick up a real key. You then click Paste ->
+            Test key -> Clients -> tick Claude Code and Codex ->
+            Configure selected -> wait for the check -> Undo. The
+            script waits for the authenticated Models request, the parsed
+            managed fields with unrelated values preserved and mode 600, then
+            the exact original bytes and modes. It refuses GitHub markers and
+            never touches the real home, Keychain, preferences, or client
+            files.
 
 Only the DMG variant a mode launches is accepted (the regular
 Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
@@ -857,11 +891,11 @@ print(x, y, width, height)
 # and writes input-free request evidence when asked to stop. The key is never
 # printed and never reaches the application's environment or argv.
 start_loopback_fixture() {
-  local repo_root=$1 root=$2
+  local repo_root=$1 root=$2 port=${3:-0}
   local config="$root/loopback-fixture.json" evidence="$root/loopback-evidence.json"
   local stop="$root/loopback-stop"
   : >"$evidence"
-  "$PYTHON" -I -B - "$repo_root" "$config" "$evidence" "$stop" <<'PY' &
+  "$PYTHON" -I -B - "$repo_root" "$config" "$evidence" "$stop" "$port" <<'PY' &
 import json
 import os
 import signal
@@ -869,7 +903,7 @@ import socketserver
 import sys
 import time
 
-repo, config_path, evidence_path, stop_path = sys.argv[1:5]
+repo, config_path, evidence_path, stop_path, port = sys.argv[1:6]
 sys.path.insert(0, os.path.join(repo, "scripts", "client-verification"))
 from loopback_server import LoopbackServer
 
@@ -891,7 +925,7 @@ class FixtureServer(LoopbackServer):
         self.server_name, self.server_port = self.server_address[:2]
 
 
-server = FixtureServer().start()
+server = FixtureServer(int(port)).start()
 finished = False
 
 
@@ -966,6 +1000,23 @@ if not isinstance(value, (str, int)):
     sys.exit(f"loopback fixture field {sys.argv[2]} is not a scalar")
 print(value)
 ' "$config" "$field"
+}
+
+# Count the fixture's redacted evidence rows without printing any request.
+read_fixture_evidence_count() {
+  local evidence=$1
+  "$PYTHON" -I -B -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        document = json.load(stream)
+    requests = document.get("requests")
+except (OSError, ValueError):
+    requests = None
+print(len(requests) if isinstance(requests, list) else 0)
+' "$evidence"
 }
 
 # Synthetic HOME only: one private Claude Code settings file with unrelated
@@ -1600,6 +1651,339 @@ with open(sys.argv[1], encoding="utf-8") as stream:
   echo "      no real key, production traffic, upload, publication, signing, or updater action was used"
 }
 
+# The manual local lane accepts only the built executable with both the seam
+# variable and the manual opt-in, so an installed or regular build cannot stand
+# in for it.
+require_manual_window_marker() {
+  local path=$1 listing=$2
+  list_binary_strings "$path" "$listing" || return 1
+  grep -qF -- "$MANUAL_HOME_ARG" "$listing" ||
+    { echo "FAIL: the built executable lacks $MANUAL_HOME_ARG: $path" >&2; return 1; }
+  grep -qF "$TEST_ENDPOINT_MARKER" "$listing" ||
+    { echo "FAIL: the built executable lacks $TEST_ENDPOINT_MARKER: $path" >&2; return 1; }
+  echo "ok    built executable contains the manual opt-in and the test-endpoint seam"
+}
+
+# Build the exact checked worktree binary before this lane, then pass it with
+# `--manual-binary`; the installed smoke never builds or launches a build-tree
+# app by itself.
+
+# One owned synthetic root: private Claude Code settings, a private Codex TOML
+# and auth file, and two executable discovery stubs. The original bytes are
+# copied next to the root for the exact-restore check; no real file is read.
+seed_local_fixture() {
+  local root=$1 home="$1/home" originals="$1/originals" stub="$1/stub-bin"
+  local app_support="$home/Library/Application Support"
+  mkdir -p "$home/.claude" "$home/.codex" "$app_support" "$root/tmp" \
+    "$root/app-state/config" "$root/app-state/cache" "$root/app-state/data" \
+    "$root/app-state/state" "$originals" "$stub" || return 1
+  chmod 700 "$root" "$home" "$home/.claude" "$home/.codex" "$home/Library" \
+    "$app_support" "$root/tmp" "$root/app-state" "$root/app-state/config" \
+    "$root/app-state/cache" "$root/app-state/data" "$root/app-state/state" \
+    "$originals" "$stub" || return 1
+
+  printf '%s\n' '{"env":{"KEEP":"original"},"permissions":{"allow":["Read"]}}' \
+    >"$home/.claude/settings.json" || return 1
+  chmod 600 "$home/.claude/settings.json" || return 1
+  cp "$home/.claude/settings.json" "$originals/claude-settings.json" || return 1
+  chmod 600 "$originals/claude-settings.json" || return 1
+
+  cat >"$home/.codex/config.toml" <<'TOML' || return 1
+# synthetic local acceptance fixture
+model = "gpt-5"
+approval_policy = "on-request"
+
+[model_providers.keep]
+name = "Keep"
+base_url = "https://keep.example/v1"
+TOML
+  chmod 600 "$home/.codex/config.toml" || return 1
+  cp "$home/.codex/config.toml" "$originals/codex-config.toml" || return 1
+  chmod 600 "$originals/codex-config.toml" || return 1
+
+  printf '%s\n' '{"OPENAI_API_KEY":"synthetic-placeholder-not-a-key"}' \
+    >"$home/.codex/auth.json" || return 1
+  chmod 600 "$home/.codex/auth.json" || return 1
+  cp "$home/.codex/auth.json" "$originals/codex-auth.json" || return 1
+  chmod 600 "$originals/codex-auth.json" || return 1
+
+  for name in claude codex; do
+    printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub/$name" || return 1
+    chmod 755 "$stub/$name" || return 1
+  done
+}
+
+# Wait for the three phases in order. Success requires the fixture's
+# authenticated request, both parsed managed files, and then the exact original
+# bytes and modes; the process must stay alive throughout. A key value is never
+# printed, and a closure or timeout fails instead of claiming a pass.
+wait_for_local_phases() {
+  local home=$1 origin=$2 key=$3 model=$4 evidence=$5 originals=$6 pid=$7
+  "$PYTHON" -I -B - "$home" "$origin" "$key" "$model" "$evidence" "$originals" "$pid" <<'PY'
+import json
+import os
+import stat
+import sys
+import time
+
+home, origin, key, model, evidence_path, originals, pid = sys.argv[1:8]
+settings = os.path.join(home, ".claude", "settings.json")
+codex_config = os.path.join(home, ".codex", "config.toml")
+codex_auth = os.path.join(home, ".codex", "auth.json")
+original_settings = os.path.join(originals, "claude-settings.json")
+original_config = os.path.join(originals, "codex-config.toml")
+original_auth = os.path.join(originals, "codex-auth.json")
+MODEL_TIMEOUT = 900
+CONFIGURE_TIMEOUT = 900
+UNDO_TIMEOUT = 900
+
+
+def alive():
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError):
+        return True
+    return True
+
+
+def private(path):
+    try:
+        return stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    except OSError:
+        return False
+
+
+def models_requests():
+    try:
+        with open(evidence_path, encoding="utf-8") as stream:
+            document = json.load(stream)
+    except (OSError, ValueError):
+        return 0
+    requests = document.get("requests")
+    if document.get("loopback_only") is not True or not isinstance(requests, list):
+        return 0
+    return sum(
+        1 for request in requests
+        if isinstance(request, dict)
+        and (request.get("method"), request.get("path"), request.get("status"),
+             request.get("model")) == ("GET", "/v1/models", 200, model)
+        and request.get("authenticated") is True
+        and request.get("rejected") is None
+    )
+
+
+def claude_configured():
+    if not private(settings):
+        return False
+    try:
+        with open(settings, encoding="utf-8") as stream:
+            document = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    environment = document.get("env")
+    return (
+        isinstance(environment, dict)
+        and environment.get("ANTHROPIC_BASE_URL") == origin
+        and environment.get("ANTHROPIC_AUTH_TOKEN") == key
+        and environment.get("ALLOTO_MANAGED") == "1"
+        and environment.get("KEEP") == "original"
+        and document.get("permissions") == {"allow": ["Read"]}
+    )
+
+
+def codex_configured():
+    if not (private(codex_config) and private(codex_auth)):
+        return False
+    try:
+        with open(codex_config, encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+        with open(codex_auth, encoding="utf-8") as stream:
+            auth = json.load(stream)
+    except (OSError, ValueError):
+        return False
+
+    def top_level(name):
+        prefix = name + " = "
+        return [line[len(prefix):] for line in lines if line.startswith(prefix)]
+
+    return (
+        top_level("openai_base_url") == [json.dumps(origin + "/v1")]
+        and top_level("model") == [json.dumps(model)]
+        and "# synthetic local acceptance fixture" in lines
+        and 'approval_policy = "on-request"' in lines
+        and "[model_providers.keep]" in lines
+        and auth == {"OPENAI_API_KEY": key}
+    )
+
+
+def restored():
+    if not (private(settings) and private(codex_config) and private(codex_auth)):
+        return False
+    for current, original in ((settings, original_settings),
+                              (codex_config, original_config),
+                              (codex_auth, original_auth)):
+        try:
+            with open(current, "rb") as stream:
+                now = stream.read()
+            with open(original, "rb") as stream:
+                before = stream.read()
+        except OSError:
+            return False
+        if now != before:
+            return False
+    return True
+
+
+def wait(label, check, seconds):
+    print(f"Waiting for {label} ...", flush=True)
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if check():
+            return
+        if not alive():
+            raise SystemExit(f"FAIL: the window closed before the {label} phase finished; no success is claimed")
+        time.sleep(0.5)
+    raise SystemExit(f"FAIL: timed out waiting for the {label} phase; no success is claimed")
+
+
+if not alive():
+    raise SystemExit("FAIL: the window closed before any phase ran")
+wait("authenticated Models request (Paste, then Test key)", lambda: models_requests() >= 1, MODEL_TIMEOUT)
+print("PHASE ok: the fixture recorded an authenticated GET /v1/models for the synthetic key", flush=True)
+wait("configure (Clients, tick Claude Code and Codex, Configure selected)",
+     lambda: claude_configured() and codex_configured(), CONFIGURE_TIMEOUT)
+print("PHASE ok: both managed files parsed with unrelated values preserved and mode 600", flush=True)
+wait("undo (Undo)", restored, UNDO_TIMEOUT)
+print("PHASE ok: both clients restored the exact original bytes and modes", flush=True)
+if not alive():
+    raise SystemExit("FAIL: the window closed before the run could be reported")
+PY
+}
+
+# The manual, user-run lane. It starts no hosted runner, mounts no DMG, and
+# never reads the real home: the only network route the app can use is the
+# fixed literal loopback fixture, and the only writable client/config state is
+# the owned synthetic root passed as the validated manual home.
+run_local_window_setup() {
+  local repo_root=$1 binary=$2
+  [ "${GITHUB_ACTIONS:-}" != "true" ] ||
+    fail "local-window-setup refuses GitHub-hosted markers; it is not CI evidence"
+  [ "$(uname -s)" = "Darwin" ] || fail "local-window-setup requires macOS"
+
+  local source_port
+  source_port=$(sed -n 's/^pub const MANUAL_WINDOW_PORT: u16 = \([0-9][0-9]*\);$/\1/p' \
+    "$repo_root/crates/alloto-desktop/src/ui/ordinary.rs")
+  [ -n "$source_port" ] ||
+    fail "could not read MANUAL_WINDOW_PORT from the checked source"
+  [ "$source_port" = "$LOCAL_WINDOW_PORT" ] ||
+    fail "script port $LOCAL_WINDOW_PORT does not match the checked MANUAL_WINDOW_PORT $source_port"
+
+  local digest parent root home stub originals
+  local evidence config_listing
+  local out_log err_log origin port key model
+  binary=$(require_within "$repo_root" "$binary" "manual window executable") ||
+    fail "the manual window executable must come from the checked worktree"
+  digest=$(digest_file "$binary") || fail "could not hash the given executable"
+
+  parent=$(canonical_dir "${TMPDIR:-/tmp}") || fail "the system temporary directory is unavailable"
+  root=$(mktemp -d "$parent/alloto-installed-smoke-XXXXXX") ||
+    fail "could not create the synthetic root"
+  case "$root" in
+    "$parent"/alloto-installed-smoke-??????) ;;
+    *) fail "the synthetic root is not one private direct child of $parent" ;;
+  esac
+  [ ! -L "$root" ] || fail "the synthetic root must not be a symlink"
+  trap cleanup EXIT INT TERM HUP
+  home="$root/home"
+  stub="$root/stub-bin"
+  originals="$root/originals"
+  evidence="$root/loopback-evidence.json"
+  out_log="$root/app.out.log"
+  err_log="$root/app.err.log"
+  config_listing="$root/binary-strings.txt"
+
+  seed_local_fixture "$root" || fail "could not seed the owned synthetic fixture"
+  require_manual_window_marker "$binary" "$config_listing" ||
+    fail "the given executable does not expose the manual opt-in"
+
+  start_loopback_fixture "$repo_root" "$root" "$LOCAL_WINDOW_PORT" ||
+    fail "the private #74 fixture did not start on 127.0.0.1:$LOCAL_WINDOW_PORT"
+  origin=$(read_fixture_field "$root/loopback-fixture.json" anthropic_base_url) ||
+    fail "the fixture origin is unavailable"
+  port=${origin##*:}
+  [ "$origin" = "http://127.0.0.1:$LOCAL_WINDOW_PORT" ] && [ "$port" = "$LOCAL_WINDOW_PORT" ] ||
+    fail "the fixture did not publish the fixed literal loopback origin"
+  key=$(read_fixture_field "$root/loopback-fixture.json" api_key) ||
+    fail "the fixture key is unavailable"
+  model=$(read_fixture_field "$root/loopback-fixture.json" model) ||
+    fail "the fixture model is unavailable"
+  [ -n "$key" ] && [ -n "$model" ] || fail "the fixture configuration is incomplete"
+
+  local -a launch_env
+  launch_env=(
+    "HOME=$home"
+    "CFFIXED_USER_HOME=$home"
+    "TMPDIR=$root/tmp/"
+    "XDG_CONFIG_HOME=$root/app-state/config"
+    "XDG_CACHE_HOME=$root/app-state/cache"
+    "XDG_DATA_HOME=$root/app-state/data"
+    "XDG_STATE_HOME=$root/app-state/state"
+    "PATH=$stub"
+    "LANG=en_US.UTF-8"
+    "RUNNER_TEMP=$parent"
+  )
+  echo "Launching the built ordinary window with the clean synthetic environment"
+  # The window's Paste button reads the general pasteboard. Put only the
+  # synthetic fixture key there so a real key on the pasteboard cannot be
+  # mistaken for this run's key. The value is the fixture's public constant.
+  printf '%s' "$key" | "$PBCOPY" ||
+    fail "could not place the synthetic fixture key on the pasteboard"
+  (
+    exec env -i "${launch_env[@]}" "$binary" "$MANUAL_HOME_ARG" "$root"
+  ) >"$out_log" 2>"$err_log" &
+  APP_PID=$!
+
+  sleep 3
+  kill -0 "$APP_PID" 2>/dev/null ||
+    fail "the manual window exited at startup; diagnostics remain in $err_log (not printed)"
+  cat <<EOF
+
+The ordinary window is open. In this order, using the visible buttons:
+  1. Paste            (the synthetic fixture key is already on your clipboard)
+  2. Test key         (wait until the key is accepted)
+  3. Clients
+  4. tick Claude Code and Codex
+  5. Configure selected (wait for both per-client checks to finish)
+  6. Undo
+
+This script waits for the authenticated Models request, then the managed
+settings, then the exact restored bytes and modes. Do not close the window
+before Undo completes. Synthetic root: $root
+EOF
+
+  wait_for_local_phases "$home" "$origin" "$key" "$model" "$evidence" "$originals" "$APP_PID" ||
+    fail "the manual window phases did not complete; synthetic root retained at $root"
+  kill -0 "$APP_PID" 2>/dev/null ||
+    fail "the window closed before the run could be reported"
+  echo "Observed manual window build sha256: $digest"
+  echo "Observed fixture requests: $(read_fixture_evidence_count "$evidence") redacted row(s)"
+
+  kill "$APP_PID" 2>/dev/null || true
+  wait "$APP_PID" 2>/dev/null || true
+  APP_PID=""
+  stop_loopback_fixture "$root"
+  [ "$(digest_file "$binary")" = "$digest" ] ||
+    fail "the built executable digest changed during the run"
+
+  echo "ok    the manual window tested the synthetic key against the fixed loopback fixture,"
+  echo "      configured Claude Code and Codex under the synthetic root, and Undo restored"
+  echo "      the exact original bytes and modes; no real Keychain, preference store, client"
+  echo "      file, production endpoint, GitHub marker, upload, or publication was used"
+  echo "      synthetic root retained for inspection: $root"
+}
+
 write_summary() {
   local summary=$1 target=$2 dmg=$3 dmg_bytes=$4 dmg_digest=$5 packaged_digest=$6
   local mounted_digest=$7 installed_path=$8 installed_digest=$9 root=${10}
@@ -1639,7 +2023,7 @@ write_summary() {
 
 main() {
   set -euo pipefail
-  local validator="" screenshot="" summary="" mode="probe" test_endpoint_port=""
+  local validator="" screenshot="" summary="" mode="probe" test_endpoint_port="" manual_binary=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --validator)
@@ -1655,6 +2039,11 @@ main() {
       --mode)
         [ "$#" -ge 2 ] || { usage >&2; return 2; }
         mode=$2
+        shift 2
+        ;;
+      --manual-binary)
+        [ "$#" -ge 2 ] || { usage >&2; return 2; }
+        manual_binary=$2
         shift 2
         ;;
       --test-endpoint-port)
@@ -1679,8 +2068,8 @@ main() {
     esac
   done
   case "$mode" in
-    probe | ordinary | test-endpoint | window-setup) ;;
-    *) echo "FAIL: --mode must be probe, ordinary, test-endpoint, or window-setup: $mode" >&2; return 2 ;;
+    probe | ordinary | test-endpoint | window-setup | local-window-setup) ;;
+    *) echo "FAIL: --mode must be probe, ordinary, test-endpoint, window-setup, or local-window-setup: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
     [ -n "$validator" ] || { echo "FAIL: --validator is required for --mode probe" >&2; return 2; }
@@ -1699,6 +2088,20 @@ main() {
     [ -z "$test_endpoint_port" ] ||
       { echo "FAIL: --test-endpoint-port is only valid with --mode test-endpoint" >&2; return 2; }
   fi
+  if [ "$mode" = "local-window-setup" ]; then
+    [ -z "$screenshot" ] ||
+      { echo "FAIL: --screenshot is not used by --mode local-window-setup" >&2; return 2; }
+    [ -z "$summary" ] ||
+      { echo "FAIL: --github-summary is not used by --mode local-window-setup" >&2; return 2; }
+    [ -n "$manual_binary" ] ||
+      { echo "FAIL: --manual-binary is required for --mode local-window-setup" >&2; return 2; }
+    local local_repo
+    local_repo=$(canonical_dir "$(dirname "${BASH_SOURCE[0]}")/../..") || return 1
+    run_local_window_setup "$local_repo" "$manual_binary"
+    return $?
+  fi
+  [ -z "$manual_binary" ] ||
+    { echo "FAIL: --manual-binary is only valid with --mode local-window-setup" >&2; return 2; }
   [ -n "$screenshot" ] || { echo "FAIL: --screenshot is required" >&2; return 2; }
   case "$screenshot" in
     /*) ;;

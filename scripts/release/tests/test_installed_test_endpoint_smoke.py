@@ -275,6 +275,29 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
         finally:
             server.stop()
 
+    def test_manual_window_lane_is_local_only_and_fixed(self) -> None:
+        text = SMOKE.read_text(encoding="utf-8")
+        self.assertIn("--mode local-window-setup", text)
+        self.assertIn("LOCAL_WINDOW_PORT=47654", text)
+        self.assertIn("MANUAL_HOME_ARG=--manual-synthetic-home", text)
+        start = text.index("run_local_window_setup()")
+        end = text.index("write_summary()", start)
+        lane = text[start:end]
+        # The lane refuses hosted markers, takes the checked binary explicitly,
+        # launches only the manual opt-in, and never passes the hosted port or
+        # marker variables to the app.
+        self.assertIn("refuses GitHub-hosted markers", lane)
+        self.assertIn("--manual-binary is required", text)
+        self.assertIn('"$MANUAL_HOME_ARG" "$root"', lane)
+        self.assertIn('printf \'%s\' "$key" | "$PBCOPY"', lane)
+        for label in ("Paste", "Test key", "Clients", "Configure selected", "Undo"):
+            self.assertIn(label, lane)
+        self.assertIn('"RUNNER_TEMP=$parent"', lane)
+        self.assertNotIn("ALLOTO_TEST_ENDPOINT_PORT", lane)
+        self.assertNotIn("GITHUB_ACTIONS=true", lane)
+        self.assertNotIn("RUNNER_ENVIRONMENT=", lane)
+        self.assertNotIn("RUNNER_ARCH=", lane)
+
     def test_packaging_switch_builds_only_the_feature_package(self) -> None:
         checker = CHECKER.read_text(encoding="utf-8")
         self.assertIn('"alloto-desktop/test-endpoint"', checker)
@@ -288,7 +311,10 @@ prove_real_root_confinement "$2" "$2/profile.sb" "$real_home"
     def test_smoke_mode_accepts_only_a_bare_decimal_port(self) -> None:
         text = SMOKE.read_text(encoding="utf-8")
         self.assertIn("--test-endpoint-port", text)
-        self.assertIn("--mode must be probe, ordinary, test-endpoint, or window-setup", text)
+        self.assertIn(
+            "--mode must be probe, ordinary, test-endpoint, window-setup, or local-window-setup",
+            text,
+        )
         self.assertIn("--test-endpoint-port must be a bare decimal port", text)
         self.assertIn("ALLOTO_TEST_ENDPOINT_PORT=$endpoint_port", text)
         # The ordinary and test-endpoint launches share the deny-all profile.
