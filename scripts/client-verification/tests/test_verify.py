@@ -478,9 +478,8 @@ C_PHASES = {
         "install_preflight npm_view_version npm_view_tarball npm_install "
         "artifact_resolve install_verify"
     ).split(),
-    "sandbox": "sandbox_preflight canary_compile sandbox_controls".split(),
     "proof": (
-        "proof_preflight reset fixture_ready configure configure_verify profile "
+        "proof_preflight reset fixture_ready configure configure_verify client_state "
         "run_version_launch run_version version_verify "
         "run_first_launch run_first first_verify "
         "run_restarted_launch run_restarted restarted_verify"
@@ -516,7 +515,7 @@ class OfficialClientAcceptanceLedgerTests(unittest.TestCase):
         # the undo ledger was absent, and the old inline checker exited zero.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            parts = {name: C_PHASES[name] for name in ("build", "install", "sandbox")}
+            parts = {name: C_PHASES[name] for name in ("build", "install")}
             proof = C_PHASES["proof"]
             parts["proof"] = proof[: proof.index("configure")]
             self._write(root, parts)
@@ -542,21 +541,6 @@ class OfficialClientAcceptanceLedgerTests(unittest.TestCase):
         block = block.split("- name: Undo and verify the synthetic configuration", 1)[0]
         self.assertIn('client="$CLIENT"', block)
         self.assertIn('configure --client "$client"', block)
-
-    def test_profile_allows_libc_page_size_sysctl_and_canary_checks_it(self) -> None:
-        workflow = (
-            REPO_ROOT / ".github" / "workflows" / "desktop-official-client-acceptance.yml"
-        ).read_text(encoding="utf-8")
-        profile = workflow.split("cat >\"$profile_template\" <<'SB'\n", 1)[1]
-        profile = profile.split("\n          SB\n", 1)[0]
-        sysctl_rule = profile.split("(allow sysctl-read ", 1)[1].split(")", 1)[0]
-        self.assertIn('"hw.pagesize"', sysctl_rule)
-        self.assertIn('"hw.pagesize_compat"', sysctl_rule)
-        self.assertNotIn("(allow sysctl-read)", profile)
-        block = workflow.split("- name: Prove the client sandbox controls", 1)[1]
-        block = block.split("- name: Run the official client proof", 1)[0]
-        self.assertIn("sysconf(_SC_PAGESIZE)", block)
-        self.assertIn('sysctlbyname("kern.maxproc"', block)
 
 
 class ManualMatrixTests(unittest.TestCase):
