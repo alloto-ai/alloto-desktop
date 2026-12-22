@@ -95,8 +95,8 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
 
 `--execute` 在读取 `APPLE_*` 之前先完成以下 fail-closed 检查：
 
-- **正身份 hosted runner**：`GITHUB_ACTIONS=true`、
-  `RUNNER_ENVIRONMENT=github-hosted`、`RUNNER_OS=macOS`、
+- **正身份 hosted runner**：`GITHUB_ACTIONS`（值 `true`）、
+  `RUNNER_ENVIRONMENT`（值 `github-hosted`）、`RUNNER_OS=macOS`、
   `GITHUB_REPOSITORY=alloto-ai/alloto-desktop`，并拒绝本机 Tart guest 标记
   `TART_CI=1`；不满足任一项就拒绝（不接受“仅缺省”或 self-hosted）；
 - **原生架构**：`RUNNER_ARCH` 必须是 `ARM64` 或 `X64`，`platform.machine()`
@@ -164,11 +164,10 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
   `--identifier ai.alloto.desktop.keychain-test` 下签名，**绝不**使用
   `ai.alloto.desktop`；签完校验其 identifier。
 
-### 专用 Keychain 探针（由 sibling commit 提供，本目录不复制/不修改）
+### 专用 Keychain 探针（已合入，本目录不复制/不修改）
 
-探针源码在 sibling commit `f772f81` 的
-`scripts/release/macos-signing/keychain-probe.swift`，与本切片合并评审后才进入同一
-树。`prepare-source.py` 只**按只读路径**编译它，从不复制或编辑：
+探针源码是 `scripts/release/macos-signing/keychain-probe.swift`。
+`prepare-source.py` 只**按只读路径**编译它，从不复制或编辑：
 
 ```sh
 xcrun --sdk macosx swiftc -O -suppress-warnings \
@@ -187,8 +186,8 @@ xcrun --sdk macosx swiftc -O -suppress-warnings \
   `ai.alloto.desktop`），签完校验 identifier；
 - 探针本身对 hosted marker、scratch keychain 位置与自身 identifier 做 fail-closed
   检查；本切片只负责构建和签名，不运行探针、不声称任何探针结果。
-- 最终的**只读取**签名/Gatekeeper 验收验证由另一个专门 worker 提供；本目录不新增
-  `verify.py`，也不与其测试重叠。
+- 最终的**只读取**签名/Gatekeeper 验收验证与 post-seal Keychain 验收分别由
+  `verify.py`、`accept-key.py` 提供；它们只读取已产出的 proof，不属于 build/seal 逻辑。
 
 ### Keychain 生命周期（成功/失败都清理并验证）
 
@@ -198,7 +197,7 @@ xcrun --sdk macosx swiftc -O -suppress-warnings \
 - 不调用 `default-keychain -s`，不写 `set-search-list`；执行期间临时 keychain
   在 search list 首位，`finally` 中恢复**完全相同**的旧列表并核对，只核对默认
   keychain 未变；
-- `finally` 中独立尝试：`security delete-keychain`、删除 keychain 文件、
+- `finally` 中独立尝试：`delete-keychain`、删除 keychain 文件、
   恢复并核对 search list、核对默认 keychain、删除 secret 文件、递归删除
   `--scratch`；任一步失败都继续后面的步骤，最后核对 keychain 目录/文件/
   sidecar 与私有 scratch 树确已消失；
@@ -257,11 +256,318 @@ EXE 的 test-endpoint/Mach-O 架构/已有 Developer ID 签名拒绝、最小子
 
 ## 六、接入缺口
 
-- **probe 文件**：`keychain-probe.swift` 已在 sibling commit `f772f81` 完成；合并
-  评审前本目录保持 `PENDING`，合入后 `prepare-source.py` 会按上面的只读路径和
-  `-D PROBE_OLD/PROBE_NEW` 配方编译，不复制、不修改。
+- **probe 文件**：`keychain-probe.swift` 已合入；`prepare-source.py` 会按上面的只读
+  路径和 `-D PROBE_OLD/PROBE_NEW` 配方编译，不复制、不修改。
 - **#90 预构建验收接口**：`archive-facts-test` 随后交付；这里只定义调用契约。
-- **只读签名/Gatekeeper 验收**：由另一个专门 worker 的 `verify.py` 负责；本目录
-  不实现、不重叠。
+- **只读签名/Gatekeeper 验收**：`verify.py` 只读取已签名 app/DMG 的 Apple seal；
+  `accept-key.py` 只消费同一 seal job 的 `sealed-manifest.json` 与 scratch handoff。
 - **workflow**：后续单独切片负责把 build → seal 串进托管 job，并配置五个
   secret、`RUNNER_TEMP` scratch 与下游验收；本切片不接线、不派发。
+
+---
+
+# Probe fixture: signed macOS Keychain fixture for Developer ID work
+
+The probe slice below is one bounded fixture, not product code. The probe never
+uses the Alloto credential store, its `ai.alloto.desktop` / `api-key` identity,
+the default keychain, or the keychain search list. It opens only the explicit
+scratch keychain passed on its command line and touches only the test-only
+`ai.alloto.desktop.keychain-test` service: the tested `probe-v1` item and the
+independent `probe-sentinel-v1` control.
+
+The purpose is to observe the file-based Keychain's normal ACL behavior across
+two Developer ID-signed builds, without preauthorizing the new build or
+relaxing the item's ACL. A denial is a valid result; do not edit the ACL, add a
+trusted app, or allow UI to turn it into a success.
+
+The probe is non-qualifying on its own. A qualifying result exists only after
+the verified hosted workflow has run both build variants on the same fresh
+scratch storage, compared their emitted directory/file identity, and torn that
+storage down. Local runs and manually supplied markers never qualify.
+
+## Why the writer does not use `SecKeychainAddGenericPassword`
+
+Apple's `SecKeychainAddGenericPassword` resolves an explicit keychain, but if
+that keychain is absent or cannot be opened it falls through to
+`StorageManager::defaultKeychainUI` (`OSX/libsecurity_keychain/lib/SecKeychain.cpp`).
+That fallback is unacceptable here: on a developer machine it can silently
+write the test item into the real default keychain.
+`SecKeychainItemCreateFromContent`, and therefore `SecItemAdd` with
+`kSecUseKeychain`, has the same fallback (`OSX/libsecurity_keychain/lib/SecKeychainItem.cpp`).
+
+The old variant instead creates a floating generic-password item with
+`SecKeychainItemCreateNew`, sets the fixed service/account attributes with
+`SecKeychainItemSetAttribute`, and adds it with `SecKeychainItemAddNoUI`. In
+Apple's open source, `SecKeychainItemAddNoUI` is only
+`Keychain::optional(keychainRef)->add(item)`. It has no default fallback, and
+the probe passes the non-null ref returned by `SecKeychainOpen`, so
+`Keychain::optional` cannot choose the default keychain. These legacy symbols
+are exported by the Security framework and are declared locally in the Swift
+source with `@_silgen_name`; this remains a test-only fixture, not a product
+API. The item still receives the normal default access object that trusts its
+creating application; both items use this same path and ACL. No ACL is
+weakened and no reader is preauthorized.
+
+## Enforced at runtime
+
+The probe refuses before touching a keychain unless all of these hold:
+
+- the hosted runner's `GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`,
+  `RUNNER_OS`, `GITHUB_REPOSITORY`, and numeric `GITHUB_RUN_ID` /
+  `GITHUB_RUN_ATTEMPT` markers, with `TART_CI` absent;
+- a runtime `uname` check for `Darwin`;
+- its own code signature identifier is exactly
+  `ai.alloto.desktop.keychain-test` (never `ai.alloto.desktop`) and it carries a
+  non-empty Developer ID team identifier;
+- `--scratch-keychain` is exactly `probe.keychain-db` inside a directory named
+  `alloto-keychain-probe-<run-id>-<attempt>` that is a direct child of
+  `RUNNER_TEMP`, outside `GITHUB_WORKSPACE`, owned by the current user, mode
+  `0700`, and not a symlink;
+- the scratch file is a regular, non-symlink, singly linked file owned by the
+  current user with no group/other permission bits.
+
+`O_NOFOLLOW`, `lstat`, `fstat`, `st_nlink == 1`, and an lstat/fstat inode match
+reject symlinks, hard links, multiply linked files, and foreign-owned targets.
+The opened keychain must also report exactly the scratch path. Any browser
+profile, home-directory, workspace, reused-run, or differently named path is
+refused. The writer revalidates and samples the path after each add, anchoring
+it to the same directory and device. A database commit may replace the file
+inode. The writer reports the final installed identity after verifying both
+items; the reader reports the identity sampled immediately before delete.
+
+Keychain user interaction is disabled for the whole process, so a locked
+keychain or an ACL that needs authorization returns an error instead of a
+prompt. No UI is allowed. The probe never changes the default keychain or the
+search list, never edits an ACL, and never preauthorizes a reader or creates a
+trusted application. Creating the item still builds the normal default access
+object that trusts its creating application; the only fallback is failure.
+
+## Build exactly one variant per binary
+
+Use the macOS SDK and the app's macOS 12 minimum. Keep the warnings suppressed:
+the `SecKeychain` family is deprecated for new code but is still the supported
+way to target an explicit file keychain with the legacy ACL model (see TN3137).
+
+In the verified hosted workflow, keep the following setup and all steps through
+evidence collection in the same Bash shell so the exit trap owns teardown.
+
+```sh
+work="$RUNNER_TEMP/alloto-keychain-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+readonly work
+
+scratch_identity() {
+  [ -d "$work" ] && [ ! -L "$work" ] && [ -O "$work" ] &&
+    /usr/bin/stat -f '%d:%i:%Lp' -- "$work"
+}
+cleanup() {
+  if [ "$(scratch_identity)" != "$work_identity" ]; then
+    echo 'refusing to remove a replaced or unverified scratch directory' >&2
+    exit 1
+  fi
+  rm -rf -- "$work" && [ ! -e "$work" ] && [ ! -L "$work" ] || exit 1
+}
+mkdir -m 700 -- "$work" || exit 1
+work_identity=$(scratch_identity) || exit 1
+case "$work_identity" in *:700) ;; *) exit 1 ;; esac
+readonly work_identity
+trap cleanup EXIT
+```
+
+```sh
+arch=arm64                # or x86_64; match the hosted runner
+
+xcrun --sdk macosx swiftc -O -suppress-warnings \
+  -target "$arch-apple-macos12.0" -D PROBE_OLD \
+  scripts/release/macos-signing/keychain-probe.swift \
+  -o "$work/keychain-probe-old"
+
+xcrun --sdk macosx swiftc -O -suppress-warnings \
+  -target "$arch-apple-macos12.0" -D PROBE_NEW \
+  scripts/release/macos-signing/keychain-probe.swift \
+  -o "$work/keychain-probe-new"
+```
+
+Compiling with neither define is an error by design. The old variant explicitly
+adds the same synthetic stdin bytes under both accounts. The new variant reads
+and matches the tested item, deletes it, then reads the sentinel's matching
+bytes and checks the tested item's absence in the same verified scratch DB.
+
+## Sign both variants externally
+
+Both binaries must be Developer ID signed with the same team and the exact
+test identifier. The source enforces the identifier and that a team is present;
+the external signer is responsible for the exact approved team. Do not use the
+production identifier `ai.alloto.desktop`, a `--prefix`, an entitlement,
+`--deep`, or an ACL preauthorization.
+
+```sh
+codesign --force --sign "$DEVELOPER_ID_APPLICATION" \
+  --identifier ai.alloto.desktop.keychain-test "$work/keychain-probe-old"
+codesign --force --sign "$DEVELOPER_ID_APPLICATION" \
+  --identifier ai.alloto.desktop.keychain-test "$work/keychain-probe-new"
+
+codesign --verify --strict "$work/keychain-probe-old"
+codesign --verify --strict "$work/keychain-probe-new"
+```
+
+The probe checks its own identifier and team presence at startup. An unsigned
+or ad-hoc build, an identifier other than the test identifier, or a signature
+with no team fails closed even if the hosted markers are set.
+
+## Create only the scratch keychain
+
+This creates a private keychain file but does not make it the default and does
+not add it to the search list. The password protects a disposable file; it is
+not a user secret. Both commands operate on the explicit path.
+
+```sh
+scratch="$work/probe.keychain-db"
+probe_password="alloto-probe-test-only-keychain"
+
+/usr/bin/security create-keychain -p "$probe_password" "$scratch"
+/usr/bin/security unlock-keychain -p "$probe_password" "$scratch"
+```
+
+Do not run any `security` command that deletes a keychain, changes the default
+keychain, or changes the search list. The keychain-delete command rewrites the
+search list even for an explicit path, so it is not a cleanup command here.
+
+## Run old, then new
+
+The hosted runner sets the GitHub markers. Never export, override, or fabricate
+`GITHUB_ACTIONS`, `RUNNER_ENVIRONMENT`, `RUNNER_OS`, `GITHUB_REPOSITORY`,
+`GITHUB_RUN_ID`, or `GITHUB_RUN_ATTEMPT`; a local run with copied markers is not
+evidence and must not be recorded as a result.
+
+Generate synthetic bytes into a private file and feed the same file to both
+processes on standard input. The bytes never appear in the probe's argv and the
+probe never prints them.
+
+```sh
+/usr/bin/openssl rand -base64 24 >"$work/synthetic-bytes"
+
+"$work/keychain-probe-old" --scratch-keychain "$scratch" \
+  <"$work/synthetic-bytes"
+
+"$work/keychain-probe-new" --scratch-keychain "$scratch" \
+  <"$work/synthetic-bytes"
+```
+
+Each process prints one redacted JSON line and nothing else on stdout:
+
+```text
+{"probe":"old","result":"written","dir_dev":16777232,"dir_ino":1234,"file_dev":16777232,"file_ino":1235}
+{"probe":"new","result":"consumed","dir_dev":16777232,"dir_ino":1234,"file_dev":16777232,"file_ino":1235}
+```
+
+Compare `dir_dev`, `dir_ino`, `file_dev`, and `file_ino` from `written` (after
+both adds) to `consumed` (before deletion). A mismatch is non-qualifying; do not
+compare the inode from before a mutation to the inode installed by that
+mutation. `dev`/`ino` are filesystem identity, not secret material.
+
+If the new build is denied, the line is
+`{"probe":"new","result":"denied","status":<osstatus>,...}`. Record that result
+and stop; do not preauthorize the new binary or relax the ACL. The old item must
+remain for evidence until the scratch keychain is removed.
+
+Exit codes: `0` ok, `2` guard refusal, `3` invalid stdin, `4` keychain error,
+`10` missing, `11` mismatch, `12` denied, `13` delete/verify cleanup failure,
+`14` inconclusive cleanup/verification.
+
+After a successful delete, the reader revalidates and re-opens the scratch DB.
+`consumed` requires both `errSecItemNotFound` for the tested item and a positive
+read of the matching sentinel bytes from the same explicit keychain, with
+stable filesystem identity across those reads. A found tested item is a cleanup
+failure (`13`); another verification error, an unreadable or mismatched sentinel,
+or an unverified DB is `inconclusive` (`14`). Before delete, a negative tested
+item lookup requires a matching sentinel read and a second negative lookup to
+report `missing`.
+
+## Clean up only the owned scratch
+
+The exit trap above is armed only after exclusive `mkdir` succeeds and the
+owned directory's identity is verified. It runs on success or failure, compares
+that identity before removal, and checks that the path is gone. Never clean a
+pre-existing or replaced directory, and do not arm a separate cleanup step from
+the path alone. No other keychain is a cleanup target.
+
+## Requirements for the signer and acceptance worker
+
+**Acquisition.** The signer must receive the two probe binaries from the trusted
+build of the exact source commit, together with the build manifest and their
+SHA-256 digests. Through the dormant build helper these are handed off as
+`bin/probe-old` and `bin/probe-new`; sign and run those exact files. Never
+accept a probe binary from a caller, chat, download, or path outside the build
+output. Re-hash both binaries before signing and refuse on any mismatch.
+
+**Signing.** Sign both probes with the single approved Developer ID Application
+identity and `--identifier ai.alloto.desktop.keychain-test`. Do not use
+`--deep`, `--prefix`, entitlements, a different identifier, or an ACL or
+`kSecAttrAccess` change. After signing, require
+`codesign -d --verbose=4` to show the test identifier and the exact approved
+team, and require `codesign --verify --strict` to pass for both binaries.
+
+**Markers.** The acceptance worker must run only inside the verified
+GitHub-hosted macOS workflow. The hosted runner sets `GITHUB_ACTIONS`,
+`RUNNER_ENVIRONMENT`, `RUNNER_OS`, `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, and
+`GITHUB_RUN_ATTEMPT`. Never set these manually and never run the fixture on a
+self-hosted, Tart, or local machine. The probe also requires its own Developer
+ID team, so copied environment markers alone are not enough.
+
+**Per-run binding.** Bind both binaries to the exact hosted run id and
+attempt: create exactly
+`"$RUNNER_TEMP/alloto-keychain-probe-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"` with
+mode `0700`; refuse if it already exists. Both binaries must be given the same
+`--scratch-keychain "$work/probe.keychain-db"` and the same synthetic stdin
+file. Match the directory device/inode to the mkdir-owned directory, and all
+four writer-final and reader-pre-delete identity fields to each other. Refuse
+the run on any mismatch.
+
+**Checks before accepting the result.** Require exit `0` and result `written`
+from old, then exit `0` and result `consumed` from new. A `denied`, `missing`,
+`mismatch`, `cleanup`, or `inconclusive` line is recorded and stops the run;
+never edit the ACL, preauthorize the reader, or set the scratch keychain as the
+default to force a pass.
+
+**Teardown and evidence.** After recording both outputs, require the armed
+teardown above to succeed and the owned run directory to be gone. The
+probe's own output is non-qualifying: mark the Keychain behavior as observed
+only after the verified workflow has recorded both lines, matched the four
+identity values, and completed teardown. Do not retain the scratch password,
+the synthetic bytes, or the keychain file.
+
+## What local validation proves
+
+Local checks are inert: they inspect the guards, exercise teardown with ordinary
+temporary directories, and typecheck both variants. They do not create a
+keychain, sign a binary, use a certificate, or run the probe. They never qualify
+the behavior.
+
+```sh
+python3 -B -m unittest scripts.release.tests.test_macos_signing_probe -v
+xcrun swiftc -typecheck -suppress-warnings -D PROBE_OLD \
+  scripts/release/macos-signing/keychain-probe.swift
+xcrun swiftc -typecheck -suppress-warnings -D PROBE_NEW \
+  scripts/release/macos-signing/keychain-probe.swift
+```
+
+Real Developer ID Keychain behavior remains unvalidated until the signed
+fixture runs on a verified hosted runner with an approved signing identity and
+the acceptance worker has recorded the matched outputs and teardown.
+
+## Apple references
+
+- TN3137, On Mac keychain APIs and implementations:
+  https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains
+- `SecKeychainAddGenericPassword`, including its default-keychain fallback:
+  https://developer.apple.com/documentation/security/seckeychainaddgenericpassword(_:_:_:_:_:_:_:_:)
+  https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecKeychain.cpp
+- `SecKeychainItemCreateFromContent` and `SecKeychainItemAddNoUI`:
+  https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/SecKeychainItem.cpp
+- `StorageManager::defaultKeychainUI`:
+  https://github.com/apple-oss-distributions/Security/blob/main/OSX/libsecurity_keychain/lib/StorageManager.cpp
+- `SecKeychainSetUserInteractionAllowed`, which makes UI-dependent calls return
+  an error instead of prompting:
+  https://developer.apple.com/documentation/security/seckeychainsetuserinteractionallowed(_:)
+- `SecAccessCreate`, describing the default restricted ACL entry:
+  https://developer.apple.com/documentation/security/secaccesscreate(_:_:_:)
