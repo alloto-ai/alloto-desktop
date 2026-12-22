@@ -1869,7 +1869,7 @@ async fn ordinary_startup_uses_the_noninteractive_read_and_explicit_retry_uses_t
 }
 
 #[gpui::test]
-async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestAppContext) {
+async fn ordinary_key_synthetic_session_only_says_it_is_not_saved(cx: &mut TestAppContext) {
     let api = Arc::new(SyntheticCredentials::session_only());
     let session = ordinary_key_session(api.clone());
     let window = cx.add_window(|_, _| AllotoApp::new(session));
@@ -1910,7 +1910,7 @@ async fn ordinary_key_windows_session_only_says_it_is_not_saved(cx: &mut TestApp
 
 #[cfg(all(target_os = "macos", debug_assertions))]
 #[gpui::test]
-async fn ordinary_key_windows_session_only_renders_neutral_test_failure(cx: &mut TestAppContext) {
+async fn ordinary_key_synthetic_session_only_renders_neutral_test_failure(cx: &mut TestAppContext) {
     let (port, _, server) = harness_loopback(vec![harness_response("401 Unauthorized", "")]);
     let api = Arc::new(SyntheticCredentials::session_only());
     let mut session = loopback_key_session(port, api.clone());
