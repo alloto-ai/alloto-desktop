@@ -96,7 +96,7 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("This job performs no GUI action", invalid)
         self.assertIn("no GUI action, no Test click, and no Save/reopen step", invalid)
         self.assertIn("--test-endpoint-port 0", invalid)
-        self.assertNotIn("macos-hosted-input", invalid)
+        self.assertNotIn("macos-input", invalid)
         self.assertNotIn("--mode window-setup", invalid)
 
     def test_window_setup_job_is_bounded_manual_and_read_only(self) -> None:
@@ -163,7 +163,11 @@ class InstalledTestEndpointContractTests(unittest.TestCase):
         self.assertIn("prove_sandbox_allows_only_fixture_loopback", text)
         self.assertIn("prove_real_root_confinement", text)
         self.assertIn("write_loopback_sandbox", text)
-        self.assertIn("macos-hosted-input.swift", text)
+        self.assertIn("macos-input.swift", text)
+        self.assertIn('"swift", input_helper, "click"', text)
+        self.assertIn("assert_frontmost_bounds", text)
+        self.assertIn("is not the proven PID/window", text)
+        self.assertIn("after the", text)
         self.assertIn("macos-ocr-text.swift", text)
         self.assertIn("macos-window-bounds.swift", text)
         for label in ("Paste", "Test key", "Clients", "Select all", "Configure selected", "Undo"):

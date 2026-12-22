@@ -35,12 +35,12 @@
 #     --test-endpoint-port 0 --screenshot PATH
 #   bash scripts/release/smoke-installed-macos.sh --mode window-setup --screenshot PATH
 #
-# The `window-setup` mode additionally reuses the reviewed hosted OCR and
-# PID-bound input helpers, starts the private #74 loopback fixture, and proves
-# the ordinary window's Test key / Configure selected / Undo flow from the
-# synthetic settings bytes, the private backups, and the fixture's request
-# record. Screenshots and OCR only locate controls there; they never carry the
-# result.
+# The `window-setup` mode additionally reuses the reviewed hosted OCR helper and
+# the Tart-proven `macos-input.swift` click helper, starts the private #74
+# loopback fixture, and proves the ordinary window's Test key / Configure
+# selected / Undo flow from the synthetic settings bytes, the private backups,
+# and the fixture's request record. Screenshots and OCR only locate controls
+# there; they never carry the result.
 #
 # The run root stays under RUNNER_TEMP for inspection; it contains the installed
 # app, the isolated HOME/XDG/TMPDIR roots, and the probe logs. The screenshot is
@@ -64,8 +64,11 @@ MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
 FIXTURE_PID=""
-# The reviewed hosted input and OCR helpers reused from the Settings lane.
-HOSTED_INPUT_HELPER=scripts/upgrade-tests/macos-overlay/macos-hosted-input.swift
+# The reviewed hosted input and OCR helpers reused from the Settings lane. The
+# click helper is the Tart-proven `macos-input.swift` (`click <x> <y>`); it posts
+# at a global point and has no occlusion guard. Ownership, frontmost state, and
+# bounds are re-proven around every click instead.
+HOSTED_INPUT_HELPER=scripts/upgrade-tests/macos-overlay/macos-input.swift
 OCR_HELPER=scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift
 WINDOW_BOUNDS_HELPER=scripts/upgrade-tests/macos-overlay/macos-window-bounds.swift
 
@@ -101,9 +104,11 @@ Modes:
   window-setup
             Launch an installed alloto-desktop/test-endpoint build with a
             private #74 loopback fixture as the only reachable endpoint, then
-            drive the ordinary window with the approved PID-bound input helper:
-            Paste -> Test key -> Clients -> Select all -> Configure selected ->
-            Undo. It proves the fixture received the Models request for the
+            drive the ordinary window with the Tart-proven `macos-input.swift`
+            click helper: Paste -> Test key -> Clients -> Select all ->
+            Configure selected -> Undo. Window ownership, frontmost state, and
+            bounds are re-proven around every click; there is no occlusion
+            guard. It proves the fixture received the Models request for the
             synthetic key, that Claude Code was configured under a synthetic
             HOME with a private file and private backups, and that Undo restored
             the original bytes and mode. Screenshots and OCR only locate
@@ -818,8 +823,9 @@ lookup_window_bounds() {
 }
 
 # Prove the captured window's global bounds belong to the tracked PID/window.
-# The PID-bound input helper re-checks the same values at post time; this check
-# only rejects an already wrong or ambiguous record before any capture.
+# The click helper posts at a bare global point, so this check and the
+# per-click foreground proof are what reject an already wrong or ambiguous
+# record before any capture.
 prove_window_bounds() {
   local repo_root=$1 pid=$2 window_id=$3 line
   line=$(lookup_window_bounds "$repo_root" "$pid") || return 1
@@ -958,18 +964,20 @@ seed_claude_fixture() {
   chmod 755 "$stub_bin/claude" || return 1
 }
 
-# Drive the installed ordinary window through the approved PID-bound input
-# helper. Screenshots and Vision OCR only locate a control's centre; a click is
-# posted only for that exact PID/window/bounds, and the pass evidence is the
+# Drive the installed ordinary window through the Tart-proven `macos-input.swift`
+# click helper. Screenshots and Vision OCR only locate a control's centre; the
+# exact PID/window/bounds are re-proven as frontmost immediately before and
+# after each posted click (no occlusion guard), and the pass evidence is the
 # fixture's request record (which gates Test key) plus the settings-file bytes
 # and modes. The tool paths are explicit arguments, never inherited env.
 window_actions() {
   local stage=$1 repo_root=$2 pid=$3 window_id=$4 bx=$5 by=$6 bw=$7 bh=$8
   local settings=$9 originals=${10} root=${11} model=${12} origin=${13}
-  local evidence=${14} screencapture=${15} xcrun=${16}
+  local evidence=${14} screencapture=${15} xcrun=${16} foreground=${17}
   "$PYTHON" -I -B - "$stage" "$repo_root" "$pid" "$window_id" "$bx" "$by" "$bw" "$bh" \
     "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
-    "$screencapture" "$xcrun" \
+    "$screencapture" "$xcrun" "$foreground" \
+    "$repo_root/scripts/release/macos-window-foreground.swift" \
     "$repo_root/$HOSTED_INPUT_HELPER" "$repo_root/$OCR_HELPER" <<'PY'
 import hashlib
 import json
@@ -981,7 +989,8 @@ import time
 
 (stage, repo, pid, window_id, bx, by, bw, bh, settings_path, originals_path,
  root, model, origin, evidence_path, SCREENCAPTURE, XCRUN,
- hosted_input, ocr_helper) = sys.argv[1:19]
+ FOREGROUND_LOOKUP, foreground_helper,
+ input_helper, ocr_helper) = sys.argv[1:21]
 WAIT_SECONDS = 90
 PASTE = ["Paste", "粘贴"]
 TEST_KEY = ["Test key", "测试 Key"]
@@ -1068,14 +1077,36 @@ def fixture_recorded_models():
     )
 
 
+def assert_frontmost_bounds(where):
+    command = [FOREGROUND_LOOKUP] if FOREGROUND_LOOKUP else [
+        XCRUN, "swift", foreground_helper]
+    fields = run(command + [pid]).decode("utf-8", "replace").split()
+    if len(fields) != 5 or fields[4] != "foreground=true":
+        raise SystemExit(f"the proven window is not frontmost {where}: {fields}")
+    try:
+        number, owner, width, height = (int(field) for field in fields[:4])
+    except ValueError:
+        raise SystemExit(f"the foreground lookup {where} is not numeric: {fields}")
+    if number != int(window_id) or owner != int(pid):
+        raise SystemExit(
+            f"the foreground window {where} is not the proven PID/window: {fields}")
+    if abs(width - float(bw)) > 0.5 or abs(height - float(bh)) > 0.5:
+        raise SystemExit(
+            f"the foreground window bounds changed {where}: {fields}")
+
+
 def click(page, entry, label):
     scale_x = float(bw) / page["width"]
     scale_y = float(bh) / page["height"]
     point_x = float(bx) + (float(entry["x"]) + float(entry["width"]) / 2.0) * scale_x
     point_y = float(by) + (float(entry["y"]) + float(entry["height"]) / 2.0) * scale_y
-    run([XCRUN, "swift", hosted_input, "click", pid, window_id,
-         f"{float(bx):.3f}", f"{float(by):.3f}", f"{float(bw):.3f}", f"{float(bh):.3f}",
+    if not (float(bx) <= point_x <= float(bx) + float(bw)
+            and float(by) <= point_y <= float(by) + float(bh)):
+        raise SystemExit(f"the {label} point is outside the proven window bounds")
+    assert_frontmost_bounds(f"before the {label} click")
+    run([XCRUN, "swift", input_helper, "click",
          f"{point_x:.3f}", f"{point_y:.3f}"])
+    assert_frontmost_bounds(f"after the {label} click")
     clicks.append({"label": label, "point": [round(point_x, 1), round(point_y, 1)]})
     return {"label": label, "point": [round(point_x, 1), round(point_y, 1)]}
 
@@ -1169,7 +1200,7 @@ if stage == "configure":
         raise SystemExit("the configured settings do not contain the loopback origin")
     page = capture("configured")
     write_evidence(True)
-    print(f"ok    posted {len(clicks)} PID-bound clicks; the synthetic Claude Code settings changed")
+    print(f"ok    posted {len(clicks)} frontmost-proven clicks; the synthetic Claude Code settings changed")
 else:
     page = capture("start")
     undo = find(page, UNDO)
@@ -1186,7 +1217,7 @@ else:
         raise SystemExit("Undo did not restore the original Claude Code settings bytes")
     page = capture("restored")
     write_evidence(True)
-    print(f"ok    posted {len(clicks)} PID-bound click(s); Undo restored the original settings bytes")
+    print(f"ok    posted {len(clicks)} frontmost-proven click(s); Undo restored the original settings bytes")
 PY
 }
 
@@ -1381,7 +1412,7 @@ run_window_setup() {
   local out_log="$root/app.out.log" err_log="$root/app.err.log"
   local profile="$root/loopback-only.sb"
   local port key model origin network_observed confinement_observed
-  local fg_before bounds orig_mode real_home
+  local fg_before fg_after bounds orig_mode real_home
   local -a launch_env
 
   [ "${RUNNER_ARCH:-}" = "ARM64" ] ||
@@ -1456,16 +1487,22 @@ run_window_setup() {
 
   window_actions configure "$repo_root" "$APP_PID" "${fg_before%% *}" $bounds \
     "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
-    "$SCREENCAPTURE" "$XCRUN" ||
+    "$SCREENCAPTURE" "$XCRUN" "$FOREGROUND_LOOKUP" ||
     fail "the ordinary window Configure sequence did not complete; no configuration is claimed"
   assert_configured_settings "$settings" "$key" "$origin" "$home_root" "$originals" ||
     fail "the configured Claude Code settings did not meet the private/backup requirements"
   window_actions undo "$repo_root" "$APP_PID" "${fg_before%% *}" $bounds \
     "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
-    "$SCREENCAPTURE" "$XCRUN" ||
+    "$SCREENCAPTURE" "$XCRUN" "$FOREGROUND_LOOKUP" ||
     fail "the ordinary window Undo sequence did not complete; no restoration is claimed"
   assert_restored_settings "$settings" "$originals" "$orig_mode" ||
     fail "Undo did not restore the original Claude Code settings bytes and mode"
+  fg_after=$(prove_foreground_window "$repo_root" "$APP_PID") ||
+    fail "could not re-prove the installed window after the window actions"
+  [ "$fg_after" = "$fg_before" ] ||
+    fail "the proven PID/window/frontmost record changed during the window actions"
+  [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
+    fail "the installed executable digest changed during the window actions"
 
   kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the lane completed"
   "$SCREENCAPTURE" -x -o "-l${fg_before%% *}" "$screenshot_path" ||
@@ -1519,7 +1556,7 @@ with open(sys.argv[1], encoding="utf-8") as stream:
       echo "- installed app executable: \`$installed_path\`"
       echo "- installed executable sha256: \`$installed_digest\`; matched before launch"
       echo "- synthetic layout: one owned private direct child of \`RUNNER_TEMP\` with \`HOME=CFFIXED_USER_HOME=<R>/home\`, \`TMPDIR=<R>/tmp/\`, and \`XDG_{CONFIG,CACHE,DATA,STATE}_HOME=<R>/app-state/*\`; no inherited environment, \`CLAUDE_CONFIG_DIR\`/\`CODEX_HOME\` override, symlinked boundary, or ACL; the controlled \`claude\` discovery shim is the only \`PATH\` entry"
-      echo "- foreground main window: \`$fg_before\`; bounds \`$bounds\`; every click was posted through the approved PID-bound helper for this exact PID/window/bounds, and every capture used \`-o\` (no shadow) with the image scale checked against those bounds"
+      echo "- foreground main window: \`$fg_before\`; bounds \`$bounds\`; every click was posted through the Tart-proven \`macos-input.swift\` at the global OCR centre, and this exact PID/window/bounds was re-proven frontmost immediately before and after each click (no occlusion guard; a covered window simply fails the file or fixture evidence); every capture used \`-o\` (no shadow) with the image scale checked against those bounds; the same window and executable digest were re-proven after the sequence"
       echo "- interactions: Paste -> Test key -> Clients -> Select all -> Configure selected -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Test key was accepted"
       echo "- loopback fixture: $fixture_line authenticated \`GET /v1/models\` request(s) with the fixed synthetic key and model \`$model\`; the key value was not recorded or printed"
       echo "- Claude Code configuration (synthetic HOME): file mode 600; \`env.ANTHROPIC_BASE_URL\` exactly the loopback origin, \`env.ANTHROPIC_AUTH_TOKEN\` exactly the synthetic key (not printed), \`env.ALLOTO_MANAGED=1\`, and unrelated env/permission entries preserved"

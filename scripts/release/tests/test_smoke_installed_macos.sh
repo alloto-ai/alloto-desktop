@@ -733,7 +733,14 @@ if script.endswith("macos-ocr-text.swift"):
     ]
     print(json.dumps(entries))
     sys.exit(0)
-if not script.endswith("macos-hosted-input.swift") or args[2] != "click":
+if not script.endswith("macos-input.swift"):
+    sys.exit(64)
+if len(args) != 5 or args[2] != "click":
+    sys.exit(64)
+try:
+    float(args[3])
+    float(args[4])
+except ValueError:
     sys.exit(64)
 
 
