@@ -10,15 +10,15 @@
 mod platform_path;
 
 use std::fs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use platform_path::{
-    PREFERENCES_FILE_NAME, PathResolveError, current_account_home,
-    current_account_preferences_path, preferences_path_in_home,
+    PREFERENCES_FILE_NAME, PathResolveError, current_account_home, current_account_local_app_data,
+    current_account_preferences_path, preferences_path_in_home, preferences_path_in_local_app_data,
 };
 
 const FIXTURE_HOME: &str = "/Users/alloto-fixture";
@@ -69,15 +69,15 @@ fn every_error_has_a_fixed_secret_free_message() {
     let cases = [
         (
             PathResolveError::UnsupportedPlatform,
-            "the native current-account preferences path is only available on macOS",
+            "the native current-account preferences path is not available on this platform",
         ),
         (
             PathResolveError::AccountUnavailable,
-            "the effective account's home directory could not be resolved",
+            "the effective account's preferences location could not be resolved",
         ),
         (
             PathResolveError::InvalidHome,
-            "the account home directory is not an absolute path without '..'",
+            "the account home or local app data directory is not an absolute path without '..'",
         ),
     ];
     for (error, expected) in cases {
@@ -219,9 +219,26 @@ fn native_current_account_path_uses_the_exact_shared_root() {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(windows))]
 #[test]
-fn non_macos_has_no_native_current_account_path() {
+fn local_app_data_lookup_is_windows_only() {
+    assert_eq!(
+        current_account_local_app_data(),
+        Err(PathResolveError::UnsupportedPlatform)
+    );
+    assert_eq!(
+        preferences_path_in_local_app_data(Path::new("/tmp/fixture-local-app-data"))
+            .expect("absolute fixture local app data"),
+        Path::new("/tmp/fixture-local-app-data")
+            .join("AllotoData")
+            .join("desktop")
+            .join(PREFERENCES_FILE_NAME)
+    );
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[test]
+fn unsupported_target_has_no_native_current_account_path() {
     assert_eq!(
         current_account_home(),
         Err(PathResolveError::UnsupportedPlatform)
@@ -230,4 +247,66 @@ fn non_macos_has_no_native_current_account_path() {
         current_account_preferences_path(),
         Err(PathResolveError::UnsupportedPlatform)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn exact_path_for_a_fixture_local_app_data() {
+    let local_app_data = PathBuf::from(r"C:\Users\fixture\AppData\Local");
+    assert_eq!(
+        preferences_path_in_local_app_data(&local_app_data)
+            .expect("absolute fixture local app data"),
+        local_app_data
+            .join("AllotoData")
+            .join("desktop")
+            .join(PREFERENCES_FILE_NAME)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn relative_and_parent_local_app_data_is_refused() {
+    for local_app_data in [
+        Path::new(r"AppData\Local"),
+        Path::new(r""),
+        Path::new(r"C:\"),
+        Path::new(r"C:\Users\fixture\..\elsewhere"),
+    ] {
+        assert_eq!(
+            preferences_path_in_local_app_data(local_app_data),
+            Err(PathResolveError::InvalidHome),
+            "local app data must be refused: {local_app_data:?}"
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn native_current_account_path_uses_local_app_data_outside_the_install_root() {
+    let local_app_data = current_account_local_app_data().expect("Windows resolves LocalAppData");
+    assert!(local_app_data.is_absolute());
+
+    let path = current_account_preferences_path().expect("native path resolves");
+    assert_eq!(
+        path,
+        preferences_path_in_local_app_data(&local_app_data)
+            .expect("native local app data is absolute without '..'")
+    );
+    assert_eq!(
+        path.file_name(),
+        Some(std::ffi::OsStr::new(PREFERENCES_FILE_NAME))
+    );
+    assert_eq!(
+        path.parent(),
+        Some(local_app_data.join("AllotoData").join("desktop").as_path())
+    );
+    assert!(path.starts_with(local_app_data.join("AllotoData")));
+    assert!(
+        !path.starts_with(local_app_data.join("Alloto")),
+        "the record must stay outside the default %LOCALAPPDATA%\\Alloto NSIS install root"
+    );
+
+    let home = current_account_home().expect("Windows resolves the profile");
+    assert!(home.is_absolute());
+    assert!(path.starts_with(&local_app_data));
 }

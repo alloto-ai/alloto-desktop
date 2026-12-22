@@ -35,8 +35,10 @@
 //! current-user Credential Manager generic target from `alloto-credentials`.
 //! Neither substitutes a file or another store. Windows persistence is scoped
 //! to the Windows account, not to the app, so it is not an isolation guarantee.
-//! A reopened window still reads the saved key only after explicit Load, because
-//! this build has no Windows preference store to remember an automatic choice.
+//! Deleting the saved key is an explicit Settings action on both platforms; it
+//! calls only the same fixed item remove operation and never logs or prints the
+//! secret. When the loaded remember-key preference is on, a reopened window may
+//! perform the one non-interactive startup read described above.
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use std::sync::OnceLock;
@@ -47,7 +49,7 @@ use zeroize::Zeroize;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use alloto_credentials::CredentialStore;
-use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES};
+use alloto_credentials::{ApiKey, CredentialError, KeyIssue, MAX_SECRET_BYTES, RemoveOutcome};
 
 use super::contract::{ApiKey as UiApiKey, Issue as UiIssue, KeyValidation, KeyValidator};
 use super::credential_recovery::{
@@ -84,6 +86,8 @@ pub enum KeyEntryStatus {
     /// A startup or explicit read is in flight.
     Loading,
     Saving,
+    /// An explicit removal of the saved fixed item is in flight.
+    Removing,
     /// The stored key was read and is available for this run.
     Loaded,
     /// The explicit save finished, the stored value is active, and the draft was
@@ -145,6 +149,9 @@ pub trait CredentialApi: Send + Sync {
     fn read_noninteractive(&self) -> Result<Option<ApiKey>, CredentialError>;
 
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError>;
+
+    /// Delete only the fixed Alloto item. Missing is an outcome, not an error.
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError>;
 }
 
 /// Production credentials. Construction is cheap and does not touch the native
@@ -211,6 +218,10 @@ impl CredentialApi for NativeCredentials {
     fn store(&self, key: &ApiKey) -> Result<(), CredentialError> {
         self.store()?.store(key)
     }
+
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+        self.store()?.remove()
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -243,6 +254,10 @@ impl CredentialApi for SessionOnlyCredentials {
     fn store(&self, _key: &ApiKey) -> Result<(), CredentialError> {
         Err(CredentialError::Unavailable)
     }
+
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -263,6 +278,10 @@ impl CredentialApi for UnavailableCredentials {
     }
 
     fn store(&self, _key: &ApiKey) -> Result<(), CredentialError> {
+        Err(CredentialError::Unavailable)
+    }
+
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
         Err(CredentialError::Unavailable)
     }
 }
@@ -318,6 +337,7 @@ enum InFlight {
         operation: RecoveryOperation,
     },
     Save(u64),
+    Remove(u64),
 }
 
 /// The private draft and active secret held by [`super::model::UiSession`].
@@ -390,14 +410,46 @@ impl KeyEntry {
     }
 
     /// Editing is allowed during a read so the read can be made stale, but not
-    /// during a write: a started store call must finish before the draft can
-    /// change or another write can overlap it.
+    /// during a write: a started store call (save or remove) must finish before
+    /// the draft can change or another write can overlap it.
     pub fn accepts_edits(&self) -> bool {
-        self.can_accept_input() && !self.is_saving()
+        self.can_accept_input() && !self.is_writing()
     }
 
     pub fn is_saving(&self) -> bool {
         matches!(self.in_flight, Some(InFlight::Save(_)))
+    }
+
+    pub fn is_removing(&self) -> bool {
+        matches!(self.in_flight, Some(InFlight::Remove(_)))
+    }
+
+    /// True while either credential write (save or remove) is in flight.
+    pub fn is_writing(&self) -> bool {
+        self.is_saving() || self.is_removing()
+    }
+
+    /// Whether the explicit Change Key action may start.
+    ///
+    /// A save or remove already writing the fixed item must finish first, so a
+    /// navigation away cannot invalidate its result mid-flight or discard the
+    /// key state it is about to establish.
+    pub fn can_change_key(&self) -> bool {
+        !self.is_writing()
+    }
+
+    /// Whether the explicit Settings action may delete the saved fixed item.
+    ///
+    /// Only a persistent platform with an active key can remove. A draft or
+    /// any credential/validation/sync operation in flight keeps this false, so
+    /// a removal can never overlap another store call or discard unsaved input.
+    pub fn can_remove(&self) -> bool {
+        self.availability == CredentialAvailability::Persistent
+            && self.has_active()
+            && !self.has_draft()
+            && self.in_flight.is_none()
+            && !self.validation_in_flight
+            && !self.sync_in_flight
     }
 
     pub fn has_draft(&self) -> bool {
@@ -550,7 +602,7 @@ impl KeyEntry {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
         }
-        if self.is_saving() {
+        if self.is_writing() {
             return self.busy();
         }
         if text.chars().any(char::is_control) {
@@ -601,7 +653,7 @@ impl KeyEntry {
         if !self.can_accept_input() {
             return self.reject(KeyIssue::Empty);
         }
-        if self.is_saving() {
+        if self.is_writing() {
             return self.busy();
         }
         #[cfg(feature = "test-endpoint")]
@@ -711,6 +763,25 @@ impl KeyEntry {
         })
     }
 
+    /// Start one explicit removal of the saved fixed item.
+    ///
+    /// A removal is a write, so it serializes with reads and saves. It
+    /// withdraws any pending Test or Settings sync first, because a late
+    /// result must not describe a deleted key.
+    pub fn begin_remove(&mut self) -> Option<CredentialJob> {
+        if !self.can_remove() {
+            return None;
+        }
+        self.invalidate_validation();
+        let generation = self.generation;
+        self.in_flight = Some(InFlight::Remove(generation));
+        self.status = KeyEntryStatus::Removing;
+        Some(CredentialJob::Remove {
+            generation,
+            api: Arc::clone(&self.api),
+        })
+    }
+
     pub fn apply(&mut self, outcome: CredentialOutcome) -> bool {
         match outcome {
             CredentialOutcome::Load { generation, result } => {
@@ -780,6 +851,27 @@ impl KeyEntry {
                         // The previous active and stored key stay untouched;
                         // the masked draft stays for an explicit retry.
                         self.status = KeyEntryStatus::Unsaved(error);
+                    }
+                }
+                true
+            }
+            CredentialOutcome::Remove { generation, result } => {
+                if self.in_flight != Some(InFlight::Remove(generation)) {
+                    return false;
+                }
+                self.in_flight = None;
+                match result {
+                    Ok(RemoveOutcome::Removed | RemoveOutcome::Missing) => {
+                        // Removing the stored item also drops this run's active
+                        // copy, so Settings cannot keep implying that a key is
+                        // available after the user deleted it.
+                        self.active = None;
+                        self.status = KeyEntryStatus::Missing;
+                    }
+                    Err(error) => {
+                        // The stored item may still exist; keep the active copy
+                        // and report the secret-free failure.
+                        self.status = KeyEntryStatus::Failed(error);
                     }
                 }
                 true
@@ -937,6 +1029,10 @@ pub enum CredentialJob {
         api: Arc<dyn CredentialApi>,
         key: ApiKey,
     },
+    Remove {
+        generation: u64,
+        api: Arc<dyn CredentialApi>,
+    },
 }
 
 impl CredentialJob {
@@ -961,6 +1057,10 @@ impl CredentialJob {
                 generation,
                 result: api.store(&key),
             },
+            Self::Remove { generation, api } => CredentialOutcome::Remove {
+                generation,
+                result: api.remove(),
+            },
         }
     }
 }
@@ -974,6 +1074,10 @@ pub enum CredentialOutcome {
     Save {
         generation: u64,
         result: Result<(), CredentialError>,
+    },
+    Remove {
+        generation: u64,
+        result: Result<RemoveOutcome, CredentialError>,
     },
 }
 
@@ -1122,6 +1226,21 @@ impl CredentialApi for SyntheticCredentials {
         }
         state.value = Some(key.expose().to_owned());
         Ok(())
+    }
+
+    fn remove(&self) -> Result<RemoveOutcome, CredentialError> {
+        self.log("remove");
+        if let Some(error) = self.take_failure() {
+            return Err(error);
+        }
+        let removed = self.state.lock().expect("synthetic state").value.take();
+        match removed {
+            Some(mut value) => {
+                value.zeroize();
+                Ok(RemoveOutcome::Removed)
+            }
+            None => Ok(RemoveOutcome::Missing),
+        }
     }
 }
 
@@ -1449,6 +1568,91 @@ mod tests {
     }
 
     #[test]
+    fn explicit_remove_deletes_only_the_active_fixed_item() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+        assert!(entry.can_remove(), "a loaded persistent key can be removed");
+
+        let job = entry.begin_remove().expect("remove starts");
+        assert!(entry.is_removing());
+        let CredentialJob::Remove { generation, .. } = job else {
+            panic!("expected a remove job");
+        };
+        assert!(entry.apply(CredentialOutcome::Remove {
+            generation,
+            result: api.remove(),
+        }));
+
+        assert_eq!(entry.status(), &KeyEntryStatus::Missing);
+        assert!(!entry.has_active(), "the run's active copy is cleared too");
+        assert!(!api.stored_is_some(), "the fixed item was deleted");
+        assert_eq!(api.calls(), ["read", "remove"]);
+    }
+
+    #[test]
+    fn failed_remove_keeps_the_active_and_stored_key() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+
+        api.fail_next(CredentialError::AccessDenied);
+        let job = entry.begin_remove().expect("remove starts");
+        let CredentialJob::Remove { generation, .. } = job else {
+            panic!("expected a remove job");
+        };
+        assert!(entry.apply(CredentialOutcome::Remove {
+            generation,
+            result: api.remove(),
+        }));
+
+        assert_eq!(
+            entry.status(),
+            &KeyEntryStatus::Failed(CredentialError::AccessDenied)
+        );
+        assert!(entry.has_active(), "the previous active key stays in use");
+        assert!(api.stored_is_some(), "the stored item was not deleted");
+    }
+
+    #[test]
+    fn remove_needs_an_active_persistent_key_and_no_draft() {
+        let session_only = Arc::new(SyntheticCredentials::session_only());
+        assert!(!KeyEntry::new(session_only).can_remove());
+
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        assert!(!entry.can_remove(), "nothing active yet");
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+        entry.paste_text("replacement").expect("paste");
+        assert!(
+            !entry.can_remove(),
+            "an unsaved draft must not be discarded by removal"
+        );
+        assert!(entry.begin_remove().is_none());
+    }
+
+    #[test]
     fn synthetic_session_only_never_calls_a_store() {
         let api = Arc::new(SyntheticCredentials::session_only());
         let mut entry = KeyEntry::new(api.clone());
@@ -1515,6 +1719,57 @@ mod tests {
         assert!(!entry.has_draft());
         assert!(entry.has_active());
         assert!(entry.accepts_edits());
+    }
+
+    #[test]
+    fn a_started_remove_blocks_edits_and_change_key_until_the_result_returns() {
+        let api = Arc::new(SyntheticCredentials::persistent(Some("stored-test-key")));
+        let mut entry = KeyEntry::new(api.clone());
+        let job = entry.begin_load().expect("load starts");
+        let CredentialJob::Load { generation, .. } = job else {
+            panic!("expected a load job");
+        };
+        assert!(entry.apply(CredentialOutcome::Load {
+            generation,
+            result: api.read(),
+        }));
+
+        let job = entry.begin_remove().expect("remove starts");
+        let CredentialJob::Remove { generation, .. } = job else {
+            panic!("expected a remove job");
+        };
+        assert!(entry.is_removing());
+        assert!(entry.is_writing());
+        assert!(!entry.accepts_edits());
+        assert!(!entry.can_change_key());
+        assert_eq!(entry.append_text("x"), Err(KeyEditError::Busy));
+        assert_eq!(entry.paste_text("other-key"), Err(KeyEditError::Busy));
+        assert!(
+            entry.begin_save().is_none(),
+            "a save must wait for the remove"
+        );
+        assert!(
+            entry.begin_load().is_none(),
+            "a read must wait for the remove"
+        );
+        assert!(entry.begin_remove().is_none(), "no overlapping remove");
+        assert!(entry.begin_test(Arc::new(AcceptingValidator)).is_none());
+        assert!(entry.has_active());
+        assert!(!entry.has_draft());
+
+        // The failure still releases the write so editing can resume.
+        api.fail_next(CredentialError::AccessDenied);
+        assert!(entry.apply(CredentialOutcome::Remove {
+            generation,
+            result: api.remove(),
+        }));
+        assert_eq!(
+            entry.status(),
+            &KeyEntryStatus::Failed(CredentialError::AccessDenied)
+        );
+        assert!(entry.has_active());
+        assert!(entry.accepts_edits());
+        assert!(entry.can_change_key());
     }
 
     #[test]

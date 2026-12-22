@@ -1037,9 +1037,10 @@ fn a_stale_first_launch_seed_never_overwrites_an_explicit_false() {
 }
 
 #[test]
-fn the_platform_binding_is_present_only_on_macos() {
+fn the_macos_platform_binding_is_present() {
     // Constructing the provider resolves the account path but does not read or
     // create the record; the dedicated platform-path test checks the exact
-    // components without touching this account.
+    // components without touching this account. Windows has its own binding
+    // test in preferences_store_windows.rs.
     assert!(platform_preferences().is_some());
 }
