@@ -157,9 +157,10 @@ def extract(archive: Path, destination: Path) -> None:
                 if parts in seen:
                     fail(f"the archive contains a duplicate member: {member.name!r}")
                 seen.add(parts)
-                if member.isreg():
-                    if member.size > MAX_TOTAL_BYTES:
-                        fail(f"the archive member size is out of bounds: {member.name!r}")
+                regular = member.isreg()
+                if member.size < 0 or (regular and member.size > MAX_TOTAL_BYTES):
+                    fail(f"the archive member size is out of bounds: {member.name!r}")
+                if regular:
                     if member.size == 0:
                         # The packer may write empty bundle resources; keep the
                         # manifest, helpers, and main executable nonempty.

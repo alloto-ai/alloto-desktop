@@ -8,10 +8,12 @@ missing/partial lane into a pass.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -76,27 +78,29 @@ def accept_result(status: str = "passed") -> dict:
 
 
 SEED_SHA = "a" * 64
-ARCHIVE_WINDOWS = (
-    "success_old_bootstrap",
-    "success_new_apply",
-    "failure_old_bootstrap",
-    "failure_restored_old",
-)
-OVERLAY_WINDOWS = (
-    "manual_overlay_old_bootstrap",
-    "manual_overlay_new_apply",
-)
+ARCHIVE_WINDOWS = {
+    "success_old_bootstrap": "old-bootstrap",
+    "success_new_apply": "new-apply",
+    "failure_old_bootstrap": "old-bootstrap",
+    "failure_restored_old": "restored-old",
+}
+OVERLAY_WINDOWS = {
+    "manual_overlay_old_bootstrap": "old-bootstrap",
+    "manual_overlay_new_apply": "new-apply",
+}
 
 
-def retention_window(*, lifecycle: str, version: str, seed: str = SEED_SHA,
-                     file_sha: str = SEED_SHA) -> dict:
-    seeded = lifecycle == "seeded"
+def retention_window(role: str) -> dict:
+    # Summary-relevant fields from macos_hosted_archive_trial._require_retention.
+    seeded = role == "old-bootstrap"
     return {
+        "role": role,
         "status": "proven",
-        "lifecycle": lifecycle,
-        "version": version,
-        "seed_sha256": seed,
-        "file_sha256": file_sha,
+        "lifecycle": "seeded" if seeded else "preserved",
+        "version": "0.1.1" if role == "new-apply" else "0.1.0",
+        "root_absent_before": seeded,
+        "seed_sha256": SEED_SHA,
+        "file_sha256": SEED_SHA,
         "file_unchanged": True,
         "retained_for_next_phase": seeded,
         "cleanup_absent": not seeded,
@@ -108,24 +112,17 @@ def retention_window(*, lifecycle: str, version: str, seed: str = SEED_SHA,
     }
 
 
-def retention_aggregate(names=ARCHIVE_WINDOWS, status: str = "proven") -> dict:
-    windows = {}
-    for name in names:
-        lifecycle = "seeded" if "bootstrap" in name else "preserved"
-        version = "0.1.0" if lifecycle == "seeded" else "0.1.1"
-        if name == "failure_restored_old":
-            version = "0.1.0"
-        windows[name] = retention_window(lifecycle=lifecycle, version=version)
+def retention_aggregate(roles=ARCHIVE_WINDOWS, status: str = "proven") -> dict:
     return {
         "schema": 1,
-        "mode": "seeded-no-click-v1",
+        "mode": "seeded-native-preferences-no-click",
         "status": status,
         "seed_sha256": SEED_SHA,
         "seed_equal_across_phases": True,
         "preserved_across_upgrade": True,
         "lanes_independent": True,
         "file_sha_unchanged": True,
-        "windows": windows,
+        "windows": {name: retention_window(role) for name, role in roles.items()},
     }
 
 
@@ -182,14 +179,18 @@ def outcomes(**overrides) -> dict:
     return values
 
 
+def complete_payloads() -> dict:
+    return {
+        "verify_old": verify_result(),
+        "verify_new": verify_result(),
+        "accept_key": accept_result(),
+        "archive": archive_result(),
+    }
+
+
 class ReportTests(unittest.TestCase):
     def render(self, **payloads):
-        defaults = {
-            "verify_old": verify_result(),
-            "verify_new": verify_result(),
-            "accept_key": accept_result(),
-            "archive": archive_result(),
-        }
+        defaults = complete_payloads()
         defaults.update(payloads)
         return REPORT_MODULE.render(defaults, outcomes())
 
@@ -247,6 +248,76 @@ class ReportTests(unittest.TestCase):
                 text = self.render(archive=document)
                 self.assertIn("Overall: not proven", text)
                 self.assertNotIn("Overall: passed", text)
+
+    def test_retention_requires_the_phase_lifecycle_and_final_scoped_cleanup(self):
+        for aggregate, roles, label, other_label in (
+            ("retention", ARCHIVE_WINDOWS, "retention", "manual overlay retention"),
+            ("manual_overlay_retention", OVERLAY_WINDOWS, "manual overlay retention", "retention"),
+        ):
+            for name, role in roles.items():
+                cases = ("preserved bootstrap",) if role == "old-bootstrap" else (
+                    "seeded final", "missing final cleanup", "false final cleanup",
+                )
+                for case in cases:
+                    with self.subTest(window=name, case=case):
+                        document = archive_result()
+                        window = document[aggregate]["windows"][name]
+                        if case == "preserved bootstrap":
+                            window.update(lifecycle="preserved", retained_for_next_phase=False,
+                                          cleanup_absent=True)
+                        elif case == "seeded final":
+                            window.update(lifecycle="seeded", retained_for_next_phase=True,
+                                          cleanup_absent=False)
+                        elif case == "missing final cleanup":
+                            del window["cleanup_absent"]
+                        else:
+                            window["cleanup_absent"] = False
+                        lines = self.render(archive=document).splitlines()
+                        self.assertIn(f"- {label}: not proven", lines)
+                        self.assertTrue(any(line.startswith(f"- {other_label}: proven")
+                                            for line in lines))
+                        self.assertIn("- Overall: not proven", lines)
+
+    def test_summary_and_verdict_require_every_workflow_proof_outcome(self):
+        # These are the five outcomes forwarded by the workflow and checked by its final gate.
+        proof_rows = {
+            "seal": ("sealing job", "completed", "not completed"),
+            "verify_old": ("old app/DMG verification overall", "passed", "not proven"),
+            "verify_new": ("new app/DMG verification overall", "passed", "not proven"),
+            "accept_key": ("Developer ID Keychain probe acceptance", "passed", "not proven"),
+            "archive": ("sealed archive/manual/external exit-23 trial", "ready", "not proven"),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict = Path(tmp) / "verdict.json"
+            args = ["--verdict", str(verdict)]
+            for key, payload in complete_payloads().items():
+                receipt = Path(tmp) / f"{key}.json"
+                receipt.write_text(json.dumps(payload), encoding="utf-8")
+                args.extend(["--" + key.replace("_", "-"), str(receipt)])
+
+            def check_report(step_outcomes: dict, bad_step: str | None = None):
+                outcome_args = [arg for key, outcome in step_outcomes.items()
+                                if outcome is not None
+                                for arg in ("--" + key.replace("_", "-") + "-outcome", outcome)]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(REPORT_MODULE.main(args + outcome_args), 0)
+                self.assertEqual(json.loads(verdict.read_text(encoding="utf-8"))["status"],
+                                 "not_proven" if bad_step else "passed")
+                self.assertEqual(REPORT_MODULE.main(["--check-verdict", str(verdict)]),
+                                 1 if bad_step else 0)
+                lines = {line.split(" (", 1)[0] for line in output.getvalue().splitlines()}
+                self.assertIn("- Overall: not proven" if bad_step else "- Overall: passed", lines)
+                for key, (label, passing, not_proven) in proof_rows.items():
+                    self.assertIn(f"- {label}: {not_proven if key == bad_step else passing}", lines)
+                    if key == bad_step:
+                        self.assertNotIn(f"- {label}: {passing}", lines)
+
+            check_report(outcomes())
+            for key in proof_rows:
+                for outcome in ("failure", "cancelled", "skipped", None, "", "unknown"):
+                    with self.subTest(step=key, outcome=outcome):
+                        check_report(outcomes(**{key: outcome}), bad_step=key)
 
     def test_the_redacted_verdict_is_exact_and_rejects_an_unproven_report(self):
         with tempfile.TemporaryDirectory() as tmp:

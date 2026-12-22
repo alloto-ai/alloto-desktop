@@ -7,8 +7,8 @@ raw tool output, a certificate subject, a Team ID, a secret, a digest, or an
 absolute path. The two top-level retention aggregates are re-derived from their
 per-phase Chinese-witness and digest records rather than trusted on status
 alone; the summary makes no Settings-UI claim. A disabled/indeterminate
-Gatekeeper, a missing receipt, or a partial lane is reported as not proven and
-never as a pass. `--verdict` writes that redacted verdict and `--check-verdict`
+Gatekeeper, a missing receipt, a partial lane, or a step without an explicit
+success is never a pass. `--verdict` writes that redacted verdict and `--check-verdict`
 fails unless it is exactly `passed`, so the final job cannot rely on a
 zero-exit trial alone.
 """
@@ -26,16 +26,16 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
 CHECK_ORDER = ("handoff", "append_only", "codesign", "keychain", "probes",
                "teardown")
-ARCHIVE_RETENTION_WINDOWS = (
-    "success_old_bootstrap",
-    "success_new_apply",
-    "failure_old_bootstrap",
-    "failure_restored_old",
-)
-OVERLAY_RETENTION_WINDOWS = (
-    "manual_overlay_old_bootstrap",
-    "manual_overlay_new_apply",
-)
+ARCHIVE_RETENTION_WINDOWS = {
+    "success_old_bootstrap": "seeded",
+    "success_new_apply": "preserved",
+    "failure_old_bootstrap": "seeded",
+    "failure_restored_old": "preserved",
+}
+OVERLAY_RETENTION_WINDOWS = {
+    "manual_overlay_old_bootstrap": "seeded",
+    "manual_overlay_new_apply": "preserved",
+}
 VERDICT_KIND = "alloto-macos-signing-acceptance-verdict"
 
 
@@ -73,7 +73,7 @@ def _check_line(label: str, record) -> tuple[str, bool]:
             else f"- {label}: not proven ({status})"), False
 
 
-def _verify_lines(label: str, document: dict | None) -> tuple[list[str], bool]:
+def _verify_lines(label: str, document: dict | None, step_ok: bool) -> tuple[list[str], bool]:
     if not isinstance(document, dict):
         return [f"- {label}: not proven (missing or unreadable receipt)"], False
     lines = [f"- {label}:"]
@@ -87,7 +87,7 @@ def _verify_lines(label: str, document: dict | None) -> tuple[list[str], bool]:
     else:
         lines.append(f"- Gatekeeper: {gate} (not a pass)")
         gate_ok = False
-    all_ok = gate_ok
+    all_ok = step_ok and gate_ok
     for section, title in (("app", "app"), ("dmg", "DMG")):
         block = document.get(section)
         if not isinstance(block, dict):
@@ -101,21 +101,23 @@ def _verify_lines(label: str, document: dict | None) -> tuple[list[str], bool]:
     if document.get("status") != "passed":
         all_ok = False
     if not all_ok:
-        lines.append(f"- {label} overall: not proven")
+        lines.append(f"- {label} overall: not proven"
+                     + ("" if step_ok else " (step did not report success)"))
     else:
         lines.append(f"- {label} overall: passed")
     return lines, all_ok
 
 
-def _accept_lines(document: dict | None) -> tuple[list[str], bool]:
+def _accept_lines(document: dict | None, step_ok: bool) -> tuple[list[str], bool]:
     if not isinstance(document, dict):
         return ["- Developer ID Keychain probe acceptance: not proven (missing)"], False
     status = _text(document, "status")
     checks = document.get("checks")
-    all_ok = status == "passed"
+    all_ok = step_ok and status == "passed"
+    detail = (status or "missing status") if step_ok else "step did not report success"
     lines = [f"- Developer ID Keychain probe acceptance: "
              f"{'passed' if all_ok else 'not proven'}"
-             + ("" if all_ok else f" ({status or 'missing status'})")]
+             + ("" if all_ok else f" ({detail})")]
     if isinstance(checks, dict):
         names = [name for name in CHECK_ORDER if name in checks]
         names.extend(sorted(set(checks) - set(CHECK_ORDER)))
@@ -139,13 +141,14 @@ def _digest(value) -> str | None:
     return value if isinstance(value, str) and SHA256.fullmatch(value) else None
 
 
-def _retention_line(label: str, aggregate, expected: tuple[str, ...]
+def _retention_line(label: str, aggregate, expected: dict[str, str]
                     ) -> tuple[str, bool]:
     """Re-derive one top-level aggregate from its independent phase witnesses.
 
     The aggregate status and booleans are not trusted on their own: every
     expected window must be present, carry a proven pure-Chinese seeded OCR
-    witness, and keep the same seed/file digest.
+    witness, and keep the same seed/file digest. Bootstrap retains the seed;
+    the final window must preserve it and prove scoped cleanup afterward.
     """
     if not isinstance(aggregate, dict):
         return f"- {label}: not proven (missing aggregate)", False
@@ -155,7 +158,7 @@ def _retention_line(label: str, aggregate, expected: tuple[str, ...]
     if (status != "proven" or seed is None or not isinstance(windows, dict)
             or set(windows) != set(expected)):
         return f"- {label}: not proven", False
-    for name in expected:
+    for name, lifecycle in expected.items():
         record = windows.get(name)
         if not isinstance(record, dict):
             return f"- {label}: not proven", False
@@ -173,27 +176,26 @@ def _retention_line(label: str, aggregate, expected: tuple[str, ...]
                 or _digest(record.get("seed_sha256")) is None
                 or record.get("file_unchanged") is not True):
             return f"- {label}: not proven", False
-        lifecycle = _text(record, "lifecycle")
+        if record.get("lifecycle") != lifecycle:
+            return f"- {label}: not proven", False
         if lifecycle == "seeded":
             if (record.get("retained_for_next_phase") is not True
                     or record.get("cleanup_absent") is not False):
                 return f"- {label}: not proven", False
-        elif lifecycle == "preserved":
-            if record.get("cleanup_absent") is not True:
-                return f"- {label}: not proven", False
-        else:
+        elif record.get("cleanup_absent") is not True:
             return f"- {label}: not proven", False
     return f"- {label}: proven (seeded Chinese read-back; digest preserved)", True
 
 
-def _archive_lines(document: dict | None) -> tuple[list[str], bool]:
+def _archive_lines(document: dict | None, step_ok: bool) -> tuple[list[str], bool]:
     if not isinstance(document, dict):
         return ["- sealed archive/manual/external exit-23 trial: not proven (missing)"], False
     ready = _text(document, "status") == "ready"
     sealed = document.get("sealed_artifact_evidence") is True
+    all_ok = step_ok and ready and sealed
     lines = [f"- sealed archive/manual/external exit-23 trial: "
-             f"{'ready' if ready and sealed else 'not proven'}"]
-    all_ok = ready and sealed
+             f"{'ready' if all_ok else 'not proven'}"
+             + ("" if step_ok else " (step did not report success)")]
     lanes = document.get("lanes") if isinstance(document.get("lanes"), dict) else {}
     success = lanes.get("success") if isinstance(lanes.get("success"), dict) else {}
     failure = lanes.get("failure") if isinstance(lanes.get("failure"), dict) else {}
@@ -258,27 +260,23 @@ def evaluate(payloads: dict, outcomes: dict) -> tuple[str, bool]:
         f"- sealing job: {'completed' if seal_ok else 'not completed'}"
         " (signed output is never uploaded or released)",
     ]
-    old_lines, old_ok = _verify_lines("old app/DMG verification",
-                                      payloads.get("verify_old"))
-    new_lines, new_ok = _verify_lines("new app/DMG verification",
-                                      payloads.get("verify_new"))
-    if outcomes.get("verify_old") in (None, "skipped"):
-        old_ok = False
-        old_lines.append("- old app/DMG verification: not attempted")
-    if outcomes.get("verify_new") in (None, "skipped"):
-        new_ok = False
-        new_lines.append("- new app/DMG verification: not attempted")
+    old_lines, old_ok = _verify_lines(
+        "old app/DMG verification", payloads.get("verify_old"),
+        outcomes.get("verify_old") == "success",
+    )
+    new_lines, new_ok = _verify_lines(
+        "new app/DMG verification", payloads.get("verify_new"),
+        outcomes.get("verify_new") == "success",
+    )
     lines.extend(old_lines)
     lines.extend(new_lines)
-    accept_lines, accept_ok = _accept_lines(payloads.get("accept_key"))
-    if outcomes.get("accept_key") in (None, "skipped"):
-        accept_ok = False
-        accept_lines.append("- Developer ID Keychain probe acceptance: not attempted")
+    accept_lines, accept_ok = _accept_lines(
+        payloads.get("accept_key"), outcomes.get("accept_key") == "success",
+    )
     lines.extend(accept_lines)
-    archive_lines, archive_ok = _archive_lines(payloads.get("archive"))
-    if outcomes.get("archive") in (None, "skipped"):
-        archive_ok = False
-        archive_lines.append("- sealed archive/manual/external exit-23 trial: not attempted")
+    archive_lines, archive_ok = _archive_lines(
+        payloads.get("archive"), outcomes.get("archive") == "success",
+    )
     lines.extend(archive_lines)
     lines.extend([
         "",

@@ -17,7 +17,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 SIGNING_DIR = HERE.parent
@@ -157,6 +159,27 @@ class PackExtractTests(unittest.TestCase):
                 (destination / "old/Alloto.app/Contents/Resources/empty").read_bytes(),
                 b"",
             )
+
+    def test_extract_rejects_negative_sizes_during_metadata_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            archive = Path(tmp) / "source.tar"
+            with tarfile.open(archive, "w"):
+                pass
+            destination = Path(tmp) / "out"
+            for kind in (tarfile.REGTYPE, tarfile.DIRTYPE):
+                with self.subTest(kind=kind):
+                    member = tarfile.TarInfo("old/Alloto.app/Contents/Resources/asset")
+                    member.type = kind
+                    member.size = -1
+
+                    def metadata():
+                        yield member
+                        self.fail("validation continued after a negative member size")
+
+                    with patch.object(tarfile, "open", return_value=nullcontext(metadata())):
+                        with self.assertRaisesRegex(contract.GuardError, "size is out of bounds"):
+                            ARTIFACT_MODULE.extract(archive, destination)
+                    self.assertFalse(destination.exists())
 
     def test_extract_keeps_manifest_and_executables_nonempty(self):
         cases = {
