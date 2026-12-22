@@ -99,6 +99,12 @@ mod mac_candidate_preflight;
 #[cfg(target_os = "macos")]
 pub use inplace::helper_main;
 
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn accept_inplace_child_handoff() -> bool {
+    inplace::accept_child_handoff().is_ok()
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn helper_main() -> i32 {
     2

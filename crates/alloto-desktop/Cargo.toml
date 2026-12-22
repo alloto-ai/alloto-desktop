@@ -49,10 +49,6 @@ serde = { version = "1.0.230", features = ["derive"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSPasteboard", "NSPasteboardItem"] }
-# The pinned GPUI dependency already uses raw-window-handle 0.6. This direct
-# dependency only lets the first-window readiness check read the GPUI window's
-# AppKit NSView/NSWindow evidence on the main thread.
-raw-window-handle = "0.6"
 
 # The updater's private-storage guard reads the effective uid on Unix. It is a
 # direct dependency only for that check; no platform policy is added here.

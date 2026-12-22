@@ -205,7 +205,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "object",
  "png",
- "raw-window-handle",
  "serde",
  "serde_json",
  "tar",
