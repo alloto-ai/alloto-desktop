@@ -11,8 +11,8 @@
 //! than followed), validated from the handle, and held with sharing that omits
 //! `FILE_SHARE_DELETE`. The handles are retained for the whole store
 //! operation, so no checked level can be renamed or swapped for a reparse point
-//! while the lock and temporary file are in use. The fixed lock file is opened
-//! the same way, so it cannot be replaced while held.
+//! during a read or write. The fixed lock file is opened the same way, so it
+//! cannot be replaced while held.
 
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
@@ -25,8 +25,8 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    OPEN_ALWAYS, OPEN_EXISTING,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_ALWAYS, OPEN_EXISTING,
 };
 
 use super::StoreError;
@@ -59,7 +59,8 @@ pub(super) fn open_lock_file(path: &Path) -> io::Result<File> {
 pub(super) fn open_pinned_directory(path: &Path) -> io::Result<File> {
     create_file(
         path,
-        FILE_READ_ATTRIBUTES,
+        // Attribute-only opens do not participate in Windows share checks.
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         OPEN_EXISTING,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,

@@ -341,12 +341,11 @@ impl FilePreferences {
         if !cfg!(any(target_os = "macos", windows)) {
             return Err(StoreError::UnsupportedPlatform);
         }
-        if checked_parent(&self.path, false, |_, _| Ok(()))
-            .map_err(|_| StoreError::Unreadable)?
-            .is_none()
-        {
+        let Some(_checked) =
+            checked_parent(&self.path, false, |_, _| Ok(())).map_err(|_| StoreError::Unreadable)?
+        else {
             return Ok(StoredPreferences::default());
-        }
+        };
         match self.read_existing()? {
             Some(contents) => parse(&contents),
             None => Ok(StoredPreferences::default()),
@@ -490,12 +489,11 @@ impl PreferenceApi for FilePreferences {
             if !cfg!(any(target_os = "macos", windows)) {
                 return Err(StoreError::UnsupportedPlatform);
             }
-            if checked_parent(&self.path, false, |_, _| Ok(()))
+            let Some(_checked) = checked_parent(&self.path, false, |_, _| Ok(()))
                 .map_err(|_| StoreError::Unreadable)?
-                .is_none()
-            {
+            else {
                 return Ok(LoadedPreferences::default());
-            }
+            };
             match self.read_existing()? {
                 Some(contents) => {
                     let record = parse(&contents)?;
