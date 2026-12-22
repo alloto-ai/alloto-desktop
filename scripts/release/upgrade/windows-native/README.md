@@ -1,8 +1,9 @@
 # Windows 原生 NSIS 安装位置与 synthetic 见证试验（I 切片）
 
 本目录只做一件事：在**一次性托管的 Windows 主机**上，用仓库当前钉死的
-`cargo-packager 0.11.8` 产出的真实未签名 NSIS 安装包，实测 per-user 安装器的
-**默认**和**自定义**安装目录，并与
+`cargo-packager 0.11.8` 打包真实 Alloto，再由**实际镜像/钉死 Chocolatey 的 `makensis`**
+重新编译 cargo-packager 已渲染的钉死 NSIS 模板（仅试验适配），安装这个未签名安装包，
+实测 per-user 安装器的**默认**和**自定义**安装目录，并与
 `FOLDERID_LocalAppData\AllotoData\desktop` 这个私有数据根对照，确认二者互不包含；
 同时在数据根放一个合成 synthetic 见证文件，确认**普通覆盖安装不会删除或改写它**。
 
@@ -12,8 +13,10 @@
   `scripts/release/upgrade/check-install-layout.py`、`rehearse-replace.py` 或它们的测试；
 - 不修改 `.github/workflows/desktop-upgrade.yml` 或 `scripts/upgrade-tests/`；
 - 不修改 #17 的路径或运行时状态根；
-- 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。检测到已有
-  Alloto 安装目录、`AllotoData` 目录、HKCU 安装键、原生开始菜单 Alloto 目标，或任何
+- 只允许在全新托管 Windows runner 或一次性 Windows VM/测试账户里运行。安装试验在任何读取
+  账户状态或写入之前，先要求 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted` 和
+  非空 `RUNNER_TEMP`，因此普通 Windows 账户和自托管机器即使溯源闸门已取消也会被拒绝；
+  检测到已有 Alloto 安装目录、`AllotoData` 目录、HKCU 安装键、原生开始菜单 Alloto 目标，或任何
   安装/数据路径上的 symlink/junction/reparse point 时，原生脚本在**任何写入之前拒绝**，
   不碰真实用户数据。观测文件只能写到 runner 临时根下的全新空目录，并以独占方式创建，
   拒绝路径也不会跟随 symlink 覆盖调用方指定的文件。
@@ -23,16 +26,39 @@
 ```text
 scripts/release/upgrade/windows-native/
   layout_contract.py      纯 Python 契约与裁决：Windows 路径语义、期望安装根/数据根、
-                          试验专用的打包输入钉死表、草稿闸门、synthetic 见证与观测裁决
+                          托管 NSIS 接受策略（镜像优先/钉死 choco，不再用溯源闸门）、
+                          synthetic 见证与观测裁决
   preflight_windows.py    Windows 专用只读预检：原生 FOLDERID_LocalAppData、默认/自定义位置
                           及现有键/开始菜单/重定向状态；不读包字节、不装、不启动应用
   run_native_trial.py     Windows 专用：读原生已知文件夹、创建 synthetic 见证、跑四次静默安装/覆盖、
                           读注册表和文件、写原始观测 JSON（从不启动应用）
+  external_nsis.py        Windows 专用（仅托管试验）：用镜像/钉死 Chocolatey 的 makensis 重新编译
+                          cargo-packager 已渲染的钉死模板（`!addplugindir` 引入独立插件），
+                          隔离 cargo-packager 自己的构建，写出外部编译器证据
+  build_overlay_pair.py   Windows 专用（仅托管试验）：按显式 reviewed dispatch SHA 把钉死的旧
+                          commit 与该 SHA 的新 commit 各自快照到独立 scratch，注入 0.1.0/0.1.1
+                          （workspace 清单/lock 与 Windows、macOS 两份 Packager.toml，因为未改动的
+                          package-windows.ps1 两份都校验），跑 package-windows.ps1，再用
+                          external_nsis.py 重建；旧侧完成后移走 `.cargo-packager` 缓存，让新侧
+                          使用全新缓存；写出两版本 manifest，并把观测到的插件 SHA-256 写进该
+                          架构的 summary/log
+  run_overlay_trial.py    Windows 专用：装旧版、读注册版本/路径和已装 EXE 摘要、零参数启动
+                          普通可见窗口并按精确 PID 结束、在计划的原生数据布局放合成 settings
+                          文件、同路径覆盖新版、再启动新版普通可见窗口；任何 alloto-desktop.exe
+                          进程已存在或进程列表不可读时拒绝安装，覆盖前还要求旧 PID 确认已结束；
+                          从不启动 probe、从不传 /R 或 /D=、从不杀任意进程
+  overlay_contract.py     纯 Python 两版本 overlay 契约与裁决：显式 reviewed SHA 必须等于
+                          GITHUB_SHA、本仓库、可信 main 或本批准并行分支以及检出 HEAD；钉死
+                          旧 ref、两版 digest、PE 架构、注册版本/路径、已装 EXE 摘要、普通可见
+                          窗口、合成 settings 文件存活；插件 SHA-256 只作为观测写入，
+                          不是通过闸门
   tests/                  上述帮助脚本周边的离线回归和 workflow 静态契约
 .github/workflows/desktop-windows-native-preflight.yml
                           手动、无输入、只读、仅 windows-2022 的原生主机预检 lane（默认手动预检）
 .github/workflows/desktop-windows-native-install-layout.yml
-                          只能手动触发、仅 windows-2022、只读权限、无上传/发布；安装试验与打包路径
+                          只能手动触发、只读权限、无上传/发布；现在在 windows-2022 x64 与
+                          windows-11-arm ARM64 上分别跑两版本 overlay（旧装/普通可见启动/
+                          合成 settings/同路径新版覆盖/新版普通可见启动/摘要裁决）
 ```
 
 ## 事实来源：钉死的 NSIS 模板
@@ -61,7 +87,7 @@ scripts/release/upgrade/windows-native/
 `layout_contract.py` 会拒绝：等于、包含或被包含于数据根的安装根；从环境变量伪造出来
 的“默认根”；带 `%LOCALAPPDATA%` 未展开标记或 UNC/相对/含糊写法的路径。
 
-## 独立只读主机预检（不受 NSIS 草稿闸门阻断）
+## 独立只读主机预检（与安装/打包路径分离）
 
 `preflight_windows.py` 是 #62 中单独的一条只读 lane，专门回答“这台一次性托管 Windows
 当前的原生 LocalAppData 是什么、默认/自定义安装位置是否为空”而不触碰安装包。它：
@@ -85,42 +111,106 @@ scripts/release/upgrade/windows-native/
 workflow（`desktop-windows-native-install-layout`）完全分开：默认手动预检不安装 Rust、不
 安装 cargo-packager、不构建安装包、不运行安装器，也不接受任何安装器输入，在干净主机上
 正常完成并留下“该次运行的原生 LocalAppData 路径 + 默认/自定义位置为空”的只读观测。
-即使完整试验仍因 NSIS 上游摘要缺口而保持草稿，这条预检也不经过该闸门。它**不能**证明
+即使完整试验现在会实际打包并安装，这条预检也不经过打包路径，也不变成安装证据。它**不能**证明
 NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径、卸载/升级或真实用户数据安全；
 这些仍只由后续完整试验和 separate slices 负责。
 
-## NSIS 插件与打包输入：上游可追溯性已核对，仍无可用 SHA-256，试验保持草稿
+## NSIS 来源：镜像优先，其次钉死 Chocolatey 包；不再用自定义溯源闸门
 
-2026-12-21 对钉死的 `cargo-packager 0.11.8` 归档源码和公开发布元数据做了只读核对。
-结论是**不充分**：没有一个可复核的上游 SHA-256 承诺，不能把“本机下载后算出的摘要”
-补成信任，也没有做任何签名分析。
+2026-12-21 起，托管验收按用户要求**取消 NSIS 测试的自定义溯源闸门**：
 
-| 打包输入 | 已核对的上游身份 | 上游摘要承诺 | 结论 |
-| --- | --- | --- | --- |
-| `ApplicationID.dll`（来自 `NSIS-ApplicationID.zip`） | cargo-packager 下载 `tauri-apps/binary-releases` 的 `nsis-plugins-v0` 资产；发布目标是分支 `dev`，标签提交 `826d3933…`。发布说明注明原始文件来自 `connectiblutz/NSIS-ApplicationID` 的 `1.1` 发布（标签提交 `ad7e5084…`） | **无。** 两个发布资产都没有摘要，原始发布正文为空 | 没有可钉死的上游摘要 |
-| `nsis_tauri_utils.dll` | `tauri-apps/nsis-tauri-utils` 的 `nsis_tauri_utils-v0.2.1`，标签提交 `c3a44470…`；发布正文与 cargo-packager 源码都写着同一个 SHA-1 | 只有 SHA-1 `53A7CFAE…130A` | 不能当作复核过的 SHA-256 |
-| `nsis-3.09.zip`（Windows 上的 NSIS 工具链） | `tauri-apps/binary-releases` 的 `nsis-3.9` 资产，发布目标同样是分支 `dev`；原始文件来自 SourceForge | 只有 cargo-packager 源码里的 SHA-1 `586855A7…716b` | 不能当作复核过的 SHA-256 |
+- 优先使用 runner 镜像自带的 NSIS（`windows-2022` 镜像含 NSIS 3.10，
+  `C:\Program Files (x86)\NSIS\makensis.exe`）；
+- 镜像没有时，回退到钉死的 Chocolatey `nsis` 包（本目录固定为 `3.10.0`）；
+- 不再因为 `ApplicationID.dll` / `nsis_tauri_utils.dll` / `nsis-3.09.zip`
+  没有复核过的上游 SHA-256 而拒绝打包或安装。
 
-`cargo-packager 0.11.8` 的 crate 归档和 `installer.nsi` 模板本身仍由已合入的 SHA-256
-钉死，来源是 crates.io 索引 checksum。问题只在上述预编译插件和 NSIS 工具链。
+上游身份仍作为**只读诊断**保留：`NSIS_PLUGIN_PROVENANCE` /
+`NSIS_TOOLCHAIN_PROVENANCE` 和 `provenance_gaps()` 继续记录“没有可钉死的
+SHA-256”；`--check-trial-readiness` 现在只打印策略并返回 0，不再拒绝。
 
-因此 `layout_contract.py` 继续把两个插件 SHA-256 留为 `None`，并把上述上游身份记录在
-`NSIS_PLUGIN_PROVENANCE` / `NSIS_TOOLCHAIN_PROVENANCE` 中；拒绝信息会逐项列出缺失的
-来源。完整安装试验的闸门在打包、准备观测目录、写见证或运行安装器之前失败关闭，直接
-调用 `run_native_trial.py` 也拒绝。上面的只读 preflight 是独立 lane，不经过这个闸门。
-即使只补齐本机算出的两个摘要，闸门仍不会放行：还要另行
-复核并实现打包前验证/预置步骤，证明实际安装包来自已验证的插件，而不是仅在事后看到
-缓存匹配。现有共享打包入口及 workflow 不受影响。
+**镜像/Chocolatey 的 NSIS 不能作为 cargo-packager 的输入，但可作为本次试验的编译器。**
+钉死的 `cargo-packager 0.11.8` 没有外部 NSIS 输入：它总是把工具链和插件下载到
+`<LocalAppData>\.cargo-packager\NSIS`，再用自己的 `makensis.exe` 编译。因此：
 
-## 试验步骤（同一次全新 runner 内）
+- 托管 workflow 在 `RUNNER_TEMP` 下创建独立工作树，打包仍走未改动的
+  `scripts/release/package-windows.ps1`，它用钉死模板渲染出
+  `<attempt>\out\.cargo-packager\nsis\x64\installer.nsi`，并用 cargo-packager 自己的编译器
+  产出一个构建；
+- 随后 `external_nsis.py`（仅托管试验）先确认暂存与证据路径位于现有 `RUNNER_TEMP` 下，
+  才查询原生账户路径并使用镜像优先、其次钉死 Chocolatey `nsis 3.10.0`
+  的 `C:\Program Files (x86)\NSIS\makensis.exe`，对**同一份已渲染脚本**重新编译，
+  用 `!addplugindir` 指向 cargo-packager 已下载的独立插件；
+- cargo-packager 自己的构建被移动到 `cargo-packager-built\` 隔离，**从不安装**；
+  试验只安装外部编译器重建的那个包，并记录编译器路径、`/VERSION` 观测值、已渲染模板摘要、
+  两个安装包摘要；
+- 编译器路径、版本、产品名或布局不符时整条 lane 直接失败（fail closed），
+  不会回退到 cargo-packager 的私有下载编译器；
+- 该选择只是**试验适配**：生产打包、`Packager.toml`、pin 与发布路径都不变。
 
-1. 前置检查，全部必须为真：草稿闸门通过（两个插件和 NSIS 工具链都有复核过的 SHA-256
-   来源），crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要、NSIS 工具链摘要以及
-   cargo-packager 版本探测全部匹配后，才准备观测目录。安装前还要求：
-   `AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
+插件字节仍没有复核过的上游 SHA-256：`ApplicationID.dll` 没有任何上游摘要，
+`nsis_tauri_utils.dll` 只有 SHA-1 `53A7CFAE…130A`。这些插件字节仍只是**试验观测值**，
+不是复核过的 pin，也不在验证后声称它们来自已验证的插件。按 2026-12-22 的验收要求，
+插件 SHA-256 已**不再**是 readiness 或 match 闸门：观测到的摘要只写进证据/日志；
+编译器路径/版本、渲染模板、crate 归档、产物和已装 EXE 的检查仍然保留。
+
+## 两版本 overlay 试验（item 6；当前 workflow 运行的 lane）
+
+`desktop-windows-native-install-layout.yml` 现在在 `windows-2022` x64 和
+`windows-11-arm` ARM64 上**分别独立**跑两版本 overlay。每个目标只使用匹配 PE 架构的
+本轮原生 runner；不使用交叉编译产物。
+
+1. **两版本独立 scratch**：`build_overlay_pair.py` 把钉死旧 commit（0.1.0）和显式
+   `reviewed_sha`（必须等于 `GITHUB_SHA`、本仓库、可信 main/本批准分支和检出 HEAD）
+   分别 `git archive` 到 `RUNNER_TEMP` 下的独立目录，只在快照内注入 0.1.1（旧侧保持
+   0.1.0）；workspace 清单/lock 与 Windows、macOS 两份 `Packager.toml` 都要改，因为
+   未改动的 `package-windows.ps1` 会校验两份配置。两侧都调用
+   `scripts/release/package-windows.ps1`，再调用 `external_nsis.py` 用镜像/钉死
+   Chocolatey 3.10.0 的 `makensis` 重建实际安装包。旧侧完成后把
+   `%LOCALAPPDATA%\.cargo-packager` 移到 scratch 旁，让新侧使用全新缓存（打包校验器
+   拒绝同账户第二次运行非空缓存）。
+2. **旧版安装**：`setup.exe /S /NS`（不传 `/R`、不传 `/D=`）。安装前要求没有任何
+   正在运行的 `alloto-desktop.exe` 进程，且进程列表可读；不可确认时直接拒绝，因为
+   钉死 NSIS 模板可能按可执行文件名结束进程。从
+   `HKCU\...\Uninstall\Alloto` 读 `DisplayVersion`/`InstallLocation`，并与
+   `HKCU\Software\Alloto\Alloto` 对照；记录已装 `alloto-desktop.exe` 的 SHA-256 和 PE 架构。
+3. **普通可见启动**：零参数启动已装 `alloto-desktop.exe`，用 Win32
+   `EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible` 找**精确 PID** 的
+   可见顶层窗口，要求标题是普通窗口 `Alloto Desktop`（不是 probe），记录 PID/hwnd/标题，
+   再按精确 PID 结束进程。
+4. **合成 settings 文件**：在
+   `<FOLDERID_LocalAppData>\AllotoData\desktop\preferences` 写入明确标注
+   `synthetic_trial = true` 的计划原生格式记录，并记录随机 nonce、SHA-256 和字节数。
+5. **同路径新版覆盖**：旧进程确认退出后（未确认则不跑覆盖），再次要求没有匹配的
+   `alloto-desktop.exe` 进程，然后 `<new>setup.exe /S /NS` 覆盖同一默认路径；观察
+   注册版本变成 0.1.1、`InstallLocation` 不变、已装 EXE 摘要变成新版构建产物。
+6. **新版普通可见启动**：同样零参数启动、精确 PID 可见窗口、精确 PID 结束；settings
+   摘要必须仍与初始值一致。
+7. **独立裁决**：`overlay_contract.py` 重算两版本 digest 不同、PE 架构匹配、编译器/模板/
+   crate/产物检查、注册版本/路径、已装 EXE 摘要、普通可见窗口，以及 synthetic settings
+   文件在每一步的 SHA-256/字节数不变。
+
+**只声称什么**：两版真实安装包、同架构旧装→普通可见启动→合成 settings→同路径新版覆盖→
+普通可见启动，以及注册版本/路径、已装 EXE 摘要和合成文件存活。**不声称**应用级 Windows
+settings 持久化：两版都没有普通 Windows preferences provider，合成文件只证明文件级存活。
+也**不声称**自动更新、更新器交接、回滚、中断恢复、卸载清理、跨架构/OS 最低版本升级、
+签名、上传或发布。
+
+## 旧单版本安装布局试验步骤（保留 helper 与离线契约）
+
+以下四步静默安装布局仍由 `run_native_trial.py`/`layout_contract.py` 和离线测试保留，
+用于安装根/数据根/覆盖修改时间的独立契约；当前 workflow 不再运行它，托管 lane 已改为
+上面的两版本 overlay。
+
+1. **托管 lane 与前置检查**：先要求 `GITHUB_ACTIONS=true`、`RUNNER_ENVIRONMENT=github-hosted`
+   和非空 `RUNNER_TEMP`，并把观测目录限制在该临时根下的全新空目录（独占创建）；之后才读取
+   账户状态。crate 归档和 NSIS 模板摘要、原生缓存中的两个插件摘要以及 cargo-packager 版本
+   探测全部匹配后，才准备观测目录。插件摘要只是本机观测值，没有复核过的 pin，不再据此拒绝。
+   还要求：`AllotoData` 不存在、默认安装根 `<LocalAppData>\Alloto` 不存在、自定义目标及其父目录
    不存在、HKCU 两个 Alloto 安装键在默认/32 位/64 位三个注册表视图都不存在、原生开始菜单
    （每用户与公共）没有 Alloto 目标、安装/数据路径没有 symlink/junction/reparse point
-   别名。
+   别名；并且外部编译器证据（模板摘要、编译器路径/版本、隔离的 cargo-packager 构建）必须
+   与实际文件一致。
 2. 显式创建 `<LocalAppData>\AllotoData\desktop` 和
    `synthetic-witness.json`（含随机 nonce，内容明确标注
    synthetic 测试数据），记录 SHA-256 与字节数。
@@ -143,25 +233,37 @@ NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径�
 
 ## 绿了能说明什么 / 仍不能说明什么
 
-**一次托管运行的 PASS 只说明（且都来自该次真实观测）：**
+**一次托管 overlay 运行的 PASS 只说明（且都来自该次真实观测）：**
 
-- 这台 Windows 上原生 `FOLDERID_LocalAppData` 的实际路径；
-- 默认 `/S /NS` 安装真的落在 `<原生 LocalAppData>\Alloto`；
-- 自定义 `/S /NS /D=...` 安装真的落在给定目录；
-- 两次不带 `/D=` 的普通覆盖都恢复了上一次位置（默认和自定义各一次）；
-- 数据根 `<原生 LocalAppData>\AllotoData\desktop` 与默认/自定义安装根都互不包含；
-- synthetic 见证在四次步骤后仍在，SHA-256 与字节数不变；
-- 已安装 `alloto-desktop.exe` 的摘要等于打包暂存目录里的构建产物，说明测的是本次钉死
-  打包工具产出的真实载荷；
-- 使用的 cargo-packager 版本、crate 归档摘要、NSIS 模板及插件摘要都精确匹配本目录的钉死值。
+- 本轮构建了钉死旧 0.1.0 与显式 reviewed dispatch SHA 的新 0.1.1 两个**不同**安装包；旧 ref
+  必须等于钉死值，新 ref 必须等于该 reviewed SHA，而且 reviewed SHA 必须等于
+  `GITHUB_SHA`、本仓库、可信 main/本批准分支和检出 HEAD；旧/新安装包与暂存
+  `alloto-desktop.exe` 摘要不同，且两个 PE 架构都与本 runner 目标一致；
+- 两侧安装包都由 witnessed 镜像/钉死 Chocolatey `makensis` 从 cargo-packager 渲染的
+  钉死模板重建，cargo-packager 自己的构建被隔离、从未安装；cargo-packager 版本、crate
+  归档摘要和 NSIS 模板摘要精确匹配钉死值；观测到的旧/新插件 SHA-256 写进该架构的
+  summary/log，只是观测值，不是 pin，也不是通过闸门（缺失插件字节仍会让真实编译器失败）；
+- 旧版 `/S /NS` 安装落在 `<原生 LocalAppData>\Alloto`，注册版本/路径与已装 EXE 摘要
+  等于旧版构建产物；
+- 零参数启动已装旧版，找到**精确 PID** 的普通可见窗口 `Alloto Desktop`（不是 probe），
+  并按精确 PID 结束；
+- 计划的原生数据布局 `<原生 LocalAppData>\AllotoData\desktop\preferences` 中的合成
+  settings 文件（明确标注 synthetic）在旧版安装、旧版启动、新版覆盖、新版启动后
+  SHA-256 和字节数不变；
+- 新版 `/S /NS` 覆盖同一路径后，注册版本/路径和已装 EXE 摘要变成新版构建产物；
+- 新版零参数启动也出现精确 PID 的普通可见窗口，并按精确 PID 结束。
+
+**旧单版本布局 helper 的 PASS 另外说明：** 默认/自定义 `/S /NS` 安装根、四次覆盖恢复、
+数据根与安装根互不包含，以及 `synthetic-witness.json` 摘要不变；它不启动应用。
 
 **没有做、不能从绿结果推断：**
 
-- 没有启动打包后的应用。应用实际使用的运行时数据根、#17 采用后的路径、真实用户
-  配置/凭据都没有验证；这里的数据根是试验自己创建的合成目录。
+- 两版都没有普通 Windows preferences provider。合成 settings 文件只证明文件级存活，
+  不证明应用读取或写入 Windows settings；#17 采用后的路径也没有验证。
 - 没有运行卸载器，因此卸载清理、`appdataPaths` 勾选删除、回退都没有验证。
-- 没有跨版本升级、更新器交接、重启确认或回滚；四次都是同一未签名版本的安装/覆盖。
-- 只覆盖 `windows-2022` x64；Windows 11 ARM64 原生安装仍待实机。
+- 没有自动更新、更新器交接、中断恢复或回滚；只做同一架构、同一路径的手动 NSIS 覆盖。
+- 只覆盖 `windows-2022` x64 与 `windows-11-arm` ARM64 的各自原生结果；没有跨架构或
+  OS 最低版本升级。
 - 没有签名、公证、上传、发布或生产请求；没有证明 SmartScreen/Gatekeeper 行为。
 - 没有修改 #46/#49/#17 的任何文件；本试验通过只读地复用现有打包入口和当前配置工作。
 
@@ -171,18 +273,22 @@ NSIS 实际安装位置、数据根写入/覆盖行为、应用运行时路径�
 
 ```sh
 python3 -B -m unittest discover -s scripts/release/upgrade/windows-native/tests -p 'test_*.py' -v
-python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 当前应拒绝（退出码 1）
+python3 -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness  # 现在打印策略并返回 0
+python3 -B scripts/release/upgrade/windows-native/overlay_contract.py --help
 ```
 
-`preflight_windows.py` 在非 Windows、非托管 GitHub Actions、`RUNNER_ENVIRONMENT` 不是
-`github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；本地只能跑离线测试，不能伪造 native
-witness。需要真实的只读 preflight 观测时，只能在一次性托管的 Windows 环境里手动触发无
-输入的 `desktop-windows-native-preflight` workflow：它不安装 Rust、不打包、不运行安装器，
-在干净主机上正常完成。
+`preflight_windows.py`、`run_native_trial.py` 与 `run_overlay_trial.py` 在非 Windows、非托管
+GitHub Actions、`RUNNER_ENVIRONMENT` 不是 `github-hosted` 或缺少 `RUNNER_TEMP` 时会拒绝；
+本地只能跑离线测试，不能伪造 native witness 或可见窗口。需要真实观测时，只能在一次性托管的
+Windows 环境里手动触发无输入的 `desktop-windows-native-preflight`（只读预检）或
+`desktop-windows-native-install-layout`（两版本 overlay）。安装布局 lane 现在要求一个必填
+`reviewed_sha` 输入：完整 reviewed commit，必须等于触发提交、本仓库、可信 main/本批准分支
+与检出 HEAD；它不是任意 ref/SHA 覆盖。
 
-**完整安装试验仍处草稿：不要用共享打包入口尝试手动复现，也不要在真实在用账户上运行。**
-该试验只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准
-`windows-2022`、`contents: read`，无 secrets/environment/artifact 上传或发布。
+**两版本 overlay 现在可在一次性托管 Windows 环境里手动触发；仍不要在真实在用账户上运行。**
+该 lane 只计划使用一次性 Windows 环境；托管 workflow 只使用免费标准 `windows-2022` /
+`windows-11-arm`、`contents: read`，无 secrets/environment/artifact 上传或发布。旧配置的
+`windows-2022` 自定义 `/D=` 步骤只保留在离线 helper/契约中。
 
 不要在真实在用的账户上运行：默认安装会写入 HKCU 安装键，并会写开始菜单快捷方式。
 `/NS` 只抑制静默模式额外创建的桌面/开始菜单快捷方式；钉死模板的 GUI 分支仍会写

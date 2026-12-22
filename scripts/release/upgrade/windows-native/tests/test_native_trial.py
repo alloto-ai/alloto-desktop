@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import shutil
@@ -13,7 +14,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
-
 TESTS_DIR = Path(__file__).resolve().parent
 NATIVE_DIR = TESTS_DIR.parent
 if str(NATIVE_DIR) not in sys.path:
@@ -32,17 +32,49 @@ DATA_ROOT = KNOWN + r"\AllotoData\desktop"
 CUSTOM_ROOT = r"D:\a\_temp\alloto-native-custom-install\Alloto"
 STAGED_SHA = "2" * 64
 INSTALLER_SHA = "1" * 64
+EXTERNAL_BUILD = {
+    "schema": contract.NSIS_EXTERNAL_BUILD_SCHEMA,
+    "mode": contract.EXTERNAL_NSIS_MODE,
+    "installer_name": f"alloto-desktop_{CONFIG['version']}_x64-setup.exe",
+    "compiler": {
+        "path": contract.NSIS_IMAGE_MAKENSIS,
+        "version": "v3.10",
+        "probe_exit_code": 0,
+        "fallback_to_cargo_packager_toolchain": False,
+    },
+    "plugin_search": {
+        "mechanism": "!addplugindir",
+        "directory": KNOWN + r"\.cargo-packager\NSIS\Plugins\x86-unicode",
+        "sha256": dict(PLUGIN_DIGESTS),
+    },
+    "rendered_template": {
+        "path": (
+            r"C:\repo\target\packager\windows-fake\out\.cargo-packager\nsis\x64"
+            r"\installer.nsi"
+        ),
+        "sha256": "5" * 64,
+    },
+    "cargo_packager_built": {
+        "name": f"alloto-desktop_{CONFIG['version']}_x64-setup.exe",
+        "sha256": "6" * 64,
+        "bytes": 8123456,
+        "quarantined_path": (
+            r"C:\repo\target\packager\windows-fake\out\.cargo-packager\nsis\x64"
+            r"\cargo-packager-built"
+        ),
+    },
+    "rebuilt": {
+        "name": f"alloto-desktop_{CONFIG['version']}_x64-setup.exe",
+        "sha256": INSTALLER_SHA,
+        "bytes": 8123456,
+    },
+}
 
 
 def enable_fixture_pins(test: unittest.TestCase) -> None:
+    # Pins are committed as None; tests that exercise pin enforcement install
+    # deterministic fixture digests. The hosted gate itself no longer refuses.
     test.enterContext(patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS))
-    test.enterContext(patch.object(contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True))
-    test.enterContext(
-        patch.dict(
-            contract.NSIS_TOOLCHAIN_PROVENANCE,
-            {"upstream_sha256": "a" * 64},
-        )
-    )
 
 
 def _key(raw: str) -> tuple[str, ...]:
@@ -85,6 +117,7 @@ class FakeBackend:
         self.saved_root: str | None = None
         self.installs: dict[tuple[str, ...], dict[str, object]] = {}
         self.witness_bytes: bytes | None = None
+        self.external_build: dict[str, object] = copy.deepcopy(EXTERNAL_BUILD)
         self.sleeps: list[float] = []
         self.run_calls: list[tuple[str, list[str]]] = []
         self.clock_ns = 1_000_000_000
@@ -112,6 +145,7 @@ class FakeBackend:
                 "staged_binary_path": r"C:\repo\target\packager\windows-fake\bin\alloto-desktop.exe",
                 "staged_binary_sha256": STAGED_SHA,
             },
+            "external_build": self.external_build,
             "crate_archive_path": r"C:\cargo\registry\cache\index\cargo-packager-0.11.8.crate",
             "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
             "template_path": r"C:\cargo\registry\src\index\cargo-packager-0.11.8\src\package\nsis\installer.nsi",
@@ -123,6 +157,17 @@ class FakeBackend:
 
     def nsis_plugin_digests(self, local_app_data: str) -> dict[str, str]:
         return dict(PLUGIN_DIGESTS)
+
+    def nsis_preference(self) -> dict[str, object]:
+        return {
+            "preferred_order": ["image", "choco"],
+            "image_makensis": contract.NSIS_IMAGE_MAKENSIS,
+            "image_present": True,
+            "choco_package": contract.PINNED_CHOCO_NSIS_PACKAGE,
+            "choco_version": contract.PINNED_CHOCO_NSIS_VERSION,
+            "cargo_packager_external_input": contract.CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED,
+            "compiler_selection": contract.EXTERNAL_NSIS_MODE,
+        }
 
     def env_local_appdata(self) -> str | None:
         return self.env
@@ -259,41 +304,106 @@ class FakeBackend:
         return self.clock
 
 
-class DraftTrialTests(unittest.TestCase):
-    def test_committed_pins_refuse_direct_trial_before_output_or_probe(self) -> None:
-        backend = FakeBackend()
-        with tempfile.TemporaryDirectory() as directory, patch.dict(
-            os.environ, {"RUNNER_TEMP": directory}
-        ), patch.object(backend, "packager_probe", side_effect=AssertionError("tool ran")):
-            output = Path(directory) / "fresh" / "observation.json"
-            with self.assertRaisesRegex(trial.TrialRefused, r"NSIS plugin.*ApplicationID.dll"):
-                trial.run_trial(REPO_ROOT, "windows-x64", output, backend)
-            self.assertFalse(output.parent.exists())
-        self.assertIsNone(backend.witness_bytes)
-        self.assertEqual(backend.run_calls, [])
+class AcceptancePolicyTests(unittest.TestCase):
+    """The hosted run supersedes the old NSIS provenance gate."""
 
-    def test_resolved_pins_alone_do_not_enable_trial(self) -> None:
-        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS):
-            with self.assertRaisesRegex(contract.ContractError, "provisioning.*not reviewed"):
-                contract.require_trial_ready()
+    def test_readiness_prefers_image_then_choco_and_never_refuses(self) -> None:
+        policy = contract.trial_readiness()
+        self.assertEqual(policy["preferred_order"], ["image", "choco"])
+        self.assertEqual(policy["choco_package"], "nsis")
+        self.assertFalse(policy["cargo_packager_external_input"])
+        self.assertEqual(policy["trial_compiler_selection"], contract.EXTERNAL_NSIS_MODE)
+        self.assertIn("!addplugindir", policy["residual_blocker"])
 
-    def test_toolchain_gap_alone_keeps_the_trial_closed(self) -> None:
-        with patch.dict(contract.NSIS_PLUGIN_PINS, PLUGIN_DIGESTS), patch.object(
-            contract, "NSIS_PLUGIN_PROVISIONING_REVIEWED", True
-        ):
-            with self.assertRaisesRegex(contract.ContractError, "nsis-3.09.zip"):
-                contract.require_trial_ready()
+    def test_committed_pins_still_validate_crate_and_template(self) -> None:
+        errors = contract.packager_digest_errors(
+            {
+                "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
+                "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+                "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
+            }
+        )
+        self.assertEqual(errors, [])
+
+    def test_committed_unpinned_plugins_accept_observed_digests(self) -> None:
+        # The committed pins are None; observed plugin bytes are recorded, not
+        # turned into a trust claim, so a complete observation still passes.
+        self.assertTrue(all(pin is None for pin in contract.NSIS_PLUGIN_PINS.values()))
+        errors = contract.packager_digest_errors(
+            {
+                "crate_archive_sha256": contract.PINNED_CRATE_SHA256,
+                "template_sha256": contract.PINNED_NSIS_TEMPLATE_SHA256,
+                "nsis_plugin_sha256": dict(PLUGIN_DIGESTS),
+            }
+        )
+        self.assertEqual(errors, [])
 
 
 class NativeTrialTests(unittest.TestCase):
     def setUp(self) -> None:
         environ = patch.dict(
-            os.environ, {"RUNNER_TEMP": str(Path(tempfile.gettempdir()))}
+            os.environ,
+            {
+                "GITHUB_ACTIONS": "true",
+                "RUNNER_ENVIRONMENT": "github-hosted",
+                "RUNNER_TEMP": str(Path(tempfile.gettempdir())),
+            },
         )
         environ.start()
         self.addCleanup(environ.stop)
 
         enable_fixture_pins(self)
+
+    def test_refuses_outside_the_hosted_lane_before_reading_any_account_state(self) -> None:
+        backend = FakeBackend()
+        for method in (
+            "resolve_known_folder",
+            "registry_keys",
+            "start_menu_destinations",
+            "redirected_install_paths",
+            "packaging_inputs",
+            "nsis_plugin_digests",
+            "packager_probe",
+            "create_witness",
+            "run_installer",
+        ):
+            self.enterContext(
+                patch.object(
+                    backend,
+                    method,
+                    side_effect=AssertionError(f"must not call {method} off the hosted lane"),
+                )
+            )
+        directory = tempfile.mkdtemp(prefix="alloto-native-hosted-guard-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        cases = (
+            (
+                {"RUNNER_ENVIRONMENT": "github-hosted", "RUNNER_TEMP": directory},
+                "GitHub Actions",
+            ),
+            (
+                {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": directory},
+                "github-hosted",
+            ),
+            (
+                {
+                    "GITHUB_ACTIONS": "true",
+                    "RUNNER_ENVIRONMENT": "self-hosted",
+                    "RUNNER_TEMP": directory,
+                },
+                "github-hosted",
+            ),
+            (
+                {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"},
+                "RUNNER_TEMP",
+            ),
+        )
+        for environ, needle in cases:
+            with self.subTest(needle=needle), patch.dict(os.environ, environ, clear=True):
+                with self.assertRaisesRegex(trial.TrialRefused, needle):
+                    trial.run_trial(REPO_ROOT, "windows-x64", observation_path, backend)
+                self.assertFalse(observation_path.exists())
 
     def run_fake(self, backend: FakeBackend | None = None) -> tuple[dict, list[str], FakeBackend, Path]:
         backend = backend or FakeBackend()
@@ -321,6 +431,12 @@ class NativeTrialTests(unittest.TestCase):
         self.assertEqual(backend.run_calls[3][1], ["/S", "/NS"])
         self.assertEqual(len(backend.sleeps), 2)
         self.assertTrue(backend.sleeps[0] >= 1.0)
+        provisioning = observation["nsis_provisioning"]
+        self.assertEqual(provisioning["preferred_order"], ["image", "choco"])
+        self.assertEqual(provisioning["compiler_selection"], contract.EXTERNAL_NSIS_MODE)
+        self.assertFalse(provisioning["cargo_packager_external_input"])
+        self.assertIn("!addplugindir", provisioning["residual_plugin_gap"])
+        self.assertEqual(provisioning["external_build"], backend.external_build)
         verdict_errors, _facts, _notes = contract.evaluate(observation, CONFIG)
         self.assertEqual(verdict_errors, [])
 
@@ -331,8 +447,6 @@ class NativeTrialTests(unittest.TestCase):
             ("packaging_inputs", "template_sha256", None, "NSIS installer template digest"),
             ("packager_probe", "tool_version", "cargo-packager 0.11.9", "tool version"),
             ("packager_probe", "tool_probe_exit_code", 1, "did not exit 0"),
-            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), "f" * 64, "NSIS plugin.*does not match"),
-            ("nsis_plugin_digests", next(iter(PLUGIN_DIGESTS)), None, "NSIS plugin.*missing"),
         ):
             observed = {
                 "packaging_inputs": backend.packaging_inputs(REPO_ROOT, "windows-x64"),
@@ -492,6 +606,34 @@ class NativeTrialTests(unittest.TestCase):
         self.assertIn("native Windows", err.getvalue())
         self.assertFalse(observation_path.exists())
 
+    def test_rebuild_evidence_plugin_digests_are_logged_not_matched(self) -> None:
+        # No reviewed upstream SHA-256 pin exists, so a differing evidence digest
+        # is an observation, not a refusal.
+        backend = FakeBackend()
+        backend.external_build["plugin_search"]["sha256"] = {
+            path: "0" * 64 for path in PLUGIN_DIGESTS
+        }
+        directory = tempfile.mkdtemp(prefix="alloto-native-evidence-")
+        self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        observation_path = Path(directory) / "observation.json"
+        observation, run_errors = trial.run_trial(
+            REPO_ROOT, "windows-x64", observation_path, backend
+        )
+        self.assertEqual(run_errors, [])
+        self.assertEqual(
+            observation["packager"]["nsis_plugin_sha256"], dict(PLUGIN_DIGESTS)
+        )
+        self.assertEqual(
+            observation["nsis_provisioning"]["external_build"]["plugin_search"]["sha256"],
+            {path: "0" * 64 for path in PLUGIN_DIGESTS},
+        )
+
+    def test_missing_plugin_bytes_are_recorded_as_none_without_a_gate(self) -> None:
+        local_app_data = Path(tempfile.mkdtemp(prefix="alloto-plugin-cache-"))
+        self.addCleanup(shutil.rmtree, local_app_data, ignore_errors=True)
+        digests = trial.WindowsBackend().nsis_plugin_digests(str(local_app_data))
+        self.assertEqual(digests, {path: None for path in PLUGIN_DIGESTS})
+
     def test_step_plan_never_auto_runs_the_app(self) -> None:
         for name, args, _settle in trial.STEP_PLAN:
             if args is not None:
@@ -502,7 +644,13 @@ class NativeTrialTests(unittest.TestCase):
         self.assertIn("SHGetKnownFolderPath", source)
         self.assertIn("FOLDERID_LOCAL_APPDATA", source)
         self.assertNotRegex(source, r"(?i)\bLOCALAPPDATA\b\s*=")
-        self.assertIn('if os.name != "nt" or sys.platform != "win32"', source)
+        self.assertIn("if not is_windows_host()", source)
+        self.assertIn('os.environ.get("GITHUB_ACTIONS") != "true"', source)
+        self.assertIn('os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted"', source)
+        self.assertLess(
+            source.index("runner_errors = hosted_runner_errors()"),
+            source.index("known_raw = backend.resolve_known_folder()"),
+        )
         self.assertIn("O_EXCL", source)
         self.assertIn("O_NOFOLLOW", source)
         self.assertIn("start_menu_destinations", source)
@@ -742,22 +890,7 @@ class ObservationPathTests(unittest.TestCase):
 
 
 class PackagingInputTests(unittest.TestCase):
-    def test_reads_plugin_bytes_from_native_cache_and_refuses_missing_plugin(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            local_app_data = Path(directory).resolve()
-            cache = local_app_data / ".cargo-packager"
-            for relative in PLUGIN_DIGESTS:
-                plugin = cache / relative
-                plugin.parent.mkdir(parents=True, exist_ok=True)
-                plugin.write_bytes(plugin.name.encode())
-            backend = trial.WindowsBackend(cargo_home=local_app_data / "unused")
-            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data / "wrong")}):
-                self.assertEqual(backend.nsis_plugin_digests(str(local_app_data)), PLUGIN_DIGESTS)
-            (cache / "NSIS/Plugins/x86-unicode/ApplicationID.dll").unlink()
-            with self.assertRaisesRegex(trial.TrialRefused, "ApplicationID.dll"):
-                backend.nsis_plugin_digests(str(local_app_data))
-
-    def test_locate_inputs_from_a_fresh_attempt_and_cargo_registry(self) -> None:
+    def make_attempt(self) -> dict[str, object]:
         directory = tempfile.mkdtemp(prefix="alloto-native-inputs-")
         self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
         repo = Path(directory) / "repo"
@@ -772,7 +905,7 @@ class PackagingInputTests(unittest.TestCase):
         (attempt / "bin").mkdir()
         version = CONFIG["version"]
         installer = attempt / "out" / f"alloto-desktop_{version}_x64-setup.exe"
-        installer.write_bytes(b"synthetic installer bytes")
+        installer.write_bytes(b"synthetic external-compiler build")
         staged = attempt / "bin" / "alloto-desktop.exe"
         staged.write_bytes(b"synthetic staged binary")
         cargo_home = Path(directory) / "cargo"
@@ -792,16 +925,117 @@ class PackagingInputTests(unittest.TestCase):
         )
         template.parent.mkdir(parents=True)
         template.write_bytes(b"synthetic template")
-
-        backend = trial.WindowsBackend(cargo_home=cargo_home)
-        inputs = backend.packaging_inputs(repo, "windows-x64")
-        self.assertEqual(inputs["installer"]["name"], installer.name)
-        self.assertEqual(inputs["installer"]["bytes"], len(installer.read_bytes()))
-        self.assertEqual(
-            inputs["installer"]["staged_binary_sha256"], trial.sha256_file(staged)
+        intermediates = attempt / "out" / ".cargo-packager"
+        rendered = intermediates / "nsis" / "x64" / "installer.nsi"
+        rendered.parent.mkdir(parents=True)
+        rendered.write_bytes(b"\xff\xfe" + b"synthetic rendered script".decode("ascii").encode("utf-16-le"))
+        quarantined = (
+            intermediates
+            / "nsis"
+            / "x64"
+            / contract.CARGO_PACKAGER_BUILT_DIR
+            / installer.name
         )
-        self.assertEqual(inputs["crate_archive_sha256"], trial.sha256_file(crate))
-        self.assertEqual(inputs["template_sha256"], trial.sha256_file(template))
+        quarantined.parent.mkdir()
+        quarantined.write_bytes(b"synthetic cargo-packager build")
+        rebuilt_sha = trial.sha256_file(installer)
+        evidence = {
+            "schema": contract.NSIS_EXTERNAL_BUILD_SCHEMA,
+            "mode": contract.EXTERNAL_NSIS_MODE,
+            "installer_name": installer.name,
+            "compiler": {
+                "path": contract.NSIS_IMAGE_MAKENSIS,
+                "version": "v3.10",
+                "probe_exit_code": 0,
+                "fallback_to_cargo_packager_toolchain": False,
+            },
+            "plugin_search": {
+                "mechanism": "!addplugindir",
+                "directory": r"C:\Local\.cargo-packager\NSIS\Plugins\x86-unicode",
+                "sha256": dict(PLUGIN_DIGESTS),
+            },
+            "rendered_template": {
+                "path": r"C:\repo\target\packager\windows-fake\out\.cargo-packager\nsis\x64\installer.nsi",
+                "sha256": trial.sha256_file(rendered),
+            },
+            "cargo_packager_built": {
+                "name": installer.name,
+                "sha256": trial.sha256_file(quarantined),
+                "bytes": quarantined.stat().st_size,
+                "quarantined_path": r"C:\repo\target\packager\windows-fake\out\.cargo-packager\nsis\x64\cargo-packager-built\x",
+            },
+            "rebuilt": {
+                "name": installer.name,
+                "sha256": rebuilt_sha,
+                "bytes": installer.stat().st_size,
+            },
+        }
+        return {
+            "repo": repo,
+            "installer": installer,
+            "staged": staged,
+            "crate": crate,
+            "template": template,
+            "intermediates": intermediates,
+            "evidence": evidence,
+            "cargo_home": cargo_home,
+        }
+
+    def write_evidence(self, fixture: dict[str, object], evidence: object) -> None:
+        (fixture["intermediates"] / contract.EXTERNAL_BUILD_EVIDENCE_NAME).write_text(
+            json.dumps(evidence), encoding="utf-8"
+        )
+
+    def test_reads_plugin_bytes_from_native_cache_and_records_missing_as_none(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            local_app_data = Path(directory).resolve()
+            cache = local_app_data / ".cargo-packager"
+            for relative in PLUGIN_DIGESTS:
+                plugin = cache / relative
+                plugin.parent.mkdir(parents=True, exist_ok=True)
+                plugin.write_bytes(plugin.name.encode())
+            backend = trial.WindowsBackend(cargo_home=local_app_data / "unused")
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(local_app_data / "wrong")}):
+                self.assertEqual(backend.nsis_plugin_digests(str(local_app_data)), PLUGIN_DIGESTS)
+            missing = "NSIS/Plugins/x86-unicode/ApplicationID.dll"
+            (cache / missing).unlink()
+            digests = backend.nsis_plugin_digests(str(local_app_data))
+            self.assertIsNone(digests[missing])
+            self.assertEqual(
+                digests["NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll"],
+                PLUGIN_DIGESTS["NSIS/Plugins/x86-unicode/nsis_tauri_utils.dll"],
+            )
+
+    def test_locate_inputs_from_a_fresh_attempt_and_cargo_registry(self) -> None:
+        fixture = self.make_attempt()
+        self.write_evidence(fixture, fixture["evidence"])
+
+        backend = trial.WindowsBackend(cargo_home=fixture["cargo_home"])
+        inputs = backend.packaging_inputs(fixture["repo"], "windows-x64")
+        self.assertEqual(inputs["installer"]["name"], fixture["installer"].name)
+        self.assertEqual(inputs["installer"]["bytes"], len(fixture["installer"].read_bytes()))
+        self.assertEqual(
+            inputs["installer"]["staged_binary_sha256"],
+            trial.sha256_file(fixture["staged"]),
+        )
+        self.assertEqual(inputs["crate_archive_sha256"], trial.sha256_file(fixture["crate"]))
+        self.assertEqual(inputs["template_sha256"], trial.sha256_file(fixture["template"]))
+        self.assertEqual(inputs["external_build"], fixture["evidence"])
+
+    def test_missing_rebuild_evidence_fails_closed(self) -> None:
+        fixture = self.make_attempt()
+        backend = trial.WindowsBackend(cargo_home=fixture["cargo_home"])
+        with self.assertRaisesRegex(trial.TrialRefused, "rebuild evidence"):
+            backend.packaging_inputs(fixture["repo"], "windows-x64")
+
+    def test_installer_that_is_not_the_rebuild_fails_closed(self) -> None:
+        fixture = self.make_attempt()
+        evidence = copy.deepcopy(fixture["evidence"])
+        evidence["rebuilt"]["sha256"] = "0" * 64
+        self.write_evidence(fixture, evidence)
+        backend = trial.WindowsBackend(cargo_home=fixture["cargo_home"])
+        with self.assertRaisesRegex(trial.TrialRefused, "not the external-compiler rebuild"):
+            backend.packaging_inputs(fixture["repo"], "windows-x64")
 
     def test_missing_attempt_fails_closed(self) -> None:
         directory = tempfile.mkdtemp(prefix="alloto-native-missing-")
