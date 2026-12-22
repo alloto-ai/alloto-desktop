@@ -30,6 +30,12 @@
 #                 `hosted-writes` never depends on it. It reuses the A
 #                 original-home snapshot and post-hash definition, but prepares
 #                 its own canonical launch root and hashes its own runner.
+#                 Two independent default-off options share that job: the B
+#                 `cli_setup_smoke` step described above, and the C
+#                 `client_e2e` step that installs one latest official client
+#                 under the same private root and runs it inside a clean env and
+#                 an outer loopback-only Seatbelt. Dispatch C twice, once per
+#                 `client_e2e_client`, to get the two client run links.
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
@@ -51,7 +57,9 @@
 # aggregate), never open. `hosted-writes` is part of `ci-gate`, so the required
 # `ci` status covers it on pull requests, MergeSpan candidate pushes, schedule
 # and manual runs. `cli-setup-smoke` is manual-only, is not in `ci-gate.needs`,
-# and changes no required check or A inventory.
+# and changes no required check or A inventory. Its B and C options stay
+# default-off and main-only, so they change neither the required check nor the
+# number of A cases.
 #
 # The workflow uses pull_request (never pull_request_target), contents: read,
 # no secrets and hosted runners only. Fork pull requests are not filtered out
@@ -82,6 +90,22 @@ on:
           manual-only hosted macOS 15 ARM64 job (not part of ci-gate).
         type: boolean
         default: false
+      client_e2e:
+        description: >-
+          Run one latest official client end-to-end proof on the same
+          manual-only hosted macOS 15 ARM64 job (not part of ci-gate). Dispatch
+          it once per client to collect the two C run links.
+        type: boolean
+        default: false
+      client_e2e_client:
+        description: >-
+          The single official client to install and run when client_e2e is
+          true. The other client is not launched in that dispatch.
+        type: choice
+        default: claude-code
+        options:
+          - claude-code
+          - codex
 
 permissions:
   contents: read
@@ -849,16 +873,19 @@ jobs:
           echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
 
 
-  # Optional manual-only CLI diagnostic. It is not part of `ci-gate` and has no
+  # Optional manual-only CLI diagnostics. Not part of `ci-gate` and has no
   # downstream dependency: `hosted-writes` never waits for it. It runs only
-  # when a maintainer dispatches this workflow with the exact default-false
-  # boolean `cli_setup_smoke`. It reuses the A original-home snapshot and post
-  # hash but prepares its own canonical synthetic launch root, so no runtime
-  # environment is shared between the jobs.
+  # when a maintainer dispatches this workflow from main with one of the
+  # default-false options `cli_setup_smoke` (B) or `client_e2e` (C). It reuses
+  # the A original-home snapshot and post hash but prepares its own canonical
+  # synthetic launch root, so no runtime environment is shared between the jobs.
+  # The B and C run steps are separate and separately conditioned; a C dispatch
+  # never executes B, and B's option/default is unchanged.
   cli-setup-smoke:
     name: cli-setup-smoke
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke &&
+      github.event_name == 'workflow_dispatch' &&
+      (inputs.cli_setup_smoke || inputs.client_e2e) &&
       github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 45
@@ -986,7 +1013,8 @@ jobs:
           test -x "$GITHUB_WORKSPACE/target/debug/alloto-desktop"
           echo "test-endpoint CLI built; compilation alone is not a smoke result"
 
-      - name: Run the real compiled CLI setup smoke (manual only)
+      - name: Run the real compiled CLI setup smoke (manual B only)
+        if: inputs.cli_setup_smoke
         shell: bash
         run: |
           set -euo pipefail
@@ -1523,6 +1551,703 @@ jobs:
             echo "with zero bytes; backups and live auth owner-only; Codex config/auth"
             echo "restored byte for byte."
           } >>"$GITHUB_STEP_SUMMARY"
+
+      # C: install exactly one latest official client from the public npm
+      # registry under the same private launch root. This is an install and a
+      # version probe only; no prompt is sent here. The official install hook
+      # runs with a clean constructed environment: npm ignores user/global
+      # config and ambient proxies, and both HOME and the cache are the
+      # synthetic root, never the runner home.
+      - name: Select and install the latest official client (manual C only)
+        if: inputs.client_e2e
+        shell: bash
+        env:
+          CLIENT: ${{ inputs.client_e2e_client }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = "true"
+          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
+          test "${RUNNER_OS:-}" = "macOS"
+          test "${RUNNER_ARCH:-}" = "ARM64"
+          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
+          test -n "${HOME:-}"
+          test -n "${RUNNER_TEMP:-}"
+          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
+          test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
+          test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
+          test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
+
+          case "$CLIENT" in
+            claude-code)
+              package='@anthropic-ai/claude-code'
+              command_name='claude'
+              ;;
+            codex)
+              package='@openai/codex'
+              command_name='codex'
+              ;;
+            *)
+              echo "::error::unsupported C client selection"
+              exit 1
+              ;;
+          esac
+
+          npm_bin=$(command -v npm)
+          node_bin=$(command -v node)
+          case "$npm_bin" in /*) ;; *) echo "::error::npm is not an absolute path"; exit 1 ;; esac
+          case "$node_bin" in /*) ;; *) echo "::error::node is not an absolute path"; exit 1 ;; esac
+          test -x "$npm_bin"
+          test -x "$node_bin"
+          node_dir=$(dirname "$node_bin")
+          npm_dir=$(dirname "$npm_bin")
+
+          clients="$ALLOTO_CLI_SMOKE_ROOT/clients"
+          test ! -L "$clients"
+          rm -rf "$clients"
+          mkdir -m 700 "$clients"
+          npm_cache="$ALLOTO_CLI_SMOKE_ROOT/npm-cache"
+          mkdir -m 700 "$npm_cache"
+          cd "$ALLOTO_CLI_SMOKE_ROOT"
+
+          npm_env=(
+            env -i
+            "HOME=$HOME"
+            "CFFIXED_USER_HOME=$HOME"
+            "TMPDIR=$TMPDIR"
+            "TMP=$TMP"
+            "TEMP=$TEMP"
+            "PATH=$node_dir:$npm_dir:/usr/bin:/bin:/usr/sbin:/sbin"
+            "LANG=en_US.UTF-8"
+            "LC_ALL=en_US.UTF-8"
+            "TERM=dumb"
+            "NO_COLOR=1"
+            "CFPREFERENCES_AVOID_DAEMON=1"
+            "npm_config_cache=$npm_cache"
+            "npm_config_registry=https://registry.npmjs.org/"
+            "npm_config_userconfig=/dev/null"
+            "npm_config_globalconfig=/dev/null"
+            "npm_config_fund=false"
+            "npm_config_audit=false"
+            "npm_config_update_notifier=false"
+          )
+
+          json_string() {
+            /usr/bin/python3 -c 'import json,sys; value=json.load(sys.stdin); assert isinstance(value,str) and value; print(value)'
+          }
+          version=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" version | json_string)
+          tarball=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" dist.tarball | json_string)
+          case "$version" in
+            '' | *[!0-9A-Za-z.+-]*)
+              echo "::error::the registry returned an unexpected version token"
+              exit 1
+              ;;
+          esac
+          case "$tarball" in
+            https://registry.npmjs.org/*) ;;
+            *)
+              echo "::error::the official package tarball is not on registry.npmjs.org"
+              exit 1
+              ;;
+          esac
+
+          "${npm_env[@]}" "$npm_bin" install \
+            --global --prefix "$clients" --include=optional \
+            --no-audit --no-fund --loglevel=error \
+            "$package@$version"
+          client_bin="$clients/bin/$command_name"
+          test -x "$client_bin"
+          /usr/bin/python3 - "$clients" "$package" "$version" "$client_bin" <<'PY'
+          import json
+          import os
+          import sys
+
+          prefix, package, version, binary = sys.argv[1:5]
+          package_json = os.path.join(prefix, "lib", "node_modules", package, "package.json")
+          installed = json.load(open(package_json, encoding="utf-8"))
+          if installed.get("name") != package or installed.get("version") != version:
+              raise SystemExit("::error::the installed package is not the requested official release")
+          root = os.path.realpath(prefix)
+          target = os.path.realpath(binary)
+          if os.path.commonpath([root, target]) != root:
+              raise SystemExit("::error::the client binary resolves outside the synthetic root")
+          if not os.access(binary, os.X_OK):
+              raise SystemExit("::error::the installed client is not executable")
+          print("installed official package and binary under the synthetic root")
+          PY
+
+          version_profile="$ALLOTO_CLI_SMOKE_ROOT/c-version.sb"
+          printf '(version 1)\n(allow default)\n(deny network*)\n' >"$version_profile"
+          chmod 600 "$version_profile"
+          observed=$(env -i \
+            "HOME=$HOME" \
+            "CFFIXED_USER_HOME=$HOME" \
+            "TMPDIR=$TMPDIR" \
+            "TMP=$TMP" \
+            "TEMP=$TEMP" \
+            "XDG_CONFIG_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/config" \
+            "XDG_CACHE_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/cache" \
+            "XDG_DATA_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/data" \
+            "XDG_STATE_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/state" \
+            "PATH=$clients/bin:$node_dir:/usr/bin:/bin:/usr/sbin:/sbin" \
+            "LANG=en_US.UTF-8" \
+            "LC_ALL=en_US.UTF-8" \
+            "TERM=dumb" \
+            "NO_COLOR=1" \
+            "CFPREFERENCES_AVOID_DAEMON=1" \
+            "DISABLE_AUTOUPDATER=1" \
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" \
+            /usr/bin/sandbox-exec -f "$version_profile" "$client_bin" --version 2>"$ALLOTO_CLI_SMOKE_ROOT/c-version.err")
+          case "$observed" in
+            *"$version"*) ;;
+            *)
+              echo "::error::the installed client did not report the registry version"
+              echo "observed: $observed"
+              exit 1
+              ;;
+          esac
+          observed=$(printf '%s\n' "$observed" | grep -F -m1 "$version")
+          test -n "$observed"
+
+          {
+            printf 'ALLOTO_C_E2E_CLIENT=%s\n' "$CLIENT"
+            printf 'ALLOTO_C_E2E_PACKAGE=%s\n' "$package"
+            printf 'ALLOTO_C_E2E_VERSION=%s\n' "$version"
+            printf 'ALLOTO_C_E2E_TARBALL=%s\n' "$tarball"
+            printf 'ALLOTO_C_E2E_BIN=%s\n' "$client_bin"
+            printf 'ALLOTO_C_E2E_NODE_DIR=%s\n' "$node_dir"
+            printf 'ALLOTO_C_E2E_OBSERVED=%s\n' "$observed"
+          } >>"$GITHUB_ENV"
+
+          {
+            echo "### Official client install (C, manual dispatch)"
+            echo ""
+            echo "Client: \`$CLIENT\`"
+            echo "Official source: \`$tarball\` (latest npm registry release \`$version\`)."
+            echo "Observed \`--version\`: \`$observed\`."
+            echo "The official install hook ran only under the private synthetic root and a"
+            echo "constructed npm environment; npm user/global config and proxy environment"
+            echo "were not read, and the real runner HOME was not used for install or version"
+            echo "launch."
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "official client installed and versioned before any prompt"
+
+      # C: one actual official client, one inert prompt, twice (first and
+      # restarted). Alloto's compiled test endpoint writes the managed config;
+      # the client is then launched inside an outer Seatbelt that denies every
+      # network destination except the exact loopback fixture port. The child
+      # environment is a constructed allowlist, not the runner environment.
+      - name: Run the one-client official proof (manual C only)
+        if: inputs.client_e2e
+        shell: bash
+        env:
+          CLIENT: ${{ inputs.client_e2e_client }}
+          B_SELECTED: ${{ inputs.cli_setup_smoke }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = "true"
+          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
+          test "${RUNNER_OS:-}" = "macOS"
+          test "${RUNNER_ARCH:-}" = "ARM64"
+          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
+          test -n "${HOME:-}"
+          test -n "${TMPDIR:-}"
+          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
+          test -n "${ALLOTO_C_E2E_CLIENT:-}"
+          test "${ALLOTO_C_E2E_CLIENT}" = "$CLIENT"
+          test -n "${ALLOTO_C_E2E_BIN:-}"
+          test -n "${ALLOTO_C_E2E_VERSION:-}"
+          test -n "${ALLOTO_C_E2E_TARBALL:-}"
+          test -n "${ALLOTO_C_E2E_NODE_DIR:-}"
+          test -n "${ALLOTO_C_E2E_OBSERVED:-}"
+          test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
+          test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
+          test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
+
+          case "$CLIENT" in
+            claude-code) other='codex' ;;
+            codex) other='claude-code' ;;
+            *) echo "::error::unsupported C client selection"; exit 1 ;;
+          esac
+          bin="$ALLOTO_C_E2E_BIN"
+          test -x "$bin"
+
+          home="$HOME"
+          state_root="$ALLOTO_CLI_SMOKE_ROOT/app-state"
+          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
+          case "$original_home" in
+            /*) ;;
+            *) echo "::error::original runner HOME is unavailable"; exit 1 ;;
+          esac
+          case "$original_home" in
+            *'"'* | *\\*)
+              echo "::error::the original HOME cannot be quoted into a Seatbelt profile"
+              exit 1
+              ;;
+          esac
+
+          c="$ALLOTO_CLI_SMOKE_ROOT/c-proof"
+          test ! -L "$c"
+          rm -rf "$c"
+          mkdir -m 700 "$c"
+          work="$c/work"
+          mkdir -m 700 "$work"
+          test "$(stat -f '%Lp' "$c")" = "700"
+          test "$(stat -f '%Lp' "$work")" = "700"
+          : >"$c/steps.log"
+
+          claude_dir="$home/.claude"
+          codex_dir="$home/.codex"
+          state="$home/Library/Application Support/Alloto/desktop"
+          for path in "$claude_dir" "$codex_dir" "$state"; do
+            case "$path" in
+              "$home"/*) ;;
+              *) echo "::error::a synthetic client path escaped HOME"; exit 1 ;;
+            esac
+          done
+          rm -rf "$claude_dir" "$codex_dir" "$home/.claude.json" "$state"
+          mkdir -m 700 "$claude_dir" "$codex_dir"
+          test ! -L "$claude_dir"
+          test ! -L "$codex_dir"
+          test "$(stat -f '%Lp' "$claude_dir")" = "700"
+          test "$(stat -f '%Lp' "$codex_dir")" = "700"
+          claude="$claude_dir/settings.json"
+          codex="$codex_dir/config.toml"
+          auth="$codex_dir/auth.json"
+
+          /usr/bin/python3 - "$claude" <<'PY'
+          import json
+          import sys
+
+          document = {
+              "env": {"ANTHROPIC_MODEL": "alloto-loopback-fixture-model"},
+              "editor": {"fontSize": 14},
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as target:
+              json.dump(document, target, indent=2)
+              target.write("\n")
+          PY
+          printf 'approval_policy = "never"\n' >"$codex"
+          /usr/bin/python3 - "$auth" <<'PY'
+          import sys
+
+          with open(sys.argv[1], "wb") as target:
+              target.write(b"\x00synthetic-official-auth\xff")
+          PY
+          chmod 600 "$claude" "$codex" "$auth"
+          cp -p "$claude" "$c/claude.original"
+          cp -p "$codex" "$c/codex.original"
+          cp -p "$auth" "$c/auth.original"
+          chmod 600 "$c"/*.original
+
+          empty_mcp="$c/empty-mcp.json"
+          printf '{"mcpServers":{}}\n' >"$empty_mcp"
+          chmod 600 "$empty_mcp"
+          printf 'reset\t0\n' >"$c/steps.log"
+
+          python3 scripts/client-verification/loopback_server.py \
+            >"$c/loopback.json" 2>"$c/loopback.err" &
+          server=$!
+          cleanup() {
+            kill "$server" 2>/dev/null || true
+            wait "$server" 2>/dev/null || true
+            rm -f "$c/key" "$c/loopback.json"
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 100); do
+            if [ -s "$c/loopback.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -s "$c/loopback.json"
+          IFS=$'\t' read -r port key < <(/usr/bin/python3 - "$c/loopback.json" <<'PY'
+          import json
+          import sys
+
+          config = json.load(open(sys.argv[1], encoding="utf-8"))
+          if config.get("loopback_only") is not True:
+              raise SystemExit("::error::the fixture is not loopback-only")
+          if config["openai_base_url"] != config["url"] + "/v1":
+              raise SystemExit("::error::the fixture base URLs disagree")
+          print(config["url"].rsplit(":", 1)[1], config["api_key"], sep="\t")
+          PY
+          )
+          case "$port" in
+            '' | *[!0-9]*) echo "::error::the fixture port is not numeric"; exit 1 ;;
+          esac
+          test "$port" -gt 0
+          test -n "$key"
+          printf '%s\n' "$key" >"$c/key"
+          chmod 600 "$c/key"
+          export ALLOTO_TEST_ENDPOINT_PORT="$port"
+          setup_env=(
+            env -i
+            "HOME=$home"
+            "CFFIXED_USER_HOME=$home"
+            "TMPDIR=$TMPDIR"
+            "TMP=$TMP"
+            "TEMP=$TEMP"
+            "XDG_CONFIG_HOME=$state_root/config"
+            "XDG_CACHE_HOME=$state_root/cache"
+            "XDG_DATA_HOME=$state_root/data"
+            "XDG_STATE_HOME=$state_root/state"
+            "RUNNER_TEMP=$RUNNER_TEMP"
+            "GITHUB_ACTIONS=true"
+            "RUNNER_ENVIRONMENT=github-hosted"
+            "RUNNER_OS=macOS"
+            "RUNNER_ARCH=ARM64"
+            "ALLOTO_TEST_ENDPOINT_PORT=$port"
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+            "LANG=en_US.UTF-8"
+            "LC_ALL=en_US.UTF-8"
+            "CFPREFERENCES_AVOID_DAEMON=1"
+          )
+
+          set +e
+          "${setup_env[@]}" "$bin" configure --client "$client" --key-stdin \
+            <"$c/key" >"$c/configure.json" 2>"$c/configure.err"
+          configure_code=$?
+          set -e
+          printf 'configure\t%s\n' "$configure_code" >>"$c/steps.log"
+          if [ "$configure_code" -ne 0 ]; then
+            echo "::error::the compiled CLI configure failed"
+            exit 1
+          fi
+          /usr/bin/python3 - "$client" "$c/configure.json" <<'PY'
+          import json
+          import sys
+
+          client, path = sys.argv[1:3]
+          report = json.load(open(path, encoding="utf-8"))
+          if report.get("schema_version") != 1 or report.get("command") != "configure":
+              raise SystemExit("::error::unexpected configure report envelope")
+          if report.get("error") is not None:
+              raise SystemExit("::error::configure reported a top-level error")
+          results = report.get("results")
+          if not isinstance(results, list) or len(results) != 1:
+              raise SystemExit("::error::configure did not return exactly one row")
+          row = results[0]
+          if row.get("client_id") != client or row.get("state") != "configured":
+              raise SystemExit("::error::configure did not configure the selected client")
+          if row.get("error") is not None:
+              raise SystemExit("::error::the configured row carries an error")
+          print("configure report ok")
+          PY
+
+          if [ "$client" = "claude-code" ]; then
+            /usr/bin/python3 - "$claude" "$c/key" "$port" <<'PY'
+          import json
+          import sys
+
+          path, key_path, port = sys.argv[1:4]
+          text = open(path, encoding="utf-8").read()
+          document = json.loads(text)
+          env = document.get("env", {})
+          key = open(key_path, encoding="utf-8").read().strip()
+          if env.get("ANTHROPIC_BASE_URL") != f"http://127.0.0.1:{port}":
+              raise SystemExit("::error::claude-code is not on the loopback fixture")
+          if env.get("ANTHROPIC_AUTH_TOKEN") != key or env.get("ALLOTO_MANAGED") != "1":
+              raise SystemExit("::error::claude-code managed fields are wrong")
+          if env.get("ANTHROPIC_MODEL") != "alloto-loopback-fixture-model":
+              raise SystemExit("::error::claude-code lost the synthetic model setting")
+          if "api.alloto.ai" in text:
+              raise SystemExit("::error::claude-code reached the production origin")
+          print("claude-code config is loopback-only")
+          PY
+          else
+            /usr/bin/python3 - "$codex" "$auth" "$c/key" "$port" <<'PY'
+          import json
+          import sys
+
+          config_path, auth_path, key_path, port = sys.argv[1:5]
+          config = open(config_path, encoding="utf-8").read()
+          key = open(key_path, encoding="utf-8").read().strip()
+          if f'openai_base_url = "http://127.0.0.1:{port}/v1"' not in config:
+              raise SystemExit("::error::codex is not on the loopback fixture")
+          if 'model = "alloto-loopback-fixture-model"' not in config:
+              raise SystemExit("::error::codex did not select the fixture model")
+          if 'approval_policy = "never"' not in config:
+              raise SystemExit("::error::codex configure dropped an unrelated setting")
+          if "api.alloto.ai" in config:
+              raise SystemExit("::error::codex reached the production origin")
+          if json.load(open(auth_path, encoding="utf-8")) != {"OPENAI_API_KEY": key}:
+              raise SystemExit("::error::codex auth is not the synthetic key")
+          print("codex config and auth are loopback-only")
+          PY
+          fi
+
+          profile="$c/client.sb"
+          test ! -L "$profile"
+          {
+            printf '(version 1)\n'
+            printf '(allow default)\n'
+            printf '(deny network*)\n'
+            printf '(allow network-outbound (remote ip "localhost:%s"))\n' "$port"
+            for protected in \
+              "$original_home/.claude" \
+              "$original_home/.codex" \
+              "$original_home/Library/Application Support/Claude" \
+              "$original_home/Library/Application Support/Claude-3p" \
+              "$original_home/Library/Keychains" \
+              "$original_home/.ssh" \
+              "$original_home/.aws" \
+              "$original_home/.config/gcloud" \
+              "$original_home/.config/gh" \
+              "$original_home/.git-credentials" \
+              "$original_home/.netrc" \
+              "$original_home/.npmrc" \
+              "$original_home/.docker"; do
+              printf '(deny file-read* (subpath "%s"))\n' "$protected"
+              printf '(deny file-write* (subpath "%s"))\n' "$protected"
+            done
+          } >"$profile"
+          chmod 600 "$profile"
+          /usr/bin/sandbox-exec -f "$profile" /usr/bin/true
+
+          run_client() {
+            label=$1
+            /usr/bin/python3 - "$profile" "$client" "$bin" "$home" "$state_root" \
+              "$ALLOTO_CLI_SMOKE_ROOT/clients" "$ALLOTO_C_E2E_NODE_DIR" "$work" \
+              "$empty_mcp" "$c" "$label" <<'PY'
+          import os
+          import signal
+          import subprocess
+          import sys
+
+          profile, kind, binary, home, state, clients, node_dir, work, empty_mcp, outdir, label = sys.argv[1:12]
+          prompt = "Reply with exactly this line and do not use tools: Alloto loopback fixture response."
+          tmp = os.path.normpath(os.path.join(home, "..", "tmp"))
+          env = {
+              "HOME": home,
+              "CFFIXED_USER_HOME": home,
+              "TMPDIR": tmp + "/",
+              "TMP": tmp,
+              "TEMP": tmp,
+              "XDG_CONFIG_HOME": state + "/config",
+              "XDG_CACHE_HOME": state + "/cache",
+              "XDG_DATA_HOME": state + "/data",
+              "XDG_STATE_HOME": state + "/state",
+              "CLAUDE_CODE_TMPDIR": tmp,
+              "CLAUDE_TMPDIR": tmp,
+              "PATH": clients + "/bin:" + node_dir + ":/usr/bin:/bin:/usr/sbin:/sbin",
+              "LANG": "en_US.UTF-8",
+              "LC_ALL": "en_US.UTF-8",
+              "TERM": "dumb",
+              "NO_COLOR": "1",
+              "CI": "1",
+              "CFPREFERENCES_AVOID_DAEMON": "1",
+              "DISABLE_AUTOUPDATER": "1",
+              "DISABLE_TELEMETRY": "1",
+              "DISABLE_ERROR_REPORTING": "1",
+              "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+          }
+          if kind == "claude-code":
+              command = [binary, "-p", "--output-format", "text", "--tools", "",
+                         "--permission-mode", "dontAsk", "--strict-mcp-config",
+                         "--mcp-config", empty_mcp, prompt]
+          else:
+              command = [binary, "exec", "--json", "--skip-git-repo-check",
+                         "--strict-config", "--dangerously-bypass-approvals-and-sandbox",
+                         "-C", work, prompt]
+          out_path = os.path.join(outdir, label + ".out")
+          err_path = os.path.join(outdir, label + ".err")
+          with open(out_path, "wb") as out, open(err_path, "wb") as err:
+              proc = subprocess.Popen(
+                  ["/usr/bin/sandbox-exec", "-f", profile, *command],
+                  cwd=work,
+                  env=env,
+                  stdin=subprocess.DEVNULL,
+                  stdout=out,
+                  stderr=err,
+                  start_new_session=True,
+              )
+              try:
+                  code = proc.wait(timeout=180)
+              except subprocess.TimeoutExpired:
+                  os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                  proc.wait()
+                  code = 124
+          with open(os.path.join(outdir, label + ".pid"), "w", encoding="ascii") as pid:
+              pid.write(str(proc.pid))
+          print(f"{label}\t{code}")
+          raise SystemExit(0 if code == 0 else 1)
+          PY
+          }
+
+          set +e
+          run_client first
+          first_code=$?
+          set -e
+          printf 'run_first\t%s\n' "$first_code" >>"$c/steps.log"
+          test "$first_code" -eq 0
+          set +e
+          run_client restarted
+          restarted_code=$?
+          set -e
+          printf 'run_restarted\t%s\n' "$restarted_code" >>"$c/steps.log"
+          test "$restarted_code" -eq 0
+
+          first_pid=$(cat "$c/first.pid")
+          restarted_pid=$(cat "$c/restarted.pid")
+          case "$first_pid:$restarted_pid" in
+            *[!0-9:]* | :* | *:) echo "::error::a client pid is not numeric"; exit 1 ;;
+          esac
+          test "$first_pid" != "$restarted_pid"
+          grep -Fq "Alloto loopback fixture response." "$c/first.out"
+          grep -Fq "Alloto loopback fixture response." "$c/restarted.out"
+          if [ "$client" = "codex" ]; then
+            if grep -Eq '"type": *"(command_execution|mcp_tool_call|file_change|web_search)"' \
+              "$c/first.out" "$c/restarted.out"; then
+              echo "::error::codex reported a tool or network action"
+              exit 1
+            fi
+          fi
+          set +e
+          "${setup_env[@]}" "$bin" undo --client "$client" \
+            </dev/null >"$c/undo.json" 2>"$c/undo.err"
+          undo_code=$?
+          set -e
+          printf 'undo\t%s\n' "$undo_code" >>"$c/steps.log"
+          if [ "$undo_code" -ne 0 ]; then
+            echo "::error::the compiled CLI undo failed"
+            exit 1
+          fi
+          /usr/bin/python3 - "$client" "$c/undo.json" <<'PY'
+          import json
+          import sys
+
+          client, path = sys.argv[1:3]
+          report = json.load(open(path, encoding="utf-8"))
+          if report.get("schema_version") != 1 or report.get("command") != "undo":
+              raise SystemExit("::error::unexpected undo report envelope")
+          if report.get("error") is not None:
+              raise SystemExit("::error::undo reported a top-level error")
+          results = report.get("results")
+          if not isinstance(results, list) or len(results) != 1:
+              raise SystemExit("::error::undo did not return exactly one row")
+          row = results[0]
+          if row.get("client_id") != client or row.get("state") != "not_configured":
+              raise SystemExit("::error::undo did not restore the selected client")
+          if row.get("error") is not None:
+              raise SystemExit("::error::the undone row carries an error")
+          print("undo report ok")
+          PY
+          /usr/bin/python3 - "$c/key" "$c/first.out" "$c/first.err" \
+            "$c/restarted.out" "$c/restarted.err" "$c/configure.json" \
+            "$c/configure.err" "$c/undo.json" "$c/undo.err" \
+            "$ALLOTO_CLI_SMOKE_ROOT/c-version.err" <<'PY'
+          import pathlib
+          import sys
+
+          key = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip().encode()
+          for raw in sys.argv[2:]:
+              if key and key in pathlib.Path(raw).read_bytes():
+                  raise SystemExit("::error::the synthetic key appeared in a client or CLI output")
+          print("synthetic key absent from client and CLI output")
+          PY
+          cmp -s "$claude" "$c/claude.original" || {
+            echo "::error::claude-code config was not restored byte for byte"
+            exit 1
+          }
+          if [ "$client" = "codex" ]; then
+            cmp -s "$codex" "$c/codex.original" || {
+              echo "::error::codex config was not restored byte for byte"
+              exit 1
+            }
+            cmp -s "$auth" "$c/auth.original" || {
+              echo "::error::codex auth was not restored byte for byte"
+              exit 1
+            }
+          fi
+          /usr/bin/python3 - "$claude" "$codex" "$auth" "$claude_dir" "$codex_dir" "$state" <<'PY'
+          import os
+          import stat
+          import sys
+
+          files = sys.argv[1:4]
+          dirs = sys.argv[4:7]
+          for path in files:
+              if not os.path.exists(path):
+                  continue
+              info = os.lstat(path)
+              if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
+                  raise SystemExit(f"::error::unsafe restored file mode: {path}")
+          for path in dirs:
+              if not os.path.exists(path):
+                  continue
+              info = os.lstat(path)
+              if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
+                  raise SystemExit(f"::error::unsafe restored directory mode: {path}")
+          state = sys.argv[6]
+          if os.path.exists(state):
+              for base, subdirs, names in os.walk(state):
+                  info = os.lstat(base)
+                  if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                      raise SystemExit("::error::the restored state directory is not private")
+                  for name in subdirs:
+                      info = os.lstat(os.path.join(base, name))
+                      if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
+                          raise SystemExit("::error::a restored state subdirectory is not private")
+                  for name in names:
+                      path = os.path.join(base, name)
+                      info = os.lstat(path)
+                      if not stat.S_ISREG(info.st_mode):
+                          raise SystemExit("::error::a restored state entry is not a regular file")
+                      if name.endswith(".lock") and info.st_size == 0 and info.st_mode & 0o777 in (0o600, 0o644):
+                          continue
+                      if info.st_mode & 0o077:
+                          raise SystemExit("::error::a restored state file is accessible to group/other")
+          print("restored config/auth bytes and owner-only modes")
+          PY
+          printf 'restore\t0\n' >>"$c/steps.log"
+
+          {
+            echo "### Official client end-to-end proof (C, manual dispatch)"
+            echo ""
+            echo "Client: \`$client\`"
+            echo "Official source: \`$ALLOTO_C_E2E_TARBALL\` (latest npm registry release \`$ALLOTO_C_E2E_VERSION\`)."
+            echo "Observed \`--version\`: \`$ALLOTO_C_E2E_OBSERVED\`."
+            echo "Runner markers: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`, \`RUNNER_OS=macOS\`, \`RUNNER_ARCH=ARM64\`."
+            echo "The shared post step hashes the original \`.claude\`, \`.codex\`, and \`Library/Application Support/Claude*\` paths before and after."
+            echo ""
+            echo "| Step | Exit |"
+            echo "| --- | --- |"
+            awk -F '\t' '{ printf "| `%s` | %s |\n", $1, $2 }' "$c/steps.log"
+            echo ""
+            echo "Clients executed: 1/2. Not executed in this dispatch: \`$other\`."
+            echo "First pid: $first_pid; restarted pid: $restarted_pid (distinct processes)."
+            echo "Expected fixture model: \`alloto-loopback-fixture-model\`; protocol:"
+            if [ "$client" = "claude-code" ]; then
+              echo "\`/v1/messages\` (Anthropic Messages)."
+            else
+              echo "\`/v1/responses\` (OpenAI Responses)."
+            fi
+            if [ "${B_SELECTED:-false}" = "true" ]; then
+              echo "The B CLI setup smoke also ran in this dispatch."
+            else
+              echo "The B CLI setup smoke was not run (\`cli_setup_smoke=false\`)."
+            fi
+            echo ""
+            echo "Alloto's compiled test endpoint wrote the managed key/base/model; no CLI"
+            echo "or environment key/base/model override was passed to the client. Claude's model"
+            echo "was the pre-existing synthetic settings value that Alloto preserved; Codex's"
+            echo "model came from the loopback catalog through Alloto. The first and restarted"
+            echo "client processes have distinct pids and both received the fixture response."
+            echo "The outer Seatbelt allowed only \`localhost:$port\`; no other network was"
+            echo "reachable. The fixture accepted only the synthetic bearer, expected model,"
+            echo "and client protocol, and never logged the Authorization value. Undo restored"
+            echo "the original config/auth bytes and owner-only modes."
+            if [ "$client" = "claude-code" ]; then
+              echo "Claude ran with all built-in tools disabled; the prompt was inert."
+            else
+              echo "Codex's own inner sandbox was disabled only because this outer Seatbelt is"
+              echo "the actual boundary; the prompt was inert and the JSON event stream contains"
+              echo "no tool action."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "official client proof completed; undo restored original bytes and modes"
 
       - *hosted_post
 
