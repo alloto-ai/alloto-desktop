@@ -17,7 +17,7 @@
 #     inert public key,
 #   * serve one literal 127.0.0.1 catalog plus the exact app archive,
 #   * require the recognized compiled fixture confinement contract in source and
-#     the compiled fixture markers in both executables before any launch; the
+#     the role-specific compiled markers in both app/helper pairs before any launch; the
 #     baseline launch uses the fixture build's explicitly inert no-case mode
 #     (none of the three case variables) under an allowlisted private
 #     environment, never the ordinary production/session path,
@@ -41,9 +41,11 @@
 #     separate monotonic 30 s restore bound after candidate exit, and a distinct
 #     relaunched old process is live and windowed within a separate monotonic
 #     5 s relaunch bound, plus the helper rolled-back mark.
+#   * both positive cases require the exact durable helper PID/start to have
+#     exited naturally after the terminal phase/mark, before app-only teardown.
 #   * `tampered`: complete GET of the catalog and the altered artifact body
 #     (HEAD/disconnect never count), actual product
-#     `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` refusal, no
+#     `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity` event, no
 #     activation record or handoff, unchanged bundle inode/digest, and the exact
 #     same old PID/start alive and windowed.
 #
@@ -54,14 +56,9 @@
 # release, tag, or publication. It also never runs the app or signs bytes on a
 # developer machine.
 #
-# Fail closed: the reviewed prep commit does not provide the installed-app
-# in-place case interface, its compiled fixture confinement contract, the
-# Intel-capable hosted fixture, or a packager entry flag for the nondefault
-# feature. Preflight names every missing piece and exits non-zero before any
-# build, baseline, signing, or trigger. The current product no-ready fixture
-# exits the candidate after about 2 s (`child-exited`); it does not prove the
-# 30 s helper timeout, so the observer fails that case closed rather than
-# relaxing acceptance.
+# Fail closed: missing fixture confinement or required product ABI (typed
+# artifact verification event and exact helper identity) blocks preflight.
+# A candidate that exits early cannot prove the 30 s helper timeout.
 
 name: desktop-mac-inplace-intel-proof
 
@@ -304,15 +301,21 @@ jobs:
               continue
             fi
             echo "::group::case ${case} trigger and external observation"
-            if ! python3 -B scripts/release/mac-inplace-intel-proof/observe.py run \
+            case_rc=0
+            python3 -B scripts/release/mac-inplace-intel-proof/observe.py run \
               --repo "$GITHUB_WORKSPACE" \
               --manifest "$ALLOTO_INPLACE_ROOT/build/manifest.json" \
               --fixture-root "$ALLOTO_INPLACE_ROOT/fixture" \
               --case-root "$root" \
-              --case "$case"; then
+              --case "$case" || case_rc=$?
+            if [ "$case_rc" -ne 0 ]; then
               overall=1
             fi
             echo "::endgroup::"
+            if [ "$case_rc" -gt 1 ] || [ ! -f "$root/verdict.json" ]; then
+              echo "case=${case} cleanup not proven; skipping remaining triggers"
+              break
+            fi
           done
           exit "$overall"
 
@@ -362,10 +365,17 @@ jobs:
       - name: Remove the disposable proof root
         if: always()
         shell: bash
+        env:
+          BASELINES_OUTCOME: ${{ steps.baselines.outcome }}
+          CASES_OUTCOME: ${{ steps.cases.outcome }}
         run: |
           set -euo pipefail
           if [ -z "${ALLOTO_INPLACE_ROOT:-}" ]; then
             echo "no proof root was recorded; nothing to remove"
+            exit 0
+          fi
+          if [ "$CASES_OUTCOME" != "success" ] && [ "$BASELINES_OUTCOME" != "skipped" ]; then
+            echo "leaving the private proof root to ephemeral runner disposal after incomplete observation/teardown"
             exit 0
           fi
           runner_temp="$(cd "$RUNNER_TEMP" && pwd -P)"

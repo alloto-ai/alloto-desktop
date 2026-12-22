@@ -49,6 +49,9 @@ TRIAL_RECORD_KEYS = (
     "payload_sha256",
     "payload_size",
     "helper_sha256",
+    "helper_pid",
+    "helper_start_sec",
+    "helper_start_usec",
     "old_pid",
     "old_start_sec",
     "old_start_usec",
@@ -76,6 +79,7 @@ MARKER_CHECK = "ALLOTO_UPDATE_TEST_CHECK"
 MARKER_STAGED = "ALLOTO_UPDATE_TEST_STAGED"
 MARKER_RESTART_ARMED = "ALLOTO_UPDATE_TEST_RESTART_ARMED"
 MARKER_INTEGRITY_REJECTED = "ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED"
+ARTIFACT_INTEGRITY = "stage=download reason=artifact-integrity"
 MARKER_NO_READY = "ALLOTO_UPDATE_TEST_NO_READY"
 MARKER_REFUSED = "ALLOTO_UPDATE_TEST_REFUSED"
 MARKER_WINDOW_READY = "ALLOTO_UPDATE_WINDOW_READY"
@@ -85,18 +89,20 @@ MARKER_ROLLED_BACK = "ALLOTO_INPLACE_ROLLED_BACK"
 MARKER_RECOVERY_REQUIRED = "ALLOTO_INPLACE_RECOVERY_REQUIRED"
 MARKER_INPLACE_ERROR = "ALLOTO_INPLACE_ERROR"
 
-# Exact sanitized markers/data that must be compiled into each fixture
-# executable. The ALLOTO_UPDATE_TEST_* markers are compiled only with the
-# inplace-update-test feature; the record schema and in-place marks prove the
-# matching product activation ABI is present.
-COMPILED_MARKERS = (
+# Check compiled evidence in its owning binary. The helper cannot prove the
+# app's feature-only confinement; the app does not emit helper results.
+APP_COMPILED_MARKERS = (
     MARKER_CHECK,
     MARKER_STAGED,
     MARKER_RESTART_ARMED,
     MARKER_INTEGRITY_REJECTED,
+    ARTIFACT_INTEGRITY,
     MARKER_NO_READY,
     MARKER_REFUSED,
     MARKER_WINDOW_READY,
+    MARKER_WINDOW_READY_FAILED,
+)
+HELPER_COMPILED_MARKERS = (
     MARKER_COMMITTED,
     MARKER_ROLLED_BACK,
     MARKER_RECOVERY_REQUIRED,
@@ -180,6 +186,7 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         "fixture_installed_matches",
         'target_arch = "x86_64"',
         MARKER_INTEGRITY_REJECTED,
+        ARTIFACT_INTEGRITY,
         MARKER_REFUSED,
         MARKER_CHECK,
         MARKER_STAGED,
@@ -237,8 +244,13 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         "struct TrialRecord",
     ):
         need("updater/inplace.rs", updater_inplace, token)
+    trial_record = re.search(r"struct TrialRecord\s*\{([^}]+)\}", updater_inplace)
     for key in TRIAL_RECORD_KEYS:
-        need("updater/inplace.rs TrialRecord", updater_inplace, key)
+        need_pattern(
+            "updater/inplace.rs TrialRecord",
+            trial_record.group(1) if trial_record else "",
+            rf"(?m)^\s*{key}\s*:",
+        )
     env_block = re.search(
         r"const UPDATE_TEST_ENV[^=]*=\s*\[(.*?)\];", updater_inplace, flags=re.DOTALL
     )
@@ -254,10 +266,10 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
     return problems
 
 
-def compiled_marker_problems(payload: bytes) -> list[str]:
+def compiled_marker_problems(payload: bytes, markers: tuple[str, ...]) -> list[str]:
     """Return compiled fixture contract markers absent from executable bytes."""
     return [
         f"executable is missing compiled fixture marker {marker!r}"
-        for marker in COMPILED_MARKERS
+        for marker in markers
         if marker.encode("utf-8") not in payload
     ]

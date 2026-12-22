@@ -33,7 +33,7 @@ Cases:
   installed new executable is live and owns one window at the same path, the
   original old process is gone, and the state holds stable.
 * ``no-ready``: the candidate new process must be externally observed launched
-  without ever painting a window, stay alive through the helper's 30 s
+  with unambiguous zero-window probes, stay alive through the helper's 30 s
   readiness timeout, and exit; the durable record must record the terminal
   ``rolled-back`` phase with failure ``window-timeout`` (never ``child-exited``);
   the old bundle must be restored on disk within a separate monotonic 30 s
@@ -41,13 +41,13 @@ Cases:
   to the restored hashed file must be live and windowed within a separate
   monotonic 5 s relaunch bound; the ``ALLOTO_INPLACE_ROLLED_BACK`` marker and
   the complete phase evidence must be present and the state must hold stable.
-  The current product defect (child exits after about 2 s with
-  ``child-exited``) fails closed here instead of passing.
+  The exact durable helper identity must be gone naturally after the terminal
+  state in both positive cases, before the observer signals any process.
 * ``tampered``: the exact signed catalog is served but the artifact body is
   altered by one byte; both the catalog and the altered artifact must be
   delivered as complete GET bodies (not HEAD or a disconnect), the product log
   must contain the actual ``ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED
-  stage=download`` refusal and no staging/activation/helper mark, no durable
+  stage=download reason=artifact-integrity`` event and no staging/activation/helper mark, no durable
   activation record may exist, and the installed old bundle's inode and digest
   must remain unchanged with the exact same original PID/start alive and
   windowed and no handoff.
@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -74,6 +75,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from contract import (  # noqa: E402
     ACTIVATION_DIR,
+    APP_COMPILED_MARKERS,
+    ARTIFACT_INTEGRITY,
     CASE_ENV_CASE,
     CASE_ENV_NAMES,
     CASE_ENV_PORT,
@@ -81,6 +84,7 @@ from contract import (  # noqa: E402
     CASE_VALUES,
     DEFAULT_FEATURE,
     HELPER_NAME,
+    HELPER_COMPILED_MARKERS,
     HELPER_READY_TIMEOUT_SECONDS,
     MARKER_CHECK,
     MARKER_COMMITTED,
@@ -285,12 +289,15 @@ def proc_pidpath(pid: int) -> str | None:
         return None
 
 
-def process_bsd_info(pid: int) -> dict | None:
+def process_bsd_info(pid: int, *, strict: bool = False) -> dict | None:
     info = _ProcBsdInfo()
     size = ctypes.sizeof(info)
     ctypes.set_errno(0)
     result = _proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, ctypes.byref(info), size)
     if result != size or int(info.pbi_pid) != pid:
+        error = ctypes.get_errno()
+        if strict and not (result <= 0 and error == errno.ESRCH):
+            fail(f"ambiguous PID/start probe for {pid}: size={result}, errno={error}")
         return None
     return {
         "pid": int(info.pbi_pid),
@@ -315,7 +322,7 @@ def record_key(record: dict) -> tuple[int, int, int]:
 
 
 def lookup_alive(key: tuple[int, int, int]) -> dict | None:
-    bsd = process_bsd_info(key[0])
+    bsd = process_bsd_info(key[0], strict=True)
     if bsd is None:
         return None
     if (bsd["start_sec"], bsd["start_usec"]) != (key[1], key[2]):
@@ -476,6 +483,7 @@ def bundle_identity_equal(left: dict | None, right: dict | None) -> bool:
         and lh["dev"] == rh["dev"]
         and lh["ino"] == rh["ino"]
         and lh["size"] == rh["size"]
+        and lh["mtime_ns"] == rh["mtime_ns"]
         and lh["sha256"] == rh["sha256"]
     )
     return (
@@ -542,12 +550,27 @@ def resolve_executable_image(pid: int, registry: IdentityRegistry, current_execu
         )
     if not matches:
         return None
-    identities = {(match["sha256"], match["version"]) for match in matches}
+    identities = {(match["dev"], match["ino"], match["path"]) for match in matches}
     if len(identities) != 1:
         fail(f"pid {pid} maps more than one known application executable identity: {sorted(identities)}")
     image = matches[0]
     image["proc_pidpath"] = proc_pidpath(pid)
     return image
+
+
+def image_at_install(record: dict, executable: Path, bundle: dict | None, version: str, sha: str) -> bool:
+    image = record.get("image")
+    return bool(
+        bundle is not None
+        and bundle["version"] == version
+        and bundle["executable"]["sha256"] == sha
+        and image is not None
+        and image["version"] == version
+        and image["sha256"] == sha
+        and image["installed_identity_match"]
+        and (image["dev"], image["ino"]) == (bundle["executable"]["dev"], bundle["executable"]["ino"])
+        and record["proc_pidpath"] == image["proc_pidpath"] == image["path"] == str(executable)
+    )
 
 
 def inspect_static(app: Path, expected_version: str, expected_sha: str, repo: Path) -> dict:
@@ -810,7 +833,7 @@ def discover_app_processes(
                     include = True
         if not include:
             continue
-        bsd = process_bsd_info(pid)
+        bsd = process_bsd_info(pid, strict=True)
         if bsd is None:
             continue
         key = identity_key(bsd)
@@ -822,7 +845,11 @@ def discover_app_processes(
                 continue
         alive = bsd["status"] != SZOMB
         image = resolve_executable_image(pid, registry, current_executable) if alive else None
-        window = window_for(helper, pid) if alive else None
+        window_probed = alive and (image is not None or runtime == installed_executable_text)
+        window = window_for(helper, pid) if window_probed else None
+        window_observed = time.monotonic() if window_probed else None
+        if alive:
+            alive = lookup_alive(key) is not None
         record = {
             "pid": bsd["pid"],
             "ppid": bsd["ppid"],
@@ -834,7 +861,9 @@ def discover_app_processes(
         }
         if image is not None:
             record["image"] = image
-        if window is not None:
+        if alive and window_observed is not None:
+            record["window_observed_monotonic"] = window_observed
+        if alive and window is not None:
             record["window"] = window
         records.append(record)
         if alive:
@@ -883,9 +912,8 @@ def parse_markers(lines: list[str]) -> dict:
             parsed["staged_versions"].append(line[len(MARKER_STAGED + " version="):])
         elif line.startswith(MARKER_RESTART_ARMED + " version="):
             parsed["restart_armed_versions"].append(line[len(MARKER_RESTART_ARMED + " version="):])
-        elif line.startswith(MARKER_INTEGRITY_REJECTED + " "):
-            stage = line[len(MARKER_INTEGRITY_REJECTED + " "):]
-            parsed["integrity_rejected_stages"].append(stage)
+        elif line == MARKER_INTEGRITY_REJECTED or line.startswith(MARKER_INTEGRITY_REJECTED + " "):
+            parsed["integrity_rejected_stages"].append(line.removeprefix(MARKER_INTEGRITY_REJECTED).removeprefix(" "))
         elif line == MARKER_NO_READY:
             parsed["no_ready"] += 1
         elif line.startswith(MARKER_REFUSED + " "):
@@ -914,6 +942,25 @@ def failure_markers(parsed: dict) -> list[str]:
     if parsed["inplace_error"]:
         found.append("ALLOTO_INPLACE_ERROR")
     return found
+
+
+def tamper_handoff(
+    case_root: Path, records: list[dict], original_key: tuple[int, int, int], parsed: dict
+) -> bool:
+    activation = case_root / UPDATER_DIR / ACTIVATION_DIR
+    return bool(
+        activation.is_symlink()
+        or (activation.exists() and any(activation.iterdir()))
+        or any((case_root / INSTALLED_APP.parent).glob(".alloto-inplace-*"))
+        or any(record_key(record) != original_key for record in records)
+        or parsed["staged_versions"]
+        or parsed["restart_armed_versions"]
+        or parsed["committed"]
+        or parsed["rolled_back"]
+        or parsed["window_ready"]
+        or parsed["no_ready"]
+        or failure_markers(parsed)
+    )
 
 
 def activation_records(
@@ -1013,6 +1060,7 @@ def validate_state_record(
         or record["old_start_usec"] != original_key[2]
     ):
         fail("product activation record old_pid/old_start does not match the original launched old process")
+    exact_helper_key(record)
     child_pid = record.get("child_pid")
     child_sec = record.get("child_start_sec")
     child_usec = record.get("child_start_usec")
@@ -1038,28 +1086,68 @@ def validate_state_record(
         fail("the copied helper digest does not match the product activation record helper_sha256")
 
 
-def verify_contract(repo: Path, executables: list[tuple[str, Path]], feature: str | None = None) -> dict:
+def exact_helper_key(record: dict) -> tuple[int, int, int] | None:
+    pid, sec, usec = (record[name] for name in ("helper_pid", "helper_start_sec", "helper_start_usec"))
+    if pid is None and sec is None and usec is None and record["phase"] == "prepared":
+        return None
+    if (
+        any(type(value) is not int for value in (pid, sec, usec))
+        or not 0 < pid < 2**31
+        or sec <= 0
+        or not 0 <= usec < 1_000_000
+        or (pid, sec, usec) == (record["old_pid"], record["old_start_sec"], record["old_start_usec"])
+        or (pid, sec, usec) == (record["child_pid"], record["child_start_sec"], record["child_start_usec"])
+    ):
+        fail("product activation record lacks a distinct exact helper PID/start identity")
+    return pid, sec, usec
+
+
+def terminal_helper_exit(
+    record: dict, key: tuple[int, int, int], phase: str, marked: bool, t0: float
+) -> dict | None:
+    if record["phase"] != phase or not marked:
+        return None
+    if exact_helper_key(record) != key:
+        fail("the terminal activation record changed the exact helper identity")
+    terminal_observed = time.monotonic() - t0
+    if lookup_alive(key) is not None:
+        return None
+    return {
+        "identity": identity_record(key),
+        "txn": record["txn"],
+        "phase": phase,
+        "terminal_observed_elapsed": terminal_observed,
+        "exit_confirmed_elapsed": time.monotonic() - t0,
+    }
+
+
+def verify_contract(repo: Path, bundles: list[tuple[str, Path]], feature: str | None = None) -> dict:
     source_problems = fixture_source_problems(repo, feature or os.environ.get("ALLOTO_INPLACE_FIXTURE_FEATURE", DEFAULT_FEATURE))
     if source_problems:
         fail(
             "the recognized compiled fixture confinement contract is absent or incomplete; "
             "refusing any launch: " + "; ".join(source_problems)
         )
-    embedded: list[str] = []
-    for label, executable in executables:
-        if executable.is_symlink() or not executable.is_file():
-            fail(f"the {label} executable is missing or not a regular file: {executable}")
-        try:
-            payload = executable.read_bytes()
-        except OSError as error:
-            fail(f"cannot read the {label} executable {executable}: {error}")
-        marker_problems = compiled_marker_problems(payload)
-        if marker_problems:
-            fail(
-                f"the {label} executable does not carry the compiled fixture contract markers; "
-                "refusing any launch: " + "; ".join(marker_problems)
-            )
-        embedded.append(label)
+    embedded: dict[str, list[str]] = {"app": [], "helper": []}
+    for label, bundle in bundles:
+        for role, relative, marks in (
+            ("app", EXECUTABLE_REL, APP_COMPILED_MARKERS),
+            ("helper", HELPER_REL, HELPER_COMPILED_MARKERS),
+        ):
+            executable = bundle / relative
+            if executable.is_symlink() or not executable.is_file():
+                fail(f"the {label} {role} is missing or not a regular file: {executable}")
+            try:
+                payload = executable.read_bytes()
+            except OSError as error:
+                fail(f"cannot read the {label} {role} {executable}: {error}")
+            marker_problems = compiled_marker_problems(payload, marks)
+            if marker_problems:
+                fail(
+                    f"the {label} {role} lacks compiled fixture evidence; refusing any launch: "
+                    + "; ".join(marker_problems)
+                )
+            embedded[role].append(label)
     return {
         "feature": feature or os.environ.get("ALLOTO_INPLACE_FIXTURE_FEATURE", DEFAULT_FEATURE),
         "source_contract": "recognized",
@@ -1072,6 +1160,8 @@ def stop_app_processes(
     observed_keys: set[tuple[int, int, int]],
     installed_app: Path,
     timeout: float = 10.0,
+    *,
+    normal_app: tuple[int, int, int] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     case_root_text = str(case_root)
     prefix = case_root_text + "/"
@@ -1097,7 +1187,7 @@ def stop_app_processes(
                         include = True
             if not include:
                 continue
-            bsd = process_bsd_info(pid)
+            bsd = process_bsd_info(pid, strict=True)
             if bsd is None or bsd["status"] == SZOMB:
                 continue
             key = identity_key(bsd)
@@ -1108,10 +1198,14 @@ def stop_app_processes(
                 if not under_root:
                     continue
             alive.append((pid, key))
+        if normal_app is not None and any(key != normal_app for _, key in alive):
+            fail("normal app-only teardown found another live fixture process; refusing to signal it")
         return alive
 
     stopped: list[dict] = []
     for pid, key in living():
+        if lookup_alive(key) is None:
+            continue
         try:
             os.kill(pid, signal.SIGTERM)
             stopped.append({**identity_record(key), "signal": "TERM"})
@@ -1123,6 +1217,8 @@ def stop_app_processes(
             break
         time.sleep(0.2)
     for pid, key in living():
+        if lookup_alive(key) is None:
+            continue
         try:
             os.kill(pid, signal.SIGKILL)
             stopped.append({**identity_record(key), "signal": "KILL"})
@@ -1176,8 +1272,8 @@ def baseline(args: argparse.Namespace) -> int:
     contract = verify_contract(
         args.repo,
         [
-            ("old", old_app / EXECUTABLE_REL),
-            ("new", new_app / EXECUTABLE_REL),
+            ("old", old_app),
+            ("new", new_app),
         ],
     )
 
@@ -1197,7 +1293,7 @@ def baseline(args: argparse.Namespace) -> int:
     facts = bundle_state(installed_app, digest_cache)
     if facts is None or facts["version"] != expected_version or facts["executable"]["sha256"] != expected_sha:
         fail("the copied old baseline does not have the expected version and executable digest")
-    verify_contract(args.repo, [("installed old", installed_app / EXECUTABLE_REL)])
+    verify_contract(args.repo, [("installed old", installed_app)])
     helper_binary = compile_window_helper(args.repo, case_root)
     registry = IdentityRegistry()
     registry.register(facts["executable"], expected_version)
@@ -1356,12 +1452,11 @@ def run_case(args: argparse.Namespace) -> int:
     current_bundle = bundle_state(installed_app, digest_cache)
     if not bundle_identity_equal(current_bundle, prepared_bundle):
         fail("the installed old bundle no longer matches the prepared baseline identity before the trigger")
-    new_executable = Path(new.get("app", "")) / EXECUTABLE_REL
     contract = verify_contract(
         args.repo,
         [
-            ("installed old", executable),
-            ("new candidate", new_executable),
+            ("installed old", installed_app),
+            ("new candidate", Path(new.get("app", ""))),
         ],
     )
 
@@ -1424,13 +1519,22 @@ def run_case(args: argparse.Namespace) -> int:
     stop_reason = "timeout"
     samples = 0
     candidate: dict | None = None
+    candidate_last_alive: float | None = None
     candidate_exit_elapsed: float | None = None
+    last_candidate_bundle_probe_started: float | None = None
     restored_bundle_elapsed: float | None = None
     restored_bundle_state: dict | None = None
     relaunch: dict | None = None
     new_ready_seen = False
     restore_bound_ok: bool | None = None
     relaunch_bound_ok: bool | None = None
+    typed_rejection_observed: float | None = None
+    unchanged_window: int | None = None
+    final_tamper_handoff_absent = False
+    recorded_helper: tuple[int, int, int] | None = None
+    recorded_txn: str | None = None
+    helper_exit: dict | None = None
+    normal_app: tuple[int, int, int] | None = None
     t0 = time.monotonic()
 
     try:
@@ -1472,7 +1576,13 @@ def run_case(args: argparse.Namespace) -> int:
                 if elapsed >= deadline_elapsed:
                     break
                 launch_process.poll()
+                bundle_probe_started = time.monotonic() - t0
                 bundle = bundle_state(installed_app, digest_cache)
+                if (
+                    case == "no-ready" and restored_bundle_elapsed is None and bundle is not None
+                    and bundle["version"] == new_version and bundle["executable"]["sha256"] == new_sha
+                ):
+                    last_candidate_bundle_probe_started = bundle_probe_started
                 if bundle is not None:
                     registry.register(bundle["executable"], bundle["version"])
                 current_executable = bundle["executable"] if bundle is not None else None
@@ -1542,6 +1652,7 @@ def run_case(args: argparse.Namespace) -> int:
 
                 assert trigger_log is not None
                 markers = parse_markers(read_complete_lines(trigger_log))
+                markers_observed = time.monotonic() - t0
                 state_records = activation_records(
                     case_root,
                     installed_app,
@@ -1550,12 +1661,24 @@ def run_case(args: argparse.Namespace) -> int:
                     new_archive_size,
                     original_key,
                 )
+                state_observed = time.monotonic() - t0
+                if len(state_records) > 1:
+                    fail("more than one durable activation record appeared")
                 for record in state_records:
+                    key = exact_helper_key(record)
+                    if recorded_txn is not None and record["txn"] != recorded_txn:
+                        fail("the durable activation transaction changed")
+                    recorded_txn = record["txn"]
+                    if recorded_helper is not None and key != recorded_helper:
+                        fail("the durable activation record changed its helper identity")
+                    recorded_helper = key
+                    if record["helper_sha256"] != prepared_bundle["helper"]["sha256"]:
+                        fail("the durable record does not bind the copied helper to the gated installed old helper")
                     history = phase_history.setdefault(record["txn"], [])
                     if not history or history[-1]["phase"] != record["phase"]:
                         history.append(
                             {
-                                "observed_elapsed": round(elapsed, 3),
+                                "observed_elapsed": round(state_observed, 3),
                                 "phase": record["phase"],
                                 "failure": record["failure"],
                                 "child_pid": record["child_pid"],
@@ -1571,6 +1694,13 @@ def run_case(args: argparse.Namespace) -> int:
                 original_alive = lookup_alive(original_key) is not None
                 alive_records = [record for record in records if record["alive"]]
                 fatal_markers = failure_markers(markers)
+                elapsed = time.monotonic() - t0
+                if elapsed >= deadline_elapsed:
+                    break
+                helper_exit = None
+                if case != "tampered" and recorded_helper is not None and state_records:
+                    phase, mark = ("committed", "committed") if case == "ready" else ("rolled-back", "rolled_back")
+                    helper_exit = terminal_helper_exit(state_records[0], recorded_helper, phase, bool(markers[mark]), t0)
 
                 if case == "tampered":
                     if not bundle_identity_equal(bundle, prepared_bundle):
@@ -1579,29 +1709,8 @@ def run_case(args: argparse.Namespace) -> int:
                     if not original_alive:
                         failure_reason = "the original old process exited during the tampered case"
                         break
-                    handoff_process = None
-                    for record in records:
-                        key = record_key(record)
-                        image = record.get("image")
-                        if record["alive"] and key != original_key and (
-                            image is not None or record.get("window") is not None
-                        ):
-                            handoff_process = record
-                            break
-                        if image is not None and image["sha256"] != old_sha:
-                            handoff_process = record
-                            break
-                    if handoff_process is not None:
-                        failure_reason = (
-                            "another application process or executable image appeared during the "
-                            f"tampered case: pid {handoff_process['pid']}"
-                        )
-                        break
-                    if state_records:
-                        failure_reason = "a durable activation record appeared during the tampered case"
-                        break
-                    if fatal_markers:
-                        failure_reason = f"product failure markers appeared during the tampered case: {fatal_markers}"
+                    if state_records or tamper_handoff(case_root, records, original_key, markers):
+                        failure_reason = "activation, another fixture process, or handoff evidence appeared during the tampered case"
                         break
                     bad_refused = [
                         entry
@@ -1611,63 +1720,44 @@ def run_case(args: argparse.Namespace) -> int:
                     if bad_refused:
                         failure_reason = f"unexpected product refusal markers during the tampered case: {bad_refused}"
                         break
-                    if (
-                        markers["staged_versions"]
-                        or markers["restart_armed_versions"]
-                        or markers["committed"]
-                        or markers["rolled_back"]
-                        or markers["window_ready"]
-                        or markers["no_ready"]
+                    integrity = markers["integrity_rejected_stages"]
+                    if integrity and integrity != [ARTIFACT_INTEGRITY]:
+                        failure_reason = f"unexpected integrity evidence in the tampered case: {integrity}"
+                        break
+                    if integrity and typed_rejection_observed is None:
+                        typed_rejection_observed = markers_observed
+                        verdict["timings"]["typed_integrity_rejection_observed"] = round(markers_observed, 3)
+                    delivered = snapshot["first_complete_monotonic"]
+                    for kind in ("catalog", "artifact"):
+                        if delivered.get(kind, t0 + elapsed) - t0 > TAMPER_ARTIFACT_DEADLINE:
+                            fail(f"no timely complete GET of the {kind} body")
+                    artifact_completed = delivered.get("artifact")
+                    if artifact_completed is not None and (
+                        (typed_rejection_observed if typed_rejection_observed is not None else elapsed)
+                        - (artifact_completed - t0) > TAMPER_REJECTION_DEADLINE
                     ):
-                        failure_reason = "staging, restart, or handoff markers appeared during the tampered case"
-                        break
-                    integrity_download = "stage=download" in markers["integrity_rejected_stages"]
-                    integrity_check = "stage=check" in markers["integrity_rejected_stages"]
-                    if integrity_check:
-                        failure_reason = (
-                            "the product rejected the catalog at stage=check instead of the tampered artifact at stage=download"
-                        )
-                        break
-                    catalog_complete = snapshot["complete_get"]["catalog"] >= 1
-                    artifact_complete = snapshot["complete_get"]["artifact"] >= 1
-                    if not catalog_complete and elapsed > TAMPER_ARTIFACT_DEADLINE:
-                        failure_reason = (
-                            f"the app never completed a GET of the catalog within {TAMPER_ARTIFACT_DEADLINE:.0f} s"
-                        )
-                        break
-                    if not artifact_complete and elapsed > TAMPER_ARTIFACT_DEADLINE:
-                        failure_reason = (
-                            "the app never completed a GET of the tampered artifact body within "
-                            f"{TAMPER_ARTIFACT_DEADLINE:.0f} s"
-                        )
-                        break
-                    if artifact_complete and not integrity_download:
-                        artifact_completed = snapshot["first_complete_monotonic"]["artifact"]
-                        if elapsed - (artifact_completed - t0) > TAMPER_REJECTION_DEADLINE:
-                            failure_reason = (
-                                "no ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download marker appeared "
-                                f"within {TAMPER_REJECTION_DEADLINE:.0f} s of the complete tampered GET"
-                            )
-                            break
+                        fail("no timely typed artifact-integrity rejection after the complete tampered GET")
                     original_record = next(
                         (record for record in records if record_key(record) == original_key and record["alive"]),
                         None,
                     )
+                    window = original_record.get("window") if original_record is not None else None
+                    if window is not None and image_at_install(original_record, executable, bundle, old_version, old_sha):
+                        if unchanged_window is None:
+                            unchanged_window = window["number"]
+                        elif window["number"] != unchanged_window:
+                            fail("the original old app's observed window changed in the tampered case")
+                    elif unchanged_window is not None:
+                        fail("the original old app lost its observed window or installed image in the tampered case")
                     if (
-                        catalog_complete
-                        and artifact_complete
-                        and integrity_download
-                        and original_record is not None
-                        and original_record.get("window") is not None
-                        and original_record.get("image") is not None
-                        and original_record["image"]["sha256"] == old_sha
-                        and original_record["image"]["version"] == old_version
-                        and original_record["image"]["installed_identity_match"]
+                        "catalog" in delivered and artifact_completed is not None and integrity
+                        and window is not None and unchanged_window is not None
                     ):
                         if complete_since is None:
                             complete_since = elapsed
                         elif elapsed - complete_since >= STABLE_HOLD:
                             stop_reason = "complete"
+                            normal_app = original_key
                             break
                     else:
                         complete_since = None
@@ -1709,10 +1799,10 @@ def run_case(args: argparse.Namespace) -> int:
                         and markers["committed"] >= 1
                     )
                     state_ok = False
-                    state_child_pid = None
+                    state_child_key = None
                     if len(state_records) == 1:
                         record = state_records[0]
-                        state_child_pid = record["child_pid"]
+                        state_child_key = (record["child_pid"], record["child_start_sec"], record["child_start_usec"])
                         state_ok = (
                             record["phase"] == "committed"
                             and record["failure"] is None
@@ -1720,15 +1810,7 @@ def run_case(args: argparse.Namespace) -> int:
                             and record["child_start_sec"] is not None
                             and record["child_start_usec"] is not None
                         )
-                    child_ok = False
-                    if state_ok and new_windowed:
-                        for record in new_windowed:
-                            if (
-                                record["pid"] == state_child_pid
-                                and record["start_sec"] == state_records[0]["child_start_sec"]
-                                and record["start_usec"] == state_records[0]["child_start_usec"]
-                            ):
-                                child_ok = True
+                    child_ok = any(record_key(record) == state_child_key for record in new_windowed)
                     complete = bool(
                         bundle_is_new
                         and new_windowed
@@ -1737,12 +1819,14 @@ def run_case(args: argparse.Namespace) -> int:
                         and markers_ok
                         and state_ok
                         and child_ok
+                        and helper_exit is not None
                     )
                     if complete:
                         if complete_since is None:
                             complete_since = elapsed
                         elif elapsed - complete_since >= STABLE_HOLD:
                             stop_reason = "complete"
+                            normal_app = state_child_key
                             break
                     else:
                         complete_since = None
@@ -1761,99 +1845,91 @@ def run_case(args: argparse.Namespace) -> int:
                             "refusal, integrity, window-ready, or committed markers appeared during the no-ready case"
                         )
                         break
-                    if len(state_records) > 1:
-                        failure_reason = "more than one durable activation record exists during the no-ready case"
-                        break
-                    new_ready_record = None
-                    for record in alive_records:
-                        if record_key(record) == original_key:
-                            continue
-                        image = record.get("image")
-                        if image is None or image["sha256"] != new_sha or image["version"] != new_version:
-                            continue
+                    new_images = [
+                        record for record in alive_records
+                        if record.get("image", {}).get("sha256") == new_sha
+                        or (candidate is not None and record_key(record) == candidate["key"])
+                    ]
+                    if len(new_images) > 1:
+                        fail("multiple live candidate identities in the no-ready case")
+                    if new_images:
+                        if candidate_exit_elapsed is not None:
+                            fail("a live candidate image appeared after the original candidate exited")
+                        record = new_images[0]
+                        key = record_key(record)
+                        if key == original_key or (candidate is not None and key != candidate["key"]):
+                            fail("the no-ready candidate identity changed")
                         if record.get("window") is not None:
-                            new_ready_record = record
-                            break
-                        if candidate is None:
-                            candidate = {
-                                "identity": identity_record(record_key(record)),
-                                "key": record_key(record),
-                                "image": image,
-                                "first_alive_elapsed": elapsed,
-                            }
-                            observed_keys.add(record_key(record))
-                    if new_ready_record is not None:
-                        new_ready_seen = True
-                        failure_reason = "the new version painted a ready window during the no-ready case"
-                        break
+                            new_ready_seen = True
+                            fail("the new version painted a window during the no-ready case")
+                        if "window_observed_monotonic" not in record or not image_at_install(
+                            record, executable, bundle, new_version, new_sha
+                        ):
+                            fail("no-ready candidate lacks a zero-window probe bound to the installed image")
+                        if not bundle_identity_equal(bundle, bundle_state(installed_app, digest_cache)):
+                            fail("the installed candidate bundle changed across the no-ready window probe")
+                        live_probe_started = time.monotonic() - t0
+                        if lookup_alive(key) is not None:
+                            observed_alive = time.monotonic() - t0
+                            if candidate is None:
+                                candidate = {
+                                    "identity": identity_record(key),
+                                    "key": key,
+                                    "image": record["image"],
+                                    "first_alive_elapsed": observed_alive,
+                                }
+                            # Use the beginning of the last successful live probe for conservative elapsed bounds.
+                            candidate_last_alive = live_probe_started
                     if candidate is not None and candidate_exit_elapsed is None:
-                        if lookup_alive(candidate["key"]) is None:
-                            candidate_exit_elapsed = elapsed
-                            verdict["timings"]["candidate_exit"] = round(elapsed, 3)
-                    if (
-                        candidate is not None
-                        and candidate_exit_elapsed is not None
-                        and restored_bundle_elapsed is None
-                        and bundle is not None
-                        and bundle["version"] == old_version
-                        and bundle["executable"]["sha256"] == old_sha
-                    ):
-                        restored_bundle_elapsed = elapsed
-                        restored_bundle_state = bundle
-                        registry.register(bundle["executable"], old_version)
-                        verdict["timings"]["old_bundle_restored"] = round(elapsed, 3)
+                        alive = lookup_alive(candidate["key"]) is not None
+                        observed_exit = time.monotonic() - t0
+                        if not alive:
+                            candidate_exit_elapsed = observed_exit
+                            verdict["timings"]["candidate_exit_confirmed"] = round(observed_exit, 3)
+                        elif not new_images:
+                            fail("the live no-ready candidate could not be observed unambiguously")
+                    if candidate_exit_elapsed is not None and restored_bundle_elapsed is None:
+                        restored = bundle_state(installed_app, digest_cache)
+                        observed_restore = time.monotonic() - t0
+                        assert candidate_last_alive is not None
+                        upper = observed_restore - candidate_last_alive
+                        if upper > NO_READY_RESTORE_BUDGET:
+                            fail("old bundle restoration was not proven within the separate 30 s bound after candidate exit")
+                        if bundle_identity_equal(restored, prepared_bundle):
+                            restored_bundle_elapsed = observed_restore
+                            restored_bundle_state = restored
+                            restore_bound_ok = True
+                            verdict["timings"]["old_bundle_restored"] = round(observed_restore, 3)
+                            verdict["timings"]["restore_after_candidate_exit_upper_bound"] = round(upper, 3)
                     if restored_bundle_elapsed is not None and relaunch is None:
+                        assert last_candidate_bundle_probe_started is not None
                         for record in alive_records:
                             key = record_key(record)
                             if key == original_key or (candidate is not None and key == candidate["key"]):
                                 continue
-                            image = record.get("image")
                             if (
-                                image is not None
-                                and image["version"] == old_version
-                                and image["sha256"] == old_sha
-                                and image["installed_identity_match"]
-                                and record.get("window") is not None
+                                record.get("window") is not None
+                                and bundle_identity_equal(bundle, restored_bundle_state)
+                                and image_at_install(record, executable, bundle, old_version, old_sha)
                             ):
+                                window_observed = record["window_observed_monotonic"] - t0
+                                if window_observed < restored_bundle_elapsed:
+                                    continue
+                                upper = window_observed - last_candidate_bundle_probe_started
+                                if upper > NO_READY_RELAUNCH_SLACK:
+                                    fail("the restored old window was not proven within the separate 5 s bound after restore")
                                 relaunch = {
                                     "identity": identity_record(key),
                                     "key": key,
-                                    "image": image,
+                                    "image": record["image"],
                                     "window": record["window"],
-                                    "first_windowed_elapsed": elapsed,
                                 }
-                                observed_keys.add(key)
-                                verdict["timings"]["restored_old_relaunch_window"] = round(elapsed, 3)
+                                verdict["timings"]["restored_old_relaunch_window"] = round(window_observed, 3)
+                                verdict["timings"]["relaunch_after_restore_upper_bound"] = round(upper, 3)
+                                relaunch_bound_ok = True
                                 break
-                    if candidate is not None and restored_bundle_elapsed is not None and restore_bound_ok is None:
-                        restore_bound_ok = (
-                            restored_bundle_elapsed - candidate_exit_elapsed <= NO_READY_RESTORE_BUDGET
-                            if candidate_exit_elapsed is not None
-                            else False
-                        )
-                        verdict["timings"]["restore_after_candidate_exit"] = round(
-                            restored_bundle_elapsed - (candidate_exit_elapsed or restored_bundle_elapsed), 3
-                        )
-                        if not restore_bound_ok:
-                            failure_reason = (
-                                "the old bundle was restored "
-                                f"{restored_bundle_elapsed - (candidate_exit_elapsed or restored_bundle_elapsed):.1f} s "
-                                f"after candidate exit, beyond the {NO_READY_RESTORE_BUDGET:.0f} s restore budget"
-                            )
-                            break
-                    if relaunch is not None and restored_bundle_elapsed is not None and relaunch_bound_ok is None:
-                        relaunch_bound_ok = (
-                            relaunch["first_windowed_elapsed"] - restored_bundle_elapsed <= NO_READY_RELAUNCH_SLACK
-                        )
-                        verdict["timings"]["relaunch_after_restore"] = round(
-                            relaunch["first_windowed_elapsed"] - restored_bundle_elapsed, 3
-                        )
-                        if not relaunch_bound_ok:
-                            failure_reason = (
-                                "the restored old version was not relaunched and windowed within "
-                                f"{NO_READY_RELAUNCH_SLACK:.0f} s of the old bundle restore"
-                            )
-                            break
+                        if relaunch is None and time.monotonic() - t0 - restored_bundle_elapsed > NO_READY_RELAUNCH_SLACK:
+                            fail("no unambiguous old-app window was observed after restoration within the 5 s bound")
                     helper_rolled_back = markers["rolled_back"] >= 1
                     state_final = len(state_records) == 1 and state_records[0]["phase"] == "rolled-back"
                     if state_final and helper_rolled_back:
@@ -1861,18 +1937,18 @@ def run_case(args: argparse.Namespace) -> int:
                         if record["failure"] != "window-timeout":
                             failure_reason = (
                                 f"the product durable record recorded failure {record['failure']!r} instead of "
-                                f"'window-timeout'; the candidate exited before the {HELPER_READY_TIMEOUT_SECONDS} s "
-                                "helper timeout and this does not prove the timeout recovery path"
+                                "'window-timeout'; this does not prove the timeout recovery path"
                             )
                             break
                         if candidate is None or candidate_exit_elapsed is None:
                             failure_reason = "the candidate process was never externally observed launched and exiting"
                             break
-                        candidate_span = candidate_exit_elapsed - candidate["first_alive_elapsed"]
-                        verdict["timings"]["candidate_alive"] = round(candidate_span, 3)
+                        assert candidate_last_alive is not None
+                        candidate_span = candidate_last_alive - candidate["first_alive_elapsed"]
+                        verdict["timings"]["candidate_alive_lower_bound"] = round(candidate_span, 3)
                         if candidate_span < HELPER_READY_TIMEOUT_SECONDS - NO_READY_TIMEOUT_TOLERANCE:
                             failure_reason = (
-                                f"the candidate stayed alive only {candidate_span:.1f} s; this does not prove the "
+                                f"only {candidate_span:.1f} s of candidate liveness was confirmed; this does not prove the "
                                 f"{HELPER_READY_TIMEOUT_SECONDS} s helper timeout"
                             )
                             break
@@ -1898,26 +1974,15 @@ def run_case(args: argparse.Namespace) -> int:
                         for record in alive_records:
                             if record_key(record) != relaunch["key"]:
                                 continue
-                            image = record.get("image")
-                            if (
-                                image is not None
-                                and image["version"] == old_version
-                                and image["sha256"] == old_sha
-                                and image["installed_identity_match"]
-                                and record.get("window") is not None
-                            ):
+                            if record.get("window") is not None and image_at_install(record, executable, bundle, old_version, old_sha):
                                 relaunch_alive_windowed = True
                     any_new_alive = any(
                         record["image"]["sha256"] == new_sha
                         for record in alive_records
                         if record.get("image") is not None
                     )
-                    current_bundle_old = (
-                        bundle is not None
-                        and bundle["version"] == old_version
-                        and bundle["executable"]["sha256"] == old_sha
-                    )
-                    original_gone = lookup_alive(original_key) is None
+                    current_bundle_old = bundle_identity_equal(bundle, restored_bundle_state)
+                    original_gone = not original_alive
                     spawned_seen = any(
                         any(entry["phase"] == "spawned" for entry in history)
                         for history in phase_history.values()
@@ -1936,12 +2001,14 @@ def run_case(args: argparse.Namespace) -> int:
                         and spawned_seen
                         and restore_bound_ok is True
                         and relaunch_bound_ok is True
+                        and helper_exit is not None
                     )
                     if complete:
                         if complete_since is None:
                             complete_since = elapsed
                         elif elapsed - complete_since >= STABLE_HOLD:
                             stop_reason = "complete"
+                            normal_app = relaunch["key"]
                             break
                     else:
                         complete_since = None
@@ -1981,14 +2048,48 @@ def run_case(args: argparse.Namespace) -> int:
                 )
         final_phase_history = phase_history
         final_snapshot = server.snapshot()
+        if case == "tampered":
+            assert original_key is not None
+            final_tamper_handoff_absent = not tamper_handoff(case_root, final_records, original_key, final_markers)
+            if stop_reason == "complete" and (
+                not final_tamper_handoff_absent
+                or not bundle_identity_equal(bundle_state(installed_app, digest_cache), prepared_bundle)
+                or lookup_alive(original_key) is None
+            ):
+                fail("the original bundle, process or absence of handoff did not hold before tampered case teardown")
+        if stop_reason == "complete" and case != "tampered":
+            phase, mark = ("committed", "committed") if case == "ready" else ("rolled-back", "rolled_back")
+            if (
+                len(final_state_records) != 1 or recorded_helper is None or helper_exit is None
+                or final_state_records[0]["txn"] != recorded_txn
+                or final_state_records[0]["helper_sha256"] != prepared_bundle["helper"]["sha256"]
+                or terminal_helper_exit(final_state_records[0], recorded_helper, phase, bool(final_markers[mark]), t0) is None
+            ):
+                helper_exit = None
+                fail("the terminal state and exact helper's natural exit were not corroborated before teardown")
+            if case == "no-ready" and (candidate is None or lookup_alive(candidate["key"]) is not None):
+                fail("the exact no-ready candidate was not confirmed gone before teardown")
     except Exception as error:
         failure_reason = f"observation error: {error}"
     finally:
-        server.stop()
-        stopped, remaining = stop_app_processes(case_root, observed_keys, installed_app)
-        if launch_process is not None:
-            launch_process.poll()
-        verdict["cleanup"] = {"stopped": stopped, "remaining": remaining}
+        normal = stop_reason == "complete" and failure_reason is None and normal_app is not None
+        cleanup_ok = False
+        verdict["cleanup"] = {"mode": "normal-app-only" if normal else "failure-cleanup"}
+        try:
+            server.stop()
+            if normal and recorded_helper is not None and lookup_alive(recorded_helper) is not None:
+                fail("the exact helper is still live before normal teardown; refusing to signal it")
+            stopped, remaining = stop_app_processes(
+                case_root, observed_keys, installed_app, normal_app=normal_app if normal else None
+            )
+            if launch_process is not None:
+                launch_process.poll()
+            verdict["cleanup"].update(stopped=stopped, remaining=remaining)
+            cleanup_ok = not remaining
+        except (ObserveError, OSError, subprocess.SubprocessError) as error:
+            verdict["cleanup"]["error"] = str(error)
+        if not cleanup_ok:
+            failure_reason = (failure_reason + "; " if failure_reason else "") + "scoped cleanup not proven"
         if final_snapshot == {}:
             final_snapshot = server.snapshot()
 
@@ -2018,6 +2119,7 @@ def run_case(args: argparse.Namespace) -> int:
     ]
     verdict["samples"] = {"drawn": samples, "stop_reason": stop_reason}
     verdict["markers"] = final_markers
+    verdict["helper_natural_exit_before_cleanup"] = helper_exit
     verdict["state_records"] = [
         {key: value for key, value in record.items() if not key.startswith("_")}
         for record in final_state_records
@@ -2057,6 +2159,8 @@ def run_case(args: argparse.Namespace) -> int:
     checks["contract_recognized"] = bool(contract.get("source_contract"))
     checks["catalog_complete_get"] = final_snapshot.get("complete_get", {}).get("catalog", 0) >= 1
     checks["artifact_complete_get"] = final_snapshot.get("complete_get", {}).get("artifact", 0) >= 1
+    if case != "tampered":
+        checks["exact_helper_natural_exit_before_cleanup"] = helper_exit is not None
     passed = False
 
     if case == "ready":
@@ -2140,6 +2244,7 @@ def run_case(args: argparse.Namespace) -> int:
             and only_new_bound
             and markers_ok
             and state_ok
+            and helper_exit is not None
             and checks["catalog_complete_get"]
             and checks["artifact_complete_get"]
         )
@@ -2150,22 +2255,14 @@ def run_case(args: argparse.Namespace) -> int:
             )
 
     elif case == "no-ready":
-        final_bundle_old = (
-            final_state is not None
-            and final_state["version"] == old_version
-            and final_state["executable"]["sha256"] == old_sha
-        )
+        final_bundle_old = bundle_identity_equal(final_state, restored_bundle_state)
         final_relaunch = None
         for record in final_records:
             if not record["alive"] or relaunch is None:
                 continue
-            image = record.get("image")
             if (
                 record_key(record) == relaunch["key"]
-                and image is not None
-                and image["version"] == old_version
-                and image["sha256"] == old_sha
-                and image["installed_identity_match"]
+                and image_at_install(record, executable, final_state, old_version, old_sha)
                 and record.get("window") is not None
             ):
                 final_relaunch = record
@@ -2181,8 +2278,8 @@ def run_case(args: argparse.Namespace) -> int:
         )
         candidate_span = (
             None
-            if candidate is None or candidate_exit_elapsed is None
-            else candidate_exit_elapsed - candidate["first_alive_elapsed"]
+            if candidate is None or candidate_last_alive is None
+            else candidate_last_alive - candidate["first_alive_elapsed"]
         )
         timeout_proven = bool(
             final_state_records
@@ -2219,8 +2316,7 @@ def run_case(args: argparse.Namespace) -> int:
             {
                 "candidate_launch_confirmed": candidate is not None,
                 "candidate_exit_confirmed": candidate_exit_elapsed is not None,
-                "candidate_never_windowed": not new_ready_seen,
-                "candidate_alive_seconds": round(candidate_span, 3) if candidate_span is not None else None,
+                "candidate_zero_window_observed": candidate is not None and not new_ready_seen,
                 "helper_timeout_window_timeout": timeout_proven,
                 "phase_spawned_observed": spawned_seen,
                 "old_bundle_restored": restored_bundle_elapsed is not None,
@@ -2250,8 +2346,11 @@ def run_case(args: argparse.Namespace) -> int:
             and spawned_seen
             and state_child_ok
             and markers_ok
+            and helper_exit is not None
             and restore_bound_ok is True
             and relaunch_bound_ok is True
+            and checks["catalog_complete_get"]
+            and checks["artifact_complete_get"]
         )
         if not passed and verdict["reason"] == "not evaluated":
             verdict["reason"] = (
@@ -2266,44 +2365,21 @@ def run_case(args: argparse.Namespace) -> int:
         for record in final_records:
             if not record["alive"] or record_key(record) != original_key:
                 continue
-            image = record.get("image")
             if (
-                image is not None
-                and image["dev"] == prepared_bundle["executable"]["dev"]
-                and image["ino"] == prepared_bundle["executable"]["ino"]
-                and image["sha256"] == old_sha
-                and image["version"] == old_version
-                and image["installed_identity_match"]
+                image_at_install(record, executable, final_state, old_version, old_sha)
                 and record.get("window") is not None
+                and record["window"]["number"] == unchanged_window
             ):
                 final_original = record
                 break
-        final_other = any(
-            record["alive"]
-            and record_key(record) != original_key
-            and (record.get("image") is not None or record.get("window") is not None)
-            for record in final_records
-        )
-        integrity_download = "stage=download" in final_markers["integrity_rejected_stages"]
-        integrity_check = "stage=check" in final_markers["integrity_rejected_stages"]
+        integrity_download = final_markers["integrity_rejected_stages"] == [ARTIFACT_INTEGRITY]
         refused_ok = all(entry == "stage=download reason=Conflict" for entry in final_markers["refused"])
-        handoff_markers_absent = not (
-            final_markers["staged_versions"]
-            or final_markers["restart_armed_versions"]
-            or final_markers["committed"]
-            or final_markers["rolled_back"]
-            or final_markers["window_ready"]
-            or final_markers["no_ready"]
-            or failure_markers(final_markers)
-        )
         checks.update(
             {
                 "tampered_bundle_inode_digest_unchanged": final_unchanged,
                 "same_original_pid_start_window": final_original is not None,
-                "no_other_app_process": not final_other,
-                "integrity_rejected_download_marker": integrity_download and not integrity_check,
-                "refusal_is_download_conflict": refused_ok,
-                "no_staging_or_handoff_marker": handoff_markers_absent,
+                "typed_artifact_integrity_rejection": integrity_download,
+                "no_staging_or_handoff": final_tamper_handoff_absent,
                 "no_durable_activation_record": len(final_state_records) == 0,
                 "catalog_complete_get_for_tampered": checks["catalog_complete_get"],
                 "tampered_artifact_complete_get": checks["artifact_complete_get"],
@@ -2314,11 +2390,9 @@ def run_case(args: argparse.Namespace) -> int:
             and failure_reason is None
             and final_unchanged
             and final_original is not None
-            and not final_other
             and integrity_download
-            and not integrity_check
             and refused_ok
-            and handoff_markers_absent
+            and final_tamper_handoff_absent
             and len(final_state_records) == 0
             and checks["catalog_complete_get"]
             and checks["artifact_complete_get"]
@@ -2346,7 +2420,7 @@ def run_case(args: argparse.Namespace) -> int:
         f"artifact_complete_get={complete.get('artifact', 0)}",
         flush=True,
     )
-    return 0 if passed else 1
+    return 0 if passed else 1 if cleanup_ok else 2
 
 
 def summary(args: argparse.Namespace) -> int:

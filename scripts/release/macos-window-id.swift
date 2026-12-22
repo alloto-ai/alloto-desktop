@@ -14,7 +14,8 @@
 //
 // Exit codes:
 //   2  the window list API was unavailable,
-//   3  zero or more than one candidate window (the owner cannot be proven),
+//   3  zero candidate windows,
+//   4  more than one candidate window (ambiguous),
 //   64 invalid usage.
 
 import CoreGraphics
@@ -53,7 +54,7 @@ guard candidates.count == 1 else {
         ? "no on-screen layer-0 window owned by pid \(requested)\n"
         : "expected exactly one on-screen layer-0 window owned by pid \(requested), found \(candidates.count)\n"
     FileHandle.standardError.write(Data(message.utf8))
-    exit(3)
+    exit(candidates.isEmpty ? 3 : 4)
 }
 
 let window = candidates[0]

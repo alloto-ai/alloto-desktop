@@ -79,11 +79,12 @@ The recognized source contract is:
   fixture route; it defines the durable record schema/path below, the 30 s
   readiness timeout, and the sanitized `ALLOTO_INPLACE_*` marks.
 
-The compiled marker strings checked in each executable include the
-feature-only `ALLOTO_UPDATE_TEST_{CHECK,STAGED,RESTART_ARMED,INTEGRITY_REJECTED,NO_READY,REFUSED}`
-and the in-place marks/schema `ALLOTO_UPDATE_WINDOW_READY`,
-`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}`, and
-`alloto-desktop-in-place-trial/v1`.
+The old and new **app** binaries must carry the feature-only `ALLOTO_UPDATE_TEST_*`
+marks (including the typed artifact-integrity event) and window-readiness marks.
+The corresponding **helper** binaries are checked separately for the
+`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}` marks and
+`alloto-desktop-in-place-trial/v1` schema, not for app-only marks. The checks
+are repeated on the installed pair before launch.
 
 ### Explicitly inert confined baseline mode
 
@@ -207,7 +208,8 @@ must exist in that directory and hash to the record's `helper_sha256`).
 
 Record fields (exact set, unknown/missing fields fail closed): `schema`,
 `txn`, `phase`, `version`, `installed_app`, `candidate_app`, `payload_sha256`,
-`payload_size`, `helper_sha256`, `old_pid`, `old_start_sec`, `old_start_usec`,
+`payload_size`, `helper_sha256`, `helper_pid`, `helper_start_sec`, `helper_start_usec`,
+`old_pid`, `old_start_sec`, `old_start_usec`,
 `child_pid`, `child_start_sec`, `child_start_usec`, `failure`.
 
 Observed phases: `prepared`, `armed`, `swapping`, `swapped`, `spawned`,
@@ -217,6 +219,11 @@ Observed phases: `prepared`, `armed`, `swapping`, `swapped`, `spawned`,
 `old_pid/old_start_sec/old_start_usec` must equal the launched original
 PID/start; `version`, `installed_app`, `candidate_app`, `payload_sha256`, and
 `payload_size` must match the offered transaction exactly.
+The copied helper digest must also match the gated installed old helper. For
+both positive cases the observer checks the unchanged exact helper PID/start
+after reading the terminal phase and corresponding helper mark. The helper
+must already have exited before app-only teardown starts. Signals used during
+failure cleanup cannot contribute evidence to a passing verdict.
 
 Sanitized markers parsed from the trigger log (the product currently emits
 these exact strings; there is no `ALLOTO_INPLACE_ARMED` printed mark — `armed`
@@ -259,10 +266,12 @@ Complete success requires all of:
 
 Complete success requires all of:
 
-* the candidate new process is externally observed alive and bound to the
-  hashed installed new executable, never paints a window, and stays alive
-  through the helper's 30 s timeout before exiting (observed alive span at least
-  30 s minus 1 s sampling tolerance),
+* the candidate's running path and mapped executable vnode/digest match the
+  currently installed new executable. Successful zero-window probes are
+  distinct from multiple windows or failed probes. Durable `window-timeout`
+  and a lower bound of at least 29 s between confirmed live observations
+  corroborate the 30 s timeout; the first dead observation is not counted as
+  time alive,
 * the durable record is the single transaction, terminal phase `rolled-back`,
   `failure == "window-timeout"` (strict; `child-exited` fails closed with a
   reason because a candidate exiting after ~2 s does not prove the 30 s helper
@@ -272,14 +281,15 @@ Complete success requires all of:
 * markers: check available, staged, restart armed (naming the new version),
   `ALLOTO_UPDATE_TEST_NO_READY`, and `ALLOTO_INPLACE_ROLLED_BACK`; no
   window-ready/committed/refused/integrity/recovery/error marker,
-* external sequence after candidate exit: the old bundle (old version and
-  executable digest) is restored on disk at the same path within a **separate
-  monotonic restore bound of 30 s from observed candidate exit**, registering
-  the restored hashed file identity; then a **distinct** relaunched old process
+* external sequence after candidate exit: the original old bundle inode and
+  digest are restored at the same path within a **separate 30 s restore bound**;
+  then a **distinct** relaunched old process
   (new PID/start, distinct from original and candidate) bound to the restored
-  hashed old file is live and windowed within a **separate monotonic relaunch
-  bound of 5 s from observed restored bundle**; the original old process and
-  the candidate are gone; the final state holds stable for 1 s.
+  hashed old file is live and windowed within a **separate 5 s relaunch bound**.
+  Exit, restoration, and window observations have independent monotonic
+  timestamps, and the bounds account conservatively for sampling uncertainty.
+  The original old process and the candidate are gone; the final state holds
+  stable for 1 s.
 
 ### `tampered`
 
@@ -288,13 +298,13 @@ Complete success requires all of:
 * complete GET delivery of the catalog and of the altered artifact body (a
   HEAD, disconnect, or partial body never counts),
 * the product log contains the actual
-  `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` marker (not
-  `stage=check`) and, if a refusal marker appears, only
-  `ALLOTO_UPDATE_TEST_REFUSED stage=download reason=Conflict`; no staging,
+  `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity`
+  event. A generic download `Conflict` can accompany it but is not evidence
+  of integrity rejection on its own. No staging,
   restart-armed, window-ready, no-ready, committed, rolled-back, recovery, or
   error marker appears,
-* no durable activation record exists under `updater/activation` (no handoff
-  was started),
+* no durable activation record, transaction residue, or other fixture process
+  is observed (no handoff),
 * the installed bundle's app directory inode, executable device/inode/size/
   mtime/SHA-256, helper inode/SHA-256, `Info.plist` digest, and version remain
   unchanged in every sample and at the final check,
@@ -324,37 +334,18 @@ Developer ID signing, notarization, or Apple environment approval.
 
 All writes are below one atomically created `0700` proof root under
 `RUNNER_TEMP`; per-case roots are `0700` and owned by the runner user. The root
-is removed at the end. Evidence is printed to the job log and step summary only.
+is removed after successful teardown (or when no baseline or case ran); after
+an incomplete observation it is left to disposal of the hosted runner. Evidence
+is printed to the job log and step summary only.
 
 ## Current hosted blocker
 
-The reviewed prep commit does not contain the compiled fixture seam, so the
-workflow is expected to fail at preflight before any build, baseline, signing,
-or trigger. Against the product-side trial implementation the remaining
-integration status is:
-
-1. **No-ready timeout defect (open, fail-closed in this harness):** the fixture
-   no-ready child prints `ALLOTO_UPDATE_TEST_NO_READY` and exits after about
-   2 s, so the helper records `failure: "child-exited"` and rolls back in ~2 s
-   instead of waiting the 30 s readiness timeout and recording
-   `failure: "window-timeout"`. The observer strictly requires
-   `failure == "window-timeout"` and a candidate alive span of at least
-   30 s − 1 s sampling tolerance; it never relaxes this to pass the current
-   child-exited flow. The product must be confirmed after review changes (or
-   the block reported) before `no-ready` can pass.
-2. **Helper launch/exit trace ABI:** the product emits
-   `ALLOTO_INPLACE_COMMITTED` / `ALLOTO_INPLACE_ROLLED_BACK` and persists the
-   phase/child/failure record; it does not print a separate
-   `ALLOTO_INPLACE_ARMED` or explicit "candidate exit" marker. The observer
-   binds the spawn/child-exit evidence to the durable `spawned`/`rolled-back`
-   record (`child_pid/child_start_*`, `failure`) plus external process
-   observation, and does not invent missing marks. If the product adds or
-   renames this ABI it must be reconciled separately.
-3. The product snapshot used for this binding is the immutable product trial
-   commit `a4b16d64230da2a0ccbc58ca2dfd3f5989aa88e330ddb5fc6d28b36e025f30c8`.
-   The harness recognizes its compiled confinement source contract and exact
-   marker/record ABI; any product change to those names, states, or paths must
-   update `contract.py`, `observe.py`, and this document together.
+The known product ABI is from immutable trial commit `a4b16d6`. It does not
+have the verifier-specific artifact-integrity event or the durable exact helper
+identity required above. Preflight fails closed until those product changes
+land. That snapshot's no-ready child also exits after about 2 s and cannot
+prove `window-timeout`. The updated product path still needs hosted Intel
+runtime evidence; no observer-generated marks or cleanup substitute for it.
 
 This branch is not pushed, dispatched, or merged by the authoring session.
 
