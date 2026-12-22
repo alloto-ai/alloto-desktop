@@ -367,14 +367,6 @@ cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml --lib -- \
   proxy_tests::signing_trial::signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer
 ```
 
-For the future Developer ID sign job this exact lib test is built on the build
-side and handed over as one prebuilt executable, so the sign job never starts
-cargo. The build-side selection and runtime CLI are exposed by
-`scripts/upgrade-tests/macos-overlay/prebuilt_tools.py` (`plan`,
-`select-rust-test`, and `manifest`); the runtime invocation is the selected
-executable followed by the same `--ignored --nocapture --exact` arguments and
-`ALLOTO_SIGNED_ARCHIVE_FACTS_*` environment above.
-
 The test proves the same check/download/`VerifiedUpdate`/`InstallTrial::stage`
 ordering as the #85 archive trial, re-reads the staged bytes, and publishes one
 ready receipt to `<actual-workspace>/signed-archive-facts-trial.json` with kind

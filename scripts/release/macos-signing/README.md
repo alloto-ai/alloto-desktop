@@ -54,7 +54,8 @@ scripts/release/macos-signing/.gitignore
   `file_name`、`sha256`、`bytes`；`bin/prebuilt-tools.json` 是 sibling v2 handoff，
   记录固定文件名、build 时的 `mode` 与 `source_commit`。
 
-两侧都必须是**普通（regular）**、`ai.alloto.desktop` 的 arm64 `.app`；任何
+两侧都必须是**普通（regular）**、`ai.alloto.desktop` 的原生 `arm64` 或 `x86_64`
+`.app`（与 `run.arch` 一致）；任何
 `test-endpoint` 名称或标志都会被拒绝。所有摘要/大小由 `seal.py` 在消费前重新
 核对。
 
@@ -181,10 +182,10 @@ Apple 工具**（`security`、`codesign`、`xcrun notarytool/stapler`、`ditto`�
 
 ```sh
 xcrun --sdk macosx swiftc -O -suppress-warnings \
-  -target arm64-apple-macos12.0 -D PROBE_OLD \
+  -target x86_64-apple-macos12.0 -D PROBE_OLD \
   scripts/release/macos-signing/keychain-probe.swift -o probe-old
 xcrun --sdk macosx swiftc -O -suppress-warnings \
-  -target arm64-apple-macos12.0 -D PROBE_NEW \
+  -target x86_64-apple-macos12.0 -D PROBE_NEW \
   scripts/release/macos-signing/keychain-probe.swift -o probe-new
 ```
 
@@ -250,7 +251,9 @@ DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布�
   `actions/checkout` 之前检查精确 workflow 名/main ref、同仓库、
   手动 main dispatch、`RUNNER_ARCH` 与 `arch` 输入一致、显式 `reviewed_sha` 是
   40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`arch` 选择默认且第一项是
-  `arm64`；只有显式选 `x86_64` 才在 `macos-15-intel` 上运行同一套脚本。
+  `x86_64`（`macos-15-intel`），必须先跑完并被接受；只有在那之后才显式选
+  `arm64` 在 `macos-15` 上运行同一套脚本。这个先后顺序由控制方执行，workflow
+  本身只固定所选架构，不增加额外 job/permission/secret。
 - **build-source（secret-free）**：构建 pinned old
   `0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f`/`0.1.0` 与 reviewed
   新提交/`0.1.1`，编译 `probe-old/probe-new`、`window-id`、`window-foreground`、
@@ -431,7 +434,7 @@ trap cleanup EXIT
 ```
 
 ```sh
-arch=arm64                # or x86_64; match the hosted runner
+arch=x86_64               # Intel runs first; use arm64 only after it is accepted
 
 xcrun --sdk macosx swiftc -O -suppress-warnings \
   -target "$arch-apple-macos12.0" -D PROBE_OLD \

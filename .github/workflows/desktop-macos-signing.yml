@@ -6,6 +6,11 @@
 # environment and its five secrets must already exist; this file neither creates
 # nor changes an environment, a secret, a release, or a deployment.
 #
+# Architecture order: the default dispatch is Intel x86_64 on macos-15-intel.
+# The ARM64 leg is chosen only after the controller accepts the Intel result;
+# the workflow pins the selected architecture but does not enforce that sequence
+# with an extra job, permission, or secret.
+#
 # Exactly two jobs:
 #   * build-source runs on the native macOS image chosen by `arch`, builds the
 #     pinned old commit (0a8c74bd95e721a84d4cab3c0bef606118d9ece9a831fdbaebe3e32edaf67a5f)
@@ -38,13 +43,13 @@ on:
         required: true
         type: string
       arch:
-        description: Native hosted macOS architecture. ARM64 is the default; choose x86_64 explicitly for Intel.
+        description: Native hosted macOS architecture. Intel (x86_64) runs first and is the default; choose ARM64 only after the Intel run is accepted.
         required: true
         type: choice
-        default: arm64
+        default: x86_64
         options:
-          - arm64
           - x86_64
+          - arm64
 
 permissions:
   contents: read

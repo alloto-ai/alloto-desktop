@@ -54,8 +54,8 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("reviewed_sha:", on_block)
         self.assertIn("arch:", on_block)
         options = re.findall(r"(?m)^ {10}- (arm64|x86_64)$", on_block)
-        self.assertEqual(options[:2], ["arm64", "x86_64"])
-        self.assertIn("default: arm64", on_block)
+        self.assertEqual(options[:2], ["x86_64", "arm64"])
+        self.assertIn("default: x86_64", on_block)
 
     def test_exactly_two_jobs(self) -> None:
         self.assertEqual(set(self.job_blocks()), {"build-source", "sign"})

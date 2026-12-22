@@ -22,7 +22,7 @@ Build side (native macOS, from the reviewed source commit)::
       scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift
 
     python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py manifest \\
-      --arch arm64 \\
+      --arch x86_64 \\
       --source-commit "$GITHUB_SHA" \\
       --rust-test "$TOOLS/alloto-updater-lib-tests" \\
       --window-id "$TOOLS/window-id" \\

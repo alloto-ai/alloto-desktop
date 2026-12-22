@@ -400,7 +400,9 @@ python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
 
 build 侧（secret-free、native macOS）只负责构建并记录四个固定文件名的 helper；
 精确命令由 `prebuilt_tools.py plan` 打印（同时给出 `cargo ... --no-run` 的 selected
-path 和 runtime CLI）。manifest 必须和四个 helper 在同一目录；下载到 sign VM 后整目录
+path 和 runtime CLI）。运行时调用就是选中的可执行文件后接与该 lib 测试相同的
+`--ignored --nocapture --exact` 参数和 `ALLOTO_SIGNED_ARCHIVE_FACTS_*` 环境变量；
+sign job 因此从不启动 cargo。manifest 必须和四个 helper 在同一目录；下载到 sign VM 后整目录
 一起移动，manifest 只含相对文件名、build commit、大小、摘要和 mode，不会根据下载内容
 重新生成信任：
 
@@ -418,7 +420,7 @@ xcrun --sdk macosx swiftc -O -o "$TOOLS/ocr-text" \
   scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift
 
 python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py manifest \
-  --arch arm64 \
+  --arch x86_64 \
   --source-commit "$GITHUB_SHA" \
   --rust-test "$TOOLS/alloto-updater-lib-tests" \
   --window-id "$TOOLS/window-id" \
