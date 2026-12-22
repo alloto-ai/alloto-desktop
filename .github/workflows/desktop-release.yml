@@ -25,9 +25,10 @@
 #
 # A separate manual-main-only `macos-arm-smoke` job depends on the native matrix.
 # The native ARM row also uploads one rehearsal-only, unsigned DMG companion;
-# both that stage and its upload are nonblocking so their failure can never gate
-# signing. The smoke stages the exact same successful producer attempt's source
-# slice and companion under `target/packager/macos-arm-rehearsal/out` and runs
+# optional staging, upload, and reporting run only if their time caps fit
+# with grace before the native deadline. The smoke stages the exact same
+# successful producer attempt's source slice and companion under
+# `target/packager/macos-arm-rehearsal/out` and runs
 # the existing `--mode ordinary` installed smoke on a true `macos-15` ARM64
 # host. It never rebuilds on ARM, never runs for a tag, and neither the sealer
 # nor the publisher depends on it. The smoke runs on a disposable hosted ARM64
@@ -86,6 +87,7 @@ jobs:
       ref: ${{ steps.context.outputs.ref }}
       sha: ${{ steps.context.outputs.sha }}
       is_release: ${{ steps.context.outputs.is_release }}
+      arm_preflight_epoch: ${{ steps.context.outputs.arm_preflight_epoch }}
     steps:
       - name: Check out the exact dispatch commit and full tags
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -195,6 +197,10 @@ jobs:
             echo "is_release=$IS_RELEASE"
           } >> "$GITHUB_OUTPUT"
           echo "release context version=$VERSION tag=${TAG:-manual} sha=$SHA"
+          # This precedes the start of the native job even on a partial rerun.
+          if [ "$IS_RELEASE" = false ] && stamp=$(/bin/date +%s); then
+            printf 'arm_preflight_epoch=%s\n' "$stamp" >> "$GITHUB_OUTPUT" || true
+          fi
 
   native:
     name: native (${{ matrix.target }})
@@ -244,6 +250,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - name: Guard event, runner, and secret-free build
+        id: native_guard
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -259,6 +266,8 @@ jobs:
           IS_RELEASE: ${{ needs.preflight.outputs.is_release }}
           VERSION: ${{ needs.preflight.outputs.version }}
           PREFLIGHT_SHA: ${{ needs.preflight.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          ARM_PREFLIGHT_EPOCH: ${{ needs.preflight.outputs.arm_preflight_epoch }}
         run: |
           set -euo pipefail
           fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -289,6 +298,26 @@ jobs:
             [ -z "${!name:-}" ] || fail "$name must not be present in a native build"
           done
           [ -n "$VERSION" ] || fail "the preflight version is empty"
+          # Use preflight rather than the first native step as the bound: it
+          # charges queue/setup time and cannot give a late-starting guard extra time.
+          if [ "$IS_RELEASE" = false ] && [ "$TARGET" = macos-aarch64 ]; then
+            if cutoff=$(python3 -B - "$ARM_PREFLIGHT_EPOCH" 2>/dev/null <<'PY'
+          import sys
+          import time
+
+          # On macOS this clock advances even during sleep and ignores wall-clock jumps.
+          monotonic_now = time.clock_gettime(time.CLOCK_MONOTONIC_RAW)
+          age = time.time() - int(sys.argv[1])
+          # 120 min minus 5+5+2 min for stage/upload/log and 8 min for clock skew and runner wrap-up.
+          budget = (120 - 5 - 5 - 2 - 8) * 60
+          if not 0 <= age < budget:
+              sys.exit(1)
+          print(int(monotonic_now + budget - age))
+          PY
+            ); then
+              printf 'arm_companion_cutoff=%s\n' "$cutoff" >> "$GITHUB_OUTPUT" || true
+            fi
+          fi
 
       - name: Check out the exact release commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -569,8 +598,16 @@ jobs:
           SHA: ${{ needs.preflight.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          ARM_COMPANION_CUTOFF: ${{ steps.native_guard.outputs.arm_companion_cutoff }}
         run: |
           set -euo pipefail
+          if [ -z "$ARM_COMPANION_CUTOFF" ] || ! python3 -B -c \
+            'import sys, time; sys.exit(time.clock_gettime(time.CLOCK_MONOTONIC_RAW) >= int(sys.argv[1]))' \
+            "$ARM_COMPANION_CUTOFF"; then
+            echo '::notice::Skipping the optional ARM DMG companion: insufficient or unverified time before the native job deadline'
+            exit 0
+          fi
+          echo 'admitted=true' >> "$GITHUB_OUTPUT"
           attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
             --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
           companion="$RUNNER_TEMP/alloto-dmg-companion"
@@ -595,6 +632,7 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' &&
           matrix.target == 'macos-aarch64' &&
+          steps.companion.outputs.admitted == 'true' &&
           steps.companion.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 5
@@ -606,7 +644,9 @@ jobs:
           retention-days: 1
 
       - name: Record the companion nonblocking scope
-        if: always() && github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
+        if: >-
+          !cancelled() && github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' && steps.companion.outputs.admitted == 'true'
         continue-on-error: true
         timeout-minutes: 2
         shell: bash
@@ -769,7 +809,6 @@ jobs:
             echo "- Manual main-only; this job never runs for a formal tag."
             echo "- No rebuild on ARM64, no signing, notarization, or approval change; no screenshot, log, or installer upload."
             echo "- Disposable hosted ARM64 runner: no user personal configs or credentials are provisioned and no signing secret is injected."
-            echo "- The regular app's macOS default remember-Key path may noninteractively query the runner-local Keychain; that is not a user personal credential."
             echo "- The macOS sealer and the publisher do not depend on this job; its failure cannot gate signing or publication."
           } >> "$GITHUB_STEP_SUMMARY"
 

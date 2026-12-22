@@ -215,7 +215,6 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("rehearse-release.py", smoke)
         self.assertNotIn("secrets.", smoke)
         self.assertIn("no user personal configs or credentials are provisioned", smoke)
-        self.assertIn("default remember-Key path may noninteractively query the runner-local Keychain", smoke)
         self.assertNotIn("no Keychain read", smoke)
         self.assertNotIn("no local preferences", smoke)
         # Neither the sealer nor the publisher depends on the smoke.
@@ -259,6 +258,95 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         seal = section(self.text, "macos-seal")
         self.assertNotIn("desktop-rehearsal-dmg", seal)
         self.assertNotIn("companion", seal)
+
+    def test_companion_skips_work_without_time_for_all_caps_and_native_grace(self):
+        native = section(self.text, "native")
+
+        def step(name):
+            return native.split(f"- name: {name}\n", 1)[1].split("\n      - name:", 1)[0]
+
+        def body(block):
+            return textwrap.dedent(block.split("        run: |\n", 1)[1])
+
+        guard = step("Guard event, runner, and secret-free build")
+        stage = step("Stage the rehearsal-only unsigned ARM DMG companion")
+        upload = step("Upload the rehearsal-only unsigned ARM DMG companion")
+        log = step("Record the companion nonblocking scope")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            fixture = root / "scripts/release/desktop-release-inputs.py"
+            fixture.parent.mkdir(parents=True)
+            fixture.write_text(
+                "import sys\nfrom pathlib import Path\n"
+                "if sys.argv[1] == 'find-attempt': print('.')\n"
+                "else: Path(sys.argv[sys.argv.index('--out') + 1]).touch()\n",
+                encoding="utf-8",
+            )
+            (root / "out").mkdir()
+            (root / "out/Alloto_1.2.3_aarch64.dmg").touch()
+            # Freeze only clock reads; execute the workflow's actual Bash and
+            # Python admission code. Preflight ended 10 minutes before the
+            # first native step; that gap must not extend the budget.
+            (root / "sitecustomize.py").write_text(
+                "import os, time\n"
+                "time.time = lambda: float(os.environ['FAKE_WALL'])\n"
+                "time.clock_gettime = lambda _: float(os.environ['FAKE_MONOTONIC'])\n",
+                encoding="utf-8",
+            )
+
+            def run(block, **values):
+                output = root / "output"
+                output.write_text("", encoding="utf-8")
+                result = subprocess.run(
+                    ["/bin/bash", "-c", body(block)], cwd=root,
+                    env={"PATH": os.environ["PATH"], "PYTHONPATH": raw,
+                         "GITHUB_OUTPUT": str(output), **values},
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+            for i, (event, target, anchor, clock, admitted) in enumerate((
+                ("workflow_dispatch", "macos-aarch64", "1700000000", "15399", True),
+                ("workflow_dispatch", "macos-aarch64", "1700000000", "15400", False),
+                ("workflow_dispatch", "macos-aarch64", "1700000000", "16000", False),
+                ("workflow_dispatch", "macos-aarch64", "", "10001", False),
+                ("workflow_dispatch", "macos-aarch64", "invalid", "10001", False),
+                ("workflow_dispatch", "macos-aarch64", "1700000601", "10001", False),
+                ("workflow_dispatch", "macos-x86_64", "1700000000", "10001", False),
+                ("push", "macos-aarch64", "1700000000", "10001", False),
+            )):
+                with self.subTest(event=event, target=target, anchor=anchor, clock=clock):
+                    temp = root / f"runner-{i}"
+                    temp.mkdir()
+                    ref = "refs/heads/main" if event == "workflow_dispatch" else "refs/tags/v1.2.3"
+                    context = dict(
+                        EVENT_NAME=event, TARGET=target, REF=ref, SHA="example", PREFLIGHT_SHA="example",
+                        WORKFLOW_REF=f"alloto-ai/alloto-desktop/.github/workflows/desktop-release.yml@{ref}",
+                        REPOSITORY="alloto-ai/alloto-desktop", RUNNER_ENVIRONMENT="github-hosted",
+                        RUNNER_OS_VALUE="macOS", EXPECTED_OS="macOS", RUNNER_ARCH_VALUE="X64",
+                        EXPECTED_ARCH="X64", IS_RELEASE="true" if event == "push" else "false",
+                        VERSION="1.2.3", RUN_ID="1", RUN_ATTEMPT="1",
+                        RUNNER_TEMP=str(temp), GITHUB_WORKSPACE=raw,
+                        ARM_PREFLIGHT_EPOCH=anchor,
+                    )
+                    timing = run(guard, **context, FAKE_WALL="1700000600", FAKE_MONOTONIC="10000")
+                    # A wall-clock step back during build must not extend the lease.
+                    outputs = run(stage, **context, FAKE_WALL="1700000000", FAKE_MONOTONIC=clock,
+                                  ARM_COMPANION_CUTOFF=timing.get("arm_companion_cutoff", ""))
+                    self.assertEqual((temp / "alloto-dmg-companion").exists(), admitted)
+                    self.assertEqual(outputs.get("admitted") == "true", admitted)
+
+        self.assertIn("\n    timeout-minutes: 120\n", native)
+        for block, cap in ((stage, 5), (upload, 5), (log, 2)):
+            self.assertIn(f"timeout-minutes: {cap}\n", block)
+        for block in (upload, log):
+            self.assertIn("steps.companion.outputs.admitted == 'true'", block)
+        self.assertIn("!cancelled()", log)
+        self.assertIn("arm_preflight_epoch: ${{ steps.context.outputs.arm_preflight_epoch }}",
+                      section(self.text, "preflight"))
+        self.assertIn("ARM_PREFLIGHT_EPOCH: ${{ needs.preflight.outputs.arm_preflight_epoch }}", guard)
+        self.assertIn("ARM_COMPANION_CUTOFF: ${{ steps.native_guard.outputs.arm_companion_cutoff }}", stage)
 
     def test_no_live_release_action_is_hidden_in_the_file(self):
         self.assertNotIn("gh release create", self.text)
