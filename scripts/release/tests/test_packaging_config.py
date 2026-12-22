@@ -533,6 +533,61 @@ class RunnerTests(unittest.TestCase):
                 [cargo, packager],
             )
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
+    def test_source_only_intel_to_arm_cross_skips_the_unused_dmg(self):
+        runner = CHECKER_MODULE
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            packager = Path("/fixture/cargo-packager")
+            cargo = Path("/fixture/cargo")
+            commands = []
+
+            def run(argv, **kwargs):
+                commands.append(argv)
+                if argv[0] == cargo:
+                    self.assertEqual(argv[argv.index("--target") + 1], "aarch64-apple-darwin")
+                    build = argv[argv.index("--target-dir") + 1]
+                    exe = build / "aarch64-apple-darwin/release/alloto-desktop"
+                    exe.parent.mkdir(parents=True)
+                    exe.write_bytes(b"fresh arm cross build")
+                elif argv[0] == packager:
+                    base = kwargs["cwd"]
+                    self.assertEqual(
+                        argv,
+                        [packager, "--config", base / "Packager.toml",
+                         "--formats", "app", "--target", "aarch64-apple-darwin"],
+                    )
+                    out = base / "out"
+                    app = out / "Alloto.app/Contents/MacOS"
+                    app.mkdir(parents=True)
+                    (app / "alloto-desktop").write_bytes(b"fresh arm cross build")
+                elif argv[0] == "/usr/bin/tar":
+                    kwargs["stdout"].write(b"archive")
+                else:
+                    self.fail(f"unexpected command: {argv}")
+
+            with (patch.object(runner, "STAGE_ROOT", stage),
+                  patch.object(runner.sys, "platform", "darwin"),
+                  patch.object(runner, "executable", return_value=cargo),
+                  patch.object(runner, "packager_executable", return_value=packager),
+                  # The Intel x86_64 host is the only source-only producer; the
+                  # explicit ARM target is its one permitted cross direction.
+                  patch.object(runner.subprocess, "check_output", return_value=""),
+                  patch.object(runner.subprocess, "run", side_effect=run),
+                  patch.object(runner, "verify_macos_binary") as verify):
+                runner.package("macos", source_only=True, target_arch="arm64")
+            exe, machine, _ = verify.call_args.args
+            self.assertEqual((exe.read_bytes(), machine), (b"fresh arm cross build", "arm64"))
+            self.assertFalse(list(stage.glob("macos-*/out/*.dmg")))
+            archives = list(stage.glob("macos-*/out/*.app.tar.gz"))
+            self.assertEqual([path.name for path in archives],
+                             ["Alloto_0.1.0_aarch64.app.tar.gz"])
+            self.assertEqual(archives[0].read_bytes(), b"archive")
+            self.assertEqual(
+                [argv[0] for argv in commands if argv[0] in (cargo, packager)],
+                [cargo, packager],
+            )
+
     def test_explicit_target_is_regular_macos_only(self):
         for argv, expected in (
             (["--package", "windows", "--target-arch", "arm64"],
@@ -552,7 +607,7 @@ class RunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "cannot be combined"):
                 CHECKER_MODULE.package("macos", target_arch="arm64", test_endpoint=True)
 
-    def test_source_only_is_the_native_x86_64_producer_only(self):
+    def test_source_only_is_the_intel_producer_only(self):
         for argv, expected in (
             (["--package", "windows", "--source-only"],
              "--source-only requires --package macos"),
@@ -561,8 +616,6 @@ class RunnerTests(unittest.TestCase):
              "--source-only requires --package macos"),
             (["--package", "macos", "--source-only", "--test-endpoint"],
              "--source-only cannot be combined with --test-endpoint"),
-            (["--package", "macos", "--source-only", "--target-arch", "arm64"],
-             "--source-only cannot be combined with --target-arch"),
         ):
             with self.subTest(argv=argv):
                 result = subprocess.run(
@@ -574,13 +627,13 @@ class RunnerTests(unittest.TestCase):
         with patch.object(CHECKER_MODULE.sys, "platform", "darwin"):
             with self.assertRaisesRegex(ValueError, "cannot be combined with --test-endpoint"):
                 CHECKER_MODULE.package("macos", source_only=True, test_endpoint=True)
-            with self.assertRaisesRegex(ValueError, "cannot be combined with --target-arch"):
-                CHECKER_MODULE.package("macos", source_only=True, target_arch="arm64")
             with patch.object(CHECKER_MODULE, "packager_executable",
                               return_value=Path("/fixture/cargo-packager")), patch.object(
                 CHECKER_MODULE.subprocess, "check_output", return_value="1\n"):
-                with self.assertRaisesRegex(ValueError, "native x86_64 producer"):
+                with self.assertRaisesRegex(ValueError, "Intel x86_64 producer"):
                     CHECKER_MODULE.package("macos", source_only=True)
+                with self.assertRaisesRegex(ValueError, "Intel x86_64 producer"):
+                    CHECKER_MODULE.package("macos", source_only=True, target_arch="arm64")
 
     @unittest.skipIf(sys.platform == "win32", "POSIX harness for macOS package flow")
     def test_test_endpoint_package_builds_the_explicit_feature_without_an_archive(self):

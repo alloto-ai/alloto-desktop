@@ -16,17 +16,21 @@
 # Four free hosted builders use the existing packaging scripts. Both macOS
 # targets are built on the true X64 `macos-15-intel` host: the ARM target is a
 # regular thin cross build with an explicitly installed `aarch64-apple-darwin`
-# target, and the Intel target remains the default host build. The Windows jobs
-# stay on windows-2022 (x64) and windows-11-arm (ARM64). Their unsigned source
-# artifacts are retained for the same run only. This workflow adds no packaging,
-# signing, updater, or publisher logic of its own; the sibling
-# `prepare-source.py --single-version`, `seal.py --single-version`, and
-# `publish-desktop.py` own those contracts.
+# target, and the Intel target remains the default host build. Both macOS rows
+# ask cargo-packager for the `Alloto.app` source bundle only; the final signed
+# DMG is the sealer's, and the ARM row's rehearsal-only companion is created
+# from that same verified app. The Windows jobs stay on windows-2022 (x64) and
+# windows-11-arm (ARM64). Their unsigned source artifacts are retained for the
+# same run only. This workflow adds no signing, updater, or publisher logic of
+# its own; the sibling `prepare-source.py --single-version`,
+# `seal.py --single-version`, and `publish-desktop.py` own those contracts.
 #
 # A separate manual-main-only `macos-arm-smoke` job depends on the native matrix.
-# The native ARM row also uploads one rehearsal-only, unsigned DMG companion;
-# optional staging, upload, and reporting run only if their time caps fit
-# with grace before the native deadline. The smoke stages the exact same
+# The native ARM row also builds and uploads one rehearsal-only, unsigned DMG
+# companion from the same verified `Alloto.app` with a noninteractive
+# `hdiutil create -srcfolder` (never an upstream DMG tool). Optional staging,
+# upload, and reporting run only if their time caps fit with grace before the
+# native deadline. The smoke stages the exact same
 # successful producer attempt's source slice and companion under
 # `target/packager/macos-arm-rehearsal/out` and runs
 # the existing `--mode ordinary` installed smoke on a true `macos-15` ARM64
@@ -217,6 +221,7 @@ jobs:
             package_arch: ""
             signing_arch: arm64
             package_target_arch: arm64
+            package_source_only: true
             runner_os: macOS
             runner_arch: X64
           - os: macos-15-intel
@@ -450,7 +455,9 @@ jobs:
           PACKAGE_SOURCE_ONLY: ${{ matrix.package_source_only }}
         run: |
           set -euo pipefail
-          if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then
+          if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ] && [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
+            bash scripts/release/package-macos.sh --source-only --target-arch "$PACKAGE_TARGET_ARCH"
+          elif [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then
             bash scripts/release/package-macos.sh --source-only
           elif [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
             bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"
@@ -617,7 +624,14 @@ jobs:
           companion="$RUNNER_TEMP/alloto-dmg-companion"
           test ! -e "$companion"
           mkdir -m 700 "$companion"
-          dmg="$attempt/out/Alloto_${VERSION}_aarch64.dmg"
+          dmg="$companion/Alloto_${VERSION}_aarch64.dmg"
+          # The ARM producer now asks cargo-packager for Alloto.app only, so the
+          # rehearsal-only unsigned DMG is built here from that exact verified
+          # app with a noninteractive hdiutil create -srcfolder.
+          python3 -B scripts/release/desktop-release-inputs.py build-rehearsal-dmg \
+            --app "$attempt/out/Alloto.app" \
+            --dmg "$dmg" \
+            --version "$VERSION"
           python3 -B scripts/release/desktop-release-inputs.py record-dmg \
             --dmg "$dmg" \
             --app "$attempt/out/Alloto.app" \
@@ -628,8 +642,7 @@ jobs:
             --run-attempt "$RUN_ATTEMPT" \
             --producer-arch x86_64 \
             --out "$companion/companion.json"
-          cp "$dmg" "$companion/"
-          chmod 600 "$companion/Alloto_${VERSION}_aarch64.dmg" "$companion/companion.json"
+          chmod 600 "$dmg" "$companion/companion.json"
 
       - name: Upload the rehearsal-only unsigned ARM DMG companion
         id: companion_upload

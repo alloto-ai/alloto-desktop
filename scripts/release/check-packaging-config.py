@@ -24,17 +24,20 @@ ARM app on the X64 `macos-15-intel` host. That explicit target is rejected for
 Windows, for a test-endpoint build, and whenever `CARGO_BUILD_TARGET` is set;
 without it the host architecture still selects the target.
 
-The native x86_64 release/rehearsal producer may pass `--source-only` to ask
+The Intel x86_64 release/rehearsal producer may pass `--source-only` to ask
 cargo-packager 0.11.8 for the app bundle only. It skips the unused unsigned DMG
 while keeping the executable, architecture/minimum gates, updater archive, and
-size validation. It is rejected for Windows, test-endpoint builds, and explicit
-targets.
+size validation. It is rejected for Windows, test-endpoint builds, and any host
+other than Intel x86_64; it may be combined with the existing `--target-arch
+arm64` Intel-to-ARM cross so the ARM companion DMG can be built from the same
+verified app.
 
 Usage:
     python3 scripts/release/check-packaging-config.py
     python3 scripts/release/check-packaging-config.py --verify-payload macos-arm64
     python3 scripts/release/check-packaging-config.py --package macos --target-arch arm64
     python3 scripts/release/check-packaging-config.py --package macos --source-only
+    python3 scripts/release/check-packaging-config.py --package macos --source-only --target-arch arm64
     python3 scripts/release/check-packaging-config.py --verify-payload windows-x64 \
         --github-summary "$GITHUB_STEP_SUMMARY"
 
@@ -647,8 +650,6 @@ def package(label: str, *, test_endpoint: bool = False,
             raise ValueError("--source-only is macOS-only")
         if test_endpoint:
             raise ValueError("--source-only cannot be combined with --test-endpoint")
-        if target_arch is not None:
-            raise ValueError("--source-only cannot be combined with --target-arch")
     if target_arch is not None:
         if not mac:
             raise ValueError("--target-arch is macOS-only")
@@ -667,6 +668,7 @@ def package(label: str, *, test_endpoint: bool = False,
         raise ValueError("Windows packaging requires Python 3.12.4+ for private directory ACLs")
     tool = packager_executable()
     if mac:
+        host_machine: str | None = None
         if target_arch is not None:
             machine = target_arch
             target, arch = EXPLICIT_MACOS_TARGETS[target_arch]
@@ -676,10 +678,21 @@ def package(label: str, *, test_endpoint: bool = False,
             if arm not in ("", "0", "1"):
                 raise ValueError(f"unsupported macOS architecture probe result: {arm!r}")
             machine = "arm64" if arm == "1" else "x86_64"
+            host_machine = machine
             target = "aarch64-apple-darwin" if machine == "arm64" else "x86_64-apple-darwin"
             arch = "aarch64" if machine == "arm64" else "x64"
-        if source_only and machine != "x86_64":
-            raise ValueError("--source-only supports only the native x86_64 producer")
+        if source_only:
+            if host_machine is None:
+                # The explicit ARM target is the one permitted Intel-to-ARM
+                # cross; the producer host itself must still be Intel.
+                arm = subprocess.check_output(
+                    ["/usr/sbin/sysctl", "-in", "hw.optional.arm64"], text=True
+                ).strip()
+                if arm not in ("", "0", "1"):
+                    raise ValueError(f"unsupported macOS architecture probe result: {arm!r}")
+                host_machine = "arm64" if arm == "1" else "x86_64"
+            if host_machine != "x86_64":
+                raise ValueError("--source-only supports only the Intel x86_64 producer")
     else:
         pwsh = executable("pwsh")
         windows_info = subprocess.check_output(
@@ -786,7 +799,7 @@ def package(label: str, *, test_endpoint: bool = False,
         require_artifact(set(output_files(out)), archive, "updater archive")
         print(f"directory  {app}")
         if source_only:
-            print("source-only  native app bundle and updater archive; no unsigned DMG was requested")
+            print("source-only  app bundle and updater archive; no unsigned DMG was requested")
             artifacts = [archive]
         else:
             artifacts = [dmg, archive]
@@ -834,7 +847,7 @@ def main() -> int:
     parser.add_argument("--target-arch", choices=tuple(EXPLICIT_MACOS_TARGETS),
                         help="explicit regular macOS cross target (requires --package macos; never with --test-endpoint)")
     parser.add_argument("--source-only", action="store_true",
-                        help="native x86_64 macOS release/rehearsal producer: request only the app bundle (requires --package macos; never with --test-endpoint or --target-arch)")
+                        help="Intel x86_64 macOS release/rehearsal producer: request only the app bundle; may combine with --target-arch arm64 (never with --test-endpoint)")
     args = parser.parse_args()
     if args.github_summary is not None and args.verify_payload is None:
         parser.error("--github-summary requires --verify-payload")
@@ -848,8 +861,6 @@ def main() -> int:
         parser.error("--source-only requires --package macos")
     if args.source_only and args.test_endpoint:
         parser.error("--source-only cannot be combined with --test-endpoint")
-    if args.source_only and args.target_arch is not None:
-        parser.error("--source-only cannot be combined with --target-arch")
     refuse_overrides()
     checked_path(STAGE_ROOT, directory=True, missing_ok=True)
     for label, path in CONFIGS.items():
