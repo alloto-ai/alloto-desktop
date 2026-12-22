@@ -831,22 +831,70 @@ impl Store {
         Ok(records)
     }
 
+    /// Read each target record independently. A record that cannot be read or
+    /// parsed is reported in the returned issues while the other records stay
+    /// available; only the target directory itself failing to enumerate is a
+    /// directory-level error. Display-only callers use this so one damaged
+    /// target cannot hide the rest.
+    pub fn list_records_collected(&self) -> Result<(Vec<Record>, Vec<Issue>), Issue> {
+        let directory = self.targets_dir();
+        if !directory.exists() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut records: Vec<Record> = Vec::new();
+        let mut issues = Vec::new();
+        for entry in fs::read_dir(&directory).map_err(|error| Issue::io(&directory, &error))? {
+            let entry = entry.map_err(|error| Issue::io(&directory, &error))?;
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            let parsed = fsops::read_private(&path).and_then(|bytes| {
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    Issue::new(
+                        ErrorCode::RecoveryRequired,
+                        format!("A target record cannot be read: {error}"),
+                    )
+                    .at_path(path.display().to_string())
+                })
+            });
+            match parsed {
+                Ok(record) => records.push(record),
+                Err(issue) => issues.push(issue),
+            }
+        }
+        records.sort_by(|left, right| left.target_key.cmp(&right.target_key));
+        Ok((records, issues))
+    }
+
     /// Journal targets with an unfinished mutation. This is a read-only probe:
     /// it never rewrites the journal, finalizes a transaction, or touches a
     /// client file. A caller deciding whether to restore an exact backup uses
     /// it to refuse a target whose state is still in flight.
+    ///
+    /// A trailing append without its final newline is refused rather than
+    /// ignored: another writer may be in the middle of that record, so an
+    /// exact restore must not decide the journal is settled. The tail is never
+    /// truncated or repaired here; CLI recovery keeps its own path.
     pub fn pending_target_keys(&self) -> Result<std::collections::BTreeSet<String>, Issue> {
         let path = self.journal_path();
         let Some(bytes) = fsops::read_optional(&path)? else {
             return Ok(std::collections::BTreeSet::new());
         };
-        let (unfinished, _) = parse_journal(&bytes).map_err(|()| {
+        let (unfinished, complete) = parse_journal(&bytes).map_err(|()| {
             Issue::new(
                 ErrorCode::RecoveryRequired,
                 "The setup journal contains an unreadable line.",
             )
             .at_path(path.display().to_string())
         })?;
+        if complete < bytes.len() {
+            return Err(Issue::new(
+                ErrorCode::RecoveryRequired,
+                "The setup journal ends with an incomplete entry; nothing was changed.",
+            )
+            .at_path(path.display().to_string()));
+        }
         Ok(unfinished
             .values()
             .map(|line| line.target_key.clone())
