@@ -1,65 +1,45 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# Two statuses and the per-image matrix matter:
-#   * `ci`        is required by main's ruleset and by the MergeSpan queue. It is
-#                 a thin job that passes only when the real aggregate `ci-gate`
-#                 passed.
-#   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
-#                 ended as success (the README parity check may be an explicit
-#                 out-of-scope skip on a pull request, the UI harness always
-#                 runs) and that the five proven desktop images uploaded a
-#                 validated screenshot. The two trial images must pass the same
-#                 platform checks but their screenshot capture is temporarily
-#                 nonblocking.
-#   * `ui-harness` runs the headless GPUI suite from the out-of-workspace
-#                 `alloto-desktop-ui-harness` crate on a hosted macOS image, so
-#                 scroll, focus, layout, and honest-state regressions fail the
-#                 pull request.
-#   * `hosted-writes` runs the 25 ignored config-write cases on a disposable
-#                 GitHub-hosted `macos-15` runner (the Round 5 isolation
-#                 standard). It verifies GITHUB_ACTIONS=true and
-#                 RUNNER_ENVIRONMENT=github-hosted, redirects every synthetic
-#                 config/temp root below RUNNER_TEMP, hashes the original
-#                 runner home before and after, and accounts for all 25 cases
-#                 (20 execute, 3 file operations, 2 recovery record) in the job
-#                 summary. ci-gate requires it to succeed.
-#   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
-#                 real compiled `alloto-desktop --features test-endpoint` setup
-#                 CLI against the #74 loopback fixture on its own hosted macOS
-#                 15 ARM64 runner. It is not in `ci-gate.needs`, and
-#                 `hosted-writes` never depends on it. It reuses the A
-#                 original-home snapshot and post-hash definition, but prepares
-#                 its own canonical launch root and hashes its own runner.
-#                 Two independent default-off options share that job: the B
-#                 `cli_setup_smoke` step described above, and the C
-#                 `client_e2e` step that installs one latest official client
-#                 under the same private root and runs it inside a clean env and
-#                 an outer loopback-only Seatbelt. Dispatch C twice, once per
-#                 `client_e2e_client`, to get the two client run links.
+# Hosted macOS runners are the scarce resource (five at a time for the whole
+# organization), so they only run where a merge is decided:
+#
+#   * product code: Linux and three Windows jobs on the pull request; the same
+#     plus four macOS jobs on the queue candidate;
+#   * only scripts, packaging or other workflows (the exact list is in
+#     `changes`): Linux jobs only, on both;
+#   * scheduled and manual runs: always everything.
+#
+# Three statuses matter:
+#   * `ci-gate`   is the fail-closed aggregate. It works out from the event and
+#                 the resolved scope which jobs must have succeeded and which
+#                 must have been skipped, and fails on anything else. The five
+#                 images with a working desktop must also have uploaded a
+#                 validated screenshot.
+#   * `ci`        is required by main's ruleset on the pull request. It mirrors
+#                 `ci-gate`.
+#   * `ci-full`   is required by the MergeSpan queue (.github/mergespan.toml). It
+#                 mirrors `ci-gate` too, but only runs on a queue candidate. A
+#                 pull request never has a successful `ci-full`, so MergeSpan
+#                 cannot reuse a pull-request result that skipped macOS: it
+#                 always builds and verifies a candidate.
+#
+# Jobs:
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
 #     explicitly opted-in hosted-only native proxy/OS-trust harness, the
-#     embedded OS-minimum check of the actual executable, and (on five proven
-#     images) a real-window screenshot that the PNG validator accepts before it
-#     is uploaded.
-#
-# The temporary 5+2 split is deliberately narrow: only the screenshot capture,
-# its upload and its summary are nonblocking on macos-26-intel and
-# windows-11-arm. All seven images still require their compile/test/build
-# and actual-executable minimum checks. Re-enable both remaining screenshots in
-# a follow-up once the two trials are proven.
-#
-# The seven images and `hosted-writes` run on every pull request, including
-# docs-only pull requests, and on every queue-candidate push, scheduled run and
-# manual run. Only the README parity check stays path-scoped; an unknown or
-# failed scope resolution falls closed (it is treated as in scope, or fails the
-# aggregate), never open. `hosted-writes` is part of `ci-gate`, so the required
-# `ci` status covers it on pull requests, MergeSpan candidate pushes, schedule
-# and manual runs. `cli-setup-smoke` is manual-only, is not in `ci-gate.needs`,
-# and changes no required check or A inventory. Its B and C options stay
-# default-off and main-only, so they change neither the required check nor the
-# number of A cases.
+#     embedded OS-minimum check of the actual executable, and (except on
+#     macos-26-intel and windows-11-arm) a real-window screenshot that the PNG
+#     validator accepts before it is uploaded.
+#   * `screenshots-macos-15` also runs the headless UI harness and the 25
+#     config-write cases (the Round 5 isolation standard). `ci-gate` requires
+#     both outcomes by name, so dropping them from the call fails the gate.
+#   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
+#     real compiled `alloto-desktop --features test-endpoint` setup CLI against
+#     the #74 loopback fixture on its own hosted macOS 15 ARM64 runner. It is
+#     not in `ci-gate.needs`. It uses the same original-home snapshot and
+#     post-hash checks as the config-write cases, but prepares its own canonical
+#     launch root and hashes its own runner.
 #
 # The workflow uses pull_request (never pull_request_target), contents: read,
 # no secrets and hosted runners only. Fork pull requests are not filtered out
@@ -90,31 +70,12 @@ on:
           manual-only hosted macOS 15 ARM64 job (not part of ci-gate).
         type: boolean
         default: false
-      client_e2e:
-        description: >-
-          Run one latest official client end-to-end proof on the same
-          manual-only hosted macOS 15 ARM64 job (not part of ci-gate). Dispatch
-          it once per client to collect the two C run links.
-        type: boolean
-        default: false
-      client_e2e_client:
-        description: >-
-          The single official client to install and run when client_e2e is
-          true. The other client is not launched in that dispatch.
-        type: choice
-        default: claude-code
-        options:
-          - claude-code
-          - codex
 
 permissions:
   contents: read
 
 concurrency:
-  # Manual B and the two C client selectors must not cancel each other, so the
-  # optional selector is part of the group. Every other event keeps the old
-  # `default` group and cancellation semantics.
-  group: ci-${{ github.ref }}-${{ github.event.created }}-${{ inputs.client_e2e && inputs.client_e2e_client || inputs.cli_setup_smoke && 'b-smoke' || 'default' }}
+  group: ci-${{ github.ref }}-${{ github.event.created }}
   cancel-in-progress: true
 
 env:
@@ -141,11 +102,11 @@ jobs:
       pull-requests: read
     outputs:
       readme: ${{ steps.scope.outputs.readme }}
+      product: ${{ steps.product.outputs.product }}
     steps:
-      # Changed paths are only used for pull requests, where the action reads
-      # the file list through the API and needs no checkout. Queue
-      # candidate pushes, schedule and manual runs are full and never consult a
-      # diff, so they do not run this step at all.
+      # The README scope is only used for pull requests, where the action reads
+      # the file list through the API and needs no checkout. Queue candidate
+      # pushes, schedule and manual runs always run the README check.
       - name: Detect changed paths
         id: filter
         if: github.event_name == 'pull_request'
@@ -162,11 +123,9 @@ jobs:
               - ".cargo/config"
               - ".github/workflows/ci.yml"
 
-      # Pull requests keep the changed-path scope for README parity only.
-      # Everything else is full: queue candidate pushes, schedule and
-      # workflow_dispatch never depend on a diff. `:-true` makes an empty or
-      # filtered-out value fall closed as in scope; ci-gate also refuses a
-      # skipped README job unless the scope was explicitly resolved to false.
+      # `:-true` makes an empty or filtered-out value fall closed as in scope;
+      # ci-gate also refuses a skipped README job unless the scope was explicitly
+      # resolved to false.
       - name: Resolve README check scope
         id: scope
         shell: bash
@@ -184,6 +143,64 @@ jobs:
             echo "readme=$readme"
           } >> "$GITHUB_OUTPUT"
           echo "scope: event=$EVENT_NAME ref=$REF readme=$readme"
+
+      # A pull request and a queue candidate both check out as a merge commit
+      # whose first parent is main, so the first-parent diff is exactly what the
+      # pull request changes.
+      - name: Check out the merge commit
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # `product=false` skips every desktop image, on the queue candidate too. It
+      # needs proof: every changed path must be on the exempt list below. A new
+      # path, an unexpected commit shape, an empty diff or a failed command all
+      # resolve to true.
+      - name: Resolve desktop check scope
+        id: product
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          # True only for files that no desktop job builds, runs or reads.
+          exempt() {
+            case "$1" in
+              # Run by desktop-probe.yml.
+              scripts/check-macos-minimum.sh | \
+                scripts/check-windows-manifest.ps1 | \
+                scripts/windows-manifest-lib.ps1) return 1 ;;
+              # Read by crates/alloto-core/tests/setup_adapter_fixtures.rs.
+              scripts/client-verification/fixtures/*) return 1 ;;
+              .github/workflows/ci.yml | .github/workflows/desktop-probe.yml) return 1 ;;
+              scripts/* | packaging/* | .github/workflows/*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          product=true
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; then
+            changed="$RUNNER_TEMP/changed-paths"
+            if git rev-parse --verify --quiet 'HEAD^2' >/dev/null &&
+              git diff --name-only --no-renames -z 'HEAD^1' HEAD >"$changed" &&
+              [ -s "$changed" ]; then
+              product=false
+              while IFS= read -r -d '' path; do
+                if ! exempt "$path"; then
+                  printf 'in scope: %q\n' "$path"
+                  product=true
+                  break
+                fi
+              done <"$changed"
+            else
+              echo "::warning::changed paths are unknown; running the full desktop matrix"
+            fi
+          fi
+          echo "product=$product" >>"$GITHUB_OUTPUT"
+          echo "scope: event=$EVENT_NAME product=$product"
 
   actionlint:
     name: actionlint
@@ -207,60 +224,11 @@ jobs:
           rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
           -color
 
-  # The headless GPUI harness lives outside the main workspace because it needs
-  # GPUI's `test-support` feature. Run it on the same proven macOS image as the
-  # strict probe so a layout/focus regression fails this pull request before
-  # merge. Hosted runners only; no screenshot capture and no secrets.
-  ui-harness:
-    name: UI harness
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: |
-            . -> target
-            crates/alloto-desktop-ui-harness -> target
-          shared-key: alloto-desktop-ui-harness
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run the headless UI harness
-        run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
-
   readme-parity:
     name: README parity
     needs: changes
-    # The only path-scoped check. An explicit pull-request scope of false skips
-    # this job and ci-gate accepts exactly that skip; any other skip or failure
-    # fails the aggregate.
+    # An explicit pull-request scope of false skips this job and ci-gate accepts
+    # exactly that skip; any other skip or failure fails the aggregate.
     if: >-
       needs.changes.result == 'success' &&
       needs.changes.outputs.readme == 'true'
@@ -291,57 +259,43 @@ jobs:
   # Exactly one reusable call per required hosted image. Keeping them as seven
   # explicitly named jobs (instead of one matrix) lets ci-gate require each job
   # result and each non-empty artifact URL independently. Each call performs the
-  # full platform gate and uploads a validated screenshot, so the Rust checks
-  # and the capture never build twice in two separate jobs.
+  # full platform gate and the capture, so nothing builds twice in two separate
+  # jobs.
+  #
+  # The macOS images skip pull requests: a queue candidate always runs them
+  # before the merge.
   screenshots-macos-15:
     name: screenshots (macos-15)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15
-      screenshot_required: true
       native_platform_tests: true
+      macos_suites: true
 
   screenshots-macos-15-intel:
     name: screenshots (macos-15-intel)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15-intel
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-windows-2022:
     name: screenshots (windows-2022)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-2022
-      screenshot_required: true
       native_platform_tests: true
 
   # Newest Apple-chip image. GitHub exposes macOS 27 through the exact hosted
@@ -351,97 +305,61 @@ jobs:
   # same `xcode-27` label and is dependency-gated, so it is not created here.
   screenshots-xcode-27:
     name: screenshots (xcode-27)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: xcode-27
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-macos-26-intel:
     name: screenshots (macos-26-intel)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-26-intel
-      screenshot_required: false
+      screenshot: false
       native_platform_tests: true
 
   screenshots-windows-2025:
     name: screenshots (windows-2025)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-2025
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-windows-11-arm:
     name: screenshots (windows-11-arm)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-11-arm
-      screenshot_required: false
+      screenshot: false
       native_platform_tests: true
 
-  # The 25 config-write cases are ignored everywhere except this dedicated
-  # GitHub-hosted macOS job. A hosted runner is a disposable virtual machine
-  # with no user configuration, so it is the isolation boundary. The helper
-  # `isolated_mutation_test_tempdir` refuses to run unless GITHUB_ACTIONS=true
-  # and RUNNER_ENVIRONMENT=github-hosted, and this job's preflight repeats the
-  # same checks before any test can run.
-  #
-  # Every requested synthetic root is redirected below RUNNER_TEMP. The real
-  # runner home is hashed before and after (even when the suite fails or the
-  # build breaks) and only the SHA-256 digest is printed. No configuration
-  # contents are printed. Cargo stays online with its ordinary cache and
-  # `--locked`; there is no offline/pinned/archive/temp-account requirement.
-  #
-  # Windows is intentionally not added yet: seven of the 25 cases are
-  # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15 is
-  # the complete suite and the required run for this standard.
-  hosted-writes:
-    name: hosted-writes
+  # Optional manual-only CLI diagnostic. It is not part of `ci-gate` and has no
+  # downstream dependency. It runs only when a maintainer dispatches this
+  # workflow with the exact default-false boolean `cli_setup_smoke`. It uses the
+  # same original-home snapshot and post hash as the config-write cases in
+  # desktop-probe.yml, but prepares its own canonical synthetic launch root, so
+  # no runtime environment is shared between the jobs.
+  cli-setup-smoke:
+    name: cli-setup-smoke
     if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke &&
+      github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
@@ -470,14 +388,11 @@ jobs:
         with:
           workspaces: . -> target
           shared-key: alloto-desktop-hosted-writes
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
 
-      - name: Verify the hosted runner and isolate every synthetic root
+      - name: Prepare the canonical synthetic launch root and hash the original HOME
         shell: bash
         env:
-          # Reuse the same read-only snapshot before and after without loading
-          # code from the test workspace. Open each directory without following
-          # links, and treat only ENOENT as absence for optional paths.
           HOSTED_WRITE_SNAPSHOT: &hosted_write_snapshot |
             import os
             import stat
@@ -556,375 +471,6 @@ jobs:
                     print(digest.hexdigest())
             except OSError as exc:
                 sys.exit(f"::error::protected path snapshot failed: {exc.strerror or exc}")
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
-            echo "::error::config-write tests require GITHUB_ACTIONS=true"
-            exit 1
-          fi
-          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
-            echo "::error::config-write tests require RUNNER_ENVIRONMENT=github-hosted"
-            exit 1
-          fi
-          if [ "$(uname -s)" != "Darwin" ]; then
-            echo "::error::this job is the macOS hosted-write job"
-            exit 1
-          fi
-
-          original_home="$HOME"
-          test -n "$original_home"
-          test -n "$RUNNER_TEMP"
-          work="$RUNNER_TEMP/alloto-hosted-writes"
-          rm -rf "$work"
-          mkdir -p "$work"
-
-          if ! pre_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
-            echo "::error::cannot snapshot the original hosted runner home" >&2
-            exit 1
-          fi
-          test -n "$pre_hash"
-
-          root="$work/roots"
-          mkdir -p \
-            "$root/home" \
-            "$root/appdata" \
-            "$root/localappdata" \
-            "$root/xdg-config" \
-            "$root/xdg-data" \
-            "$root/xdg-state" \
-            "$root/xdg-cache" \
-            "$root/codex" \
-            "$root/claude" \
-            "$root/hermes" \
-            "$root/claude-desktop" \
-            "$root/tmp"
-          chmod -R 700 "$root"
-
-          {
-            printf 'HOSTED_WRITE_ORIGINAL_HOME=%s\n' "$original_home"
-            printf 'HOSTED_WRITE_PRE_HASH=%s\n' "$pre_hash"
-            # Keep Cargo's own online cache and toolchain where Setup Rust put
-            # them even though the test home is synthetic.
-            printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$original_home/.rustup}"
-            printf 'CARGO_HOME=%s\n' "${CARGO_HOME:-$original_home/.cargo}"
-            printf 'HOME=%s\n' "$root/home"
-            printf 'USERPROFILE=%s\n' "$root/home"
-            printf 'APPDATA=%s\n' "$root/appdata"
-            printf 'LOCALAPPDATA=%s\n' "$root/localappdata"
-            printf 'XDG_CONFIG_HOME=%s\n' "$root/xdg-config"
-            printf 'XDG_DATA_HOME=%s\n' "$root/xdg-data"
-            printf 'XDG_STATE_HOME=%s\n' "$root/xdg-state"
-            printf 'XDG_CACHE_HOME=%s\n' "$root/xdg-cache"
-            printf 'CODEX_HOME=%s\n' "$root/codex"
-            printf 'CLAUDE_CONFIG_DIR=%s\n' "$root/claude"
-            printf 'HERMES_HOME=%s\n' "$root/hermes"
-            printf 'CLAUDE_DESKTOP_CONFIG_DIR=%s\n' "$root/claude-desktop"
-            printf 'TMPDIR=%s\n' "$root/tmp"
-            printf 'TEMP=%s\n' "$root/tmp"
-            printf 'TMP=%s\n' "$root/tmp"
-          } >> "$GITHUB_ENV"
-
-          echo "hosted runner verified; synthetic roots under RUNNER_TEMP"
-          echo "original home pre-hash: $pre_hash"
-
-      - name: Run the 25 config-write cases
-        shell: bash
-        run: |
-          set +e
-          cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never 2>&1 \
-            | tee "$RUNNER_TEMP/alloto-hosted-writes/test.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          printf '%s\n' "$status" > "$RUNNER_TEMP/alloto-hosted-writes/test.status"
-          exit "$status"
-
-      - name: Summarize every case and reject any gap
-        if: always()
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          if [[ ${RUNNER_TEMP:-} != /* || ! -d $RUNNER_TEMP ]] ||
-            ! work=$(mktemp -d "$RUNNER_TEMP/alloto-hosted-writes-summary.XXXXXX"); then
-            echo "::error::a writable absolute RUNNER_TEMP is required"
-            exit 1
-          fi
-          trap 'rm -rf -- "$work"' EXIT
-          log="$RUNNER_TEMP/alloto-hosted-writes/test.log"
-          status_file="$RUNNER_TEMP/alloto-hosted-writes/test.status"
-          results="$work/results.tsv"
-          expected="$work/expected.txt"
-          problems=0
-          malformed_count=0
-          extra_count=0
-
-          : > "$results"
-          result_pattern='^test ([^|]+) \.\.\. (ok|FAILED|ignored)(, (.*))?$'
-          if [ -f "$log" ] &&
-            LC_ALL=C sed -nE "s/$result_pattern/\1|\2|\4/p" "$log" > "$results" &&
-            malformed=$(LC_ALL=C sed -nE "/$result_pattern/d; /^test .+ \.\.\. /p" "$log"); then
-            if [ -n "$malformed" ]; then
-              malformed_count=$(printf '%s\n' "$malformed" | wc -l | tr -d ' ')
-              echo "::error::unrecognized libtest result rows:"
-              printf '%s\n' "$malformed"
-              problems=1
-            fi
-          else
-            : > "$results"
-            echo "::error::config-write test log is unavailable"
-            problems=1
-          fi
-
-          cat > "$expected" <<'EXPECTED'
-          setup::execute::tests::configure_and_undo_claude_code_preserves_other_keys
-          setup::execute::tests::undo_preserves_later_user_edits_and_only_reverts_managed_settings
-          setup::execute::tests::undo_stops_without_writing_when_a_managed_setting_changed
-          setup::execute::tests::codex_moves_auth_without_reading_it
-          setup::execute::tests::reconfiguring_codex_keeps_the_original_official_auth
-          setup::execute::tests::reconfiguring_without_official_auth_does_not_invent_one
-          setup::execute::tests::new_auth_file_is_owner_private
-          setup::execute::tests::recovery_finalizes_only_the_fully_written_state
-          setup::execute::tests::recovery_aborts_when_nothing_was_written
-          setup::execute::tests::recovery_refuses_an_unknown_partial_state
-          setup::execute::tests::recovery_finalizes_a_merged_undo_with_its_actual_hash
-          setup::execute::tests::recovery_rolls_back_an_undo_that_did_not_write_its_files
-          setup::execute::tests::recovery_restores_bytes_displaced_before_a_crash
-          setup::execute::tests::recovery_drops_only_an_incomplete_trailing_append
-          setup::execute::tests::a_symlinked_config_file_is_rejected_without_touching_outside_bytes
-          setup::execute::tests::a_wsl_target_is_a_structured_error_without_native_fallback
-          setup::execute::tests::claude_code_existing_0644_config_in_0755_directory_round_trips
-          setup::execute::tests::claude_code_existing_0600_config_in_0755_directory_round_trips
-          setup::execute::tests::codex_existing_0644_config_in_0755_directory_round_trips
-          setup::execute::tests::codex_existing_0600_config_in_0755_directory_round_trips
-          setup::fsops::tests::displacement_preserves_and_verifies_bytes_without_overwrite
-          setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash
-          setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle
-          setup::store::tests::undo_recovers_on_both_sides_of_archiving_the_active_record
-          setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup
-          EXPECTED
-
-          if [ ! -f "$status_file" ] || ! status=$(cat "$status_file") || [[ ! $status =~ ^[0-9]+$ ]]; then
-            echo "::error::cargo test exit status is unavailable"
-            problems=1
-          elif [ "$status" != 0 ]; then
-            echo "::error::cargo test exited $status (build failure or a failed case)"
-            problems=1
-          fi
-
-          duplicates=$(cut -d'|' -f1 "$results" | LC_ALL=C sort | uniq -d)
-          if [ -n "$duplicates" ]; then
-            echo "::error::duplicate test result rows: $duplicates"
-            problems=1
-          fi
-
-          seen="$work/seen.txt"
-          cut -d'|' -f1 "$results" | LC_ALL=C sort -u > "$seen"
-          extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || [ "$?" -eq 1 ])
-          if [ -n "$extra" ]; then
-            extra_count=$(printf '%s\n' "$extra" | wc -l | tr -d ' ')
-            echo "::error::unexpected test result rows: $extra"
-            problems=1
-          fi
-
-          summary="$work/summary.md"
-          {
-            echo "### Hosted config-write suite (macos-15)"
-            echo ""
-            echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
-            echo ""
-            echo "Unexpected result rows: $extra_count. Malformed result rows: $malformed_count."
-            echo ""
-          } > "$summary"
-
-          expected_total=0
-          executed_total=0
-          passed_total=0
-          failed_total=0
-          not_run_total=0
-          ignored_total=0
-
-          for spec in "execute|Execute|20" "fsops|File operations|3" "store|Recovery record|2"; do
-            prefix=${spec%%|*}
-            rest=${spec#*|}
-            label=${rest%%|*}
-            want=${rest##*|}
-            e=0
-            x=0
-            p=0
-            f=0
-            n=0
-            rows="$work/rows-$prefix.md"
-            {
-              echo "#### $label (expected $want)"
-              echo ""
-              echo "| Case | Executed | Passed | Failed | Not run | Detail |"
-              echo "| --- | --- | --- | --- | --- | --- |"
-            } > "$rows"
-
-            while IFS= read -r name; do
-              case "$name" in
-                "setup::$prefix::"*) ;;
-                *) continue ;;
-              esac
-              e=$((e + 1))
-              row_line=$(LC_ALL=C awk -F '|' -v name="$name" '$1 == name { print; exit }' "$results")
-              IFS='|' read -r _ row_status row_reason <<< "$row_line"
-              if grep -qxF "$name" <<< "$duplicates"; then
-                row_status=duplicate
-                row_reason=""
-              fi
-              if [ -z "$row_status" ]; then
-                printf '| %s | no | no | no | yes | not run |\n' "$name" >> "$rows"
-                n=$((n + 1))
-                echo "::error::case did not run: $name"
-                problems=1
-              else
-                detail="$row_status"
-                if [ -n "$row_reason" ]; then
-                  detail="$row_status: $row_reason"
-                fi
-                detail=$(printf '%s' "$detail" | tr '|' '/')
-                case "$row_status" in
-                  ok)
-                    x=$((x + 1))
-                    p=$((p + 1))
-                    printf '| %s | yes | yes | no | no | %s |\n' "$name" "$detail" >> "$rows"
-                    ;;
-                  ignored)
-                    n=$((n + 1))
-                    ignored_total=$((ignored_total + 1))
-                    printf '| %s | no | no | no | yes | %s |\n' "$name" "$detail" >> "$rows"
-                    echo "::error::case was ignored: $name${row_reason:+ ($row_reason)}"
-                    problems=1
-                    ;;
-                  *)
-                    x=$((x + 1))
-                    f=$((f + 1))
-                    printf '| %s | yes | no | yes | no | %s |\n' "$name" "$detail" >> "$rows"
-                    echo "::error::case did not pass ($row_status): $name"
-                    problems=1
-                    ;;
-                esac
-              fi
-            done < "$expected"
-
-            if [ "$e" -ne "$want" ]; then
-              echo "::error::group $prefix lists $e cases; the standard requires $want"
-              problems=1
-            fi
-
-            expected_total=$((expected_total + e))
-            executed_total=$((executed_total + x))
-            passed_total=$((passed_total + p))
-            failed_total=$((failed_total + f))
-            not_run_total=$((not_run_total + n))
-
-            {
-              cat "$rows"
-              echo ""
-              echo "Totals: expected $e, executed $x, passed $p, failed $f, not run $n."
-              echo ""
-            } >> "$summary"
-          done
-
-          if [ "$expected_total" -ne 25 ]; then
-            echo "::error::expected 25 cases, found $expected_total"
-            problems=1
-          fi
-
-          {
-            echo "Overall: $passed_total/25 passed, $executed_total/25 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
-          } >> "$summary"
-          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$problems" -ne 0 ]; then
-            exit 1
-          fi
-
-
-      - &hosted_post
-        name: Verify the original hosted runner home is unchanged
-        if: always()
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        env:
-          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          test -n "$RUNNER_TEMP"
-          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
-          pre_hash="${HOSTED_WRITE_PRE_HASH:-}"
-          if [ -z "$original_home" ] || [ -z "$pre_hash" ]; then
-            echo "::error::original-home precheck did not complete; cannot verify isolation"
-            exit 1
-          fi
-          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
-            echo "::error::cannot snapshot the original hosted runner home after the job" >&2
-            exit 1
-          fi
-          if [ "$post_hash" != "$pre_hash" ]; then
-            echo "::error::the original hosted runner home changed during the hosted job"
-            echo "pre-hash:  $pre_hash"
-            echo "post-hash: $post_hash"
-            echo "Original hosted runner home: CHANGED ($post_hash)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo "original hosted runner home unchanged (sha256 $post_hash)"
-          echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
-
-
-  # Optional manual-only CLI diagnostics. Not part of `ci-gate` and has no
-  # downstream dependency: `hosted-writes` never waits for it. It runs only
-  # when a maintainer dispatches this workflow from main with one of the
-  # default-false options `cli_setup_smoke` (B) or `client_e2e` (C). It reuses
-  # the A original-home snapshot and post hash but prepares its own canonical
-  # synthetic launch root, so no runtime environment is shared between the jobs.
-  # The B and C run steps are separate and separately conditioned; a C dispatch
-  # never executes B, and B's option/default is unchanged.
-  cli-setup-smoke:
-    name: cli-setup-smoke
-    if: >-
-      github.event_name == 'workflow_dispatch' &&
-      (inputs.cli_setup_smoke || inputs.client_e2e) &&
-      github.ref == 'refs/heads/main'
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: . -> target
-          shared-key: alloto-desktop-hosted-writes
-          save-if: false
-
-      - name: Prepare the canonical synthetic launch root and hash the original HOME
-        id: prepare
-        shell: bash
-        env:
-          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
         run: |
           set -euo pipefail
           umask 077
@@ -1006,39 +552,18 @@ jobs:
           echo "original home pre-hash: $pre_hash"
 
       - name: Build the test-endpoint CLI (manual only)
-        id: build
         shell: bash
-        env:
-          C_SELECTED: ${{ inputs.client_e2e }}
         run: |
           set -euo pipefail
-          if [ "$C_SELECTED" = true ]; then
-            build_log="$ALLOTO_CLI_SMOKE_ROOT/c-build.steps"
-            phase=compile_preflight
-            trap 'printf "%s\t%d\n" "$phase" "$?" >>"$build_log"' ERR
-          fi
           test "${GITHUB_ACTIONS:-}" = "true"
           test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
           test "${RUNNER_OS:-}" = "macOS"
           test "${RUNNER_ARCH:-}" = "ARM64"
-          if [ "$C_SELECTED" = true ]; then
-            printf '%s\t0\n' "$phase" >>"$build_log"
-            phase=compile
-          fi
           cargo build --locked -p alloto-desktop --features test-endpoint --bin alloto-desktop
-          if [ "$C_SELECTED" = true ]; then
-            printf '%s\t0\n' "$phase" >>"$build_log"
-            phase=compile_verify
-          fi
           test -x "$GITHUB_WORKSPACE/target/debug/alloto-desktop"
-          if [ "$C_SELECTED" = true ]; then
-            printf '%s\t0\n' "$phase" >>"$build_log"
-          fi
           echo "test-endpoint CLI built; compilation alone is not a smoke result"
 
-      - name: Run the real compiled CLI setup smoke (manual B only)
-        id: b_smoke
-        if: inputs.cli_setup_smoke
+      - name: Run the real compiled CLI setup smoke (manual only)
         shell: bash
         run: |
           set -euo pipefail
@@ -1576,1022 +1101,45 @@ jobs:
             echo "restored byte for byte."
           } >>"$GITHUB_STEP_SUMMARY"
 
-      # C: install exactly one latest official client from the public npm
-      # registry under the same private launch root. No package lifecycle hook
-      # runs (`--ignore-scripts`), and no client is launched here: the genuine
-      # platform binary is resolved from the published optional package. npm
-      # ignores user/global config and ambient proxies, and both HOME and the
-      # cache are the synthetic root, never the runner home. The bounded
-      # `--version` probe runs later inside the proven client sandbox.
-      - name: Select and install the latest official client (manual C only)
-        id: c_install
-        if: inputs.client_e2e
+      - name: Verify the original hosted runner home is unchanged
+        if: always()
         shell: bash
+        working-directory: ${{ runner.temp }}
         env:
-          CLIENT: ${{ inputs.client_e2e_client }}
+          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
         run: |
+          # shellcheck disable=SC2016
           set -euo pipefail
-          umask 077
-          install_log="$ALLOTO_CLI_SMOKE_ROOT/c-install.steps"
-          phase=install_preflight
-          trap 'printf "%s\t%d\n" "$phase" "$?" >>"$install_log"' ERR
-          test "${GITHUB_ACTIONS:-}" = "true"
-          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
-          test "${RUNNER_OS:-}" = "macOS"
-          test "${RUNNER_ARCH:-}" = "ARM64"
-          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
-          test -n "${HOME:-}"
-          test -n "${RUNNER_TEMP:-}"
-          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
-          test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
-          test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
-          test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
-
-          case "$CLIENT" in
-            claude-code)
-              package='@anthropic-ai/claude-code'
-              platform_package='@anthropic-ai/claude-code-darwin-arm64'
-              platform_version_suffix=''
-              binary_relative='claude'
-              ;;
-            codex)
-              package='@openai/codex'
-              platform_package='@openai/codex-darwin-arm64'
-              platform_version_suffix='-darwin-arm64'
-              binary_relative='vendor/aarch64-apple-darwin/bin/codex'
-              ;;
-            *)
-              echo "::error::unsupported C client selection"
-              exit 1
-              ;;
-          esac
-          alloto_binary="$GITHUB_WORKSPACE/target/debug/alloto-desktop"
-          test -x "$alloto_binary"
-          npm_bin=$(command -v npm)
-          node_bin=$(command -v node)
-          case "$npm_bin" in /*) ;; *) echo "::error::npm is not an absolute path"; exit 1 ;; esac
-          case "$node_bin" in /*) ;; *) echo "::error::node is not an absolute path"; exit 1 ;; esac
-          test -x "$npm_bin"
-          test -x "$node_bin"
-          node_dir=$(dirname "$node_bin")
-          npm_dir=$(dirname "$npm_bin")
-
-          clients="$ALLOTO_CLI_SMOKE_ROOT/clients"
-          test ! -L "$clients"
-          rm -rf "${clients:?}"
-          mkdir -m 700 "$clients"
-          npm_cache="$ALLOTO_CLI_SMOKE_ROOT/npm-cache"
-          mkdir -m 700 "$npm_cache"
-          cd "$ALLOTO_CLI_SMOKE_ROOT"
-          printf '%s\t0\n' "$phase" >>"$install_log"
-          phase=install_verify
-
-          npm_env=(
-            env -i
-            "HOME=$HOME"
-            "CFFIXED_USER_HOME=$HOME"
-            "TMPDIR=$TMPDIR"
-            "TMP=$TMP"
-            "TEMP=$TEMP"
-            "PATH=$node_dir:$npm_dir:/usr/bin:/bin:/usr/sbin:/sbin"
-            "LANG=en_US.UTF-8"
-            "LC_ALL=en_US.UTF-8"
-            "TERM=dumb"
-            "NO_COLOR=1"
-            "CFPREFERENCES_AVOID_DAEMON=1"
-            "npm_config_cache=$npm_cache"
-            "npm_config_registry=https://registry.npmjs.org/"
-            "npm_config_userconfig=/dev/null"
-            "npm_config_globalconfig=/dev/null"
-            "npm_config_fund=false"
-            "npm_config_audit=false"
-            "npm_config_update_notifier=false"
-            "npm_config_ignore_scripts=true"
-          )
-
-          json_string() {
-            /usr/bin/python3 -c 'import json,sys; value=json.load(sys.stdin); assert isinstance(value,str) and value; print(value)'
-          }
-          set +e
-          version_json=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" version)
-          code=$?
-          set -e
-          printf 'npm_view_version\t%s\n' "$code" >>"$install_log"
-          if [ "$code" -ne 0 ]; then exit "$code"; fi
-          version=$(json_string <<<"$version_json")
-          set +e
-          tarball_json=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" dist.tarball)
-          code=$?
-          set -e
-          printf 'npm_view_tarball\t%s\n' "$code" >>"$install_log"
-          if [ "$code" -ne 0 ]; then exit "$code"; fi
-          tarball=$(json_string <<<"$tarball_json")
-          case "$version" in
-            '' | *[!0-9A-Za-z.+-]*)
-              echo "::error::the registry returned an unexpected version token"
-              false
-              ;;
-          esac
-          case "$tarball" in
-            https://registry.npmjs.org/*) ;;
-            *)
-              echo "::error::the official package tarball is not on registry.npmjs.org"
-              false
-              ;;
-          esac
-
-          set +e
-          "${npm_env[@]}" "$npm_bin" install \
-            --global --prefix "$clients" --include=optional --ignore-scripts \
-            --no-audit --no-fund --loglevel=error \
-            "$package@$version"
-          code=$?
-          set -e
-          printf 'npm_install\t%s\n' "$code" >>"$install_log"
-          if [ "$code" -ne 0 ]; then exit "$code"; fi
-          set +e
-          client_binary=$(/usr/bin/python3 - "$clients" "$package" "$version" \
-            "$platform_package" "$platform_version_suffix" "$binary_relative" <<'PY'
-          import json
-          import os
-          import sys
-
-          prefix, package, version, platform_package, suffix, relative = sys.argv[1:7]
-          node_modules = os.path.join(prefix, "lib", "node_modules")
-          top = os.path.join(node_modules, package)
-          installed = json.load(open(os.path.join(top, "package.json"), encoding="utf-8"))
-          if installed.get("name") != package or installed.get("version") != version:
-              raise SystemExit("::error::the installed package is not the requested official release")
-          expected = version + suffix
-          matches = []
-          for candidate in (
-              os.path.join(top, "node_modules", platform_package),
-              os.path.join(node_modules, platform_package),
-          ):
-              if not os.path.normpath(candidate).endswith(os.path.join(*platform_package.split("/"))):
-                  continue
-              manifest = os.path.join(candidate, "package.json")
-              if not os.path.isfile(manifest):
-                  continue
-              metadata = json.load(open(manifest, encoding="utf-8"))
-              native_name = package if suffix else platform_package
-              if metadata.get("name") != native_name or metadata.get("version") != expected:
-                  continue
-              binary = os.path.join(candidate, *relative.split("/"))
-              if os.path.isfile(binary) and os.access(binary, os.X_OK):
-                  real = os.path.realpath(binary)
-                  if real not in matches:
-                      matches.append(real)
-          if len(matches) != 1:
-              raise SystemExit("::error::expected exactly one official platform artifact")
-          binary = matches[0]
-          root = os.path.realpath(prefix)
-          if os.path.commonpath([root, binary]) != root:
-              raise SystemExit("::error::the native client resolves outside the synthetic root")
-          if os.stat(binary).st_size < 1_000_000:
-              raise SystemExit("::error::the platform artifact is not the native binary")
-          print(binary)
-          PY
-          )
-          code=$?
-          set -e
-          printf 'artifact_resolve\t%s\n' "$code" >>"$install_log"
-          if [ "$code" -ne 0 ]; then exit "$code"; fi
-          test -n "$client_binary"
-          test -x "$client_binary"
-          case "$client_binary" in
-            "$ALLOTO_CLI_SMOKE_ROOT"/clients/*) ;;
-            *) echo "::error::the client binary is outside the synthetic clients root"; exit 1 ;;
-          esac
-          rm -rf "${clients:?}/bin"
-
-          profile_template="$ALLOTO_CLI_SMOKE_ROOT/c-profile.template"
-          test ! -L "$profile_template"
-          cat >"$profile_template" <<'SB'
-          (version 1)
-          (deny default)
-          ; libignition opens / itself to bootstrap dyld; this is not a subpath.
-          (allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom"))
-          (allow file-read* file-map-executable
-            (subpath "/System/Library") (subpath "/usr/lib")
-            (subpath "/System/Cryptexes/OS/System/Library/dyld")
-            (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-            (literal (param "EXEC")))
-          (allow file-read-metadata (literal "/System") (literal "/usr"))
-          (allow process-exec (literal (param "EXEC")))
-          (allow process-info* (target self))
-          (allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.logicalcpu"
-            "hw.logicalcpu_max" "hw.physicalcpu" "hw.physicalcpu_max" "hw.memsize"
-            "hw.pagesize" "hw.cachelinesize" "hw.machine" "hw.cputype" "hw.cpusubtype"
-            "kern.osrelease" "kern.osversion" "kern.ostype" "kern.osproductversion"))
-          (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
-          (allow file-read* (subpath (param "STATE")) (literal (param "WORK"))
-            (literal (param "READONLY")))
-          (allow file-write* (subpath (string-append (param "STATE") "/home"))
-            (subpath (string-append (param "STATE") "/tmp"))
-            (subpath (string-append (param "STATE") "/xdg")))
-          (deny file-write*
-            (literal (string-append (param "STATE") "/home"))
-            (literal (string-append (param "STATE") "/tmp"))
-            (literal (string-append (param "STATE") "/xdg"))
-            (literal (string-append (param "STATE") "/home/.claude/settings.json"))
-            (literal (string-append (param "STATE") "/home/.codex/config.toml"))
-            (literal (string-append (param "STATE") "/home/.codex/auth.json")))
-          (deny file-write-unlink
-            (literal (string-append (param "STATE") "/home/.claude"))
-            (literal (string-append (param "STATE") "/home/.codex")))
-          (deny file-link)
-          (allow network-outbound
-            (require-all (remote tcp (param "ENDPOINT")) (socket-domain AF_INET)))
-          SB
-          chmod 600 "$profile_template"
-          printf '%s\t0\n' "$phase" >>"$install_log"
-
-          {
-            printf 'ALLOTO_C_E2E_CLIENT=%s\n' "$CLIENT"
-            printf 'ALLOTO_C_E2E_PACKAGE=%s\n' "$package"
-            printf 'ALLOTO_C_E2E_VERSION=%s\n' "$version"
-            printf 'ALLOTO_C_E2E_TARBALL=%s\n' "$tarball"
-            printf 'ALLOTO_C_E2E_CLIENT_BINARY=%s\n' "$client_binary"
-            printf 'ALLOTO_C_E2E_ALLOTO_BINARY=%s\n' "$alloto_binary"
-            printf 'ALLOTO_C_E2E_PROFILE_TEMPLATE=%s\n' "$profile_template"
-          } >>"$GITHUB_ENV"
-
-          {
-            echo "### Official client install (C, manual dispatch)"
-            echo ""
-            echo "Client: \`$CLIENT\`"
-            echo "Official source: \`$tarball\` (latest npm registry release \`$version\`)."
-            echo "Platform artifact: \`$platform_package@$version$platform_version_suffix\`."
-            echo "Installed with \`--ignore-scripts\`; no package hook ran. The genuine native"
-            echo "platform binary was resolved under the synthetic clients root. No client was"
-            echo "launched in this step; the confined \`--version\` probe runs in the C proof lane."
-            echo "npm user/global config and proxy environment were not read, and the real"
-            echo "runner HOME was not used for install."
-          } >>"$GITHUB_STEP_SUMMARY"
-          echo "official native client resolved without hooks; version probe deferred to confinement"
-
-      # C: exercise the shared profile against owned canaries before launching a client.
-      - name: Prove the client sandbox controls (manual C only)
-        id: c_sandbox
-        if: inputs.client_e2e
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          root="$ALLOTO_CLI_SMOKE_ROOT"
-          log="$root/c-sandbox.steps"
-          phase=sandbox_preflight
-          trap 'printf "%s\t%d\n" "$phase" "$?" >>"$log"' ERR
-          test "${GITHUB_ACTIONS:-}" = "true"
-          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
-          test "${RUNNER_OS:-}" = "macOS"
-          test "${RUNNER_ARCH:-}" = "ARM64"
-          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
-          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
-          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
-          test -f "$template"
+          test -n "$RUNNER_TEMP"
           original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
-          [[ "$original_home" = /* ]]
-          c="$root/c-sandbox"
-          state="$c/client-state"
-          mkdir -m 700 "$c" "$state" "$state/home" "$state/tmp" "$state/xdg" "$c/trusted"
-          mkdir -m 700 "$state/home/.codex"
-          printf 'owned canary\n' >"$state/tmp/allowed"
-          cp "$state/tmp/allowed" "$c/trusted/canary"
-          cp "$state/tmp/allowed" "$c/unlisted"
-          cp "$state/tmp/allowed" "$state/home/.codex/config.toml"
-
-          cat >"$c/listener.py" <<'PY'
-          import json
-          import socket
-          import sys
-
-          ready = sys.argv[1]
-          listeners = []
-
-          def bind(family, host, port):
-              listener = socket.socket(family, socket.SOCK_STREAM)
-              listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-              listener.bind((host, port))
-              listener.listen(4)
-              listeners.append(listener)
-              return listener
-
-          def serve(listener):
-              while True:
-                  connection, _ = listener.accept()
-                  connection.close()
-
-          ipv4_allowed = bind(socket.AF_INET, "127.0.0.1", 0)
-          allowed = ipv4_allowed.getsockname()[1]
-          bind(socket.AF_INET6, "::1", allowed)
-          ipv4_second = bind(socket.AF_INET, "127.0.0.1", 0)
-          second = ipv4_second.getsockname()[1]
-          bind(socket.AF_INET6, "::1", second)
-          udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          udp.bind(("127.0.0.1", allowed))
-          with open(ready, "w", encoding="utf-8") as target:
-              json.dump({"allowed": allowed, "second": second}, target)
-          serve(ipv4_allowed)
-          PY
-
-          python3 "$c/listener.py" "$c/ports.json" &
-          listener_pid=$!
-          cleanup() {
-            kill "$listener_pid" 2>/dev/null || true
-            wait "$listener_pid" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 100); do
-            if [ -s "$c/ports.json" ]; then
-              break
-            fi
-            sleep 0.1
-          done
-          test -s "$c/ports.json"
-          IFS=$'\t' read -r allowed second < <(/usr/bin/python3 -c \
-            'import json,sys; p=json.load(open(sys.argv[1])); print(p["allowed"], p["second"], sep="\t")' "$c/ports.json")
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=canary_compile
-          /usr/bin/clang -Wall -Wextra -Werror -x c - -o "$c/probe" <<'C'
-          #include <arpa/inet.h>
-          #include <assert.h>
-          #include <dlfcn.h>
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <unistd.h>
-
-          static void deny(int result) {
-              assert(result == -1 && (errno == EPERM || errno == EACCES));
-          }
-
-          static void network(int domain, int type, int port, int expected) {
-              struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons(port)};
-              struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
-              assert(inet_pton(AF_INET, "127.0.0.1", &v4.sin_addr) == 1);
-              assert(inet_pton(AF_INET6, "::1", &v6.sin6_addr) == 1);
-              int fd = socket(domain, type, 0);
-              assert(fd >= 0);
-              int rc = domain == AF_INET ? connect(fd, (void *)&v4, sizeof v4)
-                                        : connect(fd, (void *)&v6, sizeof v6);
-              if (expected) assert(rc == 0); else deny(rc);
-              close(fd);
-          }
-
-          int main(int argc, char **argv) {
-              assert(argc == 9);
-              void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW);
-              assert(lib);
-              int (*check)(pid_t, const char *, int, ...) = dlsym(lib, "sandbox_check");
-              const int *quiet = dlsym(lib, "SANDBOX_CHECK_NO_REPORT");
-              assert(check && quiet);
-              const char *ops[] = {"file-read-data", "file-read-metadata", "file-write-create"};
-              // Real runner state is queried only by policy, never opened.
-              for (int i = 0; i < 3; i++) {
-                  assert(check(getpid(), ops[i], *quiet | 1, argv[4]) == 1);
-                  assert(check(getpid(), ops[i], *quiet | 1, argv[5]) == 1);
-              }
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.securityd") == 1);
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.cfprefsd.agent") == 1);
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.system.opendirectoryd.libinfo") == 0);
-              deny(open(argv[3], O_RDONLY));
-              char byte = 0;
-              int fd = open(argv[1], O_RDWR);
-              assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'o');
-              assert(pwrite(fd, "Y", 1, 0) == 1 && pread(fd, &byte, 1, 0) == 1 && byte == 'Y');
-              close(fd);
-              fd = open(argv[2], O_RDONLY);
-              assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'o');
-              close(fd);
-              deny(truncate(argv[2], 0));
-              deny(unlink(argv[2]));
-              assert(check(getpid(), "file-link", *quiet | 1, argv[2]) == 1);
-              deny(truncate(argv[8], 0));
-              deny(unlink(argv[8]));
-              pid_t child = fork();
-              if (child == 0) _exit(1);
-              deny(child);
-              int port = atoi(argv[6]);
-              network(AF_INET, SOCK_STREAM, port, 1);
-              network(AF_INET, SOCK_STREAM, atoi(argv[7]), 0);
-              network(AF_INET6, SOCK_STREAM, port, 0);
-              network(AF_INET, SOCK_DGRAM, port, 0);
-          }
-          C
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=sandbox_controls
-          /usr/bin/env -i "HOME=$state/home" PATH=/usr/bin:/bin /usr/bin/sandbox-exec \
-            -D "EXEC=$c/probe" -D "STATE=$state" -D "WORK=$state" \
-            -D "READONLY=$c/trusted/canary" -D "ENDPOINT=localhost:$allowed" -f "$template" \
-            "$c/probe" "$state/tmp/allowed" "$c/trusted/canary" "$c/unlisted" \
-            "$original_home/alloto-unlisted-policy-canary" "$original_home/.claude/alloto-policy-canary" \
-            "$allowed" "$second" "$state/home/.codex/config.toml"
-          cmp -s "$c/trusted/canary" "$c/unlisted"
-          cmp -s "$state/home/.codex/config.toml" "$c/unlisted"
-          printf '%s\t0\n' "$phase" >>"$log"
-          {
-            echo "### C sandbox controls (owned canaries)"
-            echo ""
-            echo "Runner-state/Mach policies and owned read, write and destructive canaries passed."
-            echo "All network probes used owned listeners: only the selected IPv4 TCP port worked."
-          } >>"$GITHUB_STEP_SUMMARY"
-
-      # C: one actual official client, one inert prompt, twice (first and
-      # restarted). Alloto's compiled test endpoint writes the managed config;
-      # the client is then launched inside an outer Seatbelt that denies every
-      # network destination except the exact loopback fixture port. The child
-      # environment is a constructed allowlist, not the runner environment.
-      - name: Run the one-client official proof (manual C only)
-        id: c_run
-        if: inputs.client_e2e
-        shell: bash
-        env:
-          CLIENT: ${{ inputs.client_e2e_client }}
-        run: |
-          set -euo pipefail
-          umask 077
-          log="$ALLOTO_CLI_SMOKE_ROOT/c-proof.steps"
-          phase=proof_preflight
-          trap 'printf "%s\t%d\n" "$phase" "$?" >>"$log"' ERR
-          test "${GITHUB_ACTIONS:-}" = "true"
-          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
-          test "${RUNNER_OS:-}" = "macOS"
-          test "${RUNNER_ARCH:-}" = "ARM64"
-          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
-          test -n "${HOME:-}"
-          test -n "${TMPDIR:-}"
-          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
-          test -n "${ALLOTO_C_E2E_CLIENT:-}"
-          test "${ALLOTO_C_E2E_CLIENT}" = "$CLIENT"
-          test -n "${ALLOTO_C_E2E_CLIENT_BINARY:-}"
-          test -n "${ALLOTO_C_E2E_ALLOTO_BINARY:-}"
-          test -n "${ALLOTO_C_E2E_VERSION:-}"
-          test -n "${ALLOTO_C_E2E_TARBALL:-}"
-          test -n "${ALLOTO_C_E2E_PROFILE_TEMPLATE:-}"
-          test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
-          test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
-          test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
-
-          [[ "$CLIENT" == claude-code || "$CLIENT" == codex ]]
-          alloto_binary="$ALLOTO_C_E2E_ALLOTO_BINARY"
-          client_binary="$ALLOTO_C_E2E_CLIENT_BINARY"
-          test "$alloto_binary" = "$GITHUB_WORKSPACE/target/debug/alloto-desktop"
-          test -x "$alloto_binary"
-          test -x "$client_binary"
-          case "$client_binary" in
-            "$ALLOTO_CLI_SMOKE_ROOT"/clients/*) ;;
-            *) echo "::error::the official client is outside the synthetic clients root"; exit 1 ;;
-          esac
-          test "$alloto_binary" != "$client_binary"
-
-          home="$HOME"
-          state_root="$ALLOTO_CLI_SMOKE_ROOT/app-state"
-          c="$ALLOTO_CLI_SMOKE_ROOT/c-proof"
-          work="$c/work"
-          client_state="$ALLOTO_CLI_SMOKE_ROOT/c-client-state"
-          mkdir -m 700 "$c" "$work" "$client_state"
-          mkdir -m 700 "$client_state/home" "$client_state/tmp" "$client_state/xdg"
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=reset
-
-          claude_dir="$home/.claude"
-          codex_dir="$home/.codex"
-          state="$home/Library/Application Support/Alloto/desktop"
-          rm -rf "$claude_dir" "$codex_dir" "$home/.claude.json" "$state"
-          mkdir -m 700 "$claude_dir" "$codex_dir"
-          test ! -L "$claude_dir"
-          test ! -L "$codex_dir"
-          test "$(stat -f '%Lp' "$claude_dir")" = "700"
-          test "$(stat -f '%Lp' "$codex_dir")" = "700"
-          claude="$claude_dir/settings.json"
-          codex="$codex_dir/config.toml"
-          auth="$codex_dir/auth.json"
-
-          /usr/bin/python3 - "$claude" <<'PY'
-          import json
-          import sys
-
-          document = {
-              "env": {"ANTHROPIC_MODEL": "alloto-loopback-fixture-model"},
-              "editor": {"fontSize": 14},
-          }
-          with open(sys.argv[1], "w", encoding="utf-8") as target:
-              json.dump(document, target, indent=2)
-              target.write("\n")
-          PY
-          printf 'approval_policy = "never"\n' >"$codex"
-          /usr/bin/python3 - "$auth" <<'PY'
-          import sys
-
-          with open(sys.argv[1], "wb") as target:
-              target.write(b"\x00synthetic-official-auth\xff")
-          PY
-          chmod 600 "$claude" "$codex" "$auth"
-          cp -p "$claude" "$c/claude.original"
-          cp -p "$codex" "$c/codex.original"
-          cp -p "$auth" "$c/auth.original"
-          chmod 600 "$c"/*.original
-
-          empty_mcp="$c/empty-mcp.json"
-          printf '{"mcpServers":{}}\n' >"$empty_mcp"
-          chmod 600 "$empty_mcp"
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=fixture_ready
-
-          python3 scripts/client-verification/loopback_server.py \
-            --evidence-file "$c/evidence.json" \
-            >"$c/loopback.json" 2>"$c/loopback.err" &
-          server=$!
-          configured=false
-          cleanup() {
-            kill "$server" 2>/dev/null || true
-            wait "$server" 2>/dev/null || true
-            rm -f "$c/loopback.json"
-            if [ "$configured" = false ]; then rm -f "$c/key"; fi
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 100); do
-            if [ -s "$c/loopback.json" ]; then
-              break
-            fi
-            sleep 0.1
-          done
-          test -s "$c/loopback.json"
-          IFS=$'\t' read -r port key < <(/usr/bin/python3 - "$c/loopback.json" <<'PY'
-          import json
-          import sys
-
-          config = json.load(open(sys.argv[1], encoding="utf-8"))
-          if config.get("loopback_only") is not True:
-              raise SystemExit("::error::the fixture is not loopback-only")
-          if config["openai_base_url"] != config["url"] + "/v1":
-              raise SystemExit("::error::the fixture base URLs disagree")
-          port = config["url"].removeprefix("http://127.0.0.1:")
-          if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
-              raise SystemExit("::error::invalid fixture origin")
-          print(port, config["api_key"], sep="\t")
-          PY
-          )
-          test -n "$key"
-          printf '%s\n' "$key" >"$c/key"
-          chmod 600 "$c/key"
-          export ALLOTO_TEST_ENDPOINT_PORT="$port"
-          setup_env=(
-            env -i
-            "HOME=$home"
-            "CFFIXED_USER_HOME=$home"
-            "TMPDIR=$TMPDIR"
-            "TMP=$TMP"
-            "TEMP=$TEMP"
-            "XDG_CONFIG_HOME=$state_root/config"
-            "XDG_CACHE_HOME=$state_root/cache"
-            "XDG_DATA_HOME=$state_root/data"
-            "XDG_STATE_HOME=$state_root/state"
-            "RUNNER_TEMP=$RUNNER_TEMP"
-            "GITHUB_ACTIONS=true"
-            "RUNNER_ENVIRONMENT=github-hosted"
-            "RUNNER_OS=macOS"
-            "RUNNER_ARCH=ARM64"
-            "ALLOTO_TEST_ENDPOINT_PORT=$port"
-            "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
-            "LANG=en_US.UTF-8"
-            "LC_ALL=en_US.UTF-8"
-            "CFPREFERENCES_AVOID_DAEMON=1"
-          )
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=configure
-
-          "${setup_env[@]}" "$alloto_binary" configure --client "$client" --key-stdin \
-            <"$c/key" >"$c/configure.json" 2>"$c/configure.err"
-          printf '%s\t0\n' "$phase" >>"$log"
-          printf '%s\n' "$port" >"$c/port"
-          printf 'configured=true\n' >>"$GITHUB_OUTPUT"
-          configured=true
-          phase=configure_verify
-          /usr/bin/python3 - "$client" "$c/configure.json" <<'PY'
-          import json
-          import sys
-
-          client, path = sys.argv[1:3]
-          report = json.load(open(path, encoding="utf-8"))
-          if report.get("schema_version") != 1 or report.get("command") != "configure":
-              raise SystemExit("::error::unexpected configure report envelope")
-          if report.get("error") is not None:
-              raise SystemExit("::error::configure reported a top-level error")
-          results = report.get("results")
-          if not isinstance(results, list) or len(results) != 1:
-              raise SystemExit("::error::configure did not return exactly one row")
-          row = results[0]
-          if row.get("client_id") != client or row.get("state") != "configured":
-              raise SystemExit("::error::configure did not configure the selected client")
-          if row.get("error") is not None:
-              raise SystemExit("::error::the configured row carries an error")
-          print("configure report ok")
-          PY
-
-          if [ "$client" = "claude-code" ]; then
-            /usr/bin/python3 - "$claude" "$c/key" "$port" <<'PY'
-          import json
-          import sys
-
-          path, key_path, port = sys.argv[1:4]
-          text = open(path, encoding="utf-8").read()
-          document = json.loads(text)
-          env = document.get("env", {})
-          key = open(key_path, encoding="utf-8").read().strip()
-          if env.get("ANTHROPIC_BASE_URL") != f"http://127.0.0.1:{port}":
-              raise SystemExit("::error::claude-code is not on the loopback fixture")
-          if env.get("ANTHROPIC_AUTH_TOKEN") != key or env.get("ALLOTO_MANAGED") != "1":
-              raise SystemExit("::error::claude-code managed fields are wrong")
-          if env.get("ANTHROPIC_MODEL") != "alloto-loopback-fixture-model":
-              raise SystemExit("::error::claude-code lost the synthetic model setting")
-          if "api.alloto.ai" in text:
-              raise SystemExit("::error::claude-code reached the production origin")
-          print("claude-code config is loopback-only")
-          PY
-          else
-            /usr/bin/python3 - "$codex" "$auth" "$c/key" "$port" <<'PY'
-          import json
-          import sys
-
-          config_path, auth_path, key_path, port = sys.argv[1:5]
-          config = open(config_path, encoding="utf-8").read()
-          key = open(key_path, encoding="utf-8").read().strip()
-          if f'openai_base_url = "http://127.0.0.1:{port}/v1"' not in config:
-              raise SystemExit("::error::codex is not on the loopback fixture")
-          if 'model = "alloto-loopback-fixture-model"' not in config:
-              raise SystemExit("::error::codex did not select the fixture model")
-          if 'approval_policy = "never"' not in config:
-              raise SystemExit("::error::codex configure dropped an unrelated setting")
-          if "api.alloto.ai" in config:
-              raise SystemExit("::error::codex reached the production origin")
-          if json.load(open(auth_path, encoding="utf-8")) != {"OPENAI_API_KEY": key}:
-              raise SystemExit("::error::codex auth is not the synthetic key")
-          print("codex config and auth are loopback-only")
-          PY
+          pre_hash="${HOSTED_WRITE_PRE_HASH:-}"
+          if [ -z "$original_home" ] || [ -z "$pre_hash" ]; then
+            echo "::error::original-home precheck did not complete; cannot verify isolation"
+            exit 1
           fi
-          printf '%s\t0\n' "$phase" >>"$log"
-
-          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
-          phase=profile
-          test -f "$template" && test ! -L "$template" || false
-          if [ "$client" = claude-code ]; then
-            mkdir -m 700 "$client_state/home/.claude"
-            cp -p "$claude" "$client_state/home/.claude/settings.json"
-          else
-            mkdir -m 700 "$client_state/home/.codex"
-            cp -p "$codex" "$auth" "$client_state/home/.codex/"
+          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
+            echo "::error::cannot snapshot the original hosted runner home after the job" >&2
+            exit 1
           fi
-          printf '%s\t0\n' "$phase" >>"$log"
-          trap - ERR
-          /usr/bin/python3 - "$template" "$client" "$client_binary" "$client_state" \
-            "$work" "$empty_mcp" "$c" "$port" "$ALLOTO_C_E2E_VERSION" "$log" <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          import re
-          import signal
-          import subprocess
-          import sys
-
-          profile, kind, binary, state, work, empty_mcp, outdir, port, version, log = sys.argv[1:11]
-          home, tmp, xdg = (state + "/" + name for name in ("home", "tmp", "xdg"))
-          outdir = Path(outdir)
-          config = json.loads((outdir / "loopback.json").read_text())
-          key = config["api_key"].encode()
-          expected_model = "alloto-loopback-fixture-model"
-          path = "/v1/messages" if kind == "claude-code" else "/v1/responses"
-          prefix = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"EXEC={binary}",
-                    "-D", f"STATE={state}", "-D", f"WORK={work}", "-D", f"READONLY={empty_mcp}",
-                    "-D", f"ENDPOINT=localhost:{port}", binary]
-          env = {
-              "HOME": home,
-              "CFFIXED_USER_HOME": home,
-              "TMPDIR": tmp + "/",
-              "TMP": tmp,
-              "TEMP": tmp,
-              "XDG_CONFIG_HOME": xdg + "/config",
-              "XDG_CACHE_HOME": xdg + "/cache",
-              "XDG_DATA_HOME": xdg + "/data",
-              "XDG_STATE_HOME": xdg + "/state",
-              "CLAUDE_CODE_TMPDIR": tmp,
-              "CLAUDE_TMPDIR": tmp,
-              "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-              "LANG": "en_US.UTF-8",
-              "LC_ALL": "en_US.UTF-8",
-              "TERM": "dumb",
-              "NO_COLOR": "1",
-              "CI": "1",
-              "CFPREFERENCES_AVOID_DAEMON": "1",
-              "DISABLE_AUTOUPDATER": "1",
-              "DISABLE_TELEMETRY": "1",
-              "DISABLE_ERROR_REPORTING": "1",
-              "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-          }
-          def row(name, code, pid=None):
-              with open(log, "a", encoding="ascii") as ledger:
-                  ledger.write(f"{name}\t{code}" + (f"\t{pid}" if pid else "") + "\n")
-
-          def run(label, args):
-              name = f"run_{label}"
-              try:
-                  proc = subprocess.Popen(prefix + args, cwd=work, env=env, stdin=subprocess.DEVNULL,
-                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                          start_new_session=True)
-              except OSError:
-                  row(name + "_launch", 1)
-                  raise SystemExit(f"::error::{label} could not launch") from None
-              row(name + "_launch", 0, proc.pid)
-              timed_out = False
-              try:
-                  out, err = proc.communicate(timeout=180)
-              except subprocess.TimeoutExpired:
-                  timed_out = True
-                  try:
-                      os.killpg(proc.pid, signal.SIGKILL)
-                  except ProcessLookupError:
-                      pass
-                  out, err = proc.communicate()
-              row(name, proc.returncode, proc.pid)
-              if timed_out or proc.returncode:
-                  if timed_out:
-                      row(name + "_timeout", 124)
-                  raise SystemExit(f"::error::{label} process failed")
-              return proc.pid, out, err
-
-          def require(ok, message):
-              if not ok:
-                  raise ValueError(message)
-
-          def verify(label, check):
-              try:
-                  result = check()
-              except Exception:
-                  row(label, 1)
-                  raise SystemExit(f"::error::{label} failed") from None
-              row(label, 0)
-              return result
-
-          def snapshot():
-              rows = json.loads((outdir / "evidence.json").read_text())
-              require([r["request_id"] for r in rows] == list(range(1, len(rows) + 1)), "invalid ledger")
-              return rows
-
-          def prompt_rows(rows):
-              return [r for r in rows if r["method"] == "POST" and r["status"] == 200]
-
-          def version_check():
-              require(key not in out + err, "key in output")
-              expected = f"{version} (Claude Code)" if kind == "claude-code" else f"codex-cli {version}"
-              require(out.strip() == expected.encode(), "installed and observed versions disagree")
-              rows = snapshot()
-              require(not prompt_rows(rows), "prompt request before first process")
-              return rows
-
-          version_pid, out, err = run("version", ["--version"])
-          before = verify("version_verify", version_check)
-          pids = {version_pid}
-          for label in ("first", "restarted"):
-              prompt = config["prompts"][label]
-              if kind == "claude-code":
-                  args = ["-p", "--output-format", "text", "--tools", "", "--permission-mode",
-                          "dontAsk", "--strict-mcp-config", "--mcp-config", empty_mcp, prompt]
-              else:
-                  args = ["exec", "--json", "--skip-git-repo-check", "--strict-config",
-                          "--sandbox", "read-only", "-C", work, prompt]
-              pid, out, err = run(label, args)
-
-              def prove():
-                  require(pid not in pids, "process IDs not distinct")
-                  require(key not in out + err, "key in output")
-                  if kind == "codex":
-                      require(not re.search(rb'"type":\s*"(command_execution|mcp_tool_call|file_change|web_search)"',
-                                            out), "tool or network action reported")
-                  after = snapshot()
-                  require(after[:len(before)] == before, "ledger prefix changed")
-                  fresh = prompt_rows(after[len(before):])
-                  require(fresh and all(
-                      r["path"] == path and r["model"] == expected_model and r["authenticated"] is True
-                      and r["rejected"] is None and r["phase"] == label for r in fresh
-                  ), "no fresh exact authenticated request for this process")
-                  ids = ", ".join(str(r["request_id"]) for r in fresh)
-                  with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-                      summary.write(f"- {kind} {label} (PID {pid}): authenticated `POST {path}`, "
-                                    f"model `{expected_model}`, fixture request ID(s) {ids}.\n")
-                  return after
-
-              before = verify(label + "_verify", prove)
-              pids.add(pid)
-          PY
-
-      - name: Undo and verify the synthetic C configuration
-        id: c_undo
-        if: always() && inputs.client_e2e && steps.c_run.outputs.configured == 'true'
-        shell: bash
-        env:
-          CLIENT: ${{ inputs.client_e2e_client }}
-        run: |
-          set -euo pipefail
-          umask 077
-          c="$ALLOTO_CLI_SMOKE_ROOT/c-proof"
-          log="$ALLOTO_CLI_SMOKE_ROOT/c-undo.steps"
-          trap 'rm -f "$c/key"' EXIT
-          phase=undo
-          trap 'printf "%s\t%d\n" "$phase" "$?" >>"$log"' ERR
-          client="$CLIENT"
-          claude_dir="$HOME/.claude"
-          codex_dir="$HOME/.codex"
-          state="$HOME/Library/Application Support/Alloto/desktop"
-          claude="$claude_dir/settings.json"
-          codex="$codex_dir/config.toml"
-          auth="$codex_dir/auth.json"
-          alloto_binary="$ALLOTO_C_E2E_ALLOTO_BINARY"
-          port=$(cat "$c/port")
-          setup_env=(env -i "HOME=$HOME" "CFFIXED_USER_HOME=$HOME" "TMPDIR=$TMPDIR"
-            "XDG_CONFIG_HOME=$XDG_CONFIG_HOME" "XDG_CACHE_HOME=$XDG_CACHE_HOME"
-            "XDG_DATA_HOME=$XDG_DATA_HOME" "XDG_STATE_HOME=$XDG_STATE_HOME"
-            "RUNNER_TEMP=$RUNNER_TEMP" "GITHUB_ACTIONS=$GITHUB_ACTIONS"
-            "RUNNER_ENVIRONMENT=$RUNNER_ENVIRONMENT" "RUNNER_OS=$RUNNER_OS" "RUNNER_ARCH=$RUNNER_ARCH"
-            "ALLOTO_TEST_ENDPOINT_PORT=$port" PATH=/usr/bin:/bin:/usr/sbin:/sbin
-            LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 CFPREFERENCES_AVOID_DAEMON=1)
-          "${setup_env[@]}" "$alloto_binary" undo --client "$client" \
-            </dev/null >"$c/undo.json" 2>"$c/undo.err"
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=undo_verify
-          /usr/bin/python3 - "$client" "$c/undo.json" <<'PY'
-          import json
-          import sys
-
-          client, path = sys.argv[1:3]
-          report = json.load(open(path, encoding="utf-8"))
-          if report.get("schema_version") != 1 or report.get("command") != "undo":
-              raise SystemExit("::error::unexpected undo report envelope")
-          if report.get("error") is not None:
-              raise SystemExit("::error::undo reported a top-level error")
-          results = report.get("results")
-          if not isinstance(results, list) or len(results) != 1:
-              raise SystemExit("::error::undo did not return exactly one row")
-          row = results[0]
-          if row.get("client_id") != client or row.get("state") != "not_configured":
-              raise SystemExit("::error::undo did not restore the selected client")
-          if row.get("error") is not None:
-              raise SystemExit("::error::the undone row carries an error")
-          print("undo report ok")
-          PY
-          /usr/bin/python3 - "$c/key" "$c/configure.json" "$c/configure.err" \
-            "$c/undo.json" "$c/undo.err" <<'PY'
-          import pathlib
-          import sys
-
-          key = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").strip().encode()
-          for raw in sys.argv[2:]:
-              if key and key in pathlib.Path(raw).read_bytes():
-                  raise SystemExit("::error::the synthetic key appeared in a client or CLI output")
-          print("synthetic key absent from client and CLI output")
-          PY
-          cmp -s "$claude" "$c/claude.original"
-          cmp -s "$codex" "$c/codex.original"
-          cmp -s "$auth" "$c/auth.original"
-          /usr/bin/python3 - "$claude" "$codex" "$auth" "$claude_dir" "$codex_dir" "$state" <<'PY'
-          import os
-          import stat
-          import sys
-
-          files = sys.argv[1:4]
-          dirs = sys.argv[4:7]
-          for path in files:
-              if not os.path.exists(path):
-                  continue
-              info = os.lstat(path)
-              if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
-                  raise SystemExit(f"::error::unsafe restored file mode: {path}")
-          for path in dirs:
-              if not os.path.exists(path):
-                  continue
-              info = os.lstat(path)
-              if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_mode & 0o077:
-                  raise SystemExit(f"::error::unsafe restored directory mode: {path}")
-          state = sys.argv[6]
-          if os.path.exists(state):
-              for base, subdirs, names in os.walk(state):
-                  info = os.lstat(base)
-                  if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
-                      raise SystemExit("::error::the restored state directory is not private")
-                  for name in subdirs:
-                      info = os.lstat(os.path.join(base, name))
-                      if not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077:
-                          raise SystemExit("::error::a restored state subdirectory is not private")
-                  for name in names:
-                      path = os.path.join(base, name)
-                      info = os.lstat(path)
-                      if not stat.S_ISREG(info.st_mode):
-                          raise SystemExit("::error::a restored state entry is not a regular file")
-                      if name.endswith(".lock") and info.st_size == 0 and info.st_mode & 0o777 in (0o600, 0o644):
-                          continue
-                      if info.st_mode & 0o077:
-                          raise SystemExit("::error::a restored state file is accessible to group/other")
-          print("restored config/auth bytes and owner-only modes")
-          PY
-          printf '%s\t0\n' "$phase" >>"$log"
-          echo 'Undo verified: original synthetic bytes restored with private modes.' >>"$GITHUB_STEP_SUMMARY"
-
-      - *hosted_post
-
-      - name: Report manual job outcomes
-        if: always() && (inputs.cli_setup_smoke || inputs.client_e2e)
-        shell: bash
-        env:
-          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
-          BUILD_OUTCOME: ${{ steps.build.outcome }}
-          B_OUTCOME: ${{ steps.b_smoke.outcome }}
-          C_INSTALL_OUTCOME: ${{ steps.c_install.outcome }}
-          C_SANDBOX_OUTCOME: ${{ steps.c_sandbox.outcome }}
-          C_RUN_OUTCOME: ${{ steps.c_run.outcome }}
-          C_UNDO_OUTCOME: ${{ steps.c_undo.outcome }}
-          CLIENT: ${{ inputs.client_e2e_client }}
-          B_SELECTED: ${{ inputs.cli_setup_smoke }}
-          C_SELECTED: ${{ inputs.client_e2e }}
-        run: |
-          set -euo pipefail
-          other='claude-code'
-          if [ "$CLIENT" = "claude-code" ]; then
-            other='codex'
+          if [ "$post_hash" != "$pre_hash" ]; then
+            echo "::error::the original hosted runner home changed during the hosted job"
+            echo "pre-hash:  $pre_hash"
+            echo "post-hash: $post_hash"
+            echo "Original hosted runner home: CHANGED ($post_hash)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
-          {
-            echo "### Manual job outcome ledger"
-            echo ""
-            echo "| Stage | Outcome |"
-            echo "| --- | --- |"
-            printf '| Prepare | %s |\n' "$PREPARE_OUTCOME"
-            printf '| Build | %s |\n' "$BUILD_OUTCOME"
-            printf '| B smoke | %s |\n' "$B_OUTCOME"
-            printf '| C install | %s |\n' "$C_INSTALL_OUTCOME"
-            printf '| C sandbox controls | %s |\n' "$C_SANDBOX_OUTCOME"
-            printf '| C proof | %s |\n' "$C_RUN_OUTCOME"
-            printf '| C undo | %s |\n' "$C_UNDO_OUTCOME"
-            echo ""
-            if [ "$B_SELECTED" = "true" ]; then
-              echo "B requested: \`true\`; outcome above. B fail behavior is unchanged."
-            else
-              echo "B not executed: \`cli_setup_smoke=false\`."
-            fi
-            if [ "$C_SELECTED" = "true" ]; then
-              echo "C selected client: \`$CLIENT\`."
-              echo "C client not executed in this dispatch: \`$other\`."
-              echo ""
-              echo "| C command or verification | Outcome | Exit | PID |"
-              echo "| --- | --- | --- | --- |"
-              /usr/bin/python3 - "${ALLOTO_CLI_SMOKE_ROOT:-}" <<'PY'
-          import sys
-          from pathlib import Path
+          echo "original hosted runner home unchanged (sha256 $post_hash)"
+          echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
 
-          root = sys.argv[1]
-          for part, expected in (
-              ("build", "compile_preflight compile compile_verify"),
-              ("install", "install_preflight npm_view_version npm_view_tarball npm_install artifact_resolve install_verify"),
-              ("sandbox", "sandbox_preflight canary_compile sandbox_controls"),
-              ("proof", "proof_preflight reset fixture_ready configure configure_verify profile "
-                        "run_version_launch run_version run_version_timeout version_verify "
-                        "run_first_launch run_first run_first_timeout first_verify "
-                        "run_restarted_launch run_restarted run_restarted_timeout restarted_verify"),
-              ("undo", "undo undo_verify"),
-          ):
-              recorded = {}
-              log = Path(root) / f"c-{part}.steps"
-              if root and log.is_file():
-                  for line in log.read_text(encoding="ascii").splitlines():
-                      name, code, *pid = line.split("\t")
-                      recorded[name] = int(code), int(pid[0]) if pid else "—"
-              for name in expected.split():
-                  if name in recorded:
-                      code, pid = recorded[name]
-                      outcome = "pass" if code == 0 and name + "_timeout" not in recorded else "fail"
-                  elif name.endswith("_timeout"):
-                      continue
-                  else:
-                      outcome, code, pid = "not executed", "—", "—"
-                  print(f"| `{name}` | {outcome} | {code} | {pid} |")
-          PY
-            else
-              echo "C not executed: \`client_e2e=false\`."
-            fi
-          } >>"$GITHUB_STEP_SUMMARY"
-
-  # The real fail-closed aggregate. It is not path-scoped itself: it always
-  # inspects every upstream result. `always()` is essential; without it an
-  # upstream failure would skip this job, and GitHub treats a skipped required
-  # check as passing.
+  # The real fail-closed aggregate. It always inspects every upstream result and
+  # compares it with what this event and scope must have produced. `always()` is
+  # essential; without it an upstream failure would skip this job, and GitHub
+  # treats a skipped required check as passing.
   ci-gate:
     name: ci-gate
     needs:
       - changes
       - actionlint
-      - ui-harness
-      - hosted-writes
       - readme-parity
       - screenshots-macos-15
       - screenshots-macos-15-intel
@@ -2619,13 +1167,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           README_SCOPE: ${{ needs.changes.outputs.readme }}
+          PRODUCT_SCOPE: ${{ needs.changes.outputs.product }}
+          UI_HARNESS: ${{ needs.screenshots-macos-15.outputs.ui-harness }}
+          HOSTED_WRITES: ${{ needs.screenshots-macos-15.outputs.hosted-writes }}
           MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
           MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
           WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
           XCODE_27_URL: ${{ needs.screenshots-xcode-27.outputs.artifact-url }}
-          MACOS_26_INTEL_URL: ${{ needs.screenshots-macos-26-intel.outputs.artifact-url }}
           WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
-          WINDOWS_11_ARM_URL: ${{ needs.screenshots-windows-11-arm.outputs.artifact-url }}
         run: |
           set -euo pipefail
           echo "$NEEDS" | jq -S .
@@ -2633,8 +1182,6 @@ jobs:
           expected=(
             changes
             actionlint
-            ui-harness
-            hosted-writes
             readme-parity
             screenshots-macos-15
             screenshots-macos-15-intel
@@ -2662,7 +1209,7 @@ jobs:
               'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
           }
 
-          for job in changes actionlint ui-harness hosted-writes; do
+          for job in changes actionlint; do
             result=$(result_of "$job")
             echo "$job=$result"
             if [ "$result" != "success" ]; then
@@ -2685,101 +1232,90 @@ jobs:
             exit 1
           fi
 
-          # Every desktop job must pass its strict platform checks. A trial
-          # image may swallow only its screenshot capture/upload failure, so a
-          # fmt, clippy, nextest, build, or executable-minimum failure still
-          # arrives here as a failed job result.
-          check_desktop_result() {
-            local job="$1"
-            local result
-            result=$(result_of "$job")
-            echo "$job=$result"
-            if [ "$result" != "success" ]; then
-              echo "::error::desktop job '$job' ended as '$result'; compile, test, build and executable-minimum checks are required on every image"
+          # What this event and scope must have produced. Only an explicit "true"
+          # or "false" is accepted; an unresolved scope fails here.
+          case "$PRODUCT_SCOPE" in
+            true)
+              windows_expected=success
+              if [ "$EVENT_NAME" = "pull_request" ]; then
+                macos_expected=skipped
+              else
+                macos_expected=success
+              fi
+              ;;
+            false)
+              windows_expected=skipped
+              macos_expected=skipped
+              ;;
+            *)
+              echo "::error::desktop check scope is '${PRODUCT_SCOPE:-<empty>}'"
               exit 1
-            fi
-          }
+              ;;
+          esac
+          echo "product-scope=$PRODUCT_SCOPE macos-expected=$macos_expected windows-expected=$windows_expected"
 
-          desktop_jobs=(
-            screenshots-macos-15
-            screenshots-macos-15-intel
-            screenshots-windows-2022
-            screenshots-xcode-27
-            screenshots-macos-26-intel
-            screenshots-windows-2025
-            screenshots-windows-11-arm
-          )
-          for job in "${desktop_jobs[@]}"; do
-            check_desktop_result "$job"
-          done
-
-          is_https_url() {
-            case "$1" in
-              https://*) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-
-          # Only the five proven images are required to publish a validated
-          # screenshot. The other two are explicit trials: a missing capture
-          # is reported but does not fail the gate.
-          require_screenshot() {
-            local job="$1"
-            local image="$2"
-            local url="$3"
-            echo "$job=$image required-screenshot artifact-url=${url:-<empty>}"
-            if ! is_https_url "$url"; then
-              echo "::error::required desktop job '$job' succeeded without a nonempty validated artifact URL"
-              exit 1
-            fi
-          }
-
-          require_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
-          require_screenshot screenshots-macos-15-intel macos-15-intel "$MACOS_15_INTEL_URL"
-          require_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
-          require_screenshot screenshots-xcode-27 xcode-27 "$XCODE_27_URL"
-          require_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
-
-          trial_cell() {
-            local url="$1"
-            if is_https_url "$url"; then
-              printf 'trial captured: [download](%s)' "$url"
-            elif [ -z "$url" ]; then
-              printf 'trial: not captured (nonblocking)'
-            else
-              printf 'trial: unusable URL (nonblocking)'
-            fi
-          }
-
-          trial_macos_26_intel_cell=$(trial_cell "$MACOS_26_INTEL_URL")
-          trial_windows_11_arm_cell=$(trial_cell "$WINDOWS_11_ARM_URL")
-          echo "screenshots-macos-26-intel trial-screenshot=$trial_macos_26_intel_cell"
-          echo "screenshots-windows-11-arm trial-screenshot=$trial_windows_11_arm_cell"
-
+          summary=$(mktemp)
           {
-            echo "### D0 desktop matrix (temporary 5 required + 2 screenshot trials)"
+            echo "### Desktop matrix"
             echo ""
-            echo "All seven hosted images ran fmt, clippy, nextest, the actual build, and the embedded executable minimum. The gate requires all seven jobs to succeed."
-            echo ""
-            echo "The out-of-workspace headless UI harness also passed in its own hosted macOS job."
-            echo ""
-            echo "Screenshot capture is required on macos-15, macos-15-intel, xcode-27, windows-2022, and windows-2025. On macos-26-intel and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable both remaining captures in a follow-up."
+            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE. macOS images run on queue candidates, scheduled and manual runs."
             echo ""
             echo "| Hosted image | Platform checks | Screenshot |"
             echo "| --- | --- | --- |"
-            echo "| macos-15 | success | [validated artifact]($MACOS_15_URL) |"
-            echo "| macos-15-intel | success | [validated artifact]($MACOS_15_INTEL_URL) |"
-            echo "| xcode-27 | success | [validated artifact]($XCODE_27_URL) |"
-            echo "| windows-2022 | success | [validated artifact]($WINDOWS_2022_URL) |"
-            echo "| windows-2025 | success | [validated artifact]($WINDOWS_2025_URL) |"
-            echo "| macos-26-intel | success | $trial_macos_26_intel_cell |"
-            echo "| windows-11-arm | success | $trial_windows_11_arm_cell |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } >"$summary"
 
-  # Required by main's ruleset and the MergeSpan queue. It exists only to
-  # mirror ci-gate: success here means ci-gate succeeded, and every other
-  # ci-gate result (failure, cancellation, missing) fails this check. This is
-  # the single required compatibility status; no matrix job is required
+          # check_desktop IMAGE WANT [URL]: the job must have ended exactly as
+          # wanted, and an image that captures a screenshot must also have
+          # uploaded a validated one.
+          check_desktop() {
+            local image="$1" want="$2" result cell="not captured on this image"
+            result=$(result_of "screenshots-$image")
+            echo "screenshots-$image=$result expected=$want artifact-url=${3-<none>}"
+            if [ "$result" != "$want" ]; then
+              echo "::error::desktop job 'screenshots-$image' ended as '$result', expected '$want'"
+              exit 1
+            fi
+            if [ "$want" = "skipped" ]; then
+              cell="-"
+            elif [ "$#" -eq 3 ]; then
+              case "$3" in
+                https://*) cell="[validated artifact]($3)" ;;
+                *)
+                  echo "::error::desktop job 'screenshots-$image' succeeded without a validated artifact URL"
+                  exit 1
+                  ;;
+              esac
+            fi
+            echo "| $image | $result | $cell |" >>"$summary"
+          }
+
+          check_desktop macos-15 "$macos_expected" "$MACOS_15_URL"
+          check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"
+          check_desktop xcode-27 "$macos_expected" "$XCODE_27_URL"
+          check_desktop macos-26-intel "$macos_expected"
+          check_desktop windows-2022 "$windows_expected" "$WINDOWS_2022_URL"
+          check_desktop windows-2025 "$windows_expected" "$WINDOWS_2025_URL"
+          check_desktop windows-11-arm "$windows_expected"
+
+          # Both suites run inside the macos-15 job. Require them by name, so the
+          # job cannot pass without them.
+          echo "ui-harness=${UI_HARNESS:-<empty>} hosted-writes=${HOSTED_WRITES:-<empty>}"
+          if [ "$macos_expected" = "success" ]; then
+            if [ "$UI_HARNESS" != "success" ] || [ "$HOSTED_WRITES" != "success" ]; then
+              echo "::error::macos-15 did not pass both the UI harness ('$UI_HARNESS') and the config-write cases ('$HOSTED_WRITES')"
+              exit 1
+            fi
+            {
+              echo ""
+              echo "The headless UI harness and the 25 config-write cases passed on macos-15."
+            } >>"$summary"
+          fi
+
+          cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+
+  # Required by main's ruleset. It exists only to mirror ci-gate: success here
+  # means ci-gate succeeded, and every other ci-gate result (failure,
+  # cancellation, missing) fails this check. No matrix job is required
   # separately.
   ci:
     name: ci
@@ -2804,5 +1340,32 @@ jobs:
           echo "ci-gate result: $CI_GATE_RESULT"
           if [ "$CI_GATE_RESULT" != "success" ]; then
             echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci context"
+            exit 1
+          fi
+
+  # Required by the MergeSpan queue instead of `ci`, and only produced on a queue
+  # candidate. On a pull request it is skipped, which MergeSpan does not accept
+  # as passed, so a pull request that never ran macOS cannot be merged on its own
+  # result.
+  ci-full:
+    name: ci-full
+    needs: [ci-gate]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.event.created == false &&
+      startsWith(github.ref, 'refs/heads/mergespan/queue/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require ci-gate to have passed
+        shell: bash
+        env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+        run: |
+          echo "ci-gate result: $CI_GATE_RESULT"
+          if [ "$CI_GATE_RESULT" != "success" ]; then
+            echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci-full context"
             exit 1
           fi

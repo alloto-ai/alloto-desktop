@@ -1,36 +1,31 @@
 # Per-image desktop gate, called seven times by ci.yml, once for each exact
-# hosted runner image:
-#
-#   required screenshot: macos-15, xcode-27, windows-2022, windows-2025
-#   trial screenshot:    macos-15-intel, macos-26-intel, windows-11-arm
+# hosted runner image.
 #
 # Every call runs the whole platform gate on that image: formatting, clippy with
 # -D warnings, nextest, the updater crate tests, a build of the actual app
-# binary, the embedded OS-minimum check for that binary, (by default) a real
-# GPUI probe window capture, and finally the explicitly opted-in hosted-only
-# native proxy/OS-trust harness. The native harness runs after capture so its
-# system trust/proxy mutation (and any dialog it can cause) cannot perturb the
-# screenshot stage. The screenshot must pass the Rust PNG validator (probe
-# background plus three product-owned marker blocks in order) before it is
-# uploaded. The uploaded artifact URL is returned as a workflow output so
-# ci.yml can require it and label it by the exact image name.
+# binary, the embedded OS-minimum check for that binary, and finally the
+# explicitly opted-in hosted-only native proxy/OS-trust harness.
 #
-# `screenshot_required` defaults to true. Only the three trial calls pass false:
-# their fmt/clippy/nextest/build/executable-minimum checks remain strict, while
-# the experimental capture, screenshot-only upload and screenshot summary are
-# nonblocking and never publish an unvalidated PNG or a link to an absent image.
-# This temporary 4+3 split is re-enabled by a follow-up once all seven images
-# have proven capture; it is not a permanent lowering of the gate.
+# `screenshot` (default true) also captures a real GPUI probe window. It must
+# pass the Rust PNG validator (probe background plus three product-owned marker
+# blocks in order) before it is uploaded, and the uploaded artifact URL is
+# returned as a workflow output so ci.yml can require it. ci.yml turns it off for
+# macos-26-intel and windows-11-arm, where the hosted desktop never produced a
+# valid capture; every other check stays strict there.
+#
+# `macos_suites` (default false) adds the two suites that only run once, on
+# macos-15: the headless UI harness and the 25 config-write cases. They share
+# this machine because hosted macOS runners are the scarce resource. The
+# config-write steps come last: they redirect HOME for the rest of the job.
 #
 # `xcode-27` is the exact standard public hosted label for macOS 27 ARM64 (it
 # does not begin with `macos-`). Replace it with `macos-27` once GitHub provides
 # that label; the future D4 milestone uses the same label and is
 # dependency-gated, so it is not created here.
 #
-# There is deliberately no `pull_request` trigger here: ci.yml owns the PR
-# trigger and calls this workflow seven times. A PR therefore runs each image
-# exactly once and never duplicates the Rust build in a separate job. Manual
-# dispatch runs one explicitly chosen image for debugging.
+# There is deliberately no `pull_request` trigger here: ci.yml decides which
+# images an event needs. Manual dispatch runs one explicitly chosen image for
+# debugging, or on main to refresh that image's dependency cache.
 #
 # The job uses pull_request (never pull_request_target), contents: read only, no
 # secrets, hosted runners only, and never reads or writes client/user config.
@@ -44,10 +39,8 @@ on:
         description: Exact GitHub-hosted runner image label.
         required: true
         type: string
-      screenshot_required:
-        description: >-
-          Fail unless a validated screenshot is captured and uploaded. Pass false
-          only for an explicit nonblocking trial image.
+      screenshot:
+        description: Capture, validate and upload a real-window screenshot.
         required: false
         type: boolean
         default: true
@@ -59,10 +52,21 @@ on:
         required: false
         type: boolean
         default: false
+      macos_suites:
+        description: Also run the headless UI harness and the 25 config-write cases (macos-15 only).
+        required: false
+        type: boolean
+        default: false
     outputs:
       artifact-url:
         description: Download URL for the uploaded screenshot artifact.
         value: ${{ jobs.probe.outputs.artifact-url }}
+      ui-harness:
+        description: "`success` only when the headless UI harness ran and passed."
+        value: ${{ jobs.probe.outputs.ui-harness }}
+      hosted-writes:
+        description: "`success` only when all 25 config-write cases ran and passed."
+        value: ${{ jobs.probe.outputs.hosted-writes }}
   workflow_dispatch:
     inputs:
       os:
@@ -78,13 +82,18 @@ on:
           - macos-26-intel
           - windows-2025
           - windows-11-arm
-      screenshot_required:
-        description: Require a validated screenshot upload (turn off only for a trial run).
+      screenshot:
+        description: Capture, validate and upload a real-window screenshot.
         required: false
         type: boolean
         default: true
       native_platform_tests:
         description: Run the hosted-only native proxy and OS trust harness.
+        required: false
+        type: boolean
+        default: false
+      macos_suites:
+        description: Also run the headless UI harness and the 25 config-write cases (macos-15 only).
         required: false
         type: boolean
         default: false
@@ -105,11 +114,13 @@ concurrency:
 
 jobs:
   probe:
-    name: desktop checks + screenshot (${{ inputs.os }})${{ inputs.screenshot_required == false && ' [trial screenshot]' || '' }}
+    name: desktop checks${{ inputs.screenshot && ' + screenshot' || '' }} (${{ inputs.os }})
     runs-on: ${{ inputs.os }}
-    timeout-minutes: 90
+    timeout-minutes: 30
     outputs:
       artifact-url: ${{ steps.upload.outputs.artifact-url }}
+      ui-harness: ${{ steps.ui-harness.outcome }}
+      hosted-writes: ${{ steps.hosted-writes.outcome }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,8 +213,12 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: ". -> target"
-          shared-key: alloto-desktop
+          # The UI harness needs its own GPUI build, so the image that runs it
+          # keeps a separate cache instead of racing the other macOS ARM image.
+          workspaces: |
+            . -> target
+            ${{ inputs.macos_suites && 'crates/alloto-desktop-ui-harness -> target' || '' }}
+          shared-key: ${{ inputs.macos_suites && 'alloto-desktop-macos-suites' || 'alloto-desktop' }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
@@ -267,10 +282,7 @@ jobs:
       # window actually painted. A marker alone is never accepted.
       - name: Capture and validate the desktop (macOS)
         id: capture-macos
-        # A trial image may fail only this capture step; the build, tests and
-        # executable-minimum checks above stay required.
-        continue-on-error: ${{ !inputs.screenshot_required }}
-        if: runner.os == 'macOS'
+        if: inputs.screenshot && runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
@@ -305,9 +317,7 @@ jobs:
 
       - name: Capture and validate the desktop (Windows)
         id: capture-windows
-        # See the macOS capture step: only the trial capture is nonblocking.
-        continue-on-error: ${{ !inputs.screenshot_required }}
-        if: runner.os == 'Windows'
+        if: inputs.screenshot && runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -371,15 +381,12 @@ jobs:
 
       # Publish only the exact PNG that the successful capture step already
       # validated. There is intentionally no `always()`: a failed capture or
-      # validator never publishes a failed or ambiguous screenshot. On a trial
-      # image this upload is nonblocking, but it still only runs after a
-      # successful validated capture.
+      # validator never publishes a failed or ambiguous screenshot.
       - name: Upload validated screenshot
         id: upload
         if: >-
           steps.capture-macos.outcome == 'success' ||
           steps.capture-windows.outcome == 'success'
-        continue-on-error: ${{ !inputs.screenshot_required }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-desktop-screenshot-${{ inputs.os }}
@@ -388,19 +395,11 @@ jobs:
           retention-days: 14
 
       # Logs use a separate, logs-only artifact. They never include the PNG, so
-      # a failed run cannot publish an unvalidated image. The condition also
-      # recognizes a trial capture whose step `outcome` is failure while the job
-      # `conclusion` is success, so failed trial captures still retain logs.
-      # Only the probe's own stdout/stderr text is uploaded; never a process
-      # listing, command line, environment dump, or any credential.
+      # a failed run cannot publish an unvalidated image. Only the probe's own
+      # stdout/stderr text is uploaded; never a process listing, command line,
+      # environment dump, or any credential.
       - name: Upload diagnostic logs
-        # A trial capture's logs are best-effort for the trial job; the required
-        # run stays fail-closed if this artifact upload itself fails.
-        continue-on-error: ${{ !inputs.screenshot_required }}
-        if: >-
-          failure() ||
-          steps.capture-macos.outcome == 'failure' ||
-          steps.capture-windows.outcome == 'failure'
+        if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: alloto-desktop-diagnostics-${{ inputs.os }}
@@ -410,11 +409,9 @@ jobs:
 
       - name: Publish the screenshot link in the workflow summary (Unix)
         if: runner.os != 'Windows' && steps.upload.outcome == 'success'
-        continue-on-error: ${{ !inputs.screenshot_required }}
         shell: bash
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
-          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
         run: |
           set -euo pipefail
           if [ -z "${ARTIFACT_URL:-}" ]; then
@@ -426,48 +423,38 @@ jobs:
             echo ""
             echo "- [Download validated screenshot artifact]($ARTIFACT_URL)"
             echo ""
-            if [ "${SCREENSHOT_REQUIRED:-true}" = "true" ]; then
-              echo "Screenshot mode: **required**."
-              echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
-            else
-              echo "Screenshot mode: **trial (nonblocking)**."
-              echo "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
-            fi
+            echo "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Publish the screenshot link in the workflow summary (Windows)
         if: runner.os == 'Windows' && steps.upload.outcome == 'success'
-        continue-on-error: ${{ !inputs.screenshot_required }}
         shell: pwsh
         env:
           ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
-          SCREENSHOT_REQUIRED: ${{ inputs.screenshot_required }}
         run: |
           $ErrorActionPreference = "Stop"
           $url = $env:ARTIFACT_URL
           if ([string]::IsNullOrWhiteSpace($url)) {
             throw "screenshot artifact URL is missing after a successful upload"
           }
-          if ($env:SCREENSHOT_REQUIRED -eq "true") {
-            $mode = @(
-              "Screenshot mode: **required**.",
-              "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
-            )
-          } else {
-            $mode = @(
-              "Screenshot mode: **trial (nonblocking)**.",
-              "fmt, clippy, nextest, the build and the embedded OS minimum are required; capture and upload are experimental and nonblocking on ${{ inputs.os }} until proven."
-            )
-          }
           $lines = @(
             "### D0 screenshot: ${{ inputs.os }}",
             "",
             "- [Download validated screenshot artifact]($url)",
-            ""
-          ) + $mode
+            "",
+            "This job ends green only when fmt, clippy, nextest, the embedded OS minimum, the probe marker, the PNG validation, and the artifact upload all passed on ${{ inputs.os }}."
+          )
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      # Hosted-only native harness. It runs last, after the screenshot capture,
+      # The headless GPUI harness lives outside the main workspace because it
+      # needs GPUI's `test-support` feature. It fails on layout, scroll, focus
+      # and honest-state regressions.
+      - name: Run the headless UI harness
+        id: ui-harness
+        if: inputs.macos_suites
+        run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
+
+      # Hosted-only native harness. It runs after the screenshot capture,
       # validation, upload and summary, so the system proxy/keychain/trust
       # mutation (and any dialog it can cause) cannot perturb the screenshot
       # stage. It still runs when a screenshot failed, as long as the baseline
@@ -488,3 +475,424 @@ jobs:
         run: >-
           cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml
           native_platform_tests -- --nocapture --test-threads=1
+
+      # The 25 config-write cases are ignored everywhere except here. A hosted
+      # runner is a disposable virtual machine with no user configuration, so it
+      # is the isolation boundary. The helper `isolated_mutation_test_tempdir`
+      # refuses to run unless GITHUB_ACTIONS=true and
+      # RUNNER_ENVIRONMENT=github-hosted, and this preflight repeats the same
+      # checks before any case can run.
+      #
+      # Every requested synthetic root is redirected below RUNNER_TEMP for the
+      # rest of the job, so these steps must stay last. The real runner home is
+      # hashed before and after (even when the suite fails or the build breaks)
+      # and only the SHA-256 digest is printed. No configuration contents are
+      # printed.
+      #
+      # Windows is intentionally not added yet: seven of the 25 cases are
+      # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15
+      # is the complete suite and the required run for this standard.
+      - name: Verify the hosted runner and isolate every synthetic root
+        id: isolate-writes
+        if: inputs.macos_suites
+        shell: bash
+        env:
+          # Reuse the same read-only snapshot before and after without loading
+          # code from the test workspace. Open each directory without following
+          # links, and treat only ENOENT as absence for optional paths.
+          HOSTED_WRITE_SNAPSHOT: &hosted_write_snapshot |
+            import os
+            import stat
+            import sys
+            from contextlib import ExitStack
+            from hashlib import sha256
+
+            def directory(stack, parent, name, missing_ok=False):
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+                except FileNotFoundError:
+                    if missing_ok:
+                        return None
+                    raise
+                stack.callback(os.close, fd)
+                # Opening for reading alone does not check search permission.
+                os.stat(b".", dir_fd=fd, follow_symlinks=False)
+                return fd
+
+            def records(parent, name, path, nested=False, missing_ok=False):
+                try:
+                    mode = os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                except FileNotFoundError:
+                    if not missing_ok:
+                        raise
+                    yield path, b"absent\0"
+                    return
+                label = path + b" " if nested else b""
+                if stat.S_ISLNK(mode):
+                    yield path, b"link " + label + os.readlink(name, dir_fd=parent) + b"\0"
+                elif stat.S_ISREG(mode):
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                    with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as source:
+                        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                            raise OSError("protected file changed type")
+                        digest = sha256()
+                        for chunk in iter(lambda: source.read(65536), b""):
+                            digest.update(chunk)
+                    yield path, b"file " + label + digest.hexdigest().encode() + b"\0"
+                elif stat.S_ISDIR(mode):
+                    yield path, b"dir " + path + b"\0"
+                    with ExitStack() as stack:
+                        fd = directory(stack, parent, name)
+                        for child in map(os.fsencode, os.listdir(fd)):
+                            yield from records(fd, child, path + b"/" + child, nested=True)
+                elif nested:
+                    yield path, b"other " + path + b"\0"
+                else:
+                    raise OSError("unsupported protected path type")
+
+            def add_entry(digest, parent, name, path, missing_ok=False):
+                entry = sha256()
+                for _, record in sorted(records(parent, name, path, missing_ok=missing_ok)):
+                    entry.update(record)
+                digest.update(path + b"=" + entry.hexdigest().encode() + b"\n")
+
+            home = os.fsencode(sys.argv[1])
+            parts = home.split(b"/")
+            if not home.startswith(b"/") or any(part in (b"", b".", b"..") for part in parts[1:]):
+                sys.exit("::error::original HOME must be an absolute directory path")
+            try:
+                with ExitStack() as stack:
+                    fd = directory(stack, None, b"/")
+                    for part in parts[1:]:
+                        fd = directory(stack, fd, part)
+                    library = directory(stack, fd, b"Library", missing_ok=True)
+                    support = None if library is None else directory(
+                        stack, library, b"Application Support", missing_ok=True)
+                    digest = sha256()
+                    for name in (b".claude", b".codex"):
+                        add_entry(digest, fd, name, home + b"/" + name, missing_ok=True)
+                    if support is not None:
+                        for name in sorted(map(os.fsencode, os.listdir(support))):
+                            if name.startswith(b"Claude"):
+                                add_entry(digest, support, name, home + b"/Library/Application Support/" + name)
+                    print(digest.hexdigest())
+            except OSError as exc:
+                sys.exit(f"::error::protected path snapshot failed: {exc.strerror or exc}")
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
+            echo "::error::config-write tests require GITHUB_ACTIONS=true"
+            exit 1
+          fi
+          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
+            echo "::error::config-write tests require RUNNER_ENVIRONMENT=github-hosted"
+            exit 1
+          fi
+          if [ "$(uname -s)" != "Darwin" ]; then
+            echo "::error::this job is the macOS hosted-write job"
+            exit 1
+          fi
+
+          original_home="$HOME"
+          test -n "$original_home"
+          test -n "$RUNNER_TEMP"
+          work="$RUNNER_TEMP/alloto-hosted-writes"
+          rm -rf "$work"
+          mkdir -p "$work"
+
+          if ! pre_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
+            echo "::error::cannot snapshot the original hosted runner home" >&2
+            exit 1
+          fi
+          test -n "$pre_hash"
+
+          root="$work/roots"
+          mkdir -p \
+            "$root/home" \
+            "$root/appdata" \
+            "$root/localappdata" \
+            "$root/xdg-config" \
+            "$root/xdg-data" \
+            "$root/xdg-state" \
+            "$root/xdg-cache" \
+            "$root/codex" \
+            "$root/claude" \
+            "$root/hermes" \
+            "$root/claude-desktop" \
+            "$root/tmp"
+          chmod -R 700 "$root"
+
+          {
+            printf 'HOSTED_WRITE_ORIGINAL_HOME=%s\n' "$original_home"
+            printf 'HOSTED_WRITE_PRE_HASH=%s\n' "$pre_hash"
+            # Keep Cargo's own online cache and toolchain where Setup Rust put
+            # them even though the test home is synthetic.
+            printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$original_home/.rustup}"
+            printf 'CARGO_HOME=%s\n' "${CARGO_HOME:-$original_home/.cargo}"
+            printf 'HOME=%s\n' "$root/home"
+            printf 'USERPROFILE=%s\n' "$root/home"
+            printf 'APPDATA=%s\n' "$root/appdata"
+            printf 'LOCALAPPDATA=%s\n' "$root/localappdata"
+            printf 'XDG_CONFIG_HOME=%s\n' "$root/xdg-config"
+            printf 'XDG_DATA_HOME=%s\n' "$root/xdg-data"
+            printf 'XDG_STATE_HOME=%s\n' "$root/xdg-state"
+            printf 'XDG_CACHE_HOME=%s\n' "$root/xdg-cache"
+            printf 'CODEX_HOME=%s\n' "$root/codex"
+            printf 'CLAUDE_CONFIG_DIR=%s\n' "$root/claude"
+            printf 'HERMES_HOME=%s\n' "$root/hermes"
+            printf 'CLAUDE_DESKTOP_CONFIG_DIR=%s\n' "$root/claude-desktop"
+            printf 'TMPDIR=%s\n' "$root/tmp"
+            printf 'TEMP=%s\n' "$root/tmp"
+            printf 'TMP=%s\n' "$root/tmp"
+          } >> "$GITHUB_ENV"
+
+          echo "hosted runner verified; synthetic roots under RUNNER_TEMP"
+          echo "original home pre-hash: $pre_hash"
+
+      - name: Run the 25 config-write cases
+        if: inputs.macos_suites
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never 2>&1 \
+            | tee "$RUNNER_TEMP/alloto-hosted-writes/test.log"
+          status=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$status" > "$RUNNER_TEMP/alloto-hosted-writes/test.status"
+          exit "$status"
+
+      - name: Summarize every case and reject any gap
+        id: hosted-writes
+        if: always() && steps.isolate-writes.outcome != 'skipped'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          if [[ ${RUNNER_TEMP:-} != /* || ! -d $RUNNER_TEMP ]] ||
+            ! work=$(mktemp -d "$RUNNER_TEMP/alloto-hosted-writes-summary.XXXXXX"); then
+            echo "::error::a writable absolute RUNNER_TEMP is required"
+            exit 1
+          fi
+          trap 'rm -rf -- "$work"' EXIT
+          log="$RUNNER_TEMP/alloto-hosted-writes/test.log"
+          status_file="$RUNNER_TEMP/alloto-hosted-writes/test.status"
+          results="$work/results.tsv"
+          expected="$work/expected.txt"
+          problems=0
+          malformed_count=0
+          extra_count=0
+
+          : > "$results"
+          result_pattern='^test ([^|]+) \.\.\. (ok|FAILED|ignored)(, (.*))?$'
+          if [ -f "$log" ] &&
+            LC_ALL=C sed -nE "s/$result_pattern/\1|\2|\4/p" "$log" > "$results" &&
+            malformed=$(LC_ALL=C sed -nE "/$result_pattern/d; /^test .+ \.\.\. /p" "$log"); then
+            if [ -n "$malformed" ]; then
+              malformed_count=$(printf '%s\n' "$malformed" | wc -l | tr -d ' ')
+              echo "::error::unrecognized libtest result rows:"
+              printf '%s\n' "$malformed"
+              problems=1
+            fi
+          else
+            : > "$results"
+            echo "::error::config-write test log is unavailable"
+            problems=1
+          fi
+
+          cat > "$expected" <<'EXPECTED'
+          setup::execute::tests::configure_and_undo_claude_code_preserves_other_keys
+          setup::execute::tests::undo_preserves_later_user_edits_and_only_reverts_managed_settings
+          setup::execute::tests::undo_stops_without_writing_when_a_managed_setting_changed
+          setup::execute::tests::codex_moves_auth_without_reading_it
+          setup::execute::tests::reconfiguring_codex_keeps_the_original_official_auth
+          setup::execute::tests::reconfiguring_without_official_auth_does_not_invent_one
+          setup::execute::tests::new_auth_file_is_owner_private
+          setup::execute::tests::recovery_finalizes_only_the_fully_written_state
+          setup::execute::tests::recovery_aborts_when_nothing_was_written
+          setup::execute::tests::recovery_refuses_an_unknown_partial_state
+          setup::execute::tests::recovery_finalizes_a_merged_undo_with_its_actual_hash
+          setup::execute::tests::recovery_rolls_back_an_undo_that_did_not_write_its_files
+          setup::execute::tests::recovery_restores_bytes_displaced_before_a_crash
+          setup::execute::tests::recovery_drops_only_an_incomplete_trailing_append
+          setup::execute::tests::a_symlinked_config_file_is_rejected_without_touching_outside_bytes
+          setup::execute::tests::a_wsl_target_is_a_structured_error_without_native_fallback
+          setup::execute::tests::claude_code_existing_0644_config_in_0755_directory_round_trips
+          setup::execute::tests::claude_code_existing_0600_config_in_0755_directory_round_trips
+          setup::execute::tests::codex_existing_0644_config_in_0755_directory_round_trips
+          setup::execute::tests::codex_existing_0600_config_in_0755_directory_round_trips
+          setup::fsops::tests::displacement_preserves_and_verifies_bytes_without_overwrite
+          setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash
+          setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle
+          setup::store::tests::undo_recovers_on_both_sides_of_archiving_the_active_record
+          setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup
+          EXPECTED
+
+          if [ ! -f "$status_file" ] || ! status=$(cat "$status_file") || [[ ! $status =~ ^[0-9]+$ ]]; then
+            echo "::error::cargo test exit status is unavailable"
+            problems=1
+          elif [ "$status" != 0 ]; then
+            echo "::error::cargo test exited $status (build failure or a failed case)"
+            problems=1
+          fi
+
+          duplicates=$(cut -d'|' -f1 "$results" | LC_ALL=C sort | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "::error::duplicate test result rows: $duplicates"
+            problems=1
+          fi
+
+          seen="$work/seen.txt"
+          cut -d'|' -f1 "$results" | LC_ALL=C sort -u > "$seen"
+          extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || [ "$?" -eq 1 ])
+          if [ -n "$extra" ]; then
+            extra_count=$(printf '%s\n' "$extra" | wc -l | tr -d ' ')
+            echo "::error::unexpected test result rows: $extra"
+            problems=1
+          fi
+
+          summary="$work/summary.md"
+          {
+            echo "### Hosted config-write suite (macos-15)"
+            echo ""
+            echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
+            echo ""
+            echo "Unexpected result rows: $extra_count. Malformed result rows: $malformed_count."
+            echo ""
+          } > "$summary"
+
+          expected_total=0
+          executed_total=0
+          passed_total=0
+          failed_total=0
+          not_run_total=0
+          ignored_total=0
+
+          for spec in "execute|Execute|20" "fsops|File operations|3" "store|Recovery record|2"; do
+            prefix=${spec%%|*}
+            rest=${spec#*|}
+            label=${rest%%|*}
+            want=${rest##*|}
+            e=0
+            x=0
+            p=0
+            f=0
+            n=0
+            rows="$work/rows-$prefix.md"
+            {
+              echo "#### $label (expected $want)"
+              echo ""
+              echo "| Case | Executed | Passed | Failed | Not run | Detail |"
+              echo "| --- | --- | --- | --- | --- | --- |"
+            } > "$rows"
+
+            while IFS= read -r name; do
+              case "$name" in
+                "setup::$prefix::"*) ;;
+                *) continue ;;
+              esac
+              e=$((e + 1))
+              row_line=$(LC_ALL=C awk -F '|' -v name="$name" '$1 == name { print; exit }' "$results")
+              IFS='|' read -r _ row_status row_reason <<< "$row_line"
+              if grep -qxF "$name" <<< "$duplicates"; then
+                row_status=duplicate
+                row_reason=""
+              fi
+              if [ -z "$row_status" ]; then
+                printf '| %s | no | no | no | yes | not run |\n' "$name" >> "$rows"
+                n=$((n + 1))
+                echo "::error::case did not run: $name"
+                problems=1
+              else
+                detail="$row_status"
+                if [ -n "$row_reason" ]; then
+                  detail="$row_status: $row_reason"
+                fi
+                detail=$(printf '%s' "$detail" | tr '|' '/')
+                case "$row_status" in
+                  ok)
+                    x=$((x + 1))
+                    p=$((p + 1))
+                    printf '| %s | yes | yes | no | no | %s |\n' "$name" "$detail" >> "$rows"
+                    ;;
+                  ignored)
+                    n=$((n + 1))
+                    ignored_total=$((ignored_total + 1))
+                    printf '| %s | no | no | no | yes | %s |\n' "$name" "$detail" >> "$rows"
+                    echo "::error::case was ignored: $name${row_reason:+ ($row_reason)}"
+                    problems=1
+                    ;;
+                  *)
+                    x=$((x + 1))
+                    f=$((f + 1))
+                    printf '| %s | yes | no | yes | no | %s |\n' "$name" "$detail" >> "$rows"
+                    echo "::error::case did not pass ($row_status): $name"
+                    problems=1
+                    ;;
+                esac
+              fi
+            done < "$expected"
+
+            if [ "$e" -ne "$want" ]; then
+              echo "::error::group $prefix lists $e cases; the standard requires $want"
+              problems=1
+            fi
+
+            expected_total=$((expected_total + e))
+            executed_total=$((executed_total + x))
+            passed_total=$((passed_total + p))
+            failed_total=$((failed_total + f))
+            not_run_total=$((not_run_total + n))
+
+            {
+              cat "$rows"
+              echo ""
+              echo "Totals: expected $e, executed $x, passed $p, failed $f, not run $n."
+              echo ""
+            } >> "$summary"
+          done
+
+          if [ "$expected_total" -ne 25 ]; then
+            echo "::error::expected 25 cases, found $expected_total"
+            problems=1
+          fi
+
+          {
+            echo "Overall: $passed_total/25 passed, $executed_total/25 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
+          } >> "$summary"
+          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$problems" -ne 0 ]; then
+            exit 1
+          fi
+
+      - name: Verify the original hosted runner home is unchanged
+        if: always() && steps.isolate-writes.outcome != 'skipped'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          test -n "$RUNNER_TEMP"
+          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
+          pre_hash="${HOSTED_WRITE_PRE_HASH:-}"
+          if [ -z "$original_home" ] || [ -z "$pre_hash" ]; then
+            echo "::error::original-home precheck did not complete; cannot verify isolation"
+            exit 1
+          fi
+          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
+            echo "::error::cannot snapshot the original hosted runner home after the job" >&2
+            exit 1
+          fi
+          if [ "$post_hash" != "$pre_hash" ]; then
+            echo "::error::the original hosted runner home changed during the hosted job"
+            echo "pre-hash:  $pre_hash"
+            echo "post-hash: $post_hash"
+            echo "Original hosted runner home: CHANGED ($post_hash)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "original hosted runner home unchanged (sha256 $post_hash)"
+          echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
