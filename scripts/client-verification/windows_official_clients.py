@@ -660,6 +660,17 @@ def assert_no_prompt_requests(rows: Sequence[Mapping[str, Any]]) -> None:
     _require(not prompt_rows(rows), "prompt_before_client")
 
 
+def read_ledger(path: str | os.PathLike[str]) -> list[Any]:
+    """Read the fixture's final, fully published evidence ledger."""
+
+    try:
+        rows = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise AcceptanceError("ledger_unreadable") from error
+    _require(isinstance(rows, list), "ledger_invalid")
+    return rows
+
+
 def assert_phase_requests(
     rows: Sequence[Mapping[str, Any]],
     client_id: str,
@@ -684,6 +695,43 @@ def assert_phase_requests(
         _require(row.get("rejected") is None, "request_rejected")
         _require(row.get("phase") == phase, "unexpected_request_phase")
     return [int(row["request_id"]) for row in fresh]
+
+
+def assert_complete_prompt_ledger(
+    rows: Sequence[Mapping[str, Any]],
+    client_id: str,
+    verified: Mapping[int, str],
+    *,
+    model: str = EXPECTED_MODEL,
+) -> None:
+    """Require every prompt POST in the settled ledger to be one we proved.
+
+    The per-phase slices only see rows present when each check runs. A prompt
+    POST that lands between those slices, or after the last one, is still
+    client traffic; it must fail the lane instead of staying uncredited.
+    """
+
+    _require(client_id in CLIENTS, "unsupported_client")
+    validate_ledger(rows)
+    seen: set[int] = set()
+    for row in prompt_rows(rows):
+        request_id = row.get("request_id")
+        _require(
+            isinstance(request_id, int) and request_id in verified,
+            "prompt_request_unverified",
+        )
+        phase = verified[request_id]
+        _require(row.get("phase") == phase, "unexpected_request_phase")
+        _require(row.get("status") == 200, "unexpected_request_status")
+        _require(
+            row.get("path") == CLIENTS[client_id].request_path,
+            "unexpected_request_path",
+        )
+        _require(row.get("authenticated") is True, "request_not_authenticated")
+        _require(row.get("model") == model, "unexpected_request_model")
+        _require(row.get("rejected") is None, "request_rejected")
+        seen.add(request_id)
+    _require(seen == set(verified), "prompt_phase_uncredited")
 
 
 DIAGNOSTIC_ESCAPES = {ord("\\"): "\\\\", ord(":"): "\\x3a", ord("#"): "\\x23"}
@@ -881,6 +929,7 @@ def accept(
     originals = write_fixtures(root, client_id)
     ledger = proof / "proof.steps"
     summary: list[str] = []
+    verified: dict[int, str] = {}
     failure: BaseException | None = None
     configured = False
     undo_failure: BaseException | None = None
@@ -969,6 +1018,8 @@ def accept(
             ids = assert_phase_requests(
                 server.evidence[before:], client_id, phase
             )
+            for request_id in ids:
+                verified[request_id] = phase
             summary.append(
                 f"- `{client_id}` {phase} (PID {pid}): authenticated "
                 f"`POST {CLIENTS[client_id].request_path}` with model "
@@ -1023,6 +1074,11 @@ def accept(
         raise undo_failure
     if not configured:
         raise AcceptanceError("configure_not_attempted")
+    # Read the settled fixture ledger only after every client process exited
+    # and the server stopped, so a POST that landed between or after the
+    # per-phase slices cannot stay uncredited.
+    final_rows = read_ledger(proof / "evidence.json")
+    assert_complete_prompt_ledger(final_rows, client_id, verified)
     _write_private(
         proof / "summary.md",
         ("\n".join(summary) + "\n").encode("utf-8"),
