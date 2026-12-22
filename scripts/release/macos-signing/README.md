@@ -8,11 +8,16 @@ environment、上传或发布。它复用现有受信打包路径，不修改
 ## 文件
 
 ```text
-scripts/release/macos-signing/signing_contract.py  源产物契约、摘要与校验（纯离线）
-scripts/release/macos-signing/prepare-source.py    build 侧：受信构建 + 组装源产物
+scripts/release/macos-signing/signing_contract.py  源产物契约、摘要、相对 prebuilt manifest 与校验（纯离线）
+scripts/release/macos-signing/prepare-source.py    build 侧：受信构建 + 组装源产物 + 编译 ocr-text
+scripts/release/macos-signing/source_artifact.py   保留权限的 unsigned tar 打包/安全解包/同 run 绑定
 scripts/release/macos-signing/seal.py              seal 侧：动态 Developer ID、Keychain、签名/公证/装订
+scripts/release/macos-signing/verify.py            seal 后只读 Apple seal 校验（app + DMG）
+scripts/release/macos-signing/accept-key.py        seal 后同 job Keychain 探针验收
+scripts/release/macos-signing/acceptance_report.py 独立的 proof/非声明汇总（disabled Gatekeeper 不是 pass）
 scripts/release/macos-signing/tests/               离线、inert 测试
 scripts/release/macos-signing/.gitignore
+.github/workflows/desktop-macos-signing.yml        仅 workflow_dispatch 的 build → protected seal 接线（休眠）
 ```
 
 ## 一、源产物契约
@@ -30,7 +35,9 @@ scripts/release/macos-signing/.gitignore
   bin/probe-new
   bin/window-id
   bin/window-foreground
-  bin/archive-facts-test
+  bin/ocr-text
+  bin/alloto-updater-lib-tests
+  bin/prebuilt-tools.json        # 由 build workflow 的 sibling v2 manifest 生成
 ```
 
 `manifest.json` 固定：
@@ -43,7 +50,9 @@ scripts/release/macos-signing/.gitignore
   `executable`、`app_bundle_identifier = "ai.alloto.desktop"`、
   `app_executable_architectures`（必须等于 `run.arch`），以及可执行文件与整个
   `.app` 树的 SHA-256 和字节数；
-- `bins` 恰好五项，每项 `file_name`、`sha256`、`bytes`。
+- `bins` 恰好六项（含 `ocr-text` 与固定的 `alloto-updater-lib-tests`），每项
+  `file_name`、`sha256`、`bytes`；`bin/prebuilt-tools.json` 是 sibling v2 handoff，
+  记录固定文件名、build 时的 `mode` 与 `source_commit`。
 
 两侧都必须是**普通（regular）**、`ai.alloto.desktop` 的 arm64 `.app`；任何
 `test-endpoint` 名称或标志都会被拒绝。所有摘要/大小由 `seal.py` 在消费前重新
@@ -66,14 +75,14 @@ python3 -B scripts/release/macos-signing/prepare-source.py \
   --new-commit "$REVIEWED_SHA" --new-version 0.1.1 \
   --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
   --probe-old "$PROBE_OLD" --probe-new "$PROBE_NEW" \
-  --archive-facts-test "$ARCHIVE_FACTS_TEST"
+  --rust-test "$RUST_TEST"
 
 # 从已产出的受信 pair 组装（不重新构建）
 python3 -B scripts/release/macos-signing/prepare-source.py \
   --pair "$PAIR" --output "$OUT" \
   --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
   --probe-old "$PROBE_OLD" --probe-new "$PROBE_NEW" \
-  --archive-facts-test "$ARCHIVE_FACTS_TEST"
+  --rust-test "$RUST_TEST"
 ```
 
 - 构建上下文必须 **secret-free**：只要 `APPLE_*` 五个签名 secret、两个
@@ -81,9 +90,9 @@ python3 -B scripts/release/macos-signing/prepare-source.py \
 - 两个来源必须不同且受信：build 模式由 `build_pair.py` 的“祖先必须属于
   `origin/main`”检查保证；`--pair` 只接受该受信构建产出的 manifest；
 - **待交付输入**：`probe-old/probe-new` 依赖另一个 worker 的
-  `keychain-probe.swift`，`archive-facts-test` 依赖随后交付的 #90 预构建验收
+  `keychain-probe.swift`，`alloto-updater-lib-tests` 依赖随后交付的 #90 预构建验收
   接口。缺少任一项时以退出码 3 明确 `PENDING`，绝不伪造成功；`--bins-dir`
-  只用于测试或调用方显式提供的五个已构建 helper。
+  只用于测试或调用方显式提供的六个已构建 helper。
 
 ## 二、seal 侧
 
@@ -231,6 +240,44 @@ python3 -B scripts/release/macos-signing/seal.py --execute \
 `--execute` 成功后在 `$SEALED` 写出 `sealed-manifest.json` 和已签名
 DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布。**
 
+## 三·五、workflow 接线（休眠：手动、两个 job）
+
+`.github/workflows/desktop-macos-signing.yml` 只新增**手动**接线，不进入 `ci.yml`，
+不派发、不上传签名产物、不发布、不部署、不改 environment/secret/approval：
+
+- **触发与 guard**：只有 `workflow_dispatch`；两个 job 都在
+  `actions/checkout` 之前检查精确 workflow 名/main ref、同仓库、
+  手动 main dispatch、`RUNNER_ARCH` 与 `arch` 输入一致、显式 `reviewed_sha` 是
+  40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`arch` 选择默认且第一项是
+  `arm64`；只有显式选 `x86_64` 才在 `macos-15-intel` 上运行同一套脚本。
+- **build-source（secret-free）**：构建 pinned old `0a8c74b`/`0.1.0` 与 reviewed
+  新提交/`0.1.1`，编译 `probe-old/probe-new`、`window-id`、`window-foreground`、
+  `ocr-text`，并从 `cargo test --no-run` 取 `alloto-updater-lib-tests`；再在
+  同一 `bin/` 目录用 sibling `prebuilt_tools.py manifest --source-commit` 生成 v2
+  `prebuilt-tools.json`，用一个保留权限的
+  unsigned tar 上传，`retention-days: 1`。此 job 不引用任何 secret。
+- **sign（protected `macos-signing`）**：同一 run/attempt/arch 下载该 tar，
+  在 `RUNNER_TEMP` 内用 `source_artifact.py extract` 安全解包（拒绝绝对路径、
+  `..`、链接、设备、setuid/setgid/sticky 与重复项，恢复记录的 mode），再用
+  `source_artifact.py verify` 把解包树绑定到本次 run/attempt/reviewed SHA/arch
+  与原始 manifest。**不重新生成信任**：`bin/prebuilt-tools.json` 是 build 侧 sibling
+  v2 生成并随工具目录带出的原始文件，四项 `file_name` 固定，携带 build 时的
+  sha256/bytes/mode/source_commit；sign job 只校验并把同一路径传回
+  `--prebuilt-tools "$TOOLS/prebuilt-tools.json"`。
+  v2 的固定文件名与原生 Thin Mach-O 架构检查由 sibling prebuilt 验收改动
+  (`bcadef4`) 提供；本切片不复制、不修改该文件，只按同一 CLI/格式构建并携带
+  原始目录。
+- 五个 `APPLE_*` secret **只**出现在 sealing step 的 `env:`；sign job 其余步骤
+  只用 `/usr/bin/python3` 和系统 Apple 工具，不安装/编译/cache，不在 seal
+  teardown 之前启动构建产物。
+- seal 成功后从 `$SEALED/sealed-manifest.json` 文件本身计算 `SEALED_SHA256`，
+  该文件直接位于同一 `--sealed-root "$SEALED"`；随后独立运行两次
+  `verify.py`（old/new app+DMG）、`accept-key.py` 与
+  `macos_hosted_archive_trial.py --prebuilt-tools`（真实 archive/manual/
+  external exit-23 lane）。`acceptance_report.py` 逐项报告状态；disabled/
+  indeterminate Gatekeeper、缺失 receipt 或未完成 lane 一律 **not proven**，
+  final step 再 fail-closed。
+
 ## 四、离线测试（不签名、不碰 Keychain/真实用户数据）
 
 ```sh
@@ -247,22 +294,29 @@ EXE 的 test-endpoint/Mach-O 架构/已有 Developer ID 签名拒绝、最小子
 
 ## 五、已验证 / 未验证
 
-- 本机验证只用上述 inert 测试；plan/verify 不写文件、不调用签名工具。
+- 本机验证只用上述 inert 测试、`actionlint` 与系统 Python；plan/verify 不写文件、
+  不调用签名工具。
 - **未验证**：真实 `codesign`/`notarytool`/`stapler`、真实 Developer ID 证书、
-  真实 hosted keychain 生命周期、真实 probe 二进制、真实 #90 验收接口、以及
-  任何 workflow 接线。这些都需要后续切片或人类批准后再做。
-- 本切片**没有**动 workflow、environment、secret、Gatekeeper、TCC 或真实用户
-  数据，也没有 push/dispatch/deploy。
+  真实 hosted keychain 生命周期、真实 probe 二进制、真实 #90 验收接口、真实
+  archive/manual/external exit-23 lane、以及真实 workflow 派发。这些都需要后续
+  切片或人类批准后再做。
+- **未派发**：本切片没有运行该 workflow，没有动 environment、secret、approval、
+  Gatekeeper、TCC 或真实用户数据，也没有 push/dispatch/deploy。
+- sibling prebuilt 验收改动 (`bcadef4`) 提供 v2 manifest 的固定文件名与原生
+  Thin Mach-O 架构检查；本切片按相同格式生成/携带原始目录，但不修改该文件。
+  真实运行仍需 controller 在依赖合入后发布 workflow。
 
 ## 六、接入缺口
 
 - **probe 文件**：`keychain-probe.swift` 已合入；`prepare-source.py` 会按上面的只读
-  路径和 `-D PROBE_OLD/PROBE_NEW` 配方编译，不复制、不修改。
-- **#90 预构建验收接口**：`archive-facts-test` 随后交付；这里只定义调用契约。
+  路径和 `-D PROBE_OLD/PROBE_NEW` 配方按目标架构编译，不复制、不修改。
+- **#90 预构建验收接口**：`alloto-updater-lib-tests` 与 `ocr-text` 由 build job 交付；
+  这里定义调用契约与相对 v2 handoff。
 - **只读签名/Gatekeeper 验收**：`verify.py` 只读取已签名 app/DMG 的 Apple seal；
   `accept-key.py` 只消费同一 seal job 的 `sealed-manifest.json` 与 scratch handoff。
-- **workflow**：后续单独切片负责把 build → seal 串进托管 job，并配置五个
-  secret、`RUNNER_TEMP` scratch 与下游验收；本切片不接线、不派发。
+- **workflow**：接线文件已加入但仍休眠；真实运行需要在受保护的 `macos-signing`
+  environment 中配置五个 secret，并由人类批准后手动 dispatch。sibling
+  prebuilt v2 检查 (`bcadef4`) 由 controller 在依赖合入后发布。
 
 ---
 

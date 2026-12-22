@@ -16,12 +16,19 @@ Contract (``schema`` ``alloto-macos-signing-source/v1``)::
       bin/probe-new
       bin/window-id
       bin/window-foreground
-      bin/archive-facts-test
+      bin/ocr-text
+      bin/alloto-updater-lib-tests
+      bin/prebuilt-tools.json
 
 Every app must be a regular (non test-endpoint) ``ai.alloto.desktop`` bundle
-whose executable is native arm64. Every ``bin`` entry is a regular executable.
-The manifest records the exact hosted run id/attempt/arch, each side's commit
-and version, and the SHA-256 and byte size of every artifact.
+whose executable is native for the recorded architecture. Every ``bin`` entry
+is a regular executable. The manifest records the exact hosted run
+id/attempt/arch, each side's commit and version, and the SHA-256 and byte size
+of every artifact. ``bin/prebuilt-tools.json`` is the sibling v2 portable
+handoff: fixed file names beside the manifest, plus each tool's build-time
+digest, byte count, mode, and source commit. A sign job carries that same
+directory and never trusts a build-VM absolute path or regenerates trust from
+its downloaded bytes.
 """
 
 from __future__ import annotations
@@ -31,12 +38,15 @@ import json
 import os
 import plistlib
 import re
+import stat
 from pathlib import Path
 
 SCHEMA = "alloto-macos-signing-source/v1"
 KIND = "alloto-macos-signing-source"
 SEALED_SCHEMA = "alloto-macos-signing-sealed/v1"
 SEALED_KIND = "alloto-macos-signing-sealed"
+PREBUILT_SCHEMA = "alloto-macos-prebuilt-tools/v2"
+PREBUILT_KIND = "alloto-macos-prebuilt-tools"
 
 REPOSITORY = "alloto-ai/alloto-desktop"
 APP_IDENTIFIER = "ai.alloto.desktop"
@@ -58,9 +68,23 @@ BIN_NAMES = (
     "probe-new",
     "window-id",
     "window-foreground",
-    "archive-facts-test",
+    "ocr-text",
+    "alloto-updater-lib-tests",
 )
 PROBE_NAMES = ("probe-old", "probe-new")
+# The portable prebuilt-tools handoff consumed by the signed archive trial.
+# It is the sibling prebuilt_tools.py v2 document: fixed file names, relative
+# to its own directory, with the original build commit and each helper's
+# build-time digest, size, and executable mode. The sign job carries the same
+# directory and never regenerates trust from the downloaded bytes.
+PREBUILT_TOOLS = (
+    ("rust_test", "alloto-updater-lib-tests"),
+    ("window_id", "window-id"),
+    ("window_foreground", "window-foreground"),
+    ("ocr_helper", "ocr-text"),
+)
+PREBUILT_NAMES = tuple(name for name, _ in PREBUILT_TOOLS)
+PREBUILT_RECORD_KEYS = ("file_name", "sha256", "bytes", "mode")
 
 # The only secrets this slice consumes. Anything else is out of scope.
 SECRET_ENV = (
@@ -379,3 +403,83 @@ def load_source_with_digest(root: Path) -> tuple[dict, str]:
         require_directory(root / name, f"source {name} directory")
     manifest, payload = _read_json(root / "manifest.json", "source manifest")
     return validate_source_manifest(manifest, root), digest_bytes(payload)
+
+
+# --------------------------------------------------------------------------- #
+# Portable prebuilt-tools handoff
+# --------------------------------------------------------------------------- #
+def _prebuilt_mode(record: dict, label: str) -> int:
+    mode = record.get("mode")
+    if isinstance(mode, bool) or not isinstance(mode, int) or not 0 <= mode <= 0o777:
+        fail(f"{label}.mode must be an octal mode integer")
+    if mode & 0o500 != 0o500 or mode & 0o022:
+        fail(f"{label}.mode must be owner r-x and not group/world writable")
+    return mode
+
+
+def load_prebuilt_tools(tools_dir: Path, *, source_commit: str | None = None,
+                        arch: str | None = None, bins: dict | None = None) -> dict:
+    """Validate the carried sibling prebuilt-tools v2 handoff.
+
+    ``tools_dir`` is the original build-side directory (``<source>/bin``) that
+    contains the fixed-name helpers and ``prebuilt-tools.json``. Only the
+    manifest's recorded build facts are trusted; the downloaded bytes are
+    checked against them and never become a new source of trust. The paths are
+    fixed base names beside the manifest, so relocating the directory cannot
+    reuse a build-VM absolute path.
+    """
+    tools_dir = require_directory(Path(tools_dir), "prebuilt tools directory")
+    path = require_regular_file(tools_dir / "prebuilt-tools.json",
+                                "prebuilt-tools.json")
+    if path.stat().st_size > (1 << 20):
+        fail("prebuilt-tools.json is too large")
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"prebuilt-tools.json is not readable JSON: {exc}")
+    document = mapping(document, "prebuilt tools")
+    expected_keys = {"schema", "kind", "arch", "source_commit", *PREBUILT_NAMES}
+    if set(document) != expected_keys:
+        fail(f"prebuilt tools must name exactly {sorted(expected_keys)!r}")
+    if document.get("schema") != PREBUILT_SCHEMA:
+        fail(f"prebuilt tools schema must be {PREBUILT_SCHEMA!r}")
+    if document.get("kind") != PREBUILT_KIND:
+        fail(f"prebuilt tools kind must be {PREBUILT_KIND!r}")
+    recorded_arch = text_value(document, "arch", "prebuilt tools")
+    if recorded_arch not in ARCHES:
+        fail(f"prebuilt tools arch must be one of {sorted(ARCHES)!r}")
+    if arch is not None and recorded_arch != arch:
+        fail(f"prebuilt tools arch {recorded_arch!r} does not match {arch!r}")
+    recorded_commit = commit_value(document, "source_commit", "prebuilt tools")
+    if source_commit is not None and recorded_commit != source_commit:
+        fail("the prebuilt tools were not built from this dispatched commit")
+    seen: set[str] = set()
+    for name, file_name in PREBUILT_TOOLS:
+        record = mapping(document[name], name)
+        if set(record) != set(PREBUILT_RECORD_KEYS):
+            fail(f"{name} must name exactly {sorted(PREBUILT_RECORD_KEYS)!r}")
+        if text_value(record, "file_name", name) != file_name:
+            fail(f"{name}.file_name must be the fixed name {file_name!r}")
+        digest = digest_value(record, "sha256", name)
+        size = size_value(record, "bytes", name)
+        mode = _prebuilt_mode(record, name)
+        tool = require_regular_file(tools_dir / file_name, name)
+        info = tool.stat()
+        if info.st_size <= 0 or not os.access(tool, os.X_OK):
+            fail(f"{file_name} is empty or not owner-executable")
+        if digest_file(tool) != digest:
+            fail(f"{file_name} digest does not match the original manifest")
+        if info.st_size != size:
+            fail(f"{file_name} size does not match the original manifest")
+        if stat.S_IMODE(info.st_mode) != mode:
+            fail(f"{file_name} mode does not match the original manifest")
+        if bins is not None:
+            source_record = mapping(bins.get(file_name), f"bins.{file_name}")
+            if digest_value(source_record, "sha256", f"bins.{file_name}") != digest:
+                fail(f"{file_name} digest disagrees with the source manifest")
+            if size_value(source_record, "bytes", f"bins.{file_name}") != size:
+                fail(f"{file_name} size disagrees with the source manifest")
+        if digest in seen:
+            fail("the prebuilt tools must have distinct digests")
+        seen.add(digest)
+    return document

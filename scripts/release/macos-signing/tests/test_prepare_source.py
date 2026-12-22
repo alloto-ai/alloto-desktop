@@ -58,6 +58,7 @@ class PlanAndVerifyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("PLAN prepare-source", result.stdout)
             self.assertIn("keychain-probe.swift", result.stdout)
+            self.assertIn("ocr-text", result.stdout)
             self.assertIn("pending", result.stdout)
             self.assertFalse(output.exists())
 
@@ -119,7 +120,8 @@ class SecretFreeGuardTests(unittest.TestCase):
 def pending_args():
     return SimpleNamespace(
         bins_dir=None, probe_old=None, probe_new=None, keychain_probe_source=None,
-        archive_facts_test=None, window_id=None, window_foreground=None,
+        rust_test=None, archive_facts_test=None, window_id=None,
+        window_foreground=None,
     )
 
 
@@ -132,7 +134,7 @@ class PendingHandoffTests(unittest.TestCase):
                     PREPARE_MODULE.resolve_bin_inputs(pending_args())
             message = str(caught.exception)
             self.assertIn("keychain-probe.swift", message)
-            self.assertIn("archive-facts-test", message)
+            self.assertIn("alloto-updater-lib-tests", message)
 
     def test_explicit_missing_probe_source_is_a_hard_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -223,6 +225,57 @@ class PairAssemblyTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertIn("test-endpoint", result.stderr)
 
+    def test_assembly_uses_the_portable_fixed_bin_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = Path(tmp) / "pair"
+            support.make_pair(pair)
+            bins = Path(tmp) / "bins"
+            support.make_bins(bins)
+            output = Path(tmp) / "source"
+            result = run_prepare(
+                "--pair", str(pair), "--bins-dir", str(bins), "--output", str(output),
+                "--run-id", "1234567890", "--run-attempt", "1",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(sorted(manifest["bins"]), sorted(contract.BIN_NAMES))
+            self.assertTrue((output / "bin" / "alloto-updater-lib-tests").is_file())
+            self.assertFalse((output / "bin" / "archive-facts-test").exists())
+
+    def test_intel_pair_uses_the_same_scripts_and_records_x86_64(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = Path(tmp) / "pair"
+            support.make_pair(pair, arch="x86_64")
+            bins = Path(tmp) / "bins"
+            support.make_bins(bins, payload=support.MACHO_X86_64)
+            output = Path(tmp) / "source"
+            result = run_prepare(
+                "--pair", str(pair), "--bins-dir", str(bins), "--output", str(output),
+                "--run-id", "1234567890", "--run-attempt", "1",
+                "--arch", "x86_64",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(document["run"]["arch"], "x86_64")
+            self.assertEqual(document["old"]["app_executable_architectures"], "x86_64")
+            self.assertTrue((output / "bin" / "alloto-updater-lib-tests").is_file())
+
+    def test_arch_argument_must_match_the_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pair = Path(tmp) / "pair"
+            support.make_pair(pair)
+            bins = Path(tmp) / "bins"
+            support.make_bins(bins)
+            output = Path(tmp) / "source"
+            result = run_prepare(
+                "--pair", str(pair), "--bins-dir", str(bins), "--output", str(output),
+                "--run-id", "1234567890", "--run-attempt", "1",
+                "--arch", "x86_64",
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("architecture", result.stderr)
+            self.assertFalse(output.exists())
+
     def test_incomplete_bins_dir_is_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             pair = Path(tmp) / "pair"
@@ -254,8 +307,14 @@ class ProbeCompileTests(unittest.TestCase):
             self.assertIn(str(source), command)
             self.assertIn(destination, command)
         self.assertNotEqual(old, new)
+        intel = PREPARE_MODULE.probe_compile_command(
+            source, Path("/bin/probe-old"), "old", "x86_64")
+        self.assertEqual(intel[intel.index("-target") + 1], "x86_64-apple-macos12.0")
         with self.assertRaises(contract.GuardError):
             PREPARE_MODULE.probe_compile_command(source, Path("/bin/x"), "unknown")
+        with self.assertRaises(contract.GuardError):
+            PREPARE_MODULE.probe_compile_command(
+                source, Path("/bin/x"), "old", "powerpc")
 
 
 class ManifestValidationTests(unittest.TestCase):

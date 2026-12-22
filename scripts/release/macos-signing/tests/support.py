@@ -11,6 +11,7 @@ import json
 import os
 import platform
 import plistlib
+import stat
 import struct
 import sys
 from pathlib import Path
@@ -69,6 +70,33 @@ def make_bins(bin_dir: Path, *, payload: bytes = EXECUTABLE_BYTES) -> dict[str, 
     return paths
 
 
+def make_prebuilt_tools(root: Path, arch: str = contract.ARCH,
+                        source_commit: str = NEW_COMMIT) -> dict:
+    """Write the sibling v2 handoff shape beside the fixed bin names."""
+    tools_dir = Path(root) / "bin"
+    tools_dir.mkdir(parents=True, exist_ok=True)
+    document: dict = {
+        "schema": contract.PREBUILT_SCHEMA,
+        "kind": contract.PREBUILT_KIND,
+        "arch": arch,
+        "source_commit": source_commit,
+    }
+    for name, file_name in contract.PREBUILT_TOOLS:
+        path = tools_dir / file_name
+        info = path.stat()
+        document[name] = {
+            "file_name": file_name,
+            "sha256": contract.digest_file(path),
+            "bytes": info.st_size,
+            "mode": stat.S_IMODE(info.st_mode),
+        }
+    output = tools_dir / "prebuilt-tools.json"
+    output.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                      encoding="utf-8")
+    os.chmod(output, 0o600)
+    return document
+
+
 def _side_record(side: str, app: Path, version: str, commit: str,
                  arch: str) -> dict:
     executable = app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
@@ -90,7 +118,8 @@ def _side_record(side: str, app: Path, version: str, commit: str,
 def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False,
                 old_version: str = "0.1.0", new_version: str = "0.1.1",
                 old_commit: str = OLD_COMMIT, new_commit: str = NEW_COMMIT,
-                arch: str = contract.ARCH, write_manifest: bool = True) -> dict:
+                arch: str = contract.ARCH, write_manifest: bool = True,
+                write_prebuilt: bool = True) -> dict:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     old_app = root / "old" / "Alloto.app"
@@ -119,12 +148,15 @@ def make_source(root: Path, *, regular: bool = True, test_endpoint: bool = False
     if write_manifest:
         (root / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n",
                                             encoding="utf-8")
+    if write_prebuilt:
+        make_prebuilt_tools(root, arch, new_commit)
     return manifest
 
 
 def make_pair(root: Path, *, old_version: str = "0.1.0", new_version: str = "0.1.1",
               old_commit: str = OLD_COMMIT, new_commit: str = NEW_COMMIT,
-              old_attempt_suffix: str = "attempt-old") -> dict:
+              old_attempt_suffix: str = "attempt-old",
+              arch: str = contract.ARCH) -> dict:
     root = Path(root)
     root.mkdir(parents=True, exist_ok=True)
     sides = {}
@@ -132,7 +164,8 @@ def make_pair(root: Path, *, old_version: str = "0.1.0", new_version: str = "0.1
                                   ("new", new_version, new_commit)):
         attempt = root / (old_attempt_suffix if side == "old" else "attempt-new")
         app = attempt / "out" / "Alloto.app"
-        executable = write_app(app, version)
+        payload = MACHO_X86_64 if arch == "x86_64" else MACHO_ARM64
+        executable = write_app(app, version, payload=payload)
         dmg = attempt / "out" / f"Alloto_{version}_aarch64.dmg"
         dmg.write_bytes(b"inert dmg")
         sides[side] = {
@@ -145,7 +178,7 @@ def make_pair(root: Path, *, old_version: str = "0.1.0", new_version: str = "0.1
             "app_executable_sha256": contract.digest_file(executable),
             "app_bundle_identifier": contract.APP_IDENTIFIER,
             "app_bundle_short_version": version,
-            "app_executable_architectures": contract.ARCH,
+            "app_executable_architectures": arch,
             "packaged_attempt": str(attempt),
         }
     manifest = {

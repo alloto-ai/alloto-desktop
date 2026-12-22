@@ -9,7 +9,12 @@ contract that ``seal.py`` later consumes::
     <output>/manifest.json
     <output>/old/Alloto.app
     <output>/new/Alloto.app
-    <output>/bin/{probe-old,probe-new,window-id,window-foreground,archive-facts-test}
+    <output>/bin/{probe-old,probe-new,window-id,window-foreground,ocr-text,alloto-updater-lib-tests}
+
+The build workflow then runs the sibling ``prebuilt_tools.py manifest`` on the
+``bin`` directory, adding the portable v2 ``prebuilt-tools.json`` beside those
+fixed names. A sign job carries that whole directory and passes the original
+manifest; it never regenerates trust from the downloaded bytes.
 
 Two distinct regular trusted sources are built by the tracked
 ``scripts/upgrade-tests/macos-overlay/build_pair.py`` in an isolated,
@@ -18,10 +23,10 @@ cross-compile target). Pass ``--pair`` to assemble from an already-produced
 trusted pair instead of rebuilding.
 
 The two dedicated keychain probe binaries come from a separate worker's pending
-``keychain-probe.swift``; ``archive-facts-test`` comes from the #90 prebuilt
-acceptance interface that follows separately. Until those inputs exist this
-tool refuses with a guarded pending-error (exit 3) rather than fabricating
-success. ``--bins-dir`` accepts all five already-built helpers for tests and
+``keychain-probe.swift``; ``alloto-updater-lib-tests`` comes from the #90
+prebuilt acceptance interface that follows separately. Until those inputs exist
+this tool refuses with a guarded pending-error (exit 3) rather than fabricating
+success. ``--bins-dir`` accepts all six already-built helpers for tests and
 for a caller that stages them explicitly.
 """
 
@@ -42,6 +47,8 @@ REPO_ROOT = HERE.parents[2]
 BUILD_PAIR = REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay" / "build_pair.py"
 WINDOW_ID_SOURCE = REPO_ROOT / "scripts" / "release" / "macos-window-id.swift"
 WINDOW_FOREGROUND_SOURCE = REPO_ROOT / "scripts" / "release" / "macos-window-foreground.swift"
+OCR_SOURCE = (REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay"
+              / "macos-ocr-text.swift")
 
 sys.path.insert(0, str(HERE))
 import signing_contract as contract  # noqa: E402
@@ -51,7 +58,6 @@ PAIR_SCHEMA = 1
 # The probe source is owned by a sibling commit; point at it read-only, never
 # copy or edit it. It is absent until the commits are combined after review.
 DEFAULT_PROBE_SOURCE = HERE / "keychain-probe.swift"
-PROBE_DEPLOYMENT_TARGET = "arm64-apple-macos12.0"
 
 
 def fail(message: str) -> None:
@@ -84,14 +90,20 @@ def load_pair(pair_dir: Path) -> dict:
     origin_main = contract.commit_value(manifest, "origin_main", "build pair")
 
     sides = {}
+    pair_arch: str | None = None
     for side in ("old", "new"):
         record = contract.mapping(manifest.get(side), side)
         version = contract.version_value(record, "version", side)
         commit = contract.commit_value(record, "commit", side)
         executable_sha = contract.digest_value(record, "app_executable_sha256", side)
         archs = contract.text_value(record, "app_executable_architectures", side)
-        if archs != contract.ARCH:
-            fail(f"{side} app executable architectures must be {contract.ARCH!r}, got {archs!r}")
+        if archs not in contract.ARCHES:
+            fail(f"{side} app executable architectures must be one of "
+                 f"{sorted(contract.ARCHES)!r}, got {archs!r}")
+        if pair_arch is None:
+            pair_arch = archs
+        elif archs != pair_arch:
+            fail(f"the old and new app architectures disagree: {pair_arch!r} and {archs!r}")
         if contract.text_value(record, "app_bundle_identifier", side) != contract.APP_IDENTIFIER:
             fail(f"{side} bundle identifier must be {contract.APP_IDENTIFIER!r}")
         attempt = contract.text_value(record, "packaged_attempt", side)
@@ -110,11 +122,17 @@ def load_pair(pair_dir: Path) -> dict:
         fail("the old and new versions must be distinct and increasing")
     if sides["old"]["commit"] == sides["new"]["commit"]:
         fail("the old and new commits must be distinct")
-    return {"origin_main": origin_main, "old": sides["old"], "new": sides["new"],
+    if pair_arch is None:
+        fail("the build pair does not name an application architecture")
+    return {"origin_main": origin_main, "arch": pair_arch,
+            "old": sides["old"], "new": sides["new"],
             "host": manifest.get("host"), "path": pair_dir / "manifest.json"}
 
 
 def match_requested(pair: dict, args: argparse.Namespace) -> None:
+    if getattr(args, "arch", None) is not None and pair["arch"] != args.arch:
+        fail(f"--arch {args.arch!r} does not match the pair's architecture "
+             f"{pair['arch']!r}")
     for side, commit_arg, version_arg in (
         ("old", args.old_commit, args.old_version),
         ("new", args.new_commit, args.new_version),
@@ -140,7 +158,7 @@ def _executable(path: Path, label: str) -> Path:
 
 
 def resolve_bin_inputs(args: argparse.Namespace) -> dict:
-    """Decide how each of the five ``bin`` helpers is obtained.
+    """Decide how each of the six ``bin`` helpers is obtained.
 
     Raises ``PendingHandoff`` before any build when a probe or #90 input is
     still owned by another worker. Never fabricates a helper.
@@ -180,11 +198,17 @@ def resolve_bin_inputs(args: argparse.Namespace) -> dict:
             probes = None
             missing.append("probe-old/probe-new (pending keychain-probe.swift handoff)")
 
-    if args.archive_facts_test is not None:
-        archive = _executable(Path(args.archive_facts_test), "--archive-facts-test")
+    rust_test_arg = getattr(args, "rust_test", None)
+    legacy_arg = getattr(args, "archive_facts_test", None)
+    if rust_test_arg is not None and legacy_arg is not None:
+        fail("--rust-test and the legacy --archive-facts-test are mutually exclusive")
+    selected_rust_test = rust_test_arg if rust_test_arg is not None else legacy_arg
+    if selected_rust_test is not None:
+        rust_test = _executable(Path(selected_rust_test), "--rust-test")
     else:
-        archive = None
-        missing.append("archive-facts-test (pending #90 prebuilt acceptance interface)")
+        rust_test = None
+        missing.append(
+            "alloto-updater-lib-tests (pending #90 prebuilt acceptance interface)")
 
     if args.window_id or args.window_foreground:
         if not (args.window_id and args.window_foreground):
@@ -201,17 +225,20 @@ def resolve_bin_inputs(args: argparse.Namespace) -> dict:
         pending("required signing inputs are not available yet: " + "; ".join(missing))
 
     return {"mode": "build", "probes": probes, "probe_source": probe_source,
-            "archive": archive, "windows": windows}
+            "rust_test": rust_test, "windows": windows}
 
 
-def probe_compile_command(source: Path, destination: Path, side: str) -> list[str]:
-    """Exact recipe the sibling probe README requires: macOS 12 arm64 + role."""
+def probe_compile_command(source: Path, destination: Path, side: str,
+                          arch: str = contract.ARCH) -> list[str]:
+    """Exact recipe the sibling probe README requires: macOS 12 + role/arch."""
     role = {"old": "PROBE_OLD", "new": "PROBE_NEW"}.get(side)
     if role is None:
         fail(f"unknown probe side: {side!r}")
+    if arch not in contract.ARCHES:
+        fail(f"unknown probe architecture: {arch!r}")
     return [
         "xcrun", "-sdk", "macosx", "swiftc", "-O", "-suppress-warnings",
-        "-target", PROBE_DEPLOYMENT_TARGET, "-D", role,
+        "-target", f"{arch}-apple-macos12.0", "-D", role,
         str(source), "-o", str(destination),
     ]
 
@@ -230,7 +257,8 @@ def _compile_swift(source: Path, destination: Path, label: str) -> None:
                 str(source)], destination, label)
 
 
-def materialize_bins(inputs: dict, bin_dir: Path) -> dict[str, dict]:
+def materialize_bins(inputs: dict, bin_dir: Path,
+                     arch: str = contract.ARCH) -> dict[str, dict]:
     bin_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     records: dict[str, dict] = {}
 
@@ -246,7 +274,8 @@ def materialize_bins(inputs: dict, bin_dir: Path) -> dict[str, dict]:
                                                         "--keychain-probe-source")
             for name, side in (("probe-old", "old"), ("probe-new", "new")):
                 destination = bin_dir / name
-                _run_swift(probe_compile_command(probe_source, destination, side),
+                _run_swift(probe_compile_command(probe_source, destination, side,
+                                                 arch),
                            destination, f"probe {side}")
         else:
             for name, source in probes.items():
@@ -263,8 +292,9 @@ def materialize_bins(inputs: dict, bin_dir: Path) -> dict[str, dict]:
                 shutil.copyfile(source, bin_dir / name)
                 os.chmod(bin_dir / name, 0o755)
 
-        shutil.copyfile(inputs["archive"], bin_dir / "archive-facts-test")
-        os.chmod(bin_dir / "archive-facts-test", 0o755)
+        _compile_swift(OCR_SOURCE, bin_dir / "ocr-text", "ocr-text")
+        shutil.copyfile(inputs["rust_test"], bin_dir / "alloto-updater-lib-tests")
+        os.chmod(bin_dir / "alloto-updater-lib-tests", 0o755)
 
     for name in contract.BIN_NAMES:
         path = _executable(bin_dir / name, f"bin/{name}")
@@ -284,7 +314,8 @@ def _copy_app(source: Path, destination: Path) -> None:
     shutil.copytree(source, destination, symlinks=False)
 
 
-def _app_record(side: str, app: Path, version: str, commit: str) -> dict:
+def _app_record(side: str, app: Path, version: str, commit: str,
+                arch: str = contract.ARCH) -> dict:
     executable = app / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
     contract.require_regular_file(executable, f"{side} app executable")
     try:
@@ -307,7 +338,7 @@ def _app_record(side: str, app: Path, version: str, commit: str) -> dict:
         "app": f"{side}/Alloto.app",
         "executable": f"{side}/{contract.EXECUTABLE_REL}",
         "app_bundle_identifier": contract.APP_IDENTIFIER,
-        "app_executable_architectures": contract.ARCH,
+        "app_executable_architectures": arch,
         "app_executable_sha256": contract.digest_file(executable),
         "app_executable_bytes": executable.stat().st_size,
         "app_tree_sha256": tree["sha256"],
@@ -315,7 +346,12 @@ def _app_record(side: str, app: Path, version: str, commit: str) -> dict:
     }
 
 
-def assemble(pair: dict, inputs: dict, output: Path, run_id: str, run_attempt: str) -> dict:
+def assemble(pair: dict, inputs: dict, output: Path, run_id: str,
+             run_attempt: str, arch: str | None = None) -> dict:
+    arch = arch or pair["arch"]
+    if arch != pair["arch"]:
+        fail(f"the requested architecture {arch!r} does not match the pair "
+             f"{pair['arch']!r}")
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     old_app = output / "old" / "Alloto.app"
     new_app = output / "new" / "Alloto.app"
@@ -324,14 +360,16 @@ def assemble(pair: dict, inputs: dict, output: Path, run_id: str, run_attempt: s
     _copy_app(pair["old"]["app"], old_app)
     _copy_app(pair["new"]["app"], new_app)
 
-    old = _app_record("old", old_app, pair["old"]["version"], pair["old"]["commit"])
-    new = _app_record("new", new_app, pair["new"]["version"], pair["new"]["commit"])
+    old = _app_record("old", old_app, pair["old"]["version"], pair["old"]["commit"],
+                      arch)
+    new = _app_record("new", new_app, pair["new"]["version"], pair["new"]["commit"],
+                      arch)
     if old["app_executable_sha256"] != pair["old"]["executable_sha256"]:
         fail("the copied old app executable digest changed during assembly")
     if new["app_executable_sha256"] != pair["new"]["executable_sha256"]:
         fail("the copied new app executable digest changed during assembly")
 
-    bins = materialize_bins(inputs, output / "bin")
+    bins = materialize_bins(inputs, output / "bin", arch)
     manifest = {
         "schema": contract.SCHEMA,
         "kind": contract.KIND,
@@ -341,7 +379,7 @@ def assemble(pair: dict, inputs: dict, output: Path, run_id: str, run_attempt: s
             "repository": contract.REPOSITORY,
             "id": run_id,
             "attempt": run_attempt,
-            "arch": contract.ARCH,
+            "arch": arch,
         },
         "old": old,
         "new": new,
@@ -409,8 +447,10 @@ def print_plan(args: argparse.Namespace) -> None:
     print(f"output: {args.output or '<out>'}")
     print("probes: auto-detected keychain-probe.swift, or --keychain-probe-source/"
           "--probe-old/--probe-new/--bins-dir; otherwise pending")
-    print("archive-facts-test: pending #90 prebuilt acceptance interface unless supplied")
+    print("alloto-updater-lib-tests: pending #90 prebuilt acceptance interface "
+          "unless --rust-test is supplied")
     print("window helpers: prebuilt if provided, else compiled with xcrun swiftc")
+    print("ocr-text: compiled with xcrun swiftc (or supplied through --bins-dir)")
     print("writes: manifest.json, old/Alloto.app, new/Alloto.app, bin/{"
           + ",".join(contract.BIN_NAMES) + "}")
 
@@ -441,17 +481,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--old-version")
     parser.add_argument("--new-commit")
     parser.add_argument("--new-version")
+    parser.add_argument("--arch", choices=contract.ARCHES,
+                        help="native pair architecture (default: the pair's own)")
     parser.add_argument("--run-id", help="exact GITHUB_RUN_ID (defaults to the environment)")
     parser.add_argument("--run-attempt",
                         help="exact GITHUB_RUN_ATTEMPT (defaults to the environment)")
     parser.add_argument("--bins-dir", type=Path,
-                        help="all five prebuilt bin helpers (tests / explicit staging)")
+                        help="all six prebuilt bin helpers (tests / explicit staging)")
     parser.add_argument("--probe-old", type=Path)
     parser.add_argument("--probe-new", type=Path)
     parser.add_argument("--keychain-probe-source", type=Path,
                         help="pending keychain-probe.swift source to compile twice")
+    parser.add_argument("--rust-test", type=Path,
+                        help="selected alloto-updater lib test executable")
     parser.add_argument("--archive-facts-test", type=Path,
-                        help="pending #90 prebuilt archive-facts test binary")
+                        help="legacy alias for --rust-test")
     parser.add_argument("--window-id", type=Path)
     parser.add_argument("--window-foreground", type=Path)
     parser.add_argument("--plan", action="store_true", help="print the plan and write nothing")
@@ -499,7 +543,8 @@ def main(argv: list[str] | None = None) -> int:
                 cleanup_work = args.work is None
                 pair = load_pair(run_build_pair(args, work))
             match_requested(pair, args)
-            manifest = assemble(pair, inputs, args.output, run_id, run_attempt)
+            manifest = assemble(pair, inputs, args.output, run_id, run_attempt,
+                                args.arch)
         except BaseException:
             if args.output.exists() and not args.output.is_symlink():
                 shutil.rmtree(args.output, ignore_errors=True)
