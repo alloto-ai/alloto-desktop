@@ -1812,12 +1812,14 @@ impl UiSession {
         }
     }
 
-    /// Whether this session may run the saved launch-time update check and persist
-    /// the automatic-update switch.
+    /// Whether this session may persist the automatic-update switch and count
+    /// as supporting automatic checks.
     ///
     /// An attached backend must opt in explicitly. The product updater slice is
     /// explicit-only, so it keeps the switch disabled and refuses an automatic
-    /// check even when a saved value is true. The preview fixture opts in.
+    /// check even when a saved value is true. A preview keeps its switch tied
+    /// to the loaded store, but its fixed inline check has no attached backend
+    /// and stays manual-only at startup.
     fn automatic_update_supported(&self) -> bool {
         match &self.update_backend {
             Some(backend) => {
@@ -1941,11 +1943,15 @@ impl UiSession {
         Some(UpdateCheckJob { backend, attempt })
     }
 
-    /// Start one automatic check only when the saved opt-in is on, the
-    /// preferences were loaded from a durable store, and this backend explicitly
-    /// supports automatic checks. This is the only automatic update action.
+    /// Start one automatic check only when an attached backend exists, the
+    /// saved opt-in is on, the preferences were loaded from a durable store,
+    /// and that backend explicitly supports automatic checks. This is the only
+    /// automatic update action; the preview's inline check stays manual-only.
     pub fn begin_automatic_update_check(&mut self) -> Option<UpdateCheckJob> {
-        if !self.automatic_update_supported() || !self.auto_update_on() {
+        if self.update_backend.is_none()
+            || !self.automatic_update_supported()
+            || !self.auto_update_on()
+        {
             return None;
         }
         self.begin_update_check()
