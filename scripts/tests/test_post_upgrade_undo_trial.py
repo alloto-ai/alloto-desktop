@@ -55,11 +55,12 @@ class WorkflowContractTests(unittest.TestCase):
             "release:",
         ):
             self.assertNotIn(trigger, on_block)
-        self.assertIn("runs-on: macos-15", self.text)
+        self.assertIn("runs-on: ${{ inputs.runner }}", self.text)
+        self.assertIn("default: macos-15-intel", self.text)
+        self.assertIn("          - macos-15-intel\n          - macos-15\n", self.text)
         self.assertIn("permissions:\n  contents: read", self.text)
         for forbidden in (
             "secrets.",
-            "environment:",
             "actions/upload-artifact",
             "runs-on: self-hosted",
             "codesign",
@@ -68,15 +69,16 @@ class WorkflowContractTests(unittest.TestCase):
             "aws s3",
         ):
             self.assertNotIn(forbidden, self.text.lower())
+        self.assertNotRegex(self.text, r"(?m)^\s+environment:")
         self.assertNotRegex(self.text, r"(?i)runs-on:\s*\S*tart")
 
-    def test_guard_requires_both_distinct_main_reviewed_shas(self) -> None:
+    def test_guard_requires_exact_main_and_native_runner_architecture(self) -> None:
         steps = self.text.split("    steps:\n", 1)[1]
         first = re.search(r"(?m)^\s*- name: (.+)$", steps)
         self.assertIsNotNone(first)
         self.assertEqual(
             first.group(1),
-            "Guard exact workflow, repository, main dispatch, and both reviewed SHAs",
+            "Guard exact workflow, repository, main dispatch, runner host/arch, and both reviewed SHAs",
         )
         guard = self.text.index("- name: Guard exact workflow")
         checkout = self.text.index("- name: Checkout the reviewed successor")
@@ -89,13 +91,21 @@ class WorkflowContractTests(unittest.TestCase):
             '= "alloto-ai/alloto-desktop"',
             '= "workflow_dispatch"',
             '= "refs/heads/main"',
+            '= "github-hosted"',
+            '= "macOS"',
+            "expected_runner_arch=X64",
+            "expected_machine=x86_64",
+            "expected_runner_arch=ARM64",
+            "expected_machine=arm64",
+            "actual_machine=$(uname -m)",
+            "/usr/sbin/sysctl -in hw.optional.arm64",
             "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0",
             "old and new reviewed commitments must be distinct",
         ):
             self.assertIn(exact, self.text)
         self.assertIn("reviewed_old_sha:", self.text)
         self.assertIn("reviewed_new_sha:", self.text)
-        self.assertEqual(self.text.count("required: true"), 2)
+        self.assertEqual(self.text.count("required: true"), 3)
         self.assertIn('ref: ${{ github.sha }}', self.text)
         self.assertIn("fetch-depth: 0", self.text)
         self.assertIn("git merge-base --is-ancestor", self.text)
@@ -105,11 +115,67 @@ class WorkflowContractTests(unittest.TestCase):
             "python3 -B scripts/tests/post_upgrade_undo_trial.py",
             self.text,
         )
+        self.assertIn('--runner "${{ inputs.runner }}"', self.text)
         self.assertIn("--old-version 0.1.0", self.text)
         self.assertIn("--new-version 0.1.1", self.text)
         self.assertIn("cargo install cargo-packager --version =0.11.8 --locked", self.text)
         self.assertIn("test_post_upgrade_undo_trial.py", self.text)
         self.assertNotIn('"status"', self.text.split("python3 -B scripts/tests/post_upgrade_undo_trial.py", 1)[1])
+
+
+class RunnerSelectionTests(unittest.TestCase):
+    BASE_ENV = {
+        "GITHUB_ACTIONS": "true",
+        "RUNNER_ENVIRONMENT": "github-hosted",
+        "RUNNER_OS": "macOS",
+    }
+
+    def test_intel_and_arm64_resolve_their_native_arch_and_dmg_suffix(self) -> None:
+        self.assertEqual(
+            trial.RUNNER_TARGETS,
+            {
+                "macos-15-intel": ("X64", "x86_64", "x64"),
+                "macos-15": ("ARM64", "arm64", "aarch64"),
+            },
+        )
+        for runner, (runner_arch, machine, dmg_arch) in trial.RUNNER_TARGETS.items():
+            with (
+                self.subTest(runner=runner),
+                mock.patch.dict(
+                    os.environ,
+                    {**self.BASE_ENV, "RUNNER_ARCH": runner_arch},
+                    clear=False,
+                ),
+                mock.patch.object(trial.sys, "platform", "darwin"),
+                mock.patch.object(trial.platform, "machine", return_value=machine),
+            ):
+                self.assertEqual(trial.require_hosted(runner), (machine, dmg_arch))
+
+    def test_inert_without_the_exact_native_host_markers(self) -> None:
+        cases = (
+            ({"RUNNER_ENVIRONMENT": "self-hosted"}, "macos-15-intel", "x86_64"),
+            ({"RUNNER_ARCH": "ARM64"}, "macos-15-intel", "x86_64"),
+            ({"RUNNER_ARCH": "X64"}, "macos-15", "arm64"),
+            ({"RUNNER_ARCH": "X64"}, "macos-15-intel", "arm64"),
+            ({"RUNNER_OS": "Linux"}, "macos-15-intel", "x86_64"),
+        )
+        for overrides, runner, machine in cases:
+            env = {**self.BASE_ENV, **overrides}
+            with (
+                self.subTest(overrides=overrides, runner=runner),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(trial.sys, "platform", "darwin"),
+                mock.patch.object(trial.platform, "machine", return_value=machine),
+                self.assertRaises(trial.TrialError),
+            ):
+                trial.require_hosted(runner)
+        with (
+            mock.patch.dict(
+                os.environ, {**self.BASE_ENV, "RUNNER_ARCH": "X64"}, clear=False
+            ),
+            self.assertRaises(trial.TrialError),
+        ):
+            trial.require_hosted("macos-26-intel")
 
 
 class PairTests(unittest.TestCase):
@@ -181,20 +247,60 @@ class GateAndDmgTests(unittest.TestCase):
             dmg = out / "Alloto_0.1.1_aarch64-test-endpoint.dmg"
             write_private(dmg, b"dmg")
             self.assertEqual(
-                trial.find_test_endpoint_dmg(source, "0.1.1"),
+                trial.find_test_endpoint_dmg(source, "0.1.1", "aarch64"),
                 dmg,
             )
+            intel = out / "Alloto_0.1.1_x64-test-endpoint.dmg"
+            write_private(intel, b"intel dmg")
+            self.assertEqual(
+                trial.find_test_endpoint_dmg(source, "0.1.1", "x64"),
+                intel,
+            )
+            with self.assertRaises(trial.TrialError):
+                trial.find_test_endpoint_dmg(source, "0.1.1", "arm64")
             (source / "target" / "packager" / "macos-two").mkdir()
             with self.assertRaises(trial.TrialError):
-                trial.find_test_endpoint_dmg(source, "0.1.1")
+                trial.find_test_endpoint_dmg(source, "0.1.1", "aarch64")
             (source / "target" / "packager" / "macos-two").rmdir()
             write_private(out / "Alloto_0.1.1_aarch64.app.tar.gz", b"archive")
             with self.assertRaises(trial.TrialError):
-                trial.find_test_endpoint_dmg(source, "0.1.1")
+                trial.find_test_endpoint_dmg(source, "0.1.1", "aarch64")
             (out / "Alloto_0.1.1_aarch64.app.tar.gz").unlink()
             write_private(out / "Alloto.app.sig", b"signature")
             with self.assertRaises(trial.TrialError):
-                trial.find_test_endpoint_dmg(source, "0.1.1")
+                trial.find_test_endpoint_dmg(source, "0.1.1", "aarch64")
+
+    def test_native_macho_requires_exactly_one_selected_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            executable = Path(temporary) / "alloto-desktop"
+            write_private(executable, b"not really a Mach-O")
+            cases = (
+                ("x86_64\n", "x86_64", 0),
+                ("arm64\n", "arm64", 0),
+                ("x86_64\n", "arm64", 0),
+                ("arm64\n", "x86_64", 0),
+                ("x86_64 arm64\n", "x86_64", 0),
+                ("x86_64\n", "x86_64", 1),
+            )
+            for output, expected, returncode in cases:
+                result = SimpleNamespace(
+                    returncode=returncode,
+                    stdout=output,
+                    stderr="" if returncode == 0 else "lipo failed",
+                )
+                expected_ok = returncode == 0 and output.split() == [expected]
+                with (
+                    self.subTest(output=output, expected=expected, returncode=returncode),
+                    mock.patch.object(trial.subprocess, "run", return_value=result),
+                ):
+                    if expected_ok:
+                        self.assertEqual(
+                            trial.require_native_macho(executable, expected, "test"),
+                            output.split(),
+                        )
+                    else:
+                        with self.assertRaises(trial.TrialError):
+                            trial.require_native_macho(executable, expected, "test")
 
 
 class BackupPathTests(unittest.TestCase):

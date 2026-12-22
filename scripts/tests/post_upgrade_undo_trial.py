@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Hosted ARM64 CLI post-upgrade undo trial.
+"""Hosted native CLI post-upgrade undo trial.
 
-The trial is one disposable `macos-15` job:
+The trial is one disposable GitHub-hosted `macOS` job on one explicitly chosen
+image:
+
+* `macos-15-intel` (native x86_64) is the default and first choice;
+* `macos-15` (native arm64) remains available through the same harness.
+
+The selected label must match the runner's native machine exactly, so an
+emulated or mislabelled host fails closed. The job:
 
 * snapshot the pinned old commit and the reviewed successor with
   `git archive`, prove both setup write gates are open, then build one
-  unsigned real DMG per snapshot with
+  unsigned real DMG per snapshot on the selected runner with
   `scripts/release/package-macos.sh --test-endpoint`;
 * install the old DMG into one scratch `Alloto.app`, run only that installed
   CLI to configure both Claude Code and Codex against the #74 loopback
@@ -21,10 +28,10 @@ The trial is one disposable `macos-15` job:
 
 Only an actually executed installed CLI is reported. `status` is never used,
 because it cannot prove that the successor recognized the old journal. This
-tool is inert unless the two GitHub-hosted macOS ARM64 markers and the sibling
-`RUNNER_ENVIRONMENT=github-hosted` marker are present. It never reads a real
-client configuration or credential, never signs, never uploads, and writes
-only under one private `RUNNER_TEMP` child.
+tool is inert unless the GitHub-hosted macOS, `RUNNER_ARCH`, and
+`RUNNER_ENVIRONMENT=github-hosted` markers plus the selected native machine all
+match. It never reads a real client configuration or credential, never signs,
+never uploads, and writes only under one private `RUNNER_TEMP` child.
 """
 
 from __future__ import annotations
@@ -53,6 +60,14 @@ PINNED_OLD_SHA = "e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fd
 OLD_VERSION = "0.1.0"
 NEW_VERSION = "0.1.1"
 CLIENTS = ("claude-code", "codex")
+# The exact hosted macOS images this trial accepts. Each value is
+# (RUNNER_ARCH, native machine, cargo-packager arch suffix). The packager names
+# the test-endpoint DMG with the third field, so both pinned builds on the same
+# selected runner must produce that native artifact.
+RUNNER_TARGETS = {
+    "macos-15-intel": ("X64", "x86_64", "x64"),
+    "macos-15": ("ARM64", "arm64", "aarch64"),
+}
 FULL_SHA = re.compile(r"[0-9a-f]{64}")
 BACKUP_ID = re.compile(r"[A-Za-z0-9-]{1,80}")
 BASELINE_NAME = re.compile(r"[0-9]+\.baseline")
@@ -263,17 +278,21 @@ def check_pair(old_sha: str, new_sha: str) -> None:
         fail("new SHA must equal the main dispatch GITHUB_SHA")
 
 
-def require_hosted() -> None:
+def require_hosted(runner: str) -> tuple[str, str]:
+    if runner not in RUNNER_TARGETS:
+        fail(f"unknown runner selection {runner!r}; expected one of {sorted(RUNNER_TARGETS)}")
+    expected_arch, expected_machine, _ = RUNNER_TARGETS[runner]
     if os.environ.get("GITHUB_ACTIONS") != "true":
         fail("this trial requires GITHUB_ACTIONS=true")
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         fail("this trial requires RUNNER_ENVIRONMENT=github-hosted")
     if os.environ.get("RUNNER_OS") != "macOS":
         fail("this trial requires RUNNER_OS=macOS")
-    if os.environ.get("RUNNER_ARCH") != "ARM64":
-        fail("this trial requires RUNNER_ARCH=ARM64")
-    if sys.platform != "darwin" or platform.machine() != "arm64":
-        fail("this trial requires a native macOS ARM64 runner")
+    if os.environ.get("RUNNER_ARCH") != expected_arch:
+        fail(f"runner {runner} requires native RUNNER_ARCH={expected_arch}")
+    if sys.platform != "darwin" or platform.machine() != expected_machine:
+        fail(f"runner {runner} requires a native macOS {expected_machine} runner")
+    return expected_machine, RUNNER_TARGETS[runner][2]
 
 
 def prepare_layout(runner_temp: Path) -> Path:
@@ -405,7 +424,28 @@ def assert_write_gates(source: Path) -> None:
             fail(f"the two setup write gates are not open in {relative}")
 
 
-def find_test_endpoint_dmg(source: Path, version: str, arch: str = "aarch64") -> Path:
+def native_architectures(path: Path) -> list[str]:
+    result = subprocess.run(
+        ["/usr/bin/xcrun", "lipo", "-archs", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        fail(f"xcrun lipo could not read {path}: {result.stderr.strip()[-1000:]}")
+    return result.stdout.split()
+
+
+def require_native_macho(path: Path, expected_machine: str, label: str) -> list[str]:
+    architectures = native_architectures(path)
+    if architectures != [expected_machine]:
+        fail(
+            f"{label} is not one native {expected_machine} Mach-O slice: {architectures!r}"
+        )
+    return architectures
+
+
+def find_test_endpoint_dmg(source: Path, version: str, arch: str) -> Path:
     stage = source / "target" / "packager"
     if not stage.is_dir() or stage.is_symlink():
         fail(f"missing packaging staging root: {stage}")
@@ -454,6 +494,8 @@ def build_side(
     version: str,
     *,
     patch: bool,
+    expected_machine: str,
+    arch: str,
 ) -> dict[str, Any]:
     btv = _load_build_two_versions()
     destination = root / "build" / f"{side}-src"
@@ -488,21 +530,27 @@ def build_side(
     if result.returncode != 0:
         tail = log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
         fail(f"{side} test-endpoint packaging failed (exit {result.returncode})\n{tail}")
-    dmg = find_test_endpoint_dmg(source, version)
+    dmg = find_test_endpoint_dmg(source, version, arch)
     app = dmg.parent / "Alloto.app"
     if read_bundle_version(app) != version:
         fail(f"{side} packaged app bundle version is not {version}")
     staged_executable = app / "Contents" / "MacOS" / "alloto-desktop"
     staged_digest = require_digest(staged_executable, None, f"{side} staged executable")
+    staged_architectures = require_native_macho(
+        staged_executable, expected_machine, f"{side} staged executable"
+    )
     return {
         "side": side,
         "sha": sha,
         "version": version,
+        "arch": arch,
+        "native_machine": expected_machine,
         "source_sha256": source_digest,
         "dmg": dmg,
         "dmg_sha256": sha256_file(dmg),
         "dmg_bytes": dmg.stat().st_size,
         "staged_executable_sha256": staged_digest,
+        "staged_executable_architectures": staged_architectures,
         "app_version": read_bundle_version(app),
         "log": log_path,
     }
@@ -561,6 +609,7 @@ def assert_installed_bundle(
     app: Path,
     expected_version: str,
     expected_digest: str,
+    expected_machine: str,
     mounted: os.stat_result,
     hash_root: Path,
 ) -> dict[str, Any]:
@@ -589,9 +638,11 @@ def assert_installed_bundle(
     digest = sha256_file(executable)
     if digest != expected_digest:
         fail("installed executable digest differs from the staged executable")
+    architectures = require_native_macho(executable, expected_machine, "installed executable")
     return {
         "version": read_bundle_version(app),
         "executable_sha256": digest,
+        "executable_architectures": architectures,
         "executable_device": info.st_dev,
         "executable_inode": info.st_ino,
         "executable_links": info.st_nlink,
@@ -606,6 +657,7 @@ def install_dmg(
     expected_version: str,
     expected_dmg_sha256: str,
     expected_executable_sha256: str,
+    expected_machine: str,
 ) -> dict[str, Any]:
     require_digest(dmg, expected_dmg_sha256, "DMG before mount")
     install_root = app_path.parent
@@ -624,6 +676,7 @@ def install_dmg(
         mounted_digest = require_digest(
             mounted_exe, expected_executable_sha256, "mounted executable"
         )
+        require_native_macho(mounted_exe, expected_machine, "mounted executable")
         if app_path.is_symlink():
             fail("scratch install path is a symlink")
         if app_path.exists():
@@ -651,6 +704,7 @@ def install_dmg(
         app_path,
         expected_version,
         expected_executable_sha256,
+        expected_machine,
         mounted_info,
         install_root,
     )
@@ -1182,11 +1236,17 @@ def summary(
     writer: dict[str, Any],
     undo: dict[str, Any],
     steps: list[tuple[str, int]],
+    *,
+    runner: str,
 ) -> None:
+    _, machine, arch = RUNNER_TARGETS[runner]
+    arch_label = "Intel x86_64" if machine == "x86_64" else "ARM64"
     lines = [
-        "### ARM64 post-upgrade undo trial (observed CLI witness)",
+        f"### {arch_label} post-upgrade undo trial (observed CLI witness)",
         "",
-        "Only the installed executables below ran; no GUI, Settings, Key, Intel,",
+        f"Selected hosted runner: `{runner}` (native `{machine}`, DMG suffix `{arch}`).",
+        "",
+        "Only the installed executables below ran; no GUI, Settings, Key,",
         "Windows, signing, notarization, release, or updater result is claimed.",
         "",
         "| Item | Observed |",
@@ -1195,6 +1255,8 @@ def summary(
         f"| New commit | `{new['sha']}` |",
         f"| Old DMG | `{old['version']}` `{old['dmg_sha256']}` ({old['dmg_bytes']} bytes) |",
         f"| New DMG | `{new['version']}` `{new['dmg_sha256']}` ({new['dmg_bytes']} bytes) |",
+        f"| Old native Mach-O architectures | `{old['staged_executable_architectures']}` |",
+        f"| New native Mach-O architectures | `{new['staged_executable_architectures']}` |",
         f"| Old installed executable | `{old_install['executable_sha256']}` |",
         f"| New installed executable | `{new_install['executable_sha256']}` |",
         f"| Old configure journal mutations | {len(writer['records'])} applied v2 records |",
@@ -1228,6 +1290,7 @@ def summary(
 def run_trial(
     repo: Path,
     runner_temp: Path,
+    runner: str,
     old_sha: str,
     new_sha: str,
     old_version: str,
@@ -1235,7 +1298,7 @@ def run_trial(
     github_summary: Path | None,
 ) -> None:
     os.umask(0o077)
-    require_hosted()
+    expected_machine, arch = require_hosted(runner)
     check_pair(old_sha, new_sha)
     if (old_version, new_version) != (OLD_VERSION, NEW_VERSION):
         fail("only the reviewed 0.1.0 -> 0.1.1 snapshot version pair is allowed")
@@ -1252,8 +1315,26 @@ def run_trial(
         env = fixture_env(root)
         fixtures = prepare_fixtures(root, env)
         print(f"trial root: {root}")
-        old = build_side(repo, root, "old", old_sha, old_version, patch=False)
-        new = build_side(repo, root, "new", new_sha, new_version, patch=True)
+        old = build_side(
+            repo,
+            root,
+            "old",
+            old_sha,
+            old_version,
+            patch=False,
+            expected_machine=expected_machine,
+            arch=arch,
+        )
+        new = build_side(
+            repo,
+            root,
+            "new",
+            new_sha,
+            new_version,
+            patch=True,
+            expected_machine=expected_machine,
+            arch=arch,
+        )
         if old["dmg_sha256"] == new["dmg_sha256"]:
             fail("old and new DMGs are not distinct")
         install_root = root / "install"
@@ -1264,6 +1345,7 @@ def run_trial(
             old_version,
             old["dmg_sha256"],
             old["staged_executable_sha256"],
+            expected_machine,
         )
         if old_install["executable_sha256"] != old["staged_executable_sha256"]:
             fail("old installed executable does not match the staged build")
@@ -1330,6 +1412,7 @@ def run_trial(
             new_version,
             new["dmg_sha256"],
             new["staged_executable_sha256"],
+            expected_machine,
         )
         if new_install["executable_sha256"] == old_install["executable_sha256"]:
             fail("the successor executable did not change")
@@ -1384,13 +1467,14 @@ def run_trial(
     if error is not None:
         raise error
     if github_summary:
-        summary(github_summary, *result)  # type: ignore[arg-type]
+        summary(github_summary, *result, runner=runner)  # type: ignore[arg-type]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--runner-temp", type=Path, required=True)
+    parser.add_argument("--runner", required=True, choices=tuple(RUNNER_TARGETS))
     parser.add_argument("--old-sha", required=True)
     parser.add_argument("--new-sha", required=True)
     parser.add_argument("--old-version", default=OLD_VERSION)
@@ -1401,6 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
         run_trial(
             args.repo.resolve(strict=True),
             args.runner_temp,
+            args.runner,
             args.old_sha,
             args.new_sha,
             args.old_version,

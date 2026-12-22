@@ -94,27 +94,40 @@ workflow or verification script is added. A compile is not a result: only the
 executed commands and their exit statuses are recorded. The smoke fails closed
 when the reviewed B write gates are not open in the built revision.
 
-## Manual ARM64 post-upgrade undo trial
+## Manual native post-upgrade undo trial
 
 `.github/workflows/desktop-post-upgrade-undo.yml` is a separate manual-only
-`workflow_dispatch` on a standard hosted `macos-15` runner. It is not part of
-`ci.yml`, `ci-gate`, or any automatic trigger. Dispatch it from `main` with two
-distinct full lowercase 64-hex reviewed SHAs: `reviewed_old_sha` must be the
-pinned `e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0`
-trial baseline, and `reviewed_new_sha` must equal the main dispatch
-`GITHUB_SHA`. Both commits must carry the two open setup write gates; the old
-must be an ancestor of the successor.
+`workflow_dispatch` on a standard hosted macOS runner. One arch is selected per
+dispatch through the required `runner` choice: `macos-15-intel` (native
+x86_64) is the default and first option, and `macos-15` (native arm64) remains
+available through the same workflow and harness. The selection drives
+`runs-on`, and both the guard and the harness require that label's exact
+native `RUNNER_ARCH` (`X64` or `ARM64`), `uname -m` machine (`x86_64` or
+`arm64`), and `hw.optional.arm64` probe, so an emulated or mislabelled host
+fails closed. It is not part of `ci.yml`, `ci-gate`, or any automatic trigger.
+Dispatch it from `main` with two distinct full lowercase 64-hex reviewed SHAs:
+`reviewed_old_sha` must be the pinned
+`e1c2f25fdac1e70ae3f76bc3b18474baa8e9f1c8bd84f9ba6d1777fc6708fda0` trial
+baseline, and `reviewed_new_sha` must equal the main dispatch `GITHUB_SHA`.
+Both commits must carry the two open setup write gates; the old must be an
+ancestor of the successor. The pinned old packager and Core already choose the
+native Intel x86_64 or ARM64 Rust target from the running host, and the existing
+version injection still patches the successor copy only, so this selection does
+not patch pinned source beyond that injection.
 
 `scripts/tests/post_upgrade_undo_trial.py` snapshots both commits with
 `git archive` under one private, canonical `RUNNER_TEMP/alloto-installed-smoke-`
 child. The old snapshot stays version `0.1.0`; the new snapshot is patched to
-`0.1.1` only inside its temporary copy. It then builds one real unsigned
-`scripts/release/package-macos.sh --test-endpoint` DMG per snapshot. Each DMG is
-rehashed before mount; the mounted and installed executables must match the
-digest of the adjacent staged `Alloto.app`, and the installed digest is
-rechecked before every CLI launch. `Alloto.app` is copied with `ditto
---noclone` to the same scratch install path. Only the installed executable is
-run.
+`0.1.1` only inside its temporary copy. It then builds two independent real
+unsigned `scripts/release/package-macos.sh --test-endpoint` DMGs, one per
+snapshot, on the selected runner. Each DMG carries the selected packager arch
+suffix (`x64` on Intel, `aarch64` on ARM64), and each staged executable must
+lipo-report that single native architecture. Each DMG is rehashed before
+mount; the mounted and installed executables must match the digest of the
+adjacent staged `Alloto.app` and the selected native architecture, and the
+installed digest is rechecked before every CLI launch. `Alloto.app` is copied
+with `ditto --noclone` to the same scratch install path. Only the installed
+executable is run.
 
 The fixture reuses the #98 layout: synthetic `HOME`/`CFFIXED_USER_HOME`,
 `TMPDIR`, and the four XDG roots under the private root, native `.claude` and
@@ -135,10 +148,11 @@ mutations, no active records,
 both managed fields removed, the later user edits preserved, and the original
 Codex auth bytes restored at `0600`. The read-only `status` command is not used:
 it cannot prove that the successor recognized the old journal. The trial reports
-only the commands that actually ran and claims no GUI, Settings, Key, Intel,
-Windows, signed-build, release, or updater behavior. No real client configuration,
-credential, keychain item, production endpoint, signing identity, environment
-approval, upload, or deployment is used. Local verification is inert:
+only the commands that actually ran for the selected arch and claims no GUI,
+Settings, Key, Windows, signed-build, release, or updater behavior. No real
+client configuration, credential, keychain item, production endpoint, signing
+identity, environment approval, upload, or deployment is used. Local
+verification is inert:
 `python3 -B scripts/tests/test_post_upgrade_undo_trial.py`,
 `actionlint .github/workflows/desktop-post-upgrade-undo.yml`, and
 `git diff --check`.
