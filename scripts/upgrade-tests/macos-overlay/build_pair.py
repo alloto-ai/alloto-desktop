@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
-"""Build the trusted two-version macOS ARM64 DMG pair for the overlay trial.
+"""Build the trusted two-version macOS DMG pair for the overlay trial.
 
 Both sides are snapshots of tracked commits that are ancestors of
 ``origin/main``. Version strings are injected only into the disposable snapshot
 copy, using the pair already recorded by the V matrix (old 0.1.0, new 0.1.1).
 The repository's existing guarded ``scripts/release/package-macos.sh`` is called
 read-only; the committed packaging scripts and matrix are not edited.
+
+The build is native to its host: ``arm64`` on apple-silicon runners and
+``x86_64`` on Intel runners. The runner name, the Mach-O slice name and the
+artifact suffix are normalized together (``arm64``/``aarch64`` and
+``x86_64``/``x64``); the packaged executable must contain exactly the one
+native slice, and the artifacts must carry that suffix.
 
 When both snapshots support the ordinary preference provider, pass
 ``--preferences-plan`` with the approved file/UI plan. The plan is copied into
@@ -63,6 +69,13 @@ CREATE_DMG_COMMIT = "28867ba3563ddef62f55dcf130677103b4296c42"
 SEMVER = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 CHUNK = 1024 * 1024
+# The build host's native architecture, the Mach-O slice name `lipo` prints,
+# and the artifact suffix cargo-packager writes. Only a single native slice is
+# accepted, so a runner cannot silently package a bundle for another machine.
+HOST_ARCHITECTURES = {
+    "arm64": {"macho": "arm64", "artifact": "aarch64"},
+    "x86_64": {"macho": "x86_64", "artifact": "x64"},
+}
 
 
 def fail(message: str) -> None:
@@ -90,12 +103,57 @@ def digest_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def hosted_architecture(machine: str | None = None) -> dict[str, str]:
+    """Normalize the runner, Mach-O, and artifact names for one native slice.
+
+    ``macos-15`` reports ``arm64`` and packages ``aarch64`` artifacts;
+    ``macos-15-intel`` reports ``x86_64`` and packages ``x64`` artifacts. Both
+    names are only aliases of one native slice, so a cross-built or universal
+    bundle is refused instead of being labelled with a different name.
+    """
+    raw = platform.machine() if machine is None else machine
+    normalized = raw.strip()
+    aliases = {"aarch64": "arm64", "AMD64": "x86_64", "amd64": "x86_64"}
+    normalized = aliases.get(normalized, normalized)
+    entry = HOST_ARCHITECTURES.get(normalized)
+    if entry is None:
+        fail(f"unsupported native macOS architecture {raw!r}; "
+             f"expected one of {sorted(HOST_ARCHITECTURES)}")
+    return {"native": normalized, "macho": entry["macho"],
+            "artifact": entry["artifact"]}
+
+
+def single_artifact(candidates: list[Path], label: str) -> Path:
+    files = [path for path in candidates if path.is_file() and not path.is_symlink()]
+    if len(files) != 1:
+        fail(f"expected exactly one {label}, found {len(files)}: "
+             f"{[path.name for path in files]}")
+    return files[0]
+
+
+def artifact_suffix(name: str, version: str, ending: str) -> str:
+    prefix = f"Alloto_{version}_"
+    if not name.startswith(prefix) or not name.endswith(ending):
+        fail(f"unexpected artifact name: {name!r}")
+    suffix = name[len(prefix):-len(ending)]
+    if suffix not in {entry["artifact"] for entry in HOST_ARCHITECTURES.values()}:
+        fail(f"unknown artifact architecture suffix in {name!r}")
+    return suffix
+
+
 def retain_updater_archive(out: Path, version: str, output: Path,
-                           executable_sha256: str) -> dict[str, object]:
+                           executable_sha256: str,
+                           artifact_arch: str | None = None) -> dict[str, object]:
     """Copy the new side's actual ``.app.tar.gz`` next to the manifest."""
-    archive = out / f"Alloto_{version}_aarch64.app.tar.gz"
-    if archive.is_symlink() or not archive.is_file():
-        fail(f"the new updater archive is missing or symlinked: {archive}")
+    archive = single_artifact(
+        list(out.glob(f"Alloto_{version}_*.app.tar.gz")),
+        f"new updater archive for {version} in {out}",
+    )
+    suffix = artifact_suffix(archive.name, version, ".app.tar.gz")
+    if artifact_arch is not None:
+        if suffix != artifact_arch:
+            fail(f"the new updater archive is {suffix!r}, expected {artifact_arch!r}: "
+                 f"{archive.name}")
     destination = output / archive.name
     if destination.exists() or destination.is_symlink():
         fail(f"the retained updater archive must be new: {destination}")
@@ -109,6 +167,7 @@ def retain_updater_archive(out: Path, version: str, output: Path,
         "archive_bytes": size,
         "archive_sha256": digest_file(destination),
         "archive_executable_sha256": executable_sha256,
+        "archive_arch": suffix,
     }
 
 
@@ -303,6 +362,7 @@ def build_env(work: Path, cargo_packager_bin: Path) -> dict[str, str]:
 
 def package_side(repo: Path, commit: str, commit_subject: str, version: str, side: str,
                  output: Path, work: Path, env: dict[str, str],
+                 architecture: dict[str, str],
                  retain_archive: bool = False) -> dict[str, object]:
     source = snapshot_source(repo, commit, work / f"{side}-src")
     injection = inject_version(source, version)
@@ -321,11 +381,18 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
     if len(attempts) != 1:
         fail(f"expected exactly one macOS packaging attempt for {side}, found {len(attempts)}")
     out = attempts[0] / "out"
-    dmg = out / f"Alloto_{version}_aarch64.dmg"
+    dmg = single_artifact(
+        list(out.glob(f"Alloto_{version}_*.dmg")),
+        f"{side} DMG for {version} in {out}",
+    )
+    suffix = artifact_suffix(dmg.name, version, ".dmg")
+    if suffix != architecture["artifact"]:
+        fail(f"{side} packaged a {suffix!r} DMG, expected {architecture['artifact']!r} "
+             f"for native {architecture['native']}: {dmg.name}")
     app = out / "Alloto.app"
     executable = app / "Contents" / "MacOS" / "alloto-desktop"
     info_plist = app / "Contents" / "Info.plist"
-    for path, label in ((dmg, "DMG"), (app, "app bundle"), (executable, "app executable"),
+    for path, label in ((app, "app bundle"), (executable, "app executable"),
                         (info_plist, "Info.plist")):
         if path.is_symlink() or not path.exists():
             fail(f"{label} missing or symlinked for {side}: {path}")
@@ -344,12 +411,15 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
     if identifier != "ai.alloto.desktop":
         fail(f"{side} unexpected CFBundleIdentifier: {identifier!r}")
 
-    destination = output / f"Alloto-{side}-{version}-{commit[:12]}-aarch64.dmg"
+    destination = output / (
+        f"Alloto-{side}-{version}-{commit[:12]}-{architecture['artifact']}.dmg"
+    )
     shutil.copyfile(dmg, destination)
     os.chmod(destination, 0o600)
     architectures = run(["xcrun", "lipo", "-archs", str(executable)], stdout=subprocess.PIPE).strip()
-    if architectures.split() != ["arm64"]:
-        fail(f"{side} executable is not native arm64 only: {architectures!r}")
+    if architectures.split() != [architecture["macho"]]:
+        fail(f"{side} executable is not native {architecture['macho']} only: "
+             f"{architectures!r}")
     minimum = info.get("LSMinimumSystemVersion")
     if minimum != "12.0":
         fail(f"{side} LSMinimumSystemVersion={minimum!r}, expected 12.0")
@@ -370,11 +440,17 @@ def package_side(repo: Path, commit: str, commit_subject: str, version: str, sid
         "app_bundle_version": bundle_version,
         "app_bundle_minimum_system_version": minimum,
         "app_executable_architectures": architectures,
+        "native_arch": architecture["native"],
+        "macho_arch": architecture["macho"],
+        "artifact_arch": architecture["artifact"],
         "packaged_attempt": str(attempts[0]),
         "packaging_log": str(log_path),
     }
     if retain_archive:
-        record.update(retain_updater_archive(out, version, output, executable_sha256))
+        record.update(retain_updater_archive(
+            out, version, output, executable_sha256,
+            artifact_arch=architecture["artifact"],
+        ))
     return record
 
 
@@ -469,11 +545,13 @@ def main() -> int:
     new_commit, new_subject = resolve_main_commit(REPO_ROOT, args.new_commit)
     if old_commit == new_commit:
         fail("the two commits must differ")
+    architecture = hosted_architecture()
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-    old = package_side(REPO_ROOT, old_commit, old_subject, args.old_version, "old", output, work, env)
+    old = package_side(REPO_ROOT, old_commit, old_subject, args.old_version, "old", output, work, env,
+                       architecture)
     new = package_side(REPO_ROOT, new_commit, new_subject, args.new_version, "new", output, work, env,
-                       retain_archive=args.retain_archive)
+                       architecture, retain_archive=args.retain_archive)
     if old["dmg_sha256"] == new["dmg_sha256"]:
         fail("old and new DMG digests are identical")
     if old["app_executable_sha256"] == new["app_executable_sha256"]:
@@ -491,10 +569,12 @@ def main() -> int:
         "build_pair_sha256": digest_file(Path(__file__).resolve()),
         "preferences": preferences_plan,
         "preferences_plan_sha256": preferences_plan_sha256,
+        "architecture": architecture,
         "host": {
             "os": f"{platform.system()} {platform.release()}",
             "macos": run(["sw_vers", "-productVersion"], stdout=subprocess.PIPE).strip(),
             "arch": platform.machine(),
+            "normalized_arch": architecture,
             "rustc": run(["rustc", "--version"], stdout=subprocess.PIPE).strip(),
             "cargo": run(["cargo", "--version"], stdout=subprocess.PIPE).strip(),
             "cargo_packager": f"cargo-packager {PACKAGER_VERSION}",

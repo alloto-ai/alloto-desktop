@@ -1,57 +1,45 @@
 # Pull-request and MergeSpan queue-candidate CI.
 #
-# Two statuses and the per-image matrix matter:
-#   * `ci`        is required by main's ruleset and by the MergeSpan queue. It is
-#                 a thin job that passes only when the real aggregate `ci-gate`
-#                 passed.
-#   * `ci-gate`   is the fail-closed aggregate that verifies every upstream job
-#                 ended as success (the README parity check may be an explicit
-#                 out-of-scope skip on a pull request, the UI harness always
-#                 runs) and that the five proven desktop images uploaded a
-#                 validated screenshot. The two trial images must pass the same
-#                 platform checks but their screenshot capture is temporarily
-#                 nonblocking.
-#   * `ui-harness` runs the headless GPUI suite from the out-of-workspace
-#                 `alloto-desktop-ui-harness` crate on a hosted macOS image, so
-#                 scroll, focus, layout, and honest-state regressions fail the
-#                 pull request.
-#   * `hosted-writes` runs the 25 ignored config-write cases on a disposable
-#                 GitHub-hosted `macos-15` runner (the Round 5 isolation
-#                 standard). It verifies GITHUB_ACTIONS=true and
-#                 RUNNER_ENVIRONMENT=github-hosted, redirects every synthetic
-#                 config/temp root below RUNNER_TEMP, hashes the original
-#                 runner home before and after, and accounts for all 25 cases
-#                 (20 execute, 3 file operations, 2 recovery record) in the job
-#                 summary. ci-gate requires it to succeed.
-#   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
-#                 real compiled `alloto-desktop --features test-endpoint` setup
-#                 CLI against the #74 loopback fixture on its own hosted macOS
-#                 15 ARM64 runner. It is not in `ci-gate.needs`, and
-#                 `hosted-writes` never depends on it. It reuses the A
-#                 original-home snapshot and post-hash definition, but prepares
-#                 its own canonical launch root and hashes its own runner.
+# Hosted macOS runners are the scarce resource (five at a time for the whole
+# organization), so they only run where a merge is decided:
+#
+#   * product code: Linux and three Windows jobs on the pull request; the same
+#     plus four macOS jobs on the queue candidate;
+#   * only scripts, packaging or other workflows (the exact list is in
+#     `changes`): Linux jobs only, on both;
+#   * scheduled and manual runs: always everything.
+#
+# Three statuses matter:
+#   * `ci-gate`   is the fail-closed aggregate. It works out from the event and
+#                 the resolved scope which jobs must have succeeded and which
+#                 must have been skipped, and fails on anything else. The five
+#                 images with a working desktop must also have uploaded a
+#                 validated screenshot.
+#   * `ci`        is required by main's ruleset on the pull request. It mirrors
+#                 `ci-gate`.
+#   * `ci-full`   is required by the MergeSpan queue (.github/mergespan.toml). It
+#                 mirrors `ci-gate` too, but only runs on a queue candidate. A
+#                 pull request never has a successful `ci-full`, so MergeSpan
+#                 cannot reuse a pull-request result that skipped macOS: it
+#                 always builds and verifies a candidate.
+#
+# Jobs:
 #   * The seven `screenshots-*` jobs call the reusable desktop-probe workflow
 #     once per exact hosted image. Each call runs the full platform gate on that
 #     image: fmt, clippy with -D warnings, nextest, the updater crate tests, the
 #     explicitly opted-in hosted-only native proxy/OS-trust harness, the
-#     embedded OS-minimum check of the actual executable, and (on five proven
-#     images) a real-window screenshot that the PNG validator accepts before it
-#     is uploaded.
-#
-# The temporary 5+2 split is deliberately narrow: only the screenshot capture,
-# its upload and its summary are nonblocking on macos-26-intel and
-# windows-11-arm. All seven images still require their compile/test/build
-# and actual-executable minimum checks. Re-enable both remaining screenshots in
-# a follow-up once the two trials are proven.
-#
-# The seven images and `hosted-writes` run on every pull request, including
-# docs-only pull requests, and on every queue-candidate push, scheduled run and
-# manual run. Only the README parity check stays path-scoped; an unknown or
-# failed scope resolution falls closed (it is treated as in scope, or fails the
-# aggregate), never open. `hosted-writes` is part of `ci-gate`, so the required
-# `ci` status covers it on pull requests, MergeSpan candidate pushes, schedule
-# and manual runs. `cli-setup-smoke` is manual-only, is not in `ci-gate.needs`,
-# and changes no required check or A inventory.
+#     embedded OS-minimum check of the actual executable, and (except on
+#     macos-26-intel and windows-11-arm) a real-window screenshot that the PNG
+#     validator accepts before it is uploaded.
+#   * `screenshots-macos-15` also runs the headless UI harness and the 25
+#     config-write cases (the Round 5 isolation standard). `ci-gate` requires
+#     both outcomes by name, so dropping them from the call fails the gate.
+#   * `cli-setup-smoke` is an optional, manual-only diagnostic job. It runs the
+#     real compiled `alloto-desktop --features test-endpoint` setup CLI against
+#     the #74 loopback fixture on its own hosted macOS 15 ARM64 runner. It is
+#     not in `ci-gate.needs`. It uses the same original-home snapshot and
+#     post-hash checks as the config-write cases, but prepares its own canonical
+#     launch root and hashes its own runner.
 #
 # The workflow uses pull_request (never pull_request_target), contents: read,
 # no secrets and hosted runners only. Fork pull requests are not filtered out
@@ -114,11 +102,11 @@ jobs:
       pull-requests: read
     outputs:
       readme: ${{ steps.scope.outputs.readme }}
+      product: ${{ steps.product.outputs.product }}
     steps:
-      # Changed paths are only used for pull requests, where the action reads
-      # the file list through the API and needs no checkout. Queue
-      # candidate pushes, schedule and manual runs are full and never consult a
-      # diff, so they do not run this step at all.
+      # The README scope is only used for pull requests, where the action reads
+      # the file list through the API and needs no checkout. Queue candidate
+      # pushes, schedule and manual runs always run the README check.
       - name: Detect changed paths
         id: filter
         if: github.event_name == 'pull_request'
@@ -135,11 +123,9 @@ jobs:
               - ".cargo/config"
               - ".github/workflows/ci.yml"
 
-      # Pull requests keep the changed-path scope for README parity only.
-      # Everything else is full: queue candidate pushes, schedule and
-      # workflow_dispatch never depend on a diff. `:-true` makes an empty or
-      # filtered-out value fall closed as in scope; ci-gate also refuses a
-      # skipped README job unless the scope was explicitly resolved to false.
+      # `:-true` makes an empty or filtered-out value fall closed as in scope;
+      # ci-gate also refuses a skipped README job unless the scope was explicitly
+      # resolved to false.
       - name: Resolve README check scope
         id: scope
         shell: bash
@@ -157,6 +143,64 @@ jobs:
             echo "readme=$readme"
           } >> "$GITHUB_OUTPUT"
           echo "scope: event=$EVENT_NAME ref=$REF readme=$readme"
+
+      # A pull request and a queue candidate both check out as a merge commit
+      # whose first parent is main, so the first-parent diff is exactly what the
+      # pull request changes.
+      - name: Check out the merge commit
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # `product=false` skips every desktop image, on the queue candidate too. It
+      # needs proof: every changed path must be on the exempt list below. A new
+      # path, an unexpected commit shape, an empty diff or a failed command all
+      # resolve to true.
+      - name: Resolve desktop check scope
+        id: product
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+
+          # True only for files that no desktop job builds, runs or reads.
+          exempt() {
+            case "$1" in
+              # Run by desktop-probe.yml.
+              scripts/check-macos-minimum.sh | \
+                scripts/check-windows-manifest.ps1 | \
+                scripts/windows-manifest-lib.ps1) return 1 ;;
+              # Read by crates/alloto-core/tests/setup_adapter_fixtures.rs.
+              scripts/client-verification/fixtures/*) return 1 ;;
+              .github/workflows/ci.yml | .github/workflows/desktop-probe.yml) return 1 ;;
+              scripts/* | packaging/* | .github/workflows/*) return 0 ;;
+              *) return 1 ;;
+            esac
+          }
+
+          product=true
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "push" ]; then
+            changed="$RUNNER_TEMP/changed-paths"
+            if git rev-parse --verify --quiet 'HEAD^2' >/dev/null &&
+              git diff --name-only --no-renames -z 'HEAD^1' HEAD >"$changed" &&
+              [ -s "$changed" ]; then
+              product=false
+              while IFS= read -r -d '' path; do
+                if ! exempt "$path"; then
+                  printf 'in scope: %q\n' "$path"
+                  product=true
+                  break
+                fi
+              done <"$changed"
+            else
+              echo "::warning::changed paths are unknown; running the full desktop matrix"
+            fi
+          fi
+          echo "product=$product" >>"$GITHUB_OUTPUT"
+          echo "scope: event=$EVENT_NAME product=$product"
 
   actionlint:
     name: actionlint
@@ -180,60 +224,11 @@ jobs:
           rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
           -color
 
-  # The headless GPUI harness lives outside the main workspace because it needs
-  # GPUI's `test-support` feature. Run it on the same proven macOS image as the
-  # strict probe so a layout/focus regression fails this pull request before
-  # merge. Hosted runners only; no screenshot capture and no secrets.
-  ui-harness:
-    name: UI harness
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: |
-            . -> target
-            crates/alloto-desktop-ui-harness -> target
-          shared-key: alloto-desktop-ui-harness
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run the headless UI harness
-        run: cargo test --manifest-path crates/alloto-desktop-ui-harness/Cargo.toml
-
   readme-parity:
     name: README parity
     needs: changes
-    # The only path-scoped check. An explicit pull-request scope of false skips
-    # this job and ci-gate accepts exactly that skip; any other skip or failure
-    # fails the aggregate.
+    # An explicit pull-request scope of false skips this job and ci-gate accepts
+    # exactly that skip; any other skip or failure fails the aggregate.
     if: >-
       needs.changes.result == 'success' &&
       needs.changes.outputs.readme == 'true'
@@ -264,57 +259,43 @@ jobs:
   # Exactly one reusable call per required hosted image. Keeping them as seven
   # explicitly named jobs (instead of one matrix) lets ci-gate require each job
   # result and each non-empty artifact URL independently. Each call performs the
-  # full platform gate and uploads a validated screenshot, so the Rust checks
-  # and the capture never build twice in two separate jobs.
+  # full platform gate and the capture, so nothing builds twice in two separate
+  # jobs.
+  #
+  # The macOS images skip pull requests: a queue candidate always runs them
+  # before the merge.
   screenshots-macos-15:
     name: screenshots (macos-15)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15
-      screenshot_required: true
       native_platform_tests: true
+      macos_suites: true
 
   screenshots-macos-15-intel:
     name: screenshots (macos-15-intel)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-15-intel
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-windows-2022:
     name: screenshots (windows-2022)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-2022
-      screenshot_required: true
       native_platform_tests: true
 
   # Newest Apple-chip image. GitHub exposes macOS 27 through the exact hosted
@@ -324,97 +305,61 @@ jobs:
   # same `xcode-27` label and is dependency-gated, so it is not created here.
   screenshots-xcode-27:
     name: screenshots (xcode-27)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: xcode-27
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-macos-26-intel:
     name: screenshots (macos-26-intel)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true' && github.event_name != 'pull_request'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: macos-26-intel
-      screenshot_required: false
+      screenshot: false
       native_platform_tests: true
 
   screenshots-windows-2025:
     name: screenshots (windows-2025)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-2025
-      screenshot_required: true
       native_platform_tests: true
 
   screenshots-windows-11-arm:
     name: screenshots (windows-11-arm)
-    if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+    needs: changes
+    if: needs.changes.outputs.product == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/desktop-probe.yml
     with:
       os: windows-11-arm
-      screenshot_required: false
+      screenshot: false
       native_platform_tests: true
 
-  # The 25 config-write cases are ignored everywhere except this dedicated
-  # GitHub-hosted macOS job. A hosted runner is a disposable virtual machine
-  # with no user configuration, so it is the isolation boundary. The helper
-  # `isolated_mutation_test_tempdir` refuses to run unless GITHUB_ACTIONS=true
-  # and RUNNER_ENVIRONMENT=github-hosted, and this job's preflight repeats the
-  # same checks before any test can run.
-  #
-  # Every requested synthetic root is redirected below RUNNER_TEMP. The real
-  # runner home is hashed before and after (even when the suite fails or the
-  # build breaks) and only the SHA-256 digest is printed. No configuration
-  # contents are printed. Cargo stays online with its ordinary cache and
-  # `--locked`; there is no offline/pinned/archive/temp-account requirement.
-  #
-  # Windows is intentionally not added yet: seven of the 25 cases are
-  # `#[cfg(unix)]`, so a Windows job would only compile and run 18. macOS 15 is
-  # the complete suite and the required run for this standard.
-  hosted-writes:
-    name: hosted-writes
+  # Optional manual-only CLI diagnostic. It is not part of `ci-gate` and has no
+  # downstream dependency. It runs only when a maintainer dispatches this
+  # workflow with the exact default-false boolean `cli_setup_smoke`. It uses the
+  # same original-home snapshot and post hash as the config-write cases in
+  # desktop-probe.yml, but prepares its own canonical synthetic launch root, so
+  # no runtime environment is shared between the jobs.
+  cli-setup-smoke:
+    name: cli-setup-smoke
     if: >-
-      (github.event_name == 'push' &&
-       github.event.created == false &&
-       startsWith(github.ref, 'refs/heads/mergespan/queue/')) ||
-      github.event_name == 'pull_request' ||
-      github.event_name == 'schedule' ||
-      github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke &&
+      github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 45
     permissions:
@@ -443,14 +388,11 @@ jobs:
         with:
           workspaces: . -> target
           shared-key: alloto-desktop-hosted-writes
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: false
 
-      - name: Verify the hosted runner and isolate every synthetic root
+      - name: Prepare the canonical synthetic launch root and hash the original HOME
         shell: bash
         env:
-          # Reuse the same read-only snapshot before and after without loading
-          # code from the test workspace. Open each directory without following
-          # links, and treat only ENOENT as absence for optional paths.
           HOSTED_WRITE_SNAPSHOT: &hosted_write_snapshot |
             import os
             import stat
@@ -529,371 +471,6 @@ jobs:
                     print(digest.hexdigest())
             except OSError as exc:
                 sys.exit(f"::error::protected path snapshot failed: {exc.strerror or exc}")
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          if [ "${GITHUB_ACTIONS:-}" != "true" ]; then
-            echo "::error::config-write tests require GITHUB_ACTIONS=true"
-            exit 1
-          fi
-          if [ "${RUNNER_ENVIRONMENT:-}" != "github-hosted" ]; then
-            echo "::error::config-write tests require RUNNER_ENVIRONMENT=github-hosted"
-            exit 1
-          fi
-          if [ "$(uname -s)" != "Darwin" ]; then
-            echo "::error::this job is the macOS hosted-write job"
-            exit 1
-          fi
-
-          original_home="$HOME"
-          test -n "$original_home"
-          test -n "$RUNNER_TEMP"
-          work="$RUNNER_TEMP/alloto-hosted-writes"
-          rm -rf "$work"
-          mkdir -p "$work"
-
-          if ! pre_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
-            echo "::error::cannot snapshot the original hosted runner home" >&2
-            exit 1
-          fi
-          test -n "$pre_hash"
-
-          root="$work/roots"
-          mkdir -p \
-            "$root/home" \
-            "$root/appdata" \
-            "$root/localappdata" \
-            "$root/xdg-config" \
-            "$root/xdg-data" \
-            "$root/xdg-state" \
-            "$root/xdg-cache" \
-            "$root/codex" \
-            "$root/claude" \
-            "$root/hermes" \
-            "$root/claude-desktop" \
-            "$root/tmp"
-          chmod -R 700 "$root"
-
-          {
-            printf 'HOSTED_WRITE_ORIGINAL_HOME=%s\n' "$original_home"
-            printf 'HOSTED_WRITE_PRE_HASH=%s\n' "$pre_hash"
-            # Keep Cargo's own online cache and toolchain where Setup Rust put
-            # them even though the test home is synthetic.
-            printf 'RUSTUP_HOME=%s\n' "${RUSTUP_HOME:-$original_home/.rustup}"
-            printf 'CARGO_HOME=%s\n' "${CARGO_HOME:-$original_home/.cargo}"
-            printf 'HOME=%s\n' "$root/home"
-            printf 'USERPROFILE=%s\n' "$root/home"
-            printf 'APPDATA=%s\n' "$root/appdata"
-            printf 'LOCALAPPDATA=%s\n' "$root/localappdata"
-            printf 'XDG_CONFIG_HOME=%s\n' "$root/xdg-config"
-            printf 'XDG_DATA_HOME=%s\n' "$root/xdg-data"
-            printf 'XDG_STATE_HOME=%s\n' "$root/xdg-state"
-            printf 'XDG_CACHE_HOME=%s\n' "$root/xdg-cache"
-            printf 'CODEX_HOME=%s\n' "$root/codex"
-            printf 'CLAUDE_CONFIG_DIR=%s\n' "$root/claude"
-            printf 'HERMES_HOME=%s\n' "$root/hermes"
-            printf 'CLAUDE_DESKTOP_CONFIG_DIR=%s\n' "$root/claude-desktop"
-            printf 'TMPDIR=%s\n' "$root/tmp"
-            printf 'TEMP=%s\n' "$root/tmp"
-            printf 'TMP=%s\n' "$root/tmp"
-          } >> "$GITHUB_ENV"
-
-          echo "hosted runner verified; synthetic roots under RUNNER_TEMP"
-          echo "original home pre-hash: $pre_hash"
-
-      - name: Run the 25 config-write cases
-        shell: bash
-        run: |
-          set +e
-          cargo test --locked -p alloto-core --lib -- --ignored --format pretty --color never 2>&1 \
-            | tee "$RUNNER_TEMP/alloto-hosted-writes/test.log"
-          status=${PIPESTATUS[0]}
-          set -e
-          printf '%s\n' "$status" > "$RUNNER_TEMP/alloto-hosted-writes/test.status"
-          exit "$status"
-
-      - name: Summarize every case and reject any gap
-        if: always()
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          if [[ ${RUNNER_TEMP:-} != /* || ! -d $RUNNER_TEMP ]] ||
-            ! work=$(mktemp -d "$RUNNER_TEMP/alloto-hosted-writes-summary.XXXXXX"); then
-            echo "::error::a writable absolute RUNNER_TEMP is required"
-            exit 1
-          fi
-          trap 'rm -rf -- "$work"' EXIT
-          log="$RUNNER_TEMP/alloto-hosted-writes/test.log"
-          status_file="$RUNNER_TEMP/alloto-hosted-writes/test.status"
-          results="$work/results.tsv"
-          expected="$work/expected.txt"
-          problems=0
-          malformed_count=0
-          extra_count=0
-
-          : > "$results"
-          result_pattern='^test ([^|]+) \.\.\. (ok|FAILED|ignored)(, (.*))?$'
-          if [ -f "$log" ] &&
-            LC_ALL=C sed -nE "s/$result_pattern/\1|\2|\4/p" "$log" > "$results" &&
-            malformed=$(LC_ALL=C sed -nE "/$result_pattern/d; /^test .+ \.\.\. /p" "$log"); then
-            if [ -n "$malformed" ]; then
-              malformed_count=$(printf '%s\n' "$malformed" | wc -l | tr -d ' ')
-              echo "::error::unrecognized libtest result rows:"
-              printf '%s\n' "$malformed"
-              problems=1
-            fi
-          else
-            : > "$results"
-            echo "::error::config-write test log is unavailable"
-            problems=1
-          fi
-
-          cat > "$expected" <<'EXPECTED'
-          setup::execute::tests::configure_and_undo_claude_code_preserves_other_keys
-          setup::execute::tests::undo_preserves_later_user_edits_and_only_reverts_managed_settings
-          setup::execute::tests::undo_stops_without_writing_when_a_managed_setting_changed
-          setup::execute::tests::codex_moves_auth_without_reading_it
-          setup::execute::tests::reconfiguring_codex_keeps_the_original_official_auth
-          setup::execute::tests::reconfiguring_without_official_auth_does_not_invent_one
-          setup::execute::tests::new_auth_file_is_owner_private
-          setup::execute::tests::recovery_finalizes_only_the_fully_written_state
-          setup::execute::tests::recovery_aborts_when_nothing_was_written
-          setup::execute::tests::recovery_refuses_an_unknown_partial_state
-          setup::execute::tests::recovery_finalizes_a_merged_undo_with_its_actual_hash
-          setup::execute::tests::recovery_rolls_back_an_undo_that_did_not_write_its_files
-          setup::execute::tests::recovery_restores_bytes_displaced_before_a_crash
-          setup::execute::tests::recovery_drops_only_an_incomplete_trailing_append
-          setup::execute::tests::a_symlinked_config_file_is_rejected_without_touching_outside_bytes
-          setup::execute::tests::a_wsl_target_is_a_structured_error_without_native_fallback
-          setup::execute::tests::claude_code_existing_0644_config_in_0755_directory_round_trips
-          setup::execute::tests::claude_code_existing_0600_config_in_0755_directory_round_trips
-          setup::execute::tests::codex_existing_0644_config_in_0755_directory_round_trips
-          setup::execute::tests::codex_existing_0600_config_in_0755_directory_round_trips
-          setup::fsops::tests::displacement_preserves_and_verifies_bytes_without_overwrite
-          setup::fsops::tests::a_changed_file_is_never_overwritten_by_a_stale_expected_hash
-          setup::fsops::tests::a_completed_replacement_keeps_saves_made_through_an_open_handle
-          setup::store::tests::undo_recovers_on_both_sides_of_archiving_the_active_record
-          setup::store::validation_tests::rollback_recreates_a_missing_target_only_from_its_verified_backup
-          EXPECTED
-
-          if [ ! -f "$status_file" ] || ! status=$(cat "$status_file") || [[ ! $status =~ ^[0-9]+$ ]]; then
-            echo "::error::cargo test exit status is unavailable"
-            problems=1
-          elif [ "$status" != 0 ]; then
-            echo "::error::cargo test exited $status (build failure or a failed case)"
-            problems=1
-          fi
-
-          duplicates=$(cut -d'|' -f1 "$results" | LC_ALL=C sort | uniq -d)
-          if [ -n "$duplicates" ]; then
-            echo "::error::duplicate test result rows: $duplicates"
-            problems=1
-          fi
-
-          seen="$work/seen.txt"
-          cut -d'|' -f1 "$results" | LC_ALL=C sort -u > "$seen"
-          extra=$(LC_ALL=C grep -vxF -f "$expected" "$seen" || [ "$?" -eq 1 ])
-          if [ -n "$extra" ]; then
-            extra_count=$(printf '%s\n' "$extra" | wc -l | tr -d ' ')
-            echo "::error::unexpected test result rows: $extra"
-            problems=1
-          fi
-
-          summary="$work/summary.md"
-          {
-            echo "### Hosted config-write suite (macos-15)"
-            echo ""
-            echo "Runner markers required: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`."
-            echo ""
-            echo "Unexpected result rows: $extra_count. Malformed result rows: $malformed_count."
-            echo ""
-          } > "$summary"
-
-          expected_total=0
-          executed_total=0
-          passed_total=0
-          failed_total=0
-          not_run_total=0
-          ignored_total=0
-
-          for spec in "execute|Execute|20" "fsops|File operations|3" "store|Recovery record|2"; do
-            prefix=${spec%%|*}
-            rest=${spec#*|}
-            label=${rest%%|*}
-            want=${rest##*|}
-            e=0
-            x=0
-            p=0
-            f=0
-            n=0
-            rows="$work/rows-$prefix.md"
-            {
-              echo "#### $label (expected $want)"
-              echo ""
-              echo "| Case | Executed | Passed | Failed | Not run | Detail |"
-              echo "| --- | --- | --- | --- | --- | --- |"
-            } > "$rows"
-
-            while IFS= read -r name; do
-              case "$name" in
-                "setup::$prefix::"*) ;;
-                *) continue ;;
-              esac
-              e=$((e + 1))
-              row_line=$(LC_ALL=C awk -F '|' -v name="$name" '$1 == name { print; exit }' "$results")
-              IFS='|' read -r _ row_status row_reason <<< "$row_line"
-              if grep -qxF "$name" <<< "$duplicates"; then
-                row_status=duplicate
-                row_reason=""
-              fi
-              if [ -z "$row_status" ]; then
-                printf '| %s | no | no | no | yes | not run |\n' "$name" >> "$rows"
-                n=$((n + 1))
-                echo "::error::case did not run: $name"
-                problems=1
-              else
-                detail="$row_status"
-                if [ -n "$row_reason" ]; then
-                  detail="$row_status: $row_reason"
-                fi
-                detail=$(printf '%s' "$detail" | tr '|' '/')
-                case "$row_status" in
-                  ok)
-                    x=$((x + 1))
-                    p=$((p + 1))
-                    printf '| %s | yes | yes | no | no | %s |\n' "$name" "$detail" >> "$rows"
-                    ;;
-                  ignored)
-                    n=$((n + 1))
-                    ignored_total=$((ignored_total + 1))
-                    printf '| %s | no | no | no | yes | %s |\n' "$name" "$detail" >> "$rows"
-                    echo "::error::case was ignored: $name${row_reason:+ ($row_reason)}"
-                    problems=1
-                    ;;
-                  *)
-                    x=$((x + 1))
-                    f=$((f + 1))
-                    printf '| %s | yes | no | yes | no | %s |\n' "$name" "$detail" >> "$rows"
-                    echo "::error::case did not pass ($row_status): $name"
-                    problems=1
-                    ;;
-                esac
-              fi
-            done < "$expected"
-
-            if [ "$e" -ne "$want" ]; then
-              echo "::error::group $prefix lists $e cases; the standard requires $want"
-              problems=1
-            fi
-
-            expected_total=$((expected_total + e))
-            executed_total=$((executed_total + x))
-            passed_total=$((passed_total + p))
-            failed_total=$((failed_total + f))
-            not_run_total=$((not_run_total + n))
-
-            {
-              cat "$rows"
-              echo ""
-              echo "Totals: expected $e, executed $x, passed $p, failed $f, not run $n."
-              echo ""
-            } >> "$summary"
-          done
-
-          if [ "$expected_total" -ne 25 ]; then
-            echo "::error::expected 25 cases, found $expected_total"
-            problems=1
-          fi
-
-          {
-            echo "Overall: $passed_total/25 passed, $executed_total/25 executed, $failed_total failed, $not_run_total not run, $ignored_total ignored."
-          } >> "$summary"
-          cat "$summary" >> "$GITHUB_STEP_SUMMARY"
-
-          if [ "$problems" -ne 0 ]; then
-            exit 1
-          fi
-
-
-      - &hosted_post
-        name: Verify the original hosted runner home is unchanged
-        if: always()
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        env:
-          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
-        run: |
-          # shellcheck disable=SC2016
-          set -euo pipefail
-          test -n "$RUNNER_TEMP"
-          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
-          pre_hash="${HOSTED_WRITE_PRE_HASH:-}"
-          if [ -z "$original_home" ] || [ -z "$pre_hash" ]; then
-            echo "::error::original-home precheck did not complete; cannot verify isolation"
-            exit 1
-          fi
-          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
-            echo "::error::cannot snapshot the original hosted runner home after the job" >&2
-            exit 1
-          fi
-          if [ "$post_hash" != "$pre_hash" ]; then
-            echo "::error::the original hosted runner home changed during the hosted job"
-            echo "pre-hash:  $pre_hash"
-            echo "post-hash: $post_hash"
-            echo "Original hosted runner home: CHANGED ($post_hash)" >> "$GITHUB_STEP_SUMMARY"
-            exit 1
-          fi
-          echo "original hosted runner home unchanged (sha256 $post_hash)"
-          echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
-
-
-  # Optional manual-only CLI diagnostic. It is not part of `ci-gate` and has no
-  # downstream dependency: `hosted-writes` never waits for it. It runs only
-  # when a maintainer dispatches this workflow with the exact default-false
-  # boolean `cli_setup_smoke`. It reuses the A original-home snapshot and post
-  # hash but prepares its own canonical synthetic launch root, so no runtime
-  # environment is shared between the jobs.
-  cli-setup-smoke:
-    name: cli-setup-smoke
-    if: >-
-      github.event_name == 'workflow_dispatch' && inputs.cli_setup_smoke &&
-      github.ref == 'refs/heads/main'
-    runs-on: macos-15
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Read pinned Rust toolchain
-        id: rust-toolchain
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          workspaces: . -> target
-          shared-key: alloto-desktop-hosted-writes
-          save-if: false
-
-      - name: Prepare the canonical synthetic launch root and hash the original HOME
-        shell: bash
-        env:
-          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
         run: |
           set -euo pipefail
           umask 077
@@ -1524,19 +1101,45 @@ jobs:
             echo "restored byte for byte."
           } >>"$GITHUB_STEP_SUMMARY"
 
-      - *hosted_post
+      - name: Verify the original hosted runner home is unchanged
+        if: always()
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        env:
+          HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
+        run: |
+          # shellcheck disable=SC2016
+          set -euo pipefail
+          test -n "$RUNNER_TEMP"
+          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
+          pre_hash="${HOSTED_WRITE_PRE_HASH:-}"
+          if [ -z "$original_home" ] || [ -z "$pre_hash" ]; then
+            echo "::error::original-home precheck did not complete; cannot verify isolation"
+            exit 1
+          fi
+          if ! post_hash=$(/usr/bin/python3 -I -B -S - "$original_home" <<< "$HOSTED_WRITE_SNAPSHOT"); then
+            echo "::error::cannot snapshot the original hosted runner home after the job" >&2
+            exit 1
+          fi
+          if [ "$post_hash" != "$pre_hash" ]; then
+            echo "::error::the original hosted runner home changed during the hosted job"
+            echo "pre-hash:  $pre_hash"
+            echo "post-hash: $post_hash"
+            echo "Original hosted runner home: CHANGED ($post_hash)" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "original hosted runner home unchanged (sha256 $post_hash)"
+          echo "Original hosted runner home (\`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`): unchanged (sha256 \`$post_hash\`)." >> "$GITHUB_STEP_SUMMARY"
 
-  # The real fail-closed aggregate. It is not path-scoped itself: it always
-  # inspects every upstream result. `always()` is essential; without it an
-  # upstream failure would skip this job, and GitHub treats a skipped required
-  # check as passing.
+  # The real fail-closed aggregate. It always inspects every upstream result and
+  # compares it with what this event and scope must have produced. `always()` is
+  # essential; without it an upstream failure would skip this job, and GitHub
+  # treats a skipped required check as passing.
   ci-gate:
     name: ci-gate
     needs:
       - changes
       - actionlint
-      - ui-harness
-      - hosted-writes
       - readme-parity
       - screenshots-macos-15
       - screenshots-macos-15-intel
@@ -1564,13 +1167,14 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES_RESULT: ${{ needs.changes.result }}
           README_SCOPE: ${{ needs.changes.outputs.readme }}
+          PRODUCT_SCOPE: ${{ needs.changes.outputs.product }}
+          UI_HARNESS: ${{ needs.screenshots-macos-15.outputs.ui-harness }}
+          HOSTED_WRITES: ${{ needs.screenshots-macos-15.outputs.hosted-writes }}
           MACOS_15_URL: ${{ needs.screenshots-macos-15.outputs.artifact-url }}
           MACOS_15_INTEL_URL: ${{ needs.screenshots-macos-15-intel.outputs.artifact-url }}
           WINDOWS_2022_URL: ${{ needs.screenshots-windows-2022.outputs.artifact-url }}
           XCODE_27_URL: ${{ needs.screenshots-xcode-27.outputs.artifact-url }}
-          MACOS_26_INTEL_URL: ${{ needs.screenshots-macos-26-intel.outputs.artifact-url }}
           WINDOWS_2025_URL: ${{ needs.screenshots-windows-2025.outputs.artifact-url }}
-          WINDOWS_11_ARM_URL: ${{ needs.screenshots-windows-11-arm.outputs.artifact-url }}
         run: |
           set -euo pipefail
           echo "$NEEDS" | jq -S .
@@ -1578,8 +1182,6 @@ jobs:
           expected=(
             changes
             actionlint
-            ui-harness
-            hosted-writes
             readme-parity
             screenshots-macos-15
             screenshots-macos-15-intel
@@ -1607,7 +1209,7 @@ jobs:
               'if has($job) then .[$job].result else "missing" end' <<< "$NEEDS"
           }
 
-          for job in changes actionlint ui-harness hosted-writes; do
+          for job in changes actionlint; do
             result=$(result_of "$job")
             echo "$job=$result"
             if [ "$result" != "success" ]; then
@@ -1630,101 +1232,90 @@ jobs:
             exit 1
           fi
 
-          # Every desktop job must pass its strict platform checks. A trial
-          # image may swallow only its screenshot capture/upload failure, so a
-          # fmt, clippy, nextest, build, or executable-minimum failure still
-          # arrives here as a failed job result.
-          check_desktop_result() {
-            local job="$1"
-            local result
-            result=$(result_of "$job")
-            echo "$job=$result"
-            if [ "$result" != "success" ]; then
-              echo "::error::desktop job '$job' ended as '$result'; compile, test, build and executable-minimum checks are required on every image"
+          # What this event and scope must have produced. Only an explicit "true"
+          # or "false" is accepted; an unresolved scope fails here.
+          case "$PRODUCT_SCOPE" in
+            true)
+              windows_expected=success
+              if [ "$EVENT_NAME" = "pull_request" ]; then
+                macos_expected=skipped
+              else
+                macos_expected=success
+              fi
+              ;;
+            false)
+              windows_expected=skipped
+              macos_expected=skipped
+              ;;
+            *)
+              echo "::error::desktop check scope is '${PRODUCT_SCOPE:-<empty>}'"
               exit 1
-            fi
-          }
+              ;;
+          esac
+          echo "product-scope=$PRODUCT_SCOPE macos-expected=$macos_expected windows-expected=$windows_expected"
 
-          desktop_jobs=(
-            screenshots-macos-15
-            screenshots-macos-15-intel
-            screenshots-windows-2022
-            screenshots-xcode-27
-            screenshots-macos-26-intel
-            screenshots-windows-2025
-            screenshots-windows-11-arm
-          )
-          for job in "${desktop_jobs[@]}"; do
-            check_desktop_result "$job"
-          done
-
-          is_https_url() {
-            case "$1" in
-              https://*) return 0 ;;
-              *) return 1 ;;
-            esac
-          }
-
-          # Only the five proven images are required to publish a validated
-          # screenshot. The other two are explicit trials: a missing capture
-          # is reported but does not fail the gate.
-          require_screenshot() {
-            local job="$1"
-            local image="$2"
-            local url="$3"
-            echo "$job=$image required-screenshot artifact-url=${url:-<empty>}"
-            if ! is_https_url "$url"; then
-              echo "::error::required desktop job '$job' succeeded without a nonempty validated artifact URL"
-              exit 1
-            fi
-          }
-
-          require_screenshot screenshots-macos-15 macos-15 "$MACOS_15_URL"
-          require_screenshot screenshots-macos-15-intel macos-15-intel "$MACOS_15_INTEL_URL"
-          require_screenshot screenshots-windows-2022 windows-2022 "$WINDOWS_2022_URL"
-          require_screenshot screenshots-xcode-27 xcode-27 "$XCODE_27_URL"
-          require_screenshot screenshots-windows-2025 windows-2025 "$WINDOWS_2025_URL"
-
-          trial_cell() {
-            local url="$1"
-            if is_https_url "$url"; then
-              printf 'trial captured: [download](%s)' "$url"
-            elif [ -z "$url" ]; then
-              printf 'trial: not captured (nonblocking)'
-            else
-              printf 'trial: unusable URL (nonblocking)'
-            fi
-          }
-
-          trial_macos_26_intel_cell=$(trial_cell "$MACOS_26_INTEL_URL")
-          trial_windows_11_arm_cell=$(trial_cell "$WINDOWS_11_ARM_URL")
-          echo "screenshots-macos-26-intel trial-screenshot=$trial_macos_26_intel_cell"
-          echo "screenshots-windows-11-arm trial-screenshot=$trial_windows_11_arm_cell"
-
+          summary=$(mktemp)
           {
-            echo "### D0 desktop matrix (temporary 5 required + 2 screenshot trials)"
+            echo "### Desktop matrix"
             echo ""
-            echo "All seven hosted images ran fmt, clippy, nextest, the actual build, and the embedded executable minimum. The gate requires all seven jobs to succeed."
-            echo ""
-            echo "The out-of-workspace headless UI harness also passed in its own hosted macOS job."
-            echo ""
-            echo "Screenshot capture is required on macos-15, macos-15-intel, xcode-27, windows-2022, and windows-2025. On macos-26-intel and windows-11-arm the screenshot is an explicit nonblocking trial until proven; those jobs still require every platform check above. Re-enable both remaining captures in a follow-up."
+            echo "Event \`$EVENT_NAME\`, product change: $PRODUCT_SCOPE. macOS images run on queue candidates, scheduled and manual runs."
             echo ""
             echo "| Hosted image | Platform checks | Screenshot |"
             echo "| --- | --- | --- |"
-            echo "| macos-15 | success | [validated artifact]($MACOS_15_URL) |"
-            echo "| macos-15-intel | success | [validated artifact]($MACOS_15_INTEL_URL) |"
-            echo "| xcode-27 | success | [validated artifact]($XCODE_27_URL) |"
-            echo "| windows-2022 | success | [validated artifact]($WINDOWS_2022_URL) |"
-            echo "| windows-2025 | success | [validated artifact]($WINDOWS_2025_URL) |"
-            echo "| macos-26-intel | success | $trial_macos_26_intel_cell |"
-            echo "| windows-11-arm | success | $trial_windows_11_arm_cell |"
-          } >> "$GITHUB_STEP_SUMMARY"
+          } >"$summary"
 
-  # Required by main's ruleset and the MergeSpan queue. It exists only to
-  # mirror ci-gate: success here means ci-gate succeeded, and every other
-  # ci-gate result (failure, cancellation, missing) fails this check. This is
-  # the single required compatibility status; no matrix job is required
+          # check_desktop IMAGE WANT [URL]: the job must have ended exactly as
+          # wanted, and an image that captures a screenshot must also have
+          # uploaded a validated one.
+          check_desktop() {
+            local image="$1" want="$2" result cell="not captured on this image"
+            result=$(result_of "screenshots-$image")
+            echo "screenshots-$image=$result expected=$want artifact-url=${3-<none>}"
+            if [ "$result" != "$want" ]; then
+              echo "::error::desktop job 'screenshots-$image' ended as '$result', expected '$want'"
+              exit 1
+            fi
+            if [ "$want" = "skipped" ]; then
+              cell="-"
+            elif [ "$#" -eq 3 ]; then
+              case "$3" in
+                https://*) cell="[validated artifact]($3)" ;;
+                *)
+                  echo "::error::desktop job 'screenshots-$image' succeeded without a validated artifact URL"
+                  exit 1
+                  ;;
+              esac
+            fi
+            echo "| $image | $result | $cell |" >>"$summary"
+          }
+
+          check_desktop macos-15 "$macos_expected" "$MACOS_15_URL"
+          check_desktop macos-15-intel "$macos_expected" "$MACOS_15_INTEL_URL"
+          check_desktop xcode-27 "$macos_expected" "$XCODE_27_URL"
+          check_desktop macos-26-intel "$macos_expected"
+          check_desktop windows-2022 "$windows_expected" "$WINDOWS_2022_URL"
+          check_desktop windows-2025 "$windows_expected" "$WINDOWS_2025_URL"
+          check_desktop windows-11-arm "$windows_expected"
+
+          # Both suites run inside the macos-15 job. Require them by name, so the
+          # job cannot pass without them.
+          echo "ui-harness=${UI_HARNESS:-<empty>} hosted-writes=${HOSTED_WRITES:-<empty>}"
+          if [ "$macos_expected" = "success" ]; then
+            if [ "$UI_HARNESS" != "success" ] || [ "$HOSTED_WRITES" != "success" ]; then
+              echo "::error::macos-15 did not pass both the UI harness ('$UI_HARNESS') and the config-write cases ('$HOSTED_WRITES')"
+              exit 1
+            fi
+            {
+              echo ""
+              echo "The headless UI harness and the 25 config-write cases passed on macos-15."
+            } >>"$summary"
+          fi
+
+          cat "$summary" >>"$GITHUB_STEP_SUMMARY"
+
+  # Required by main's ruleset. It exists only to mirror ci-gate: success here
+  # means ci-gate succeeded, and every other ci-gate result (failure,
+  # cancellation, missing) fails this check. No matrix job is required
   # separately.
   ci:
     name: ci
@@ -1749,5 +1340,32 @@ jobs:
           echo "ci-gate result: $CI_GATE_RESULT"
           if [ "$CI_GATE_RESULT" != "success" ]; then
             echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci context"
+            exit 1
+          fi
+
+  # Required by the MergeSpan queue instead of `ci`, and only produced on a queue
+  # candidate. On a pull request it is skipped, which MergeSpan does not accept
+  # as passed, so a pull request that never ran macOS cannot be merged on its own
+  # result.
+  ci-full:
+    name: ci-full
+    needs: [ci-gate]
+    if: >-
+      always() &&
+      github.event_name == 'push' &&
+      github.event.created == false &&
+      startsWith(github.ref, 'refs/heads/mergespan/queue/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require ci-gate to have passed
+        shell: bash
+        env:
+          CI_GATE_RESULT: ${{ needs.ci-gate.result }}
+        run: |
+          echo "ci-gate result: $CI_GATE_RESULT"
+          if [ "$CI_GATE_RESULT" != "success" ]; then
+            echo "::error::ci-gate ended as '$CI_GATE_RESULT'; failing required ci-full context"
             exit 1
           fi
