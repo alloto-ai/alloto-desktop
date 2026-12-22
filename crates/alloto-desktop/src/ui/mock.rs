@@ -343,6 +343,7 @@ impl CoreApi for FakeCore {
                     }
                     ConfigureMethod::Confirm => (OutcomeStatus::AwaitingConfirmation, None),
                     ConfigureMethod::Steps => (OutcomeStatus::ManualSteps, None),
+                    ConfigureMethod::Unsupported => (OutcomeStatus::Failed, None),
                 };
 
                 let note = match &target.scope {
@@ -377,6 +378,13 @@ impl CoreApi for FakeCore {
             issue: None,
             install_detection: self.status.install_detection,
         }
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        // The preview simulates the automatic targets so every result state
+        // stays demonstrable, but Cursor and Cline are deliberately manual and
+        // are never selectable even in the fake.
+        expected_method(target.client) != ConfigureMethod::Steps
     }
 
     fn capabilities(&self) -> Capabilities {

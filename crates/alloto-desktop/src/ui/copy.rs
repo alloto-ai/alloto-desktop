@@ -294,6 +294,7 @@ impl Copy {
             ConfigureMethod::AutomaticRestart => self.text("需重启", "Restart needed"),
             ConfigureMethod::Confirm => self.text("需确认", "Confirm in app"),
             ConfigureMethod::Steps => self.text("照步骤", "Manual steps"),
+            ConfigureMethod::Unsupported => self.text("暂不支持", "Not supported yet"),
         }
     }
 
@@ -314,6 +315,10 @@ impl Copy {
             ConfigureMethod::Steps => self.text(
                 "Alloto 不写配置，只显示步骤和要填的值。",
                 "Alloto does not write this client; it shows steps and values.",
+            ),
+            ConfigureMethod::Unsupported => self.text(
+                "这个版本还不能自动配置该客户端，也不会改动它的文件。",
+                "This build cannot configure this client automatically and will not change its files.",
             ),
         }
     }

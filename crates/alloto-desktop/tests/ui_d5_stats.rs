@@ -308,7 +308,7 @@ fn empty_selection_never_fabricates_a_zero_result_report() {
 }
 
 #[test]
-fn default_eleven_targets_match_rows_summary_and_snapshot() {
+fn default_nine_targets_match_rows_summary_and_snapshot() {
     let (mut session, _) = session_with_key(Scenario::Full);
     let report = session.configure().expect("full report").clone();
     let stats = report.stats();
@@ -320,12 +320,12 @@ fn default_eleven_targets_match_rows_summary_and_snapshot() {
             stats.manual,
             stats.awaiting,
         ),
-        (11, 8, 0, 2, 1)
+        (9, 8, 0, 0, 1)
     );
     assert_eq!(stats.needs_restart, 1);
 
     let checked = assert_rows_and_summary_agree(&session);
-    assert_eq!(checked.outcomes.len(), 11);
+    assert_eq!(checked.outcomes.len(), 9);
     assert_eq!(
         checked
             .outcome_for(&Target::native(ClientId::from_static("cherry-studio")))
@@ -354,7 +354,7 @@ fn mixed_failure_keeps_each_failed_row_exclusive() {
             stats.manual,
             stats.awaiting,
         ),
-        (11, 5, 3, 2, 1)
+        (9, 5, 3, 0, 1)
     );
     assert_rows_and_summary_agree(&session);
 }
@@ -376,12 +376,12 @@ fn retry_replaces_only_the_retried_row_and_the_summary_follows() {
         row.can_undo = false;
     }
     let failed_stats = session.state.results.as_ref().expect("results").stats();
-    assert_eq!((failed_stats.total(), failed_stats.failed), (11, 1));
+    assert_eq!((failed_stats.total(), failed_stats.failed), (9, 1));
     assert_rows_and_summary_agree(&session);
 
     session.retry_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 11);
+    assert_eq!(report.outcomes.len(), 9);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Configured)
@@ -398,7 +398,7 @@ fn undo_moves_only_the_selected_row_and_the_summary_follows() {
 
     session.undo_target(codex.clone());
     let report = session.state.results.as_ref().expect("results");
-    assert_eq!(report.outcomes.len(), 11);
+    assert_eq!(report.outcomes.len(), 9);
     assert_eq!(
         report.outcome_for(&codex).map(|outcome| outcome.status),
         Some(OutcomeStatus::Undone)

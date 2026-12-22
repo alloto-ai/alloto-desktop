@@ -30,8 +30,8 @@ use gpui::{AppContext as _, Render, TestAppContext, WindowHandle};
 
 use ui::contract::{
     ApiKey, AvailableUpdate, Catalog, CoreApi, Issue, KeyValidation, KeyValidator, Model,
-    NetworkState, Report, Selection, StagedUpdate, Target, UpdateAvailability, UpdateBackend,
-    UpdateCheck, UpdateProgress, ValidatedEndpoint,
+    NetworkState, OutcomeStatus, Report, Selection, StagedUpdate, Target, TargetOutcome,
+    UpdateAvailability, UpdateBackend, UpdateCheck, UpdateProgress, ValidatedEndpoint,
 };
 use ui::copy::{Language, LanguageSetting};
 use ui::credentials::{
@@ -78,6 +78,10 @@ impl CoreApi for ServiceCore {
 
     fn undo(&mut self, selection: Selection) -> Report {
         self.inner.undo(selection)
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.inner.setup_supported(target)
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -176,6 +180,10 @@ impl CoreApi for KeyEntryCore {
         self.inner.undo(selection)
     }
 
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.inner.setup_supported(target)
+    }
+
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
@@ -190,6 +198,93 @@ struct AcceptingKeyValidator;
 impl KeyValidator for AcceptingKeyValidator {
     fn validate(&self, _key: &ApiKey) -> Result<KeyValidation, Issue> {
         Ok(test_validation())
+    }
+}
+
+/// A safe active setup fixture for the mixed-client UI regression. Model
+/// validation uses the existing literal loopback ordinary core; configuration
+/// records the routed targets instead of touching a client file. The support
+/// policy is still the setup core's own.
+struct MixedSetupCore {
+    inner: ui::ordinary::OrdinaryCore,
+    detection: Detection,
+    configured: Rc<RefCell<Vec<Target>>>,
+}
+
+impl MixedSetupCore {
+    fn new(port: u16, detection: Detection, configured: Rc<RefCell<Vec<Target>>>) -> Self {
+        Self {
+            inner: ui::ordinary::OrdinaryCore::with_test_endpoint(detection.clone(), port)
+                .expect("literal loopback endpoint"),
+            detection,
+            configured,
+        }
+    }
+}
+
+impl CoreApi for MixedSetupCore {
+    fn status(&self) -> Report {
+        ui::ordinary::status_report_from(self.detection.clone())
+    }
+
+    fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
+        self.inner.fetch_models(key)
+    }
+
+    fn configure(&mut self, _key: &ApiKey, _catalog: &Catalog, _targets: &[Target]) -> Report {
+        panic!("the validated fixture must not use the presentation configure path");
+    }
+
+    fn configure_validated(
+        &mut self,
+        key: &ApiKey,
+        catalog: &alloto_core::models::Catalog,
+        targets: &[Target],
+    ) -> Option<Report> {
+        let parsed = alloto_core::models::ApiKey::parse(key.expose()).ok()?;
+        if !catalog.belongs_to(&parsed) {
+            return Some(Report {
+                issue: Some(Issue::new(ErrorCode::InvalidKey)),
+                ..Report::default()
+            });
+        }
+        self.configured.borrow_mut().extend(targets.iter().cloned());
+        let mut report = self.status();
+        report.outcomes = targets
+            .iter()
+            .map(|target| TargetOutcome {
+                target: target.clone(),
+                status: OutcomeStatus::Configured,
+                issue: None,
+                backup: None,
+                note: None,
+                can_undo: true,
+            })
+            .collect();
+        Some(report)
+    }
+
+    fn undo(&mut self, _selection: Selection) -> Report {
+        Report::default()
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        ui::ordinary::setup_target_supported(target)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            demo_token: false,
+            configure: true,
+            undo: false,
+            sync_models: false,
+            automatic_sync_models: false,
+            check_updates: false,
+        }
+    }
+
+    fn key_validator(&self) -> Option<Arc<dyn KeyValidator>> {
+        self.inner.key_validator()
     }
 }
 
@@ -1255,6 +1350,14 @@ fn viewport(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) -> gpui::
     let handle: gpui::AnyWindowHandle = (*window).into();
     cx.update_window(handle, |_, window, _| window.viewport_size())
         .expect("window open")
+}
+
+#[cfg(target_os = "macos")]
+fn click(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>, selector: &'static str) {
+    let bounds = painted(cx, window, selector);
+    let handle: gpui::AnyWindowHandle = (*window).into();
+    let mut visual = gpui::VisualTestContext::from_window(handle, cx);
+    visual.simulate_click(bounds.center(), gpui::Modifiers::default());
 }
 
 #[cfg(target_os = "macos")]
@@ -2660,7 +2763,7 @@ async fn results_summary_and_rows_use_the_same_counts(cx: &mut TestAppContext) {
                     stats.manual,
                     stats.awaiting
                 ),
-                (11, 8, 0, 2, 1)
+                (9, 8, 0, 0, 1)
             );
             assert_eq!(
                 app.session()
@@ -2749,7 +2852,7 @@ async fn retry_request_failure_draws_one_error_and_keeps_rows(cx: &mut TestAppCo
             )
         })
         .expect("window update/read");
-    assert_eq!(before_len, 11);
+    assert_eq!(before_len, 9);
 
     window
         .update(cx, |app, _window, cx| {
@@ -2852,6 +2955,310 @@ fn drain_background(cx: &mut TestAppContext, window: &WindowHandle<AllotoApp>) {
         draw(window, cx);
         cx.background_executor.run_until_parked();
     }
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn mixed_claude_code_and_opencode_mouse_and_keyboard_only_route_claude(
+    cx: &mut TestAppContext,
+) {
+    let (port, count, handle) = harness_loopback(vec![harness_response(
+        "200 OK",
+        r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#,
+    )]);
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let detection = Detection {
+        rows: alloto_core::CLIENTS
+            .iter()
+            .map(|client| alloto_core::install::ClientInstall {
+                client_id: client.id.to_owned(),
+                scope: alloto_core::install::SCOPE_NATIVE.to_owned(),
+                installed: matches!(client.id, "claude-code" | "opencode"),
+            })
+            .collect(),
+        issues: Vec::new(),
+    };
+    let core = MixedSetupCore::new(port, detection, configured.clone());
+    let api = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = UiSession::new(Box::new(core), Language::Chinese).with_key_entry(api);
+    session
+        .paste_key_text(HARNESS_LOOPBACK_KEY)
+        .expect("single-line test key");
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    draw(&window, cx);
+    window
+        .update(cx, |app, _window, cx| {
+            app.start_key_test_for_test(cx);
+        })
+        .expect("window update");
+    drain_background(cx, &window);
+    window
+        .update(cx, |app, _window, cx| {
+            assert_eq!(app.session().state.key_state, KeyState::Valid);
+            app.session_mut().set_screen(Screen::Clients);
+            cx.notify();
+        })
+        .expect("window update");
+    resize(cx, &window, 1180., 820.);
+    draw(&window, cx);
+    settle(cx, &window);
+
+    let claude = ui::ClientId::from_static("claude-code");
+    let opencode = ui::ClientId::from_static("opencode");
+    let claude_target = Target::native(claude);
+    let opencode_target = Target::native(opencode);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![claude_target.clone()]
+            );
+            assert!(!app.session().is_client_selected(opencode));
+            assert!(app.is_focus_mounted("client-row-claude-code"));
+            assert!(!app.is_focus_mounted("client-row-opencode"));
+            assert!(app.focus_handle_for("client-row-opencode").is_none());
+            assert!(app.focus_handle_for("client-opencode-check").is_none());
+            let snapshot = app.session().text_snapshot();
+            assert!(snapshot.iter().any(|line| line == "Claude Code — 自动写入"));
+            assert!(snapshot.iter().any(|line| line == "OpenCode — 暂不支持"));
+        })
+        .expect("window read");
+    assert!(has_debug_bounds(cx, &window, "client-method-opencode"));
+
+    // A real pointer click on the unsupported row and its (absent) checkbox
+    // changes nothing; the supported checkbox is a real hit target.
+    click(cx, &window, "client-header-opencode");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![claude_target.clone()]
+            );
+            assert!(!app.session().is_client_selected(opencode));
+        })
+        .expect("window read");
+    click(cx, &window, "client-claude-code-check");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().is_client_selected(claude))
+        })
+        .expect("window read");
+    click(cx, &window, "client-header-opencode");
+    click(cx, &window, "client-claude-code-check");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![claude_target.clone()]
+            );
+            assert!(!app.session().is_client_selected(opencode));
+        })
+        .expect("window read");
+
+    // Tab skips the unsupported row entirely. Enter/Space toggle only the
+    // reachable Claude Code row, and Select All cannot add OpenCode.
+    let root = window
+        .read_with(cx, |app, _| app.focus_handle_for("app-root"))
+        .expect("window read")
+        .expect("root focus");
+    window
+        .update(cx, |_, window, cx| window.focus(&root, cx))
+        .expect("window update");
+    draw(&window, cx);
+    keystrokes(cx, &window, "tab tab tab tab tab tab");
+    let claude_row = window
+        .read_with(cx, |app, _| app.focus_handle_for("client-row-claude-code"))
+        .expect("window read")
+        .expect("Claude row focus");
+    assert_eq!(focused(cx, &window), Some(claude_row));
+    press(cx, &window, "space");
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().is_client_selected(claude))
+        })
+        .expect("window read");
+    press(cx, &window, "enter");
+    window
+        .read_with(cx, |app, _| {
+            assert!(app.session().is_client_selected(claude))
+        })
+        .expect("window read");
+    keystrokes(cx, &window, "tab");
+    let next = focused(cx, &window);
+    let footer = window
+        .read_with(cx, |app, _| {
+            [
+                "btn-uninstalled-disclosure",
+                "btn-select-all",
+                "btn-clear-selection",
+                "btn-refresh-clients",
+                "btn-configure",
+            ]
+            .into_iter()
+            .filter_map(|id| app.focus_handle_for(id))
+            .collect::<Vec<_>>()
+        })
+        .expect("window read");
+    assert!(
+        next.is_some_and(|handle| footer.contains(&handle)),
+        "Tab must skip the unsupported row and continue to a real footer control"
+    );
+    let select_all = window
+        .read_with(cx, |app, _| app.focus_handle_for("btn-select-all"))
+        .expect("window read")
+        .expect("Select All focus");
+    window
+        .update(cx, |_, window, cx| window.focus(&select_all, cx))
+        .expect("window update");
+    draw(&window, cx);
+    assert_eq!(focused(cx, &window), Some(select_all));
+    press(cx, &window, "space");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![claude_target.clone()]
+            );
+            assert!(!app.session().is_client_selected(opencode));
+            assert!(app.focus_handle_for("client-row-opencode").is_none());
+        })
+        .expect("window read");
+
+    // The same mixed list reaches a successful Claude Code write boundary.
+    click(cx, &window, "btn-configure");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Results);
+            let report = app.session().state.results.as_ref().expect("results");
+            assert_eq!(
+                report.outcome_for(&opencode_target),
+                None,
+                "the unsupported target is never routed"
+            );
+            assert_eq!(
+                report.outcome_for(&claude_target).map(|row| row.status),
+                Some(OutcomeStatus::Configured)
+            );
+        })
+        .expect("window read");
+    assert_eq!(*configured.borrow(), vec![claude_target]);
+    let requests = handle.join().expect("loopback server");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.len(), 1);
+}
+
+#[cfg(target_os = "macos")]
+#[gpui::test]
+async fn wsl_manual_rows_have_no_checkbox_but_open_the_existing_steps(cx: &mut TestAppContext) {
+    let mut rows: Vec<alloto_core::install::ClientInstall> = alloto_core::CLIENTS
+        .iter()
+        .map(|client| alloto_core::install::ClientInstall {
+            client_id: client.id.to_owned(),
+            scope: alloto_core::install::SCOPE_NATIVE.to_owned(),
+            installed: matches!(client.id, "claude-code" | "cursor" | "cline"),
+        })
+        .collect();
+    rows.extend([
+        alloto_core::install::ClientInstall {
+            client_id: "claude-code".to_owned(),
+            scope: alloto_core::install::wsl_scope("Ubuntu-22.04"),
+            installed: true,
+        },
+        alloto_core::install::ClientInstall {
+            client_id: "opencode".to_owned(),
+            scope: alloto_core::install::wsl_scope("Debian"),
+            installed: true,
+        },
+        alloto_core::install::ClientInstall {
+            client_id: "cursor".to_owned(),
+            scope: alloto_core::install::wsl_scope("Debian"),
+            installed: true,
+        },
+    ]);
+    let detection = Detection {
+        rows,
+        issues: Vec::new(),
+    };
+    let configured = Rc::new(RefCell::new(Vec::new()));
+    let core = MixedSetupCore::new(47831, detection, configured);
+    let mut session = UiSession::new(Box::new(core), Language::Chinese);
+    session.set_screen(Screen::Clients);
+    session.select_all_installed();
+    let window = cx.add_window(|_, _| AllotoApp::new(session));
+    resize(cx, &window, 1180., 820.);
+    draw(&window, cx);
+    settle(cx, &window);
+
+    window
+        .read_with(cx, |app, _| {
+            let snapshot = app.session().text_snapshot();
+            for line in [
+                "OpenCode — 暂不支持",
+                "WSL · Debian — 暂不支持",
+                "Cursor — 照步骤",
+                "WSL · Debian — 照步骤",
+                "Cline — 照步骤",
+            ] {
+                assert!(
+                    snapshot.iter().any(|value| value == line),
+                    "missing synthetic label {line}: {snapshot:?}"
+                );
+            }
+            for id in [
+                "client-row-cursor",
+                "client-cursor-check",
+                "client-row-cline",
+                "client-cline-check",
+                "client-row-opencode",
+                "client-opencode-check",
+                "scope-row-cursor-Debian",
+                "scope-cursor-Debian-check",
+                "scope-row-opencode-Debian",
+                "scope-opencode-Debian-check",
+            ] {
+                assert!(
+                    app.focus_handle_for(id).is_none(),
+                    "{id} must not be a focus target"
+                );
+            }
+            assert!(app.is_focus_mounted("btn-view-steps-cursor-native"));
+            assert!(app.is_focus_mounted("btn-view-steps-cursor-Debian"));
+            assert!(app.is_focus_mounted("btn-view-steps-cline-native"));
+            assert_eq!(
+                app.session().selected_targets(),
+                vec![Target::native(ui::ClientId::from_static("claude-code"))]
+            );
+        })
+        .expect("window read");
+
+    // A click on OpenCode's WSL row remains inert; the Cursor WSL action opens
+    // the same three-step screen as the native Cursor action.
+    click(cx, &window, "scope-header-opencode-Debian");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert!(!app.session().is_scope_selected(&Target::wsl(
+                ui::ClientId::from_static("opencode"),
+                "Debian"
+            )));
+        })
+        .expect("window read");
+    click(cx, &window, "btn-view-steps-cursor-Debian");
+    draw(&window, cx);
+    window
+        .read_with(cx, |app, _| {
+            assert_eq!(app.session().state.screen, Screen::Steps);
+            assert_eq!(
+                app.session().state.steps_focus,
+                Some(ui::ClientId::from_static("cursor"))
+            );
+        })
+        .expect("window read");
 }
 
 #[gpui::test]

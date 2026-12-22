@@ -3337,6 +3337,54 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
+    fn mixed_fixture_writes_claude_code_and_leaves_opencode_untouched() {
+        let temp = test_tempdir();
+        let claude = synthetic_context(temp.path(), "claude-code");
+        let settings = claude.home.join(".claude/settings.json");
+        let before = std::fs::read(&settings).unwrap();
+        let key = ApiKey::parse("sk-synthetic-mixed").unwrap();
+        let catalog = catalog(&key);
+
+        let claude_row = configure_one_at(&key, &catalog, &claude);
+        assert!(
+            matches!(claude_row.state, RowState::Configured),
+            "{claude_row:?}"
+        );
+        let after_claude = std::fs::read(&settings).unwrap();
+        assert_ne!(after_claude, before);
+        let text = String::from_utf8(after_claude.clone()).unwrap();
+        assert!(text.contains("ANTHROPIC_BASE_URL"), "{text}");
+        assert!(text.contains("ANTHROPIC_AUTH_TOKEN"), "{text}");
+        assert!(text.contains("ALLOTO_MANAGED"), "{text}");
+        let status = status_row(&claude, &Store::for_context(&claude));
+        assert_eq!(status.state, RowState::Configured);
+        assert!(status.can_undo);
+
+        let opencode = test_context(
+            "opencode",
+            &claude.home,
+            &temp.path().join("opencode-state"),
+            Platform::MacOs,
+        );
+        let opencode_row = configure_one_at(&key, &catalog, &opencode);
+        assert_eq!(opencode_row.state, RowState::Error);
+        assert_eq!(
+            opencode_row.error.as_ref().map(|issue| issue.code),
+            Some(ErrorCode::InvalidConfig)
+        );
+        assert!(
+            !opencode.state_root.exists(),
+            "an unsupported client must not create setup state"
+        );
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            after_claude,
+            "the unsupported row must not change the configured client"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
     fn inventory_lists_only_eligible_applied_current_backups() {
         let temp = test_tempdir();
         let context = synthetic_context(temp.path(), "claude-code");

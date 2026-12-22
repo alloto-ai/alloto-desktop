@@ -1672,15 +1672,18 @@ impl AllotoApp {
         let copy = self.session.copy();
         let client = status.client;
         let selected = self.session.is_client_selected(client);
+        let method = self.session.client_method(status);
+        let manual = method == ConfigureMethod::Steps;
+        let client_selectable = self.session.client_has_setup_supported(client);
         let row_id = format!("client-row-{}", client.as_str());
-        let focus = self.focus_for(&row_id, cx);
-        let row_probe = self.focus_probe(&row_id);
+        let row_focus = client_selectable.then(|| self.focus_for(&row_id, cx));
+        let row_probe = client_selectable.then(|| self.focus_probe(&row_id));
         let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.session.toggle_client(client);
             cx.notify();
         });
 
-        let (method_icon, method_label, method_tone) = if status.configured {
+        let (badge_icon, badge_label, badge_tone) = if status.configured {
             (
                 assets::ICON_CHECK_CIRCLE,
                 format!(
@@ -1691,76 +1694,92 @@ impl AllotoApp {
                 theme.success,
             )
         } else {
-            (
-                method_icon(status.method),
-                method_label(copy, status.method),
-                theme.muted,
-            )
+            (method_icon(method), method_label(copy, method), theme.muted)
         };
 
+        let mut cells: Vec<AnyElement> = Vec::new();
+        if let Some(probe) = row_probe {
+            cells.push(probe);
+        } else {
+            cells.push(selection_spacer());
+        }
+        if client_selectable {
+            cells.push(checkbox(
+                selected,
+                theme,
+                &format!("client-{}-check", client.as_str()),
+            ));
+        }
+        cells.push(logo_square(
+            client,
+            32.0,
+            18.0,
+            theme.app_bg,
+            theme.line,
+            logo_tone(client, theme),
+        ));
+        cells.push(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_size(px(15.))
+                .font_weight(WEIGHT_MEDIUM)
+                .text_color(color(theme.text))
+                .truncate()
+                .child(copy.client_name(client))
+                .into_any_element(),
+        );
+        cells.push(method_badge(
+            badge_icon,
+            badge_label,
+            badge_tone,
+            format!("client-method-{}", client.as_str()),
+        ));
+        if manual && status.scopes.iter().any(Scope::is_native) {
+            cells.push(self.client_steps_button(client, &Scope::Native, copy, theme, cx));
+        }
+
+        let header_base = div()
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .min_w(px(0.))
+            .h(px(52.))
+            .px(px(18.));
+        let header = if let Some(focus) = row_focus {
+            let ring = focus_ring(theme);
+            header_base
+                .id(row_id)
+                .debug_selector({
+                    let value = format!("client-row-{}", client.as_str());
+                    move || value.clone()
+                })
+                .cursor_pointer()
+                .track_focus(&focus)
+                .tab_stop(true)
+                .focus_visible(move |style| style.shadow(ring.clone()))
+                .on_click(toggle)
+                .children(cells)
+        } else {
+            header_base
+                .id(format!("client-header-{}", client.as_str()))
+                .debug_selector({
+                    let value = format!("client-header-{}", client.as_str());
+                    move || value.clone()
+                })
+                .children(cells)
+        };
         let mut row = div()
             .flex()
             .flex_col()
             .min_w(px(0.))
-            .when(selected, |this| this.bg(color(theme.selected_row)))
-            .hover(move |style| style.bg(color(theme.active_bg)))
-            .child(
-                div()
-                    .id(row_id)
-                    .debug_selector({
-                        let value = format!("client-row-{}", client.as_str());
-                        move || value.clone()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .min_w(px(0.))
-                    .h(px(52.))
-                    .px(px(18.))
-                    .cursor_pointer()
-                    .track_focus(&focus)
-                    .tab_stop(true)
-                    .focus_visible({
-                        let ring = focus_ring(theme);
-                        move |style| style.shadow(ring.clone())
-                    })
-                    .on_click(toggle)
-                    .child(row_probe)
-                    .child(checkbox(
-                        selected,
-                        theme,
-                        &format!("client-{}-check", client.as_str()),
-                    ))
-                    .child(logo_square(
-                        client,
-                        32.0,
-                        18.0,
-                        theme.app_bg,
-                        theme.line,
-                        logo_tone(client, theme),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(15.))
-                            .font_weight(WEIGHT_MEDIUM)
-                            .text_color(color(theme.text))
-                            .truncate()
-                            .child(copy.client_name(client)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w(px(0.))
-                            .text_size(px(13.))
-                            .text_color(color(method_tone))
-                            .child(icon(method_icon, 15.0, method_tone))
-                            .child(div().min_w(px(0.)).truncate().child(method_label)),
-                    ),
-            );
+            .when(selected && client_selectable, |this| {
+                this.bg(color(theme.selected_row))
+            })
+            .when(client_selectable, |this| {
+                this.hover(move |style| style.bg(color(theme.active_bg)))
+            })
+            .child(header);
 
         for scope in status
             .scopes
@@ -1772,50 +1791,86 @@ impl AllotoApp {
                 scope: scope.clone(),
             };
             let scope_selected = self.session.is_scope_selected(&target);
+            let scope_method = self.session.scope_method(status, scope);
+            let scope_manual = scope_method == ConfigureMethod::Steps;
+            let scope_selectable = self.session.is_setup_supported(&target);
             let scope_id = format!("scope-row-{}-{}", client.as_str(), scope_index(scope));
-            let scope_focus = self.focus_for(&scope_id, cx);
-            let scope_probe = self.focus_probe(&scope_id);
+            let scope_focus = scope_selectable.then(|| self.focus_for(&scope_id, cx));
+            let scope_probe = scope_selectable.then(|| self.focus_probe(&scope_id));
             let toggle_scope = cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.session.toggle_scope(target.clone());
                 cx.notify();
             });
-            row = row.child(divider(theme)).child(
+
+            let mut scope_cells: Vec<AnyElement> = Vec::new();
+            if let Some(probe) = scope_probe {
+                scope_cells.push(probe);
+            } else {
+                scope_cells.push(selection_spacer());
+            }
+            if scope_selectable {
+                scope_cells.push(checkbox(
+                    scope_selected,
+                    theme,
+                    &format!("scope-{}-{}-check", client.as_str(), scope_index(scope)),
+                ));
+            }
+            scope_cells.push(
                 div()
-                    .id(scope_id)
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(38.))
-                    .pl(px(62.))
-                    .pr(px(18.))
-                    .cursor_pointer()
-                    .track_focus(&scope_focus)
-                    .tab_stop(true)
-                    .focus_visible({
-                        let ring = focus_ring(theme);
-                        move |style| style.shadow(ring.clone())
-                    })
-                    .on_click(toggle_scope)
-                    .child(scope_probe)
-                    .child(checkbox(
-                        scope_selected,
-                        theme,
-                        &format!("scope-{}-{}-check", client.as_str(), scope_index(scope)),
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(13.))
-                            .text_color(color(theme.muted))
-                            .child(copy.scope_label(scope)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(color(theme.muted))
-                            .child(copy.scope_note(scope)),
-                    ),
+                    .text_size(px(13.))
+                    .text_color(color(theme.muted))
+                    .child(copy.scope_label(scope))
+                    .into_any_element(),
             );
+            scope_cells.push(method_badge(
+                method_icon(scope_method),
+                method_label(copy, scope_method),
+                theme.muted,
+                format!("scope-method-{}-{}", client.as_str(), scope_index(scope)),
+            ));
+            if scope_manual {
+                scope_cells.push(self.client_steps_button(client, scope, copy, theme, cx));
+            }
+            scope_cells.push(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(color(theme.muted))
+                    .child(copy.scope_note(scope))
+                    .into_any_element(),
+            );
+
+            let scope_base = div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .h(px(38.))
+                .pl(px(62.))
+                .pr(px(18.));
+            let scope_row = if let Some(focus) = scope_focus {
+                let ring = focus_ring(theme);
+                scope_base
+                    .id(scope_id)
+                    .debug_selector({
+                        let value = format!("scope-row-{}-{}", client.as_str(), scope_index(scope));
+                        move || value.clone()
+                    })
+                    .cursor_pointer()
+                    .track_focus(&focus)
+                    .tab_stop(true)
+                    .focus_visible(move |style| style.shadow(ring.clone()))
+                    .on_click(toggle_scope)
+                    .children(scope_cells)
+            } else {
+                let value = format!("scope-header-{}-{}", client.as_str(), scope_index(scope));
+                scope_base
+                    .id(value.clone())
+                    .debug_selector(move || value.clone())
+                    .children(scope_cells)
+            };
+            row = row.child(divider(theme)).child(scope_row);
         }
 
         if let Some(warning) = copy.client_warning(client) {
@@ -1829,6 +1884,32 @@ impl AllotoApp {
         }
 
         row.into_any_element()
+    }
+
+    /// The existing manual-steps action, mounted on a Cursor/Cline client or
+    /// WSL row. Its stable id matches the Results action for the same target.
+    fn client_steps_button(
+        &self,
+        client: ClientId,
+        scope: &Scope,
+        copy: Copy,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = format!("btn-view-steps-{}-{}", client.as_str(), scope_index(scope));
+        link_button(
+            id.clone(),
+            self.focus_for(&id, cx),
+            self.focus_probe(&id),
+            ButtonLabel::ViewSteps.text(copy.language),
+            Some(assets::ICON_ARROW_RIGHT),
+            theme.accent_text,
+            theme,
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.session.open_steps(client);
+                cx.notify();
+            }),
+        )
     }
 
     fn uninstalled_section(&self, copy: Copy, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -3422,8 +3503,30 @@ fn logo_square(
     square.into_any_element()
 }
 
+fn selection_spacer() -> AnyElement {
+    div().size(px(20.)).flex_none().into_any_element()
+}
+
+fn method_badge(icon_path: &'static str, label: String, tone: u32, selector: String) -> AnyElement {
+    div()
+        .debug_selector(move || selector.clone())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w(px(0.))
+        .text_size(px(13.))
+        .text_color(color(tone))
+        .child(icon(icon_path, 15.0, tone))
+        .child(div().min_w(px(0.)).truncate().child(label))
+        .into_any_element()
+}
+
 fn checkbox(checked: bool, theme: Theme, key: &str) -> AnyElement {
     let mut box_ = div()
+        .debug_selector({
+            let value = key.to_owned();
+            move || value.clone()
+        })
         .size(px(20.))
         .flex_none()
         .flex()
@@ -3934,14 +4037,12 @@ fn method_icon(method: ConfigureMethod) -> &'static str {
         ConfigureMethod::AutomaticRestart => assets::ICON_RESTART,
         ConfigureMethod::Confirm => assets::ICON_INFO,
         ConfigureMethod::Steps => assets::ICON_PENCIL,
+        ConfigureMethod::Unsupported => assets::ICON_INFO,
     }
 }
 
 fn method_label(copy: Copy, method: ConfigureMethod) -> String {
-    match method {
-        ConfigureMethod::Steps => copy.text("手动配置", "Manual setup").to_owned(),
-        _ => copy.method_badge(method).to_owned(),
-    }
+    copy.method_badge(method).to_owned()
 }
 
 fn result_status_visual(theme: Theme, status: OutcomeStatus) -> (&'static str, u32) {

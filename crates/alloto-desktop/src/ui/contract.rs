@@ -98,6 +98,8 @@ pub enum ConfigureMethod {
     Confirm,
     /// Alloto only shows steps and values; it does not write.
     Steps,
+    /// This build or platform cannot configure the client yet.
+    Unsupported,
 }
 
 /// The method each client needs, independent of detection.
@@ -791,6 +793,16 @@ pub trait CoreApi {
     }
 
     fn undo(&mut self, selection: Selection) -> Report;
+
+    /// Whether this exact client + scope may be offered as an automatic setup
+    /// target and routed to a write.
+    ///
+    /// The setup core owns this decision; the UI must not keep a second client
+    /// allowlist. The default is closed so a core that has not answered cannot
+    /// make an unsupported row selectable by accident.
+    fn setup_supported(&self, _target: &Target) -> bool {
+        false
+    }
 
     /// What this core can actually do. Every core states it explicitly so a
     /// not-yet-wired build cannot inherit a demo success by accident.
