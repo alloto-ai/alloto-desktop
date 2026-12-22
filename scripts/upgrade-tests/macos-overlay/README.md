@@ -62,7 +62,7 @@ enable the updater. `build_pair.py` copies that plan into `manifest.json` and
 records its SHA-256; the guest refuses a plan that names any path other than the
 approved account-home path or that enables automatic updates. An unmerged branch
 is not a valid final input: the build already refuses commits that are not
-ancestors of `origin/main`.
+ancestors of the exact remote-tracking ref `refs/remotes/origin/main`.
 
 ## Build
 
