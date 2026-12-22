@@ -1306,4 +1306,4 @@ jobs:
                       outcome, code, pid = "not executed", "—", "—"
                   print(f"| `{name}` | {outcome} | {code} | {pid} |")
           PY
-          } >>"$GITHUB_STEP_SUMMARY"
+          } | tee -a "$GITHUB_STEP_SUMMARY"

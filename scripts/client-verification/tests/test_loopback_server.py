@@ -10,6 +10,7 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 VERIFY_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VERIFY_DIR))
@@ -96,6 +97,18 @@ class LoopbackBindingTests(unittest.TestCase):
         self.assertEqual(host, "127.0.0.1")
         self.assertGreater(port, 0)
         self.assertEqual(server.origin, f"http://127.0.0.1:{port}")
+
+    def test_binding_never_resolves_the_loopback_host(self) -> None:
+        # `http.server.HTTPServer.server_bind` resolves the bound address with
+        # `socket.getfqdn`. On a hosted macOS runner that reverse lookup blocked
+        # for tens of seconds, longer than the caller's readiness budget, so the
+        # fixture stayed silent and the caller timed out. It binds the literal
+        # loopback address, so binding must not wait on the resolver at all.
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("resolver")):
+            server = start_server(self)
+        host, _ = server.server_address
+        self.assertEqual(host, "127.0.0.1")
+        self.assertEqual(server.server_name, "127.0.0.1")
 
     def test_fixture_config_matches_the_fixed_local_values_and_adapter_bases(
         self,
