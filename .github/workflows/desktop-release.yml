@@ -30,7 +30,11 @@
 # slice and companion under `target/packager/macos-arm-rehearsal/out` and runs
 # the existing `--mode ordinary` installed smoke on a true `macos-15` ARM64
 # host. It never rebuilds on ARM, never runs for a tag, and neither the sealer
-# nor the publisher depends on it.
+# nor the publisher depends on it. The smoke runs on a disposable hosted ARM64
+# runner with no user personal configs or credentials provisioned and no signing
+# secret injected. The regular app's macOS default remember-Key path may
+# noninteractively query the runner-local Keychain; this lane makes no absolute
+# no-Keychain or no-local-preferences claim.
 #
 # Artifact resolution is by successful producer attempt from this same run. A
 # rerun of one failed job reuses an earlier successful attempt for every other
@@ -486,68 +490,6 @@ jobs:
             --run-attempt "$RUN_ATTEMPT" \
             --signing-arch "$SIGNING_ARCH"
 
-      - name: Stage the rehearsal-only unsigned ARM DMG companion
-        id: companion
-        if: github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
-        continue-on-error: true
-        shell: bash
-        env:
-          VERSION: ${{ needs.preflight.outputs.version }}
-          REF: ${{ needs.preflight.outputs.ref }}
-          SHA: ${{ needs.preflight.outputs.sha }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-        run: |
-          set -euo pipefail
-          attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
-            --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
-          companion="$RUNNER_TEMP/alloto-dmg-companion"
-          test ! -e "$companion"
-          mkdir -m 700 "$companion"
-          dmg="$attempt/out/Alloto_${VERSION}_aarch64.dmg"
-          python3 -B scripts/release/desktop-release-inputs.py record-dmg \
-            --dmg "$dmg" \
-            --app "$attempt/out/Alloto.app" \
-            --version "$VERSION" \
-            --ref "$REF" \
-            --sha "$SHA" \
-            --run-id "$RUN_ID" \
-            --run-attempt "$RUN_ATTEMPT" \
-            --producer-arch x86_64 \
-            --out "$companion/companion.json"
-          cp "$dmg" "$companion/"
-          chmod 600 "$companion/Alloto_${VERSION}_aarch64.dmg" "$companion/companion.json"
-
-      - name: Upload the rehearsal-only unsigned ARM DMG companion
-        id: companion_upload
-        if: >-
-          github.event_name == 'workflow_dispatch' &&
-          matrix.target == 'macos-aarch64' &&
-          steps.companion.outcome == 'success'
-        continue-on-error: true
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}
-          path: ${{ runner.temp }}/alloto-dmg-companion/*
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Record the companion nonblocking scope
-        if: always() && github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
-        shell: bash
-        env:
-          COMPANION_OUTCOME: ${{ steps.companion.outcome }}
-          UPLOAD_OUTCOME: ${{ steps.companion_upload.outcome }}
-        run: |
-          {
-            echo "### Rehearsal-only ARM DMG companion"
-            echo ""
-            echo "- manual-main only; never produced for a formal tag"
-            echo "- unsigned bytes only; the sealer and publisher do not consume or depend on it"
-            echo "- staging outcome: ${COMPANION_OUTCOME:-unknown}; upload outcome: ${UPLOAD_OUTCOME:-unknown}"
-            echo "- a failure here never gates signing or publication"
-          } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Record this Windows installer's exact bytes
         if: runner.os == 'Windows'
         shell: pwsh
@@ -615,6 +557,72 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      - name: Stage the rehearsal-only unsigned ARM DMG companion
+        id: companion
+        if: github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 5
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+          REF: ${{ needs.preflight.outputs.ref }}
+          SHA: ${{ needs.preflight.outputs.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          attempt="$(python3 -B scripts/release/desktop-release-inputs.py find-attempt \
+            --repo "$GITHUB_WORKSPACE" --platform macos --version "$VERSION")"
+          companion="$RUNNER_TEMP/alloto-dmg-companion"
+          test ! -e "$companion"
+          mkdir -m 700 "$companion"
+          dmg="$attempt/out/Alloto_${VERSION}_aarch64.dmg"
+          python3 -B scripts/release/desktop-release-inputs.py record-dmg \
+            --dmg "$dmg" \
+            --app "$attempt/out/Alloto.app" \
+            --version "$VERSION" \
+            --ref "$REF" \
+            --sha "$SHA" \
+            --run-id "$RUN_ID" \
+            --run-attempt "$RUN_ATTEMPT" \
+            --producer-arch x86_64 \
+            --out "$companion/companion.json"
+          cp "$dmg" "$companion/"
+          chmod 600 "$companion/Alloto_${VERSION}_aarch64.dmg" "$companion/companion.json"
+
+      - name: Upload the rehearsal-only unsigned ARM DMG companion
+        id: companion_upload
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          matrix.target == 'macos-aarch64' &&
+          steps.companion.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}
+          path: ${{ runner.temp }}/alloto-dmg-companion/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Record the companion nonblocking scope
+        if: always() && github.event_name == 'workflow_dispatch' && matrix.target == 'macos-aarch64'
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: bash
+        env:
+          COMPANION_OUTCOME: ${{ steps.companion.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.companion_upload.outcome }}
+        run: |
+          {
+            echo "### Rehearsal-only ARM DMG companion"
+            echo ""
+            echo "- manual-main only; never produced for a formal tag"
+            echo "- unsigned bytes only; the sealer and publisher do not consume or depend on it"
+            echo "- staging outcome: ${COMPANION_OUTCOME:-unknown}; upload outcome: ${UPLOAD_OUTCOME:-unknown}"
+            echo "- a failure here never gates signing or publication"
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Record this native attempt
         if: always()
         shell: bash
@@ -641,7 +649,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - name: Guard manual main, ARM64 host, and a secret-free smoke
+      - name: Guard manual main, ARM64 host, and no signing secrets
         id: guard
         shell: bash
         env:
@@ -760,6 +768,8 @@ jobs:
             fi
             echo "- Manual main-only; this job never runs for a formal tag."
             echo "- No rebuild on ARM64, no signing, notarization, or approval change; no screenshot, log, or installer upload."
+            echo "- Disposable hosted ARM64 runner: no user personal configs or credentials are provisioned and no signing secret is injected."
+            echo "- The regular app's macOS default remember-Key path may noninteractively query the runner-local Keychain; that is not a user personal credential."
             echo "- The macOS sealer and the publisher do not depend on this job; its failure cannot gate signing or publication."
           } >> "$GITHUB_STEP_SUMMARY"
 

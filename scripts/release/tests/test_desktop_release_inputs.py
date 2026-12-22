@@ -809,6 +809,74 @@ class ArmRehearsalTests(unittest.TestCase):
             )
             self.assertEqual(staged_manifest["app"], companion_manifest["app"])
 
+    def _source_with_manifest(self, root: Path):
+        source, companion = arm_rehearsal_dirs(root, ATTEMPT)
+        return source, companion, source / "slice.json"
+
+    def test_stage_rejects_a_differently_named_archive_even_with_a_valid_digest(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            original = source / HELPER_MODULE.SLICE_ARCHIVE_NAME
+            other = source / "payload.tar"
+            shutil.copyfile(original, other)
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"] = {
+                "name": other.name,
+                "sha256": sha256(other),
+                "bytes": other.stat().st_size,
+            }
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6001)
+            add_artifact(rows, zips, companion, 6002)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "literal 'source-slice.tar'"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_metadata_for_a_different_archive_body(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            other = source / "payload.tar"
+            other.write_bytes(b"not-the-referenced-source-slice")
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"]["sha256"] = sha256(other)
+            meta["archive"]["bytes"] = other.stat().st_size
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6101)
+            add_artifact(rows, zips, companion, 6102)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "source slice archive digest"
+            ):
+                self.stage(root, rows, zips)
+
+    def test_stage_rejects_an_archive_path_escape(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            source, companion, manifest_path = self._source_with_manifest(root)
+            outside = source.parent / "payload.tar"
+            shutil.copyfile(source / HELPER_MODULE.SLICE_ARCHIVE_NAME, outside)
+            meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            meta["archive"] = {
+                "name": "../payload.tar",
+                "sha256": sha256(outside),
+                "bytes": outside.stat().st_size,
+            }
+            manifest_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+            rows: list[dict] = []
+            zips: dict[int, bytes] = {}
+            add_artifact(rows, zips, source, 6201)
+            add_artifact(rows, zips, companion, 6202)
+            with self.assertRaisesRegex(
+                HELPER_MODULE.InputError, "literal 'source-slice.tar'"
+            ):
+                self.stage(root, rows, zips)
+
     def test_stage_reuses_the_highest_attempt_that_has_both_artifacts(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

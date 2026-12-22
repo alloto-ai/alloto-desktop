@@ -94,9 +94,11 @@ PACKAGE_ARCH = {"x86_64": "x64", "aarch64": "arm64"}
 TARGETS = (*MACOS_TARGETS, *WINDOWS_TARGETS)
 APP_NAME = "Alloto.app"
 MANIFEST_NAME = "source-manifest.json"
+SLICE_ARCHIVE_NAME = "source-slice.tar"
 EXECUTABLE_REL = "Alloto.app/Contents/MacOS/alloto-desktop"
 APP_IDENTIFIER = "ai.alloto.desktop"
 MAX_INSTALLER_BYTES = 128 * 1024 * 1024
+MAX_REHEARSAL_DMG_BYTES = 256 * 1024 * 1024
 MAX_ARTIFACT_ZIP_BYTES = 512 * 1024 * 1024
 MAX_ARTIFACT_EXTRACT_BYTES = 640 * 1024 * 1024
 MAX_ARTIFACT_MEMBERS = 4096
@@ -1160,6 +1162,25 @@ def _download_verified_zip(api: GitHubActionsClient, identity: dict, zip_path: P
     extract_verified_zip(zip_path, destination)
 
 
+def source_slice_archive(slice_dir: Path, meta: dict) -> Path:
+    """Return the literal source-slice.tar whose bytes match the metadata."""
+    archive_meta = require_mapping(meta.get("archive"), "source slice archive")
+    name = require_string(archive_meta, "name", "source slice archive")
+    if name != SLICE_ARCHIVE_NAME:
+        fail(
+            "the source slice archive metadata must name the literal "
+            f"{SLICE_ARCHIVE_NAME!r}, got {name!r}"
+        )
+    archive = require_regular(Path(slice_dir) / name, "source slice archive")
+    expected_digest = require_digest(archive_meta, "sha256", "slice archive")
+    if sha256_file(archive) != expected_digest:
+        fail("the source slice archive digest does not match its metadata")
+    expected_bytes = require_size(archive_meta, "bytes", "slice archive")
+    if archive.stat().st_size != expected_bytes:
+        fail("the source slice archive size does not match its metadata")
+    return archive
+
+
 def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
                         signing_arch: str, origin_main: str) -> dict:
     meta = read_json(slice_dir / "slice.json", "slice.json")
@@ -1173,12 +1194,7 @@ def verify_source_slice(slice_dir: Path, *, version: str, ref: str, sha: str,
         fail("the source slice architecture does not match this target")
     validate_macos_producer(meta.get("producer"), arch=signing_arch,
                             label="source slice producer")
-    archive = require_regular(slice_dir / meta.get("archive", {}).get("name", ""), "source slice archive")
-    require_digest(meta.get("archive", {}), "sha256", "slice archive")
-    if sha256_file(archive) != meta["archive"]["sha256"]:
-        fail("the source slice archive digest does not match its metadata")
-    if archive.stat().st_size != require_size(meta["archive"], "bytes", "slice archive"):
-        fail("the source slice archive size does not match its metadata")
+    archive = source_slice_archive(slice_dir, meta)
     with tarfile.open(archive, "r:*") as tar:
         names = {_member_parts(member) for member in tar}
     if not any(parts[0] == APP_NAME for parts in names):
@@ -1204,6 +1220,9 @@ def rehearsal_dmg(dmg: Path, app: Path, *, version: str, ref: str, sha: str,
     expected_name = f"Alloto_{version}_aarch64.dmg"
     if dmg.name != expected_name:
         fail(f"the rehearsal DMG must be named {expected_name!r}, got {dmg.name!r}")
+    size = dmg.stat().st_size
+    if size <= 0 or size > MAX_REHEARSAL_DMG_BYTES:
+        fail(f"the rehearsal DMG size is out of bounds: {size}")
     app_record = verify_mac_app(Path(app), ARM_REHEARSAL_ARCH, version)
     producer = {"hosted": True, "native": native, "arch": producer_arch}
     require_arm_cross_producer(producer, "rehearsal DMG producer")
@@ -1261,6 +1280,8 @@ def verify_rehearsal_dmg(meta: dict, *, version: str, ref: str, sha: str,
     dmg_path = require_regular(Path(dmg_path), "rehearsal DMG")
     if dmg_path.name != expected_name:
         fail("the downloaded rehearsal DMG has an unexpected name")
+    if dmg_path.stat().st_size <= 0 or dmg_path.stat().st_size > MAX_REHEARSAL_DMG_BYTES:
+        fail("the downloaded rehearsal DMG size is out of bounds")
     expected_digest = require_digest(dmg, "sha256", "rehearsal DMG file")
     expected_bytes = require_size(dmg, "bytes", "rehearsal DMG file")
     if sha256_file(dmg_path) != expected_digest:
@@ -1374,7 +1395,7 @@ def stage_arm_rehearsal(repo: Path, download_root: Path, *, version: str, ref: s
             if source_meta.get("run", {}).get("attempt") != attempt:
                 fail("the ARM source slice attempt does not match its artifact name")
             extracted = root / f"extract-a{attempt}"
-            unpack_slice(source_dir / "source-slice.tar", extracted)
+            unpack_slice(source_slice_archive(source_dir, source_meta), extracted)
             if sha256_file(extracted / MANIFEST_NAME) != require_digest(
                 source_meta, "source_manifest_sha256", "slice.json"
             ):

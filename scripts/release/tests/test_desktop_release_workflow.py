@@ -214,6 +214,10 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("publish-desktop.py", smoke)
         self.assertNotIn("rehearse-release.py", smoke)
         self.assertNotIn("secrets.", smoke)
+        self.assertIn("no user personal configs or credentials are provisioned", smoke)
+        self.assertIn("default remember-Key path may noninteractively query the runner-local Keychain", smoke)
+        self.assertNotIn("no Keychain read", smoke)
+        self.assertNotIn("no local preferences", smoke)
         # Neither the sealer nor the publisher depends on the smoke.
         for name in ("macos-seal", "publish"):
             needs = section(self.text, name).split("needs:", 1)[1].split("runs-on:", 1)[0]
@@ -229,15 +233,24 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
             "desktop-rehearsal-dmg-macos-aarch64-r${{ github.run_id }}-a${{ github.run_attempt }}",
             native,
         )
-        # Only the companion stage and its upload may be nonblocking; the
-        # existing source artifact upload stays mandatory.
-        self.assertEqual(native.count("continue-on-error: true"), 2)
+        # The mandatory source artifact upload happens first; every optional
+        # companion stage/upload/logging step is nonblocking and time-bounded.
+        source_upload_index = native.index("Upload the unsigned native attempt")
+        self.assertEqual(native.count("continue-on-error: true"), 3)
         source_upload = native.split("Upload the unsigned native attempt", 1)[1]
         source_upload = source_upload.split("\n      - name:", 1)[0]
         self.assertNotIn("continue-on-error", source_upload)
+        for marker in (
+            "Stage the rehearsal-only unsigned ARM DMG companion",
+            "Upload the rehearsal-only unsigned ARM DMG companion",
+            "Record the companion nonblocking scope",
+        ):
+            self.assertLess(source_upload_index, native.index(marker))
+            block = native.split(marker, 1)[1].split("\n      - name:", 1)[0]
+            self.assertIn("continue-on-error: true", block)
+            self.assertIn("timeout-minutes:", block)
         companion_upload = native.split("Upload the rehearsal-only unsigned ARM DMG companion", 1)[1]
         companion_upload = companion_upload.split("\n      - name:", 1)[0]
-        self.assertIn("continue-on-error: true", companion_upload)
         self.assertIn("github.event_name == 'workflow_dispatch'", companion_upload)
         self.assertIn("matrix.target == 'macos-aarch64'", companion_upload)
         self.assertIn("if-no-files-found: error", companion_upload)
