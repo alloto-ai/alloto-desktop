@@ -865,6 +865,7 @@ start_loopback_fixture() {
 import json
 import os
 import signal
+import socketserver
 import sys
 import time
 
@@ -872,7 +873,25 @@ repo, config_path, evidence_path, stop_path = sys.argv[1:5]
 sys.path.insert(0, os.path.join(repo, "scripts", "client-verification"))
 from loopback_server import LoopbackServer
 
-server = LoopbackServer().start()
+
+class FixtureServer(LoopbackServer):
+    """The #74 fixture without `HTTPServer`'s reverse-DNS lookup on bind.
+
+    `http.server.HTTPServer.server_bind` resolves the bound address with
+    `socket.getfqdn`. On the hosted runner that lookup blocked for about 35 s
+    (the only hosted check that binds this fixture took 35.6 s there against
+    0.3 s locally), longer than the readiness budget below: the fixture stayed
+    alive and silent, so the lane failed before any launch. The server name is
+    diagnostic only here and is never part of the evidence, so it is taken from
+    the bound address instead of the resolver.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+server = FixtureServer().start()
 finished = False
 
 
