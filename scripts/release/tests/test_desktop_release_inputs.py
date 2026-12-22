@@ -25,6 +25,7 @@ import unittest
 import urllib.error
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HELPER = REPO_ROOT / "scripts" / "release" / "desktop-release-inputs.py"
@@ -133,45 +134,47 @@ def make_pe(machine: int) -> bytes:
     return bytes(header) + b"payload-body"
 
 
-def write_fake_7z(path: Path, bundled: bytes, *, entries=None, symlink: bool = False) -> Path:
+def write_fake_7z(path: Path, bundled: bytes, *, entries=None, symlink: bool = False,
+                  solid: bool = True, extraction_status: int = 0, hang: bool = False) -> Path:
     if entries is None:
         entries = [(r"$INSTDIR\alloto-desktop.exe", len(bundled))]
     path.parent.mkdir(parents=True, exist_ok=True)
     script = (
         "#!/usr/bin/env python3\n"
-        "import base64, os, sys\n"
-        "from pathlib import Path\n"
+        "import base64, sys, time\n"
         f"BUNDLED = base64.b64decode({base64.b64encode(bundled).decode()!r})\n"
         f"ENTRIES = {entries!r}\n"
         f"SYMLINK = {symlink!r}\n"
+        f"SOLID = {('+' if solid else '-')!r}\n"
+        f"STATUS = {extraction_status!r}\n"
+        f"HANG = {hang!r}\n"
         "ARGS = sys.argv[1:]\n"
         "if ARGS and ARGS[0] == 'l':\n"
         "    print('7-Zip fake')\n"
         "    print('--')\n"
         "    print('Path = installer.exe')\n"
         "    print('Type = Nsis')\n"
+        "    print('Solid = ' + SOLID)\n"
         "    print('----------')\n"
         "    for name, size in ENTRIES:\n"
         "        print('Path = ' + name)\n"
         "        print('Folder = -')\n"
-        "        print('Size = ' + str(size))\n"
+        "        if size is not None:\n"
+        "            print('Size = ' + str(size))\n"
+        "        print('Solid = ' + SOLID)\n"
+        "        if SYMLINK:\n"
+        "            print('Symbolic Link = target.bin')\n"
         "        print('')\n"
         "    sys.exit(0)\n"
         "if ARGS and ARGS[0] == 'x':\n"
-        "    out = Path(next(arg[2:] for arg in ARGS if arg.startswith('-o')))\n"
-        "    if SYMLINK:\n"
-        "        link = out / '$INSTDIR' / 'alloto-desktop.exe'\n"
-        "        link.parent.mkdir(parents=True, exist_ok=True)\n"
-        "        target = out / '$INSTDIR' / 'target.bin'\n"
-        "        target.write_bytes(BUNDLED)\n"
-        "        os.symlink('target.bin', link)\n"
-        "    else:\n"
-        "        for name, _ in ENTRIES:\n"
-        "            parts = [part for part in name.replace('\\\\', '/').strip('/').split('/') if part]\n"
-        "            target = out.joinpath(*parts)\n"
-        "            target.parent.mkdir(parents=True, exist_ok=True)\n"
-        "            target.write_bytes(BUNDLED)\n"
-        "    sys.exit(0)\n"
+        "    matches = [name for name, _ in ENTRIES if '-i!' + name in ARGS]\n"
+        "    if '-so' not in ARGS or '-spd' not in ARGS or len(matches) != 1:\n"
+        "        sys.exit(2)\n"
+        "    sys.stdout.buffer.write(BUNDLED if matches[0].lower().endswith('alloto-desktop.exe') else b'other')\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    if HANG:\n"
+        "        time.sleep(10)\n"
+        "    sys.exit(STATUS)\n"
         "sys.exit(2)\n"
     )
     path.write_text(script, encoding="utf-8")
@@ -347,12 +350,74 @@ class WindowsTests(unittest.TestCase):
                         run_id=RUN_ID, run_attempt=ATTEMPT, arch="x86_64", seven_zip=tool,
                     )
 
-    def test_nsis_extraction_rejects_symlink_payload(self):
+    def test_solid_nsis_inspects_exact_app_with_missing_or_blank_size(self):
+        for size in (None, ""):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                installer = make_nsis_installer(root / "fixture.exe")
+                bundled = make_pe(0xAA64)
+                tool = write_fake_7z(root / "7z", bundled, entries=[
+                    (r"$INSTDIR\other.bin", None), (r"$INSTDIR\alloto-desktop.exe", size),
+                ])
+                self.assertEqual(HELPER_MODULE.inspect_windows_installer(installer, tool)["bundled"], {
+                    "name": "alloto-desktop.exe", "sha256": sha256_bytes(bundled),
+                    "bytes": len(bundled), "pe_arch": "aarch64",
+                })
+
+    def test_solid_nsis_with_unknown_size_still_rejects_wrong_arch(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            installer = make_nsis_installer(root / f"alloto-desktop_{VERSION}_arm64-setup.exe")
+            tool = write_fake_7z(root / "7z", make_pe(0x8664), entries=[("alloto-desktop.exe", None)])
+            with self.assertRaisesRegex(HELPER_MODULE.InputError, "x86_64, expected aarch64"):
+                HELPER_MODULE.windows_input(
+                    installer, version=VERSION, ref=REF, sha=SHA,
+                    run_id=RUN_ID, run_attempt=ATTEMPT, arch="aarch64", seven_zip=tool,
+                )
+
+    def test_nsis_rejects_missing_size_on_non_solid_and_invalid_size_on_solid(self):
+        for solid, size in ((False, None), (True, "invalid")):
+            with self.subTest(solid=solid, size=size), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                installer = make_nsis_installer(root / "fixture.exe")
+                tool = write_fake_7z(root / "7z", make_pe(0x8664),
+                                     entries=[("alloto-desktop.exe", size)], solid=solid)
+                with self.assertRaisesRegex(HELPER_MODULE.InputError, "no valid size"):
+                    HELPER_MODULE.inspect_windows_installer(installer, tool)
+
+    def test_nsis_rejects_unproven_byte_count_or_extraction(self):
+        bundled = make_pe(0x8664)
+        for body, size, status, expected in (
+            (bundled * 2, None, 0, "exceeds the extraction bound"),
+            (bundled, len(bundled) - 1, 0, "does not match the listed size"),
+            (bundled, len(bundled) + 1, 0, "does not match the listed size"),
+            (b"", None, 0, "empty"),
+            (bundled, None, 1, "exit code 1"),
+        ):
+            with self.subTest(size=size, status=status, expected=expected), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                installer = make_nsis_installer(root / "fixture.exe")
+                tool = write_fake_7z(root / "7z", body, entries=[("alloto-desktop.exe", size)],
+                                     extraction_status=status)
+                with patch.object(HELPER_MODULE, "MAX_NSIS_EXTRACT_BYTES", 256):
+                    with self.assertRaisesRegex(HELPER_MODULE.InputError, expected):
+                        HELPER_MODULE.inspect_windows_installer(installer, tool)
+
+    def test_nsis_extraction_times_out_waiting_for_stdout(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            installer = make_nsis_installer(root / "fixture.exe")
+            tool = write_fake_7z(root / "7z", make_pe(0x8664), hang=True)
+            with patch.object(HELPER_MODULE, "NSIS_EXTRACT_TIMEOUT", 1, create=True):
+                with self.assertRaisesRegex(HELPER_MODULE.InputError, "timed out"):
+                    HELPER_MODULE.inspect_windows_installer(installer, tool)
+
+    def test_nsis_listing_rejects_symlink_payload(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             installer = make_nsis_installer(root / f"alloto-desktop_{VERSION}_x64-setup.exe")
             tool = write_fake_7z(root / "7z", make_pe(0x8664), symlink=True)
-            with self.assertRaises(HELPER_MODULE.InputError):
+            with self.assertRaisesRegex(HELPER_MODULE.InputError, "link"):
                 HELPER_MODULE.windows_input(
                     installer, version=VERSION, ref=REF, sha=SHA,
                     run_id=RUN_ID, run_attempt=ATTEMPT, arch="x86_64", seven_zip=tool,

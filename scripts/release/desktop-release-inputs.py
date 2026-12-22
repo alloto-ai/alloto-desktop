@@ -44,6 +44,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -84,6 +85,7 @@ MAX_ARTIFACT_ZIP_BYTES = 512 * 1024 * 1024
 MAX_ARTIFACT_EXTRACT_BYTES = 640 * 1024 * 1024
 MAX_ARTIFACT_MEMBERS = 4096
 MAX_NSIS_EXTRACT_BYTES = 512 * 1024 * 1024
+NSIS_EXTRACT_TIMEOUT = 300
 API_ORIGIN = "https://api.github.com"
 ARTIFACT_DIGEST = re.compile(r"^sha256:([0-9a-f]{64})$")
 USER_AGENT = "alloto-desktop-release-inputs/1"
@@ -776,9 +778,10 @@ def list_nsis_entries(seven_zip: Path, installer: Path) -> list[dict]:
     installer = require_regular(Path(installer), "Windows installer")
     try:
         completed = subprocess.run(
-            [str(tool), "l", "-slt", str(installer.resolve())],
+            [str(tool), "l", "-tNsis", "-slt", "-sccUTF-8", "-mmt=1", "--", str(installer.resolve())],
             check=False,
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             timeout=180,
         )
     except (OSError, subprocess.SubprocessError) as error:
@@ -794,6 +797,10 @@ def list_nsis_entries(seven_zip: Path, installer: Path) -> list[dict]:
             break
     if separator is None:
         fail("7-Zip did not return an NSIS entry listing")
+    header = lines[:separator]
+    if "Type = Nsis" not in header:
+        fail("7-Zip did not identify an NSIS installer")
+    solid = "Solid = +" in header
     blocks: list[dict[str, str]] = []
     current: dict[str, str] = {}
     for line in lines[separator + 1:]:
@@ -806,7 +813,7 @@ def list_nsis_entries(seven_zip: Path, installer: Path) -> list[dict]:
             key, _, value = line.partition(" = ")
             key = key.strip()
             if key and key not in current:
-                current[key] = value.strip()
+                current[key] = value if key == "Path" else value.strip()
     if current:
         blocks.append(current)
     entries = [block for block in blocks if "Path" in block]
@@ -820,10 +827,15 @@ def list_nsis_entries(seven_zip: Path, installer: Path) -> list[dict]:
         if key in seen:
             fail(f"the NSIS installer has a duplicate member: {entry['Path']!r}")
         seen.add(key)
+        if {"Symbolic Link", "Hard Link", "Copy Link"}.intersection(entry):
+            fail(f"the NSIS installer member is a link: {entry['Path']!r}")
         if entry.get("Folder") == "+":
             continue
         size_text = entry.get("Size", "")
-        if not size_text.isdigit():
+        # The NSIS handler cannot always report each member's size in a solid block.
+        if not size_text and solid and entry.get("Solid") == "+":
+            continue
+        if re.fullmatch(r"[0-9]{1,20}", size_text) is None:
             fail(f"the NSIS installer member has no valid size: {entry['Path']!r}")
         total += int(size_text)
         if total > MAX_NSIS_EXTRACT_BYTES:
@@ -844,6 +856,59 @@ def _bundled_nsis_entry(entries: list[dict], installer: Path) -> dict:
     return matches[0]
 
 
+def _stream_nsis_member(tool: Path, installer: Path, entry: dict, destination: Path) -> int:
+    limit = min(MAX_NSIS_EXTRACT_BYTES, MAX_INSTALLER_BYTES)
+    known_size = int(entry["Size"]) if entry.get("Size") else None
+    if known_size == 0:
+        fail("the listed bundled alloto-desktop.exe is empty")
+    if known_size is not None and known_size > limit:
+        fail("the bundled alloto-desktop.exe exceeds the extraction bound")
+    bound = limit if known_size is None else known_size
+    total = 0
+    timed_out = threading.Event()
+    try:
+        # Use the literal member selector, not a glob or an on-disk archive path.
+        with destination.open("xb") as output, subprocess.Popen(
+            [str(tool), "x", "-tNsis", "-so", "-y", "-bso0", "-bsp0", "-bse0", "-mmt=1",
+             "-spd", "-ssc", f"-i!{entry['Path']}", "--", str(installer.resolve())],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        ) as process:
+            def expire() -> None:
+                timed_out.set()
+                process.kill()
+
+            # A blocking pipe read (including on Windows) must not bypass the timeout.
+            deadline = threading.Timer(NSIS_EXTRACT_TIMEOUT, expire)
+            deadline.start()
+            try:
+                assert process.stdout is not None
+                while chunk := process.stdout.read1(min(256 * 1024, bound - total + 1)):
+                    total += len(chunk)
+                    if total > bound:
+                        if known_size is not None:
+                            fail("the extracted alloto-desktop.exe does not match the listed size")
+                        fail("the bundled alloto-desktop.exe exceeds the extraction bound")
+                    output.write(chunk)
+                status = process.wait()
+            finally:
+                deadline.cancel()
+                if process.poll() is None:
+                    process.kill()
+                deadline.join()
+    except OSError as error:
+        if not timed_out.is_set():
+            fail(f"7-Zip could not extract the bundled alloto-desktop.exe: {error.__class__.__name__}")
+    if timed_out.is_set():
+        fail("7-Zip timed out extracting the bundled alloto-desktop.exe")
+    if status != 0:
+        fail(f"7-Zip failed to extract the bundled alloto-desktop.exe with exit code {status}")
+    if not total:
+        fail("the extracted alloto-desktop.exe is empty")
+    if known_size is not None and total != known_size:
+        fail("the extracted alloto-desktop.exe does not match the listed size")
+    return total
+
+
 def inspect_windows_installer(installer: Path, seven_zip: Path) -> dict:
     installer = require_regular(Path(installer), "Windows installer")
     size = installer.stat().st_size
@@ -854,49 +919,10 @@ def inspect_windows_installer(installer: Path, seven_zip: Path) -> dict:
         fail(f"the Windows NSIS installer launcher is {launcher}, expected the 32-bit i386 stub")
     tool = _seven_zip_tool(seven_zip)
     entries = list_nsis_entries(tool, installer)
-    _bundled_nsis_entry(entries, installer)
-    extraction = Path(tempfile.mkdtemp(prefix="alloto-nsis-"))
-    try:
-        try:
-            os.chmod(extraction, 0o700)
-        except OSError:
-            pass
-        try:
-            completed = subprocess.run(
-                [str(tool), "x", "-y", "-aoa", f"-o{extraction}", str(installer.resolve())],
-                check=False,
-                capture_output=True,
-                timeout=300,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            fail(f"7-Zip could not extract the NSIS installer: {error.__class__.__name__}")
-        if completed.returncode not in (0, 1):
-            fail(f"7-Zip failed to extract the NSIS installer with exit code {completed.returncode}")
-        found: list[Path] = []
-        total = 0
-        for root_dir, dirs, files in os.walk(extraction, topdown=True, followlinks=False):
-            for name in dirs:
-                candidate = Path(root_dir) / name
-                info = candidate.lstat()
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
-                    fail("the NSIS extraction produced an unsafe directory entry")
-            for name in files:
-                candidate = Path(root_dir) / name
-                info = candidate.lstat()
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
-                    fail("the NSIS extraction produced a link or special file")
-                total += info.st_size
-                if total > MAX_NSIS_EXTRACT_BYTES:
-                    fail("the extracted NSIS payload exceeds the bound")
-                if name.casefold() == "alloto-desktop.exe":
-                    found.append(candidate)
-        if len(found) != 1:
-            fail(f"the NSIS extraction must contain exactly one alloto-desktop.exe, found {len(found)}")
-        bundled = found[0]
-        root_resolved = extraction.resolve()
-        bundled_resolved = bundled.resolve(strict=True)
-        if root_resolved not in bundled_resolved.parents:
-            fail("the extracted alloto-desktop.exe escapes the extraction root")
+    entry = _bundled_nsis_entry(entries, installer)
+    with tempfile.TemporaryDirectory(prefix="alloto-nsis-") as extraction:
+        bundled = Path(extraction) / "alloto-desktop.exe"
+        bundled_size = _stream_nsis_member(tool, installer, entry, bundled)
         bundled_arch = pe_machine(bundled, label="bundled alloto-desktop.exe")
         if bundled_arch not in ("x86_64", "aarch64"):
             fail(f"the bundled alloto-desktop.exe has unexpected architecture {bundled_arch}")
@@ -910,12 +936,10 @@ def inspect_windows_installer(installer: Path, seven_zip: Path) -> dict:
             "bundled": {
                 "name": "alloto-desktop.exe",
                 "sha256": sha256_file(bundled),
-                "bytes": bundled.stat().st_size,
+                "bytes": bundled_size,
                 "pe_arch": bundled_arch,
             },
         }
-    finally:
-        shutil.rmtree(extraction, ignore_errors=True)
 
 
 def windows_input(installer: Path, *, version: str, ref: str, sha: str,
