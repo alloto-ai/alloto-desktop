@@ -341,5 +341,404 @@ class ManifestValidationTests(unittest.TestCase):
                 contract.validate_source_manifest(manifest, source)
 
 
+class SingleVersionProducerTests(unittest.TestCase):
+    """The opt-in first-release producer; no pair, no build, no secret."""
+
+    NATIVE = {"ARM64": "arm64", "X64": "x86_64"}[support.RUNNER_ARCH]
+    LINKER = ("CodeDirectory v=20400 size=382 flags=0x20002(adhoc,linker-signed) "
+              "hashes=9+0 location=embedded\nSignature=adhoc\nTeamIdentifier=not set\n")
+
+    def env(self, *, arch: str | None = None, ref: str = "refs/heads/main",
+            sha: str = support.NEW_COMMIT, run_id: str = "1234567890",
+            attempt: str = "1") -> dict:
+        arch = arch or self.NATIVE
+        env = support.hosted_env(Path("<runner-temp>"))
+        env.update({
+            "RUNNER_ARCH": "ARM64" if arch == "arm64" else "X64",
+            "GITHUB_REF": ref,
+            "GITHUB_SHA": sha,
+            "GITHUB_RUN_ID": run_id,
+            "GITHUB_RUN_ATTEMPT": attempt,
+        })
+        return env
+
+    def fake_native(self, arch: str, *, lipo: str | None = None,
+                    signature: str = LINKER):
+        sealer = PREPARE_MODULE.sealer
+
+        def run(argv, **kwargs):
+            if argv[1:3] == ["lipo", "-archs"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, (lipo or f"{arch}\n").encode(), b"")
+            if argv[0] == sealer.CODESIGN and argv[1] == "-d":
+                return subprocess.CompletedProcess(argv, 0, b"", signature.encode())
+            self.fail(f"unexpected native operation: {argv}")
+
+        return run
+
+    def main(self, app: Path, arch: str, out: Path, env: dict, *,
+             version: str = "0.1.1", extra: tuple = (), native=None,
+             machine: str | None = None):
+        patches = [
+            mock.patch.object(PREPARE_MODULE.sealer.platform, "system",
+                              return_value="Darwin"),
+            mock.patch.object(PREPARE_MODULE.sealer.platform, "machine",
+                              return_value=machine or arch),
+            mock.patch.object(PREPARE_MODULE.os, "environ", env),
+        ]
+        if native is not None:
+            patches.append(mock.patch.object(PREPARE_MODULE.subprocess, "run",
+                                             side_effect=native))
+        stderr = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            with contextlib.redirect_stderr(stderr), contextlib.redirect_stdout(io.StringIO()):
+                code = PREPARE_MODULE.main([
+                    "--single-version", version, "--app", str(app),
+                    "--arch", arch, "--out", str(out), *extra,
+                ])
+        return code, stderr.getvalue()
+
+    def app(self, root: Path, arch: str, version: str = "0.1.1",
+            payload: bytes | None = None) -> Path:
+        payload = payload or (support.MACHO_X86_64 if arch == "x86_64"
+                              else support.MACHO_ARM64)
+        app = root / f"{arch}-app" / "Alloto.app"
+        support.write_app(app, version, payload=payload)
+        return app
+
+    def test_stages_both_targets_the_sealer_contract_accepts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            combined = root / "source"
+            combined.mkdir()
+            for arch in contract.SINGLE_TARGETS:
+                app = self.app(root, arch)
+                out = combined / arch
+                code, stderr = self.main(app, arch, out, self.env(arch=arch),
+                                         native=self.fake_native(arch))
+                self.assertEqual(code, 0, stderr)
+                self.assertEqual({entry.name for entry in out.iterdir()},
+                                 {contract.SINGLE_APP_NAME,
+                                  contract.SINGLE_MANIFEST_NAME})
+                manifest = json.loads(
+                    (out / contract.SINGLE_MANIFEST_NAME).read_text(encoding="utf-8"))
+                self.assertEqual(manifest["schema"], contract.SINGLE_SCHEMA)
+                self.assertEqual(manifest["kind"], contract.SINGLE_KIND)
+                self.assertEqual(manifest["version"], "0.1.1")
+                self.assertEqual(manifest["arch"], arch)
+                self.assertEqual(manifest["ref"], "refs/heads/main")
+                self.assertEqual(manifest["sha"], support.NEW_COMMIT)
+                self.assertEqual(manifest["run"],
+                                 {"id": "1234567890", "attempt": "1", "arch": arch})
+                self.assertEqual(manifest["producer"],
+                                 {"hosted": True, "native": True, "arch": arch})
+                self.assertEqual(manifest["build"],
+                                 {"origin_main": support.NEW_COMMIT,
+                                  "secret_free": True})
+                self.assertNotIn("source_pair", json.dumps(manifest))
+                self.assertNotIn("conclusion", json.dumps(manifest))
+                self.assertEqual(manifest["app"]["architectures"], arch)
+                staged = out / contract.SINGLE_APP_NAME
+                executable = staged / "Contents" / "MacOS" / contract.EXECUTABLE_NAME
+                self.assertEqual(manifest["app"]["executable_sha256"],
+                                 contract.digest_file(executable))
+                self.assertEqual(manifest["app"]["executable_bytes"],
+                                 executable.stat().st_size)
+                tree = contract.tree_digest(staged)
+                self.assertEqual(manifest["app"]["tree_sha256"], tree["sha256"])
+                self.assertEqual(manifest["app"]["tree_bytes"], tree["bytes"])
+                self.assertEqual(
+                    (out / contract.SINGLE_MANIFEST_NAME).stat().st_mode & 0o777, 0o600)
+            # The sealer-side contract accepts the two staged targets together.
+            source = contract.load_single_version(combined, "0.1.1")
+            self.assertEqual(set(source["targets"]), set(contract.SINGLE_TARGETS))
+            self.assertEqual(source["sha"], support.NEW_COMMIT)
+
+    def test_accepts_a_tag_event_ref(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            code, stderr = self.main(
+                app, self.NATIVE, out,
+                self.env(ref="refs/tags/v0.1.1"),
+                native=self.fake_native(self.NATIVE))
+            self.assertEqual(code, 0, stderr)
+            manifest = json.loads(
+                (out / contract.SINGLE_MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["ref"], "refs/tags/v0.1.1")
+
+    def test_refuses_a_non_hosted_or_mismatched_native_runner(self):
+        mutations = {
+            "no actions": lambda env: env.pop("GITHUB_ACTIONS"),
+            "self hosted": lambda env: env.update(RUNNER_ENVIRONMENT="self-hosted"),
+            "not macOS": lambda env: env.update(RUNNER_OS="Linux"),
+            "other repo": lambda env: env.update(GITHUB_REPOSITORY="someone/else"),
+            "unknown runner arch": lambda env: env.update(RUNNER_ARCH="SPARC"),
+            "runner arch mismatch": lambda env: env.update(RUNNER_ARCH="X64"),
+            "tart": lambda env: env.update(TART_CI="1"),
+        }
+        if self.NATIVE != "arm64":
+            mutations["runner arch mismatch"] = lambda env: env.update(RUNNER_ARCH="ARM64")
+        for label, mutate in mutations.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = self.app(root, self.NATIVE)
+                out = root / "out"
+                env = self.env()
+                mutate(env)
+                code, stderr = self.main(
+                    app, self.NATIVE, out, env,
+                    native=mock.Mock(side_effect=AssertionError("native tool ran")))
+                self.assertEqual(code, 2)
+                self.assertIn("FAIL:", stderr)
+                self.assertFalse(out.exists())
+
+    def test_refuses_a_native_machine_that_does_not_match_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            foreign = "x86_64" if self.NATIVE == "arm64" else "arm64"
+            code, _ = self.main(
+                app, self.NATIVE, out, self.env(), machine=foreign,
+                native=mock.Mock(side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2)
+            self.assertFalse(out.exists())
+
+    def test_refuses_missing_or_unsafe_event_provenance(self):
+        cases = {
+            "missing ref": lambda env: env.pop("GITHUB_REF"),
+            "branch ref": lambda env: env.update(GITHUB_REF="refs/heads/feature"),
+            "missing sha": lambda env: env.pop("GITHUB_SHA"),
+            "short sha": lambda env: env.update(GITHUB_SHA="abc"),
+            "missing run": lambda env: env.pop("GITHUB_RUN_ID"),
+            "missing attempt": lambda env: env.pop("GITHUB_RUN_ATTEMPT"),
+            "run override": None,
+        }
+        for label, mutate in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = self.app(root, self.NATIVE)
+                out = root / "out"
+                env = self.env()
+                extra: tuple = ()
+                if mutate is None:
+                    extra = ("--run-id", "999")
+                else:
+                    mutate(env)
+                code, _ = self.main(
+                    app, self.NATIVE, out, env, extra=extra,
+                    native=mock.Mock(side_effect=AssertionError("native tool ran")))
+                self.assertEqual(code, 2)
+                self.assertFalse(out.exists())
+
+    def test_refuses_pair_options_plan_and_missing_required_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            cases = {
+                "plan": ("--plan",),
+                "pair": ("--output", str(root / "pair")),
+                "bins": ("--bins-dir", str(root / "bins")),
+            }
+            for label, extra in cases.items():
+                with self.subTest(label=label):
+                    code, _ = self.main(
+                        app, self.NATIVE, out, self.env(), extra=extra,
+                        native=mock.Mock(side_effect=AssertionError("native tool ran")))
+                    self.assertEqual(code, 2)
+                    self.assertFalse(out.exists())
+            for label, argv in {
+                "no app": ["--single-version", "0.1.1", "--arch", self.NATIVE,
+                           "--out", str(out)],
+                "no arch": ["--single-version", "0.1.1", "--app", str(app),
+                            "--out", str(out)],
+                "no out": ["--single-version", "0.1.1", "--app", str(app),
+                           "--arch", self.NATIVE],
+            }.items():
+                with self.subTest(label=label), contextlib.redirect_stderr(io.StringIO()):
+                    with mock.patch.object(PREPARE_MODULE.os, "environ", self.env()):
+                        self.assertEqual(PREPARE_MODULE.main(argv), 2)
+                self.assertFalse(out.exists())
+
+    def test_out_and_app_require_single_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = PREPARE_MODULE.main(["--out", str(root / "out")])
+            self.assertEqual(code, 2)
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = PREPARE_MODULE.main(["--app", str(app),
+                                            "--verify-source", str(root / "source")])
+            self.assertEqual(code, 2)
+
+    def test_refuses_wrong_version_before_staging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE, version="0.1.0")
+            out = root / "out"
+            code, stderr = self.main(
+                app, self.NATIVE, out, self.env(), version="0.1.1",
+                native=mock.Mock(side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2)
+            self.assertIn("CFBundleShortVersionString", stderr)
+            self.assertFalse(out.exists())
+
+    def test_refuses_a_thin_macho_mislabelled_for_the_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            foreign = support.MACHO_X86_64 if self.NATIVE == "arm64" else support.MACHO_ARM64
+            app = self.app(root, self.NATIVE, payload=foreign)
+            out = root / "out"
+            code, _ = self.main(
+                app, self.NATIVE, out, self.env(),
+                native=self.fake_native(self.NATIVE))
+            self.assertEqual(code, 2)
+            self.assertFalse(out.exists())
+
+    def test_refuses_lipo_mismatch_developer_id_and_test_endpoint_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            for label, native in {
+                "lipo": self.fake_native(
+                    self.NATIVE, lipo="x86_64\n" if self.NATIVE == "arm64" else "arm64\n"),
+                "developer id": self.fake_native(
+                    self.NATIVE,
+                    signature="Authority=Developer ID Application: Secret (AB12CD34EF)\n"
+                              "TeamIdentifier=AB12CD34EF\n"),
+            }.items():
+                with self.subTest(label=label):
+                    code, _ = self.main(app, self.NATIVE, out, self.env(), native=native)
+                    self.assertEqual(code, 2)
+                    self.assertFalse(out.exists())
+            test_endpoint = root / "marker-app" / "Alloto.app"
+            support.write_app(test_endpoint, "0.1.1",
+                              payload=(support.MACHO_X86_64 if self.NATIVE == "x86_64"
+                                       else support.MACHO_ARM64) +
+                              contract.TEST_ENDPOINT_MARKER)
+            code, _ = self.main(test_endpoint, self.NATIVE, out, self.env(),
+                                native=self.fake_native(self.NATIVE))
+            self.assertEqual(code, 2)
+            self.assertFalse(out.exists())
+
+    def test_refuses_an_existing_out_symlinked_app_or_secret_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            native = self.fake_native(self.NATIVE)
+            out = root / "out"
+            out.mkdir()
+            (out / "keep").write_text("x", encoding="utf-8")
+            code, _ = self.main(app, self.NATIVE, out, self.env(), native=native)
+            self.assertEqual(code, 2)
+            self.assertTrue((out / "keep").exists())
+
+            linked = root / "linked-app" / "Alloto.app"
+            support.write_app(linked, "0.1.1")
+            (linked / "Contents" / "Resources").mkdir(parents=True, exist_ok=True)
+            (linked / "Contents" / "Resources" / "alias").symlink_to(
+                linked / "Contents" / "Info.plist")
+            fresh = root / "linked-out"
+            code, _ = self.main(linked, self.NATIVE, fresh, self.env(),
+                                native=native)
+            self.assertEqual(code, 2)
+            self.assertFalse(fresh.exists())
+
+            env = self.env()
+            env["APPLE_CERTIFICATE"] = "x"
+            secret_out = root / "secret-out"
+            code, stderr = self.main(app, self.NATIVE, secret_out, env,
+                                     native=mock.Mock(
+                                         side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2)
+            self.assertIn("secret-free", stderr)
+            self.assertFalse(secret_out.exists())
+
+    def test_detects_a_copy_that_changes_the_staged_tree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            original = PREPARE_MODULE.shutil.copytree
+
+            def tamper(source, destination, *args, **kwargs):
+                result = original(source, destination, *args, **kwargs)
+                if Path(destination) == out / contract.SINGLE_APP_NAME:
+                    resources = Path(destination) / "Contents" / "Resources"
+                    resources.mkdir(parents=True, exist_ok=True)
+                    (resources / "extra").write_bytes(b"x")
+                return result
+
+            with mock.patch.object(PREPARE_MODULE.shutil, "copytree",
+                                   side_effect=tamper):
+                code, _ = self.main(app, self.NATIVE, out, self.env(),
+                                    native=self.fake_native(self.NATIVE))
+            self.assertEqual(code, 2)
+            self.assertFalse(out.exists())
+
+    def test_rejects_out_at_or_inside_app_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            alias = root / "alias"
+            alias.symlink_to(app, target_is_directory=True)
+            before = sorted(path.relative_to(app).as_posix() for path in app.rglob("*"))
+            native = mock.Mock(side_effect=AssertionError("native tool ran"))
+            for label, out in {
+                "app itself": app,
+                "contents": app / "Contents",
+                "nested": app / "Contents" / "MacOS" / "out",
+                "symlink alias": alias / "Contents" / "out",
+            }.items():
+                with self.subTest(label=label):
+                    existed = out.exists()
+                    code, _ = self.main(app, self.NATIVE, out, self.env(),
+                                        native=native)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out.exists(), existed)
+            after = sorted(path.relative_to(app).as_posix() for path in app.rglob("*"))
+            self.assertEqual(before, after)
+            native.assert_not_called()
+
+    def test_rejects_deep_out_under_samefile_app_alias_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self.app(Path(tmp), self.NATIVE)
+            alias = app.with_name(app.name.upper())
+            if not alias.exists():
+                self.skipTest("filesystem is case sensitive")
+            self.assertTrue(app.samefile(alias))
+            first_missing = alias / "Contents" / "new"
+            code, stderr = self.main(
+                app, self.NATIVE, first_missing / "deep" / "out", self.env(),
+                native=mock.Mock(side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2, stderr)
+            self.assertIn("inside --app", stderr)
+            self.assertFalse(first_missing.exists())
+
+    def test_records_the_event_sha_as_origin_main_not_a_pair_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            out = root / "out"
+            sha = "4" * 40
+            code, stderr = self.main(
+                app, self.NATIVE, out, self.env(ref="refs/tags/v0.1.1", sha=sha),
+                native=self.fake_native(self.NATIVE))
+            self.assertEqual(code, 0, stderr)
+            manifest = json.loads(
+                (out / contract.SINGLE_MANIFEST_NAME).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["sha"], sha)
+            self.assertEqual(manifest["build"]["origin_main"], sha)
+            self.assertEqual(set(manifest["build"]), {"origin_main", "secret_free"})
+            self.assertTrue(manifest["build"]["secret_free"])
+
+
 if __name__ == "__main__":
     unittest.main()
