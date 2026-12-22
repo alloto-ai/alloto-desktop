@@ -13,7 +13,7 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 - 一个客户端名单的代码注册表，以及 README 与它的对照测试；
 - `alloto-desktop status`：不开窗口，只输出一个 JSON 安装报告；
 - CI 骨架：七个固定版本的托管 runner 镜像都跑编译、测试和实际可执行文件的最低系统检查；
-  其中五个已验证镜像的截图抓取与校验是必需检查，另外两个镜像的截图暂时是非阻塞试运行。
+  其中五个镜像还必须抓到并校验一张真实窗口截图。
 
 **这是安装状态里程碑，不是完整产品。** 目前唯一受支持的安装证据是 Windows 卸载注册表中
 匹配的 `DisplayName`（只读，分别查询当前用户、本机的 32/64 位视图）。不会探测任何文件系统
@@ -76,7 +76,8 @@ rust-toolchain.toml           固定的 Rust 工具链
 crates/alloto-core/           客户端注册表与只读安装状态
 crates/alloto-desktop/        GPUI 窗口、探针模式与 `status` 命令
 .github/workflows/ci.yml      必过检查与 ci-gate 汇总
-.github/workflows/desktop-probe.yml  PR/候选构建调用的必需截图与校验工作流
+.github/workflows/desktop-probe.yml  单个托管镜像的检查与截图，由 ci.yml 调用
+.github/mergespan.toml        合并队列要求的检查（`ci-full`）
 ```
 
 GPUI 来自 `zed-industries/gpui`，固定在完整 commit
@@ -94,12 +95,10 @@ GPUI 来自 `zed-industries/gpui`，固定在完整 commit
   `macos-26-intel`（macOS 26，Intel）、`windows-2025`、`windows-11-arm`。标签写死具体版本，
   不用 `*-latest`；GitHub 下线最老镜像时，换成下一个最老的托管镜像。`xcode-27` 是当前
   GitHub 公开托管提供的 macOS 27（Apple 芯片）镜像标签，所以不以 `macos-` 开头。
-- 截图是 **临时的 5+2 安排**：`macos-15`、`macos-15-intel`、`xcode-27`、
-  `windows-2022`、`windows-2025` 的截图抓取、PNG 校验和上传是必需检查；`macos-26-intel`、
-  `windows-11-arm` 的截图只是明确标注的非阻塞试运行。两个试运行镜像的
-  fmt、clippy、nextest、构建和实际可执行文件最低系统检查同样是严格必需的，缺一不可。
-  等两个镜像的截图证明稳定后，用后续改动把截图重新变成七个全部必需；本地或本次改动
-  不会降低编译/测试/最低系统门槛，也不修改任何 GitHub 设置。
+- `macos-15`、`macos-15-intel`、`xcode-27`、`windows-2022`、`windows-2025` 的截图抓取、
+  PNG 校验和上传是必需检查。`macos-26-intel`、`windows-11-arm` 不截图（试运行两百多次
+  没有一次成功），它们的 fmt、clippy、nextest、构建和实际可执行文件最低系统检查同样
+  严格必需。
 - 维护者注意：等 GitHub 提供 `macos-27` 标签后，把 `xcode-27` 换成 `macos-27`。后续 D4
   里程碑使用同一个 `xcode-27` 标签；D4 受依赖门控，本次不创建。
 - macOS 12 和 Windows 10 1903 本身没有在 CI 里启动测试；上面的实测范围是当前能拿到的
@@ -127,42 +126,43 @@ CI 的依赖解析命令都带 `--locked`，只使用 `Cargo.lock` 里锁定的�
 cargo run -p alloto-desktop
 ```
 
-D0 只做构建和纯逻辑测试；真实窗口只在 CI 的七个平台 job 和手动运行时启动。
+D0 只做构建和纯逻辑测试；真实窗口只在 CI 的平台 job 和手动运行时启动。
 
 ## CI
 
-`.github/workflows/ci.yml` 保留 MergeSpan 队列需要的 `ci` 检查，并新增真正的汇总检查
-`ci-gate`。`ci` 只在 `ci-gate` 成功时通过，所以队列仍然经由 `ci` 间接执行全部检查。
-`ci` 是唯一需要配置的必需状态，七个平台 job 不单独作为必需检查。
+GitHub 托管的 macOS 机器整个组织同时最多用五台，还经常缺货，所以只在决定能不能合并的
+地方跑：
 
-- `changes`：只解析是否需要跑 README 对照检查。PR 读取改动路径；队列候选 push、定时
-  和手动运行一律全量。过滤结果为空或异常时按“在范围内”处理（fall closed），不会因为
-  范围不明而跳过检查；
+| 改动 | PR | 合并队列的候选 |
+| --- | --- | --- |
+| 产品代码 | Linux + 3 个 Windows job | Linux + 3 个 Windows job + 4 个 macOS job |
+| 只改 `scripts/`、`packaging/`、其他 workflow | 只有 Linux | 只有 Linux |
+
+每周定时和手动运行总是跑全套。
+
+- `changes`：判断改动范围。候选和 PR 的检出都是以 `main` 为第一父提交的合并提交，所以
+  直接看它相对第一父提交改了哪些文件。只有全部文件都在豁免名单里才跳过七个平台 job；
+  名单外的路径、空 diff 或命令失败一律按产品代码处理。豁免名单写在这个 job 里，平台 job
+  或 Rust 测试开始读取 `scripts/`、`packaging/` 下的文件时，要把它从名单里去掉；
 - `actionlint`：workflow 语法检查，每个事件都跑；
-- `readme-parity`：只编译 `alloto-core`，运行 README 与代码注册表的对照测试；这是唯一
-  按路径裁剪的检查，PR 明确判定为范围外时才允许跳过；
+- `readme-parity`：只编译 `alloto-core`，运行 README 与代码注册表的对照测试；PR 明确
+  判定为范围外时才允许跳过；
 - `screenshots-macos-15`、`screenshots-macos-15-intel`、`screenshots-windows-2022`、
   `screenshots-xcode-27`、`screenshots-macos-26-intel`、`screenshots-windows-2025`、
   `screenshots-windows-11-arm`：七个具名 job，各自调用一次可复用的
-  `desktop-probe.yml`，镜像标签写死为真实托管镜像。**每个 PR 都跑全部七个镜像，包括
-  只改文档的 PR。** 每个 job 在同一台 runner 上按顺序完成：
-  `cargo fmt --all --check`、
+  `desktop-probe.yml`，镜像标签写死为真实托管镜像。每个 job 在同一台 runner 上按顺序
+  完成：`cargo fmt --all --check`、
   `cargo clippy --locked --workspace --all-targets -- -D warnings`、
   `cargo nextest run --locked --workspace --profile ci`、构建真实可执行文件、检查
-  可执行文件里写死的最低系统。然后只有五个已验证镜像
-  （`macos-15`、`macos-15-intel`、`xcode-27`、`windows-2022`、
-  `windows-2025`）必须抓屏、校验 PNG 并上传；`macos-26-intel`、`windows-11-arm`
-  也会尝试抓屏，但截图失败只保留日志、不发布无效 PNG、不阻塞 job，
-  它们的编译/测试/构建/最低系统检查仍然严格必需。Rust 检查和截图在同一个 job 内完成，
-  避免同一平台重复构建；
-- `ci-gate`：`always()` 汇总全部十个上游结果。`changes` 和 `actionlint` 必须是
-  `success`；`readme-parity` 只允许“PR + 范围解析成功 + 明确为范围外”的 `skipped`；
-  七个平台 job 必须全部 `success`；其中五个截图必需镜像还必须各自带有以 `https://`
-  开头的非空 artifact URL，两个试运行镜像允许没有截图或截图失败（仍会明确标注为
-  试运行）。任一 runner 缺失、平台 job 失败/取消/跳过、可执行文件检查失败、必需截图
-  校验失败或必需上传缺失都会失败；
-- `ci`：`needs: ci-gate`，复核 `ci-gate.result == success`，作为 MergeSpan 和分支保护
-  要求的唯一必需状态。
+  可执行文件里写死的最低系统，再抓屏、校验 PNG 并上传（`macos-26-intel`、
+  `windows-11-arm` 除外）。`screenshots-macos-15` 另外跑无窗口的 UI harness 和 25 项
+  写配置测试，省下两台 macOS 机器；
+- `ci-gate`：`always()` 汇总全部上游结果。它按事件和改动范围算出每个 job 应该是
+  `success` 还是 `skipped`，不符就失败；五个截图镜像跑了就必须带有以 `https://` 开头的
+  非空 artifact URL，`macos-15` 跑了就必须两组附加测试都通过；
+- `ci`：复核 `ci-gate.result == success`，是 `main` 的 ruleset 对 PR 要求的必需状态；
+- `ci-full`：同样复核 `ci-gate`，但只在候选上产生，是 MergeSpan 要求的检查。PR 上没有
+  成功的 `ci-full`，所以 MergeSpan 不会拿没跑过 macOS 的 PR 结果直接合并。
 
 Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改用户级
 `~/.cargo`。每周一定时全量跑一次。PR 使用 `pull_request`（不是
@@ -170,22 +170,17 @@ Windows 上只把编译目录 `target` 排除出 Defender 实时扫描，不改�
 GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 的
 “Approve and run workflows”流程决定是否执行。
 
-## 托管 runner 自动截图与窗口校验（临时 5 必需 + 2 试运行）
+## 托管 runner 自动截图与窗口校验
 
 `.github/workflows/desktop-probe.yml` 是可复用工作流，`ci.yml` 用七个具名 job 各调用
 一次，分别对应 `macos-15`、`macos-15-intel`、`windows-2022`、`xcode-27`、
 `macos-26-intel`、`windows-2025`、`windows-11-arm`。可复用调用的布尔输入
-`screenshot_required` 默认 `true`；`ci.yml` 只对 `macos-26-intel`、`windows-11-arm`
-传 `false`。它：
+`screenshot` 默认 `true`；`ci.yml` 只对 `macos-26-intel`、`windows-11-arm` 传 `false`。
+它：
 
-- 由 `ci.yml` 在每个 PR、队列候选 push、定时和手动运行上调用，每次跑全部七个镜像；
-  候选和只改文档的 PR 都不依赖 diff 跳过任何平台检查。七个镜像的截图都会尝试，
-  但只有五个已验证镜像的截图失败会让检查失败；
-- 也可直接 `workflow_dispatch` 手动运行，并在输入里选择要排查的单个镜像和是否需要
-  截图；工作流本身不再监听 `pull_request`，避免 PR 和可复用调用重复跑两遍；
-- `screenshot_required: true` 时，抓屏、PNG 校验、上传和 summary 都 fail-closed；为
-  `false` 时，只有这三项截图工作允许失败（step 级 `continue-on-error`），job 的其余
-  检查仍然必需，且编译/测试/构建/最低系统失败照样让 job 失败；
+- 由 `ci.yml` 按上面的表调用；也可直接 `workflow_dispatch` 手动运行，在输入里选择要排查
+  的单个镜像。工作流本身不监听 `pull_request`，避免重复跑两遍；
+- `screenshot: true` 时，抓屏、PNG 校验、上传和 summary 都 fail-closed；
 - 在每个镜像上先跑 fmt、clippy、nextest，再构建实际可执行文件；macOS 读取
   `LC_BUILD_VERSION` 的 minos（必须是 12.0），Windows 读取可执行文件里嵌入的清单
   （必须声明 Windows 10），不是只检查源文件或编译参数；
@@ -200,20 +195,15 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
   背景和三个标记块，且三块在同一行、顺序正确、间距合理。空白图、只有 runner 桌面、
   或无关桌面图都会失败；
 - 只有校验通过后才上传**那一张准确的 PNG**；上传步骤既没有 `always()`，也要求抓屏
-  step 的 outcome 是 success，校验失败不会发布失败或可疑的截图。在五个必需镜像上，
-  上传不到文件或拿不到 artifact URL 都会让 job 失败；两个试运行镜像的抓屏或上传失败
-  只让截图步骤记为 failure outcome，job 仍可 success。失败时另传一个只含探针
-  stdout/stderr 日志的 diagnostics artifact（条件同时识别 job failure 和试运行抓屏的
-  outcome=failure），不包含 PNG、进程列表、命令行、环境变量或任何凭据。summary 只在
-  截图真正上传成功后给出链接，绝不链接不存在的图片，并明确标注 required 还是 trial；
-  `ci-gate` 再独立确认五个必需镜像的非空 `https://` 链接；
+  step 的 outcome 是 success，校验失败不会发布失败或可疑的截图。上传不到文件或拿不到
+  artifact URL 都会让 job 失败。失败时另传一个只含探针 stdout/stderr 日志的 diagnostics
+  artifact，不包含 PNG、进程列表、命令行、环境变量或任何凭据。summary 只在截图真正上传
+  成功后给出链接，绝不链接不存在的图片；`ci-gate` 再独立确认五个截图镜像的非空
+  `https://` 链接；
 - 不修改任何客户端或用户配置，不读 secret，只有 `contents: read`，没有
   `pull_request_target`，只使用 GitHub 托管 runner；
 - 截图来自真实窗口，但通过只代表“截图里确实有探针窗口和标记”，不是完整 UI 测试，
-  也不代替后续功能验收；试运行通过也还没有把该镜像升级成必需截图。
-- 这是临时的 5+2 状态：两个试运行镜像证明截图稳定后，用后续改动把它们的
-  `screenshot_required` 改回 `true`，恢复七个截图全部必需。本次不改任何 GitHub
-  设置，不使用 secret 或写 token，不发布也不 push。
+  也不代替后续功能验收。
 
 本地调试探针本身（不会自动抓屏；仅在需要时手动执行）：
 

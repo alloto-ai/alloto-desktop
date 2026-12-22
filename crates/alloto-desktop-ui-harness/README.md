@@ -57,7 +57,8 @@ action of Clients, Results, Steps, and Settings fully inside the viewport at
 overflowing horizontally; Shift+Tab reveals the newly focused control; and the
 results summary is the same count object the rows use.
 
-GitHub Actions runs this harness in the `UI harness` job of `ci.yml`.
+GitHub Actions runs this harness in the `macos-15` desktop job (`macos_suites`
+in `.github/workflows/desktop-probe.yml`) on merge-queue candidates.
 
 The harness generates its own `Cargo.lock` and `target/`; both are ignored.
 
@@ -98,7 +99,7 @@ The harness generates its own `Cargo.lock` and `target/`; both are ignored.
    The ordinary launch disables Continue with an explanation until this lands.
 4. Add `gpui = { workspace = true, features = ["test-support"] }` as a
    dev-dependency when the shared Cargo files are free, then move the headless
-   tests into the main workspace (the `UI harness` job already runs them).
+   tests into the main workspace (the `macos-15` CI job already runs them).
 5. Remove the module-level `dead_code` allowance once every screen is reachable
    from the production app.
 6. Add the visual baseline/screenshot checks in the host CI workflow (D0 owns
