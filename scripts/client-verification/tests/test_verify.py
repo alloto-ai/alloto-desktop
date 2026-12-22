@@ -543,6 +543,21 @@ class OfficialClientAcceptanceLedgerTests(unittest.TestCase):
         self.assertIn('client="$CLIENT"', block)
         self.assertIn('configure --client "$client"', block)
 
+    def test_profile_allows_libc_page_size_sysctl_and_canary_checks_it(self) -> None:
+        workflow = (
+            REPO_ROOT / ".github" / "workflows" / "desktop-official-client-acceptance.yml"
+        ).read_text(encoding="utf-8")
+        profile = workflow.split("cat >\"$profile_template\" <<'SB'\n", 1)[1]
+        profile = profile.split("\n          SB\n", 1)[0]
+        sysctl_rule = profile.split("(allow sysctl-read ", 1)[1].split(")", 1)[0]
+        self.assertIn('"hw.pagesize"', sysctl_rule)
+        self.assertIn('"hw.pagesize_compat"', sysctl_rule)
+        self.assertNotIn("(allow sysctl-read)", profile)
+        block = workflow.split("- name: Prove the client sandbox controls", 1)[1]
+        block = block.split("- name: Run the official client proof", 1)[0]
+        self.assertIn("sysconf(_SC_PAGESIZE)", block)
+        self.assertIn('sysctlbyname("kern.maxproc"', block)
+
 
 class ManualMatrixTests(unittest.TestCase):
     def _client(self, client_id: str) -> dict:

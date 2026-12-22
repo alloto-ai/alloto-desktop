@@ -494,10 +494,13 @@ jobs:
           (allow file-read-metadata (literal "/System") (literal "/usr"))
           (allow process-exec (literal (param "EXEC")))
           (allow process-info* (target self))
+          ; libc getpagesize() reads the legacy HW_PAGESIZE MIB by number,
+          ; whose XNU name is hw.pagesize_compat rather than hw.pagesize.
           (allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.logicalcpu"
             "hw.logicalcpu_max" "hw.physicalcpu" "hw.physicalcpu_max" "hw.memsize"
-            "hw.pagesize" "hw.cachelinesize" "hw.machine" "hw.cputype" "hw.cpusubtype"
-            "kern.osrelease" "kern.osversion" "kern.ostype" "kern.osproductversion"))
+            "hw.pagesize" "hw.pagesize_compat" "hw.cachelinesize" "hw.machine"
+            "hw.cputype" "hw.cpusubtype" "kern.osrelease" "kern.osversion"
+            "kern.ostype" "kern.osproductversion"))
           (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
           (allow file-read* (subpath (param "STATE")) (literal (param "WORK"))
             (literal (param "READONLY")))
@@ -638,6 +641,7 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
+          #include <sys/sysctl.h>
           #include <unistd.h>
 
           static void deny(int result) {
@@ -659,6 +663,13 @@ jobs:
 
           int main(int argc, char **argv) {
               assert(argc == 9);
+              long page_size = sysconf(_SC_PAGESIZE);
+              assert(page_size > 0 && (page_size & (page_size - 1)) == 0);
+              int maxproc = 0;
+              size_t maxproc_size = sizeof maxproc;
+              errno = 0;
+              assert(sysctlbyname("kern.maxproc", &maxproc, &maxproc_size, NULL, 0) == -1);
+              assert(errno == EPERM || errno == EACCES);
               void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW);
               assert(lib);
               int (*check)(pid_t, const char *, int, ...) = dlsym(lib, "sandbox_check");
