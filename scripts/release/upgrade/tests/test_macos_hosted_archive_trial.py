@@ -144,6 +144,111 @@ def write_manifest(directory: Path, manifest: dict) -> Path:
     return path
 
 
+SEALED_OLD_COMMIT = "1" * 40
+SEALED_NEW_COMMIT = "2" * 40
+SEALED_OLD_EXECUTABLE = "b" * 64
+SEALED_NEW_EXECUTABLE = "c" * 64
+
+
+def sealed_fixture(directory: Path, *, arch: str = "arm64",
+                   runner_arch: str = "ARM64") -> tuple[Path, Path, str, dict]:
+    """Create a fake post-signing output tree and sealed manifest."""
+    artifact = "aarch64" if arch == "arm64" else "x64"
+    root = directory / "sealed"
+    root.mkdir()
+    old_version, new_version = "0.1.64", "0.1.72"
+    old_dmg = root / f"Alloto_{old_version}_{artifact}.dmg"
+    old_archive = root / f"Alloto_{old_version}_{artifact}.app.tar.gz"
+    new_dmg = root / f"Alloto_{new_version}_{artifact}.dmg"
+    new_archive = root / f"Alloto_{new_version}_{artifact}.app.tar.gz"
+    old_dmg.write_bytes(b"sealed old dmg\n")
+    old_archive.write_bytes(b"sealed old archive\n")
+    new_dmg.write_bytes(b"sealed new dmg\n")
+    new_archive.write_bytes(b"sealed new archive\n")
+    for path in (old_dmg, old_archive, new_dmg, new_archive):
+        os.chmod(path, 0o600)
+
+    def digest(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    document = {
+        "schema": "alloto-macos-signing-sealed/v1",
+        "kind": "alloto-macos-signing-sealed",
+        "source_manifest_sha256": "a" * 64,
+        "run": {
+            "repository": "alloto-ai/alloto-desktop",
+            "arch": arch,
+            "id": "9876543210",
+            "attempt": "2",
+        },
+        "provenance": {
+            "runner_environment": "github-hosted",
+            "runner_arch": runner_arch,
+            "native_arch": arch,
+            "github_sha": SEALED_NEW_COMMIT,
+            "github_ref": "refs/heads/main",
+        },
+        "identity_masked": True,
+        "apps_notarized_and_stapled": True,
+        "old": {
+            "version": old_version,
+            "commit": SEALED_OLD_COMMIT,
+            "dmg": old_dmg.name,
+            "dmg_bytes": old_dmg.stat().st_size,
+            "dmg_sha256": digest(old_dmg),
+            "archive": old_archive.name,
+            "archive_bytes": old_archive.stat().st_size,
+            "archive_sha256": digest(old_archive),
+            "app_executable_sha256": SEALED_OLD_EXECUTABLE,
+        },
+        "new": {
+            "version": new_version,
+            "commit": SEALED_NEW_COMMIT,
+            "dmg": new_dmg.name,
+            "dmg_bytes": new_dmg.stat().st_size,
+            "dmg_sha256": digest(new_dmg),
+            "archive": new_archive.name,
+            "archive_bytes": new_archive.stat().st_size,
+            "archive_sha256": digest(new_archive),
+            "app_executable_sha256": SEALED_NEW_EXECUTABLE,
+        },
+        "probes": {},
+        "non_claims": [],
+    }
+    path = root / "sealed-manifest.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    os.chmod(path, 0o600)
+    return root, path, hashlib.sha256(path.read_bytes()).hexdigest(), document
+
+
+def tools_fixture(directory: Path, *, arch: str = "arm64") -> Path:
+    root = directory / "tools"
+    root.mkdir()
+    paths = {}
+    for name in ("rust_test", "window_id", "window_foreground", "ocr_helper"):
+        path = root / name
+        path.write_bytes(f"#!/bin/sh\n# {name}\nexit 0\n".encode())
+        os.chmod(path, 0o700)
+        paths[name] = path
+    output = root / "prebuilt-tools.json"
+    MODULE.PREBUILT.write_manifest(
+        arch=arch,
+        rust_test=paths["rust_test"],
+        window_id=paths["window_id"],
+        window_foreground=paths["window_foreground"],
+        ocr_helper=paths["ocr_helper"],
+        output=output,
+    )
+    return output
+
+
+def sealed_environ(runner_temp: Path, source: Path, **overrides) -> dict:
+    environ = hosted_environ(runner_temp, source, **overrides)
+    environ["GITHUB_REF"] = "refs/heads/main"
+    environ["GITHUB_SHA"] = SEALED_NEW_COMMIT
+    return environ
+
+
 class InputTests(unittest.TestCase):
     def test_the_example_manifest_is_a_complete_archive_only_caller_input(self):
         environ = hosted_environ(Path("/tmp/runner-temp"), Path("/tmp/source"))
@@ -216,6 +321,84 @@ class InputTests(unittest.TestCase):
         directory = make_directory(self)
         path = write_manifest(directory, manifest_for())
         self.assertRaises(MODULE.DriverError, MODULE.load_input, path, {})
+
+
+class SealedInputTests(unittest.TestCase):
+    def setUp(self):
+        self.base = make_directory(self)
+        self.runner_temp = self.base / "work" / "_temp"
+        self.source = self.base / "work" / "source"
+        for path in (self.runner_temp, self.source):
+            path.mkdir(parents=True)
+        self.environ = sealed_environ(self.runner_temp, self.source)
+        self.root, self.path, self.sha, self.document = sealed_fixture(self.base)
+
+    def write(self, document: dict) -> tuple[Path, str]:
+        path = self.root / "sealed-manifest.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        os.chmod(path, 0o600)
+        return path, hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_one_same_job_sealed_manifest_binds_the_post_signing_files(self):
+        facts = MODULE.load_sealed_input(
+            self.path, self.sha, self.root, self.environ
+        )
+        self.assertEqual(facts["source"], MODULE.SEALED_SOURCE)
+        self.assertEqual(facts["run"]["arch"], "arm64")
+        self.assertEqual(facts["sealed"]["manifest_sha256"], self.sha)
+        self.assertEqual(facts["old"]["commit"], SEALED_OLD_COMMIT)
+        self.assertEqual(facts["new"]["commit"], SEALED_NEW_COMMIT)
+        self.assertEqual(facts["old"]["dmg"]["executable_sha256"],
+                         SEALED_OLD_EXECUTABLE)
+        self.assertEqual(facts["new"]["archive"]["executable_sha256"],
+                         SEALED_NEW_EXECUTABLE)
+        self.assertEqual(facts["new"]["dmg"]["artifact_arch"], "aarch64")
+
+    def test_the_manifest_digest_must_come_from_the_actual_file(self):
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_sealed_input(self.path, "0" * 64, self.root, self.environ)
+
+    def test_the_run_main_ref_sha_arch_and_commits_are_bound(self):
+        cases = (
+            lambda doc: doc["run"].update(id="123"),
+            lambda doc: doc["run"].update(attempt="3"),
+            lambda doc: doc["run"].update(arch="x86_64"),
+            lambda doc: doc["provenance"].update(github_ref="refs/heads/dev"),
+            lambda doc: doc["provenance"].update(github_sha="3" * 40),
+            lambda doc: doc["new"].update(commit="3" * 40),
+            lambda doc: doc.update(identity_masked=False),
+            lambda doc: doc.update(apps_notarized_and_stapled=False),
+        )
+        for mutation in cases:
+            with self.subTest(mutation=mutation):
+                document = json.loads(json.dumps(self.document))
+                mutation(document)
+                path, sha = self.write(document)
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_sealed_input(path, sha, self.root, self.environ)
+
+    def test_old_and_new_must_be_distinct_post_signing_outputs(self):
+        cases = (
+            lambda doc: doc["old"].update(version="0.1.72"),
+            lambda doc: doc["old"].update(commit=SEALED_NEW_COMMIT),
+            lambda doc: doc["new"].update(dmg_sha256=doc["old"]["dmg_sha256"]),
+            lambda doc: doc["new"].update(
+                app_executable_sha256=SEALED_OLD_EXECUTABLE),
+            lambda doc: doc["new"].update(dmg="other.dmg"),
+        )
+        for mutation in cases:
+            with self.subTest(mutation=mutation):
+                document = json.loads(json.dumps(self.document))
+                mutation(document)
+                path, sha = self.write(document)
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_sealed_input(path, sha, self.root, self.environ)
+
+    def test_the_sealed_root_must_be_a_real_directory(self):
+        link = self.base / "sealed-link"
+        link.symlink_to(self.root, target_is_directory=True)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_sealed_input(self.path, self.sha, link, self.environ)
 
 
 class ReceiptTests(unittest.TestCase):
@@ -513,7 +696,9 @@ class OrchestrationTests(unittest.TestCase):
         return result
 
     def fake_native(self, *, phase, workspace, artifact_kind, path, sha256, size,
-                    version, executable_sha256=None):
+                    version, executable_sha256=None, window_id=None,
+                    window_foreground=None, ocr_helper=None,
+                    external_failure=False):
         self.calls.append({
             "phase": phase, "workspace": workspace,
             "artifact_kind": artifact_kind, "path": path, "sha256": sha256,
@@ -525,7 +710,7 @@ class OrchestrationTests(unittest.TestCase):
             kind=artifact_kind,
         )
 
-    def fake_staging(self, lane, facts, staging, environ):
+    def fake_staging(self, lane, facts, staging, environ, rust_test=None):
         staging = lane / "staging"
         child = staging / "alloto-signed-trial-1"
         child.mkdir(parents=True)
@@ -746,6 +931,93 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(call["sha256"], self.old_sha)
             self.assertEqual(call["size"], self.old_size)
 
+    def test_the_sealed_lane_uses_prebuilt_tools_and_an_external_fault(self):
+        sealed_root, manifest, sha, _ = sealed_fixture(self.inputs)
+        environ = dict(self.environ)
+        environ.update({
+            "GITHUB_REF": "refs/heads/main",
+            "GITHUB_SHA": SEALED_NEW_COMMIT,
+        })
+        facts = MODULE.load_sealed_input(manifest, sha, sealed_root, environ)
+        tools_path = tools_fixture(self.inputs)
+        host = MODULE.HOSTED.hosted_marker_proof(environ)
+        tools = MODULE.load_prebuilt_tools_manifest(tools_path, host)
+        old_source = sealed_root / facts["old"]["dmg"]["file_name"]
+        archive_source = sealed_root / facts["new"]["archive"]["file_name"]
+        run_root = (self.runner_temp / "sealed-run").resolve()
+        run_root.mkdir()
+        calls: list[dict] = []
+
+        def fake_stage(lane, lane_facts, staging, environment, rust_test=None):
+            self.assertEqual(Path(rust_test).name, "rust_test")
+            self.assertTrue(Path(rust_test).is_file())
+            child = staging / "alloto-signed-trial-1"
+            staged = (
+                child / "staged-trial" / "payloads" / facts["new"]["version"]
+                / facts["new"]["archive"]["file_name"]
+            )
+            staged.parent.mkdir(parents=True)
+            staged.write_bytes(b"staged\n")
+            return {
+                "workspace": str(child),
+                "receipt": str(child / MODULE.RECEIPT_FILE),
+                "archive": str(staged),
+                "sha256": facts["new"]["archive"]["sha256"],
+                "size": facts["new"]["archive"]["size"],
+                "version": facts["new"]["version"],
+                "synthetic_catalog_rollback": True,
+            }
+
+        def fake_native(**kwargs):
+            calls.append(kwargs)
+            phase = kwargs["phase"]
+            result = self.native_result(
+                phase, kwargs["path"], kwargs["sha256"], kwargs["size"],
+                kwargs["version"], kwargs["workspace"],
+                kind=kwargs["artifact_kind"],
+            )
+            if phase == "bootstrap":
+                result["executable_sha256"] = SEALED_OLD_EXECUTABLE
+            elif phase == "apply":
+                result["executable_sha256"] = SEALED_NEW_EXECUTABLE
+            else:
+                result["controlled_failure"] = {
+                    "exit_code": 23,
+                    "window_after_failure": "absent",
+                    "fault_injection": "external-launcher-exit-23",
+                    "external_launcher_fault": True,
+                    "product_crash": False,
+                    "signed_artifact_modified": False,
+                    "signed_artifact_intact": True,
+                }
+                result["installation"]["installed_app"]["executable_sha256"] = (
+                    SEALED_NEW_EXECUTABLE
+                )
+                result["restore"]["restored"]["executable_sha256"] = (
+                    SEALED_OLD_EXECUTABLE
+                )
+            for name in ("window_id", "window_foreground", "ocr_helper"):
+                self.assertTrue(Path(kwargs[name]).is_file())
+            return result
+
+        with mock.patch.object(MODULE, "stage_with_rust", side_effect=fake_stage), \
+                mock.patch.object(MODULE, "run_native_phase", side_effect=fake_native), \
+                mock.patch.object(MODULE.HOSTED, "resolve_account_home",
+                                  return_value=self.home):
+            lane = MODULE.run_lane(
+                "failure", "fail", run_root, facts, old_source, archive_source,
+                environ, tools=tools, sealed=True,
+            )
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(calls[0].get("external_failure", False))
+        self.assertTrue(calls[1]["external_failure"])
+        record = lane["fail"]["controlled_failure"]
+        self.assertEqual(record["fault_injection"], "external-launcher-exit-23")
+        self.assertTrue(record["external_launcher_fault"])
+        self.assertFalse(record["product_crash"])
+        self.assertTrue(record["signed_artifact_intact"])
+        self.assertTrue((run_root / "lane-failure" / "tools" / "rust_test").is_file())
+
     def test_a_missing_or_stale_receipt_never_counts_a_raw_archive_as_signed(self):
         def missing(lane, facts, staging, environ):
             raise MODULE.DriverError("no fresh matching staged receipt")
@@ -902,6 +1174,111 @@ class OrchestrationTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(MODULE.DriverError):
                     MODULE.stage_with_rust(lane, facts, staging, self.environ)
+
+
+class PrebuiltCommandTests(unittest.TestCase):
+    def test_the_prebuilt_rust_staging_command_keeps_the_same_environment(self):
+        executable = Path("/tmp/prebuilt-rust-test")
+        facts = {
+            "old": {"version": "0.1.64"},
+            "new": {
+                "version": "0.1.72",
+                "archive": {"sha256": "a" * 64, "size": 7},
+            },
+        }
+        command, environment = MODULE.rust_staging_command(
+            Path("/tmp/new.app.tar.gz"), facts, Path("/tmp/staging"),
+            {"PATH": "/usr/bin"}, executable=executable,
+        )
+        self.assertEqual(
+            command,
+            [str(executable), "--ignored", "--nocapture", "--exact",
+             MODULE.CARGO_TEST],
+        )
+        self.assertNotIn("cargo", command)
+        self.assertNotIn("xcrun", command)
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_PATH"],
+                         "/tmp/new.app.tar.gz")
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_SHA256"],
+                         "a" * 64)
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_SIZE"], "7")
+        self.assertEqual(environment["ALLOTO_SIGNED_ARCHIVE_FACTS_VERSION"],
+                         "0.1.72")
+        self.assertEqual(
+            environment["ALLOTO_SIGNED_ARCHIVE_FACTS_INSTALLED_VERSION"],
+            "0.1.64",
+        )
+
+    def test_the_native_phase_forwards_prebuilt_helpers_and_external_fault(self):
+        workspace = Path("/tmp/lane")
+        completed = mock.Mock(returncode=0, stdout="{}", stderr="")
+        with mock.patch.object(MODULE.subprocess, "run",
+                               return_value=completed) as run:
+            MODULE.run_native_phase(
+                phase="fail", workspace=workspace, artifact_kind="archive",
+                path=Path("/tmp/new.archive"), sha256="a" * 64, size=7,
+                version="0.1.72", executable_sha256="c" * 64,
+                window_id=Path("/tmp/tools/window_id"),
+                window_foreground=Path("/tmp/tools/window_foreground"),
+                ocr_helper=Path("/tmp/tools/ocr_helper"),
+                external_failure=True,
+            )
+        command = run.call_args.args[0]
+        self.assertIn("--retention-seed", command)
+        self.assertIn("--window-id", command)
+        self.assertIn("/tmp/tools/window_id", command)
+        self.assertIn("--window-foreground", command)
+        self.assertIn("/tmp/tools/window_foreground", command)
+        self.assertIn("--ocr-helper", command)
+        self.assertIn("/tmp/tools/ocr_helper", command)
+        self.assertIn("--external-launcher-failure", command)
+        self.assertNotIn("cargo", command)
+        self.assertNotIn("xcrun", command)
+
+    def test_the_sealed_path_refuses_to_fall_back_without_prebuilt_tools(self):
+        base = make_directory(self)
+        runner_temp = base / "work" / "_temp"
+        source = base / "work" / "source"
+        for path in (runner_temp, source):
+            path.mkdir(parents=True)
+        environ = sealed_environ(runner_temp, source)
+        root, manifest, sha, _ = sealed_fixture(base)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = [
+            "--sealed-manifest", str(manifest),
+            "--sealed-sha256", sha,
+            "--sealed-root", str(root),
+        ]
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = MODULE.main(argv)
+        self.assertEqual(code, 1)
+        self.assertIn("--prebuilt-tools", json.loads(stdout.getvalue())["error"])
+
+    def test_the_sealed_path_refuses_mixed_build_pair_arguments(self):
+        base = make_directory(self)
+        runner_temp = base / "work" / "_temp"
+        source = base / "work" / "source"
+        for path in (runner_temp, source):
+            path.mkdir(parents=True)
+        environ = sealed_environ(runner_temp, source)
+        root, manifest, sha, _ = sealed_fixture(base)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = [
+            "--sealed-manifest", str(manifest),
+            "--sealed-sha256", sha,
+            "--sealed-root", str(root),
+            "--old-dmg", "/tmp/old.dmg",
+        ]
+        with mock.patch.dict(os.environ, environ, clear=True), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = MODULE.main(argv)
+        self.assertEqual(code, 1)
+        self.assertIn("does not accept", json.loads(stdout.getvalue())["error"])
 
 
 if __name__ == "__main__":

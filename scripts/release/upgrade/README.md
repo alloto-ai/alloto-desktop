@@ -364,6 +364,67 @@ catalog rollback 单列为 `is_native_evidence: false`。直接给
 checkpoint，核对 workspace、UID、passwd home 及 root/desktop/file dev+inode 后清理该 lane 的
 seed，不使用子进程的输出作为删除依据。缺少 checkpoint 或校验不通过时拒绝删除。
 
+### `desktop-macos-signing` 预构建验收接口（休眠，未接线）
+
+这一条是给**未来**的 main-only `desktop-macos-signing` job 的窄接口：它只消费
+`seal.py` 同 job 实际产出的 `sealed-manifest.json`，以及 build 侧已经构建好的 helper，
+**不在 sign job 里运行 `cargo test`，也不使用 `swiftc` 或 `swift` 解释器**。默认的
+#90/#105 临时路径和 Tart 历史路径完全不变；只有同时提供下面四个参数才进入此模式：
+
+```sh
+python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
+  --sealed-manifest "$SEALED/sealed-manifest.json" \
+  --sealed-sha256 "$SEALED_SHA256" \
+  --sealed-root "$SEALED" \
+  --prebuilt-tools "$TOOLS/prebuilt-tools.json"
+```
+
+- `--sealed-sha256` 必须是 `seal.py` 退出后从 manifest 文件实际算出的 SHA-256，
+  不是 manifest 正文里的字段；run/attempt、runner/native 架构、`refs/heads/main`、
+  `GITHUB_SHA`、old/new commit、sealed DMG/archive 的名称/大小/摘要都会重新核对。
+- `--sealed-root` 只能指向同一 job 的 sealed 输出目录；old DMG、new DMG 和
+  new `.app.tar.gz` 都按 manifest 的事实复制并重新核对。缺文件、链接、摘要/大小不符
+  一律失败。
+- `--prebuilt-tools` 必须是 build 侧对四个 helper 的显式 handoff；缺项或摘要不符
+  会在任何 lane 写盘前失败，不会退回 cargo 或 Swift。
+- 两个 archive lane 仍使用同一个 Rust staging receipt；manual-overlay lane 仍使用
+  sealed old/new DMG 在同一路径覆盖。失败 lane 不再改写已签名的 app/可执行文件：
+  它从 bundle 外启动一个只 `exit 23` 的 launcher，证明该 launcher PID 没有窗口，
+  并在前后核对 signed bundle 树和可执行文件摘要完全不变。结果明确标为
+  `external-launcher-exit-23` / `external_launcher_fault: true` /
+  `product_crash: false` / `signed_artifact_intact: true`。
+
+build 侧（secret-free、native macOS）只负责构建并记录四个文件；精确命令由
+`prebuilt_tools.py plan` 打印（同时给出 `cargo ... --no-run` 的 selected path 和
+runtime CLI）：
+
+```sh
+cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml \
+  --lib --no-run --message-format=json | \
+  python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py select-rust-test
+
+xcrun --sdk macosx swiftc -O -o "$TOOLS/window-id" \
+  scripts/release/macos-window-id.swift
+xcrun --sdk macosx swiftc -O -o "$TOOLS/window-foreground" \
+  scripts/release/macos-window-foreground.swift
+xcrun --sdk macosx swiftc -O -o "$TOOLS/ocr-text" \
+  scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift
+
+python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py manifest \
+  --arch arm64 \
+  --rust-test "$RUST_TEST" \
+  --window-id "$TOOLS/window-id" \
+  --window-foreground "$TOOLS/window-foreground" \
+  --ocr-helper "$TOOLS/ocr-text" \
+  --output "$TOOLS/prebuilt-tools.json"
+```
+
+sign job 的 native driver 只接受已复核的 helper 路径（`--window-id`、
+`--window-foreground`、`--ocr-helper`）和上述 sealed 参数；不提供这些时，历史路径
+仍按原样使用 `cargo test`、`swift` 解释器和 #90 临时测试签名。该模式没有运行过真实
+Developer ID 签名/公证、没有 Gatekeeper/TCC 修改、没有上传/发布；签名与 Gatekeeper/Key
+验收仍由独立 worker 负责，本文不声称任何 live verified signed package。
+
 ## 六、已验证 / 未验证
 
 本机（macOS 宿主）实际做到并可由下列命令复核：

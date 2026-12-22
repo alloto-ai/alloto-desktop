@@ -347,6 +347,17 @@ no live or production update. It also states that staging is the
 #90 signed-loopback path with in-process transient test signing only, so it is
 not a production key and not the Key test endpoint or a Key loopback.
 
+`prebuilt_tools.py` is the inert build-side handoff for a future
+`desktop-macos-signing` job. It prints the exact `cargo ... --no-run` selection
+command, the three `swiftc` file/argument recipes (`macos-window-id.swift`,
+`macos-window-foreground.swift`, `macos-ocr-text.swift`), and validates four
+already-built executables into a private `alloto-macos-prebuilt-tools/v1`
+document. The sign job then passes that document and the sealed manifest to the
+archive trial; it never starts cargo or a Swift compiler/interpreter. Missing,
+non-executable, symlinked, extra, or digest-mismatched tool entries are refused
+before any lane writes. This path has no production key, signature, notarization,
+Gatekeeper, install, upload, or release action of its own.
+
 The workflow is dispatched from `main` with only `reviewed_sha`; it has no
 `lane` choice and no Settings job. The former hosted Settings clicking row
 (`hosted_settings.py` with `macos-hosted-input.swift`) is retired from

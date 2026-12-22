@@ -930,8 +930,12 @@ class Trial:
         env["CLANG_MODULE_CACHE_PATH"] = str(self.swift_cache)
         return env
 
+    def swift_command(self, helper: Path) -> list[str]:
+        """The historical interpreter command; hosted prebuilt mode overrides it."""
+        return [str(XCRUN), "swift", str(helper)]
+
     def gui_swift(self, helper: Path, *arguments: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-        return result([str(XCRUN), "swift", str(helper), *arguments],
+        return result([*self.swift_command(helper), *arguments],
                       env=self.gui_env(), timeout=timeout)
 
     def assert_normal_quit(self, label: str, record: dict) -> None:
@@ -1990,7 +1994,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         return observed
 
     def window_line(self, helper: Path, pid: int, label: str) -> tuple[str | None, str]:
-        completed = result([str(XCRUN), "swift", str(helper), str(pid)],
+        completed = result([*self.swift_command(helper), str(pid)],
                            env=self.swift_env(), timeout=60)
         if completed.returncode != 0:
             return None, (completed.stderr.strip() or f"exit {completed.returncode}")[-500:]
@@ -2017,7 +2021,7 @@ for label, family, host, port in (('IPv4', socket.AF_INET, '127.0.0.1', sys.argv
         A helper crash or an unexpected candidate set is an error, not evidence
         that the window is gone.
         """
-        completed = result([str(XCRUN), "swift", str(self.window_helper), str(pid)],
+        completed = result([*self.swift_command(self.window_helper), str(pid)],
                            env=self.swift_env(), timeout=60)
         message = completed.stderr.strip()
         expected = f"no on-screen layer-0 window owned by pid {pid}"

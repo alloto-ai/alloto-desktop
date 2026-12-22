@@ -459,6 +459,16 @@ def prove_local_apfs_volume(directory: Path) -> dict:
     return {"root": root, "workspace": workspace}
 
 
+def _window_helper(override, source: Path, label: str) -> Path:
+    """Use the historical source helper unless a prebuilt executable is handed in."""
+    if override is None:
+        return HELPERS.regular_file(source, label)
+    path = HELPERS.regular_file(Path(override), label)
+    if not os.access(path, os.X_OK):
+        fail(f"{label} must be owner-executable: {path}")
+    return path
+
+
 class MacSignedTrial(HELPERS.Trial):
     """One phase of the staging/launch/restore trial.
 
@@ -498,11 +508,13 @@ class MacSignedTrial(HELPERS.Trial):
         self.profile = self.root / "deny-network.sb"
         self.swift_cache = self.root / "swift-cache"
         self.shots_dir = self.root / "screenshots"
-        self.foreground_helper = HELPERS.regular_file(
+        self.foreground_helper = _window_helper(
+            getattr(args, "window_foreground", None),
             REPO_ROOT / "scripts" / "release" / "macos-window-foreground.swift",
             "foreground window helper",
         )
-        self.window_helper = HELPERS.regular_file(
+        self.window_helper = _window_helper(
+            getattr(args, "window_id", None),
             REPO_ROOT / "scripts" / "release" / "macos-window-id.swift",
             "window id helper",
         )
