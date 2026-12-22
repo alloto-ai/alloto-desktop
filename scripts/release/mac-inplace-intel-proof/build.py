@@ -4,8 +4,10 @@
 The old side and the new side are separate ``git archive`` snapshots of the
 same reviewed commit under one owned 0700 root below ``RUNNER_TEMP``. Only the
 disposable snapshot copies receive the distinct version strings (Cargo.toml,
-Cargo.lock local packages, and packaging/macos/Packager.toml); the checked-out
-tree, Cargo manifests, packaging scripts, and product source are never edited.
+Cargo.lock local packages, and both packaging Packager.toml top-level versions,
+because the existing packager validates the macOS and Windows configs together);
+the checked-out tree, Cargo manifests, packaging scripts, and product source are
+never edited.
 
 Each side is built by the repository's existing guarded package entry point with
 the product-owned, nondefault coverage fixture enabled. The real
@@ -268,19 +270,24 @@ def inject_version(snapshot_root: Path, version: str) -> None:
         fail(f"Cargo.lock has no local package at the workspace version {old_version}")
     lockfile.write_text(patched_lock, encoding="utf-8")
 
-    packager = snapshot_root / "packaging" / "macos" / "Packager.toml"
-    packager_text = packager.read_text(encoding="utf-8")
-    patched_packager, replaced = replace_top_level_version(packager_text, version)
-    if not replaced:
-        fail(f"Packager.toml has no top-level version: {packager}")
-    packager.write_text(patched_packager, encoding="utf-8")
+    packagers = (
+        snapshot_root / "packaging" / "macos" / "Packager.toml",
+        snapshot_root / "packaging" / "windows" / "Packager.toml",
+    )
+    for packager in packagers:
+        packager_text = packager.read_text(encoding="utf-8")
+        patched_packager, replaced = replace_top_level_version(packager_text, version)
+        if not replaced:
+            fail(f"Packager.toml has no top-level version: {packager}")
+        packager.write_text(patched_packager, encoding="utf-8")
 
     workspace = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
     if workspace.get("workspace", {}).get("package", {}).get("version") != version:
         fail("injected workspace version did not persist")
-    config = tomllib.loads(packager.read_text(encoding="utf-8"))
-    if config.get("version") != version:
-        fail("injected packager version did not persist")
+    for packager in packagers:
+        config = tomllib.loads(packager.read_text(encoding="utf-8"))
+        if config.get("version") != version:
+            fail(f"injected packager version did not persist: {packager}")
     # The local-package rewrite count above is the lockfile invariant. A broad
     # "no line equals the old version" search would incorrectly reject an
     # unrelated third-party crate that happens to use the same version.

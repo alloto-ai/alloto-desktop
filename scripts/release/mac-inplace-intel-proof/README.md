@@ -116,10 +116,11 @@ set before every launch.
 `build.py` snapshots the exact pushed commit twice with `git archive` under one
 owned `0700` root below `RUNNER_TEMP`. Only the disposable snapshot copies get
 the distinct versions (`0.1.0` and `0.1.1`) in `Cargo.toml`, local `Cargo.lock`
-packages, and `packaging/macos/Packager.toml`. It then calls the existing
-guarded `scripts/release/package-macos.sh` with `--packager-flag=<flag>` (the
-`--packager-flag=` form is required for values that begin with `--`) and the
-real `cargo-packager 0.11.8` executable.
+packages, and both Packager.toml top-level versions (`packaging/macos` and
+`packaging/windows`, because the existing validator reads both configs). It then
+calls the existing guarded `scripts/release/package-macos.sh` with
+`--packager-flag=<flag>` (the `--packager-flag=` form is required for values
+that begin with `--`) and the real `cargo-packager 0.11.8` executable.
 
 For each side it verifies:
 
