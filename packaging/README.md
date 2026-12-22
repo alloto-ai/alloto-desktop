@@ -291,14 +291,35 @@ fixture 的 ad-hoc 包也要先给 `Contents/MacOS/alloto-update-helper` 签名�
 为 `ai.alloto.desktop.update-helper`），再给外层 `Alloto.app` 做 ad-hoc 签名，否则
 严格 `codesign --verify --strict` 会把未签名的嵌套可执行文件判为无效。
 
+候选包解压由安全解析器完成：gzip 总解码流（含 tar 头、扩展数据、文件数据、填充与
+结尾零块）有固定上限；只接受普通文件和目录，拒绝链接、设备、FIFO、绝对路径、
+`..`、重复/大小写冲突、超过 128 个成员、256 MiB 单文件、512 MiB 展开量、1,024 字节
+路径或 8 层深度；总头数另有上限。PAX 本地扩展头必须不超过 64 KiB 且只携带被忽略
+的元数据键（时间、属主、创建时间、xattr 等），`path`/`size`/`linkpath` 或其它扩展
+一律拒绝；GNU longname/longlink/sparse/global 头也拒绝。写入使用相对 owner-only
+根目录的 `openat(O_NOFOLLOW|O_EXCL)`/`mkdirat` 创建新文件/目录，路径先做 ASCII、
+尾斜杠和组件规范化；不得覆盖或跟随任何既有路径。
+
 ### 更新 helper
 
 `packaging/macos/Packager.toml` 把 `alloto-update-helper` 作为第二个 binary 放进
 `Alloto.app/Contents/MacOS/alloto-update-helper`。它是独立的 Mach-O，签名时先用
 同一个 Developer ID 和 Team 以 `ai.alloto.desktop.update-helper` 签名，再签外层
 app。运行时只从**当前已签名 app** 复制到一个 owner-only 私有 transaction root，
-逐字节比较 SHA-256，生产路径再校验 helper 的 Developer ID/Team；候选包里的
-helper 永远不用于本次交换。
+逐字节比较 SHA-256，校验其原生架构与签名（生产为 Developer ID/Team，fixture 为
+严格 ad-hoc），再启动。helper 在**任何写入或交换前**重新执行与 app 相同的编译期
+信任上下文检查：生产构建在缺少受信更新 key 时直接拒绝；fixture 构建只接受正向
+托管 Intel 标记、`RUNNER_TEMP` 下 owner-only case root、非零 loopback 端口与唯一
+合法 case，不读取普通用户数据。它从已验证的环境、受信输入和继承的私有 IPC 推导
+状态根、事务根、已安装包、候选包（同父目录 `.alloto-inplace-<txn>/Alloto.app`）
+与自身 helper 路径，并与父进程通过私有继承 socket 发送的 ARM 信息逐项核对，而不
+只信任 `state.json`。它验证继承的 fd 4 就是打开的 `current.lock` 且确实持有独占
+锁；验证当前旧进程的 PID/start/uid 与可执行路径；验证运行中的 helper 自身路径、
+摘要、架构与签名；并在武装前、实际 `RENAME_SWAP` 前以及回滚换回前再次执行严格
+的当前/候选安装身份配对预检（Developer ID/fixture ad-hoc、Team、确切版本、原生
+架构、canonical 无符号链接路径、同卷），换回后再核对 canonical 无跟随/同卷身份。
+任何一项不确定都保留两个包和 durable 记录，
+持久写入 `recovery-required` 并只报手动恢复。候选包里的 helper 永远不用于本次交换。
 
 ### 托管 Intel 观察接口（非默认 feature）
 
@@ -329,11 +350,23 @@ inert fixture key；helper 只把上述 `ALLOTO_UPDATE_TEST_*` 和
 脚本参数，不是必需的 app 参数；`alloto-desktop --inplace-test` / `update-trial`
 只作为等价调试入口保留）。它只会走普通的 check → download → restart：
 
-- `tampered`：产品在 download 校验阶段固定拒绝（`INTEGRITY_REJECTED`，不创建
-  activation 事务、不 handoff），随后继续打开旧 app 的普通窗口，旧进程保持存活；
-- `no-ready`：新子进程带继承的 ready fd 时不画窗口，停留约 2 秒让外部观察者看到
-  候选版本已安装，然后以退出码 23 退出；helper 以 `waitpid` 确认后换回并打开旧包；
-- `ready`：新子进程在首个普通窗口 frame 回调中发送精确的 `READY <txn> <pid>`。
+- `tampered`：产品在 download 校验阶段固定拒绝，且**只有**带类型的实际制品校验
+  失败（确切大小/SHA-256/签名不匹配）才输出
+  `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity`；
+  post-fetch 接受状态冲突、404、网络、IO 或状态/回放冲突只输出各自的
+  `ALLOTO_UPDATE_TEST_REFUSED`，绝不输出 `INTEGRITY_REJECTED`。旧 app 保持存活并
+  继续打开普通窗口（不创建 activation 事务、不 handoff）。同理 catalog 的真实
+  签名/封套校验失败才输出 `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=check`，
+  replay/状态冲突不输出；
+- `no-ready`：新子进程带继承的 ready fd 时**不画窗口、不发送 READY**，只打印
+  `ALLOTO_UPDATE_TEST_NO_READY` 后保持存活，直到 helper 真实的 30 秒单调绝对期限
+  超时将其停止；helper 以唯一权威的精确子进程 `waitpid` 状态确认回收后，重新校验
+  身份、换回旧包并重新打开旧 app 的普通窗口，窗口显示固定可见失败提示；
+- `ready`：新子进程只有在普通首窗**真正绘制并呈现之后**的 frame 回调中，且
+  GPUI 可见性（AppKit `NSWindow.occlusionState`）与直接 AppKit 检查
+  （`isVisible`、非最小化、`windowNumber > 0`、不透明、正尺寸）全部成立时，才发送
+  精确的 `READY <txn> <pid>`；拿不到证据则失败关闭（超时/回滚），没有定时器式或
+  伪造的就绪。helper 只在单调绝对 30 秒期限内接受完整且精确匹配的子进程应答。
 
 固定、已脱敏的标记（stdout/stderr）：
 
@@ -342,7 +375,8 @@ ALLOTO_UPDATE_TEST_CHECK available|current|no-compatible
 ALLOTO_UPDATE_TEST_STAGED version=...
 ALLOTO_UPDATE_TEST_RESTART_ARMED version=...
 ALLOTO_UPDATE_TEST_REFUSED stage=check|download|restart|guard reason=<ErrorCode>
-ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=check|download
+ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=check
+ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity
 ALLOTO_UPDATE_TEST_NO_READY
 ALLOTO_UPDATE_WINDOW_READY
 ALLOTO_INPLACE_ARMED
@@ -356,29 +390,43 @@ ALLOTO_INPLACE_ERROR reason=<category>
 
 私有根 `<ALLOTO_UPDATE_TEST_ROOT>/updater/activation/` 下：
 
-- `current.lock`：每安装 `flock(LOCK_EX|LOCK_NB)`，旧 app、helper、新 app
-  依次继承同一打开文件描述，跨越整个事务。
+- `current.lock`：每安装 `flock(LOCK_EX|LOCK_NB)`，在创建事务记录前获取；旧 app、
+  helper、新 app/恢复旧 app 依次继承同一打开文件描述，跨越整个事务直到终态；
+  helper 必须确认继承的 fd 4 就是该 owner-only 文件、以读写打开且确实持有锁。
+  子进程继承的 ready/lock fd 都设置 close-on-exec，任何后代子进程都不会继承私有
+  IPC 或锁的副本。
 - `<txn>/state.json`（`alloto-desktop-in-place-trial/v1`，`deny_unknown_fields`）：
   `schema, txn, phase, version, installed_app, candidate_app, payload_sha256,
   payload_size, helper_sha256, old_pid, old_start_sec, old_start_usec,
-  child_pid, child_start_sec, child_start_usec, failure`。
+  child_pid, child_start_sec, child_start_usec, helper_pid, helper_start_sec,
+  helper_start_usec, failure`（19 个键）。`helper_*` 在 `prepared` 中为 `null`；
+  helper 验证完自身运行镜像后在写入 `armed` 时用实际运行 helper 的 PID/start 填满，
+  并在整个终态保留，供观察者独立核对 helper 自然退出/消失。
 - `phase` 顺序：`prepared` → `armed` → `swapping` → `swapped` → `spawned` →
   (`committed` | `child-stopped` → `rolling-back` → `rolled-back`)；不确定时
   `recovery-required`，交换失败 `swap-failed`。`failure` 是固定类别
   `window-timeout` / `child-exited` / `invalid-ack` / `spawn-failed`。
-- 只有收到精确的 `READY <txn> <exact child pid>` 才写 `committed`；超时写
-  `child-stopped` 前先用 `waitpid` 确认精确子进程已退出，再换回旧包。
-- 时间基准是单调时钟 `std::time::Instant`：`ARM` 等待 15s，旧进程退出/控制管道
-  EOF 等待 30s，**窗口贡献时限 30s 从 `posix_spawn` 新进程前一刻起算**，停止
-  子进程 `SIGTERM` 宽限 3s 后 `SIGKILL` 再等 `waitpid` 最多 5s。记录里不写墙钟
-  时间。helper 的退出码：0 = committed 或 rolled-back 后旧 app 已启动，
+- 只有严格在单调绝对期限内收到完整精确的 `READY <txn> <exact child pid>` 才写
+  `committed`；超时/无效应答先由唯一权威的精确子进程 `waitpid` 状态确认停止/回收，
+  再写 `child-stopped` 并换回旧包。已回收的子进程永不再发信号，身份不匹配时绝不
+  猜 PID。
+- 时间基准是单调时钟 `std::time::Instant`：`ARM` 等待 15s；helper 在回复 `ARMED`
+  前对已验证存活的旧 PID/start 武装 kqueue `EVFILT_PROC|NOTE_EXIT` 并要求真实
+  `NOTE_EXIT` 事件（等待上限 30s；超时只写 `recovery-required`），不再依赖控制
+  管道 EOF 或身份轮询。**窗口贡献时限 30s 从 `posix_spawn` 新进程前一刻起算**，
+  读取与接受都使用同一个绝对期限；停止子进程 `SIGTERM` 宽限 3s 后仅在仍未回收且
+  身份匹配时 `SIGKILL` 再等 `waitpid` 最多 5s。记录里不写墙钟时间。helper 的退出
+  码：0 = committed 或 rolled-back 后旧 app 已成功启动（helper 随后自然退出），
   2 = 早于事务的固定错误，6 = 需手动恢复。
 
-helper 使用继承的私有 fd（3 = 控制/首个窗口，4 = 每安装 flock），旧进程退出后
-只做一次原生 `renamex_np(RENAME_SWAP)`，用 `posix_spawn` 启动精确的新可执行
-文件，30 个单调秒内等不到精确子进程的 `READY <txn> <pid>` 就只停止该子进程，
-`waitpid` 确认后换回旧包并以可见失败标记重新打开。丢失 supervisor、进程身份或
-路径不确定时保留两个包和 durable 记录，只报 `RECOVERY_REQUIRED`，不猜。
+helper 使用继承的私有 fd（3 = 控制/首个窗口，4 = 每安装 flock），fd 传递先把所有
+源描述符移到高编号临时描述符再 dup2 到固定目标，绝不覆盖锁/控制源。旧进程在
+kqueue 正向 `NOTE_EXIT` 事件后才只做一次原生 `renamex_np(RENAME_SWAP)`，用
+`posix_spawn` 启动精确的新可执行文件。失败时先重新校验双方身份再换回旧包，换回后
+核对 canonical 无跟随/同卷路径，再以带 `ALLOTO_UPDATE_FAILED` 的环境重新打开旧
+app，使其在普通首屏显示固定可见失败提示（全局提示条）。旧 app 重新启动失败、记录/交换/身份/子进程
+不确定或丢失 supervisor 时，保留两个包和 durable 记录，持久写入
+`recovery-required` 并只报 `RECOVERY_REQUIRED`，不猜。
 
 ## 已知限制
 

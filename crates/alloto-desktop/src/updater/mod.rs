@@ -159,6 +159,11 @@ pub struct MacUpdateBackend {
     transport: SharedTransport,
     config: TransportConfig,
     offer: Mutex<Option<UpdateOffer>>,
+    /// The stage (`check` or `download`) of a typed signed-delivery integrity
+    /// failure from the most recent failed operation. Only the hosted
+    /// observation seam reads it; state, network, missing-artifact, IO, and
+    /// acceptance conflicts never set it.
+    integrity_rejection: Mutex<Option<&'static str>>,
     /// The exact verified staged install this process may activate. Set only by
     /// a successful ordinary download and consumed by an explicit restart.
     #[cfg(target_os = "macos")]
@@ -193,6 +198,7 @@ impl MacUpdateBackend {
             transport,
             config: TransportConfig::default(),
             offer: Mutex::new(None),
+            integrity_rejection: Mutex::new(None),
             #[cfg(target_os = "macos")]
             staged: Mutex::new(None),
             #[cfg(target_os = "macos")]
@@ -215,6 +221,20 @@ impl MacUpdateBackend {
 
     fn clear_offer(&self) {
         *self.lock_offer() = None;
+    }
+
+    fn clear_integrity_rejection(&self) {
+        *self
+            .integrity_rejection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    fn note_integrity_rejection(&self, stage: &'static str) {
+        *self
+            .integrity_rejection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(stage);
     }
 
     #[cfg(target_os = "macos")]
@@ -318,7 +338,15 @@ impl UpdateBackend for MacUpdateBackend {
         self.recovery_pending_inner()
     }
 
+    fn take_integrity_rejection(&self) -> Option<&'static str> {
+        self.integrity_rejection
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
     fn check(&self) -> Result<UpdateCheck, Issue> {
+        self.clear_integrity_rejection();
         self.verify_installed()?;
         self.ensure_root()?;
         let installed_version = env!("CARGO_PKG_VERSION")
@@ -328,15 +356,24 @@ impl UpdateBackend for MacUpdateBackend {
         // Check-only: verifies the catalog, advances the durable acceptance
         // record, and requests no artifact. The returned acceptance is the
         // exact identity written for this catalog, not a later store read.
-        let checked = check_update_persisted_with_acceptance(
+        let checked = match check_update_persisted_with_acceptance(
             self.transport.as_ref(),
             &self.config,
             &self.key,
             self.target,
             installed_version,
             &self.store,
-        )
-        .map_err(map_check_error)?;
+        ) {
+            Ok(checked) => checked,
+            Err(error) => {
+                if let CheckError::Verify(verify) = &error
+                    && is_catalog_integrity_error(verify)
+                {
+                    self.note_integrity_rejection("check");
+                }
+                return Err(map_check_error(error));
+            }
+        };
 
         match checked.status {
             CheckStatus::UpToDate => {
@@ -370,6 +407,7 @@ impl UpdateBackend for MacUpdateBackend {
         update: &AvailableUpdate,
         progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<StagedUpdate, Issue> {
+        self.clear_integrity_rejection();
         self.verify_installed()?;
         let offer = self.current_offer()?;
         if offer.plan.version().to_string() != update.version {
@@ -382,15 +420,24 @@ impl UpdateBackend for MacUpdateBackend {
         self.validate_offer(&offer)?;
 
         let mut sink = ProgressSink(progress);
-        let downloaded = fetch_verified_artifact_with_progress(
+        let downloaded = match fetch_verified_artifact_with_progress(
             &offer.plan,
             &self.sources,
             self.transport.as_ref(),
             &self.config,
             &self.key,
             &mut sink,
-        )
-        .map_err(map_check_error)?;
+        ) {
+            Ok(downloaded) => downloaded,
+            Err(error) => {
+                if let CheckError::Verify(verify) = &error
+                    && is_artifact_integrity_error(verify)
+                {
+                    self.note_integrity_rejection("download");
+                }
+                return Err(map_check_error(error));
+            }
+        };
 
         let bytes = match downloaded {
             ArtifactDownload::Verified(bytes) => bytes,
@@ -400,7 +447,10 @@ impl UpdateBackend for MacUpdateBackend {
         // Re-verify against the exact immutable plan before the guarded handoff.
         let verified = match VerifiedUpdate::new(offer.plan.clone(), bytes, &self.key) {
             Ok(verified) => verified,
-            Err(_) => {
+            Err(error) => {
+                if is_artifact_integrity_error(&error) {
+                    self.note_integrity_rejection("download");
+                }
                 self.clear_offer();
                 return Err(Issue::new(ErrorCode::Conflict));
             }
@@ -572,6 +622,26 @@ fn map_state_error(error: StateError) -> Issue {
         StateError::Io(_) | StateError::InvalidGeneration => ErrorCode::Unknown,
     };
     Issue::new(code)
+}
+
+/// The exact signed-delivery artifact verification failures. No state,
+/// network, acceptance, IO, or staging error belongs here.
+fn is_artifact_integrity_error(error: &alloto_updater::Error) -> bool {
+    matches!(
+        error,
+        alloto_updater::Error::ArtifactSizeMismatch { .. }
+            | alloto_updater::Error::ArtifactDigestMismatch
+            | alloto_updater::Error::ArtifactSignatureInvalid
+    )
+}
+
+/// Catalog signature/envelope verification failures, excluding replay/state
+/// conflicts. Only these are catalog integrity rejections.
+fn is_catalog_integrity_error(error: &alloto_updater::Error) -> bool {
+    !matches!(
+        error,
+        alloto_updater::Error::Replay { .. } | alloto_updater::Error::ReplayConflict { .. }
+    )
 }
 
 fn map_check_error(error: CheckError) -> Issue {
@@ -850,7 +920,7 @@ fn fixture_installed_app_matches(expected: &Path) -> bool {
 /// cannot redirect update storage. The formal build cannot reach this until a
 /// production key is provisioned.
 #[cfg(all(target_os = "macos", not(feature = "update-test")))]
-fn production_state_root() -> Option<PathBuf> {
+pub(super) fn production_state_root() -> Option<PathBuf> {
     let home = crate::ui::preferences::platform_path::current_account_home().ok()?;
     Some(
         home.join("Library")
@@ -1167,6 +1237,22 @@ pub mod hosted {
         (app.file_name()?.to_str()? == "Alloto.app").then_some(executable)
     }
 
+    /// The same positive hosted Intel fixture context used by the app, exposed
+    /// to the in-place helper and transaction setup. It validates every hosted
+    /// marker, the canonical owner-only case root strictly below RUNNER_TEMP,
+    /// the nonzero port, and exactly one valid case value; it reads no
+    /// preference, credential, Keychain item, or user inventory.
+    #[cfg(feature = "inplace-update-test")]
+    pub(super) fn fixture_case_context() -> Option<(PathBuf, FixtureCase, u16)> {
+        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            return None;
+        }
+        let runner_temp = runner_temp_root()?;
+        let launch = hosted_launch_from(|name| env::var(name).ok(), &runner_temp)?;
+        let case = launch.case?;
+        Some((launch.case_root, case, launch.port))
+    }
+
     /// Re-check the running fixture install before every ordinary update action.
     #[cfg(feature = "inplace-update-test")]
     pub(super) fn fixture_installed_matches(expected: &Path) -> bool {
@@ -1273,7 +1359,7 @@ pub mod hosted {
                 return 0;
             }
             Err(issue) => {
-                if issue.code == crate::ui::contract::ErrorCode::Conflict {
+                if backend.take_integrity_rejection() == Some("check") {
                     eprintln!("ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=check");
                 }
                 eprintln!(
@@ -1290,8 +1376,10 @@ pub mod hosted {
                 staged
             }
             Err(issue) => {
-                if issue.code == crate::ui::contract::ErrorCode::Conflict {
-                    eprintln!("ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download");
+                if backend.take_integrity_rejection() == Some("download") {
+                    eprintln!(
+                        "ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download reason=artifact-integrity"
+                    );
                 }
                 eprintln!(
                     "ALLOTO_UPDATE_TEST_REFUSED stage=download reason={:?}",

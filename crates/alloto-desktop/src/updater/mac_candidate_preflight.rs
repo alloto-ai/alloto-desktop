@@ -578,6 +578,20 @@ fn is_canonical_number(value: &str) -> bool {
         && (value == "0" || !value.starts_with('0'))
 }
 
+/// Verify a single executable's native Mach-O architecture against the exact
+/// expected value. Used by the in-place helper to bind its own running image to
+/// the same architecture contract as the current and candidate bundles.
+pub(crate) fn verify_native_architecture(
+    executable: &Path,
+    expected: Architecture,
+) -> Result<(), PreflightError> {
+    if native_architecture(executable)? == expected {
+        Ok(())
+    } else {
+        Err(PreflightError::ArchitectureMismatch)
+    }
+}
+
 fn native_architecture(executable: &Path) -> Result<Architecture, PreflightError> {
     let mismatch = || PreflightError::ArchitectureMismatch;
     let mut file = File::open(executable).map_err(|_| mismatch())?;
