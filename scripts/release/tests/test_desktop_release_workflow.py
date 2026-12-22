@@ -36,8 +36,12 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertNotIn("schedule:", self.text)
         self.assertNotIn("release:\n    types:", self.text)
 
-    def test_serialized_queue_never_cancels(self):
-        self.assertIn("concurrency:\n  group: desktop-release\n  cancel-in-progress: false\n  queue: max", self.text)
+    def test_concurrency_is_standard_and_never_cancels(self):
+        self.assertIn(
+            "concurrency:\n  group: desktop-release\n  cancel-in-progress: false\n",
+            self.text,
+        )
+        self.assertNotIn("queue:", self.text)
 
     def test_exactly_one_environment_of_each_kind(self):
         self.assertEqual(self.text.count("environment: release"), 1)
@@ -122,14 +126,11 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("rm -rf", cleanup)
         self.assertIn("always()", cleanup)
 
-    def test_actionlint_config_is_file_scoped_to_the_stale_queue_syntax_only(self):
-        config = (REPO_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
-        self.assertIn("actionlint 1.7.12", config)
-        self.assertIn("/actions/using-jobs/using-concurrency", config)
-        self.assertIn("  .github/workflows/desktop-release.yml:\n", config)
-        self.assertEqual(config.count("ignore:"), 1)
-        self.assertNotIn("**", config)
-        self.assertIn(r'unexpected key "queue" for "concurrency" section', config)
+    def test_workflow_needs_no_actionlint_lint_exception(self):
+        # The workflow now uses only standard concurrency keys, so no
+        # repository-level actionlint ignore config may exist or be needed.
+        self.assertFalse((REPO_ROOT / ".github" / "actionlint.yaml").exists())
+        self.assertNotIn("unexpected key", self.text)
 
     def test_required_action_pins_match_repo_convention(self):
         # The repository masks the action owner names, so pin the exact SHAs.

@@ -49,12 +49,11 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   RELEASE_REPOSITORY: alloto-ai/alloto-desktop
 
-# One release at a time. `queue: max` keeps every waiting tag/candidate instead
-# of replacing the pending one; a run is never cancelled.
+# One release at a time: GitHub serializes the group, and a running release is
+# never cancelled.
 concurrency:
   group: desktop-release
   cancel-in-progress: false
-  queue: max
 
 jobs:
   preflight:
