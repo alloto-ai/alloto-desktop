@@ -948,7 +948,12 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                     rows.push(record_error_row(&record, issue));
                     continue;
                 }
-                rows.push(undo_record_locked(&record, &context, &store));
+                rows.push(undo_record_locked(
+                    &record,
+                    &context,
+                    &store,
+                    UndoPolicy::AllowMerge,
+                ));
             }
             // Recovery-only failures belong to a pending journal entry with no
             // active target record. They must still be reported instead of
@@ -1016,7 +1021,12 @@ pub(crate) fn undo_internal(selection: Selection) -> Report {
                     );
                     continue;
                 }
-                rows.push(undo_record_locked(&record, &context, &store));
+                rows.push(undo_record_locked(
+                    &record,
+                    &context,
+                    &store,
+                    UndoPolicy::AllowMerge,
+                ));
             }
             Report::with_results("undo", rows)
         }
@@ -1178,7 +1188,8 @@ fn record_target(record: &Record) -> Result<Target, Issue> {
 /// record, the target must be supported, no unfinished mutation may own the
 /// target, and the baseline/credential proof must still pass. A stale, pending,
 /// ambiguous, or unsupported reference returns a scoped failure without any
-/// write and without falling back to another generation or to native.
+/// write and without falling back to another generation or to native. Later
+/// client edits are never merged into the restored backup.
 pub fn restore_selected(references: &[BackupRef]) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return writes_disabled("undo");
@@ -1189,12 +1200,18 @@ pub fn restore_selected(references: &[BackupRef]) -> Report {
     if let Err(issue) = hosted_root_guard() {
         return Report::failed("undo", issue);
     }
-    restore_selected_with(references, TargetContext::resolve)
+    restore_selected_with(
+        references,
+        TargetContext::resolve,
+        #[cfg(test)]
+        || {},
+    )
 }
 
 fn restore_selected_with(
     references: &[BackupRef],
     resolve: impl Fn(&Target) -> Result<TargetContext, Issue>,
+    #[cfg(test)] before_undo_plan: impl Fn(),
 ) -> Report {
     let mut counts = std::collections::BTreeMap::new();
     for reference in references {
@@ -1312,106 +1329,16 @@ fn restore_selected_with(
                 continue;
             }
         }
-        // An exact Settings restore never merges. Prove every recorded file
-        // still holds Alloto's applied bytes (or the baseline) before any
-        // client, credential, rollback or journal write, so a later edit
-        // refuses the whole target instead of leaving planned merged bytes.
-        if let Err(issue) = exact_restore_preflight(&record, &context) {
-            rows.push(row(issue));
-            continue;
-        }
-        rows.push(undo_record_locked(&record, &context, &store));
+        #[cfg(test)]
+        before_undo_plan();
+        rows.push(undo_record_locked(
+            &record,
+            &context,
+            &store,
+            UndoPolicy::ExactOnly,
+        ));
     }
     Report::with_results("undo", rows)
-}
-
-/// Read-only proof that [`undo_record_locked`] would restore exact bytes only.
-///
-/// The shared CLI undo decides a field-level merge for a later edit; the exact
-/// Settings route must not adopt that plan. This runs under the same record and
-/// path locks, writes nothing, and refuses the target before any mutation when
-/// any file would need a merge (or is otherwise no longer exactly restorable).
-fn exact_restore_preflight(record: &Record, context: &TargetContext) -> Result<(), Issue> {
-    let credential = adapters::credential_path(context);
-    for file in &record.files {
-        if credential.as_deref() == Some(Path::new(&file.path)) {
-            let Some(identity) = file.after_identity() else {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            };
-            if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
-                return Err(Issue::new(
-                    ErrorCode::Conflict,
-                    "The file changed after Alloto wrote it; nothing was changed.",
-                )
-                .at_path(file.path.clone()));
-            }
-            continue;
-        }
-        let Some(captured) = fsops::read_optional_captured(&file.path())? else {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "The file changed after Alloto wrote it; nothing was changed.",
-            )
-            .at_path(file.path.clone()));
-        };
-        let current_hash = fsops::hash_bytes(&captured.bytes);
-        if Some(current_hash) == file.after()
-            && Some(captured.identity) != file.stage_identity_value()
-        {
-            return Err(Issue::new(
-                ErrorCode::Conflict,
-                "The file bytes match but its identity changed; nothing was changed.",
-            )
-            .at_path(file.path.clone()));
-        }
-        let baseline = if let Some(backup) = file.backup_path() {
-            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            };
-            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            }
-            Some(original)
-        } else {
-            None
-        };
-        match decide_restore(
-            file.after(),
-            file.before(),
-            current_hash,
-            &captured.bytes,
-            baseline.as_deref(),
-            file.managed_format,
-            &file.managed,
-        ) {
-            Ok(Restore::Exact(_) | Restore::Absent) => {}
-            Ok(Restore::Merged(_)) => {
-                return Err(Issue::new(
-                    ErrorCode::Conflict,
-                    "A file changed after Alloto wrote it and an exact restore would merge later edits; nothing was changed.",
-                )
-                .at_path(file.path.clone()));
-            }
-            Ok(Restore::Opaque) => {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            }
-            Err(issue) if issue.code == ErrorCode::Conflict => {
-                return Err(if issue.path.is_none() {
-                    issue.at_path(file.path.clone())
-                } else {
-                    issue
-                });
-            }
-            Err(issue) => {
-                return Err(if issue.path.is_none() {
-                    issue.at_path(file.path.clone())
-                } else {
-                    issue
-                });
-            }
-        }
-    }
-    Ok(())
 }
 
 fn target_identity(target: &Target) -> String {
@@ -1492,11 +1419,22 @@ fn undo_one_with_context(record: &Record, context: &TargetContext) -> Row {
     if let Err(issue) = store.recover_target(context) {
         return Row::new(&context.client, &context.scope, RowState::Error).with_error(issue);
     }
-    undo_record_locked(record, context, &store)
+    undo_record_locked(record, context, &store, UndoPolicy::AllowMerge)
 }
 
-fn undo_record_locked(record: &Record, context: &TargetContext, store: &Store) -> Row {
-    match undo_record_inner(record, context, store) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UndoPolicy {
+    AllowMerge,
+    ExactOnly,
+}
+
+fn undo_record_locked(
+    record: &Record,
+    context: &TargetContext,
+    store: &Store,
+    policy: UndoPolicy,
+) -> Row {
+    match undo_record_inner(record, context, store, policy) {
         Ok(row) => row,
         Err(issue) => Row::new(&context.client, &context.scope, RowState::Error).with_error(issue),
     }
@@ -1512,6 +1450,15 @@ enum Restore {
     Exact(Vec<u8>),
     Merged(Vec<u8>),
     Absent,
+}
+
+enum UndoFilePlan {
+    Credential(fsops::FileIdentity),
+    Config {
+        captured: fsops::CapturedRead,
+        current_hash: fsops::ContentHash,
+        restore: Restore,
+    },
 }
 
 /// Field-level three-way decision for one file: original baseline, applied
@@ -1541,6 +1488,7 @@ fn undo_record_inner(
     record: &Record,
     context: &TargetContext,
     store: &Store,
+    policy: UndoPolicy,
 ) -> Result<Row, Issue> {
     let client = context.client.clone();
     let scope = context.scope.clone();
@@ -1549,14 +1497,27 @@ fn undo_record_inner(
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     let conflict_row = |issue: Option<Issue>| {
-        let mut row = Row::new(&client, &scope, RowState::Conflict).with_undo(true);
-        row.error = Some(issue.unwrap_or_else(|| {
+        let issue = issue.unwrap_or_else(|| {
             Issue::new(
                 ErrorCode::Conflict,
                 "A file changed after Alloto wrote it; nothing was changed.",
             )
-        }));
+        });
+        if policy == UndoPolicy::ExactOnly {
+            return Row::new(&client, &scope, RowState::Error).with_error(issue);
+        }
+        let mut row = Row::new(&client, &scope, RowState::Conflict).with_undo(true);
+        row.error = Some(issue);
         row
+    };
+    let changed_file = |file: &FileRecord| {
+        (policy == UndoPolicy::ExactOnly).then(|| {
+            Issue::new(
+                ErrorCode::Conflict,
+                "The file changed after Alloto wrote it; nothing was changed.",
+            )
+            .at_path(file.path.clone())
+        })
     };
     for opaque in &record.opaque {
         let Some(identity) = opaque.identity() else {
@@ -1578,11 +1539,92 @@ fn undo_record_inner(
         // the exact pinned source is checked again at each retention rename.
         for file in &record.files {
             if fsops::verify_pinned_absent(&file.path(), &file.parents)? {
-                return Ok(conflict_row(None));
+                return Ok(conflict_row(changed_file(file)));
             }
             fsops::ensure_legacy_retention_eligible(&file.path())?;
         }
     }
+    // Plan the whole target from the captures used for commit-time checks.
+    // An exact restore that would merge must stop before any staging writes.
+    let credential = adapters::credential_path(context);
+    let mut plans = Vec::with_capacity(record.files.len());
+    for file in &record.files {
+        if credential.as_deref() == Some(Path::new(&file.path)) {
+            let identity = file.after_identity().ok_or_else(|| {
+                Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone())
+            })?;
+            if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
+                return Ok(conflict_row(changed_file(file)));
+            }
+            plans.push(UndoFilePlan::Credential(identity));
+            continue;
+        }
+        let Some(captured) = fsops::read_optional_captured(&file.path())? else {
+            return Ok(conflict_row(changed_file(file)));
+        };
+        let current_hash = fsops::hash_bytes(&captured.bytes);
+        if Some(current_hash) == file.after()
+            && Some(captured.identity) != file.stage_identity_value()
+        {
+            return Ok(conflict_row(Some(
+                Issue::new(
+                    ErrorCode::Conflict,
+                    "The file bytes match but its identity changed; nothing was changed.",
+                )
+                .at_path(file.path.clone()),
+            )));
+        }
+        let baseline = if let Some(backup) = file.backup_path() {
+            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            };
+            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            }
+            Some(original)
+        } else {
+            None
+        };
+        let restore = match decide_restore(
+            file.after(),
+            file.before(),
+            current_hash,
+            &captured.bytes,
+            baseline.as_deref(),
+            file.managed_format,
+            &file.managed,
+        ) {
+            Ok(restore @ (Restore::Exact(_) | Restore::Absent)) => restore,
+            Ok(restore @ Restore::Merged(_)) if policy == UndoPolicy::AllowMerge => restore,
+            Ok(Restore::Merged(_)) => {
+                return Err(Issue::new(
+                    ErrorCode::Conflict,
+                    "A file changed after Alloto wrote it and an exact restore would merge later edits; nothing was changed.",
+                )
+                .at_path(file.path.clone()));
+            }
+            Ok(Restore::Opaque) => {
+                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
+            }
+            Err(issue) => {
+                let issue = if issue.path.is_none() {
+                    issue.at_path(file.path.clone())
+                } else {
+                    issue
+                };
+                if issue.code == ErrorCode::Conflict {
+                    return Ok(conflict_row(Some(issue)));
+                }
+                return Err(issue);
+            }
+        };
+        plans.push(UndoFilePlan::Config {
+            captured,
+            current_hash,
+            restore,
+        });
+    }
+
     let mutation_id = new_mutation_id();
     let rollback_dir = if legacy {
         None
@@ -1596,15 +1638,8 @@ fn undo_record_inner(
     let mut files = Vec::new();
     let mut restores = Vec::with_capacity(record.files.len());
     let mut staged: Vec<Option<fsops::StagedFile>> = Vec::with_capacity(record.files.len());
-    let credential = adapters::credential_path(context);
-    for file in &record.files {
-        if credential.as_deref() == Some(Path::new(&file.path)) {
-            let identity = file
-                .after_identity()
-                .ok_or_else(|| Issue::code(ErrorCode::RecoveryRequired))?;
-            if !fsops::verify_pinned_opaque_file(&file.path(), &file.parents, identity)? {
-                return Ok(conflict_row(None));
-            }
+    for (file, plan) in record.files.iter().zip(plans) {
+        if let UndoFilePlan::Credential(identity) = plan {
             files.push(FileRecord {
                 path: file.path.clone(),
                 private: file.private,
@@ -1652,8 +1687,13 @@ fn undo_record_inner(
             staged.push(None);
             continue;
         }
-        let Some(captured) = fsops::read_optional_captured(&file.path())? else {
-            return Ok(conflict_row(None));
+        let UndoFilePlan::Config {
+            captured,
+            current_hash,
+            restore: restored,
+        } = plan
+        else {
+            unreachable!("credential handled above");
         };
         let fsops::CapturedRead {
             file: _source,
@@ -1661,58 +1701,6 @@ fn undo_record_inner(
             identity: current_object,
             mode: pre_mode,
         } = captured;
-        let current_hash = fsops::hash_bytes(&current);
-        if Some(current_hash) == file.after() && Some(current_object) != file.stage_identity_value()
-        {
-            return Ok(conflict_row(Some(
-                Issue::new(
-                    ErrorCode::Conflict,
-                    "The file bytes match but its identity changed; nothing was changed.",
-                )
-                .at_path(file.path.clone()),
-            )));
-        }
-        let baseline = if let Some(backup) = file.backup_path() {
-            let Some((original, identity, hash)) = fsops::read_verified_bytes(&backup)? else {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            };
-            if Some(hash) != file.before() || Some(identity) != file.backup_identity_value() {
-                return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(file.path.clone()));
-            }
-            Some(original)
-        } else {
-            None
-        };
-        // Three-way: original (baseline) / applied (recorded hash) / current.
-        // An untouched applied file is restored byte-exactly. A file the user
-        // later edited keeps every unrelated edit and only loses the fields
-        // Alloto wrote; a changed or missing managed field stops this target.
-        let restored = match decide_restore(
-            file.after(),
-            file.before(),
-            current_hash,
-            &current,
-            baseline.as_deref(),
-            file.managed_format,
-            &file.managed,
-        ) {
-            Ok(restored) => restored,
-            Err(issue) if issue.code == ErrorCode::Conflict => {
-                let issue = if issue.path.is_none() {
-                    issue.at_path(file.path.clone())
-                } else {
-                    issue
-                };
-                return Ok(conflict_row(Some(issue)));
-            }
-            Err(issue) => {
-                return Err(if issue.path.is_none() {
-                    issue.at_path(file.path.clone())
-                } else {
-                    issue
-                });
-            }
-        };
         let rollback = store.write_rollback(&context.key(), &mutation_id, files.len(), &current)?;
         let mut staged_file = if matches!(restored, Restore::Exact(_) | Restore::Merged(_)) {
             Some(fsops::stage_empty(&file.path(), file.private)?)
@@ -3204,14 +3192,18 @@ mod tests {
     fn restore_for(context: &TargetContext, references: &[BackupRef]) -> Report {
         let home = context.home.clone();
         let state = context.state_root.clone();
-        restore_selected_with(references, move |target| {
-            Ok(test_context(
-                target.client.as_str(),
-                &home,
-                &state,
-                Platform::MacOs,
-            ))
-        })
+        restore_selected_with(
+            references,
+            move |target| {
+                Ok(test_context(
+                    target.client.as_str(),
+                    &home,
+                    &state,
+                    Platform::MacOs,
+                ))
+            },
+            || {},
+        )
     }
 
     fn configure_temp(context: &TargetContext) -> Record {
@@ -3391,6 +3383,21 @@ mod tests {
     }
 
     #[test]
+    fn restore_selected_removes_a_config_that_was_originally_absent() {
+        let temp = test_tempdir();
+        let context = synthetic_context(temp.path(), "claude-code");
+        let path = context.home.join(".claude/settings.json");
+        std::fs::remove_file(&path).unwrap();
+        let record = configure_temp(&context);
+        assert!(path.is_file());
+
+        let report = restore_for(&context, &[backup_ref(&record)]);
+
+        assert_eq!(report.results[0].state, RowState::NotConfigured);
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
     fn restore_rejects_an_incomplete_journal_tail_without_repairing_it() {
         let temp = test_tempdir();
         let context = synthetic_context(temp.path(), "claude-code");
@@ -3426,7 +3433,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_selected_refuses_a_later_edit_instead_of_merging_it() {
+    fn restore_selected_refuses_a_client_edit_before_undo_planning() {
         let temp = test_tempdir();
         let context = synthetic_context(temp.path(), "codex");
         let record = configure_temp(&context);
@@ -3434,12 +3441,19 @@ mod tests {
         let auth = context.home.join(".codex/auth.json");
         let mut edited = std::fs::read(&config).unwrap();
         edited.extend_from_slice(b"unrelated_edit = \"kept\"\n");
-        write_private_fixture(&config, &edited);
         let auth_before = std::fs::read(&auth).unwrap();
         let store = Store::for_context(&context);
         let journal_before = std::fs::read(store.journal_path()).unwrap();
+        let generations = store.backup_dir(&context.key(), &record.mutation_id);
+        let generations = generations.parent().unwrap();
+        let generation_count = std::fs::read_dir(generations).unwrap().count();
 
-        let report = restore_for(&context, &[backup_ref(&record)]);
+        let report = restore_selected_with(
+            &[backup_ref(&record)],
+            |_| Ok(context.clone()),
+            // A normal client save after eligibility checks, before planning writes.
+            || write_private_fixture(&config, &edited),
+        );
 
         assert_eq!(report.results.len(), 1);
         let row = &report.results[0];
@@ -3469,9 +3483,21 @@ mod tests {
             journal_before,
             "a refused merge writes no journal entry"
         );
+        assert_eq!(
+            std::fs::read_dir(generations).unwrap().count(),
+            generation_count,
+            "a refused restore does not stage a rollback generation"
+        );
         let stored = store.load_record(&context.key()).unwrap().unwrap();
         assert_eq!(stored.mutation_id, record.mutation_id);
         assert!(stored.is_applied());
+
+        let undo = undo_one_with_context(&record, &context);
+        assert_eq!(undo.state, RowState::NotConfigured, "{undo:?}");
+        let config = std::fs::read_to_string(&config).unwrap();
+        assert!(config.contains("model = \"old\""), "{config}");
+        assert!(config.contains("unrelated_edit = \"kept\""), "{config}");
+        assert!(!config.contains("alloto-model-a"), "{config}");
     }
 
     #[test]
