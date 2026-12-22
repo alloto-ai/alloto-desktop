@@ -7,11 +7,12 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 ## 下载与安装
 
 只从官方来源下载：[GitHub Releases](https://github.com/alloto-ai/alloto-desktop/releases)
-或 [alloto.ai](https://alloto.ai) 的下载页。**目前还没有正式发布**：仓库里没有发布 tag，
-也没有正式发布流水线；在带版本号的 tag 发布之前，Releases 页面不会出现正式安装包。
-不要使用第三方镜像、转载链接或重新打包的安装器。
+或 [alloto.ai](https://alloto.ai) 的下载页。**如果 GitHub Releases 上还没有带版本号的
+安装包，说明正式发布尚未发生**；发布之后，安装包会出现在 GitHub Releases，校验值以官方
+`https://dl.alloto.ai/desktop/downloads.json` 为准。不要使用第三方镜像、转载链接或
+重新打包的安装器。
 
-一次正式发布包含四个安装包，按系统和架构选择：
+正式发布包含四个安装包，按系统和架构选择：
 
 | 系统 | 架构 | 安装包 |
 | --- | --- | --- |
@@ -20,13 +21,14 @@ Pull requests merge through the MergeSpan queue: add the `queue` label once CI p
 | Windows 10 1903 及以上 | x64 | per-user `-setup.exe` |
 | Windows 10 1903 及以上 | ARM64 | per-user `-setup.exe` |
 
-发布页会同时给出文件名和 SHA-256。下载后先核对：macOS 用
+发布后从官方 `https://dl.alloto.ai/desktop/downloads.json` 读取每个文件的 SHA-256；
+GitHub Releases 提供安装包本体。下载后先核对：macOS 用
 `shasum -a 256 <下载的文件>`，Windows 用 PowerShell 的
-`Get-FileHash <下载的文件> -Algorithm SHA256`。和发布页的值不一致就停止：不要运行、
+`Get-FileHash <下载的文件> -Algorithm SHA256`。和官方清单的值不一致就停止：不要运行、
 不要安装，也不要用其它方式绕过系统保护。
 
 Windows 安装包目前没有代码签名，首次运行时 SmartScreen 可能显示「Windows 已保护你的
-电脑」。只有文件确实来自上面的官方来源、且 SHA-256 与发布页一致时，才点「更多信息」→
+电脑」。只有文件确实来自上面的官方来源、且 SHA-256 与官方清单一致时，才点「更多信息」→
 「仍要运行」。不要全局关闭 SmartScreen 或 Defender，也不要对来源不明或校验失败的文件
 选择运行。
 
