@@ -227,7 +227,30 @@ def replace_top_level_version(text: str, version: str) -> tuple[str, bool]:
     return text, False
 
 
-def patch_lockfile(text: str, old_version: str, new_version: str) -> tuple[str, int]:
+def workspace_inherited_packages(snapshot_root: Path) -> set[str]:
+    """Members whose package version inherits [workspace.package].version.
+
+    A path dependency in its own workspace (alloto-updater) also has a local
+    root lock entry but keeps an independent version, so it must not be
+    stamped.
+    """
+    manifest = tomllib.loads((snapshot_root / "Cargo.toml").read_text(encoding="utf-8"))
+    names: set[str] = set()
+    for member in manifest.get("workspace", {}).get("members", []):
+        member_manifest = snapshot_root / str(member) / "Cargo.toml"
+        if not member_manifest.is_file():
+            continue
+        package = tomllib.loads(member_manifest.read_text(encoding="utf-8")).get("package", {})
+        package_version = package.get("version")
+        name = package.get("name")
+        if isinstance(package_version, dict) and package_version.get("workspace") is True and isinstance(name, str):
+            names.add(name)
+    return names
+
+
+def patch_lockfile(
+    text: str, old_version: str, new_version: str, inherited_names: set[str]
+) -> tuple[str, int]:
     blocks = re.split(r"(?m)(?=^\[\[package\]\]\s*$)", text)
     changed = 0
     patched: list[str] = []
@@ -236,8 +259,10 @@ def patch_lockfile(text: str, old_version: str, new_version: str) -> tuple[str, 
             patched.append(block)
             continue
         has_source = re.search(r"(?m)^source\s*=", block) is not None
+        name = re.search(r'(?m)^name\s*=\s*"([^"]+)"\s*$', block)
         old = re.search(r'(?m)^version\s*=\s*"([^"]+)"\s*$', block)
-        if not has_source and old and old.group(1) == old_version:
+        inherited = name is not None and name.group(1) in inherited_names
+        if not has_source and inherited and old and old.group(1) == old_version:
             block, count = re.subn(
                 r'(?m)^(version\s*=\s*)"[^"]+"\s*$',
                 rf'\g<1>"{new_version}"',
@@ -265,7 +290,9 @@ def inject_version(snapshot_root: Path, version: str) -> None:
     lock_text = lockfile.read_text(encoding="utf-8")
     if not old_version:
         fail("Cargo.toml has no top-level/workspace version to replace")
-    patched_lock, count = patch_lockfile(lock_text, old_version, version)
+    patched_lock, count = patch_lockfile(
+        lock_text, old_version, version, workspace_inherited_packages(snapshot_root)
+    )
     if count == 0:
         fail(f"Cargo.lock has no local package at the workspace version {old_version}")
     lockfile.write_text(patched_lock, encoding="utf-8")

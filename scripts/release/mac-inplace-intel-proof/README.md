@@ -115,9 +115,11 @@ set before every launch.
 
 `build.py` snapshots the exact pushed commit twice with `git archive` under one
 owned `0700` root below `RUNNER_TEMP`. Only the disposable snapshot copies get
-the distinct versions (`0.1.0` and `0.1.1`) in `Cargo.toml`, local `Cargo.lock`
-packages, and both Packager.toml top-level versions (`packaging/macos` and
-`packaging/windows`, because the existing validator reads both configs). It then
+the distinct versions (`0.1.0` and `0.1.1`) in `Cargo.toml`, the `Cargo.lock`
+entries of workspace members whose version inherits `[workspace.package]`
+(the independent `alloto-updater` workspace keeps its own version), and both
+Packager.toml top-level versions (`packaging/macos` and `packaging/windows`,
+because the existing validator reads both configs). It then
 calls the existing guarded `scripts/release/package-macos.sh` with
 `--packager-flag=<flag>` (the `--packager-flag=` form is required for values
 that begin with `--`) and the real `cargo-packager 0.11.8` executable.
