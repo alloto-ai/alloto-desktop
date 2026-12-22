@@ -33,7 +33,7 @@
 //!    one per-install advisory lock that the helper and the replacement child
 //!    inherit without descriptor clobbering. The helper arms a kqueue NOTE_EXIT
 //!    watch on the validated live old PID/start before acknowledging, requires
-//!    a positive exit event, performs one `renamex_np(RENAME_SWAP)`, spawns the
+//!    a positive exit event, performs one directory-relative `renameatx_np(RENAME_SWAP)`, spawns the
 //!    exact new executable, and waits up to 30 monotonic absolute seconds for
 //!    the child's strict first-window readiness mark while tracking one
 //!    authoritative exact-child waitpid/reap state.
@@ -71,12 +71,10 @@ use alloto_updater::{Sha256Digest, StagedInstall};
 use flate2::read::MultiGzDecoder;
 
 #[cfg(feature = "inplace-update-test")]
-use super::mac_candidate_preflight::{
-    ApplePlatformVerifier, BundleMetadata, VerifiedIdentity, VerifiedTeam,
-};
+use super::mac_candidate_preflight::{ApplePlatformVerifier, BundleMetadata, VerifiedIdentity};
 use super::mac_candidate_preflight::{
     Architecture, NativeVerificationError, OfferedRelease, Platform, PlatformVerifier,
-    PreflightError, verify_native_architecture, verify_prepared_candidate,
+    PreflightError, VerifiedTeam, verify_native_architecture, verify_prepared_candidate,
 };
 
 const ACTIVATION_DIR: &str = "activation";
@@ -305,6 +303,7 @@ pub(crate) fn begin_activation(
     let lock_path = activation.join(CURRENT_LOCK);
     let lock_file = open_current_lock(&lock_path)?;
     lock_exclusive(&lock_file)?;
+    verify_inherited_lock(lock_file.as_raw_fd(), &lock_path)?;
     if recovery_required_at(&state_root) {
         return Err(ActivationError::RecoveryRequired);
     }
@@ -318,30 +317,40 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
-    let candidate_app = match prepare_candidate(
-        &installed_app,
-        &candidate_root,
-        &payload,
-        request.offered,
-        request.verifier,
-    ) {
-        Ok(app) => app,
+    let prepared = (|| {
+        let candidate_app = extract_app(&payload, &candidate_root)?;
+        let pair = PinnedSwap::open(&installed_app, &candidate_root)?;
+        verify_forward_bundles(
+            &installed_app,
+            &candidate_root,
+            &candidate_app,
+            request.offered,
+            request.verifier,
+        )?;
+        pair.check(false)?;
+        if !process_image_matches(std::process::id(), main_image_address(), pair.old.stamp.0) {
+            return Err(ActivationError::UnsafePath);
+        }
+        let (helper_path, helper_sha, helper_stamp, helper_file) =
+            copy_helper(&installed_app, &txn_root, request.offered.architecture)?;
+        pair.check(false)?;
+        Ok((
+            candidate_app,
+            pair,
+            helper_path,
+            helper_sha,
+            helper_stamp,
+            helper_file,
+        ))
+    })();
+    let (candidate_app, pair, helper_path, helper_sha, helper_stamp, helper_file) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             remove_private_tree(&candidate_root);
             let _ = fs::remove_dir_all(&txn_root);
             return Err(error);
         }
     };
-    let (helper_path, helper_sha) =
-        match copy_helper(&installed_app, &txn_root, request.offered.architecture) {
-            Ok(value) => value,
-            Err(error) => {
-                remove_private_tree(&candidate_root);
-                let _ = fs::remove_dir_all(&txn_root);
-                return Err(error);
-            }
-        };
-
     let old_identity = match process_identity(std::process::id()) {
         Some(identity) => identity,
         None => {
@@ -406,7 +415,7 @@ pub(crate) fn begin_activation(
         Architecture::Aarch64 => "aarch64",
     };
     let arm = format!(
-        "ARM {} {} {} {} {} {} {} {} {}\n",
+        "ARM {} {} {} {} {} {} {} {} {} {} {} {}\n",
         txn,
         std::process::id(),
         old_identity.0,
@@ -416,6 +425,9 @@ pub(crate) fn begin_activation(
         helper_sha.to_hex(),
         hex_encode(record.installed_app.as_bytes()),
         hex_encode(record.candidate_app.as_bytes()),
+        pair.token()?,
+        helper_stamp.0.token(),
+        main_image_address(),
     );
     let spawn = spawn_exact(
         &helper_path,
@@ -438,104 +450,35 @@ pub(crate) fn begin_activation(
             return Err(error);
         }
     };
-    let helper_identity = match wait_process_identity(helper_pid, Duration::from_millis(200)) {
-        Some(identity) => identity,
-        None => {
-            let mut child = ChildProcess::new(helper_pid);
-            if child.wait_reap(Duration::from_millis(200)) {
-                remove_private_tree(&candidate_root);
-                let _ = fs::remove_dir_all(&txn_root);
-                return Err(ActivationError::Helper(
-                    NativeVerificationError::Unavailable,
-                ));
-            }
-            let _ = mark_phase(&mut record, "recovery-required", &txn_root);
-            mark("ALLOTO_INPLACE_RECOVERY_REQUIRED reason=helper-identity");
-            return Err(ActivationError::RecoveryRequired);
+    let mut helper_child = ChildProcess::new(helper_pid);
+    let handoff = (|| {
+        write_all(&control, arm.as_bytes())?;
+        let reply = read_line_timeout(&control, Instant::now() + ARM_TIMEOUT, 256)?
+            .ok_or(ActivationError::UnsafePath)?;
+        let (sec, usec) = process_identity(helper_pid).ok_or(ActivationError::UnsafePath)?;
+        let expected = format!("ARMED {txn} {helper_pid} {sec} {usec} ");
+        let header = reply
+            .strip_prefix(&expected)
+            .and_then(|value| value.parse().ok())
+            .ok_or(ActivationError::UnsafePath)?;
+        let helper = open_bounded_regular(&helper_path, MAX_HELPER_BYTES)?;
+        pair.check(false)?;
+        verify_inherited_lock(lock_file.as_raw_fd(), &lock_path)?;
+        if helper_child.poll_reap() != ChildWait::Pending
+            || ExecutableStamp::of(&helper)? != helper_stamp
+            || ExecutableStamp::of(&helper_file)? != helper_stamp
+            || !process_image_matches(helper_pid, header, helper_stamp.0)
+            || process_identity(helper_pid) != Some((sec, usec))
+        {
+            return Err(ActivationError::UnsafePath);
         }
-    };
-    let mut helper_child = ChildProcess::new_with_identity(helper_pid, helper_identity);
-    let abort_before_arm = |helper_child: &mut ChildProcess,
-                            control: &File,
-                            record: &mut TrialRecord,
-                            txn_root: &Path,
-                            candidate_root: &Path| {
-        let _ = control;
-        match helper_child.terminate() {
-            StopResult::Stopped | StopResult::AlreadyReaped => {
-                remove_private_tree(candidate_root);
-                let _ = fs::remove_dir_all(txn_root);
-                false
-            }
-            StopResult::Uncertain => {
-                let _ = mark_phase(record, "recovery-required", txn_root);
-                mark("ALLOTO_INPLACE_RECOVERY_REQUIRED reason=helper-stop");
-                true
-            }
-        }
-    };
-    if let Err(error) = write_all(&control, arm.as_bytes()) {
-        let uncertain = abort_before_arm(
-            &mut helper_child,
-            &control,
-            &mut record,
-            &txn_root,
-            &candidate_root,
-        );
-        return Err(if uncertain {
-            ActivationError::RecoveryRequired
-        } else {
-            error
-        });
-    }
-    let reply = match read_line_timeout(&control, Instant::now() + ARM_TIMEOUT, 256) {
-        Ok(Some(line)) => line,
-        Ok(None) => {
-            let uncertain = abort_before_arm(
-                &mut helper_child,
-                &control,
-                &mut record,
-                &txn_root,
-                &candidate_root,
-            );
-            return Err(if uncertain {
-                ActivationError::RecoveryRequired
-            } else {
-                ActivationError::Helper(NativeVerificationError::Unavailable)
-            });
-        }
-        Err(error) => {
-            let uncertain = abort_before_arm(
-                &mut helper_child,
-                &control,
-                &mut record,
-                &txn_root,
-                &candidate_root,
-            );
-            return Err(if uncertain {
-                ActivationError::RecoveryRequired
-            } else {
-                error
-            });
-        }
-    };
-    let expected_reply = format!(
-        "ARMED {} {} {} {}",
-        txn, helper_pid, helper_identity.0, helper_identity.1
-    );
-    if reply != expected_reply {
-        let uncertain = abort_before_arm(
-            &mut helper_child,
-            &control,
-            &mut record,
-            &txn_root,
-            &candidate_root,
-        );
-        return Err(if uncertain {
-            ActivationError::RecoveryRequired
-        } else {
-            ActivationError::Helper(NativeVerificationError::Unavailable)
-        });
+        write_all(&control, format!("GO {txn}\n").as_bytes())
+    })();
+    if handoff.is_err() {
+        // No GO: the helper may not exchange. Don't signal from the GUI process.
+        drop(control);
+        mark_recovery(&mut record, &txn_root, "helper-handoff");
+        return Err(ActivationError::RecoveryRequired);
     }
 
     Ok(ActivationGuard {
@@ -580,20 +523,214 @@ fn helper_environment() -> Vec<(OsString, OsString)> {
     env
 }
 
-fn prepare_candidate(
-    installed_app: &Path,
-    candidate_root: &Path,
-    payload: &[u8],
-    offered: &OfferedRelease,
-    verifier: &dyn PlatformVerifier,
-) -> Result<PathBuf, ActivationError> {
-    let app = extract_app(payload, candidate_root)?;
-    let verified =
-        verify_prepared_candidate(installed_app, candidate_root, &app, offered, verifier)?;
-    if verified.version() != offered.version || verified.architecture() != offered.architecture {
-        return Err(ActivationError::StagedMismatch);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Vnode(u64, u64);
+
+impl Vnode {
+    fn of(file: &File) -> io::Result<Self> {
+        let meta = file.metadata()?;
+        Ok(Self(meta.dev(), meta.ino()))
     }
-    Ok(verified.app().to_path_buf())
+
+    fn token(self) -> String {
+        format!("{:x}:{:x}", self.0, self.1)
+    }
+}
+
+fn directory_at(parent: RawFd, name: &OsStr) -> Result<File, ActivationError> {
+    open_at(parent, name, libc::O_DIRECTORY)
+}
+
+fn open_at(parent: RawFd, name: &OsStr, flags: libc::c_int) -> Result<File, ActivationError> {
+    let name = CString::new(name.as_bytes()).map_err(|_| ActivationError::UnsafePath)?;
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            name.as_ptr(),
+            flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[derive(PartialEq, Eq)]
+struct ExecutableStamp(Vnode, u64, i64, i64, i64, i64);
+
+impl ExecutableStamp {
+    fn of(file: &File) -> Result<Self, ActivationError> {
+        let m = file.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.len() == 0 || m.len() > MAX_FILE_BYTES {
+            return Err(ActivationError::UnsafePath);
+        }
+        Ok(Self(
+            Vnode(m.dev(), m.ino()),
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        ))
+    }
+}
+
+struct BundleFiles {
+    bundle: File,
+    executable: File,
+    stamp: ExecutableStamp,
+    digest: Sha256Digest,
+}
+
+impl BundleFiles {
+    fn open(parent: &File) -> Result<Self, ActivationError> {
+        let (bundle, mut executable) = Self::open_slot(parent)?;
+        let stamp = ExecutableStamp::of(&executable)?;
+        let digest = Sha256Digest::of(&read_file_bounded(&mut executable, MAX_FILE_BYTES)?);
+        if ExecutableStamp::of(&executable)? != stamp {
+            return Err(ActivationError::UnsafePath);
+        }
+        Ok(Self {
+            bundle,
+            executable,
+            stamp,
+            digest,
+        })
+    }
+
+    fn open_slot(parent: &File) -> Result<(File, File), ActivationError> {
+        let bundle = directory_at(parent.as_raw_fd(), OsStr::new(APP_BUNDLE_NAME))?;
+        let contents = directory_at(bundle.as_raw_fd(), OsStr::new("Contents"))?;
+        let macos = directory_at(contents.as_raw_fd(), OsStr::new("MacOS"))?;
+        let executable = open_at(macos.as_raw_fd(), OsStr::new("alloto-desktop"), 0)?;
+        Ok((bundle, executable))
+    }
+
+    fn check(&self, parent: &File) -> Result<(), ActivationError> {
+        let (bundle, executable) = Self::open_slot(parent)?;
+        if Vnode::of(&bundle)? != Vnode::of(&self.bundle)?
+            || ExecutableStamp::of(&executable)? != self.stamp
+            || ExecutableStamp::of(&self.executable)? != self.stamp
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        Ok(())
+    }
+
+    fn token(&self) -> Result<String, ActivationError> {
+        Ok(format!(
+            "{}:{}:{}",
+            Vnode::of(&self.bundle)?.token(),
+            self.stamp.0.token(),
+            self.digest.to_hex()
+        ))
+    }
+}
+
+struct PinnedSwap {
+    parent_path: PathBuf,
+    candidate_name: OsString,
+    parent: File,
+    candidate: File,
+    old: BundleFiles,
+    new: BundleFiles,
+}
+
+impl PinnedSwap {
+    fn open(installed_app: &Path, candidate_root: &Path) -> Result<Self, ActivationError> {
+        let parent_path =
+            canonical_parent_directory(installed_app.parent().ok_or(ActivationError::UnsafePath)?)?;
+        let candidate_name = candidate_root
+            .file_name()
+            .ok_or(ActivationError::UnsafePath)?
+            .to_owned();
+        if candidate_root != parent_path.join(&candidate_name)
+            || private_directory(candidate_root)? != candidate_root
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        let parent = directory_at(libc::AT_FDCWD, parent_path.as_os_str())?;
+        let candidate = directory_at(parent.as_raw_fd(), &candidate_name)?;
+        let old = BundleFiles::open(&parent)?;
+        let new = BundleFiles::open(&candidate)?;
+        let device = Vnode::of(&parent)?.0;
+        if [
+            Vnode::of(&candidate)?,
+            Vnode::of(&old.bundle)?,
+            Vnode::of(&new.bundle)?,
+            old.stamp.0,
+            new.stamp.0,
+        ]
+        .iter()
+        .any(|node| node.0 != device)
+            || Vnode::of(&old.bundle)? == Vnode::of(&new.bundle)?
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        let pair = Self {
+            parent_path,
+            candidate_name,
+            parent,
+            candidate,
+            old,
+            new,
+        };
+        pair.check(false)?;
+        Ok(pair)
+    }
+
+    fn token(&self) -> Result<String, ActivationError> {
+        Ok(format!(
+            "{}:{}:{}:{}",
+            Vnode::of(&self.parent)?.token(),
+            Vnode::of(&self.candidate)?.token(),
+            self.old.token()?,
+            self.new.token()?
+        ))
+    }
+
+    fn check(&self, reversed: bool) -> Result<(), ActivationError> {
+        canonical_parent_directory(&self.parent_path)?;
+        private_directory(&self.parent_path.join(&self.candidate_name))?;
+        if Vnode::of(&directory_at(libc::AT_FDCWD, self.parent_path.as_os_str())?)?
+            != Vnode::of(&self.parent)?
+            || Vnode::of(&directory_at(
+                self.parent.as_raw_fd(),
+                &self.candidate_name,
+            )?)? != Vnode::of(&self.candidate)?
+        {
+            return Err(ActivationError::UnsafePath);
+        }
+        let (installed, candidate) = if reversed {
+            (&self.new, &self.old)
+        } else {
+            (&self.old, &self.new)
+        };
+        installed.check(&self.parent)?;
+        candidate.check(&self.candidate)
+    }
+
+    fn exchange(&self, reversed: bool, lock_path: &Path) -> Result<(), ActivationError> {
+        verify_inherited_lock(LOCK_FD, lock_path)?;
+        self.check(reversed)?;
+        // Darwin's swap is atomic but does not compare the slot vnodes. Check
+        // both sides again afterward; any discrepancy leaves both for recovery.
+        let name = c"Alloto.app";
+        if unsafe {
+            libc::renameatx_np(
+                self.parent.as_raw_fd(),
+                name.as_ptr(),
+                self.candidate.as_raw_fd(),
+                name.as_ptr(),
+                libc::RENAME_SWAP,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error().into());
+        }
+        self.check(!reversed)
+    }
 }
 
 /// The single helper entry point. The helper is a separate executable inside
@@ -620,7 +757,9 @@ struct HelperLayout {
     candidate_root: PathBuf,
     candidate_app: PathBuf,
     offered: OfferedRelease,
-    helper_sha256: String,
+    pair: PinnedSwap,
+    lock_path: PathBuf,
+    helper_stamp: ExecutableStamp,
 }
 
 fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
@@ -692,12 +831,19 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     {
         return Err(ActivationError::UnsafePath);
     }
-
-    if process_identity(arm.old_pid) != Some(arm.old_start) {
+    let pair = PinnedSwap::open(&installed_app, &candidate_root)?;
+    if pair.token()? != arm.bundle_token {
         return Err(ActivationError::UnsafePath);
     }
+
     let installed_executable = installed_app.join(APP_EXECUTABLE);
-    if !process_executable_matches(arm.old_pid, &installed_executable) {
+    let old_live = || {
+        (unsafe { libc::getppid() } as u32) == arm.old_pid
+            && process_identity(arm.old_pid) == Some(arm.old_start)
+            && process_executable_matches(arm.old_pid, &installed_executable)
+            && process_image_matches(arm.old_pid, arm.old_header, pair.old.stamp.0)
+    };
+    if !old_live() {
         return Err(ActivationError::UnsafePath);
     }
 
@@ -707,12 +853,15 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         platform: Platform::Macos,
     };
     validate_offer_facts(&offered)?;
-    verify_helper_running(
+    let helper_stamp = verify_helper_running(
         &txn_root,
         &installed_app,
         offered.architecture,
         &record.helper_sha256,
     )?;
+    if helper_stamp.0.token() != arm.helper_token {
+        return Err(ActivationError::UnsafePath);
+    }
     let verifier = verifier_for_build();
     verify_forward_bundles(
         &installed_app,
@@ -721,14 +870,14 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         &offered,
         verifier.as_ref(),
     )?;
+    pair.check(false)?;
+    verify_inherited_lock(LOCK_FD, &lock_path)?;
 
     // Arm the authoritative parent-exit watch on the validated live old
     // PID/start before any acknowledgment or write.
     let kq = arm_parent_exit(arm.old_pid)?;
     let kq_file = unsafe { File::from_raw_fd(kq) };
-    if process_identity(arm.old_pid) != Some(arm.old_start)
-        || !process_executable_matches(arm.old_pid, &installed_executable)
-    {
+    if !old_live() {
         return Err(ActivationError::UnsafePath);
     }
 
@@ -741,14 +890,20 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     write_all(
         &control,
         format!(
-            "ARMED {} {} {} {}\n",
+            "ARMED {} {} {} {} {}\n",
             txn,
             std::process::id(),
             helper_identity.0,
-            helper_identity.1
+            helper_identity.1,
+            main_image_address(),
         )
         .as_bytes(),
     )?;
+    if read_line_timeout(&control, Instant::now() + ARM_TIMEOUT, 128)?.as_deref()
+        != Some(format!("GO {txn}").as_str())
+    {
+        return Ok(mark_recovery(&mut record, &txn_root, "helper-handoff"));
+    }
 
     if !wait_parent_exit(
         kq_file.as_raw_fd(),
@@ -759,8 +914,7 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
     }
     drop(kq_file);
 
-    let disk = read_record(&txn_root)?;
-    if disk != record || disk.phase != "armed" {
+    if read_record(&txn_root).ok().as_ref() != Some(&record) {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
     }
     let layout = HelperLayout {
@@ -768,16 +922,18 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         candidate_root,
         candidate_app,
         offered,
-        helper_sha256: record.helper_sha256.clone(),
+        pair,
+        lock_path,
+        helper_stamp,
     };
-    if verify_helper_running(
-        &txn_root,
-        &layout.installed_app,
-        layout.offered.architecture,
-        &layout.helper_sha256,
-    )
-    .is_err()
-    {
+    // Own the replacement's wait status; never inherit SIGCHLD auto-reap.
+    if unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) } == libc::SIG_ERR {
+        return Ok(mark_recovery(&mut record, &txn_root, "child-state"));
+    }
+    if mark_phase(&mut record, "swapping", &txn_root).is_err() {
+        return Ok(mark_recovery(&mut record, &txn_root, "record"));
+    }
+    if !layout.helper_verified(&txn_root, &record, false) {
         return Ok(mark_recovery(&mut record, &txn_root, "helper"));
     }
     if verify_forward_bundles(
@@ -792,26 +948,23 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Ok(mark_recovery(&mut record, &txn_root, "identity"));
     }
 
-    if mark_phase(&mut record, "swapping", &txn_root).is_err() {
-        return Ok(mark_recovery(&mut record, &txn_root, "record"));
-    }
-    if let Err(error) = swap(&layout.installed_app, &layout.candidate_app) {
-        let _ = mark_phase(&mut record, "swap-failed", &txn_root);
-        match spawn_old_failure(&layout.installed_app, &record) {
-            Ok(_) => return Err(error),
-            Err(_) => {
-                return Ok(mark_recovery(&mut record, &txn_root, "old-launch"));
-            }
-        }
+    if layout.pair.exchange(false, &layout.lock_path).is_err() {
+        return Ok(mark_recovery(&mut record, &txn_root, "swap"));
     }
     if mark_phase(&mut record, "swapped", &txn_root).is_err() {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
     }
 
-    let (ready_parent, ready_child) = socket_pair()?;
+    let (ready_parent, ready_child) = match socket_pair() {
+        Ok(pair) => pair,
+        Err(_) => return Ok(mark_recovery(&mut record, &txn_root, "child-channel")),
+    };
     let new_executable = layout.installed_app.join(APP_EXECUTABLE);
     let new_env = child_environment(&record, true);
     let ready_deadline = Instant::now() + READY_TIMEOUT;
+    if layout.check_exclusion(true).is_err() {
+        return Ok(mark_recovery(&mut record, &txn_root, "identity"));
+    }
     let spawn = spawn_exact(
         &new_executable,
         &[new_executable.as_os_str().to_owned()],
@@ -836,12 +989,37 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
         return Ok(mark_recovery(&mut record, &txn_root, "record"));
     }
 
-    let outcome = wait_for_ready(&ready_parent, &record, &mut child, ready_deadline);
+    let image = layout.pair.new.stamp.0;
+    let loaded = prove_child_loaded(
+        &ready_parent,
+        &record,
+        &mut child,
+        &new_executable,
+        image,
+        ready_deadline.min(Instant::now() + ARM_TIMEOUT),
+    );
+    let outcome = match loaded {
+        Ok(header) => wait_for_ready(
+            &ready_parent,
+            &record,
+            &mut child,
+            ready_deadline,
+            header,
+            image,
+        ),
+        Err(outcome) => outcome,
+    };
     match outcome {
         ReadyOutcome::Ready => {
+            if layout.check_exclusion(true).is_err()
+                || !layout.helper_verified(&txn_root, &record, true)
+            {
+                return Ok(mark_recovery(&mut record, &txn_root, "identity"));
+            }
             if mark_phase(&mut record, "committed", &txn_root).is_err() {
                 return Ok(mark_recovery(&mut record, &txn_root, "record"));
             }
+            let _ = send_terminal(&ready_parent, &record);
             mark("ALLOTO_INPLACE_COMMITTED");
             Ok(0)
         }
@@ -856,10 +1034,9 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
                 }
                 .to_owned(),
             );
-            let stopped = match child.terminate() {
-                StopResult::Stopped | StopResult::AlreadyReaped => true,
-                StopResult::Uncertain => false,
-            };
+            let stopped = child.wait == ChildWait::Reaped
+                || matches!(loaded, Ok(header)
+                if child.terminate(header, image) == StopResult::Stopped);
             if !stopped {
                 return Ok(mark_recovery(&mut record, &txn_root, "child-stop"));
             }
@@ -868,6 +1045,28 @@ fn run_helper(txn_root: &Path) -> Result<i32, ActivationError> {
             }
             Ok(rollback(&mut record, &txn_root, &layout, verifier.as_ref()))
         }
+    }
+}
+
+impl HelperLayout {
+    fn check_exclusion(&self, reversed: bool) -> Result<(), ActivationError> {
+        verify_inherited_lock(LOCK_FD, &self.lock_path)?;
+        self.pair.check(reversed)
+    }
+
+    fn helper_verified(&self, txn_root: &Path, record: &TrialRecord, reversed: bool) -> bool {
+        let old = if reversed {
+            &self.candidate_app
+        } else {
+            &self.installed_app
+        };
+        verify_helper_running(
+            txn_root,
+            old,
+            self.offered.architecture,
+            &record.helper_sha256,
+        )
+        .is_ok_and(|stamp| stamp == self.helper_stamp)
     }
 }
 
@@ -896,6 +1095,9 @@ fn rollback(
     // Re-bind both installation identities and the running helper again at the
     // actual reversal. The old bundle now lives in the candidate slot and the
     // new bundle is at the installed slot.
+    if !layout.helper_verified(txn_root, record, true) {
+        return mark_recovery(record, txn_root, "helper");
+    }
     if !same_volume_strict(&layout.installed_app, &layout.candidate_root)
         || verify_reversal_bundles(
             &layout.candidate_app,
@@ -911,53 +1113,42 @@ fn rollback(
     {
         return mark_recovery(record, txn_root, "swap-back-identity");
     }
-    if verify_helper_running(
-        txn_root,
-        &layout.installed_app,
-        layout.offered.architecture,
-        &layout.helper_sha256,
-    )
-    .is_err()
-    {
-        return mark_recovery(record, txn_root, "helper");
-    }
-    if swap(&layout.candidate_app, &layout.installed_app).is_err() {
+    if layout.pair.exchange(true, &layout.lock_path).is_err() {
         return mark_recovery(record, txn_root, "swap-back");
     }
-    // The atomic swap must have put the canonical old bundle back at the
-    // installed slot and the canonical new bundle at the candidate slot. This
-    // is a cheap no-follow/volume identity check only; the strict signature/
-    // Team/version/architecture pair preflight already ran immediately before
-    // the reversal swap and the old relaunch happens promptly inside its bound.
-    if canonical_app(&layout.installed_app).is_err()
-        || canonical_app(&layout.candidate_app).is_err()
-        || !same_volume_strict(&layout.installed_app, &layout.candidate_app)
-    {
-        return mark_recovery(record, txn_root, "restored-identity");
-    }
+    let restored = (|| {
+        let (parent, child) = socket_pair()?;
+        let executable = layout.installed_app.join(APP_EXECUTABLE);
+        layout.check_exclusion(false)?;
+        let pid = spawn_exact(
+            &executable,
+            &[executable.as_os_str().to_owned()],
+            &child_environment(record, false),
+            &[(child.as_raw_fd(), CONTROL_FD), (LOCK_FD, LOCK_FD)],
+        )?;
+        drop(child);
+        let mut child = ChildProcess::new(pid);
+        prove_child_loaded(
+            &parent,
+            record,
+            &mut child,
+            &executable,
+            layout.pair.old.stamp.0,
+            Instant::now() + ARM_TIMEOUT,
+        )
+        .map_err(|_| ActivationError::RecoveryRequired)?;
+        layout.check_exclusion(false)?;
+        Ok::<_, ActivationError>(parent)
+    })();
+    let Ok(restored) = restored else {
+        return mark_recovery(record, txn_root, "old-launch");
+    };
     if mark_phase(record, "rolled-back", txn_root).is_err() {
         return mark_recovery(record, txn_root, "record");
     }
-    match spawn_old_failure(&layout.installed_app, record) {
-        Ok(_) => {
-            mark("ALLOTO_INPLACE_ROLLED_BACK");
-            0
-        }
-        Err(_) => mark_recovery(record, txn_root, "old-launch"),
-    }
-}
-
-fn spawn_old_failure(app: &Path, record: &TrialRecord) -> Result<(), ActivationError> {
-    let executable = app.join(APP_EXECUTABLE);
-    let env = child_environment(record, false);
-    let pid = spawn_exact(
-        &executable,
-        &[executable.as_os_str().to_owned()],
-        &env,
-        &[(LOCK_FD, LOCK_FD)],
-    )?;
-    let _ = pid;
-    Ok(())
+    let _ = send_terminal(&restored, record);
+    mark("ALLOTO_INPLACE_ROLLED_BACK");
+    0
 }
 
 fn child_environment(record: &TrialRecord, ready: bool) -> Vec<(OsString, OsString)> {
@@ -973,6 +1164,10 @@ fn child_environment(record: &TrialRecord, ready: bool) -> Vec<(OsString, OsStri
         (
             OsString::from("ALLOTO_UPDATE_LOCK_FD"),
             OsString::from(LOCK_FD.to_string()),
+        ),
+        (
+            OsString::from("ALLOTO_UPDATE_CONTROL_FD"),
+            OsString::from(CONTROL_FD.to_string()),
         ),
     ];
     for name in ["HOME", "TMPDIR"] {
@@ -1000,6 +1195,7 @@ fn child_environment(record: &TrialRecord, ready: bool) -> Vec<(OsString, OsStri
     env
 }
 
+#[derive(Clone, Copy)]
 enum ReadyOutcome {
     Ready,
     Timeout,
@@ -1018,14 +1214,12 @@ enum ChildWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChildLiveness {
     Live,
-    Exited,
     Uncertain,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StopResult {
     Stopped,
-    AlreadyReaped,
     Uncertain,
 }
 
@@ -1036,7 +1230,7 @@ enum StopResult {
 struct ChildProcess {
     pid: u32,
     identity: Option<(u64, u64)>,
-    reaped: bool,
+    wait: ChildWait,
 }
 
 impl ChildProcess {
@@ -1044,54 +1238,45 @@ impl ChildProcess {
         Self {
             pid,
             identity: process_identity(pid),
-            reaped: false,
-        }
-    }
-
-    fn new_with_identity(pid: u32, identity: (u64, u64)) -> Self {
-        Self {
-            pid,
-            identity: Some(identity),
-            reaped: false,
+            wait: ChildWait::Pending,
         }
     }
 
     fn poll_reap(&mut self) -> ChildWait {
-        if self.reaped {
-            return ChildWait::Reaped;
+        if self.wait != ChildWait::Pending {
+            return self.wait;
         }
-        let mut status = 0;
-        // SAFETY: waitpid is called only for this direct child PID.
-        let result = unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, libc::WNOHANG) };
-        if result == self.pid as libc::pid_t {
-            self.reaped = true;
-            return ChildWait::Reaped;
-        }
-        if result == 0 {
-            return ChildWait::Pending;
-        }
-        let error = io::Error::last_os_error();
-        match error.raw_os_error() {
-            Some(libc::ECHILD) => {
-                self.reaped = true;
-                ChildWait::Reaped
+        loop {
+            let mut status = 0;
+            // SAFETY: waitpid is called only for this direct child PID.
+            let result =
+                unsafe { libc::waitpid(self.pid as libc::pid_t, &mut status, libc::WNOHANG) };
+            if result == self.pid as libc::pid_t
+                && (libc::WIFEXITED(status) || libc::WIFSIGNALED(status))
+            {
+                self.wait = ChildWait::Reaped;
+                return self.wait;
             }
-            Some(libc::EINTR) => ChildWait::Pending,
-            _ => ChildWait::Uncertain,
+            if result == 0 {
+                return ChildWait::Pending;
+            }
+            if result < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Including ECHILD: only a terminal wait status is positive proof.
+            self.wait = ChildWait::Uncertain;
+            return self.wait;
         }
     }
 
     fn liveness(&self) -> ChildLiveness {
-        if self.reaped {
-            return ChildLiveness::Exited;
-        }
-        let Some(identity) = self.identity else {
-            return ChildLiveness::Uncertain;
-        };
-        match process_identity(self.pid) {
-            Some(current) if current == identity => ChildLiveness::Live,
-            Some(_) => ChildLiveness::Uncertain,
-            None => ChildLiveness::Exited,
+        if self.wait == ChildWait::Pending
+            && self.identity.is_some()
+            && process_identity(self.pid) == self.identity
+        {
+            ChildLiveness::Live
+        } else {
+            ChildLiveness::Uncertain
         }
     }
 
@@ -1113,21 +1298,20 @@ impl ChildProcess {
     /// Stop only the exact unreaped child: SIGTERM, bounded grace, SIGKILL,
     /// bounded reap. A reaped child is never signaled, and an identity
     /// mismatch is never guessed at.
-    fn terminate(&mut self) -> StopResult {
-        if self.reaped {
-            return StopResult::AlreadyReaped;
-        }
+    fn terminate(&mut self, header: u64, image: Vnode) -> StopResult {
         match self.poll_reap() {
-            ChildWait::Reaped => return StopResult::AlreadyReaped,
+            ChildWait::Reaped => return StopResult::Stopped,
             ChildWait::Uncertain => return StopResult::Uncertain,
             ChildWait::Pending => {}
         }
         let Some(identity) = self.identity else {
             return StopResult::Uncertain;
         };
-        if process_identity(self.pid) != Some(identity) {
+        if process_identity(self.pid) != Some(identity)
+            || !process_image_matches(self.pid, header, image)
+        {
             return match self.poll_reap() {
-                ChildWait::Reaped => StopResult::AlreadyReaped,
+                ChildWait::Reaped => StopResult::Stopped,
                 _ => StopResult::Uncertain,
             };
         }
@@ -1140,14 +1324,11 @@ impl ChildProcess {
                 return StopResult::Uncertain;
             }
             return match self.poll_reap() {
-                ChildWait::Reaped => StopResult::AlreadyReaped,
+                ChildWait::Reaped => StopResult::Stopped,
                 _ => StopResult::Uncertain,
             };
         }
         if self.wait_reap(STOP_GRACE) {
-            return StopResult::Stopped;
-        }
-        if self.reaped {
             return StopResult::Stopped;
         }
         match self.poll_reap() {
@@ -1155,7 +1336,9 @@ impl ChildProcess {
             ChildWait::Uncertain => return StopResult::Uncertain,
             ChildWait::Pending => {}
         }
-        if self.reaped || process_identity(self.pid) != Some(identity) {
+        if process_identity(self.pid) != Some(identity)
+            || !process_image_matches(self.pid, header, image)
+        {
             return match self.poll_reap() {
                 ChildWait::Reaped => StopResult::Stopped,
                 _ => StopResult::Uncertain,
@@ -1180,6 +1363,8 @@ fn wait_for_ready(
     record: &TrialRecord,
     child: &mut ChildProcess,
     deadline: Instant,
+    header: u64,
+    image: Vnode,
 ) -> ReadyOutcome {
     loop {
         match child.poll_reap() {
@@ -1189,14 +1374,13 @@ fn wait_for_ready(
         }
         match child.liveness() {
             ChildLiveness::Live => {}
-            ChildLiveness::Exited => {
+            ChildLiveness::Uncertain => {
                 return if child.wait_reap(Duration::from_secs(1)) {
                     ReadyOutcome::ChildExited
                 } else {
                     ReadyOutcome::Uncertain
                 };
             }
-            ChildLiveness::Uncertain => return ReadyOutcome::Uncertain,
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1215,7 +1399,9 @@ fn wait_for_ready(
                     ChildWait::Uncertain => return ReadyOutcome::Uncertain,
                     ChildWait::Pending => {}
                 }
-                if child.liveness() != ChildLiveness::Live {
+                if child.liveness() != ChildLiveness::Live
+                    || !process_image_matches(child.pid, header, image)
+                {
                     return ReadyOutcome::Uncertain;
                 }
                 let fields: Vec<&str> = line.split(' ').collect();
@@ -1236,6 +1422,91 @@ fn wait_for_ready(
             Err(_) => return ReadyOutcome::InvalidAck,
         }
     }
+}
+
+fn prove_child_loaded(
+    control: &File,
+    record: &TrialRecord,
+    child: &mut ChildProcess,
+    executable: &Path,
+    image: Vnode,
+    deadline: Instant,
+) -> Result<u64, ReadyOutcome> {
+    let line = read_line_timeout(control, deadline, 128);
+    match child.poll_reap() {
+        ChildWait::Reaped => return Err(ReadyOutcome::ChildExited),
+        ChildWait::Uncertain => return Err(ReadyOutcome::Uncertain),
+        ChildWait::Pending => {}
+    }
+    let prefix = format!("LOADED {} {} ", record.txn, child.pid);
+    let header = line
+        .ok()
+        .flatten()
+        .and_then(|line| line.strip_prefix(&prefix)?.parse().ok())
+        .ok_or(ReadyOutcome::Uncertain)?;
+    if child.liveness() != ChildLiveness::Live
+        || !process_executable_matches(child.pid, executable)
+        || !process_image_matches(child.pid, header, image)
+        || child.poll_reap() != ChildWait::Pending
+    {
+        return Err(ReadyOutcome::Uncertain);
+    }
+    Ok(header)
+}
+
+fn send_terminal(control: &File, record: &TrialRecord) -> Result<(), ActivationError> {
+    write_all(
+        control,
+        format!("TERMINAL {} {}\n", record.txn, record.phase).as_bytes(),
+    )
+}
+
+/// The ordinary app calls this after validating the hosted fixture context, if
+/// applicable, and before creating any window or starting any subprocess.
+#[doc(hidden)]
+pub fn accept_child_handoff() -> Result<(), ActivationError> {
+    if std::env::var_os("ALLOTO_UPDATE_CONTROL_FD").is_none()
+        && std::env::var_os("ALLOTO_UPDATE_READY_FD").is_none()
+        && std::env::var_os("ALLOTO_UPDATE_LOCK_FD").is_none()
+    {
+        return Ok(());
+    }
+    let state_root = trusted_state_root()?;
+    let activation = private_directory(&state_root.join(ACTIVATION_DIR))?;
+    let txn = std::env::var("ALLOTO_UPDATE_TXN").map_err(|_| ActivationError::UnsafePath)?;
+    if !valid_txn_name(&txn)
+        || std::env::var("ALLOTO_UPDATE_CONTROL_FD").as_deref() != Ok("3")
+        || std::env::var("ALLOTO_UPDATE_LOCK_FD").as_deref() != Ok("4")
+        || !fd_is_socket(CONTROL_FD)
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    set_cloexec(CONTROL_FD)?;
+    set_cloexec(LOCK_FD)?;
+    verify_inherited_lock(LOCK_FD, &activation.join(CURRENT_LOCK))?;
+    let restored = std::env::var_os("ALLOTO_UPDATE_FAILED").is_some();
+    let phase = if restored { "rolled-back" } else { "committed" };
+    let mut control = unsafe { File::from_raw_fd(CONTROL_FD) };
+    let lock = unsafe { File::from_raw_fd(LOCK_FD) };
+    write_all(
+        &control,
+        format!(
+            "LOADED {txn} {} {}\n",
+            std::process::id(),
+            main_image_address()
+        )
+        .as_bytes(),
+    )?;
+    std::thread::Builder::new().spawn(move || {
+        let terminal = format!("TERMINAL {txn} {phase}\n");
+        let mut received = vec![0; terminal.len()];
+        if control.read_exact(&mut received).is_err() || received != terminal.as_bytes() {
+            // EOF is not a terminal result. Keep exclusion
+            // until this process exits; the durable record requires recovery.
+            let _ = lock.into_raw_fd();
+        }
+    })?;
+    Ok(())
 }
 
 fn arm_parent_exit(pid: u32) -> Result<RawFd, ActivationError> {
@@ -1298,6 +1569,7 @@ fn wait_parent_exit(kq: RawFd, pid: u32, deadline: Instant) -> bool {
         }
         return event.filter == libc::EVFILT_PROC
             && event.ident == pid as usize
+            && (event.flags & libc::EV_ERROR) == 0
             && (event.fflags & libc::NOTE_EXIT) != 0;
     }
 }
@@ -1354,11 +1626,14 @@ struct ArmMessage {
     helper_sha256: String,
     installed_app: PathBuf,
     candidate_app: PathBuf,
+    bundle_token: String,
+    helper_token: String,
+    old_header: u64,
 }
 
 fn parse_arm(line: &str) -> Result<ArmMessage, ActivationError> {
     let fields: Vec<&str> = line.split(' ').collect();
-    if fields.len() != 10 || fields[0] != "ARM" || fields.iter().any(|field| field.is_empty()) {
+    if fields.len() != 13 || fields[0] != "ARM" || fields.iter().any(|field| field.is_empty()) {
         return Err(ActivationError::UnsafePath);
     }
     let txn = fields[1];
@@ -1408,6 +1683,11 @@ fn parse_arm(line: &str) -> Result<ArmMessage, ActivationError> {
         helper_sha256: fields[7].to_owned(),
         installed_app,
         candidate_app,
+        bundle_token: fields[10].to_owned(),
+        helper_token: fields[11].to_owned(),
+        old_header: fields[12]
+            .parse()
+            .map_err(|_| ActivationError::UnsafePath)?,
     })
 }
 
@@ -1433,20 +1713,6 @@ fn validate_prepared_record(record: &TrialRecord, txn: &str) -> Result<(), Activ
     Ok(())
 }
 
-fn swap(first: &Path, second: &Path) -> Result<(), ActivationError> {
-    let first =
-        CString::new(first.as_os_str().as_bytes()).map_err(|_| ActivationError::UnsafePath)?;
-    let second =
-        CString::new(second.as_os_str().as_bytes()).map_err(|_| ActivationError::UnsafePath)?;
-    // SAFETY: both pointers are valid NUL-terminated paths for this call.
-    let result = unsafe { libc::renamex_np(first.as_ptr(), second.as_ptr(), libc::RENAME_SWAP) };
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(ActivationError::Io(io::Error::last_os_error()))
-    }
-}
-
 fn process_identity(pid: u32) -> Option<(u64, u64)> {
     if pid == 0 {
         return None;
@@ -1467,17 +1733,49 @@ fn process_identity(pid: u32) -> Option<(u64, u64)> {
         .then_some((info.pbi_start_tvsec, info.pbi_start_tvusec))
 }
 
-fn wait_process_identity(pid: u32, timeout: Duration) -> Option<(u64, u64)> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(identity) = process_identity(pid) {
-            return Some(identity);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(5));
+fn main_image_address() -> u64 {
+    // macOS crt_externs.h supplies this process's main Mach-O header.
+    unsafe extern "C" {
+        fn _NSGetMachExecuteHeader() -> *const libc::c_void;
     }
+    unsafe { _NSGetMachExecuteHeader() as u64 }
+}
+
+fn process_image_matches(pid: u32, header: u64, expected: Vnode) -> bool {
+    // sys/proc_info.h: PROC_PIDREGIONPATHINFO and proc_regionwithpathinfo.
+    // The locked libc release exposes vnode_info_path but not this wrapper.
+    #[repr(C)]
+    struct Region {
+        protection: u32,
+        _max_protection_inheritance_flags: [u32; 3],
+        offset: u64,
+        _behavior_through_depth: [u32; 14],
+        address: u64,
+        size: u64,
+        vnode: libc::vnode_info_path,
+    }
+    const _: () = assert!(std::mem::offset_of!(Region, vnode) == 96);
+    if header == 0 {
+        return false;
+    }
+    let mut region: Region = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<Region>() as libc::c_int;
+    let count = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::pid_t,
+            8,
+            header,
+            (&mut region as *mut Region).cast(),
+            size,
+        )
+    };
+    let stat = &region.vnode.vip_vi.vi_stat;
+    count == size
+        && region.address == header
+        && region.offset == 0
+        && (region.protection & libc::VM_PROT_EXECUTE as u32) != 0
+        && (stat.vst_mode & libc::S_IFMT) == libc::S_IFREG
+        && Vnode(stat.vst_dev as libc::dev_t as u64, stat.vst_ino) == expected
 }
 
 fn process_executable_matches(pid: u32, expected: &Path) -> bool {
@@ -1694,8 +1992,14 @@ fn write_all(file: &File, bytes: &[u8]) -> Result<(), ActivationError> {
     let mut remaining = bytes;
     while !remaining.is_empty() {
         // SAFETY: the buffer and live fd are valid for the requested length.
-        let written =
-            unsafe { libc::write(file.as_raw_fd(), remaining.as_ptr().cast(), remaining.len()) };
+        let written = unsafe {
+            libc::send(
+                file.as_raw_fd(),
+                remaining.as_ptr().cast(),
+                remaining.len(),
+                libc::MSG_NOSIGNAL,
+            )
+        };
         if written < 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::Interrupted {
@@ -1778,16 +2082,29 @@ fn valid_fd(fd: RawFd) -> bool {
 }
 
 fn lock_exclusive(file: &File) -> Result<(), ActivationError> {
-    // SAFETY: flock only locks the live file description.
-    let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result != 0 {
-        let error = io::Error::last_os_error();
-        if error.kind() == io::ErrorKind::WouldBlock {
-            return Err(ActivationError::Locked);
+    match query_lock(file.as_raw_fd(), libc::F_OFD_SETLK) {
+        Ok(_) => Ok(()),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EAGAIN) | Some(libc::EACCES)
+            ) =>
+        {
+            Err(ActivationError::Locked)
         }
-        return Err(ActivationError::Io(error));
+        Err(error) => Err(error.into()),
     }
-    Ok(())
+}
+
+fn query_lock(fd: RawFd, command: libc::c_int) -> io::Result<libc::flock> {
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK;
+    lock.l_whence = libc::SEEK_SET as libc::c_short;
+    // Zero length means the entire file, including future growth.
+    if unsafe { libc::fcntl(fd, command, &mut lock) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(lock)
 }
 
 fn ensure_activation_dir(state_root: &Path) -> Result<PathBuf, ActivationError> {
@@ -1826,7 +2143,7 @@ fn open_current_lock(path: &Path) -> Result<File, ActivationError> {
     Ok(file)
 }
 
-fn verify_lock_descriptor(fd: RawFd, path: &Path) -> Result<(), ActivationError> {
+fn verify_lock_descriptor(fd: RawFd, path: &Path) -> Result<Vnode, ActivationError> {
     if !valid_fd(fd) {
         return Err(ActivationError::UnsafePath);
     }
@@ -1851,14 +2168,13 @@ fn verify_lock_descriptor(fd: RawFd, path: &Path) -> Result<(), ActivationError>
     {
         return Err(ActivationError::UnsafePath);
     }
-    Ok(())
+    Ok(Vnode(stat.st_dev as u64, stat.st_ino))
 }
 
-/// Verify the inherited lock descriptor is the exact private `current.lock`
-/// file, is open read/write, and is genuinely held: a fresh no-follow open of
-/// the path cannot acquire a nonblocking exclusive flock.
+/// The OFD owner sees no conflicting lock; an independent open must see the
+/// whole-file exclusive lock. Neither query can acquire or release the lock.
 fn verify_inherited_lock(fd: RawFd, lock_path: &Path) -> Result<(), ActivationError> {
-    verify_lock_descriptor(fd, lock_path)?;
+    let vnode = verify_lock_descriptor(fd, lock_path)?;
     // SAFETY: fcntl only reads access mode flags on the live fd.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || (flags & libc::O_ACCMODE) != libc::O_RDWR {
@@ -1870,29 +2186,24 @@ fn verify_inherited_lock(fd: RawFd, lock_path: &Path) -> Result<(), ActivationEr
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(lock_path)
         .map_err(|_| ActivationError::UnsafePath)?;
-    let probe_meta = probe.metadata().map_err(|_| ActivationError::UnsafePath)?;
-    let path_meta = fs::symlink_metadata(lock_path).map_err(|_| ActivationError::UnsafePath)?;
-    if !probe_meta.is_file()
-        || probe_meta.uid() != effective_uid()
-        || probe_meta.mode() & 0o077 != 0
-        || probe_meta.dev() != path_meta.dev()
-        || probe_meta.ino() != path_meta.ino()
+    if verify_lock_descriptor(probe.as_raw_fd(), lock_path)? != vnode {
+        return Err(ActivationError::UnsafePath);
+    }
+    let held = || -> Result<bool, ActivationError> {
+        let conflict = query_lock(probe.as_raw_fd(), libc::F_OFD_GETLK)?;
+        Ok(conflict.l_type == libc::F_WRLCK
+            && conflict.l_start == 0
+            && conflict.l_len == 0
+            && conflict.l_pid == -1)
+    };
+    if held()?
+        && query_lock(fd, libc::F_OFD_GETLK)?.l_type == libc::F_UNLCK
+        && held()?
+        && verify_lock_descriptor(fd, lock_path)? == vnode
     {
-        return Err(ActivationError::UnsafePath);
-    }
-    // SAFETY: flock probes only this fresh file description.
-    let result = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if result == 0 {
-        // SAFETY: the probe lock is held on this fresh description; release it
-        // before refusing because the inherited lock was not actually held.
-        let _ = unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-        return Err(ActivationError::UnsafePath);
-    }
-    let error = io::Error::last_os_error();
-    if error.kind() == io::ErrorKind::WouldBlock {
         Ok(())
     } else {
-        Err(ActivationError::Io(error))
+        Err(ActivationError::UnsafePath)
     }
 }
 
@@ -1976,6 +2287,10 @@ fn open_bounded_regular(path: &Path, limit: u64) -> Result<File, ActivationError
 
 fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, ActivationError> {
     let mut file = open_bounded_regular(path, limit)?;
+    read_file_bounded(&mut file, limit)
+}
+
+fn read_file_bounded(file: &mut File, limit: u64) -> Result<Vec<u8>, ActivationError> {
     let mut bytes = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
     loop {
@@ -1995,7 +2310,7 @@ fn copy_helper(
     installed_app: &Path,
     txn_root: &Path,
     expected_arch: Architecture,
-) -> Result<(PathBuf, Sha256Digest), ActivationError> {
+) -> Result<(PathBuf, Sha256Digest, ExecutableStamp, File), ActivationError> {
     let source = installed_app.join(HELPER_IN_BUNDLE);
     let source_metadata = fs::symlink_metadata(&source)
         .map_err(|_| ActivationError::Helper(NativeVerificationError::Unavailable))?;
@@ -2030,7 +2345,9 @@ fn copy_helper(
     {
         return Err(ActivationError::UnsafePath);
     }
-    let copied = read_bounded(&destination, MAX_HELPER_BYTES)?;
+    let mut copied_file = open_bounded_regular(&destination, MAX_HELPER_BYTES)?;
+    let stamp = ExecutableStamp::of(&copied_file)?;
+    let copied = read_file_bounded(&mut copied_file, MAX_HELPER_BYTES)?;
     if Sha256Digest::of(&copied) != digest {
         return Err(ActivationError::UnsafePath);
     }
@@ -2039,7 +2356,10 @@ fn copy_helper(
     fixture_adhoc_verify(&destination, None).map_err(ActivationError::Helper)?;
     #[cfg(not(feature = "inplace-update-test"))]
     verify_production_helper(&destination, installed_app)?;
-    Ok((destination, digest))
+    if ExecutableStamp::of(&open_bounded_regular(&destination, MAX_HELPER_BYTES)?)? != stamp {
+        return Err(ActivationError::UnsafePath);
+    }
+    Ok((destination, digest, stamp, copied_file))
 }
 
 fn verify_helper_running(
@@ -2047,7 +2367,7 @@ fn verify_helper_running(
     installed_app: &Path,
     expected_arch: Architecture,
     expected_sha256: &str,
-) -> Result<(), ActivationError> {
+) -> Result<ExecutableStamp, ActivationError> {
     #[cfg(feature = "inplace-update-test")]
     let _ = installed_app;
     let path = txn_root.join(HELPER_FILE);
@@ -2067,7 +2387,12 @@ fn verify_helper_running(
     if current != path {
         return Err(ActivationError::UnsafePath);
     }
-    let bytes = read_bounded(&path, MAX_HELPER_BYTES)?;
+    let mut image_file = open_bounded_regular(&path, MAX_HELPER_BYTES)?;
+    let stamp = ExecutableStamp::of(&image_file)?;
+    if !process_image_matches(std::process::id(), main_image_address(), stamp.0) {
+        return Err(ActivationError::UnsafePath);
+    }
+    let bytes = read_file_bounded(&mut image_file, MAX_HELPER_BYTES)?;
     if Sha256Digest::of(&bytes).to_hex() != expected_sha256 {
         return Err(ActivationError::UnsafePath);
     }
@@ -2076,7 +2401,12 @@ fn verify_helper_running(
     fixture_adhoc_verify(&path, None).map_err(ActivationError::Helper)?;
     #[cfg(not(feature = "inplace-update-test"))]
     verify_production_helper(&path, installed_app)?;
-    Ok(())
+    if ExecutableStamp::of(&open_bounded_regular(&path, MAX_HELPER_BYTES)?)? != stamp
+        || !process_image_matches(std::process::id(), main_image_address(), stamp.0)
+    {
+        return Err(ActivationError::UnsafePath);
+    }
+    Ok(stamp)
 }
 
 fn verify_forward_bundles(
@@ -2101,7 +2431,12 @@ fn verify_forward_bundles(
         return Err(ActivationError::UnsafePath);
     }
     let verified = verify_prepared_candidate(&installed, &root, &candidate, offered, verifier)?;
-    if verified.version() != offered.version || verified.architecture() != offered.architecture {
+    if verified.app() != candidate_app
+        || verified.executable() != candidate_app.join(APP_EXECUTABLE)
+        || verified.info_plist() != candidate_app.join("Contents/Info.plist")
+        || verified.version() != offered.version
+        || verified.architecture() != offered.architecture
+    {
         return Err(ActivationError::StagedMismatch);
     }
     let old_metadata = verifier
@@ -2171,7 +2506,12 @@ fn verify_production_helper(helper: &Path, current_app: &Path) -> Result<(), Act
             NativeVerificationError::TeamMismatch,
         ));
     }
-    let team = current.1.expect("checked above");
+    let team = current
+        .1
+        .filter(|team| VerifiedTeam::from_verified_text(team).is_some())
+        .ok_or(ActivationError::Helper(
+            NativeVerificationError::IdentityUnreadable,
+        ))?;
     let requirement = format!(
         "identifier \"{HELPER_IDENTIFIER}\" and {DEV_ID_REQUIREMENT} and certificate leaf[subject.OU] = \"{team}\""
     );
@@ -2427,7 +2767,7 @@ fn open_or_create_directory(
     parent: RawFd,
     component: &str,
     create: bool,
-) -> Result<RawFd, ActivationError> {
+) -> Result<File, ActivationError> {
     let name = c_string_component(component)?;
     // SAFETY: parent is an owned directory fd and name is a valid C string.
     let mut fd = unsafe {
@@ -2462,7 +2802,8 @@ fn open_or_create_directory(
     if fd < 0 {
         return Err(ActivationError::Archive("extract"));
     }
-    Ok(fd)
+    // SAFETY: each successful openat returns a fresh descriptor.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn extract_app(payload: &[u8], destination: &Path) -> Result<PathBuf, ActivationError> {
@@ -2486,7 +2827,7 @@ fn extract_app(payload: &[u8], destination: &Path) -> Result<PathBuf, Activation
         return Err(ActivationError::Archive("destination"));
     }
     // SAFETY: root_fd is a fresh descriptor owned by this frame.
-    let _root = unsafe { File::from_raw_fd(root_fd) };
+    let root = unsafe { File::from_raw_fd(root_fd) };
 
     let mut headers = 0_usize;
     let mut members = 0_usize;
@@ -2599,33 +2940,29 @@ fn extract_app(payload: &[u8], destination: &Path) -> Result<PathBuf, Activation
         }
 
         if is_dir {
-            let mut current = _root.as_raw_fd();
+            let mut current = root.as_raw_fd();
             let mut opened = Vec::new();
             for component in &components {
                 let next = open_or_create_directory(current, component, true)?;
+                current = next.as_raw_fd();
                 opened.push(next);
-                current = next;
             }
             for fd in &opened {
                 // SAFETY: fchmod only changes mode on this owned directory fd.
-                if unsafe { libc::fchmod(*fd, 0o755) } != 0 {
+                if unsafe { libc::fchmod(fd.as_raw_fd(), 0o755) } != 0 {
                     return Err(ActivationError::Archive("extract"));
                 }
-            }
-            for fd in opened.into_iter().rev() {
-                // SAFETY: each fd is an owned duplicate from openat.
-                unsafe { libc::close(fd) };
             }
         } else {
             files += 1;
             let parents = &components[..components.len() - 1];
             let name = c_string_component(&components[components.len() - 1])?;
-            let mut parent_fd = _root.as_raw_fd();
+            let mut parent_fd = root.as_raw_fd();
             let mut opened = Vec::new();
             for component in parents {
                 let next = open_or_create_directory(parent_fd, component, true)?;
+                parent_fd = next.as_raw_fd();
                 opened.push(next);
-                parent_fd = next;
             }
             // SAFETY: parent_fd is an owned directory fd and name is valid.
             let fd = unsafe {
@@ -2640,61 +2977,27 @@ fn extract_app(payload: &[u8], destination: &Path) -> Result<PathBuf, Activation
                     0o600,
                 )
             };
-            for open_parent in opened.into_iter().rev() {
-                // SAFETY: each fd is owned and no longer needed.
-                unsafe { libc::close(open_parent) };
-            }
             if fd < 0 {
                 return Err(ActivationError::Archive("extract"));
             }
+            // SAFETY: the new regular file descriptor is uniquely owned.
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            drop(opened);
             let mode_bits = header
                 .mode()
                 .map_err(|_| ActivationError::Archive("mode"))?;
             let final_mode = if mode_bits & 0o100 != 0 { 0o755 } else { 0o644 };
             let mut remaining = size;
             let mut buffer = [0_u8; 16 * 1024];
-            let mut ok = true;
             while remaining > 0 {
                 let chunk = (remaining as usize).min(buffer.len());
-                if stream.read_exact_bytes(&mut buffer[..chunk]).is_err() {
-                    ok = false;
-                    break;
-                }
-                let mut written = 0;
-                while written < chunk {
-                    // SAFETY: fd is the owned new regular file and buffer slice
-                    // is valid for the remaining length.
-                    let count = unsafe {
-                        libc::write(fd, buffer[written..chunk].as_ptr().cast(), chunk - written)
-                    };
-                    if count < 0 {
-                        let error = io::Error::last_os_error();
-                        if error.kind() == io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    }
-                    if count == 0 {
-                        ok = false;
-                        break;
-                    }
-                    written += count as usize;
-                }
-                if !ok {
-                    break;
-                }
+                stream.read_exact_bytes(&mut buffer[..chunk])?;
+                file.write_all(&buffer[..chunk])
+                    .map_err(|_| ActivationError::Archive("extract"))?;
                 remaining -= chunk as u64;
             }
-            if ok {
-                // SAFETY: fchmod only changes mode on the owned new file.
-                if unsafe { libc::fchmod(fd, final_mode) } != 0 {
-                    ok = false;
-                }
-            }
-            // SAFETY: fd is the owned new regular file descriptor.
-            unsafe { libc::close(fd) };
-            if !ok {
+            // SAFETY: fchmod only changes mode on the owned new file.
+            if unsafe { libc::fchmod(file.as_raw_fd(), final_mode) } != 0 {
                 return Err(ActivationError::Archive("extract"));
             }
             stream.skip_padding(size)?;
