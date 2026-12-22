@@ -231,7 +231,7 @@ def fixture_source_problems(repo: Path, feature: str = DEFAULT_FEATURE) -> list[
         "const UPDATE_TEST_ENV",
         "fn helper_environment()",
         "fn child_environment(",
-        "fn spawn_old_failure(",
+        "fn rollback(",
         "ALLOTO_UPDATE_FAILED",
         "fn wait_for_ready(",
         "ReadyOutcome::Timeout",
