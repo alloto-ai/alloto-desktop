@@ -34,8 +34,12 @@
 //! chain as well. Opaque auth checks use metadata only; credential bytes are
 //! never read.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(not(windows))]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+#[cfg(not(windows))]
+use std::io::Read;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,8 +50,10 @@ use super::types::{ErrorCode, Issue};
 use std::os::fd::{AsRawFd, OwnedFd};
 
 #[cfg(windows)]
-#[allow(dead_code)]
 mod private_win32;
+
+#[cfg(windows)]
+use private_win32::PinnedParent;
 
 #[cfg(target_os = "macos")]
 mod macos_acl {
@@ -161,14 +167,14 @@ pub fn object_identity_matches(path: &Path, expected: ObjectIdentity) -> Result<
 }
 
 pub fn capture_parent_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-        Ok(PinnedParent::open(parent)?.chain)
+        Ok(PinnedParent::open(parent)?.chain().to_vec())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = path;
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -178,11 +184,11 @@ pub fn capture_parent_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue
 /// Capture the pinned chain including the directory itself, not its parent.
 /// Used for the private rollback directory that receives displaced files.
 pub fn capture_directory_chain(path: &Path) -> Result<Vec<DirectoryIdentity>, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
-        Ok(PinnedParent::open(path)?.chain)
+        Ok(PinnedParent::open(path)?.chain().to_vec())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = path;
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -210,6 +216,7 @@ pub fn verify_private_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Is
     PinnedParent::open_checked(chain)?.verify_private()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl PinnedParent {
     fn verify_private(&self) -> Result<(), Issue> {
         self.verify_directory(true)
@@ -261,7 +268,7 @@ impl PinnedParent {
 /// Remove exactly the recorded object, through a pinned parent. A path that now
 /// names another inode is left untouched and reported for recovery.
 pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         check_path(path)?;
         let parent_path = path
@@ -272,7 +279,7 @@ pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         PinnedParent::open(parent_path)?.unlink_if_object(name, expected)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (path, expected);
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -280,11 +287,11 @@ pub fn remove_object_if_matches(path: &Path, expected: ObjectIdentity) -> Result
 }
 
 pub fn verify_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         PinnedParent::open_checked(chain).map(drop)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = chain;
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -292,11 +299,11 @@ pub fn verify_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
 }
 
 pub fn sync_parent_chain(chain: &[DirectoryIdentity]) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         PinnedParent::open_checked(chain)?.sync()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = chain;
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -330,41 +337,64 @@ pub fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, Issue> {
 /// whose identity and bytes were captured.
 pub fn read_optional_captured(path: &Path) -> Result<Option<CapturedRead>, Issue> {
     check_path(path)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        read_optional_captured_pinned(path)
     }
-    let mut file = match options.open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(Issue::io(path, &error)),
-    };
-    let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
-    if !metadata.is_file() || super::paths::is_link(&metadata) || !single_link(&file, &metadata) {
-        return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
+    #[cfg(not(windows))]
+    {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(Issue::io(path, &error)),
+        };
+        let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
+        if !metadata.is_file() || super::paths::is_link(&metadata) || !single_link(&file, &metadata)
+        {
+            return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
+        }
+        let identity = identity_platform(path, &metadata)?;
+        let mode = mode_from_metadata(&metadata);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .map_err(|error| Issue::io(path, &error))?;
+        Ok(Some(CapturedRead {
+            file: Arc::new(file),
+            bytes,
+            identity: ObjectIdentity {
+                device: identity.device,
+                inode: identity.inode,
+            },
+            mode,
+        }))
     }
-    let identity = identity_platform(path, &metadata)?;
-    let mode = mode_from_metadata(&metadata);
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|error| Issue::io(path, &error))?;
-    Ok(Some(CapturedRead {
-        file: Arc::new(file),
-        bytes,
-        identity: ObjectIdentity {
-            device: identity.device,
-            inode: identity.inode,
+}
+
+/// Open the containing directory relative to the volume device and read the
+/// entry through that handle. A missing parent means the entry is absent; any
+/// other parent failure is reported rather than re-resolved by path.
+#[cfg(windows)]
+fn read_optional_captured_pinned(path: &Path) -> Result<Option<CapturedRead>, Issue> {
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+    match PinnedParent::open(parent_path) {
+        Ok(parent) => parent.read_captured(name),
+        Err(issue) => match std::fs::symlink_metadata(parent_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            _ => Err(issue),
         },
-        mode,
-    }))
+    }
 }
 
 pub fn read_optional_with_identity(
@@ -375,7 +405,7 @@ pub fn read_optional_with_identity(
 
 fn hash_descriptor(file: &File, path: &Path) -> Result<(ObjectIdentity, ContentHash), Issue> {
     let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
-    let identity = object_identity_from_metadata(&metadata);
+    let identity = object_identity_of_descriptor(file, path, &metadata)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
@@ -394,7 +424,25 @@ fn hash_descriptor(file: &File, path: &Path) -> Result<(ObjectIdentity, ContentH
         bytes.truncate(offset);
         Ok((identity, hash_bytes(&bytes)))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let length = metadata.len() as usize;
+        let mut bytes = vec![0u8; length];
+        let mut offset = 0usize;
+        while offset < length {
+            let read = file
+                .seek_read(&mut bytes[offset..], offset as u64)
+                .map_err(|error| Issue::io(path, &error))?;
+            if read == 0 {
+                break;
+            }
+            offset += read;
+        }
+        bytes.truncate(offset);
+        Ok((identity, hash_bytes(&bytes)))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = identity;
         Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(path.display().to_string()))
@@ -432,21 +480,38 @@ fn check_path(path: &Path) -> Result<(), Issue> {
     super::paths::ensure_safe_path(&[path.to_owned()], path)
 }
 
+/// Compare a recorded spelling with a live path. Windows accepts either
+/// separator and is case-insensitive; the pinned chain still proves the
+/// object identity, so this check only needs to agree on the same directory.
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut left = left.components();
+        let mut right = right.components();
+        loop {
+            match (left.next(), right.next()) {
+                (None, None) => return true,
+                (Some(left), Some(right)) => {
+                    let left = left.as_os_str().to_string_lossy();
+                    let right = right.as_os_str().to_string_lossy();
+                    if !left.eq_ignore_ascii_case(&right) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 #[cfg(unix)]
 fn single_link(_file: &File, metadata: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     metadata.nlink() == 1
-}
-
-#[cfg(windows)]
-fn single_link(file: &File, _metadata: &fs::Metadata) -> bool {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
-    };
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) }) != 0
-        && info.nNumberOfLinks == 1
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -503,6 +568,19 @@ pub fn identity(path: &Path) -> Result<FileIdentity, Issue> {
         )
         .at_path(path.display().to_string()));
     }
+    #[cfg(windows)]
+    let identity = {
+        let parent_path = path
+            .parent()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
+        let parent = PinnedParent::open(parent_path)?;
+        let file = parent.open_metadata(name)?;
+        private_win32::identity_from_handle(&file, path)?
+    };
+    #[cfg(not(windows))]
     let identity = identity_platform(path, &metadata)?;
     if identity.device == 0 || identity.inode == 0 {
         return Err(Issue::new(
@@ -531,58 +609,32 @@ fn identity_from_metadata(metadata: &fs::Metadata) -> FileIdentity {
 }
 
 #[cfg(windows)]
-fn identity_platform(path: &Path, _metadata: &fs::Metadata) -> Result<FileIdentity, Issue> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
-    };
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // Attributes-only handle: no data read, and reparse points are inspected
-    // as links rather than followed.
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null_mut(),
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-            std::ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "The credential file could not be opened for metadata.",
-        )
-        .at_path(path.display().to_string()));
-    }
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
-    unsafe {
-        CloseHandle(handle);
-    }
-    if ok == 0 {
-        return Err(Issue::new(
-            ErrorCode::RecoveryRequired,
-            "The credential file identity could not be read.",
-        )
-        .at_path(path.display().to_string()));
-    }
-    let written = ((info.ftLastWriteTime.dwHighDateTime as u64) << 32)
-        | info.ftLastWriteTime.dwLowDateTime as u64;
-    Ok(FileIdentity {
-        device: info.dwVolumeSerialNumber as u64,
-        inode: ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
-        size: ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64,
-        modified_nanos: (written as u128).saturating_mul(100),
+fn identity_of_descriptor(
+    file: &File,
+    path: &Path,
+    _metadata: &fs::Metadata,
+) -> Result<FileIdentity, Issue> {
+    private_win32::identity_from_handle(file, path)
+}
+
+#[cfg(not(windows))]
+fn identity_of_descriptor(
+    _file: &File,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<FileIdentity, Issue> {
+    identity_platform(path, metadata)
+}
+
+fn object_identity_of_descriptor(
+    file: &File,
+    path: &Path,
+    metadata: &fs::Metadata,
+) -> Result<ObjectIdentity, Issue> {
+    let identity = identity_of_descriptor(file, path, metadata)?;
+    Ok(ObjectIdentity {
+        device: identity.device,
+        inode: identity.inode,
     })
 }
 
@@ -692,7 +744,37 @@ impl StagedFile {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            // Windows modes are a virtual private marker; the ACL is the real
+            // protection. Every staged file already passed the owner-only
+            // proof through its creation descriptor.
+            let metadata = self
+                .file
+                .metadata()
+                .map_err(|error| Issue::io(&self.temp, &error))?;
+            if !metadata.is_file()
+                || object_identity_of_descriptor(&self.file, &self.temp, &metadata)? != self.object
+            {
+                return Err(Issue::new(
+                    ErrorCode::RecoveryRequired,
+                    "The published descriptor no longer names the inode Alloto created.",
+                )
+                .at_path(self.temp.display().to_string()));
+            }
+            if mode & 0o077 != 0 {
+                return Err(
+                    Issue::code(ErrorCode::UnsafePath).at_path(self.temp.display().to_string())
+                );
+            }
+            private_win32::verify_private_file(&self.file, &self.temp)
+                .map_err(|_| retention_refused(&self.temp))?;
+            self.file
+                .sync_all()
+                .map_err(|error| Issue::io(&self.temp, &error))?;
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = mode;
             Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(self.temp.display().to_string()))
@@ -723,7 +805,30 @@ impl StagedFile {
             bytes.truncate(offset);
             Ok(bytes)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let length = self
+                .file
+                .metadata()
+                .map_err(|error| Issue::io(&self.temp, &error))?
+                .len() as usize;
+            let mut bytes = vec![0u8; length];
+            let mut offset = 0usize;
+            while offset < length {
+                let read = self
+                    .file
+                    .seek_read(&mut bytes[offset..], offset as u64)
+                    .map_err(|error| Issue::io(&self.temp, &error))?;
+                if read == 0 {
+                    break;
+                }
+                offset += read;
+            }
+            bytes.truncate(offset);
+            Ok(bytes)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(self.temp.display().to_string()))
         }
@@ -735,8 +840,8 @@ impl StagedFile {
             .metadata()
             .map_err(|error| Issue::io(&self.temp, &error))?;
         let expected = self.written_identity()?;
-        if object_identity_from_metadata(&metadata) != self.object
-            || identity_platform(&self.temp, &metadata)? != expected
+        if object_identity_of_descriptor(&self.file, &self.temp, &metadata)? != self.object
+            || identity_of_descriptor(&self.file, &self.temp, &metadata)? != expected
         {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
@@ -752,7 +857,7 @@ impl StagedFile {
             .file
             .metadata()
             .map_err(|error| Issue::io(&self.temp, &error))?;
-        if object_identity_from_metadata(&metadata) != self.object {
+        if object_identity_of_descriptor(&self.file, &self.temp, &metadata)? != self.object {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
                 "The staged descriptor no longer names the inode Alloto created.",
@@ -878,7 +983,7 @@ pub fn open_stage(
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
     let file = parent.open_existing_rdwr(name)?;
     let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
-    if object_identity_from_metadata(&metadata) != expected {
+    if object_identity_of_descriptor(&file, path, &metadata)? != expected {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
             "The reserved stage path no longer names the inode Alloto created.",
@@ -920,7 +1025,7 @@ fn fill_staged_with_proof(
         .file
         .metadata()
         .map_err(|error| Issue::io(&staged.temp, &error))?;
-    let current = object_identity_from_metadata(&metadata);
+    let current = object_identity_of_descriptor(&staged.file, &staged.temp, &metadata)?;
     if current != staged.object {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
@@ -957,7 +1062,11 @@ fn fill_staged_with_proof(
         .file
         .metadata()
         .map_err(|error| Issue::io(&staged.temp, &error))?;
-    staged.file_identity = Some(identity_platform(&staged.temp, &metadata)?);
+    staged.file_identity = Some(identity_of_descriptor(
+        &staged.file,
+        &staged.temp,
+        &metadata,
+    )?);
     staged.hash = (!opaque).then(|| hash_bytes(bytes));
     Ok(())
 }
@@ -1157,7 +1266,7 @@ struct PinnedParent {
     chain: Vec<DirectoryIdentity>,
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 #[derive(Debug)]
 struct PinnedParent {
     path: PathBuf,
@@ -1455,7 +1564,7 @@ impl PinnedParent {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 impl PinnedParent {
     fn open_checked(_chain: &[DirectoryIdentity]) -> Result<Self, Issue> {
         Err(Issue::code(ErrorCode::UnsupportedReplace))
@@ -1545,7 +1654,12 @@ fn same_parent_device(left: &PinnedParent, right: &PinnedParent) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
+fn same_parent_device(left: &PinnedParent, right: &PinnedParent) -> bool {
+    left.same_device(right)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn same_parent_device(_left: &PinnedParent, _right: &PinnedParent) -> bool {
     // Replacing one entry with another is unsupported on this platform, and
     // this check refuses before any rename is attempted.
@@ -1571,7 +1685,7 @@ fn device_from_stat(stat: &rustix::fs::Stat) -> u64 {
     stat.st_dev
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn object_identity_from_metadata(_metadata: &fs::Metadata) -> ObjectIdentity {
     ObjectIdentity {
         device: 0,
@@ -1603,7 +1717,10 @@ fn rename_issue(path: &Path, error: rustix::io::Errno) -> Issue {
     Issue::new(code, error.to_string()).at_path(path.display().to_string())
 }
 
-#[cfg_attr(any(target_os = "macos", target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    any(target_os = "macos", target_os = "linux", windows),
+    allow(dead_code)
+)]
 pub fn identity_matches(path: &Path, expected: FileIdentity) -> Result<bool, Issue> {
     if !path.try_exists().map_err(|error| Issue::io(path, &error))? {
         return Ok(false);
@@ -1638,12 +1755,12 @@ fn ensure_retention(path: &Path, legacy: bool) -> Result<(), Issue> {
     check_path(path).map_err(|_| retention_refused(path))?;
     let parent_path = path.parent().ok_or_else(|| retention_refused(path))?;
     let name = path.file_name().ok_or_else(|| retention_refused(path))?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent = PinnedParent::open(parent_path).map_err(|_| retention_refused(path))?;
         verify_retention_eligible_in(&parent, name, legacy)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (parent_path, name, legacy);
         Err(retention_refused(path))
@@ -1687,7 +1804,21 @@ fn verify_retention_eligible_in(
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        let file = parent
+            .open_metadata(name)
+            .map_err(|_| retention_refused(&path))?;
+        private_win32::retention_eligible(&file, &path, legacy)
+            .map_err(|_| retention_refused(&path))?;
+        if legacy {
+            parent.verify_private()
+        } else {
+            parent.verify_owned()
+        }
+        .map_err(|_| retention_refused(&path))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = legacy;
         Err(retention_refused(&path))
@@ -1786,7 +1917,14 @@ fn mode_from_metadata(metadata: &fs::Metadata) -> u32 {
     metadata.mode() & 0o7777
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn mode_from_metadata(_metadata: &fs::Metadata) -> u32 {
+    // Windows has no POSIX mode. The journal records this single virtual
+    // private mode; the owner-only protected ACL is the enforced protection.
+    0o600
+}
+
+#[cfg(not(any(unix, windows)))]
 fn mode_from_metadata(_metadata: &fs::Metadata) -> u32 {
     0
 }
@@ -1802,7 +1940,15 @@ pub fn descriptor_mode(file: &File, path: &Path) -> Result<u32, Issue> {
         }
         Ok(mode_from_metadata(&metadata))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
+        if !metadata.is_file() {
+            return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
+        }
+        Ok(mode_from_metadata(&metadata))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(path.display().to_string()))
@@ -1816,11 +1962,7 @@ pub fn descriptor_identity(file: &File, path: &Path) -> Result<ObjectIdentity, I
     if !metadata.is_file() {
         return Err(Issue::code(ErrorCode::UnsafePath).at_path(path.display().to_string()));
     }
-    let identity = identity_platform(path, &metadata)?;
-    Ok(ObjectIdentity {
-        device: identity.device,
-        inode: identity.inode,
-    })
+    object_identity_of_descriptor(file, path, &metadata)
 }
 
 fn retention_refused(path: &Path) -> Issue {
@@ -1886,7 +2028,10 @@ pub fn read_retained_bytes(
     private: bool,
 ) -> Result<Option<(Vec<u8>, ObjectIdentity, ContentHash)>, Issue> {
     let parent = PinnedParent::open_checked(chain)?;
-    if Some(parent.path()) != path.parent() {
+    if !path
+        .parent()
+        .is_some_and(|path| same_path(parent.path(), path))
+    {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     let name = path
@@ -1906,6 +2051,10 @@ fn verify_private_stage(path: &Path, file: &File, metadata: &fs::Metadata) -> Re
         && private_metadata(metadata, unsafe { libc::geteuid() })
         && native_acl_is_clear(file.as_raw_fd())
     {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if metadata.is_file() && private_win32::verify_private_file(file, path).is_ok() {
         return Ok(());
     }
     let _ = (file, metadata);
@@ -1981,7 +2130,7 @@ pub fn write_atomic_prepared_at(
     let parent_path = path
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    if staged.parent.path() != parent_path {
+    if !same_path(staged.parent.path(), parent_path) {
         return Err(discard_staged(
             staged,
             Issue::new(
@@ -2098,7 +2247,7 @@ pub fn move_verified_between(
     expected_mode: Option<u32>,
     retention: Retention,
 ) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = from
             .parent()
@@ -2107,7 +2256,7 @@ pub fn move_verified_between(
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(from_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(
                 Issue::code(ErrorCode::RecoveryRequired).at_path(from.display().to_string())
             );
@@ -2117,7 +2266,7 @@ pub fn move_verified_between(
         } else {
             PinnedParent::open_checked(to_chain)?
         };
-        if target.path() != target_path {
+        if !same_path(target.path(), target_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired).at_path(to.display().to_string()));
         }
         if !same_parent_device(&parent, &target) {
@@ -2196,7 +2345,7 @@ pub fn move_verified_between(
             )),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (
             from,
@@ -2344,7 +2493,7 @@ pub fn preserve_owned_verified(
         return Err(Issue::code(ErrorCode::UnsafePath).at_path(displaced.display().to_string()));
     }
     let parent = PinnedParent::open_checked(chain)?;
-    if parent.path() != parent_path {
+    if !same_path(parent.path(), parent_path) {
         return Err(Issue::code(ErrorCode::RecoveryRequired));
     }
     displace_verified(
@@ -2372,13 +2521,13 @@ pub fn preserve_owned_between(
     expected_identity: Option<ObjectIdentity>,
     expected_mode: Option<u32>,
 ) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(path_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let target = if displaced_chain == path_chain {
@@ -2386,7 +2535,10 @@ pub fn preserve_owned_between(
         } else {
             PinnedParent::open_checked(displaced_chain)?
         };
-        if Some(target.path()) != displaced.parent() {
+        if !displaced
+            .parent()
+            .is_some_and(|path| same_path(target.path(), path))
+        {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         displace_verified(
@@ -2400,7 +2552,7 @@ pub fn preserve_owned_between(
             None,
         )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (
             path,
@@ -2435,7 +2587,8 @@ fn displace_verified(
     let displaced_path = displaced
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    if parent.path() != parent_path || displaced_parent.path() != displaced_path {
+    if !same_path(parent.path(), parent_path) || !same_path(displaced_parent.path(), displaced_path)
+    {
         return Err(Issue::new(
             ErrorCode::RecoveryRequired,
             "The displaced name is not beside its pinned destination directory.",
@@ -2592,17 +2745,22 @@ fn desired_mode(_target: &Path, _private: bool) -> u32 {
     0o600
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn desired_mode(_target: &Path, _private: bool) -> u32 {
+    0o600
+}
+
+#[cfg(not(any(unix, windows)))]
 fn desired_mode(_target: &Path, _private: bool) -> u32 {
     0
 }
 
 pub(crate) fn sync_directory(path: &Path) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         PinnedParent::open(path)?.sync()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     sync_parent(path)
 }
 
@@ -2613,6 +2771,10 @@ fn sync_parent(parent: &Path) -> Result<(), Issue> {
         directory
             .sync_all()
             .map_err(|error| Issue::io(parent, &error))?;
+    }
+    #[cfg(windows)]
+    {
+        PinnedParent::open(parent)?.sync()?;
     }
     let _ = parent;
     Ok(())
@@ -2661,7 +2823,40 @@ pub(crate) fn ensure_private_dirs(path: &Path) -> Result<(), Issue> {
         }
         Ok(())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let mut cursor = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                    cursor.push(component);
+                    continue;
+                }
+                std::path::Component::Normal(name) => cursor.push(name),
+                _ => return Err(Issue::code(ErrorCode::UnsafePath)),
+            }
+            match fs::symlink_metadata(&cursor) {
+                Ok(metadata) => {
+                    if super::paths::is_link(&metadata) || !metadata.is_dir() {
+                        return Err(Issue::new(
+                            ErrorCode::UnsafePath,
+                            "A symlink or non-directory is not allowed in a client path.",
+                        )
+                        .at_path(cursor.display().to_string()));
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    private_win32::create_private_directory(&cursor)?;
+                    if let Some(parent) = cursor.parent() {
+                        sync_parent(parent)?;
+                    }
+                }
+                Err(error) => return Err(Issue::io(&cursor, &error)),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         fs::create_dir_all(path).map_err(|error| Issue::io(path, &error))
     }
@@ -2763,10 +2958,10 @@ fn move_opaque_impl(
     let to_name = backup
         .file_name()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent = PinnedParent::open_checked(source_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let target = if backup_chain == source_chain {
@@ -2774,7 +2969,7 @@ fn move_opaque_impl(
         } else {
             PinnedParent::open_checked(backup_chain)?
         };
-        if target.path() != backup_parent_path {
+        if !same_path(target.path(), backup_parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         if parent.file_identity(from_name)? != Some(expected) {
@@ -2823,7 +3018,7 @@ fn move_opaque_impl(
             )),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (
             from_name,
@@ -2873,10 +3068,10 @@ pub fn verify_opaque_restored_between(
     let backup_parent_path = backup
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent = PinnedParent::open_checked(source_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let backup_parent = if backup_chain == source_chain {
@@ -2884,7 +3079,7 @@ pub fn verify_opaque_restored_between(
         } else {
             PinnedParent::open_checked(backup_chain)?
         };
-        if backup_parent.path() != backup_parent_path {
+        if !same_path(backup_parent.path(), backup_parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         if backup_chain != source_chain {
@@ -2913,7 +3108,7 @@ pub fn verify_opaque_restored_between(
         parent.sync()?;
         backup_parent.sync()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (source_chain, backup_chain, backup_parent_path);
         if backup.parent() != Some(parent_path) {
@@ -2947,10 +3142,10 @@ pub fn verify_opaque_absent(source: &Path, chain: &[DirectoryIdentity]) -> Resul
     let parent_path = source
         .parent()
         .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = source
@@ -2965,7 +3160,7 @@ pub fn verify_opaque_absent(source: &Path, chain: &[DirectoryIdentity]) -> Resul
         }
         parent.sync()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (chain, parent_path);
         if source
@@ -2989,13 +3184,13 @@ pub fn read_pinned_verified(
     path: &Path,
     chain: &[DirectoryIdentity],
 ) -> Result<Option<(ObjectIdentity, ContentHash)>, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = path
@@ -3005,7 +3200,7 @@ pub fn read_pinned_verified(
             .read_captured(name)?
             .map(|captured| (captured.identity, hash_bytes(&captured.bytes))))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = chain;
         read_verified(path)
@@ -3034,13 +3229,13 @@ pub fn verify_pinned_file_mode(
     hash: ContentHash,
     mode: u32,
 ) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = path
@@ -3054,7 +3249,7 @@ pub fn verify_pinned_file_mode(
                     && captured.mode == mode
         ))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (chain, mode);
         verify_identity_and_hash(path, identity, hash)
@@ -3070,13 +3265,13 @@ pub fn set_verified_file_mode(
     identity: ObjectIdentity,
     mode: u32,
 ) -> Result<(), Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = path
@@ -3084,7 +3279,7 @@ pub fn set_verified_file_mode(
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let file = parent.open_existing_rdwr(name)?;
         let metadata = file.metadata().map_err(|error| Issue::io(path, &error))?;
-        if object_identity_from_metadata(&metadata) != identity {
+        if object_identity_of_descriptor(&file, path, &metadata)? != identity {
             return Err(Issue::new(
                 ErrorCode::RecoveryRequired,
                 "The file no longer names the inode Alloto published.",
@@ -3105,7 +3300,7 @@ pub fn set_verified_file_mode(
         }
         parent.sync()
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (chain, identity, mode);
         Err(Issue::code(ErrorCode::UnsupportedReplace).at_path(path.display().to_string()))
@@ -3136,13 +3331,13 @@ pub fn ensure_verified_file_mode(
 
 /// Prove a name is absent through its checked directory.
 pub fn verify_pinned_absent(path: &Path, chain: &[DirectoryIdentity]) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = path
@@ -3150,7 +3345,7 @@ pub fn verify_pinned_absent(path: &Path, chain: &[DirectoryIdentity]) -> Result<
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         Ok(parent.object_identity(name)?.is_none())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = chain;
         Ok(!path.try_exists().map_err(|error| Issue::io(path, &error))?)
@@ -3180,7 +3375,7 @@ pub fn verify_pinned_absent_and_file_between(
     identity: ObjectIdentity,
     hash: ContentHash,
 ) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = live
             .parent()
@@ -3189,7 +3384,7 @@ pub fn verify_pinned_absent_and_file_between(
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(live_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let sibling_parent = if sibling_chain == live_chain {
@@ -3197,7 +3392,7 @@ pub fn verify_pinned_absent_and_file_between(
         } else {
             PinnedParent::open_checked(sibling_chain)?
         };
-        if sibling_parent.path() != sibling_parent_path {
+        if !same_path(sibling_parent.path(), sibling_parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let live_name = live
@@ -3218,7 +3413,7 @@ pub fn verify_pinned_absent_and_file_between(
             Some(captured) if captured.identity == identity && hash_bytes(&captured.bytes) == hash
         ))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (live_chain, sibling_chain);
         if sibling.parent() != live.parent() {
@@ -3253,13 +3448,13 @@ fn verify_pinned_opaque_entry(
     expected: FileIdentity,
     private: Option<bool>,
 ) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = path
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let name = path
@@ -3273,7 +3468,7 @@ fn verify_pinned_opaque_entry(
         }
         Ok(true)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = chain;
         if private.is_some() {
@@ -3306,7 +3501,7 @@ pub fn verify_pinned_opaque_pair_between(
     live_chain: &[DirectoryIdentity],
     official: Option<FileIdentity>,
 ) -> Result<bool, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = live
             .parent()
@@ -3315,7 +3510,7 @@ pub fn verify_pinned_opaque_pair_between(
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(live_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let sibling_parent = if sibling_chain == live_chain {
@@ -3323,7 +3518,7 @@ pub fn verify_pinned_opaque_pair_between(
         } else {
             PinnedParent::open_checked(sibling_chain)?
         };
-        if sibling_parent.path() != sibling_parent_path {
+        if !same_path(sibling_parent.path(), sibling_parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let sibling_name = sibling
@@ -3341,7 +3536,7 @@ pub fn verify_pinned_opaque_pair_between(
             Some(current) => Ok(official == Some(current)),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (sibling_chain, live_chain);
         if sibling.parent() != live.parent() {
@@ -3382,7 +3577,7 @@ pub fn opaque_state_between(
     backup_chain: &[DirectoryIdentity],
     expected: FileIdentity,
 ) -> Result<OpaqueState, Issue> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let parent_path = live
             .parent()
@@ -3391,7 +3586,7 @@ pub fn opaque_state_between(
             .parent()
             .ok_or_else(|| Issue::code(ErrorCode::UnsafePath))?;
         let parent = PinnedParent::open_checked(live_chain)?;
-        if parent.path() != parent_path {
+        if !same_path(parent.path(), parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let backup_parent = if backup_chain == live_chain {
@@ -3399,7 +3594,7 @@ pub fn opaque_state_between(
         } else {
             PinnedParent::open_checked(backup_chain)?
         };
-        if backup_parent.path() != backup_parent_path {
+        if !same_path(backup_parent.path(), backup_parent_path) {
             return Err(Issue::code(ErrorCode::RecoveryRequired));
         }
         let backup_name = backup
@@ -3420,7 +3615,7 @@ pub fn opaque_state_between(
             _ => Err(Issue::code(ErrorCode::RecoveryRequired)),
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (live_chain, backup_chain);
         if backup.parent() != live.parent() {
@@ -3443,7 +3638,7 @@ pub fn opaque_state_between(
 pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
     check_path(from)?;
     check_path(to)?;
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     {
         let from_parent = from
             .parent()
@@ -3461,12 +3656,12 @@ pub fn archive_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
         let to_pinned = PinnedParent::open(to_parent)?;
         from_pinned.rename_noclobber_to(from_name, &to_pinned, to_name)?;
         from_pinned.sync()?;
-        if from_pinned.chain != to_pinned.chain {
+        if from_pinned.chain() != to_pinned.chain() {
             to_pinned.sync()?;
         }
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         rename_noclobber(from, to)?;
         for parent in [from.parent(), to.parent()].into_iter().flatten() {
@@ -3501,34 +3696,6 @@ fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
         &PinnedParent::open(to_parent)?,
         to_name,
     )
-}
-
-#[cfg(windows)]
-fn rename_noclobber(from: &Path, to: &Path) -> Result<(), Issue> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let to_display = to.display().to_string();
-    let from = wide(from);
-    let to = wide(to);
-    // No MOVEFILE_REPLACE_EXISTING: this fails when the destination exists.
-    let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) };
-    if ok != 0 {
-        Ok(())
-    } else {
-        let error = std::io::Error::last_os_error();
-        let code = if error.kind() == std::io::ErrorKind::AlreadyExists {
-            ErrorCode::Conflict
-        } else {
-            ErrorCode::UnsupportedReplace
-        };
-        Err(Issue::new(code, error.to_string()).at_path(to_display))
-    }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
@@ -3569,6 +3736,7 @@ pub fn read_private(path: &Path) -> Result<Vec<u8>, Issue> {
 mod tests {
     use super::*;
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     #[ignore = "writes files; runs only with proven OS-level isolation"]
     fn displacement_preserves_and_verifies_bytes_without_overwrite() {
@@ -3785,7 +3953,7 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn assert_no_staged_leftovers(dir: &Path) {
         let leftovers: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
@@ -4459,7 +4627,7 @@ mod tests {
         );
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     #[test]
     fn retention_is_refused_where_private_ownership_cannot_be_proven() {
         let dir = super::super::execute::test_tempdir();
@@ -4468,5 +4636,182 @@ mod tests {
         let error = ensure_retention_eligible(&path).unwrap_err();
         assert_eq!(error.code, ErrorCode::UnsafePath);
         assert_eq!(error.message, RETENTION_UNPROVEN);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_stage_publish_move_and_no_clobber_keep_the_captured_handle() {
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        ensure_private_dirs(&live).unwrap();
+        let target = live.join("settings.json");
+        let mut staged = stage_empty(&target, true).unwrap();
+        fill_staged(&mut staged, b"alloto").unwrap();
+        commit_staged(&staged, &target).unwrap();
+        assert_eq!(read_optional(&target).unwrap().unwrap(), b"alloto");
+        let identity = object_identity(&target).unwrap();
+        let hash = file_hash(&target).unwrap().unwrap();
+        let chain = capture_parent_chain(&target).unwrap();
+        assert!(verify_pinned_file(&target, &chain, identity, hash).unwrap());
+
+        let displaced = live.join(".alloto-displaced-test");
+        move_verified_between(
+            &target,
+            &chain,
+            &displaced,
+            &chain,
+            identity,
+            hash,
+            Some(0o600),
+            Retention::LegacySibling,
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert_eq!(object_identity(&displaced).unwrap(), identity);
+
+        // A publication racing the same name is refused and only its stage is
+        // removed; the proven displaced object stays where it is.
+        let other = live.join("other.json");
+        let staged = stage_bytes(&other, b"next", true).unwrap();
+        assert_eq!(
+            commit_staged(&staged, &displaced).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(read_optional(&displaced).unwrap().unwrap(), b"alloto");
+        assert!(!other.exists());
+
+        move_verified_between(
+            &displaced,
+            &chain,
+            &target,
+            &chain,
+            identity,
+            hash,
+            Some(0o600),
+            Retention::LegacySibling,
+        )
+        .unwrap();
+        assert_eq!(read_optional(&target).unwrap().unwrap(), b"alloto");
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_rollback_directory_and_retained_bytes_are_proven() {
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        ensure_private_dirs(&live).unwrap();
+        let target = live.join("settings.json");
+        let staged = stage_bytes(&target, b"before", true).unwrap();
+        commit_staged(&staged, &target).unwrap();
+        let live_chain = capture_parent_chain(&target).unwrap();
+        let identity = object_identity(&target).unwrap();
+        let hash = file_hash(&target).unwrap().unwrap();
+
+        let rollback = dir.path().join("state").join("rollback");
+        ensure_private_dirs(&rollback).unwrap();
+        verify_private_directory(&rollback).unwrap();
+        let rollback_chain = capture_directory_chain(&rollback).unwrap();
+        let displaced = rollback.join("forward-0");
+        move_verified_between(
+            &target,
+            &live_chain,
+            &displaced,
+            &rollback_chain,
+            identity,
+            hash,
+            Some(0o600),
+            Retention::PrivateDestination,
+        )
+        .unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            read_retained_bytes(&displaced, &rollback_chain, true)
+                .unwrap()
+                .map(|(bytes, _, _)| bytes)
+                .unwrap(),
+            b"before"
+        );
+
+        move_verified_between(
+            &displaced,
+            &rollback_chain,
+            &target,
+            &live_chain,
+            identity,
+            hash,
+            Some(0o600),
+            Retention::PrivateSource,
+        )
+        .unwrap();
+        assert_eq!(read_optional(&target).unwrap().unwrap(), b"before");
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_private_directory_never_widens_an_existing_acl() {
+        let dir = super::super::execute::test_tempdir();
+        let inherited = dir.path().join("inherited");
+        std::fs::create_dir(&inherited).unwrap();
+        assert!(matches!(
+            verify_private_directory(&inherited).unwrap_err().code,
+            ErrorCode::UnsafePath | ErrorCode::PermissionDenied
+        ));
+        // An existing directory is checked, never re-ACLed into passing.
+        ensure_private_dirs(&inherited).unwrap();
+        assert!(matches!(
+            verify_private_directory(&inherited).unwrap_err().code,
+            ErrorCode::UnsafePath | ErrorCode::PermissionDenied
+        ));
+
+        let private = dir.path().join("private");
+        ensure_private_dirs(&private).unwrap();
+        verify_private_directory(&private).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_retention_accepts_an_owned_file_and_refuses_legacy_without_a_private_acl() {
+        let dir = super::super::execute::test_tempdir();
+        let live = dir.path().join("client");
+        ensure_private_dirs(&live).unwrap();
+        let path = live.join("settings.json");
+        std::fs::write(&path, b"sk-synthetic-secret").unwrap();
+
+        ensure_retention_eligible(&path).unwrap();
+        let error = ensure_legacy_retention_eligible(&path).unwrap_err();
+        assert_eq!(error.code, ErrorCode::UnsafePath);
+        assert_eq!(error.message, RETENTION_UNPROVEN);
+        assert!(
+            !serde_json::to_string(&error)
+                .unwrap()
+                .contains("sk-synthetic-secret")
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"sk-synthetic-secret");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_state_replacement_is_atomic_and_checks_the_expected_hash() {
+        let dir = super::super::execute::test_tempdir();
+        let state = dir.path().join("state");
+        ensure_private_dirs(&state).unwrap();
+        let path = state.join("journal.jsonl");
+        replace_locked_state(&path, b"one", None).unwrap();
+        assert_eq!(read_private(&path).unwrap(), b"one");
+        let hash = file_hash(&path).unwrap().unwrap();
+        replace_locked_state(&path, b"two", Some(hash)).unwrap();
+        assert_eq!(read_private(&path).unwrap(), b"two");
+
+        let stale = hash_bytes(b"stale");
+        assert_eq!(
+            replace_locked_state(&path, b"three", Some(stale))
+                .unwrap_err()
+                .code,
+            ErrorCode::RecoveryRequired
+        );
+        assert_eq!(read_private(&path).unwrap(), b"two");
+        assert_no_staged_leftovers(&state);
     }
 }
