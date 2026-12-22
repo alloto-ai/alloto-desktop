@@ -2,8 +2,9 @@
 
 The workflow is never dispatched or executed here. These assertions only read
 the tracked YAML and pin the approved shape: two jobs, exact main-only guards
-before checkout, a secret-free unsigned build/upload, and a protected hosted
-sign job whose only secret references are the five sealing inputs.
+before checkout, a full-history reviewed-SHA/main-ancestry proof, a
+secret-free unsigned build/upload, and a protected hosted sign job whose only
+secret references are the five sealing inputs.
 """
 
 from __future__ import annotations
@@ -78,6 +79,34 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("ref: ${{ github.sha }}", block)
                 self.assertIn("persist-credentials: false", block)
                 self.assertIn("origin/main", block)
+
+    def test_each_job_proves_the_reviewed_sha_is_an_ancestor_of_main(self) -> None:
+        self.assertNotIn("the reviewed commit is not origin/main", self.text)
+        for name, block in self.job_blocks().items():
+            with self.subTest(job=name):
+                self.assertIn("fetch-depth: 0", block)
+                self.assertIn('[ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ]', block)
+                verify = block.split(
+                    "- name: Verify reviewed HEAD and prove it is an ancestor of main",
+                    1,
+                )[1]
+                verify = verify.split("\n      - name:", 1)[0]
+                self.assertIn("scripts/release/macos-signing/main_ancestry.py", verify)
+                self.assertIn('--reviewed-sha "$REVIEWED_SHA"', verify)
+                self.assertNotIn("origin/main^{commit}", verify)
+
+    def test_each_job_requires_a_successful_git_status_before_an_empty_one(self) -> None:
+        for name, block in self.job_blocks().items():
+            with self.subTest(job=name):
+                verify = block.split(
+                    "- name: Verify reviewed HEAD and prove it is an ancestor of main",
+                    1,
+                )[1]
+                verify = verify.split("\n      - name:", 1)[0]
+                self.assertIn('if ! status="$(git status --porcelain 2>&1)"; then', verify)
+                self.assertIn("could not read the reviewed working tree status", verify)
+                self.assertIn('[ -z "$status" ]', verify)
+                self.assertNotIn('test -z "$(git status --porcelain)"', verify)
 
     def test_build_job_is_secret_free_and_uploads_only_a_mode_preserving_tar(self) -> None:
         self.assertNotIn("secrets.", self.build)
