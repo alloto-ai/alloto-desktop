@@ -3608,6 +3608,54 @@ fn ordinary_client_list_says_no_evidence_not_missing() {
 }
 
 #[test]
+fn automatic_selection_skips_unsupported_cursor_and_wsl_targets() {
+    // Installed evidence is not a writable target. Cursor is detected natively
+    // and Codex also has a WSL2 registration, but the setup route accepts only
+    // native Claude Code and Codex. Pre-selecting either rejected row would
+    // make the whole valid batch fail.
+    let mut rows = Vec::new();
+    for id in ["claude-code", "codex", "cursor"] {
+        rows.push(ClientInstall {
+            client_id: id.to_owned(),
+            scope: SCOPE_NATIVE.to_owned(),
+            installed: true,
+        });
+    }
+    rows.push(ClientInstall {
+        client_id: "codex".to_owned(),
+        scope: install::wsl_scope("Ubuntu-22.04"),
+        installed: true,
+    });
+    let mut session = UiSession::new(
+        Box::new(ui::ordinary::OrdinaryCore::with_detection(Detection {
+            rows,
+            issues: Vec::new(),
+        })),
+        Language::Chinese,
+    );
+
+    session.select_all_installed();
+
+    let claude_code = ClientId::from_static("claude-code");
+    let codex = ClientId::from_static("codex");
+    let cursor = ClientId::from_static("cursor");
+    assert_eq!(
+        session.selected_targets(),
+        vec![Target::native(claude_code), Target::native(codex)],
+        "automatic selection keeps only the supported native targets"
+    );
+    // Unsupported rows keep the existing read-only display and stay manually
+    // selectable; the route defense itself is unchanged.
+    assert!(
+        session
+            .status_for(cursor)
+            .is_some_and(|status| status.installed)
+    );
+    assert!(!session.is_client_selected(cursor));
+    assert!(!session.is_scope_selected(&Target::wsl(codex, "Ubuntu-22.04")));
+}
+
+#[test]
 fn ordinary_partial_inventory_keeps_wsl_scopes_and_omits_unknown_rows() {
     let mut detection = native_inventory(&["claude-code"]);
     // Cursor's native source is unreadable, so the detector omits its row.

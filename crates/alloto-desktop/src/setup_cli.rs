@@ -9,16 +9,28 @@
 //! * `undo --client ID [--wsl DISTRO]` selects that one target; `undo --all`
 //!   selects every target Alloto recorded.
 //!
-//! Two independent gates keep setup writes off in every shipped build: the
-//! compile-time constant below, and the matching gate inside
-//! `alloto_core::setup`. Both must open together in a reviewed change that also
-//! lands the isolation and owner-only recovery evidence. While either gate is
-//! closed, this command never reads standard input, opens a client
-//! configuration file, starts a client, or touches the network, and a valid
-//! request can never look like a successful setup.
+//! Two independent gates open setup writes together: the compile-time
+//! constant below, and the matching gate inside `alloto_core::setup`. The
+//! reviewed activation also lands the isolation and owner-only recovery
+//! evidence. The production route keeps the immutable HTTPS model endpoint and
+//! is read-only on a platform the Core executor cannot mutate.
+//!
+//! A build compiled with the explicit `test-endpoint` feature does not reach
+//! production: `configure` and `undo` both require the four GitHub-hosted
+//! macOS ARM64 markers, a bare nonzero `ALLOTO_TEST_ENDPOINT_PORT`, and the
+//! shared Core proof of the disposable `RUNNER_TEMP/alloto-installed-smoke-*`
+//! root. `configure` uses only the fixed literal loopback endpoint. A missing
+//! or malformed marker, an unvalidated root, or an ambient client-directory
+//! override closes the route before standard input is read, before a target is
+//! resolved, and before any file or network access, so a test build never
+//! falls back to production, the real home, or an arbitrary URL.
+//!
+//! `--key-stdin` reads a non-interactive pipe or file only. A terminal is
+//! rejected before the first byte is read or any request is made, so a typed
+//! key is never left visible by terminal echo.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, IsTerminal, Read};
 
 use alloto_core::models::{self, MAX_KEY_BYTES};
 use alloto_core::setup::{self, ApiKey, ErrorCode, Issue, Report, Selection, Target};
@@ -37,14 +49,17 @@ const RAW_KEY_LIMIT: usize = MAX_KEY_BYTES + 2;
 /// Whether this build may perform setup writes.
 ///
 /// A compile-time constant rather than a runtime setting: no argument,
-/// environment variable or user preference can turn it on. Enabling writes is
-/// a reviewed source change that opens this gate, the gate inside
-/// `alloto_core::setup`, and the evidence together.
-const SETUP_WRITES_AVAILABLE: bool = false;
+/// environment variable or user preference can turn it on. The reviewed
+/// activation opens this gate, the gate inside `alloto_core::setup`, and the
+/// evidence together. A `test-endpoint` build additionally requires the
+/// hosted loopback guard below.
+const SETUP_WRITES_AVAILABLE: bool = true;
 
-/// Flipping the constant alone fails to compile, so the live route and its
-/// evidence cannot silently change the contract without this guard moving too.
-const _: () = assert!(!SETUP_WRITES_AVAILABLE);
+/// The closed test-build route reports the same unavailable posture as a
+/// disabled build, but names the missing guard so an acceptance log is honest.
+#[cfg(feature = "test-endpoint")]
+const TEST_WRITES_CLOSED: &str = "Test-build setup writes require the GitHub-hosted macOS ARM64 markers and a nonzero \
+     ALLOTO_TEST_ENDPOINT_PORT; no configuration was read or changed.";
 
 /// Run `configure` or `undo` with the arguments after the executable name.
 pub fn run(args: &[OsString]) -> i32 {
@@ -61,34 +76,186 @@ fn report(args: &[OsString]) -> Report {
     }
 }
 
-/// The only route a parsed request takes: the disabled report, or, when the
-/// compile-time gate is opened by a reviewed change, the live setup core.
+/// The only route a parsed request takes: the disabled report, or the live
+/// setup core after the build's one compile-time, platform, and test-endpoint
+/// guard.
 fn dispatch(command: &Command) -> Report {
     if !SETUP_WRITES_AVAILABLE {
         return unavailable(command);
     }
-    perform(command)
+    // The Core executor only mutates on macOS and Linux. Answer before select,
+    // standard input, the network, or any lock so the visible option and the
+    // route agree on every platform.
+    if !setup::mutations_supported() {
+        return Report::failed(command_name(command), platform_read_only());
+    }
+    let backend = match LiveSetup::select() {
+        Ok(backend) => backend,
+        Err(issue) => return Report::failed(command_name(command), issue),
+    };
+    perform(command, &backend)
 }
 
-/// The live route to `alloto_core::setup::{configure, undo}`. It is statically
-/// unreachable while either compile-time gate is closed.
-fn perform(command: &Command) -> Report {
+fn command_name(command: &Command) -> &'static str {
     match command {
-        Command::Configure(request) => configure(request),
-        Command::Undo(request) => undo(request),
+        Command::Configure(_) => "configure",
+        Command::Undo(_) => "undo",
     }
 }
 
-fn configure(request: &ConfigureRequest) -> Report {
-    let (target, key) = match prepare_configure(request, &mut DirectStdin) {
+fn platform_read_only() -> Issue {
+    Issue::new(
+        ErrorCode::UnsupportedReplace,
+        "Setup writes are not supported on this platform; no configuration was read or changed.",
+    )
+}
+
+/// The live route to `alloto_core::setup::{configure, undo}`.
+fn perform(command: &Command, backend: &dyn SetupBackend) -> Report {
+    match command {
+        Command::Configure(request) => {
+            // A terminal would echo each typed byte. Refuse before the first
+            // read and before any request; only a pipe or file is accepted.
+            if let Err(issue) = require_noninteractive(io::stdin().is_terminal()) {
+                return Report::failed("configure", issue);
+            }
+            configure_with(request, &mut DirectStdin, backend)
+        }
+        Command::Undo(request) => undo_with(request, backend),
+    }
+}
+
+/// Reject an interactive standard input before any byte is read or any request
+/// is made. This is pure so it can be tested without a terminal.
+fn require_noninteractive(is_terminal: bool) -> Result<(), Issue> {
+    if is_terminal {
+        Err(Issue::new(
+            ErrorCode::PermissionDenied,
+            "The API key must be piped to standard input; an interactive terminal is not read.",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// The model transport selected once per request before any file or standard
+/// input access. Production keeps the immutable HTTPS route.
+#[derive(Debug)]
+enum ModelRoute {
+    #[cfg(not(feature = "test-endpoint"))]
+    Production,
+    #[cfg(feature = "test-endpoint")]
+    Loopback(models::Endpoint),
+}
+
+/// The setup operations the CLI can reach. Tests substitute a recording
+/// backend so routing can be proven without a client file, credential, or
+/// network write.
+trait SetupBackend {
+    fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, Issue>;
+
+    fn configure(
+        &self,
+        key: &setup::ApiKey,
+        catalog: &setup::Catalog,
+        targets: &[setup::Target],
+    ) -> setup::Report;
+
+    fn undo(&self, selection: setup::Selection) -> setup::Report;
+}
+
+struct LiveSetup {
+    route: ModelRoute,
+}
+
+impl LiveSetup {
+    /// Production selects HTTPS directly. The explicit test feature instead
+    /// requires the one shared hosted guard, proves the disposable root, and
+    /// builds only the fixed literal loopback endpoint; a closed guard returns
+    /// before standard input, the network, or any setup IO.
+    fn select() -> Result<Self, Issue> {
+        #[cfg(feature = "test-endpoint")]
+        {
+            let root = || alloto_core::setup::hosted::HostedRoot::validate().map(|_| ());
+            Ok(Self {
+                route: guarded_route(
+                    alloto_desktop::ui::ordinary::hosted_test_endpoint_port(),
+                    root,
+                )?,
+            })
+        }
+        #[cfg(not(feature = "test-endpoint"))]
+        {
+            Ok(Self {
+                route: ModelRoute::Production,
+            })
+        }
+    }
+}
+
+/// The compiled test build accepts only the shared hosted guard's port and a
+/// validated Core root. The root proof runs only after the markers and port are
+/// present, so a closed guard touches no file. No production route is a variant
+/// here, so a closed guard cannot fall back.
+#[cfg(feature = "test-endpoint")]
+fn guarded_route(
+    port: Option<u16>,
+    root: impl FnOnce() -> Result<(), Issue>,
+) -> Result<ModelRoute, Issue> {
+    let port = port.ok_or_else(|| Issue::new(ErrorCode::PermissionDenied, TEST_WRITES_CLOSED))?;
+    root()?;
+    test_route(Some(port))
+}
+
+/// Build only the fixed literal loopback endpoint for a nonzero port. No
+/// production route is a variant here.
+#[cfg(feature = "test-endpoint")]
+fn test_route(port: Option<u16>) -> Result<ModelRoute, Issue> {
+    let port = port.ok_or_else(|| Issue::new(ErrorCode::PermissionDenied, TEST_WRITES_CLOSED))?;
+    let endpoint = models::Endpoint::test_loopback(port).map_err(setup_issue)?;
+    Ok(ModelRoute::Loopback(endpoint))
+}
+
+impl SetupBackend for LiveSetup {
+    fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, Issue> {
+        match &self.route {
+            #[cfg(not(feature = "test-endpoint"))]
+            ModelRoute::Production => setup::fetch_models(key),
+            #[cfg(feature = "test-endpoint")]
+            ModelRoute::Loopback(endpoint) => {
+                models::fetch_models_at(key, endpoint).map_err(setup_issue)
+            }
+        }
+    }
+
+    fn configure(
+        &self,
+        key: &setup::ApiKey,
+        catalog: &setup::Catalog,
+        targets: &[setup::Target],
+    ) -> setup::Report {
+        setup::configure(key, catalog, targets)
+    }
+
+    fn undo(&self, selection: setup::Selection) -> setup::Report {
+        setup::undo(selection)
+    }
+}
+
+fn configure_with(
+    request: &ConfigureRequest,
+    input: &mut impl Read,
+    backend: &dyn SetupBackend,
+) -> Report {
+    let (target, key) = match prepare_configure(request, input) {
         Ok(prepared) => prepared,
         Err(issue) => return Report::failed("configure", issue),
     };
-    let catalog = match setup::fetch_models(&key) {
+    let catalog = match backend.fetch_models(&key) {
         Ok(catalog) => catalog,
         Err(issue) => return Report::failed("configure", issue),
     };
-    setup::configure(&key, &catalog, std::slice::from_ref(&target))
+    backend.configure(&key, &catalog, std::slice::from_ref(&target))
 }
 
 /// A stateless reader so constructing it before target preflight does no I/O.
@@ -137,7 +304,7 @@ fn prepare_configure(
     Ok((target, key))
 }
 
-fn undo(request: &UndoRequest) -> Report {
+fn undo_with(request: &UndoRequest, backend: &dyn SetupBackend) -> Report {
     let selection = match selection(request) {
         Ok(selection) => selection,
         Err(issue) => return Report::failed("undo", issue),
@@ -145,7 +312,7 @@ fn undo(request: &UndoRequest) -> Report {
     if let Err(issue) = check_selection(&selection) {
         return Report::failed("undo", issue);
     }
-    setup::undo(selection)
+    backend.undo(selection)
 }
 
 /// Apply the shared support policy to a selection of user-named targets before
@@ -255,58 +422,190 @@ fn emit(report: Report) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        check_selection, prepare_configure, read_key_from, report, selection, target, undo,
+        SetupBackend, check_selection, configure_with, prepare_configure, read_key_from, report,
+        require_noninteractive, selection, target, undo_with,
     };
     use crate::cli::{ConfigureRequest, UndoRequest};
     use alloto_core::models::{ApiKey, MAX_KEY_BYTES};
-    use alloto_core::setup::{ErrorCode, Selection, Target};
+    use alloto_core::setup::{self, ErrorCode, Selection, Target};
     use std::ffi::OsString;
     use std::io::{self, Read};
+    use std::sync::Mutex;
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn a_valid_configure_request_fails_without_reporting_success() {
-        let report = report(&args(&[
-            "configure",
-            "--client",
-            "claude-code",
-            "--key-stdin",
-        ]));
-
-        assert_eq!(report.schema_version, 1);
-        assert_eq!(report.command, "configure");
-        assert!(report.results.is_empty(), "no row may claim success");
-        assert_eq!(report.exit_code(), 1);
-
-        let issue = report
-            .error
-            .as_ref()
-            .expect("the disabled guard reports an issue");
-        assert_eq!(issue.code, ErrorCode::PermissionDenied);
-        assert_eq!(issue.message, super::WRITES_DISABLED);
-
-        let json = serde_json::to_string(&report).expect("report serializes");
-        assert!(!json.contains("claude-code"));
+    #[allow(clippy::assertions_on_constants)]
+    fn the_second_gate_is_open_in_this_build() {
+        assert!(
+            super::SETUP_WRITES_AVAILABLE,
+            "the reviewed activation opens the CLI gate with the core gate"
+        );
     }
 
     #[test]
-    fn a_valid_undo_request_fails_without_reporting_success() {
-        let report = report(&args(&["undo", "--all"]));
+    fn a_terminal_stdin_is_rejected_before_any_read() {
+        // A terminal would echo a typed key; only a non-interactive pipe or
+        // file is accepted. The refusal happens before `read_key_from`.
+        assert!(require_noninteractive(false).is_ok());
+        let issue = require_noninteractive(true).expect_err("a terminal is refused");
+        assert_eq!(issue.code, ErrorCode::PermissionDenied);
+        assert!(issue.message.contains("piped"));
+        assert!(!issue.message.contains("sk-"));
+    }
+
+    /// Records the route arguments and never touches a client file, credential,
+    /// or network.
+    struct RecordingBackend {
+        calls: Mutex<Vec<String>>,
+        fetch_issue: setup::Issue,
+    }
+
+    impl RecordingBackend {
+        fn rejecting_fetch() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                fetch_issue: setup::Issue::new(
+                    setup::ErrorCode::NoModels,
+                    "synthetic fetch failure",
+                ),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("route log").clone()
+        }
+    }
+
+    impl SetupBackend for RecordingBackend {
+        fn fetch_models(&self, _key: &setup::ApiKey) -> Result<setup::Catalog, setup::Issue> {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push("fetch".to_owned());
+            Err(self.fetch_issue.clone())
+        }
+
+        fn configure(
+            &self,
+            _key: &setup::ApiKey,
+            _catalog: &setup::Catalog,
+            targets: &[setup::Target],
+        ) -> setup::Report {
+            self.calls
+                .lock()
+                .expect("route log")
+                .push(format!("configure:{}", targets.len()));
+            setup::Report::new("configure")
+        }
+
+        fn undo(&self, selection: setup::Selection) -> setup::Report {
+            let call = match &selection {
+                setup::Selection::All => "undo:all".to_owned(),
+                setup::Selection::Targets(targets) => {
+                    format!("undo:targets:{}", targets.len())
+                }
+            };
+            self.calls.lock().expect("route log").push(call);
+            setup::Report::new("undo")
+        }
+    }
+
+    #[test]
+    fn configure_preflights_then_fetches_the_bounded_key_before_routing() {
+        let backend = RecordingBackend::rejecting_fetch();
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+        let report = configure_with(
+            &ConfigureRequest {
+                client: "claude-code".to_owned(),
+                wsl: None,
+            },
+            &mut input,
+            &backend,
+        );
+
+        assert_eq!(report.command, "configure");
+        assert_eq!(report.exit_code(), 1);
+        assert!(report.results.is_empty());
+        assert_eq!(
+            report.error.expect("fetch failure is reported").code,
+            ErrorCode::NoModels
+        );
+        assert_eq!(
+            backend.calls(),
+            vec!["fetch"],
+            "the fetch runs once and configure is not called without a catalog"
+        );
+    }
+
+    #[test]
+    fn configure_rejects_an_unsupported_target_before_reading_or_fetching() {
+        struct NoRead;
+        impl Read for NoRead {
+            fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+                panic!("standard input must not be read");
+            }
+        }
+
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = configure_with(
+            &ConfigureRequest {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu".to_owned()),
+            },
+            &mut NoRead,
+            &backend,
+        );
+        assert_eq!(
+            report.error.expect("unsupported WSL").code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert!(backend.calls().is_empty(), "no fetch or configure ran");
+    }
+
+    #[test]
+    fn undo_all_routes_the_whole_selection_without_rebuilding_rows() {
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = undo_with(&UndoRequest::All, &backend);
 
         assert_eq!(report.command, "undo");
+        assert_eq!(report.exit_code(), 0);
         assert!(report.results.is_empty());
-        assert_eq!(report.exit_code(), 1);
-        assert_eq!(
-            report
-                .error
-                .as_ref()
-                .expect("the disabled guard reports an issue")
-                .code,
-            ErrorCode::PermissionDenied
+        assert_eq!(backend.calls(), vec!["undo:all"]);
+    }
+
+    #[test]
+    fn undo_one_routes_only_the_validated_target() {
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: None,
+            },
+            &backend,
         );
+
+        assert_eq!(report.command, "undo");
+        assert_eq!(backend.calls(), vec!["undo:targets:1"]);
+    }
+
+    #[test]
+    fn undo_rejects_an_unsupported_target_before_reaching_the_route() {
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu".to_owned()),
+            },
+            &backend,
+        );
+        assert_eq!(
+            report.error.expect("unsupported WSL").code,
+            ErrorCode::UnsupportedReplace
+        );
+        assert!(backend.calls().is_empty(), "the route must not be reached");
     }
 
     #[test]
@@ -425,23 +724,26 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_request_does_not_run_target_validation() {
-        // The gate must answer before any mapping, so an unrecognised client
-        // cannot turn the disabled report into a validation report and reveal
-        // whether a value would be accepted.
-        let report = report(&args(&[
-            "configure",
-            "--client",
-            "not-a-client",
-            "--key-stdin",
-        ]));
+    fn an_unknown_client_is_rejected_before_standard_input_is_read() {
+        // Target preflight rejects an unregistered client before the reader or
+        // the model route is constructed, so the value is never echoed.
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = configure_with(
+            &ConfigureRequest {
+                client: "not-a-client".to_owned(),
+                wsl: None,
+            },
+            &mut io::empty(),
+            &backend,
+        );
 
         let issue = report
             .error
             .as_ref()
-            .expect("the disabled guard reports an issue");
-        assert_eq!(issue.code, ErrorCode::PermissionDenied);
-        assert_eq!(issue.message, super::WRITES_DISABLED);
+            .expect("the target preflight reports an issue");
+        assert_eq!(issue.code, ErrorCode::InvalidConfig);
+        assert_eq!(issue.message, "Unknown client id.");
+        assert!(backend.calls().is_empty());
         let json = serde_json::to_string(&report).expect("report serializes");
         assert!(!json.contains("not-a-client"));
     }
@@ -560,11 +862,15 @@ mod tests {
     }
 
     #[test]
-    fn undo_checks_the_pure_policy_before_the_core_gate() {
-        let report = undo(&UndoRequest::Client {
-            client: "codex".to_owned(),
-            wsl: Some("Ubuntu".to_owned()),
-        });
+    fn undo_checks_the_pure_policy_before_the_route() {
+        let backend = RecordingBackend::rejecting_fetch();
+        let report = undo_with(
+            &UndoRequest::Client {
+                client: "codex".to_owned(),
+                wsl: Some("Ubuntu".to_owned()),
+            },
+            &backend,
+        );
         assert_eq!(report.command, "undo");
         assert!(report.results.is_empty());
         assert_eq!(
@@ -575,6 +881,7 @@ mod tests {
                 .code,
             ErrorCode::UnsupportedReplace
         );
+        assert!(backend.calls().is_empty());
     }
 
     #[test]
@@ -585,5 +892,174 @@ mod tests {
         ]))
         .expect_err("no adapter");
         assert_eq!(unimplemented.code, ErrorCode::InvalidConfig);
+    }
+
+    // --- Compiled test-endpoint guard and loopback route -------------------
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn test_route_requires_the_shared_root_proof_before_a_port() {
+        // A closed marker/port fails before the root proof runs, so no ambient
+        // file or client override is consulted.
+        let mut proofed = false;
+        let issue = super::guarded_route(None, || {
+            proofed = true;
+            Ok(())
+        })
+        .expect_err("a closed guard has no route");
+        assert_eq!(issue.code, ErrorCode::PermissionDenied);
+        assert!(!proofed, "a closed guard touches no root proof");
+
+        // A valid port still fails closed when the root proof fails.
+        let issue = super::guarded_route(Some(47831), || {
+            Err::<(), setup::Issue>(setup::Issue::new(
+                ErrorCode::UnsafePath,
+                "synthetic root refusal",
+            ))
+        })
+        .expect_err("an invalid root closes the route");
+        assert_eq!(issue.code, ErrorCode::UnsafePath);
+
+        assert!(matches!(
+            super::guarded_route(Some(47831), || Ok(())),
+            Ok(super::ModelRoute::Loopback(_))
+        ));
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn test_feature_guard_fails_closed_without_a_hosted_port() {
+        let issue = super::test_route(None).expect_err("a closed guard has no route");
+        assert_eq!(issue.code, ErrorCode::PermissionDenied);
+        assert_eq!(issue.message, super::TEST_WRITES_CLOSED);
+
+        assert!(matches!(
+            super::test_route(Some(47831)),
+            Ok(super::ModelRoute::Loopback(_))
+        ));
+        assert_eq!(
+            super::test_route(Some(0))
+                .expect_err("zero is never a loopback port")
+                .code,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    /// A recording backend whose fetch really goes to the fixed literal
+    /// loopback server, so the CLI route is exercised without production.
+    #[cfg(feature = "test-endpoint")]
+    struct LoopbackBackend {
+        endpoint: alloto_core::models::Endpoint,
+        calls: Mutex<Vec<String>>,
+        bound: std::sync::atomic::AtomicBool,
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    impl LoopbackBackend {
+        fn new(endpoint: alloto_core::models::Endpoint) -> Self {
+            Self {
+                endpoint,
+                calls: Mutex::new(Vec::new()),
+                bound: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().expect("route log").clone()
+        }
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    impl SetupBackend for LoopbackBackend {
+        fn fetch_models(&self, key: &setup::ApiKey) -> Result<setup::Catalog, setup::Issue> {
+            let catalog = alloto_core::models::fetch_models_at(key, &self.endpoint)
+                .map_err(super::setup_issue)?;
+            self.bound
+                .store(catalog.belongs_to(key), std::sync::atomic::Ordering::SeqCst);
+            self.calls
+                .lock()
+                .expect("route log")
+                .push("fetch".to_owned());
+            Ok(catalog)
+        }
+
+        fn configure(
+            &self,
+            key: &setup::ApiKey,
+            catalog: &setup::Catalog,
+            targets: &[setup::Target],
+        ) -> setup::Report {
+            assert!(catalog.belongs_to(key), "the routed catalog stays bound");
+            self.calls
+                .lock()
+                .expect("route log")
+                .push(format!("configure:{}", targets.len()));
+            setup::Report::new("configure")
+        }
+
+        fn undo(&self, _selection: setup::Selection) -> setup::Report {
+            setup::Report::new("undo")
+        }
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    fn serve_models(body: &'static str) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("reserve loopback");
+        let port = listener.local_addr().expect("loopback address").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("one request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("read timeout");
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).expect("request head");
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).expect("one response");
+        });
+        (port, handle)
+    }
+
+    #[cfg(feature = "test-endpoint")]
+    #[test]
+    fn test_feature_configure_uses_only_the_literal_loopback_catalog() {
+        let (port, server) = serve_models(r#"{"data":[{"id":"alpha","name":"Alpha"}]}"#);
+        let endpoint =
+            alloto_core::models::Endpoint::test_loopback(port).expect("literal loopback");
+        let backend = LoopbackBackend::new(endpoint);
+        let mut input = io::Cursor::new(b"sk-test\n".to_vec());
+
+        let report = configure_with(
+            &ConfigureRequest {
+                client: "claude-code".to_owned(),
+                wsl: None,
+            },
+            &mut input,
+            &backend,
+        );
+        server.join().expect("loopback server");
+
+        assert_eq!(report.command, "configure");
+        assert_eq!(report.exit_code(), 0);
+        assert!(report.results.is_empty());
+        assert!(
+            backend.bound.load(std::sync::atomic::Ordering::SeqCst),
+            "the fetched catalog belongs to the bounded key"
+        );
+        assert_eq!(backend.calls(), vec!["fetch", "configure:1"]);
     }
 }
