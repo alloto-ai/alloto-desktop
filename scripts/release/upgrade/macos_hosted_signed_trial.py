@@ -1393,7 +1393,9 @@ class HostedTrial(SIGNED.MacSignedTrial):
             fail(f"{label}: the external launcher fault requires the new archive lane")
         if self.expected_executable_sha256 is None:
             fail(f"{label}: the signed executable digest is required before the fault")
-        before = SIGNED.HELPERS.tree_fingerprint(self.install_app, max_depth=16)
+        before = SIGNED.HELPERS.tree_fingerprint(
+            self.install_app, max_depth=16, content=True
+        )
         authentic = self.inspect_app(
             self.install_app,
             self.expected_executable_sha256,
@@ -1436,10 +1438,14 @@ class HostedTrial(SIGNED.MacSignedTrial):
         if exit_code != 23:
             fail(f"{label}: the external launcher exited {exit_code}, expected exactly 23")
         absent = self.proven_absent_window(process.pid, f"{label} external launcher")
-        after = SIGNED.HELPERS.tree_fingerprint(self.install_app, max_depth=16)
+        after = SIGNED.HELPERS.tree_fingerprint(
+            self.install_app, max_depth=16, content=True
+        )
         unchanged = (
             before.get("exists") is True
             and after.get("exists") is True
+            and isinstance(before.get("root"), dict)
+            and before.get("root") == after.get("root")
             and before.get("sha256") == after.get("sha256")
             and before.get("count") == after.get("count")
         )
@@ -1461,6 +1467,8 @@ class HostedTrial(SIGNED.MacSignedTrial):
             "product_crash": False,
             "signed_artifact_modified": False,
             "signed_artifact_intact": True,
+            "signed_bundle_content_sensitive": True,
+            "signed_bundle_tree_identity": before.get("root"),
             "signed_bundle_tree_sha256_before": before.get("sha256"),
             "signed_bundle_tree_sha256_after": after.get("sha256"),
             "exit_code": exit_code,

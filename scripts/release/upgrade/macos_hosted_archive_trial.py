@@ -61,6 +61,7 @@ INPUT_SOURCE = "reviewed-regular-build-pair"
 SEALED_SOURCE = "sealed-developer-id-output"
 SEALED_SCHEMA = "alloto-macos-signing-sealed/v1"
 SEALED_KIND = "alloto-macos-signing-sealed"
+SEALED_MANIFEST_NAME = "sealed-manifest.json"
 HOSTED_REF = "refs/heads/main"
 RECEIPT_KIND = "alloto-macos-signed-archive-staging/v1"
 RECEIPT_SOURCE = "signed-loopback-archive-facts"
@@ -382,6 +383,16 @@ def load_sealed_input(path, manifest_sha256: str, sealed_root,
         fail(f"--sealed-manifest must be absolute: {raw}")
     if raw.is_symlink() or not raw.is_file():
         fail(f"--sealed-manifest is missing or a symlink: {raw}")
+    if raw.name != SEALED_MANIFEST_NAME:
+        fail(f"--sealed-manifest must be named {SEALED_MANIFEST_NAME!r}: {raw.name!r}")
+    root = Path(sealed_root)
+    if not root.is_absolute():
+        fail(f"--sealed-root must be absolute: {root}")
+    if root.is_symlink() or not root.is_dir():
+        fail(f"--sealed-root is missing or a symlink: {root}")
+    root = root.resolve()
+    if raw.resolve().parent != root:
+        fail("--sealed-manifest must sit in the exact --sealed-root output directory")
     if SHA256.fullmatch(manifest_sha256) is None:
         fail("--sealed-sha256 must be 64 lowercase hexadecimal characters")
     payload = raw.read_bytes()
@@ -460,13 +471,6 @@ def load_sealed_input(path, manifest_sha256: str, sealed_root,
         fail("sealed old and new app executable digests must be distinct")
     new_facts["dmg"]["artifact_arch"] = mapping["artifact"]
 
-    root = Path(sealed_root)
-    if not root.is_absolute():
-        fail(f"--sealed-root must be absolute: {root}")
-    if root.is_symlink() or not root.is_dir():
-        fail(f"--sealed-root is missing or a symlink: {root}")
-    root = root.resolve()
-
     return {
         "schema": INPUT_SCHEMA,
         "source": SEALED_SOURCE,
@@ -494,12 +498,18 @@ def load_sealed_input(path, manifest_sha256: str, sealed_root,
     }
 
 
-def load_prebuilt_tools_manifest(path, host: dict) -> dict:
-    """Validate the explicit prebuilt-tool handoff; fail closed when absent."""
+def load_prebuilt_tools_manifest(path, host: dict,
+                                 expected_commit: str | None = None) -> dict:
+    """Validate the explicit prebuilt-tool handoff; fail closed when absent.
+
+    The manifest is the build-side trust root: its recorded file names, commit,
+    sizes, digests, modes and native architecture are re-checked beside the
+    manifest. Downloaded contents never become a new trust source.
+    """
     if path is None:
         return None
     try:
-        tools = PREBUILT.load_manifest(Path(path))
+        tools = PREBUILT.load_manifest(Path(path), expected_commit=expected_commit)
     except PREBUILT.ToolError as exc:
         fail(str(exc))
     if tools["arch"] != host["native_arch"]:
@@ -523,6 +533,24 @@ def require_source_file(path, expected_name: str, maximum: int, label: str) -> P
         fail(f"{label} must be named {expected_name!r}, not {source.name!r}")
     if not 0 < source.stat().st_size <= maximum:
         fail(f"{label} size is out of bounds: {source.stat().st_size}")
+    return source
+
+
+def verified_sealed_source(root: Path, record: dict, maximum: int,
+                           label: str) -> Path:
+    """Re-hash one consumed sealed package before any lane can write."""
+    source = require_source_file(
+        Path(root) / record["file_name"], record["file_name"], maximum, label
+    )
+    size = source.stat().st_size
+    if size != record["size"]:
+        fail(f"{label} size {size} != sealed {record['size']}")
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        while chunk := stream.read(COPY_CHUNK):
+            digest.update(chunk)
+    if digest.hexdigest() != record["sha256"]:
+        fail(f"{label} sha256 does not match the sealed handoff")
     return source
 
 
@@ -723,7 +751,7 @@ def _forward(text: str) -> None:
 
 
 def stage_tools(lane: Path, tools: dict | None) -> dict | None:
-    """Copy each reviewed prebuilt tool into the lane and re-verify its bytes."""
+    """Copy each reviewed prebuilt tool into the lane, re-verify, restore mode."""
     if tools is None:
         return None
     directory = _private_dir(lane / "tools", f"{lane.name} prebuilt tools")
@@ -731,11 +759,12 @@ def stage_tools(lane: Path, tools: dict | None) -> dict | None:
     for name in PREBUILT.TOOL_NAMES:
         record = _mapping(tools.get(name), f"prebuilt tools.{name}")
         staged[name] = copy_verified(
-            Path(record["path"]), directory / name,
+            Path(record["path"]), directory / record["file_name"],
             sha256=record["sha256"], size=record["bytes"],
             maximum=MAX_TOOL_BYTES, label=f"prebuilt {name}",
         )
-        os.chmod(staged[name], 0o700)
+        os.chmod(staged[name], record["mode"])
+        PREBUILT.require_native_executable(staged[name], tools["arch"], name)
     return staged
 
 
@@ -1126,6 +1155,8 @@ def _compact_native(result: dict, phase: str) -> dict:
                 "exit_code", "window_after_failure", "fault_injection",
                 "external_launcher_fault", "product_crash",
                 "signed_artifact_modified", "signed_artifact_intact",
+                "signed_bundle_content_sensitive",
+                "signed_bundle_tree_identity",
                 "signed_bundle_tree_sha256_before",
                 "signed_bundle_tree_sha256_after",
             )
@@ -1457,22 +1488,22 @@ def main(argv: list[str] | None = None) -> int:
             facts = load_sealed_input(
                 args.sealed_manifest, args.sealed_sha256, args.sealed_root, environ
             )
-            tools = load_prebuilt_tools_manifest(args.prebuilt_tools, host)
+            tools = load_prebuilt_tools_manifest(
+                args.prebuilt_tools, host, expected_commit=environ.get("GITHUB_SHA")
+            )
             root = Path(facts["sealed"]["root"])
-            old_source = require_source_file(
-                root / facts["old"]["dmg"]["file_name"],
-                facts["old"]["dmg"]["file_name"],
-                HOSTED.SIGNED.MAX_STAGED_BYTES, "the sealed old DMG",
+            old_source = verified_sealed_source(
+                root, facts["old"]["dmg"], HOSTED.SIGNED.MAX_STAGED_BYTES,
+                "the sealed old DMG",
             )
-            archive_source = require_source_file(
-                root / facts["new"]["archive"]["file_name"],
-                facts["new"]["archive"]["file_name"],
-                HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, "the sealed new archive",
+            archive_source = verified_sealed_source(
+                root, facts["new"]["archive"],
+                HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES,
+                "the sealed new archive",
             )
-            new_dmg_source = require_source_file(
-                root / facts["new"]["dmg"]["file_name"],
-                facts["new"]["dmg"]["file_name"],
-                HOSTED.SIGNED.MAX_STAGED_BYTES, "the sealed new DMG",
+            new_dmg_source = verified_sealed_source(
+                root, facts["new"]["dmg"], HOSTED.SIGNED.MAX_STAGED_BYTES,
+                "the sealed new DMG",
             )
         else:
             if not all((args.input, args.old_dmg, args.archive, args.new_dmg)):
@@ -1481,7 +1512,9 @@ def main(argv: list[str] | None = None) -> int:
                     "and --new-dmg"
                 )
             facts = load_input(args.input, environ)
-            tools = load_prebuilt_tools_manifest(args.prebuilt_tools, host)
+            tools = load_prebuilt_tools_manifest(
+                args.prebuilt_tools, host, expected_commit=environ.get("GITHUB_SHA")
+            )
             old = facts["old"]["dmg"]
             new = facts["new"]["archive"]
             new_dmg = facts["new"]["dmg"]
@@ -1530,7 +1563,13 @@ def main(argv: list[str] | None = None) -> int:
             "notarization_verified_here": False,
             "raw_archive_phases_counted_as_signed": False,
             "prebuilt_tools": (
-                {name: tools[name] for name in PREBUILT.TOOL_NAMES}
+                {
+                    "schema": tools["schema"],
+                    "arch": tools["arch"],
+                    "source_commit": tools["source_commit"],
+                    "manifest_sha256": tools["manifest_sha256"],
+                    **{name: tools[name] for name in PREBUILT.TOOL_NAMES},
+                }
                 if tools is not None else None
             ),
             "manual_overlay_evidence": {

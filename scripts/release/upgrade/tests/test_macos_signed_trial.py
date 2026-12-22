@@ -82,8 +82,9 @@ def volume_plist(container: str, filesystem: str = "apfs",
 
 
 def arguments(workspace: Path, staged: Path, *, phase: str = "bootstrap",
-              version: str = "0.1.0") -> list[str]:
-    return [
+              version: str = "0.1.0",
+              expected_executable_sha256: str | None = None) -> list[str]:
+    argv = [
         "--phase", phase,
         "--staged-dmg", str(staged),
         "--staged-sha256", hashlib.sha256(staged.read_bytes()).hexdigest(),
@@ -91,6 +92,9 @@ def arguments(workspace: Path, staged: Path, *, phase: str = "bootstrap",
         "--workspace", str(workspace),
         "--expected-version", version,
     ]
+    if expected_executable_sha256 is not None:
+        argv.extend(["--expected-executable-sha256", expected_executable_sha256])
+    return argv
 
 
 class FakeTrial(MODULE.MacSignedTrial):
@@ -439,6 +443,31 @@ class FingerprintTests(unittest.TestCase):
         self.assertEqual(len(record["entries"]), 306)
         named = MODULE.HELPERS.alloto_named(record["entries"])
         self.assertTrue(any(entry.startswith("zzz-alloto-named|") for entry in named))
+
+    def test_content_fingerprint_detects_a_same_size_same_mtime_rewrite(self):
+        base = make_workspace(self)
+        target = base / "executable"
+        target.write_bytes(b"aaaa")
+        os.chmod(target, 0o700)
+        info = target.stat()
+        root_info = base.stat()
+        metadata_before = MODULE.HELPERS.tree_fingerprint(base, max_depth=2)
+        content_before = MODULE.HELPERS.tree_fingerprint(
+            base, max_depth=2, content=True
+        )
+        target.write_bytes(b"bbbb")
+        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+        metadata_after = MODULE.HELPERS.tree_fingerprint(base, max_depth=2)
+        content_after = MODULE.HELPERS.tree_fingerprint(
+            base, max_depth=2, content=True
+        )
+        self.assertEqual(metadata_before["sha256"], metadata_after["sha256"])
+        self.assertNotEqual(content_before["sha256"], content_after["sha256"])
+        self.assertEqual(content_before["root"], content_after["root"])
+        self.assertEqual(
+            content_before["root"],
+            {"device": root_info.st_dev, "inode": root_info.st_ino},
+        )
 
 
 class CliContractTests(unittest.TestCase):
@@ -793,6 +822,41 @@ class SnapshotsAndCandidatesTests(unittest.TestCase):
         self.assertEqual((trial.install_app / "version.txt").read_text().strip(), "0.1.0")
         leftovers = list(trial.install_app.parent.glob(".Alloto.app.candidate-*"))
         self.assertEqual(leftovers, [])
+
+    def test_a_mounted_dmg_is_checked_against_the_expected_executable_before_copy(self):
+        for label, expected, copies in (
+            ("match", sha_for("0.1.0"), 1),
+            ("mismatch", sha_for("9.9.9"), 0),
+        ):
+            with self.subTest(label=label):
+                workspace = make_workspace(self)
+                staged = stage_file(workspace)
+                args = MODULE.parse_args(arguments(
+                    workspace, staged, expected_executable_sha256=expected
+                ))
+                trial = CandidateTrial(args)
+                trial.ensure_dirs()
+                copied = []
+
+                def copy(command, **kwargs):
+                    if Path(command[0]).name == "ditto":
+                        copied.append(command)
+                    return ditto_result(trial)(command, **kwargs)
+
+                with mock.patch.object(MODULE.HELPERS, "result", side_effect=copy):
+                    if copies:
+                        record = trial.install_staged("bootstrap-old", "0.1.0")
+                        self.assertEqual(
+                            record["mounted_app"]["executable_sha256"], expected
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            MODULE.DriverError, "mounted executable"
+                        ):
+                            trial.install_staged("bootstrap-old", "0.1.0")
+                self.assertEqual(len(copied), copies)
+                if not copies:
+                    self.assertFalse(trial.install_app.exists())
 
     def test_a_candidate_that_does_not_match_fails_closed_without_installing(self):
         trial = candidate_trial(self)

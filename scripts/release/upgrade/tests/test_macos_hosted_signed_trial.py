@@ -1006,9 +1006,12 @@ class PrebuiltHostedHelperTests(unittest.TestCase):
             def poll(self):
                 return 23
 
-        fingerprint = {"exists": True, "sha256": "a" * 64, "count": 5}
+        fingerprint = {
+            "exists": True, "sha256": "a" * 64, "count": 5,
+            "root": {"device": 1, "inode": 2},
+        }
         with mock.patch.object(MODULE.SIGNED.HELPERS, "tree_fingerprint",
-                               return_value=fingerprint), \
+                               return_value=fingerprint) as fingerprint_call, \
                 mock.patch.object(trial, "inspect_app",
                                   return_value={"executable_sha256": "c" * 64}), \
                 mock.patch.object(trial, "proven_absent_window",
@@ -1023,10 +1026,52 @@ class PrebuiltHostedHelperTests(unittest.TestCase):
         self.assertFalse(record["product_crash"])
         self.assertFalse(record["signed_artifact_modified"])
         self.assertTrue(record["signed_artifact_intact"])
+        self.assertEqual(record["signed_bundle_tree_sha256_before"], "a" * 64)
+        self.assertEqual(record["signed_bundle_tree_sha256_after"], "a" * 64)
+        self.assertEqual(fingerprint_call.call_count, 2)
+        for call in fingerprint_call.call_args_list:
+            self.assertTrue(call.kwargs["content"])
         self.assertEqual(executable.read_bytes(), original)
         command = popen.call_args.args[0]
         self.assertIn("external-launcher", " ".join(command))
         self.assertNotIn(str(executable), command)
+
+    def test_a_changed_bundle_content_after_the_launcher_fault_is_refused(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        args = MODULE.parse_hosted_args(self.arguments(
+            workspace, staged,
+            **{"--external-launcher-failure": True},
+        ))
+        trial = MODULE.HostedTrial(args)
+        trial.ensure_dirs()
+        executable = trial.install_app / "Contents" / "MacOS" / "alloto-desktop"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"signed executable bytes")
+
+        class FakeProcess:
+            pid = 4242
+
+            def wait(self, timeout=None):
+                return 23
+
+        fingerprints = [
+            {"exists": True, "sha256": "a" * 64, "count": 5,
+             "root": {"device": 1, "inode": 2}},
+            {"exists": True, "sha256": "b" * 64, "count": 5,
+             "root": {"device": 1, "inode": 2}},
+        ]
+        with mock.patch.object(MODULE.SIGNED.HELPERS, "tree_fingerprint",
+                               side_effect=fingerprints), \
+                mock.patch.object(trial, "inspect_app",
+                                  return_value={"executable_sha256": "c" * 64}), \
+                mock.patch.object(trial, "proven_absent_window",
+                                  return_value={"result": "absent", "exit_code": 3,
+                                                "lookup": "absent"}):
+            with mock.patch.object(MODULE.subprocess, "Popen",
+                                   return_value=FakeProcess()):
+                with self.assertRaisesRegex(MODULE.DriverError, "changed"):
+                    trial.controlled_failure("unit")
 
     def test_the_external_launcher_requires_the_signed_executable_digest(self):
         workspace = make_workspace(self)

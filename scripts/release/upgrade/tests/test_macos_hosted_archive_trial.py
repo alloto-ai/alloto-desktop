@@ -16,6 +16,8 @@ import json
 import os
 import plistlib
 import shutil
+import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -221,18 +223,31 @@ def sealed_fixture(directory: Path, *, arch: str = "arm64",
     return root, path, hashlib.sha256(path.read_bytes()).hexdigest(), document
 
 
-def tools_fixture(directory: Path, *, arch: str = "arm64") -> Path:
+def macho_bytes(arch: str = "arm64", *, filetype: int = 2,
+                fat: bool = False) -> bytes:
+    if fat:
+        return struct.pack(">II", 0xCAFEBABE, 1) + b"\0" * 28
+    cputype = {"arm64": 0x0100000C, "x86_64": 0x01000007}[arch]
+    header = struct.pack(
+        "<IIIIIIII", 0xFEEDFACF, cputype, 3, filetype, 0, 0, 0, 0
+    )
+    return header + b"\x90" * 32
+
+
+def tools_fixture(directory: Path, *, arch: str = "arm64",
+                  source_commit: str = SEALED_NEW_COMMIT) -> Path:
     root = directory / "tools"
     root.mkdir()
     paths = {}
-    for name in ("rust_test", "window_id", "window_foreground", "ocr_helper"):
-        path = root / name
-        path.write_bytes(f"#!/bin/sh\n# {name}\nexit 0\n".encode())
-        os.chmod(path, 0o700)
+    for name, file_name in MODULE.PREBUILT.TOOL_FILE_NAMES.items():
+        path = root / file_name
+        path.write_bytes(macho_bytes(arch) + name.encode())
+        os.chmod(path, 0o755)
         paths[name] = path
     output = root / "prebuilt-tools.json"
     MODULE.PREBUILT.write_manifest(
         arch=arch,
+        source_commit=source_commit,
         rust_test=paths["rust_test"],
         window_id=paths["window_id"],
         window_foreground=paths["window_foreground"],
@@ -399,6 +414,85 @@ class SealedInputTests(unittest.TestCase):
         link.symlink_to(self.root, target_is_directory=True)
         with self.assertRaises(MODULE.DriverError):
             MODULE.load_sealed_input(self.path, self.sha, link, self.environ)
+
+    def test_the_sealed_manifest_must_sit_in_the_sealed_output_root(self):
+        elsewhere = self.base / "elsewhere"
+        elsewhere.mkdir()
+        copy = elsewhere / self.path.name
+        shutil.copy2(self.path, copy)
+        sha = hashlib.sha256(copy.read_bytes()).hexdigest()
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_sealed_input(copy, sha, self.root, self.environ)
+        renamed = self.root / "manifest.json"
+        shutil.copy2(self.path, renamed)
+        sha = hashlib.sha256(renamed.read_bytes()).hexdigest()
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_sealed_input(renamed, sha, self.root, self.environ)
+
+    def test_the_sealed_packages_are_byte_verified_before_any_lane(self):
+        tampered = self.root / "Alloto_0.1.72_aarch64.dmg"
+        payload = bytearray(tampered.read_bytes())
+        payload[0] ^= 0xFF
+        tampered.write_bytes(bytes(payload))
+        os.chmod(tampered, 0o600)
+        tools = tools_fixture(self.base)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = [
+            "--sealed-manifest", str(self.path),
+            "--sealed-sha256", self.sha,
+            "--sealed-root", str(self.root),
+            "--prebuilt-tools", str(tools),
+            "--scratch-parent", str(self.runner_temp),
+        ]
+        with mock.patch.dict(os.environ, self.environ, clear=True), \
+                mock.patch.object(MODULE, "prepare_run",
+                                  side_effect=AssertionError("lane setup ran")), \
+                mock.patch.object(MODULE, "run_lane",
+                                  side_effect=AssertionError("lane ran")), \
+                mock.patch.object(MODULE, "run_overlay_lane",
+                                  side_effect=AssertionError("overlay ran")), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = MODULE.main(argv)
+        self.assertEqual(code, 1)
+        self.assertIn("sha256", json.loads(stdout.getvalue())["error"])
+
+    def test_prebuilt_tools_must_come_from_the_dispatched_build_commit(self):
+        tools = tools_fixture(self.base)
+        host = MODULE.HOSTED.hosted_marker_proof(self.environ)
+        loaded = MODULE.load_prebuilt_tools_manifest(
+            tools, host, expected_commit=SEALED_NEW_COMMIT
+        )
+        self.assertEqual(loaded["source_commit"], SEALED_NEW_COMMIT)
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.load_prebuilt_tools_manifest(
+                tools, host, expected_commit="3" * 40
+            )
+
+    def test_a_script_or_wrong_arch_helper_is_refused_before_any_lane(self):
+        for label, payload, arch in (
+            ("script", b"#!/bin/sh\nexit 0\n", "arm64"),
+            ("fat", macho_bytes(fat=True), "arm64"),
+            ("wrong-arch", macho_bytes("x86_64"), "arm64"),
+        ):
+            with self.subTest(label=label):
+                directory = make_directory(self)
+                tools = tools_fixture(directory)
+                document = json.loads(tools.read_text(encoding="utf-8"))
+                target = tools.parent / document["window_id"]["file_name"]
+                target.write_bytes(payload + b"window_id")
+                os.chmod(target, 0o755)
+                document["window_id"]["sha256"] = hashlib.sha256(
+                    target.read_bytes()
+                ).hexdigest()
+                document["window_id"]["bytes"] = target.stat().st_size
+                tools.write_text(json.dumps(document), encoding="utf-8")
+                host = MODULE.HOSTED.hosted_marker_proof(self.environ)
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE.load_prebuilt_tools_manifest(
+                        tools, host, expected_commit=SEALED_NEW_COMMIT
+                    )
 
 
 class ReceiptTests(unittest.TestCase):
@@ -941,7 +1035,9 @@ class OrchestrationTests(unittest.TestCase):
         facts = MODULE.load_sealed_input(manifest, sha, sealed_root, environ)
         tools_path = tools_fixture(self.inputs)
         host = MODULE.HOSTED.hosted_marker_proof(environ)
-        tools = MODULE.load_prebuilt_tools_manifest(tools_path, host)
+        tools = MODULE.load_prebuilt_tools_manifest(
+            tools_path, host, expected_commit=SEALED_NEW_COMMIT
+        )
         old_source = sealed_root / facts["old"]["dmg"]["file_name"]
         archive_source = sealed_root / facts["new"]["archive"]["file_name"]
         run_root = (self.runner_temp / "sealed-run").resolve()
@@ -949,7 +1045,10 @@ class OrchestrationTests(unittest.TestCase):
         calls: list[dict] = []
 
         def fake_stage(lane, lane_facts, staging, environment, rust_test=None):
-            self.assertEqual(Path(rust_test).name, "rust_test")
+            self.assertEqual(
+                Path(rust_test).name,
+                MODULE.PREBUILT.TOOL_FILE_NAMES["rust_test"],
+            )
             self.assertTrue(Path(rust_test).is_file())
             child = staging / "alloto-signed-trial-1"
             staged = (
@@ -1011,12 +1110,25 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         self.assertFalse(calls[0].get("external_failure", False))
         self.assertTrue(calls[1]["external_failure"])
+        self.assertEqual(calls[0]["executable_sha256"], SEALED_OLD_EXECUTABLE)
+        self.assertEqual(calls[1]["executable_sha256"], SEALED_NEW_EXECUTABLE)
+        for call in calls:
+            self.assertEqual(
+                Path(call["window_id"]).parent,
+                run_root / "lane-failure" / "tools",
+            )
         record = lane["fail"]["controlled_failure"]
         self.assertEqual(record["fault_injection"], "external-launcher-exit-23")
         self.assertTrue(record["external_launcher_fault"])
         self.assertFalse(record["product_crash"])
         self.assertTrue(record["signed_artifact_intact"])
-        self.assertTrue((run_root / "lane-failure" / "tools" / "rust_test").is_file())
+        self.assertTrue(
+            (run_root / "lane-failure" / "tools"
+             / MODULE.PREBUILT.TOOL_FILE_NAMES["rust_test"]).is_file()
+        )
+        for _name, file_name in MODULE.PREBUILT.TOOL_FILE_NAMES.items():
+            staged = run_root / "lane-failure" / "tools" / file_name
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o755)
 
     def test_a_missing_or_stale_receipt_never_counts_a_raw_archive_as_signed(self):
         def missing(lane, facts, staging, environ):

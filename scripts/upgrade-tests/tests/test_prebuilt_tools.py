@@ -1,15 +1,18 @@
 """Offline tests for the build-side prebuilt-tool handoff.
 
 Nothing here starts cargo, xcrun, swiftc, or a product artifact. Commands are
-constructed only; manifest tests use temporary executable fixtures.
+constructed only; manifest tests use temporary native-looking executable
+fixtures.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import stat
+import struct
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +25,9 @@ sys.path.insert(0, str(REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay"
 
 import prebuilt_tools  # noqa: E402
 
+BUILD_SHA = "2" * 40
+CPU_TYPES = {"arm64": 0x0100000C, "x86_64": 0x01000007}
+
 
 def make_directory(case: unittest.TestCase) -> Path:
     directory = Path(tempfile.mkdtemp(prefix="alloto-prebuilt-tools-"))
@@ -29,9 +35,22 @@ def make_directory(case: unittest.TestCase) -> Path:
     return directory
 
 
-def executable(directory: Path, name: str, payload: bytes = b"#!/bin/sh\nexit 0\n") -> Path:
+def macho_bytes(arch: str = "arm64", *, filetype: int = 2, fat: bool = False,
+                cputype: int | None = None) -> bytes:
+    if fat:
+        return struct.pack(">II", 0xCAFEBABE, 1) + b"\0" * 28
+    value = CPU_TYPES[arch] if cputype is None else cputype
+    header = struct.pack(
+        "<IIIIIIII", 0xFEEDFACF, value, 3, filetype, 0, 0, 0, 0
+    )
+    return header + b"\x90" * 32
+
+
+def executable(directory: Path, name: str, payload: bytes | None = None) -> Path:
     path = directory / name
-    path.write_bytes(payload)
+    path.write_bytes(
+        macho_bytes() + name.encode() if payload is None else payload
+    )
     os.chmod(path, 0o755)
     return path
 
@@ -60,7 +79,7 @@ class PlanTests(unittest.TestCase):
              "scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift"],
         )
 
-    def test_the_plan_names_the_cargo_no_run_and_runtime_cli(self) -> None:
+    def test_the_plan_names_the_cargo_no_run_runtime_cli_and_fixed_names(self) -> None:
         plan = prebuilt_tools.build_plan("x86_64", "bin")
         self.assertEqual(plan["artifact"], "x64")
         self.assertEqual(
@@ -70,9 +89,13 @@ class PlanTests(unittest.TestCase):
              "--lib", "--no-run", "--message-format=json"],
         )
         self.assertEqual(
+            plan["rust"]["stage"],
+            ["cp", "<selected-rust-test>", "bin/alloto-updater-lib-tests"],
+        )
+        self.assertEqual(
             plan["rust"]["runtime"],
-            ["<selected-rust-test>", "--ignored", "--nocapture", "--exact",
-             prebuilt_tools.RUST_TEST],
+            ["bin/alloto-updater-lib-tests", "--ignored", "--nocapture",
+             "--exact", prebuilt_tools.RUST_TEST],
         )
         self.assertIn("--sealed-manifest", plan["runtime_cli"])
         self.assertIn("--prebuilt-tools", plan["runtime_cli"])
@@ -122,19 +145,17 @@ class ManifestTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = make_directory(self)
         self.tools = {
-            "rust_test": executable(self.directory, "rust-test", b"rust-test\n"),
-            "window_id": executable(self.directory, "window-id", b"window-id\n"),
-            "window_foreground": executable(
-                self.directory, "window-foreground", b"window-foreground\n"),
-            "ocr_helper": executable(self.directory, "ocr-text", b"ocr-text\n"),
+            name: executable(self.directory, file_name)
+            for name, file_name in prebuilt_tools.TOOL_FILE_NAMES.items()
         }
         self.output = self.directory / "prebuilt-tools.json"
 
-    def write(self, **overrides) -> dict:
+    def write(self, *, source_commit: str = BUILD_SHA, **overrides) -> dict:
         values = dict(self.tools)
         values.update(overrides)
         return prebuilt_tools.write_manifest(
             arch="arm64",
+            source_commit=source_commit,
             rust_test=values["rust_test"],
             window_id=values["window_id"],
             window_foreground=values["window_foreground"],
@@ -142,35 +163,135 @@ class ManifestTests(unittest.TestCase):
             output=self.output,
         )
 
-    def test_the_handoff_records_paths_digests_and_bytes_privately(self) -> None:
+    def test_the_handoff_uses_fixed_relative_names_build_sha_and_modes(self) -> None:
         document = self.write()
         self.assertEqual(document["schema"], prebuilt_tools.SCHEMA)
         self.assertEqual(document["arch"], "arm64")
+        self.assertEqual(document["source_commit"], BUILD_SHA)
         self.assertEqual(
             set(document),
-            {"schema", "kind", "arch", *prebuilt_tools.TOOL_NAMES},
+            {"schema", "kind", "arch", "source_commit", *prebuilt_tools.TOOL_NAMES},
         )
-        loaded = prebuilt_tools.load_manifest(self.output)
-        self.assertEqual(loaded["manifest_sha256"], prebuilt_tools.hashlib.sha256(
-            self.output.read_bytes()).hexdigest())
-        for name, record in document.items():
-            if name in prebuilt_tools.TOOL_NAMES:
-                self.assertEqual(
-                    loaded[name],
-                    {"path": record["path"], "sha256": record["sha256"],
-                     "bytes": record["bytes"]},
-                )
+        for name, file_name in prebuilt_tools.TOOL_FILE_NAMES.items():
+            record = document[name]
+            self.assertEqual(
+                set(record), {"file_name", "sha256", "bytes", "mode"}
+            )
+            self.assertEqual(record["file_name"], file_name)
+            self.assertNotIn("/", record["file_name"])
+            self.assertEqual(record["mode"], 0o755)
+            self.assertEqual(record["bytes"], self.tools[name].stat().st_size)
+            self.assertEqual(
+                record["sha256"],
+                hashlib.sha256(self.tools[name].read_bytes()).hexdigest(),
+            )
         self.assertEqual(stat.S_IMODE(self.output.stat().st_mode) & 0o777, 0o600)
 
+    def test_the_handoff_loads_after_relocation_from_the_original_bytes(self) -> None:
+        self.write()
+        relocated = make_directory(self) / "downloaded"
+        shutil.copytree(self.directory, relocated)
+        manifest = relocated / self.output.name
+        loaded = prebuilt_tools.load_manifest(manifest)
+        self.assertEqual(
+            loaded["manifest_sha256"],
+            hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(loaded["source_commit"], BUILD_SHA)
+        for name, file_name in prebuilt_tools.TOOL_FILE_NAMES.items():
+            self.assertEqual(loaded[name]["file_name"], file_name)
+            self.assertEqual(Path(loaded[name]["path"]).parent,
+                             relocated.resolve())
+            self.assertEqual(Path(loaded[name]["path"]).name, file_name)
+
+    def test_relocation_keeps_the_recorded_mode_even_without_the_execute_bit(self) -> None:
+        self.write()
+        relocated = make_directory(self) / "downloaded"
+        shutil.copytree(self.directory, relocated)
+        for file_name in prebuilt_tools.TOOL_FILE_NAMES.values():
+            os.chmod(relocated / file_name, 0o644)
+        loaded = prebuilt_tools.load_manifest(relocated / self.output.name)
+        for name in prebuilt_tools.TOOL_NAMES:
+            self.assertEqual(loaded[name]["mode"], 0o755)
+            self.assertEqual(
+                stat.S_IMODE((relocated / loaded[name]["file_name"]).stat().st_mode),
+                0o644,
+            )
+
+    def test_relocation_never_regenerates_trust_from_downloaded_contents(self) -> None:
+        self.write()
+        relocated = make_directory(self) / "downloaded"
+        shutil.copytree(self.directory, relocated)
+        manifest = relocated / self.output.name
+        original_manifest = manifest.read_bytes()
+        target = relocated / prebuilt_tools.TOOL_FILE_NAMES["window_id"]
+        replacement = bytearray(target.read_bytes())
+        replacement[40] ^= 0xFF
+        target.write_bytes(bytes(replacement))
+        os.chmod(target, 0o755)
+        with self.assertRaises(prebuilt_tools.ToolError):
+            prebuilt_tools.load_manifest(manifest)
+        self.assertEqual(manifest.read_bytes(), original_manifest)
+
+    def test_each_helper_must_be_a_thin_native_macho_executable(self) -> None:
+        cases = {
+            "script": b"#!/bin/sh\nexit 0\n",
+            "fat": macho_bytes(fat=True),
+            "wrong-arch": macho_bytes("x86_64"),
+            "dylib": macho_bytes(filetype=6),
+            "missing": None,
+        }
+        for label, payload in cases.items():
+            with self.subTest(label=label):
+                path = self.tools["rust_test"]
+                if payload is None:
+                    path.unlink()
+                else:
+                    path.write_bytes(payload)
+                    os.chmod(path, 0o755)
+                with self.assertRaises(prebuilt_tools.ToolError):
+                    self.write()
+                if payload is None:
+                    self.tools["rust_test"] = executable(
+                        self.directory,
+                        prebuilt_tools.TOOL_FILE_NAMES["rust_test"],
+                    )
+                else:
+                    self.tools["rust_test"] = executable(
+                        self.directory,
+                        prebuilt_tools.TOOL_FILE_NAMES["rust_test"],
+                    )
+
+    def test_the_build_commit_must_be_full_and_match_the_consumer(self) -> None:
+        for value in ("abc", "A" * 40, ""):
+            with self.subTest(value=value):
+                with self.assertRaises(prebuilt_tools.ToolError):
+                    self.write(source_commit=value)
+        self.write()
+        with self.assertRaises(prebuilt_tools.ToolError):
+            prebuilt_tools.load_manifest(self.output, expected_commit="3" * 40)
+
+    def test_tools_must_live_beside_the_manifest(self) -> None:
+        elsewhere = make_directory(self)
+        other = executable(elsewhere, prebuilt_tools.TOOL_FILE_NAMES["window_id"])
+        with self.assertRaises(prebuilt_tools.ToolError):
+            self.write(window_id=other)
+
     def test_a_missing_non_executable_or_symlinked_tool_is_refused(self) -> None:
-        missing = self.directory / "missing"
+        missing = self.tools["window_id"]
+        missing.unlink()
         with self.assertRaises(prebuilt_tools.ToolError):
-            self.write(window_id=missing)
-        non_executable = self.directory / "plain"
-        non_executable.write_bytes(b"plain")
-        os.chmod(non_executable, 0o644)
+            self.write()
+        self.tools["window_id"] = executable(
+            self.directory, prebuilt_tools.TOOL_FILE_NAMES["window_id"]
+        )
+
+        plain = self.tools["window_id"]
+        os.chmod(plain, 0o644)
         with self.assertRaises(prebuilt_tools.ToolError):
-            self.write(window_id=non_executable)
+            self.write()
+        os.chmod(plain, 0o755)
+
         link = self.directory / "link"
         link.symlink_to(self.tools["window_id"])
         with self.assertRaises(prebuilt_tools.ToolError):
@@ -186,8 +307,11 @@ class ManifestTests(unittest.TestCase):
         for mutation in (
             lambda value: value.update(extra=True),
             lambda value: value.update(arch="universal"),
+            lambda value: value.pop("source_commit"),
             lambda value: value["window_id"].update(sha256="A" * 64),
             lambda value: value["rust_test"].pop("bytes"),
+            lambda value: value["ocr_helper"].update(file_name="../ocr-text"),
+            lambda value: value["window_foreground"].update(mode=0o777),
         ):
             with self.subTest(mutation=mutation):
                 changed = json.loads(json.dumps(document))

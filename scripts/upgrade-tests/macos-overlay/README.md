@@ -351,12 +351,16 @@ not a production key and not the Key test endpoint or a Key loopback.
 `desktop-macos-signing` job. It prints the exact `cargo ... --no-run` selection
 command, the three `swiftc` file/argument recipes (`macos-window-id.swift`,
 `macos-window-foreground.swift`, `macos-ocr-text.swift`), and validates four
-already-built executables into a private `alloto-macos-prebuilt-tools/v1`
-document. The sign job then passes that document and the sealed manifest to the
-archive trial; it never starts cargo or a Swift compiler/interpreter. Missing,
-non-executable, symlinked, extra, or digest-mismatched tool entries are refused
-before any lane writes. This path has no production key, signature, notarization,
-Gatekeeper, install, upload, or release action of its own.
+already-built executables into one private `alloto-macos-prebuilt-tools/v2`
+document beside them. The manifest records only fixed relative file names
+(`alloto-updater-lib-tests`, `window-id`, `window-foreground`, `ocr-text`), the
+original build commit, and each helper's size, SHA-256 and mode. The sign job
+must download the whole tools directory and pass the manifest from inside it;
+relocation never regenerates trust from the downloaded bytes. Missing,
+non-executable, symlinked, extra, script, fat/universal, wrong thin-Mach-O-arch,
+cross-commit, or digest-mismatched tool entries are refused before any lane
+writes. This path has no production key, signature, notarization, Gatekeeper,
+install, upload, or release action of its own.
 
 The workflow is dispatched from `main` with only `reviewed_sha`; it has no
 `lane` choice and no Settings job. The former hosted Settings clicking row

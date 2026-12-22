@@ -382,27 +382,34 @@ python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
 - `--sealed-sha256` 必须是 `seal.py` 退出后从 manifest 文件实际算出的 SHA-256，
   不是 manifest 正文里的字段；run/attempt、runner/native 架构、`refs/heads/main`、
   `GITHUB_SHA`、old/new commit、sealed DMG/archive 的名称/大小/摘要都会重新核对。
-- `--sealed-root` 只能指向同一 job 的 sealed 输出目录；old DMG、new DMG 和
-  new `.app.tar.gz` 都按 manifest 的事实复制并重新核对。缺文件、链接、摘要/大小不符
-  一律失败。
-- `--prebuilt-tools` 必须是 build 侧对四个 helper 的显式 handoff；缺项或摘要不符
-  会在任何 lane 写盘前失败，不会退回 cargo 或 Swift。
+- `--sealed-manifest` 必须是 `--sealed-root` 同目录下的 `sealed-manifest.json`；
+  `--sealed-root` 只能指向同一 job 的 sealed 输出目录。old DMG、new DMG 和
+  new `.app.tar.gz` 在进入任何 lane 之前逐个重新计算大小和 SHA-256。缺文件、链接、
+  摘要/大小不符一律失败，且不会创建 scratch lane。
+- `--prebuilt-tools` 必须是 build 侧对四个 helper 的显式 handoff；缺项、脚本、fat/
+  universal binary、错误的 thin Mach-O 架构、跨 commit 或摘要不符都会在任何 lane
+  写盘前失败，不会退回 cargo 或 Swift。
 - 两个 archive lane 仍使用同一个 Rust staging receipt；manual-overlay lane 仍使用
-  sealed old/new DMG 在同一路径覆盖。失败 lane 不再改写已签名的 app/可执行文件：
+  sealed old/new DMG 在同一路径覆盖。bootstrap 和 overlay 在挂载 DMG 后、复制或启动前
+  即核对 expected executable SHA-256。失败 lane 不再改写已签名的 app/可执行文件：
   它从 bundle 外启动一个只 `exit 23` 的 launcher，证明该 launcher PID 没有窗口，
-  并在前后核对 signed bundle 树和可执行文件摘要完全不变。结果明确标为
+  并在前后用内容敏感（逐文件 SHA-256 + 根目录 dev/inode）的同一树 witness 和可执行
+  文件摘要核对 signed bundle 完全不变。结果明确标为
   `external-launcher-exit-23` / `external_launcher_fault: true` /
   `product_crash: false` / `signed_artifact_intact: true`。
 
-build 侧（secret-free、native macOS）只负责构建并记录四个文件；精确命令由
-`prebuilt_tools.py plan` 打印（同时给出 `cargo ... --no-run` 的 selected path 和
-runtime CLI）：
+build 侧（secret-free、native macOS）只负责构建并记录四个固定文件名的 helper；
+精确命令由 `prebuilt_tools.py plan` 打印（同时给出 `cargo ... --no-run` 的 selected
+path 和 runtime CLI）。manifest 必须和四个 helper 在同一目录；下载到 sign VM 后整目录
+一起移动，manifest 只含相对文件名、build commit、大小、摘要和 mode，不会根据下载内容
+重新生成信任：
 
 ```sh
 cargo test --locked --manifest-path crates/alloto-updater/Cargo.toml \
   --lib --no-run --message-format=json | \
   python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py select-rust-test
 
+cp "$RUST_TEST" "$TOOLS/alloto-updater-lib-tests"
 xcrun --sdk macosx swiftc -O -o "$TOOLS/window-id" \
   scripts/release/macos-window-id.swift
 xcrun --sdk macosx swiftc -O -o "$TOOLS/window-foreground" \
@@ -412,7 +419,8 @@ xcrun --sdk macosx swiftc -O -o "$TOOLS/ocr-text" \
 
 python3 -B scripts/upgrade-tests/macos-overlay/prebuilt_tools.py manifest \
   --arch arm64 \
-  --rust-test "$RUST_TEST" \
+  --source-commit "$GITHUB_SHA" \
+  --rust-test "$TOOLS/alloto-updater-lib-tests" \
   --window-id "$TOOLS/window-id" \
   --window-foreground "$TOOLS/window-foreground" \
   --ocr-helper "$TOOLS/ocr-text" \

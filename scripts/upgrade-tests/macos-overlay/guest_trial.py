@@ -275,11 +275,21 @@ def lsof_text_path(pid: int) -> str | None:
     return None
 
 
-def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
+def tree_fingerprint(base: Path, *, max_depth: int = 3,
+                     content: bool = False) -> dict:
+    """Fingerprint a tree; ``content=True`` hashes every regular file too.
+
+    The historical metadata-only view is kept for #63/#90/#105 evidence. A
+    signed-bundle integrity decision must opt in to content so a same-size,
+    same-mtime rewrite cannot pass unnoticed.
+    """
+    base = Path(base)
     if not base.exists():
-        return {"exists": False, "count": 0, "sha256": None, "entries": []}
+        return {"exists": False, "count": 0, "sha256": None, "entries": [],
+                "root": None}
     if base.is_symlink() or not base.is_dir():
         fail(f"fingerprint root is not a real directory: {base}")
+    root_info = base.stat()
     entries: list[str] = []
     for current, dirs, files in os.walk(base, followlinks=False):
         current_path = Path(current)
@@ -295,9 +305,19 @@ def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
         for name in [*dirs, *files]:
             path = current_path / name
             info = path.lstat()
+            detail = ""
+            if content:
+                if stat.S_ISREG(info.st_mode):
+                    detail = "|" + sha256_file(path)
+                elif stat.S_ISLNK(info.st_mode):
+                    target = os.readlink(path).encode("utf-8", "surrogateescape")
+                    detail = "|" + hashlib.sha256(target).hexdigest()
+                else:
+                    detail = "|-"
             entries.append(
                 f"{path.relative_to(base)}|{stat.S_IFMT(info.st_mode):o}|"
                 f"{info.st_mode & 0o777:o}|{info.st_size}|{info.st_mtime_ns}"
+                f"{detail}"
             )
     encoded = json.dumps(entries, separators=(",", ":")).encode()
     return {
@@ -305,6 +325,7 @@ def tree_fingerprint(base: Path, *, max_depth: int = 3) -> dict:
         "count": len(entries),
         "sha256": hashlib.sha256(encoded).hexdigest(),
         "entries": entries[:300],
+        "root": {"device": root_info.st_dev, "inode": root_info.st_ino},
     }
 
 

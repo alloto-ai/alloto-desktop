@@ -500,7 +500,9 @@ class MacSignedTrial(HELPERS.Trial):
             self.staged = validate_staged(
                 self.workspace, staged_value, args.staged_sha256, args.staged_size,
             )
-            self.expected_executable_sha256 = None
+            self.expected_executable_sha256 = getattr(
+                args, "expected_executable_sha256", None
+            )
         self.root = self.workspace / "scratch"
         self.install_app = self.root / "Applications" / "Alloto.app"
         self.retained_app = self.root / "retained" / "Alloto-old.app"
@@ -860,6 +862,14 @@ class MacSignedTrial(HELPERS.Trial):
                 f"{label} mounted executable",
             )
             mounted_sha256 = HELPERS.sha256_file(executable)
+            if (
+                self.expected_executable_sha256 is not None
+                and mounted_sha256 != self.expected_executable_sha256
+            ):
+                fail(
+                    f"{label}: mounted executable sha256 {mounted_sha256} != "
+                    f"expected {self.expected_executable_sha256}"
+                )
             mounted_record = self.inspect_app(
                 mounted_app, mounted_sha256, version, f"{label} mounted", check_minimum=False
             )
@@ -1297,7 +1307,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--staged-sha256", required=True, type=_sha256_argument)
     parser.add_argument("--staged-size", required=True, type=_size_argument)
     parser.add_argument("--expected-executable-sha256", type=_sha256_argument,
-                        help="optional pinned executable digest for --staged-archive")
+                        help="optional pinned executable digest for the staged "
+                             "archive or mounted DMG")
     parser.add_argument("--workspace", required=True,
                         help="existing private directory this trial may mutate")
     parser.add_argument("--expected-version", required=True, type=_version_argument)
