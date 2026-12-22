@@ -63,20 +63,26 @@
 //! * The staged state is diagnostic; it is not an installer capability and it
 //!   is never activated here.
 
+#[cfg(all(target_os = "macos", any(test, not(feature = "update-test"))))]
+use std::fs;
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+use std::path::Path;
 use std::{
-    fs, io,
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    io,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
+#[cfg(any(target_os = "macos", feature = "update-test"))]
+use alloto_updater::Os;
 #[cfg(any(test, target_os = "macos", feature = "update-test"))]
-use alloto_updater::{Arch, MACOS_MINIMUM, Os};
+use alloto_updater::{Arch, MACOS_MINIMUM};
 use alloto_updater::{
     ArtifactDownload, ArtifactProgress, ArtifactProgressObserver, CatalogState, CatalogStateLock,
-    CatalogStateStore, CheckError, CheckStatus, DownloadError, HttpTransport, InstallTrial,
-    ReleaseSources, StageOutcome, StateError, Target, TransportConfig, TrialError, UpdateKey,
-    UpdatePlan, VerifiedUpdate, check_update_persisted_with_acceptance,
-    fetch_verified_artifact_with_progress,
+    CatalogStateStore, CheckError, CheckStatus, DownloadError, HttpTransport, ReleaseSources,
+    StageOutcome, StateError, Target, TransportConfig, TrialError, UpdateKey, UpdatePlan,
+    VerifiedUpdate, check_update_persisted_with_acceptance, fetch_verified_artifact_with_progress,
 };
 
 use crate::ui::contract::{
@@ -114,7 +120,6 @@ pub struct MacUpdateBackend {
     key: UpdateKey,
     sources: ReleaseSources,
     target: Target,
-    state_root: PathBuf,
     store: CatalogStateStore,
     transport: SharedTransport,
     config: TransportConfig,
@@ -126,7 +131,7 @@ pub struct MacUpdateBackend {
 }
 
 impl MacUpdateBackend {
-    #[cfg(any(test, target_os = "macos", feature = "update-test"))]
+    #[cfg(any(target_os = "macos", feature = "update-test"))]
     fn new_with(
         key: UpdateKey,
         sources: ReleaseSources,
@@ -135,22 +140,17 @@ impl MacUpdateBackend {
         transport: SharedTransport,
         installed_executable: Option<PathBuf>,
     ) -> Self {
-        let store = CatalogStateStore::new(state_root.join(STATE_FILE));
+        let store = CatalogStateStore::new_private(state_root.join(STATE_FILE));
         Self {
             key,
             sources,
             target,
-            state_root,
             store,
             transport,
             config: TransportConfig::default(),
             offer: Mutex::new(None),
             installed_executable,
         }
-    }
-
-    fn stage_root(&self) -> PathBuf {
-        self.state_root.join(STAGE_DIR)
     }
 
     fn lock_offer(&self) -> std::sync::MutexGuard<'_, Option<UpdateOffer>> {
@@ -169,13 +169,10 @@ impl MacUpdateBackend {
         *self.lock_offer() = None;
     }
 
-    /// Create the private updater root if needed with owner-only permissions on
-    /// Unix. An existing path is never adopted: a symlink, a non-directory, a
-    /// foreign owner, or group/other access is refused instead of chmodded.
-    /// The scoped storage backend separately refuses a symlink or hard link in
-    /// every mutable child.
+    /// Prepare the private updater root before the catalog request. The store
+    /// checks the descriptors it actually uses again after the request.
     fn ensure_root(&self) -> Result<(), Issue> {
-        ensure_private_root(&self.state_root)
+        self.store.prepare_private_root().map_err(map_state_error)
     }
 
     /// Re-check that this process is still the exact supported installed
@@ -213,32 +210,6 @@ impl MacUpdateBackend {
         }
         Ok(())
     }
-
-    fn open_or_create_trial(&self) -> Result<InstallTrial, TrialError> {
-        let root = self.stage_root();
-        match InstallTrial::open(&root) {
-            Err(TrialError::MissingRoot { .. }) => match InstallTrial::create(&root) {
-                Err(TrialError::RootExists { .. }) => InstallTrial::open(&root),
-                other => other,
-            },
-            other => other,
-        }
-    }
-
-    /// Perform the verified staging commit while the caller holds the store
-    /// lock. This acquires the install-trial lock second so the order is always
-    /// store then trial, never the reverse.
-    fn stage_locked(&self, verified: &VerifiedUpdate) -> Result<StageOutcome, Issue> {
-        let root = self.stage_root();
-        // A preexisting staging root is verified rather than adopted. The
-        // install trial then keeps every payload name and payload directory
-        // descriptor-relative under this owned root.
-        if let Ok(metadata) = fs::symlink_metadata(&root) {
-            verify_private_directory(&root, &metadata)?;
-        }
-        let mut trial = self.open_or_create_trial().map_err(map_trial_error)?;
-        trial.stage(verified).map_err(map_trial_error)
-    }
 }
 
 /// Load the accepted identity under the held store lock and compare it with the
@@ -256,80 +227,6 @@ fn acceptance_is_current(accepted: Option<CatalogState>, offer: &CatalogState) -
     accepted.is_some_and(|state| {
         state.generation() == offer.generation() && state.payload_sha256() == offer.payload_sha256()
     })
-}
-
-/// Create or verify the one private updater root.
-///
-/// Missing components are created with `0700`; existing components are only
-/// descended into when they are real directories (not symlinks). The updater
-/// root itself must be owned by the effective user and must not grant any
-/// group/other access. Nothing is chmodded: an unsafe preexisting root fails
-/// closed.
-fn ensure_private_root(root: &Path) -> Result<(), Issue> {
-    if !root.is_absolute() {
-        return Err(Issue::new(ErrorCode::UnsafePath));
-    }
-    let mut missing = Vec::new();
-    let mut current = root.to_path_buf();
-    loop {
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                    return Err(Issue::new(ErrorCode::UnsafePath));
-                }
-                if current == root {
-                    verify_private_directory(&current, &metadata)?;
-                }
-                break;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                missing.push(current.clone());
-                if !current.pop() {
-                    return Err(Issue::new(ErrorCode::UnsafePath));
-                }
-            }
-            Err(error) => return Err(io_issue(error)),
-        }
-    }
-
-    for path in missing.iter().rev() {
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        match builder.create(path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_issue(error)),
-        }
-        let metadata = fs::symlink_metadata(path).map_err(io_issue)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(Issue::new(ErrorCode::UnsafePath));
-        }
-        if path == root {
-            verify_private_directory(path, &metadata)?;
-        }
-    }
-    Ok(())
-}
-
-/// Owner-only directory guard for the mutable updater root.
-fn verify_private_directory(_path: &Path, metadata: &fs::Metadata) -> Result<(), Issue> {
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(Issue::new(ErrorCode::UnsafePath));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        // SAFETY: geteuid takes no arguments and has no preconditions.
-        let effective_uid = unsafe { libc::geteuid() };
-        if metadata.uid() != effective_uid || metadata.mode() & 0o077 != 0 {
-            return Err(Issue::new(ErrorCode::UnsafePath));
-        }
-    }
-    Ok(())
 }
 
 impl UpdateBackend for MacUpdateBackend {
@@ -396,7 +293,6 @@ impl UpdateBackend for MacUpdateBackend {
             return Err(Issue::new(ErrorCode::Conflict));
         }
 
-        self.ensure_root()?;
         // Validate before any artifact request, then again while holding the
         // store lock immediately before the commit.
         self.validate_offer(&offer)?;
@@ -437,7 +333,9 @@ impl UpdateBackend for MacUpdateBackend {
             self.clear_offer();
             return Err(Issue::new(ErrorCode::Conflict));
         }
-        let staged = self.stage_locked(&verified);
+        let staged = guard
+            .stage_private_trial(OsStr::new(STAGE_DIR), &verified)
+            .map_err(map_trial_error);
         drop(guard);
         match staged? {
             StageOutcome::Staged(staged) => {
@@ -476,18 +374,13 @@ impl ArtifactProgressObserver for ProgressSink<'_> {
     }
 }
 
-fn io_issue(error: io::Error) -> Issue {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        Issue::new(ErrorCode::PermissionDenied)
-    } else {
-        Issue::new(ErrorCode::Unknown)
-    }
-}
-
 fn map_state_error(error: StateError) -> Issue {
     let code = match error {
         StateError::Io(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             ErrorCode::PermissionDenied
+        }
+        StateError::Io(error) if error.kind() == io::ErrorKind::InvalidInput => {
+            ErrorCode::UnsafePath
         }
         StateError::Locked => ErrorCode::FileBusy,
         StateError::Stale { .. } | StateError::Conflict { .. } | StateError::Corrupt { .. } => {
@@ -533,17 +426,17 @@ fn map_trial_error(error: TrialError) -> Issue {
         | TrialError::PayloadMismatch { .. }
         | TrialError::ScopeViolation { .. }
         | TrialError::Corrupt { .. } => ErrorCode::Conflict,
+        TrialError::InvalidRoot { .. } => ErrorCode::UnsafePath,
         TrialError::Io(_)
         | TrialError::RootExists { .. }
         | TrialError::MissingRoot { .. }
-        | TrialError::InvalidRoot { .. }
         | TrialError::ReopenRequired
         | TrialError::NoPendingInstall => ErrorCode::Unknown,
     };
     Issue::new(code)
 }
 
-#[cfg(any(test, target_os = "macos", feature = "update-test"))]
+#[cfg(any(target_os = "macos", feature = "update-test"))]
 fn compiled_arch() -> Arch {
     #[cfg(target_arch = "aarch64")]
     {
@@ -559,7 +452,7 @@ fn compiled_arch() -> Arch {
 ///
 /// It is deliberately not the production host target: production probes the
 /// real macOS version, the real hardware architecture, and the installed app.
-#[cfg(any(test, feature = "update-test"))]
+#[cfg(any(all(test, target_os = "macos"), feature = "update-test"))]
 fn fixture_target() -> Target {
     Target::new(Os::Macos, compiled_arch(), MACOS_MINIMUM)
 }
@@ -675,18 +568,14 @@ fn production_target() -> Option<Target> {
 /// symlinked app bundle, executable, or mismatch.
 #[cfg(all(target_os = "macos", not(feature = "update-test")))]
 fn installed_executable_is_exact(running: &Path, expected: &Path) -> bool {
-    let (Ok(canonical_expected), Ok(canonical_running)) =
-        (fs::canonicalize(expected), fs::canonicalize(running))
-    else {
-        return false;
-    };
-    if canonical_running != canonical_expected {
-        return false;
-    }
-    match fs::symlink_metadata(expected) {
-        Ok(metadata) => metadata.file_type().is_file(),
-        Err(_) => false,
-    }
+    installed_regular_file_is_exact(expected)
+        && fs::canonicalize(running).is_ok_and(|canonical| canonical == expected)
+}
+
+#[cfg(all(target_os = "macos", not(feature = "update-test")))]
+fn installed_regular_file_is_exact(expected: &Path) -> bool {
+    fs::canonicalize(expected).is_ok_and(|canonical| canonical == expected)
+        && fs::symlink_metadata(expected).is_ok_and(|metadata| metadata.file_type().is_file())
 }
 
 /// Whether the installed app bundle is the exact supported location and not a
@@ -713,8 +602,7 @@ fn installed_bundle_version() -> Option<String> {
     let plist = Path::new(INSTALLED_APP_BUNDLE)
         .join("Contents")
         .join("Info.plist");
-    let metadata = fs::symlink_metadata(&plist).ok()?;
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    if !installed_regular_file_is_exact(&plist) {
         return None;
     }
     let plist = plist.to_str()?;
@@ -960,18 +848,9 @@ pub mod hosted {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = parent.join(format!("alloto-update-test-{}-{nonce}", std::process::id()));
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder.create(&path).ok()?;
-        let metadata = fs::symlink_metadata(&path).ok()?;
-        if super::verify_private_directory(&path, &metadata).is_err() {
-            let _ = fs::remove_dir(&path);
-            return None;
-        }
+        super::CatalogStateStore::new_private(path.join(super::STATE_FILE))
+            .create_private_root()
+            .ok()?;
         Some(path)
     }
 
@@ -1166,6 +1045,7 @@ pub mod hosted {
         use super::*;
         use alloto_updater::{CATALOG_URL, PRIMARY_BASE};
 
+        #[cfg(target_os = "macos")]
         fn temp_root(label: &str) -> crate::updater::tests::TempRoot {
             crate::updater::tests::TempRoot::new(label)
         }
@@ -1245,6 +1125,7 @@ pub mod hosted {
         }
 
         #[test]
+        #[cfg(target_os = "macos")]
         fn hosted_launch_requires_a_scratch_parent_under_runner_temp() {
             let runner_temp = temp_root("hosted-runner-temp");
             let scratch = create_scratch_child(runner_temp.path()).expect("private scratch child");
@@ -1288,6 +1169,14 @@ pub mod hosted {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    use alloto_updater::{
+        CATALOG_URL, GITHUB_BASE, HttpRequest, HttpResponse, InstallTrial, PRIMARY_BASE,
+        Sha256Digest, TransportFailure,
+    };
+    #[cfg(target_os = "macos")]
     use std::{
         io::Cursor,
         path::{Path, PathBuf},
@@ -1298,25 +1187,26 @@ pub(crate) mod tests {
         time::{SystemTime, UNIX_EPOCH},
     };
 
-    use super::*;
-    use alloto_updater::{
-        CATALOG_URL, GITHUB_BASE, HttpRequest, HttpResponse, PRIMARY_BASE, Sha256Digest,
-        TransportFailure,
-    };
-
+    #[cfg(target_os = "macos")]
     const ENVELOPE: &[u8] = include_bytes!("../../alloto-updater/fixtures/sample-envelope.json");
+    #[cfg(target_os = "macos")]
     const ARTIFACT: &[u8] = include_bytes!("../../alloto-updater/fixtures/sample-artifact.bin");
+    #[cfg(target_os = "macos")]
     const FIXTURE_KEY: &str = include_str!("../../alloto-updater/fixtures/test-public-key.txt");
+    #[cfg(target_os = "macos")]
     const FIXTURE_VERSION: &str = "0.3.0";
 
+    #[cfg(target_os = "macos")]
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
     /// A unique owner-only directory under the platform temporary directory. It
     /// is removed on drop; no test reads or writes host application data.
+    #[cfg(target_os = "macos")]
     pub(crate) struct TempRoot {
         path: PathBuf,
     }
 
+    #[cfg(target_os = "macos")]
     impl TempRoot {
         pub(crate) fn new(label: &str) -> Self {
             let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
@@ -1328,13 +1218,11 @@ pub(crate) mod tests {
                 "alloto-desktop-updater-{label}-{}-{nanos}-{nonce}",
                 std::process::id()
             ));
-            fs::create_dir(&path).expect("create unique temporary directory");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
-                    .expect("temporary directory is owner-only");
-            }
+            use std::os::unix::fs::DirBuilderExt as _;
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&path)
+                .expect("create unique owner-only temporary directory");
             // The updater's scoped storage refuses symlinked path components;
             // macOS `/var` is a symlink to `/private/var`. Use the real path.
             let path = fs::canonicalize(&path).expect("canonicalize temporary directory");
@@ -1346,17 +1234,20 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     impl Drop for TempRoot {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
 
+    #[cfg(target_os = "macos")]
     type Reply = (u16, Vec<u8>);
 
     /// Scripted inert transport. It records every request URL, returns the
     /// scripted reply for the catalog and the primary/fallback artifact URLs,
     /// and never opens a socket.
+    #[cfg(target_os = "macos")]
     struct ScriptedTransport {
         catalog: Mutex<Option<Vec<u8>>>,
         primary: Mutex<Option<Reply>>,
@@ -1365,6 +1256,7 @@ pub(crate) mod tests {
         advance_before_artifact: Mutex<Option<CatalogStateStore>>,
     }
 
+    #[cfg(target_os = "macos")]
     impl ScriptedTransport {
         fn new() -> Self {
             Self {
@@ -1416,6 +1308,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     impl HttpTransport for ScriptedTransport {
         fn get(&self, request: HttpRequest) -> Result<HttpResponse, TransportFailure> {
             self.requests.lock().unwrap().push(request.url.clone());
@@ -1456,14 +1349,17 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
     fn fixture_key() -> UpdateKey {
         UpdateKey::from_base64(FIXTURE_KEY.trim()).expect("valid inert fixture key")
     }
 
+    #[cfg(target_os = "macos")]
     fn sources() -> ReleaseSources {
         ReleaseSources::new("alloto-ai", "alloto-desktop").expect("valid fixture repository")
     }
 
+    #[cfg(target_os = "macos")]
     fn backend(root: &Path) -> (MacUpdateBackend, Arc<ScriptedTransport>) {
         let transport = Arc::new(ScriptedTransport::new());
         let shared: SharedTransport = transport.clone();
@@ -1478,7 +1374,7 @@ pub(crate) mod tests {
         (backend, transport)
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn available(backend: &MacUpdateBackend, transport: &ScriptedTransport) -> AvailableUpdate {
         transport.set_catalog(ENVELOPE.to_vec());
         match backend.check().expect("check succeeds") {
@@ -1487,10 +1383,10 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     fn no_progress(_: UpdateProgress) {}
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn check_is_catalog_only_and_records_the_accepted_identity() {
         let root = TempRoot::new("check-only");
@@ -1523,9 +1419,11 @@ pub(crate) mod tests {
             }
             assert!(super::production_backend().is_none());
         }
+        #[cfg(all(not(target_os = "macos"), not(feature = "update-test")))]
+        assert!(super::production_backend().is_none());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn download_404_from_both_hosts_stages_nothing() {
         let root = TempRoot::new("download-404");
@@ -1546,7 +1444,7 @@ pub(crate) mod tests {
         );
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn altered_synthetic_bytes_are_refused_before_staging() {
         let root = TempRoot::new("altered-bytes");
@@ -1568,7 +1466,7 @@ pub(crate) mod tests {
         assert!(!root.path().join(STAGE_DIR).exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn stale_offer_is_refused_before_any_artifact_request() {
         let root = TempRoot::new("stale-offer");
@@ -1594,7 +1492,7 @@ pub(crate) mod tests {
         assert!(!root.path().join(STAGE_DIR).exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn superseded_offer_fails_closed_under_the_final_locked_check() {
         let root = TempRoot::new("superseded-during-fetch");
@@ -1615,7 +1513,7 @@ pub(crate) mod tests {
         assert!(!root.path().join(STAGE_DIR).exists());
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn download_refuses_a_version_other_than_the_private_offer() {
         let root = TempRoot::new("wrong-offer");
@@ -1634,6 +1532,7 @@ pub(crate) mod tests {
         assert_eq!(transport.artifact_requests(), 0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn restart_is_refused_and_launches_nothing() {
         let root = TempRoot::new("restart");
@@ -1646,7 +1545,7 @@ pub(crate) mod tests {
         assert_eq!(error.code, ErrorCode::UnsupportedReplace);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn verified_download_stages_only_inside_the_private_root() {
         let root = TempRoot::new("staged");
@@ -1764,13 +1663,14 @@ pub(crate) mod tests {
         assert_eq!(parse_hardware_arch(None, Some("0"), Arch::Aarch64), None);
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn existing_private_root_is_verified_not_adopted() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let base = TempRoot::new("private-root");
         let safe = base.path().join("safe");
+        let ensure_private_root = |path| backend(path).0.ensure_root();
         ensure_private_root(&safe).expect("a missing root is created owner-only");
         let metadata = fs::symlink_metadata(&safe).expect("created root");
         assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
@@ -1799,6 +1699,101 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn existing_private_root_requires_safe_ancestors() {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+
+        let base = TempRoot::new("ancestor-metadata");
+        let parent = base.path().join("parent");
+        let root = parent.join("updater");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            backend(&root).0.ensure_root(),
+            Err(Issue::new(ErrorCode::UnsafePath))
+        );
+        let absent = parent.join("absent/updater");
+        assert_eq!(
+            backend(&absent).0.ensure_root(),
+            Err(Issue::new(ErrorCode::UnsafePath))
+        );
+        assert!(!parent.join("absent").exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn catalog_store_rechecks_the_directory_before_opening_its_lock() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let base = TempRoot::new("store-directory-metadata");
+        let root = base.path().join("updater");
+        let (backend, _) = backend(&root);
+        backend.ensure_root().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(backend.store.lock(), Err(StateError::Io(error))
+            if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(!backend.store.lock_path().exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owner_only_storage_mode_does_not_override_acl_grants() {
+        let base = TempRoot::new("storage-acl-metadata");
+        let root = base.path().join("updater");
+        let (backend, _) = backend(&root);
+        backend.ensure_root().unwrap();
+
+        let chmod = |op, entry| {
+            assert!(
+                std::process::Command::new("/bin/chmod")
+                    .args([op, entry])
+                    .arg(&root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+        chmod("+a", "everyone deny delete");
+        backend
+            .ensure_root()
+            .expect("a deny-only ACL grants no access");
+        chmod("+a", "everyone allow list");
+        let err = backend.ensure_root();
+        // Remove the deny entry as well so the private fixture can be removed.
+        assert!(
+            std::process::Command::new("/bin/chmod")
+                .arg("-N")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(err, Err(Issue::new(ErrorCode::UnsafePath)));
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "update-test")))]
+    #[test]
+    fn installed_executable_requires_exact_inner_bundle_path() {
+        let base = TempRoot::new("inner-bundle-path");
+        let bundle = base.path().join("Alloto.app");
+        let real = bundle.join("RealContents/MacOS");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("alloto-desktop"), b"inert").unwrap();
+        fs::write(bundle.join("RealContents/Info.plist"), b"inert").unwrap();
+        std::os::unix::fs::symlink("RealContents", bundle.join("Contents")).unwrap();
+        let expected = bundle.join("Contents/MacOS/alloto-desktop");
+        let running = fs::canonicalize(&expected).unwrap();
+        assert!(!installed_executable_is_exact(&running, &expected));
+        assert!(!installed_regular_file_is_exact(
+            &bundle.join("Contents/Info.plist")
+        ));
+    }
+
     #[cfg(all(target_os = "macos", not(feature = "update-test")))]
     #[test]
     fn installed_executable_identity_rejects_links_and_version_mismatch() {
@@ -1808,10 +1803,12 @@ pub(crate) mod tests {
         fs::create_dir_all(&macos).expect("bundle tree");
         let executable = macos.join("alloto-desktop");
         fs::write(&executable, b"inert").expect("inert executable");
+        let plist = bundle.join("Contents/Info.plist");
+        fs::write(&plist, b"inert").unwrap();
+        assert!(installed_regular_file_is_exact(&plist));
 
-        // The production constant points at /Applications; the pure helper only
-        // proves canonical equality, so canonicalize the temporary bundle as
-        // both sides.
+        // The production constant points at /Applications; use the fixture's
+        // exact executable path in this layout-only check.
         let running = fs::canonicalize(&executable).expect("canonical executable");
         assert!(installed_executable_is_exact(&running, &executable));
         assert!(bundle_version_matches(Some("0.1.0"), "0.1.0"));
@@ -1823,7 +1820,7 @@ pub(crate) mod tests {
         assert!(!installed_executable_is_exact(&executable, &link));
     }
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
     #[test]
     fn unsafe_preexisting_stage_root_is_refused_not_adopted() {
         let root = TempRoot::new("unsafe-stage");

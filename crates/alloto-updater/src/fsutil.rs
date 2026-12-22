@@ -23,6 +23,27 @@ pub(crate) fn read_bounded(file: &File, limit: usize) -> io::Result<Vec<u8>> {
 
 pub(crate) use platform::ScopedDir;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrivateRoot {
+    Existing,
+    CreateMissing,
+    Fresh,
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(not(target_os = "macos"))]
+impl ScopedDir {
+    pub(crate) fn open_private(_: &Path, _: PrivateRoot) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub(crate) fn verify_private(&self, _: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     use std::{
@@ -204,7 +225,7 @@ mod platform {
         }
     }
 
-    fn invalid(reason: &str) -> io::Error {
+    pub(super) fn invalid(reason: &str) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidInput, reason)
     }
 

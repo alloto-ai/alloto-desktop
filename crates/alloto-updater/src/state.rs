@@ -44,8 +44,8 @@ use serde::Deserialize;
 use thiserror::Error;
 
 use crate::{
-    LastAcceptedCatalog, Sha256Digest,
-    fsutil::{self, ScopedDir},
+    InstallTrial, LastAcceptedCatalog, Sha256Digest, StageOutcome, TrialError, VerifiedUpdate,
+    fsutil::{self, PrivateRoot, ScopedDir},
 };
 
 /// Exact schema string of the durable state file.
@@ -156,11 +156,63 @@ struct StateWire {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CatalogStateStore {
     path: PathBuf,
+    private: bool,
 }
 
 impl CatalogStateStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self { path: path.into() }
+        Self {
+            path: path.into(),
+            private: false,
+        }
+    }
+
+    /// Product storage at an absolute, canonical path. On macOS, every open
+    /// verifies the directory and its ancestors before reading or writing.
+    /// Other hosts do not support private product storage.
+    pub fn new_private(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            private: true,
+        }
+    }
+
+    /// Create missing owner-only ancestors and the private updater root.
+    pub fn prepare_private_root(&self) -> Result<(), StateError> {
+        self.prepare(PrivateRoot::CreateMissing)
+    }
+
+    /// Create a fresh private updater root under existing trusted ancestors.
+    /// An existing leaf is never reused.
+    pub fn create_private_root(&self) -> Result<(), StateError> {
+        self.prepare(PrivateRoot::Fresh)
+    }
+
+    fn prepare(&self, mode: PrivateRoot) -> Result<(), StateError> {
+        if !self.private || !self.path.is_absolute() {
+            return Err(StateError::Io(io::ErrorKind::InvalidInput.into()));
+        }
+        ScopedDir::open_private(fsutil::parent_directory(&self.path), mode)
+            .map(drop)
+            .map_err(StateError::Io)
+    }
+
+    fn absolute_path(&self) -> Result<PathBuf, StateError> {
+        if self.private {
+            if !self.path.is_absolute() {
+                return Err(StateError::Io(io::ErrorKind::InvalidInput.into()));
+            }
+            return Ok(self.path.clone());
+        }
+        std::path::absolute(&self.path).map_err(StateError::Io)
+    }
+
+    fn open_parent(&self, parent: &Path) -> io::Result<ScopedDir> {
+        if self.private {
+            ScopedDir::open_private(parent, PrivateRoot::Existing)
+        } else {
+            ScopedDir::open(parent)
+        }
     }
 
     /// The state file path.
@@ -183,11 +235,13 @@ impl CatalogStateStore {
     /// A present but invalid file is [`StateError::Corrupt`]; missing is the
     /// only case that means "first run".
     pub fn load(&self) -> Result<Option<CatalogState>, StateError> {
-        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let path = self.absolute_path()?;
         let name = state_name(&path)?;
-        let directory = match ScopedDir::open(fsutil::parent_directory(&path)) {
+        let directory = match self.open_parent(fsutil::parent_directory(&path)) {
             Ok(directory) => directory,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) if !self.private && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
             Err(error) => return Err(StateError::Io(error)),
         };
         Self::load_in(&directory, name)
@@ -243,9 +297,11 @@ impl CatalogStateStore {
         if acceptance.generation == 0 {
             return Err(StateError::InvalidGeneration);
         }
-        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let path = self.absolute_path()?;
         let name = state_name(&path)?;
-        let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
+        let directory = self
+            .open_parent(fsutil::parent_directory(&path))
+            .map_err(StateError::Io)?;
         let lock_path = self.lock_path();
         let _guard = Self::acquire(&directory, state_name(&lock_path)?)?;
 
@@ -294,13 +350,15 @@ impl CatalogStateStore {
     /// blocking filesystem lock: never hold it across a network request, and
     /// always acquire it before any other updater lock.
     pub fn lock(&self) -> Result<CatalogStateLock, StateError> {
-        let path = std::path::absolute(&self.path).map_err(StateError::Io)?;
+        let path = self.absolute_path()?;
         let name = state_name(&path)?.to_os_string();
-        let directory = ScopedDir::open(fsutil::parent_directory(&path)).map_err(StateError::Io)?;
+        let parent = fsutil::parent_directory(&path);
+        let directory = self.open_parent(parent).map_err(StateError::Io)?;
         let _lock = Self::acquire(&directory, state_name(&self.lock_path())?)?;
         Ok(CatalogStateLock {
             directory,
             name,
+            private_root: self.private.then(|| parent.to_path_buf()),
             _lock,
         })
     }
@@ -355,6 +413,7 @@ impl Drop for StateLock {
 pub struct CatalogStateLock {
     directory: ScopedDir,
     name: OsString,
+    private_root: Option<PathBuf>,
     _lock: StateLock,
 }
 
@@ -362,5 +421,22 @@ impl CatalogStateLock {
     /// Load the accepted identity under this guard.
     pub fn load(&self) -> Result<Option<CatalogState>, StateError> {
         CatalogStateStore::load_in(&self.directory, &self.name)
+    }
+
+    /// Stage into a private trial child of the same verified directory as this
+    /// catalog lock, acquiring the trial lock second.
+    pub fn stage_private_trial(
+        &self,
+        name: &OsStr,
+        verified: &VerifiedUpdate,
+    ) -> Result<StageOutcome, TrialError> {
+        let root = self
+            .private_root
+            .as_deref()
+            .ok_or_else(|| TrialError::Io(io::ErrorKind::InvalidInput.into()))?;
+        self.directory
+            .verify_private(root)
+            .map_err(TrialError::Io)?;
+        InstallTrial::open_or_create_private_at(&self.directory, root, name)?.stage(verified)
     }
 }

@@ -284,6 +284,14 @@ impl InstallTrial {
             }
             Err(error) => return Err(scoped_error(&root, error)),
         };
+        Self::create_in(root, &parent, directory)
+    }
+
+    fn create_in(
+        root: PathBuf,
+        parent: &ScopedDir,
+        directory: ScopedDir,
+    ) -> Result<Self, TrialError> {
         let lock = acquire_lock(&directory, &root)?;
         parent.sync().map_err(TrialError::Io)?;
         let mut trial = Self {
@@ -304,6 +312,10 @@ impl InstallTrial {
             return Err(TrialError::InvalidRoot { path: root });
         }
         let directory = open_root(&root)?;
+        Self::open_in(root, directory)
+    }
+
+    fn open_in(root: PathBuf, directory: ScopedDir) -> Result<Self, TrialError> {
         let lock = acquire_lock(&directory, &root)?;
         let state = read_state(&directory, &root)?;
         Ok(Self {
@@ -313,6 +325,39 @@ impl InstallTrial {
             reopen_required: false,
             _lock: lock,
         })
+    }
+
+    pub(crate) fn open_or_create_private_at(
+        parent: &ScopedDir,
+        parent_path: &Path,
+        name: &OsStr,
+    ) -> Result<Self, TrialError> {
+        let root = parent_path.join(name);
+        let path_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                TrialError::InvalidRoot { path: root.clone() }
+            } else {
+                scoped_error(&root, error)
+            }
+        };
+        let (dir, created) = match parent.child(name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                match parent.create_child(name) {
+                    Ok(dir) => (dir, true),
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        (parent.child(name).map_err(path_error)?, false)
+                    }
+                    Err(error) => return Err(path_error(error)),
+                }
+            }
+            result => (result.map_err(path_error)?, false),
+        };
+        dir.verify_private(&root).map_err(path_error)?;
+        if created {
+            Self::create_in(root, parent, dir)
+        } else {
+            Self::open_in(root, dir)
+        }
     }
 
     /// Last accepted snapshot, not a read-back of a failed write.
