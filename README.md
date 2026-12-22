@@ -182,7 +182,9 @@ GitHub 托管 runner。外部 fork 的 PR 不设分支侧拦截，仍由 GitHub 
 它：
 
 - 由 `ci.yml` 按上面的表调用；也可直接 `workflow_dispatch` 手动运行，在输入里选择要排查
-  的单个镜像。工作流本身不监听 `pull_request`，避免重复跑两遍；
+  的单个镜像。它是独立的诊断工作流，有自己的并发组，和 `ci.yml` 的定时/普通运行分开，
+  不能作为 `ci.yml` 的镜像选择入口，也不会取消或阻塞定时 CI；工作流本身不监听
+  `pull_request`，避免重复跑两遍；
 - `screenshot: true` 时，抓屏、PNG 校验、上传和 summary 都 fail-closed；
 - 在每个镜像上先跑 fmt、clippy、nextest，再构建实际可执行文件；macOS 读取
   `LC_BUILD_VERSION` 的 minos（必须是 12.0），Windows 读取可执行文件里嵌入的清单

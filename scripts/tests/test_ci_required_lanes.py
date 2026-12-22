@@ -37,6 +37,17 @@ class RequiredLaneRoutingTests(unittest.TestCase):
         self.assertIn('    - cron: "41 3 * * *"', self.ci)
         self.assertNotIn("41 3 * * 1", self.ci)
 
+    def test_schedule_has_its_own_concurrency_group(self) -> None:
+        block = re.search(r"(?ms)^concurrency:\n((?:^  .*\n)+)", self.ci)
+        self.assertIsNotNone(block, "ci.yml must keep a top-level concurrency block")
+        body = block.group(1)
+        self.assertIn(
+            "  group: ci-${{ github.ref }}-"
+            "${{ github.event_name == 'schedule' && 'schedule' || github.event.created }}\n",
+            body,
+        )
+        self.assertIn("  cancel-in-progress: true\n", body)
+
     def test_intel_lane_runs_the_suites(self) -> None:
         intel = job_block(self.ci, "screenshots-macos-15-intel")
         self.assertIn("os: macos-15-intel", intel)

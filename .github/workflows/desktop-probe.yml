@@ -26,7 +26,9 @@
 #
 # There is deliberately no `pull_request` trigger here: ci.yml decides which
 # images an event needs. Manual dispatch runs one explicitly chosen image for
-# debugging, or on main to refresh that image's dependency cache.
+# debugging, or on main to refresh that image's dependency cache. This is a
+# separate diagnostic workflow with its own concurrency group: it is not
+# ci.yml's image selector and cannot gate or cancel a scheduled ci.yml run.
 #
 # The job uses pull_request (never pull_request_target), contents: read only, no
 # secrets, hosted runners only, and never reads or writes client/user config.

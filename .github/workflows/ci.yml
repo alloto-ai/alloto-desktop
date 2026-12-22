@@ -82,8 +82,11 @@ on:
 permissions:
   contents: read
 
+# Keep scheduled runs in their own concurrency group. A manual dispatch on main
+# has no `event.created` and would otherwise share the scheduled group and
+# cancel the once-daily ARM lanes. Non-scheduled events keep the original group.
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event.created }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'schedule' && 'schedule' || github.event.created }}
   cancel-in-progress: true
 
 env:
