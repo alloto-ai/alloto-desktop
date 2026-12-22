@@ -8,23 +8,44 @@
 # Scope, when the product-owned coverage fixture exists:
 #   * build an isolated old 0.1.0 and new 0.1.1 app with the real
 #     `cargo-packager 0.11.8` entry point, each from a disposable snapshot of
-#     this exact commit, with the nondefault fixture feature enabled,
-#   * sign the exact new `.app.tar.gz` bytes with the repository's existing
-#     `alloto-update-sign` helper and the published inert test seed, then
+#     this exact commit, with the nondefault `inplace-update-test` feature
+#     enabled via the guarded packager entry flag,
+#   * build the repository's existing `alloto-update-sign` helper from the
+#     updater's own manifest and lockfile into a private proof target, sign the
+#     exact new `.app.tar.gz` bytes with the published inert test seed, then
 #     independently verify both signatures with CryptoKit and the published
 #     inert public key,
 #   * serve one literal 127.0.0.1 catalog plus the exact app archive,
-#   * launch the installed old app with zero arguments and the proposed
+#   * require the recognized compiled fixture confinement contract in source and
+#     the compiled fixture markers in both executables before any launch; the
+#     baseline launch uses the fixture build's explicitly inert no-case mode
+#     (none of the three case variables) under an allowlisted private
+#     environment, never the ordinary production/session path,
+#   * launch the installed old app once per case with zero arguments, the
+#     allowlisted private environment, and the proposed
 #     `ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}` interface so the app itself performs
 #     check, download, verification, install, and relaunch,
-#   * corroborate the result externally through `proc_pidpath`, the installed
-#     bundle's Info.plist, the executable SHA-256, liveness, and the PID-owned
-#     layer-0 window.
+#   * corroborate the result externally through Darwin `proc_pidinfo` PID/start
+#     identity, `lsof` executable vnode identity bound to the hashed installed
+#     file, `proc_pidpath`, the installed bundle metadata/inode/digest, complete
+#     HTTP GET deliveries, liveness, and the PID-owned layer-0 window, and bind
+#     it to the product's sanitized markers and durable
+#     `updater/activation/<txn>/state.json` record.
 #
-# Cases: `ready` (new identity comes up), `no-ready` (candidate installed, no
-# ready window, old version externally restored within the 30 s helper budget
-# plus relaunch slack), and `tampered` (one altered byte refused before any
-# install or handoff; old bundle, process, and window unchanged).
+# Cases:
+#   * `ready`: durable record committed with no failure, new identity live and
+#     windowed at the same path, old process gone, product ready marks present.
+#   * `no-ready`: candidate externally observed launched without a window and
+#     alive through the 30 s helper timeout, exits, durable failure must be
+#     `window-timeout` (never `child-exited`), old bundle restored within a
+#     separate monotonic 30 s restore bound after candidate exit, and a distinct
+#     relaunched old process is live and windowed within a separate monotonic
+#     5 s relaunch bound, plus the helper rolled-back mark.
+#   * `tampered`: complete GET of the catalog and the altered artifact body
+#     (HEAD/disconnect never count), actual product
+#     `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` refusal, no
+#     activation record or handoff, unchanged bundle inode/digest, and the exact
+#     same old PID/start alive and windowed.
 #
 # What this workflow does not do: no copy, swap, restore, rollback, or readiness
 # action by the harness after the trigger; no Developer ID signing,
@@ -34,9 +55,13 @@
 # developer machine.
 #
 # Fail closed: the reviewed prep commit does not provide the installed-app
-# in-place case interface, the Intel-capable hosted fixture, or a packager entry
-# flag for the nondefault feature. Preflight names every missing piece and exits
-# non-zero before any build, baseline, signing, or trigger.
+# in-place case interface, its compiled fixture confinement contract, the
+# Intel-capable hosted fixture, or a packager entry flag for the nondefault
+# feature. Preflight names every missing piece and exits non-zero before any
+# build, baseline, signing, or trigger. The current product no-ready fixture
+# exits the candidate after about 2 s (`child-exited`); it does not prove the
+# 30 s helper timeout, so the observer fails that case closed rather than
+# relaxing acceptance.
 
 name: desktop-mac-inplace-intel-proof
 
@@ -184,7 +209,7 @@ jobs:
           python3 -B scripts/release/mac-inplace-intel-proof/preflight.py \
             --repo "$GITHUB_WORKSPACE" \
             --feature "$ALLOTO_INPLACE_FIXTURE_FEATURE" \
-            --packager-flag "$ALLOTO_INPLACE_PACKAGER_FLAG"
+            --packager-flag="$ALLOTO_INPLACE_PACKAGER_FLAG"
 
       - name: Create the owned 0700 proof root under RUNNER_TEMP
         id: proof_root
@@ -221,19 +246,23 @@ jobs:
             --old-version 0.1.0 \
             --new-version 0.1.1 \
             --cargo-packager-bin "$(command -v cargo-packager)" \
-            --packager-flag "$ALLOTO_INPLACE_PACKAGER_FLAG"
+            --packager-flag="$ALLOTO_INPLACE_PACKAGER_FLAG"
 
-      - name: Build the test signer and sign the exact new archive bytes
+      - name: Build the test signer into the private proof target and sign the exact new archive bytes
         id: sign
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --locked -p alloto-updater --bin alloto-update-sign --release
-          signer="${CARGO_TARGET_DIR:-$GITHUB_WORKSPACE/target}/release/alloto-update-sign"
-          test -x "$signer" || { echo "FAIL: the test signer was not built: $signer" >&2; exit 1; }
           umask 077
+          signer_target="$ALLOTO_INPLACE_ROOT/signer-target"
+          mkdir -m 700 "$signer_target"
+          CARGO_TARGET_DIR="$signer_target" cargo build --locked --release \
+            --manifest-path crates/alloto-updater/Cargo.toml \
+            --bin alloto-update-sign
+          signer="$signer_target/release/alloto-update-sign"
+          test -x "$signer" || { echo "FAIL: the test signer was not built: $signer" >&2; exit 1; }
           mkdir -m 700 "$ALLOTO_INPLACE_ROOT/fixture"
-          python3 -B scripts/release/mac-inplace-intel-proof/fixture.py sign \
+          python3 -B scripts/release/mac-inplace-intel-proof/fixture.py \
             --repo "$GITHUB_WORKSPACE" \
             --manifest "$ALLOTO_INPLACE_ROOT/build/manifest.json" \
             --fixture-dir "$ALLOTO_INPLACE_ROOT/fixture" \
@@ -309,14 +338,14 @@ jobs:
             elif [ "$PACKAGER_OUTCOME" != "success" ]; then
               echo "- Not attempted: the pinned Rust/Python toolchain or the exact cargo-packager 0.11.8 setup did not complete. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed."
             elif [ "$PREFLIGHT_OUTCOME" != "success" ]; then
-              echo "- Not attempted: the compiled nondefault in-place update fixture or its exact \`ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}\` interface is unavailable in this commit. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed. The exact missing pieces are in the preflight step output."
+              echo "- Not attempted: the compiled nondefault in-place update fixture, its recognized compiled confinement/marker/durable-record contract, or its exact \`ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}\` interface is unavailable in this commit. No build, baseline, install, update, relaunch, readiness, or recovery evidence is claimed. The exact missing pieces are in the preflight step output."
             elif [ "$BUILD_OUTCOME" != "success" ] || [ "$SIGN_OUTCOME" != "success" ]; then
-              echo "- Not proven: the isolated two-sided build or the exact test-signed archive did not complete. No case was triggered and no update or readiness result is claimed."
+              echo "- Not proven: the isolated two-sided build with the update helper or the exact test-signed archive did not complete. No case was triggered and no update or readiness result is claimed."
             elif [ "$BASELINES_OUTCOME" != "success" ]; then
-              echo "- Not proven: one or more synthetic old-version baselines were not installed and proven before the trigger. No case was triggered and no update or readiness result is claimed."
+              echo "- Not proven: one or more synthetic old-version baselines were not installed and proven in the explicitly inert fixture-confined mode before the trigger. No case was triggered and no update or readiness result is claimed."
             else
               echo "- Case outcome: $CASES_OUTCOME"
-              echo "- External process/bundle/window checks:"
+              echo "- External process/bundle/window checks and durable product record:"
               if [ -n "${ALLOTO_INPLACE_ROOT:-}" ]; then
                 python3 -B scripts/release/mac-inplace-intel-proof/observe.py summary \
                   --root "$ALLOTO_INPLACE_ROOT" || true
@@ -324,7 +353,7 @@ jobs:
                 echo "  - no proof root was recorded; no verdict exists."
               fi
               echo ""
-              echo "- The installed app, not the harness, was triggered to handle check, download, verification, install, and relaunch. The harness only prepared the initial baseline and observed the installed path, executable digest, bundle version, liveness, and PID-owned window."
+              echo "- The installed app, not the harness, was triggered to handle check, download, verification, install, and relaunch. The harness only proved the inert fixture-confined baseline, launched the old app once per case under the allowlisted private environment, and observed the installed bundle inode/digest, executable vnode identity, PID/start identity, liveness, PID-owned window, complete GET deliveries, sanitized product markers, and durable activation record."
             fi
             echo "- Scope: trial branch only; no main, tag, release, deploy, artifact upload, environment, secret, write token, Developer ID signing, notarization, production key, production route, persistent credential, Keychain item, or real client config."
             echo "- This workflow is push-only and is not referenced by ci.yml; it does not change the required merge gate."

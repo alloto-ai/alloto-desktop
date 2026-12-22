@@ -15,6 +15,11 @@ the signed catalog. The harness never follows a redirect, never proxies, and
 records only method, path, and time. For the ``tampered`` case it flips exactly
 one byte of the served archive so the product must refuse the body before any
 install or handoff.
+
+A request or a HEAD is never counted as delivered. Only a GET whose complete
+response body was written and flushed without a client disconnect is recorded
+as a complete GET; the observer requires those complete GETs for the catalog
+and the exact (tampered or untampered) artifact body.
 """
 
 from __future__ import annotations
@@ -33,6 +38,10 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from contract import CASE_VALUES  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PUBLISHED_TEST_PUBLIC_KEY_SHA256_B64 = "BcpNuPqXR1M0EqTR1QbB7Fw7oH6U1BA/0Pmn3jCP5BM="
@@ -106,7 +115,7 @@ def verify_signature(verifier: Path, public_key: str, message: Path, signature: 
         fail(f"independent Ed25519 verification did not report valid: {completed.stdout!r}")
 
 
-def sign(args: argparse.Namespace) -> int:
+def sign_fixture(args: argparse.Namespace) -> int:
     fixture_dir = args.fixture_dir
     private_directory(fixture_dir)
     if any(fixture_dir.iterdir()):
@@ -265,7 +274,14 @@ def sign(args: argparse.Namespace) -> int:
 
 
 class FixtureServer:
-    """One literal loopback HTTP fixture with exact paths and request records."""
+    """One literal loopback HTTP fixture with exact request/delivery records.
+
+    ``snapshot()`` distinguishes received requests from complete GET bodies.
+    A response counts as a complete GET only for method ``GET`` when the full
+    body for the catalog or the exact archive path was written and flushed
+    without a client disconnect. HEAD, disconnected bodies, and 404 responses
+    never count.
+    """
 
     def __init__(
         self,
@@ -276,7 +292,7 @@ class FixtureServer:
         case: str,
         request_log: Path,
     ) -> None:
-        if case not in ("ready", "no-ready", "tampered"):
+        if case not in CASE_VALUES:
             fail(f"unknown case: {case!r}")
         self.case = case
         self.artifact_path = artifact_path
@@ -286,14 +302,19 @@ class FixtureServer:
             if not altered:
                 fail("cannot tamper an empty artifact")
             altered[len(altered) // 2] ^= 0xFF
+            if bytes(altered) == artifact:
+                fail("tampering did not change the artifact body")
             self.artifact = bytes(altered)
         else:
             self.artifact = artifact
         self.request_log_path = request_log
         self.request_log = request_log.open("ab", buffering=0)
         self.lock = threading.Lock()
-        self.counts = {"catalog": 0, "artifact": 0, "other": 0}
-        self.first_artifact_at: float | None = None
+        self.request_counts = {"catalog": 0, "artifact": 0, "other": 0}
+        self.complete_get_counts = {"catalog": 0, "artifact": 0, "other": 0}
+        self.first_complete_monotonic: dict[str, float] = {}
+        self._handlers: set[threading.Thread] = set()
+        self._closed = False
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -314,65 +335,147 @@ class FixtureServer:
         self.port = self.httpd.server_address[1]
         self.started = False
 
-    def _record(self, method: str, path: str, kind: str) -> None:
-        timestamp = time.time()
+    def _record(self, entry: dict) -> None:
+        record = {
+            "wall": round(time.time(), 6),
+            "monotonic": round(time.monotonic(), 6),
+            **entry,
+        }
+        line = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
         with self.lock:
-            self.counts[kind] += 1
-            if kind == "artifact" and self.first_artifact_at is None:
-                self.first_artifact_at = timestamp
-            entry = {
-                "at": round(timestamp, 6),
-                "method": method,
-                "path": path,
-                "kind": kind,
-                "altered": self.case == "tampered" and kind == "artifact",
-            }
-            self.request_log.write((json.dumps(entry, separators=(",", ":")) + "\n").encode("utf-8"))
+            if not self._closed:
+                self.request_log.write(line)
 
     def _serve(self, handler: BaseHTTPRequestHandler, *, head: bool) -> None:
-        parsed = urlsplit(handler.path)
-        path = parsed.path
-        if path == CATALOG_PATH:
-            body = self.catalog_envelope
-            content_type = "application/json"
-            kind = "catalog"
-            status = 200
-        elif path == self.artifact_path:
-            body = self.artifact
-            content_type = "application/octet-stream"
-            kind = "artifact"
-            status = 200
-        else:
-            body = b""
-            content_type = "text/plain"
-            kind = "other"
-            status = 404
-        self._record(handler.command, path, kind)
-        handler.send_response(status)
-        handler.send_header("Content-Type", content_type)
-        handler.send_header("Content-Length", str(len(body)))
-        handler.send_header("Cache-Control", "no-store")
-        handler.send_header("Connection", "close")
-        handler.end_headers()
-        if not head and body:
-            handler.wfile.write(body)
-        handler.close_connection = True
+        current = threading.current_thread()
+        with self.lock:
+            self._handlers.add(current)
+        try:
+            path = urlsplit(handler.path).path
+            if path == CATALOG_PATH:
+                body = self.catalog_envelope
+                content_type = "application/json"
+                kind = "catalog"
+                status = 200
+            elif path == self.artifact_path:
+                body = self.artifact
+                content_type = "application/octet-stream"
+                kind = "artifact"
+                status = 200
+            else:
+                body = b""
+                content_type = "text/plain"
+                kind = "other"
+                status = 404
+
+            with self.lock:
+                self.request_counts[kind] += 1
+            self._record(
+                {
+                    "event": "request",
+                    "method": handler.command,
+                    "path": path,
+                    "kind": kind,
+                }
+            )
+
+            if status == 200:
+                handler.send_response(200)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Content-Length", str(len(body)))
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                complete_get = False
+                if not head and body:
+                    try:
+                        handler.wfile.write(body)
+                        handler.wfile.flush()
+                        complete_get = True
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        complete_get = False
+                handler.close_connection = True
+                if complete_get:
+                    completed_at = time.monotonic()
+                    with self.lock:
+                        self.complete_get_counts[kind] += 1
+                        self.first_complete_monotonic.setdefault(kind, completed_at)
+                    self._record(
+                        {
+                            "event": "complete-get",
+                            "method": handler.command,
+                            "path": path,
+                            "kind": kind,
+                            "bytes": len(body),
+                        }
+                    )
+                else:
+                    self._record(
+                        {
+                            "event": "incomplete-response",
+                            "method": handler.command,
+                            "path": path,
+                            "kind": kind,
+                        }
+                    )
+            else:
+                handler.send_response(status)
+                handler.send_header("Content-Type", content_type)
+                handler.send_header("Content-Length", "0")
+                handler.send_header("Cache-Control", "no-store")
+                handler.send_header("Connection", "close")
+                handler.end_headers()
+                handler.close_connection = True
+                self._record(
+                    {
+                        "event": "response",
+                        "method": handler.command,
+                        "path": path,
+                        "kind": kind,
+                        "status": status,
+                    }
+                )
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self._record(
+                {
+                    "event": "handler-error",
+                    "method": getattr(handler, "command", "?"),
+                    "path": getattr(handler, "path", "?"),
+                }
+            )
+        finally:
+            with self.lock:
+                self._handlers.discard(current)
 
     def start(self) -> int:
         self.thread.start()
         self.started = True
         return self.port
 
-    def snapshot_counts(self) -> dict:
+    def snapshot(self) -> dict:
         with self.lock:
-            return dict(self.counts)
+            return {
+                "requests": dict(self.request_counts),
+                "complete_get": dict(self.complete_get_counts),
+                "first_complete_monotonic": dict(self.first_complete_monotonic),
+            }
 
     def stop(self) -> None:
         if self.started:
             self.httpd.shutdown()
             self.httpd.server_close()
             self.thread.join(timeout=10)
-        self.request_log.close()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with self.lock:
+                active = list(self._handlers)
+            if not active:
+                break
+            for handler_thread in active:
+                handler_thread.join(timeout=0.2)
+        with self.lock:
+            self._closed = True
+            self.request_log.close()
 
 
 def main() -> int:
@@ -392,7 +495,7 @@ def main() -> int:
         )
     arguments.verifier = arguments.verifier.resolve(strict=True)
     try:
-        return sign(arguments)
+        return sign_fixture(arguments)
     except (FixtureError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1

@@ -290,8 +290,11 @@ def inspect_bundle(app: Path, expected_version: str) -> dict:
     if app.is_symlink() or not app.is_dir():
         fail(f"app bundle is missing or a symlink: {app}")
     executable = app / "Contents" / "MacOS" / "alloto-desktop"
+    helper = app / "Contents" / "MacOS" / "alloto-update-helper"
     if executable.is_symlink() or not executable.is_file():
         fail(f"app executable is missing or not a regular file: {executable}")
+    if helper.is_symlink() or not helper.is_file():
+        fail(f"app update helper is missing or not a regular file: {helper}")
     info_path = app / "Contents" / "Info.plist"
     if info_path.is_symlink() or not info_path.is_file():
         fail(f"Info.plist is missing or not a regular file: {info_path}")
@@ -309,20 +312,32 @@ def inspect_bundle(app: Path, expected_version: str) -> dict:
     architectures = run(["/usr/bin/xcrun", "lipo", "-archs", str(executable)]).stdout.split()
     if architectures != [MACHO_ARCH]:
         fail(f"expected only the native {MACHO_ARCH} Mach-O slice, got {architectures!r}: {app}")
+    helper_architectures = run(["/usr/bin/xcrun", "lipo", "-archs", str(helper)]).stdout.split()
+    if helper_architectures != [MACHO_ARCH]:
+        fail(f"expected only the native {MACHO_ARCH} helper Mach-O slice, got {helper_architectures!r}: {app}")
     minimum = run(["/bin/bash", str(Path(__file__).resolve().parents[3] / "scripts" / "check-macos-minimum.sh"), str(executable)])
     return {
         "app": str(app),
         "executable": str(executable),
+        "helper": str(helper),
         "executable_sha256": sha256_file(executable),
+        "helper_sha256": sha256_file(helper),
         "bundle_short_version": info.get("CFBundleShortVersionString"),
         "bundle_identifier": info.get("CFBundleIdentifier"),
         "minimum_system_version": info.get("LSMinimumSystemVersion"),
         "architectures": architectures,
+        "helper_architectures": helper_architectures,
         "minimum_check": minimum.stdout.strip().splitlines()[-1] if minimum.stdout.strip() else "",
     }
 
 
-def verify_archive(archive: Path, version: str, expected_executable_sha: str, root: Path) -> dict:
+def verify_archive(
+    archive: Path,
+    version: str,
+    expected_executable_sha: str,
+    expected_helper_sha: str,
+    root: Path,
+) -> dict:
     if archive.is_symlink() or not archive.is_file():
         fail(f"update archive is missing or not a regular file: {archive}")
     size = archive.stat().st_size
@@ -347,6 +362,8 @@ def verify_archive(archive: Path, version: str, expected_executable_sha: str, ro
         inspected = inspect_bundle(verification / "Alloto.app", version)
         if inspected["executable_sha256"] != expected_executable_sha:
             fail("the update archive's executable digest differs from the packaged app")
+        if inspected["helper_sha256"] != expected_helper_sha:
+            fail("the update archive's update helper digest differs from the packaged app")
     finally:
         shutil.rmtree(verification, ignore_errors=True)
     return {
@@ -355,6 +372,7 @@ def verify_archive(archive: Path, version: str, expected_executable_sha: str, ro
         "size": size,
         "sha256": sha256_file(archive),
         "executable_sha256": expected_executable_sha,
+        "helper_sha256": expected_helper_sha,
     }
 
 
@@ -417,7 +435,9 @@ def build_side(
     app = out / "Alloto.app"
     archive = out / f"Alloto_{version}_{ARCH_SUFFIX}.app.tar.gz"
     inspected = inspect_bundle(app, version)
-    payload = verify_archive(archive, version, inspected["executable_sha256"], snapshot_root)
+    payload = verify_archive(
+        archive, version, inspected["executable_sha256"], inspected["helper_sha256"], snapshot_root
+    )
 
     record = {
         "side": side,

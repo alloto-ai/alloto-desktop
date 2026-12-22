@@ -1,23 +1,34 @@
 #!/usr/bin/env python3
 """Fail-closed preflight for the trial macOS Intel in-place update proof.
 
-This gate runs before any build, baseline copy, signing, or app launch. It only
-reads files and probes the disposable runner; it never builds an app, launches
-the product, signs bytes, reads a credential, or touches a real user root.
+This gate runs before any build, baseline preparation, signing, or app launch.
+It only reads files and probes the disposable runner; it never builds an app,
+launches the product, signs bytes, reads a credential, or touches a real user
+root.
 
 The proof depends on a product-owned, nondefault compile fixture that does not
-exist in the reviewed prep commit yet. When that interface is absent, this
-script names every missing piece and exits non-zero before the proof starts.
+exist in the reviewed prep commit yet. When that interface is absent or its
+compiled confinement contract is unrecognized, this script names every missing
+piece and exits non-zero before the proof starts.
 
 Proposed interface (the product owner confirms the exact names):
 
-* a nondefault Cargo feature, ``inplace-update-test`` by default,
-* a packager entry flag, ``--inplace-test`` by default, that compiles that
-  feature and still emits the ordinary ``Alloto_<version>_x64.app.tar.gz``
-  update payload from the real ``cargo-packager 0.11.8`` run,
+* a nondefault Cargo feature, ``inplace-update-test`` by default, that enables
+  the hosted ``update-test`` synthetic session and the compiled fixture route,
+* the recognized compiled fixture confinement contract in the desktop source:
+  every fixture launch, including the helper's product relaunch, must carry the
+  fixture environment and stay on the synthetic, in-memory session with no
+  ordinary preferences, Keychain, or network fallback; the fixture marker
+  strings and the ``alloto-desktop-in-place-trial/v1`` record schema must also
+  be compiled into the fixture executables,
 * an installed-app action driven only by
   ``ALLOTO_UPDATE_TEST_ROOT``, ``ALLOTO_UPDATE_TEST_PORT`` and
-  ``ALLOTO_UPDATE_TEST_CASE=ready|no-ready|tampered``.
+  ``ALLOTO_UPDATE_TEST_CASE=ready|no-ready|tampered`` that emits the sanitized
+  product markers and the durable
+  ``<case_root>/updater/activation/<txn>/state.json`` record,
+* a packager entry flag, ``--inplace-test`` by default, that compiles that
+  feature and still emits the ordinary ``Alloto_<version>_x64.app.tar.gz``
+  update payload from the real ``cargo-packager 0.11.8`` run.
 """
 
 from __future__ import annotations
@@ -35,6 +46,14 @@ import sys
 import tomllib
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from contract import (  # noqa: E402
+    CASE_ENV_NAMES,
+    DEFAULT_FEATURE,
+    fixture_source_problems,
+)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 # SHA-256 of the repository's published inert updater fixture public key,
@@ -42,11 +61,6 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 # reviewable product change. The harness never accepts an arbitrary key.
 PUBLISHED_TEST_PUBLIC_KEY_SHA256_B64 = "BcpNuPqXR1M0EqTR1QbB7Fw7oH6U1BA/0Pmn3jCP5BM="
 
-CASE_ENV_NAMES = (
-    "ALLOTO_UPDATE_TEST_ROOT",
-    "ALLOTO_UPDATE_TEST_PORT",
-    "ALLOTO_UPDATE_TEST_CASE",
-)
 CASE_LITERALS = ("no-ready", "tampered")
 PACKAGER_VERSION = "cargo-packager 0.11.8"
 REQUIRED_HOST = "alloto-ai/alloto-desktop"
@@ -139,6 +153,14 @@ def check_runner(checks: list[tuple[str, bool, str]]) -> None:
             f"xcrun --find {tool} failed or returned nothing",
         )
 
+    lsof_path = Path("/usr/sbin/lsof")
+    result(
+        checks,
+        "Darwin lsof",
+        lsof_path.is_file() and os.access(lsof_path, os.X_OK),
+        "the supported /usr/sbin/lsof tool must exist for executable image identity",
+    )
+
     cargo = command(["/usr/bin/env", "cargo", "--version"])
     result(checks, "cargo", cargo.returncode == 0, "cargo --version must succeed")
 
@@ -206,6 +228,17 @@ def check_source(
         )
     result(checks, "nondefault compile fixture feature", feature_ok, detail)
 
+    contract_problems = fixture_source_problems(repo, feature)
+    result(
+        checks,
+        "recognized compiled fixture confinement contract",
+        not contract_problems,
+        "fixture source contract recognized: guarded case route, synthetic store-free "
+        "session, feature-only backend, preserved relaunch environment, durable record, and sanitized markers"
+        if not contract_problems
+        else "missing fixture contract pieces: " + "; ".join(contract_problems),
+    )
+
     sources = sorted((repo / "crates" / "alloto-desktop" / "src").rglob("*.rs"))
     text = "\n".join(path.read_text(encoding="utf-8", errors="replace") for path in sources)
     missing = [name for name in CASE_ENV_NAMES if name not in text]
@@ -267,7 +300,7 @@ def check_source(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", type=Path, default=REPO_ROOT)
-    parser.add_argument("--feature", default="inplace-update-test")
+    parser.add_argument("--feature", default=DEFAULT_FEATURE)
     parser.add_argument("--packager-flag", default="--inplace-test")
     arguments = parser.parse_args()
 
@@ -285,8 +318,9 @@ def main() -> int:
         failures += 0 if ok else 1
     if failures:
         print(
-            "FAIL: the nondefault in-place update fixture or its exact case interface "
-            "is unavailable in this commit; no build, baseline, install, update, "
+            "FAIL: the nondefault in-place update fixture, its recognized compiled "
+            "confinement and event contract, or its exact case interface is "
+            "unavailable in this commit; no build, baseline, install, update, "
             "relaunch, readiness, or recovery evidence was produced.",
             file=sys.stderr,
         )

@@ -5,59 +5,110 @@ user-selected macOS Intel in-place update. It is **not** a release workflow, it
 is **not** referenced by `ci.yml`, and it must not land on `main` before the
 hosted run is reported and the user decides.
 
-The harness was written against the reviewed prep stage
-`6fc43ce2124fdc02fa2828f7fc0dd41d944a6ad489041eb59279567c5dbeabac` and fails
-closed there because the product-owned installed-app case interface does not
-exist yet. See [Current hosted blocker](#current-hosted-blocker).
+The harness was written against the reviewed prep stage and now binds to the
+product-owned in-place trial seam (the same names the product implements:
+`inplace-update-test`, `--inplace-test`, `ALLOTO_UPDATE_TEST_{ROOT,PORT,CASE}`).
+It still fails closed unless that compiled fixture confinement contract is
+recognized in source and its marker strings are proven compiled into both the
+old and new executables before any launch. See
+[Current hosted blocker](#current-hosted-blocker) for the product-side ABI
+status, including the still-open no-ready timeout defect.
 
 ## What is proven, when the interface exists
 
 The installed **app**, not the harness, performs the update. The harness only:
 
-1. builds an isolated old and new side with the real repository packager,
-2. signs the exact new app archive with the established inert test key and
-   independently verifies the signatures,
+1. builds an isolated old and new side with the real repository packager and
+   verifies the update helper is packaged beside the executable and in the
+   update archive,
+2. builds the repository's existing `alloto-update-sign` helper from the
+   updater's own manifest/lockfile into a private proof target, signs the exact
+   new app archive with the established inert test key, and independently
+   verifies the signatures,
 3. copies the verified old app into an isolated `Applications/Alloto.app`
-   before any trigger and proves that old baseline once; all three case
+   before any trigger and proves that old baseline once in the fixture build's
+   explicitly inert no-case baseline mode under an allowlisted private
+   environment (never an ordinary build/session fallback); all three case
    baselines are prepared before the first trigger, so no copy happens after
    the proof starts, and the build-tree app is never launched,
 4. serves one literal `127.0.0.1` catalog plus the exact app archive,
-5. launches the installed old app with zero arguments and the case variables,
-6. observes the installed path, executable digest, bundle version, process
-   liveness, and the PID-owned layer-0 window externally, and
+5. launches the installed old app once per case with zero arguments, the
+   allowlisted private environment, and the three case variables,
+6. observes the installed path, executable/helper inode and digest, process
+   start identity, executable vnode identity, liveness, complete HTTP GET
+   deliveries, sanitized product markers, the durable activation record, and the
+   PID-owned layer-0 window externally, and
 7. stops the fixture and any process it launched after the verdict.
 
 After the trigger it never copies, swaps, restores, rolls back, or launches the
 new build itself. It does not perform readiness; it only observes whether the
 product did.
 
-## Proposed product interface (owner confirms)
+## Recognized compiled fixture contract
 
-The harness names these once in `.github/workflows/desktop-mac-inplace-intel-proof.yml`:
+Preflight and both observer commands refuse any launch unless
+`contract.py` recognizes the compiled fixture confinement contract in
+`crates/alloto-desktop` and the built executable contains the compiled fixture
+marker strings. No HOME-only isolation claim is made: the private HOME/XDG/
+TMPDIR values are defense in depth, not the confinement proof.
 
-| item | proposed value | purpose |
-| --- | --- | --- |
-| nondefault Cargo feature | `inplace-update-test` | compiles the coverage case seam into the installed app; never a default feature |
-| packager flag | `--inplace-test` | `scripts/release/package-macos.sh` builds that feature and still emits the ordinary `Alloto_<version>_x64.app.tar.gz` |
-| case root | `ALLOTO_UPDATE_TEST_ROOT` | existing owned `0700` case directory strictly below canonical `RUNNER_TEMP`; all fixture staging/state stays below it |
-| fixture port | `ALLOTO_UPDATE_TEST_PORT` | nonzero literal `127.0.0.1` port chosen by the harness |
-| case | `ALLOTO_UPDATE_TEST_CASE` | `ready`, `no-ready`, or `tampered` |
+The recognized source contract is:
 
-The fixture must remain inert when the three case variables are absent, so the
-baseline ordinary launch still paints its window without any update action.
-When they are present, the installed app must handle check, download, exact
-size/SHA-256/Ed25519 verification, in-place install at its own installed path,
-and relaunch. The
-fixture must treat the launched bundle path (the isolated
-`Applications/Alloto.app`) as the install target; the harness never assumes a
-real `/Applications` installation and never mutates a build-tree app. It must
-keep the same installed path and must not use a production key, route,
-credential, Keychain item, or real client config in this mode.
+* the nondefault Cargo feature `inplace-update-test` exists and enables the
+  compiled `update-test` synthetic session,
+* `main.rs` refuses a launch naming any `ALLOTO_UPDATE_TEST_*` case variable
+  unless `update_test_route_available()` passes, routes a zero-argument case
+  launch through `run_update_trial_from_env()` before the ordinary UI, and
+  keeps the helper/relaunch flags (`ALLOTO_UPDATE_READY_FD`,
+  `ALLOTO_UPDATE_FAILED`),
+* `ui/ordinary.rs` returns the synthetic, in-memory
+  `OrdinaryCore::test_endpoint_disabled()` session under
+  `#[cfg(feature = "update-test")]`, with the production session compiled only
+  when both `update-test` and `test-endpoint` are absent; `ui/credentials.rs`
+  binds `SessionOnlyCredentials` for the same feature, so no preference file,
+  Keychain item, credential store, or real inventory/network route is reachable
+  from the fixture session,
+* `updater/mod.rs` selects only `hosted::backend_from_env()` for
+  `backend_for_build` under `update-test` (the production backend is compiled
+  only under `#[cfg(not(feature = "update-test"))]`), and requires the
+  positively marked native Intel fixture route plus the canonical owner-only
+  case-root executable,
+* `updater/inplace.rs` preserves `RUNNER_TEMP`, all three case variables and
+  `ALLOTO_UPDATE_TEST_TXN` in `UPDATE_TEST_ENV` for **both** the helper and the
+  product relaunch/restored-old children, so every product launch stays in the
+  fixture route; it defines the durable record schema/path below, the 30 s
+  readiness timeout, and the sanitized `ALLOTO_INPLACE_*` marks.
 
-If the owner chooses different names, update the workflow `env` values, the
-`CASE_*` constants in `observe.py`, and this table together. The preflight and
-build scripts already take the feature and packager flag from the workflow. The
-case variable names are the product-facing contract and must not drift silently.
+The compiled marker strings checked in each executable include the
+feature-only `ALLOTO_UPDATE_TEST_{CHECK,STAGED,RESTART_ARMED,INTEGRITY_REJECTED,NO_READY,REFUSED}`
+and the in-place marks/schema `ALLOTO_UPDATE_WINDOW_READY`,
+`ALLOTO_INPLACE_{COMMITTED,ROLLED_BACK,RECOVERY_REQUIRED,ERROR}`, and
+`alloto-desktop-in-place-trial/v1`.
+
+### Explicitly inert confined baseline mode
+
+The baseline launch is the fixture build with **none** of the three case
+variables set. In that compiled fixture mode `main.rs` takes neither the case
+trigger nor the guard refusal; the session is the synthetic in-memory session
+and no updater backend attaches, so no ordinary preference, Keychain item,
+credential store, real inventory, or production network route is reachable.
+This is the explicitly inert confined baseline mode permitted for this proof;
+it is not an ordinary production build launched with a different HOME. The
+observer proves the baseline window, original PID/start, executable vnode
+identity bound to the hashed installed old file, and PID-owned window before
+stopping it, and fails closed on any fixture case/failure marker in that log.
+
+### Allowlisted launch environment
+
+The app is never given an inherited environment. `launch_environment` builds
+the exact allowlisted set for a case launch: private `HOME`/`CFFIXED_USER_HOME`,
+`TMPDIR`/`TMP`/`TEMP`, `XDG_*`; fixed `PATH`, `LANG`/`LC_ALL`, `USER`/`LOGNAME`/
+`SHELL`; `CFPREFERENCES_AVOID_DAEMON=1`; the five positive hosted runner
+markers; canonical `RUNNER_TEMP`; and the three case variables including the
+literal loopback port. The baseline environment is the same allowlist without
+the runner/loopback/case variables. `os.environ` is never copied, ambient case
+variables in the harness process are refused, and the code asserts the exact key
+set before every launch.
 
 ## Two isolated builds and the real packager
 
@@ -65,19 +116,21 @@ case variable names are the product-facing contract and must not drift silently.
 owned `0700` root below `RUNNER_TEMP`. Only the disposable snapshot copies get
 the distinct versions (`0.1.0` and `0.1.1`) in `Cargo.toml`, local `Cargo.lock`
 packages, and `packaging/macos/Packager.toml`. It then calls the existing
-guarded `scripts/release/package-macos.sh` with the fixture flag and the real
-`cargo-packager 0.11.8` executable.
+guarded `scripts/release/package-macos.sh` with `--packager-flag=<flag>` (the
+`--packager-flag=` form is required for values that begin with `--`) and the
+real `cargo-packager 0.11.8` executable.
 
 For each side it verifies:
 
-* exactly one native `x86_64` Mach-O slice (`lipo`),
+* exactly one native `x86_64` Mach-O slice (`lipo`) for both `alloto-desktop`
+  and `alloto-update-helper`,
 * `CFBundleShortVersionString`, `CFBundleIdentifier`, and
   `LSMinimumSystemVersion = 12.0`,
 * the embedded macOS 12.0 build command via
   `scripts/check-macos-minimum.sh`,
 * the archive is nonempty, at or below the configured 128 MiB trial ceiling,
-  contains only `Alloto.app`, and contains the same executable digest as the
-  packaged app.
+  contains only `Alloto.app`, and contains the same executable and update
+  helper digests as the packaged app.
 
 The checked-out tree, product source, Cargo manifests, packaging scripts, and
 committed matrix are never edited. Both snapshots, both packager attempts, and
@@ -86,11 +139,18 @@ the logs stay under the disposable proof root; nothing is installed into
 
 ## Test-only trust and the exact fixture
 
+The signer is built with `cargo build --locked --release --manifest-path
+crates/alloto-updater/Cargo.toml --bin alloto-update-sign` and
+`CARGO_TARGET_DIR` pointing at a private `0700` proof-root target, so the
+updater's own workspace/lockfile is used and the shared build target is not.
+
 `fixture.py` uses the repository's existing `alloto-update-sign` helper with the
 published inert `[0x5a; 32]` seed from the updater test support. It writes the
 seed only as an owner-only file below the fixture directory. The published
 inert public key is pinned by SHA-256 (base64 form) and every signature is
-independently verified with Apple CryptoKit before the proof starts.
+independently verified with Apple CryptoKit before the proof starts. The
+workflow invokes `fixture.py` directly with its flat options; there is no
+`fixture.py sign` subcommand.
 
 The signed catalog points at the exact new `Alloto_<version>_x64.app.tar.gz`
 bytes, their exact size, SHA-256, and raw detached Ed25519 signature over those
@@ -103,49 +163,146 @@ For `tampered`, the catalog and signature stay exact but the server flips one
 byte of the served archive body. The product must refuse it before any install
 or handoff.
 
+**Complete GET bodies only.** The server records received requests separately
+from delivered bodies. Only a `GET` whose complete body was written and flushed
+without a client disconnect increments `complete_get`; `HEAD`, a disconnected
+body, or a 404 never counts. The observer requires complete GET delivery of the
+catalog and of the exact (tampered or untampered) archive body.
+
 Signing failure, an unavailable helper, a changed published key, a signature
 that does not verify, or archive bytes that differ from the build manifest all
 stop the run before any baseline or trigger. No production key, Keychain item,
 Apple environment, or user data is involved.
 
-## Cases and external corroboration
+## Durable record, markers, and process identity
 
-All verdicts come from external process and bundle facts, never from a workflow
-success line or an app log:
+Verdicts come from external process/bundle facts plus the product's actual
+sanitized output and durable record, never from a workflow success line:
 
-* installed path resolved with `proc_pidpath`,
-* `Info.plist` bundle version,
-* executable SHA-256,
-* `ps` liveness and start time,
-* exactly one on-screen layer-0 window owned by that PID
-  (`scripts/release/macos-window-id.swift`).
+* the installed executable and helper are identified by hashed file
+  `(device, inode, size, mtime, SHA-256)`; the installed bundle directory inode
+  and `Info.plist` digest are part of the unchanged-bundle witness,
+* every running application process is identified by its actual OS executable
+  vnode mapping (`/usr/sbin/lsof -nP -a -p PID -d txt`, device + inode + path)
+  bound to one hashed installed file identity, never by the installed pathname
+  alone,
+* the original PID/start is captured from Darwin
+  `proc_pidinfo(PROC_PIDTBSDINFO)` (`pbi_start_tvsec`/`pbi_start_tvusec`)
+  immediately after launch and tracked independent of pathname; a process
+  relabeled by pathname after an atomic swap cannot be confused with the
+  original or a relaunch,
+* `proc_pidpath`, `ps` PID discovery, and the tracked `PID`-owned layer-0
+  window (`scripts/release/macos-window-id.swift`) complete the binding;
+* product markers are read from the trigger log (the old app's stderr/stdout,
+  inherited by the helper, candidate, and restored-old relaunch), and the
+  durable record is read from
+  `<case_root>/updater/activation/<txn>/state.json` with schema
+  `alloto-desktop-in-place-trial/v1`.
+
+### Product ABI bound by the observer
+
+Path: `<case_root>/updater/activation/<txn>/state.json` where `<txn>` is the
+product's `pid-nanos` transaction directory (a copied `alloto-update-helper`
+must exist in that directory and hash to the record's `helper_sha256`).
+
+Record fields (exact set, unknown/missing fields fail closed): `schema`,
+`txn`, `phase`, `version`, `installed_app`, `candidate_app`, `payload_sha256`,
+`payload_size`, `helper_sha256`, `old_pid`, `old_start_sec`, `old_start_usec`,
+`child_pid`, `child_start_sec`, `child_start_usec`, `failure`.
+
+Observed phases: `prepared`, `armed`, `swapping`, `swapped`, `spawned`,
+`child-stopped`, `rolling-back`, `rolled-back`, `committed`,
+`recovery-required`, `swap-failed`. Observed failure values: `spawn-failed`,
+`window-timeout`, `child-exited`, `invalid-ack`. The record's
+`old_pid/old_start_sec/old_start_usec` must equal the launched original
+PID/start; `version`, `installed_app`, `candidate_app`, `payload_sha256`, and
+`payload_size` must match the offered transaction exactly.
+
+Sanitized markers parsed from the trigger log (the product currently emits
+these exact strings; there is no `ALLOTO_INPLACE_ARMED` printed mark — `armed`
+and the other intermediate phases live only in `state.json`):
+
+| marker | meaning |
+| --- | --- |
+| `ALLOTO_UPDATE_TEST_CHECK available version=<v>` | catalog accepted, offered version |
+| `ALLOTO_UPDATE_TEST_STAGED version=<v>` | artifact verified and staged |
+| `ALLOTO_UPDATE_TEST_RESTART_ARMED version=<v>` | old app armed the helper |
+| `ALLOTO_UPDATE_WINDOW_READY` | new child signalled its first window |
+| `ALLOTO_INPLACE_COMMITTED` | helper committed the swap and child ready |
+| `ALLOTO_UPDATE_TEST_NO_READY` | no-ready child started and paints no window |
+| `ALLOTO_INPLACE_ROLLED_BACK` | helper restored old and relaunched it |
+| `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` | product rejected the altered artifact |
+| `ALLOTO_UPDATE_TEST_REFUSED stage=download reason=Conflict` | matching tampered refusal |
+| `ALLOTO_INPLACE_RECOVERY_REQUIRED reason=...` / `ALLOTO_INPLACE_ERROR reason=...` / `ALLOTO_UPDATE_WINDOW_READY_FAILED` | failure markers; fail closed in every case |
+
+No synthetic events or marks are written by the harness.
+
+## Cases
 
 ### `ready`
 
-The new `0.1.1` identity must end up at the same installed path, live, with the
-new executable digest and one PID-owned window, and the old `0.1.0` process must
-be gone. The harness does not launch the new app.
+Complete success requires all of:
+
+* the durable record is the single transaction, phase `committed`, failure
+  `null`, `old_pid/start` equal to the original launched old process, and
+  `child_pid/start` equal to the new live windowed process,
+* markers: check available, staged, restart armed (all naming the new
+  version), `ALLOTO_UPDATE_WINDOW_READY`, `ALLOTO_INPLACE_COMMITTED`, with no
+  refusal/integrity/no-ready/rollback/recovery/error marker,
+* external: the installed bundle at the same path has the new version and new
+  executable digest; the original old process is gone; every live bound
+  application process is the new installed identity; a distinct new process
+  bound to the hashed installed new executable is live and owns one window; the
+  state holds stable for 1 s.
 
 ### `no-ready`
 
-The fixture's `no-ready` mode must make the newly installed instance fail
-before it paints a window; the harness does not inject a fault into the build or
-perform the readiness decision. The candidate new digest/version must be
-observed installed, the new version must never paint a ready window, and the
-old `0.1.0` version must be externally proven again at the same path, live and
-windowed, within **30 s** of the candidate install plus **5 s** of relaunch
-slack. The product's native helper,
-not the harness, decides no-ready and recovers. The harness records the
-candidate-install and recovery timestamps from external bundle and process
-facts.
+Complete success requires all of:
+
+* the candidate new process is externally observed alive and bound to the
+  hashed installed new executable, never paints a window, and stays alive
+  through the helper's 30 s timeout before exiting (observed alive span at least
+  30 s minus 1 s sampling tolerance),
+* the durable record is the single transaction, terminal phase `rolled-back`,
+  `failure == "window-timeout"` (strict; `child-exited` fails closed with a
+  reason because a candidate exiting after ~2 s does not prove the 30 s helper
+  timeout), `old_pid/start` equal to the original old process, and
+  `child_pid/start` equal to the externally observed candidate; observed phase
+  history includes `spawned`,
+* markers: check available, staged, restart armed (naming the new version),
+  `ALLOTO_UPDATE_TEST_NO_READY`, and `ALLOTO_INPLACE_ROLLED_BACK`; no
+  window-ready/committed/refused/integrity/recovery/error marker,
+* external sequence after candidate exit: the old bundle (old version and
+  executable digest) is restored on disk at the same path within a **separate
+  monotonic restore bound of 30 s from observed candidate exit**, registering
+  the restored hashed file identity; then a **distinct** relaunched old process
+  (new PID/start, distinct from original and candidate) bound to the restored
+  hashed old file is live and windowed within a **separate monotonic relaunch
+  bound of 5 s from observed restored bundle**; the original old process and
+  the candidate are gone; the final state holds stable for 1 s.
 
 ### `tampered`
 
-The exact signed catalog is served with one altered byte in the archive body.
-The installed old bundle must remain byte-identical, live, and windowed; no new
-version, digest, or ready window may ever appear. The catalog request and at
-least one artifact request are recorded so an unchanged result cannot be
-mistaken for "the app never tried".
+Complete success requires all of:
+
+* complete GET delivery of the catalog and of the altered artifact body (a
+  HEAD, disconnect, or partial body never counts),
+* the product log contains the actual
+  `ALLOTO_UPDATE_TEST_INTEGRITY_REJECTED stage=download` marker (not
+  `stage=check`) and, if a refusal marker appears, only
+  `ALLOTO_UPDATE_TEST_REFUSED stage=download reason=Conflict`; no staging,
+  restart-armed, window-ready, no-ready, committed, rolled-back, recovery, or
+  error marker appears,
+* no durable activation record exists under `updater/activation` (no handoff
+  was started),
+* the installed bundle's app directory inode, executable device/inode/size/
+  mtime/SHA-256, helper inode/SHA-256, `Info.plist` digest, and version remain
+  unchanged in every sample and at the final check,
+* the exact same original PID/start (captured independently of pathname)
+  remains alive, bound to the hashed installed old executable, and owns its
+  window at the final check; no other application process, executable image, or
+  handoff ever appears; the state holds stable for 1 s after the integrity
+  rejection marker and complete GETs are observed.
 
 ## Trigger and runner
 
@@ -171,38 +328,44 @@ is removed at the end. Evidence is printed to the job log and step summary only.
 
 ## Current hosted blocker
 
-At `6fc43ce` the required product capability is absent, so the workflow is
-expected to fail at preflight before any build, baseline, signing, or trigger:
+The reviewed prep commit does not contain the compiled fixture seam, so the
+workflow is expected to fail at preflight before any build, baseline, signing,
+or trigger. Against the product-side trial implementation the remaining
+integration status is:
 
-1. `MacUpdateBackend::restart` is deliberately refused, and the updater module
-   documents that there is no installer, replacement, rollback helper, or
-   restart. The app cannot perform an in-place install and relaunch.
-2. The hosted `update-test` seam is gated to
-   `target_arch = "aarch64"` and its marker check requires
-   `RUNNER_ARCH=ARM64`. A `macos-15-intel` (`X64`) run would get no backend even
-   if the feature compiled.
-3. The hosted seam serves only the checked-in 40-byte sample artifact at a
-   fixed `aarch64` path; it has no `ALLOTO_UPDATE_TEST_CASE`, no app archive,
-   and no `ready|no-ready|tampered` behavior.
-4. `scripts/release/package-macos.sh` has no fixture flag for the nondefault
-   feature; its only feature path is `--test-endpoint`, which intentionally
-   produces no updater archive.
+1. **No-ready timeout defect (open, fail-closed in this harness):** the fixture
+   no-ready child prints `ALLOTO_UPDATE_TEST_NO_READY` and exits after about
+   2 s, so the helper records `failure: "child-exited"` and rolls back in ~2 s
+   instead of waiting the 30 s readiness timeout and recording
+   `failure: "window-timeout"`. The observer strictly requires
+   `failure == "window-timeout"` and a candidate alive span of at least
+   30 s − 1 s sampling tolerance; it never relaxes this to pass the current
+   child-exited flow. The product must be confirmed after review changes (or
+   the block reported) before `no-ready` can pass.
+2. **Helper launch/exit trace ABI:** the product emits
+   `ALLOTO_INPLACE_COMMITTED` / `ALLOTO_INPLACE_ROLLED_BACK` and persists the
+   phase/child/failure record; it does not print a separate
+   `ALLOTO_INPLACE_ARMED` or explicit "candidate exit" marker. The observer
+   binds the spawn/child-exit evidence to the durable `spawned`/`rolled-back`
+   record (`child_pid/child_start_*`, `failure`) plus external process
+   observation, and does not invent missing marks. If the product adds or
+   renames this ABI it must be reconciled separately.
+3. The product snapshot used for this binding is the immutable product trial
+   commit `a4b16d64230da2a0ccbc58ca2dfd3f5989aa88e330ddb5fc6d28b36e025f30c8`.
+   The harness recognizes its compiled confinement source contract and exact
+   marker/record ABI; any product change to those names, states, or paths must
+   update `contract.py`, `observe.py`, and this document together.
 
-The minimum product handoff is therefore: a nondefault installed-app case seam
-that accepts the three variables and performs check/download/verification/
-in-place install/relaunch on Intel, a hosted runner context that accepts `X64`,
-and a packager entry flag that compiles it while emitting the ordinary update
-archive. Once those exist, the workflow names and constants can be confirmed
-and the genuine hosted run can be dispatched by pushing this trial branch. This
-branch is not pushed, dispatched, or merged by the authoring session.
+This branch is not pushed, dispatched, or merged by the authoring session.
 
 ## Files
 
 | file | role |
 | --- | --- |
 | `.github/workflows/desktop-mac-inplace-intel-proof.yml` | push-only trial orchestration, guards, case loop, summary, cleanup |
+| `contract.py` | recognized compiled fixture confinement contract, product marker/record constants, compiled marker check |
 | `preflight.py` | fail-closed runner/source/interface gate before any proof action |
-| `build.py` | two isolated real-packager builds and payload verification |
-| `fixture.py` | test signing, independent signature verification, exact loopback server |
-| `observe.py` | baseline preparation, zero-argument trigger, external identity/window/liveness observation, verdict and summary |
+| `build.py` | two isolated real-packager builds and payload/helper verification |
+| `fixture.py` | test signing, independent signature verification, exact loopback server, complete-GET accounting |
+| `observe.py` | inert confined baseline proof, one-launch case trigger, external PID/start/image/window observation, durable record/marker binding, verdict and summary |
 | `ed25519_verify.swift` | independent CryptoKit Ed25519 verifier for the exact bytes |
