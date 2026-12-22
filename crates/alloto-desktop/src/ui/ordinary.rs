@@ -43,9 +43,10 @@ use alloto_core::models as model_api;
 use alloto_core::setup as setup_api;
 
 use super::contract::{
-    ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientStatus, CoreApi, ErrorCode,
-    InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState, OutcomeStatus,
-    Report, Scope, Selection, Target, TargetOutcome, ValidatedEndpoint, configure_method,
+    ApiKey, Backup, BackupRef, Capabilities, Catalog, ClientStatus, ConfigureMethod, CoreApi,
+    ErrorCode, InstallDetection, Issue, KeyValidation, KeyValidator, Model, NetworkState,
+    OutcomeStatus, Report, Scope, Selection, Target, TargetOutcome, ValidatedEndpoint,
+    configure_method,
 };
 use super::copy::{Language, detect_system_language};
 use super::model::UiSession;
@@ -337,6 +338,41 @@ fn setup_target(target: &Target) -> Result<setup_api::Target, Issue> {
     Ok(target)
 }
 
+/// Reuse the setup handoff's support policy without applying any launch or
+/// platform gate. UI fixtures that only simulate a write use this so their
+/// supported rows still come from the setup core, not a second allowlist.
+pub(crate) fn setup_target_supported(target: &Target) -> bool {
+    setup_target(target).is_ok()
+}
+
+/// The method a row may advertise after the write-capability gate. Cursor and
+/// Cline stay manual regardless of the gate because they are never automatic
+/// targets. Everything else falls back to "not supported yet" unless at least
+/// one of its detected scopes is a real target.
+fn status_method(
+    client: super::contract::ClientId,
+    scopes: &[Scope],
+    setup_active: bool,
+    supported: impl Fn(&Target) -> bool,
+) -> ConfigureMethod {
+    let method = configure_method(client);
+    if method == ConfigureMethod::Steps {
+        return method;
+    }
+    if setup_active
+        && scopes.iter().any(|scope| {
+            supported(&Target {
+                client,
+                scope: scope.clone(),
+            })
+        })
+    {
+        method
+    } else {
+        ConfigureMethod::Unsupported
+    }
+}
+
 fn failed_outcome(target: Target, issue: Issue) -> TargetOutcome {
     TargetOutcome {
         target,
@@ -596,6 +632,21 @@ impl OrdinaryCore {
             None => Err(Issue::new(ErrorCode::UnsupportedReplace)),
         }
     }
+
+    /// Reapply the launch and platform gate to every rendered row. A fixture
+    /// can already carry a status snapshot, so the status constructor's
+    /// platform-only answer is not sufficient for this launch.
+    fn apply_setup_methods(&self, report: &mut Report) {
+        let setup_active = self.setup_active();
+        for status in &mut report.clients {
+            status.method = status_method(
+                status.client,
+                &status.scopes,
+                setup_active,
+                setup_target_supported,
+            );
+        }
+    }
 }
 
 impl Default for OrdinaryCore {
@@ -673,10 +724,16 @@ pub fn status_report_from(detection: Detection) -> Report {
         let Some(client) = super::contract::ClientId::from_stable_id(spec.id) else {
             continue;
         };
+        let method = status_method(
+            client,
+            &scopes,
+            setup_api::mutations_supported(),
+            setup_target_supported,
+        );
         clients.push(ClientStatus {
             client,
             installed,
-            method: configure_method(client),
+            method,
             scopes,
             configured: false,
         });
@@ -719,7 +776,7 @@ fn setup_unavailable_report() -> Report {
 
 impl CoreApi for OrdinaryCore {
     fn status(&self) -> Report {
-        let base = self
+        let mut base = self
             .detection
             .clone()
             .map(status_report_from)
@@ -728,12 +785,16 @@ impl CoreApi for OrdinaryCore {
         // attaches the read-only exact-backup inventory; an explicit test
         // fixture may inject one without any filesystem access.
         if let Some(inventory) = self.inventory.clone() {
-            return with_backup_inventory(base, inventory);
+            base = with_backup_inventory(base, inventory);
+        } else if self.detection.is_none() && self.setup_active() {
+            base = with_backup_inventory(base, setup_api::backup_inventory());
         }
-        if self.detection.is_none() && self.setup_active() {
-            return with_backup_inventory(base, setup_api::backup_inventory());
-        }
+        self.apply_setup_methods(&mut base);
         base
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        self.setup_active() && setup_target_supported(target)
     }
 
     fn fetch_models(&mut self, key: &ApiKey) -> Result<KeyValidation, Issue> {
@@ -1252,7 +1313,15 @@ mod tests {
             );
             assert_eq!(status.scopes, vec![Scope::Native]);
             assert!(!status.configured);
-            assert_eq!(status.method, configure_method(status.client));
+            assert_eq!(
+                status.method,
+                status_method(
+                    status.client,
+                    &status.scopes,
+                    setup_api::mutations_supported(),
+                    setup_target_supported
+                )
+            );
         }
         assert!(!report.key_present);
         assert_eq!(report.network, NetworkState::Unknown);
@@ -1470,6 +1539,70 @@ mod tests {
             failures[0].issue.as_ref().expect("issue").code,
             ErrorCode::InvalidConfig
         );
+    }
+
+    #[test]
+    fn ordinary_setup_rejects_a_mixed_batch_as_a_whole() {
+        let claude_code = Target::native(native_client("claude-code"));
+        let opencode = Target::native(native_client("opencode"));
+        let failures = setup_targets(&[claude_code.clone(), opencode.clone()])
+            .expect_err("one unsupported target rejects the batch");
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].target, opencode);
+        assert_eq!(
+            failures[0].issue.as_ref().expect("issue").code,
+            ErrorCode::InvalidConfig
+        );
+        assert!(
+            failures.iter().all(|failure| failure.target != claude_code),
+            "the valid target is not returned as an accepted route input"
+        );
+    }
+
+    #[test]
+    fn ordinary_status_labels_unfinished_clients_and_keeps_manual_steps() {
+        let mut rows = native_rows(&["claude-code", "opencode", "cursor", "cline"]);
+        rows.push(ClientInstall {
+            client_id: "opencode".to_owned(),
+            scope: install::wsl_scope("Debian"),
+            installed: true,
+        });
+        rows.push(ClientInstall {
+            client_id: "claude-code".to_owned(),
+            scope: install::wsl_scope("Ubuntu-22.04"),
+            installed: true,
+        });
+        let report = status_report_from(Detection {
+            rows,
+            issues: Vec::new(),
+        });
+        let method = |id: &str| {
+            report
+                .clients
+                .iter()
+                .find(|status| status.client.as_str() == id)
+                .expect("client row")
+                .method
+        };
+
+        let supported_native = setup_api::mutations_supported()
+            && setup_target_supported(&Target::native(native_client("claude-code")));
+        assert_eq!(
+            method("claude-code"),
+            if supported_native {
+                configure_method(native_client("claude-code"))
+            } else {
+                ConfigureMethod::Unsupported
+            }
+        );
+        if !supported_native {
+            assert_eq!(method("opencode"), ConfigureMethod::Unsupported);
+        }
+        assert_eq!(method("cursor"), ConfigureMethod::Steps);
+        assert_eq!(method("cline"), ConfigureMethod::Steps);
+        if setup_api::mutations_supported() {
+            assert_eq!(method("opencode"), ConfigureMethod::Unsupported);
+        }
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1819,6 +1952,24 @@ mod tests {
             setup_api::mutations_supported(),
             "the visible option and the route share the Core platform authority"
         );
+        let core = OrdinaryCore::new();
+        for client in ["claude-code", "codex"] {
+            assert_eq!(
+                core.setup_supported(&Target::native(native_client(client))),
+                setup_api::mutations_supported(),
+                "{client} follows the launch/platform authority"
+            );
+        }
+        for target in [
+            Target::native(native_client("cursor")),
+            Target::native(native_client("opencode")),
+            Target::wsl(native_client("codex"), "Ubuntu"),
+        ] {
+            assert!(
+                !core.setup_supported(&target),
+                "{target:?} must not be selectable"
+            );
+        }
     }
 
     #[test]

@@ -343,6 +343,7 @@ impl CoreApi for FakeCore {
                     }
                     ConfigureMethod::Confirm => (OutcomeStatus::AwaitingConfirmation, None),
                     ConfigureMethod::Steps => (OutcomeStatus::ManualSteps, None),
+                    ConfigureMethod::Unsupported => (OutcomeStatus::Failed, None),
                 };
 
                 let note = match &target.scope {
@@ -377,6 +378,13 @@ impl CoreApi for FakeCore {
             issue: None,
             install_detection: self.status.install_detection,
         }
+    }
+
+    fn setup_supported(&self, target: &Target) -> bool {
+        // The preview answers with the same pure support policy as the setup
+        // core. Its synthetic WSL scopes and unimplemented clients stay inert:
+        // the fake may simulate a write, but never invents a supported target.
+        super::ordinary::setup_target_supported(target)
     }
 
     fn capabilities(&self) -> Capabilities {
