@@ -9,6 +9,7 @@ the masking order and the guarded cleanup paths run offline.
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -489,11 +490,9 @@ class SingleExecuteTests(unittest.TestCase):
         self.signs = []
         self.out_seen = []
         self.staging_seen = []
-        staging = SEAL_MODULE._single_staging_path(self.out)
 
         def native(argv, *, env, **kwargs):
             self.out_seen.append(self.out.exists())
-            self.staging_seen.append(staging.exists())
             self.assertEqual(env["HOME"], str(self.scratch.parent.parent))
             self.assertEqual(env["TMPDIR"], str(self.scratch))
             self.assertFalse(any(key.startswith("APPLE_") for key in env))
@@ -527,6 +526,9 @@ class SingleExecuteTests(unittest.TestCase):
                 elif verb == "-d":
                     stderr = b"Identifier=ai.alloto.desktop\n"
             elif tool == SEAL_MODULE.DITTO and verb != "-c":
+                staging = Path(argv[-1]).parent.parent
+                if staging.parent == self.out.parent:
+                    self.staging_seen.append(staging)
                 shutil.copytree(argv[-2], argv[-1])
             elif tool == SEAL_MODULE.HDIUTIL:
                 Path(argv[-1]).write_bytes(b"inert dmg")
@@ -540,21 +542,44 @@ class SingleExecuteTests(unittest.TestCase):
         self.enterContext(mock.patch.object(SEAL_MODULE, "verify_single_source_executables",
                                             return_value=None))
 
+    def assert_staging_gone(self):
+        self.assertTrue(self.staging_seen)
+        for path in self.staging_seen:
+            self.assertFalse(path.exists())
+            self.assertFalse(path.is_symlink())
+
     def test_cleanup_failure_discards_the_signed_staging_and_final_path(self):
         self.stub_sealing_tools(delete_exit=1)
-        staging = SEAL_MODULE._single_staging_path(self.out)
         with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "could not delete"):
             self.execute()
         self.assertEqual(len(self.signs), 4)  # two apps + two DMGs, no probes
         self.assertEqual(self.search, ["/inert/login.keychain-db"])
         self.assertEqual(self.default_checks, 2)
         self.assertFalse(self.scratch.exists())
-        self.assertFalse(staging.exists())
+        self.assert_staging_gone()
+        self.assertFalse(self.out.exists())
+
+    def test_concurrent_staging_is_not_deleted_when_this_run_fails(self):
+        self.stub_sealing_tools(delete_exit=1)
+        other = self.out.with_suffix(".sealed")
+        marker = other / "other-run"
+        mkdir = Path.mkdir
+
+        def concurrent_mkdir(path, *args, **kwargs):
+            if path == self.scratch:
+                mkdir(other, mode=0o700)
+                marker.write_text("owned by another run", encoding="utf-8")
+            return mkdir(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "mkdir", concurrent_mkdir):
+            with self.assertRaises(SEAL_MODULE.contract.GuardError):
+                self.execute()
+        self.assertTrue(marker.is_file(), "another run's staging was removed")
+        self.assert_staging_gone()
         self.assertFalse(self.out.exists())
 
     def test_partial_notarization_removes_the_signed_staging(self):
         self.stub_sealing_tools()
-        staging = SEAL_MODULE._single_staging_path(self.out)
         real = SEAL_MODULE.notarize
         calls = {"count": 0}
 
@@ -568,7 +593,7 @@ class SingleExecuteTests(unittest.TestCase):
             with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "notarization"):
                 self.execute()
         self.assertEqual(calls["count"], 2)
-        self.assertFalse(staging.exists())
+        self.assert_staging_gone()
         self.assertFalse(self.out.exists())
         self.assertFalse(self.scratch.exists())
         self.assertEqual(list(self.root.rglob("sealed-manifest.json")), [])
@@ -579,7 +604,6 @@ class SingleExecuteTests(unittest.TestCase):
 
     def test_second_manifest_failure_removes_the_signed_staging(self):
         self.stub_sealing_tools()
-        staging = SEAL_MODULE._single_staging_path(self.out)
         real = SEAL_MODULE._write_sealed_manifest
 
         def fail_second(out_dir, document):
@@ -591,14 +615,13 @@ class SingleExecuteTests(unittest.TestCase):
                                side_effect=fail_second):
             with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "second manifest"):
                 self.execute()
-        self.assertFalse(staging.exists())
+        self.assert_staging_gone()
         self.assertFalse(self.out.exists())
         self.assertFalse(self.scratch.exists())
         self.assertEqual(list(self.root.rglob("sealed-manifest.json")), [])
 
     def test_publish_failure_removes_the_signed_staging(self):
         self.stub_sealing_tools()
-        staging = SEAL_MODULE._single_staging_path(self.out)
         real = SEAL_MODULE.os.replace
 
         def fail_publish(source, destination):
@@ -609,21 +632,33 @@ class SingleExecuteTests(unittest.TestCase):
         with mock.patch.object(SEAL_MODULE.os, "replace", side_effect=fail_publish):
             with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "publish"):
                 self.execute()
-        self.assertFalse(staging.exists())
+        self.assert_staging_gone()
         self.assertFalse(self.out.exists())
         self.assertFalse(self.scratch.exists())
 
     def test_success_seals_both_targets_with_separate_provenance(self):
         self.stub_sealing_tools()
-        documents = self.execute()
-        staging = SEAL_MODULE._single_staging_path(self.out)
+        replace = SEAL_MODULE.os.replace
+
+        def observe_publish(source, destination):
+            if destination == self.out:
+                self.assertFalse(self.out.exists())
+                self.assertFalse(self.scratch.exists())
+                for arch in ("arm64", "x86_64"):
+                    self.assertTrue((source / arch / "sealed-manifest.json").is_file())
+            return replace(source, destination)
+
+        with mock.patch.object(SEAL_MODULE.os, "replace", side_effect=observe_publish):
+            documents = self.execute()
         self.assertEqual(set(documents), set(SEAL_MODULE.contract.SINGLE_TARGETS))
         self.assertEqual(self.search, ["/inert/login.keychain-db"])
         self.assertFalse(self.scratch.exists())
-        self.assertFalse(staging.exists())
+        self.assert_staging_gone()
         # Nothing reached the final --out before the atomic publish.
         self.assertFalse(any(self.out_seen))
-        self.assertTrue(all(self.staging_seen))
+        self.assertEqual(len(set(self.staging_seen)), 1)
+        self.assertEqual(self.staging_seen[0].parent, self.out.parent)
+        self.assertEqual(self.out.stat().st_mode & 0o777, 0o700)
         self.assertEqual({entry.name for entry in self.out.iterdir()},
                          set(SEAL_MODULE.contract.SINGLE_TARGETS))
 
@@ -705,19 +740,26 @@ class SingleExecuteTests(unittest.TestCase):
             "--out", str(self.out), "--scratch", str(self.scratch), "--execute",
         ])
 
-    def test_cli_summary_never_emits_identity_or_add_mask(self):
-        self.stub_sealing_tools()
+    def capture_cli(self):
         stdout, stderr = io.StringIO(), io.StringIO()
         with mock.patch.object(SEAL_MODULE.os, "environ", self.env), \
-                contextlib.redirect_stdout(stdout), \
-                contextlib.redirect_stderr(stderr):
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = self.run_cli()
-        self.assertEqual(code, 0, stderr.getvalue())
-        text = stdout.getvalue() + stderr.getvalue()
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_cli_summary_never_emits_identity_or_add_mask(self):
+        self.stub_sealing_tools()
+        other = self.out.with_suffix(".sealed")
+        other.mkdir()
+        code, stdout, stderr = self.capture_cli()
+        self.assertEqual(code, 0, stderr)
+        self.assertTrue(other.is_dir())
+        text = stdout + stderr
         self.assertNotIn("::add-mask::", text)
         for token in (SUBJECT, FULL_IDENTITY, "Invented, Inc", TEAM):
             self.assertNotIn(token, text)
-        self.assertTrue((self.out / "arm64" / "sealed-manifest.json").is_file())
+        for arch in ("arm64", "x86_64"):
+            self.assertTrue((self.out / arch / "sealed-manifest.json").is_file())
 
     def test_cli_failure_message_is_scrubbed_in_memory(self):
         self.stub_sealing_tools()
@@ -739,8 +781,52 @@ class SingleExecuteTests(unittest.TestCase):
         for token in (SUBJECT, FULL_IDENTITY, "Invented, Inc", TEAM):
             self.assertNotIn(token, text)
         self.assertFalse(self.out.exists())
-        self.assertFalse(SEAL_MODULE._single_staging_path(self.out).exists())
+        self.assert_staging_gone()
         self.assertFalse(self.scratch.exists())
+
+    def assert_private_cli_failure(self, code, stdout, stderr):
+        self.assertEqual(code, 2)
+        self.assertTrue(stderr.startswith("FAIL: "), stderr)
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertLess(len(stderr), 200)
+        for token in ("Traceback", str(self.root), TEAM, FULL_IDENTITY):
+            self.assertNotIn(token, stdout + stderr)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.scratch.exists())
+
+    def test_cli_manifest_os_error_hides_raw_path_and_removes_staging(self):
+        self.out = self.out.parent / TEAM / "out"
+        self.out.parent.mkdir()
+        self.stub_sealing_tools()
+        write_text = Path.write_text
+
+        def fail_second(path, *args, **kwargs):
+            if path.parent.name == "x86_64" and path.name == "sealed-manifest.json.tmp":
+                raise OSError(errno.EACCES, "inert write error", str(path))
+            return write_text(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "write_text", fail_second):
+            self.assert_private_cli_failure(*self.capture_cli())
+        self.assert_staging_gone()
+
+    def test_cli_unexpected_preflight_error_hides_raw_message(self):
+        error = RuntimeError(f"inert: {self.root / TEAM}")
+        with mock.patch.object(SEAL_MODULE.contract, "load_single_version", side_effect=error):
+            self.assert_private_cli_failure(*self.capture_cli())
+
+    def test_cli_reports_staging_left_behind_even_if_rmtree_returns(self):
+        self.stub_sealing_tools(delete_exit=1)
+        rmtree = shutil.rmtree
+
+        def leave_staging(path, *args, **kwargs):
+            if Path(path) not in self.staging_seen:
+                return rmtree(path, *args, **kwargs)
+
+        with mock.patch.object(shutil, "rmtree", side_effect=leave_staging):
+            code, stdout, stderr = self.capture_cli()
+        self.assert_private_cli_failure(code, stdout, stderr)
+        self.assertIn("staging", stderr)
+        self.assertTrue(self.staging_seen[0].is_dir())
 
 
 class SingleCliTests(unittest.TestCase):

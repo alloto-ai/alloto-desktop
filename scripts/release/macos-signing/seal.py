@@ -70,6 +70,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -855,8 +856,16 @@ def _write_sealed_manifest(out: Path, document: dict) -> None:
         raise
 
 
+def _path_identity(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
 def _cleanup_sealing(runner: Runner, keychain: SigningKeychain | None,
-                     prior_default: str | None, scratch: Path) -> list[str]:
+                     prior_default: str | None, scratch: Path, *,
+                     strict_scratch: bool = False) -> list[str]:
     """Independent cleanup attempts; every step runs even if another fails."""
     problems: list[str] = []
     if keychain is not None:
@@ -879,10 +888,12 @@ def _cleanup_sealing(runner: Runner, keychain: SigningKeychain | None,
         except OSError:
             problems.append(f"could not remove {name}")
     try:
-        shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=not strict_scratch)
+        if strict_scratch and _path_identity(scratch) is not None:
+            problems.append("the private scratch tree still exists")
     except Exception:
         problems.append("could not remove the private scratch tree")
-    if scratch.exists():
+    if not strict_scratch and scratch.exists():
         problems.append("the private scratch tree still exists")
     return problems
 
@@ -1047,14 +1058,30 @@ def execute(source_root: Path, out: Path, scratch: Path) -> dict:
     return document
 
 
-def _single_staging_path(out: Path) -> Path:
-    """The owned private sibling root that holds both targets before publishing."""
-    return out.with_name(f"{out.name}.sealed")
+def _discard_single_staging(staging: Path, owned: os.stat_result | None) -> None:
+    message = "could not verify cleanup of the private sealing staging tree"
+    try:
+        current = _path_identity(staging)
+        if current is None:
+            return
+        if owned is not None and os.path.samestat(owned, current):
+            shutil.rmtree(staging)
+            if _path_identity(staging) is None:
+                return
+    except OSError:
+        raise contract.GuardError(message) from None
+    raise contract.GuardError(message)
 
 
-def _publish_single(staging: Path, out: Path) -> None:
+def _publish_single(staging: Path, owned: os.stat_result, out: Path) -> None:
     """Publish both staged targets as one atomic directory rename."""
-    if out.exists() or out.is_symlink():
+    current = _path_identity(staging)
+    if current is None or not os.path.samestat(owned, current):
+        raise contract.GuardError("could not verify ownership of the private sealing staging tree")
+    with os.scandir(staging) as entries:
+        if {entry.name for entry in entries} != set(contract.SINGLE_TARGETS):
+            raise contract.GuardError("the staged sealed tree is incomplete")
+    if _path_identity(out) is not None:
         raise contract.GuardError(
             "--out appeared before the sealed artifacts could be published")
     try:
@@ -1062,15 +1089,6 @@ def _publish_single(staging: Path, out: Path) -> None:
     except OSError:
         raise contract.GuardError(
             "could not atomically publish the sealed artifacts") from None
-    try:
-        observed = {entry.name for entry in os.scandir(out)}
-    except OSError:
-        shutil.rmtree(out, ignore_errors=True)
-        raise contract.GuardError(
-            "could not verify the published sealed tree") from None
-    if observed != set(contract.SINGLE_TARGETS):
-        shutil.rmtree(out, ignore_errors=True)
-        raise contract.GuardError("the published sealed tree is incomplete")
 
 
 def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
@@ -1098,10 +1116,6 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
         raise contract.GuardError("--out and --scratch must be distinct fresh directories")
     if directory_within(out.parent, source_root) or directory_within(scratch.parent, source_root):
         raise contract.GuardError("--out and --scratch must not be inside --source")
-    staging = guard_hosted_path(_single_staging_path(out), environ, "--out staging",
-                                must_exist=False, must_not_exist=True)
-    if staging == scratch or staging in scratch.parents or scratch in staging.parents:
-        raise contract.GuardError("the sealed staging and --scratch must be distinct")
     # Both records, both app trees, both digests, the tag-or-main ref/SHA, the
     # producer run id/attempt and the recorded hosted native identity are all
     # checked before any secret read.
@@ -1120,17 +1134,14 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
     prior_default: str | None = None
     keychain: SigningKeychain | None = None
     documents: dict[str, dict] = {}
-    problems: list[str] = []
+    staging: Path | None = None
+    staging_stat: os.stat_result | None = None
     scratch.mkdir(mode=0o700, parents=False)
-    published = False
 
     try:
         try:
-            try:
-                staging.mkdir(mode=0o700, parents=False, exist_ok=False)
-            except OSError:
-                raise contract.GuardError(
-                    "could not create the private sealing staging directory") from None
+            staging = Path(tempfile.mkdtemp(prefix=".alloto-seal-", dir=out.parent))
+            staging_stat = staging.lstat()
             runner.base_env["TMPDIR"] = str(scratch)
             certificate = scratch / "certificate.p12"
             private_key = scratch / "notary-key.p8"
@@ -1240,7 +1251,8 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
                     ],
                 }
         finally:
-            problems = _cleanup_sealing(runner, keychain, prior_default, scratch)
+            problems = _cleanup_sealing(runner, keychain, prior_default, scratch,
+                                        strict_scratch=True)
             for problem in problems:
                 logger.info(f"cleanup: {problem}")
 
@@ -1253,11 +1265,10 @@ def execute_single(version: str, source_root: Path, out: Path, scratch: Path,
         for arch in contract.SINGLE_TARGETS:
             _write_sealed_manifest(staging / arch, documents[arch])
         # One rename publishes both targets; --out never existed before this.
-        _publish_single(staging, out)
-        published = True
+        _publish_single(staging, staging_stat, out)
     except BaseException:
-        if not published:
-            shutil.rmtree(staging, ignore_errors=True)
+        if staging is not None:
+            _discard_single_staging(staging, staging_stat)
         raise
     return documents
 
@@ -1348,6 +1359,14 @@ def main(argv: list[str] | None = None) -> int:
     except contract.GuardError as exc:
         message = single_logger.sanitize(str(exc)) if single_logger else str(exc)
         print(f"FAIL: {message}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        if single_logger is None:
+            raise
+        # Raw exception text can contain unregistered path components or tool data.
+        reason = "a filesystem or OS error" if isinstance(exc, OSError) else "an unexpected error"
+        print(single_logger.sanitize(f"FAIL: single-version sealing encountered {reason}"),
+              file=sys.stderr)
         return 2
 
 

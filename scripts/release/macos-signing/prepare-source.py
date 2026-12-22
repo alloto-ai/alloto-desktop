@@ -516,11 +516,16 @@ def stage_single(version: str, app: Path, arch: str, out: Path, environ: dict,
         fail(f"--out must not exist yet: {out}")
 
     app = contract.require_directory(Path(app), "--app")
-    # Reject any overlap before creating a directory or copying a byte.
-    app_resolved = app.resolve()
+    # resolve() can keep case aliases; compare the existing ancestors by identity.
+    app_stat = app.stat()
     out_resolved = out.resolve()
-    if out_resolved == app_resolved or app_resolved in out_resolved.parents:
-        fail("--out must not be at or inside --app")
+    for ancestor in (out_resolved, *out_resolved.parents):
+        try:
+            ancestor_stat = ancestor.stat()
+        except FileNotFoundError:
+            continue
+        if os.path.samestat(app_stat, ancestor_stat):
+            fail("--out must not be at or inside --app")
     contract.iter_tree_files(app)  # rejects symlinks/specials before copying
     input_executable = verify_single_app(app, version, arch, environ)
     input_digest = contract.digest_file(input_executable)

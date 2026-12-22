@@ -707,6 +707,21 @@ class SingleVersionProducerTests(unittest.TestCase):
             self.assertEqual(before, after)
             native.assert_not_called()
 
+    def test_rejects_deep_out_under_samefile_app_alias_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = self.app(Path(tmp), self.NATIVE)
+            alias = app.with_name(app.name.upper())
+            if not alias.exists():
+                self.skipTest("filesystem is case sensitive")
+            self.assertTrue(app.samefile(alias))
+            first_missing = alias / "Contents" / "new"
+            code, stderr = self.main(
+                app, self.NATIVE, first_missing / "deep" / "out", self.env(),
+                native=mock.Mock(side_effect=AssertionError("native tool ran")))
+            self.assertEqual(code, 2, stderr)
+            self.assertIn("inside --app", stderr)
+            self.assertFalse(first_missing.exists())
+
     def test_records_the_event_sha_as_origin_main_not_a_pair_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
