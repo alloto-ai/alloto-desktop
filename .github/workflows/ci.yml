@@ -111,7 +111,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.event.created }}
+  # Manual B and the two C client selectors must not cancel each other, so the
+  # optional selector is part of the group. Every other event keeps the old
+  # `default` group and cancellation semantics.
+  group: ci-${{ github.ref }}-${{ github.event.created }}-${{ inputs.client_e2e && inputs.client_e2e_client || inputs.cli_setup_smoke && 'b-smoke' || 'default' }}
   cancel-in-progress: true
 
 env:
@@ -918,6 +921,7 @@ jobs:
           save-if: false
 
       - name: Prepare the canonical synthetic launch root and hash the original HOME
+        id: prepare
         shell: bash
         env:
           HOSTED_WRITE_SNAPSHOT: *hosted_write_snapshot
@@ -1002,6 +1006,7 @@ jobs:
           echo "original home pre-hash: $pre_hash"
 
       - name: Build the test-endpoint CLI (manual only)
+        id: build
         shell: bash
         run: |
           set -euo pipefail
@@ -1014,6 +1019,7 @@ jobs:
           echo "test-endpoint CLI built; compilation alone is not a smoke result"
 
       - name: Run the real compiled CLI setup smoke (manual B only)
+        id: b_smoke
         if: inputs.cli_setup_smoke
         shell: bash
         run: |
@@ -1553,12 +1559,14 @@ jobs:
           } >>"$GITHUB_STEP_SUMMARY"
 
       # C: install exactly one latest official client from the public npm
-      # registry under the same private launch root. This is an install and a
-      # version probe only; no prompt is sent here. The official install hook
-      # runs with a clean constructed environment: npm ignores user/global
-      # config and ambient proxies, and both HOME and the cache are the
-      # synthetic root, never the runner home.
+      # registry under the same private launch root. No package lifecycle hook
+      # runs (`--ignore-scripts`), and no client is launched here: the genuine
+      # platform binary is resolved from the published optional package. npm
+      # ignores user/global config and ambient proxies, and both HOME and the
+      # cache are the synthetic root, never the runner home. The bounded
+      # `--version` probe runs later inside the proven client sandbox.
       - name: Select and install the latest official client (manual C only)
+        id: c_install
         if: inputs.client_e2e
         shell: bash
         env:
@@ -1581,14 +1589,31 @@ jobs:
           case "$CLIENT" in
             claude-code)
               package='@anthropic-ai/claude-code'
-              command_name='claude'
+              platform_package='@anthropic-ai/claude-code-darwin-arm64'
+              platform_version_suffix=''
+              binary_relative='claude'
               ;;
             codex)
               package='@openai/codex'
-              command_name='codex'
+              platform_package='@openai/codex-darwin-arm64'
+              platform_version_suffix='-darwin-arm64'
+              binary_relative='vendor/aarch64-apple-darwin/bin/codex'
               ;;
             *)
               echo "::error::unsupported C client selection"
+              exit 1
+              ;;
+          esac
+          alloto_binary="$GITHUB_WORKSPACE/target/debug/alloto-desktop"
+          test -x "$alloto_binary"
+          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
+          case "$original_home" in
+            /*) ;;
+            *) echo "::error::original runner HOME is unavailable"; exit 1 ;;
+          esac
+          case "$original_home" in
+            *'"'* | *\\*)
+              echo "::error::the original HOME cannot be quoted into a Seatbelt profile"
               exit 1
               ;;
           esac
@@ -1604,10 +1629,12 @@ jobs:
 
           clients="$ALLOTO_CLI_SMOKE_ROOT/clients"
           test ! -L "$clients"
-          rm -rf "$clients"
+          rm -rf "${clients:?}"
           mkdir -m 700 "$clients"
           npm_cache="$ALLOTO_CLI_SMOKE_ROOT/npm-cache"
           mkdir -m 700 "$npm_cache"
+          install_log="$ALLOTO_CLI_SMOKE_ROOT/c-install.steps"
+          : >"$install_log"
           cd "$ALLOTO_CLI_SMOKE_ROOT"
 
           npm_env=(
@@ -1630,13 +1657,24 @@ jobs:
             "npm_config_fund=false"
             "npm_config_audit=false"
             "npm_config_update_notifier=false"
+            "npm_config_ignore_scripts=true"
           )
 
           json_string() {
             /usr/bin/python3 -c 'import json,sys; value=json.load(sys.stdin); assert isinstance(value,str) and value; print(value)'
           }
+          set +e
           version=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" version | json_string)
+          code=$?
+          set -e
+          printf 'npm_view_version\t%s\n' "$code" >>"$install_log"
+          test "$code" -eq 0
+          set +e
           tarball=$("${npm_env[@]}" "$npm_bin" view --silent --json "$package" dist.tarball | json_string)
+          code=$?
+          set -e
+          printf 'npm_view_tarball\t%s\n' "$code" >>"$install_log"
+          test "$code" -eq 0
           case "$version" in
             '' | *[!0-9A-Za-z.+-]*)
               echo "::error::the registry returned an unexpected version token"
@@ -1651,72 +1689,110 @@ jobs:
               ;;
           esac
 
+          set +e
           "${npm_env[@]}" "$npm_bin" install \
-            --global --prefix "$clients" --include=optional \
+            --global --prefix "$clients" --include=optional --ignore-scripts \
             --no-audit --no-fund --loglevel=error \
             "$package@$version"
-          client_bin="$clients/bin/$command_name"
-          test -x "$client_bin"
-          /usr/bin/python3 - "$clients" "$package" "$version" "$client_bin" <<'PY'
+          code=$?
+          set -e
+          printf 'npm_install\t%s\n' "$code" >>"$install_log"
+          test "$code" -eq 0
+          set +e
+          client_binary=$(/usr/bin/python3 - "$clients" "$package" "$version" \
+            "$platform_package" "$platform_version_suffix" "$binary_relative" <<'PY'
           import json
           import os
           import sys
 
-          prefix, package, version, binary = sys.argv[1:5]
-          package_json = os.path.join(prefix, "lib", "node_modules", package, "package.json")
-          installed = json.load(open(package_json, encoding="utf-8"))
+          prefix, package, version, platform_package, suffix, relative = sys.argv[1:7]
+          node_modules = os.path.join(prefix, "lib", "node_modules")
+          top = os.path.join(node_modules, package)
+          installed = json.load(open(os.path.join(top, "package.json"), encoding="utf-8"))
           if installed.get("name") != package or installed.get("version") != version:
               raise SystemExit("::error::the installed package is not the requested official release")
+          expected = version + suffix
+          matches = []
+          for candidate in (
+              os.path.join(top, "node_modules", platform_package),
+              os.path.join(node_modules, platform_package),
+          ):
+              if not os.path.normpath(candidate).endswith(os.path.join(*platform_package.split("/"))):
+                  continue
+              manifest = os.path.join(candidate, "package.json")
+              if not os.path.isfile(manifest):
+                  continue
+              metadata = json.load(open(manifest, encoding="utf-8"))
+              if metadata.get("version") != expected:
+                  continue
+              binary = os.path.join(candidate, *relative.split("/"))
+              if os.path.isfile(binary) and os.access(binary, os.X_OK):
+                  real = os.path.realpath(binary)
+                  if real not in matches:
+                      matches.append(real)
+          if len(matches) != 1:
+              raise SystemExit("::error::expected exactly one official platform artifact")
+          binary = matches[0]
           root = os.path.realpath(prefix)
-          target = os.path.realpath(binary)
-          if os.path.commonpath([root, target]) != root:
-              raise SystemExit("::error::the client binary resolves outside the synthetic root")
-          if not os.access(binary, os.X_OK):
-              raise SystemExit("::error::the installed client is not executable")
-          print("installed official package and binary under the synthetic root")
+          if os.path.commonpath([root, binary]) != root:
+              raise SystemExit("::error::the native client resolves outside the synthetic root")
+          if os.stat(binary).st_size < 1_000_000:
+              raise SystemExit("::error::the platform artifact is not the native binary")
+          print(binary)
           PY
-
-          version_profile="$ALLOTO_CLI_SMOKE_ROOT/c-version.sb"
-          printf '(version 1)\n(allow default)\n(deny network*)\n' >"$version_profile"
-          chmod 600 "$version_profile"
-          observed=$(env -i \
-            "HOME=$HOME" \
-            "CFFIXED_USER_HOME=$HOME" \
-            "TMPDIR=$TMPDIR" \
-            "TMP=$TMP" \
-            "TEMP=$TEMP" \
-            "XDG_CONFIG_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/config" \
-            "XDG_CACHE_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/cache" \
-            "XDG_DATA_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/data" \
-            "XDG_STATE_HOME=$ALLOTO_CLI_SMOKE_ROOT/app-state/state" \
-            "PATH=$clients/bin:$node_dir:/usr/bin:/bin:/usr/sbin:/sbin" \
-            "LANG=en_US.UTF-8" \
-            "LC_ALL=en_US.UTF-8" \
-            "TERM=dumb" \
-            "NO_COLOR=1" \
-            "CFPREFERENCES_AVOID_DAEMON=1" \
-            "DISABLE_AUTOUPDATER=1" \
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" \
-            /usr/bin/sandbox-exec -f "$version_profile" "$client_bin" --version 2>"$ALLOTO_CLI_SMOKE_ROOT/c-version.err")
-          case "$observed" in
-            *"$version"*) ;;
-            *)
-              echo "::error::the installed client did not report the registry version"
-              echo "observed: $observed"
-              exit 1
-              ;;
+          )
+          code=$?
+          set -e
+          printf 'artifact_resolve\t%s\n' "$code" >>"$install_log"
+          test "$code" -eq 0
+          test -n "$client_binary"
+          test -x "$client_binary"
+          case "$client_binary" in
+            "$ALLOTO_CLI_SMOKE_ROOT"/clients/*) ;;
+            *) echo "::error::the client binary is outside the synthetic clients root"; exit 1 ;;
           esac
-          observed=$(printf '%s\n' "$observed" | grep -F -m1 "$version")
-          test -n "$observed"
+          rm -rf "${clients:?}/bin"
+
+          profile_template="$ALLOTO_CLI_SMOKE_ROOT/c-profile.template"
+          test ! -L "$profile_template"
+          {
+            printf '(version 1)\n(allow default)\n(deny network*)\n'
+            printf '(allow network-outbound (remote ip "localhost:__PORT__"))\n'
+            printf '(deny network-outbound (socket-domain AF_INET6))\n'
+            for protected in \
+              "$original_home/.claude" \
+              "$original_home/.codex" \
+              "$original_home/.claude.json" \
+              "$original_home/Library/Application Support/Claude" \
+              "$original_home/Library/Application Support/Claude-3p" \
+              "$original_home/Library/Keychains" \
+              "$original_home/.ssh" \
+              "$original_home/.aws" \
+              "$original_home/.config/gcloud" \
+              "$original_home/.config/gh" \
+              "$original_home/.git-credentials" \
+              "$original_home/.netrc" \
+              "$original_home/.npmrc" \
+              "$original_home/.docker" \
+              "$ALLOTO_CLI_SMOKE_ROOT/c-canary"; do
+              printf '(deny file-read* (subpath "%s"))\n' "$protected"
+              printf '(deny file-write* (subpath "%s"))\n' "$protected"
+            done
+            printf '(deny mach-lookup (global-name "com.apple.securityd"))\n'
+            printf '(deny mach-lookup (global-name "com.apple.trustd"))\n'
+            printf '(deny mach-lookup (global-name "com.apple.trustd.agent"))\n'
+          } >"$profile_template"
+          chmod 600 "$profile_template"
 
           {
             printf 'ALLOTO_C_E2E_CLIENT=%s\n' "$CLIENT"
             printf 'ALLOTO_C_E2E_PACKAGE=%s\n' "$package"
             printf 'ALLOTO_C_E2E_VERSION=%s\n' "$version"
             printf 'ALLOTO_C_E2E_TARBALL=%s\n' "$tarball"
-            printf 'ALLOTO_C_E2E_BIN=%s\n' "$client_bin"
+            printf 'ALLOTO_C_E2E_CLIENT_BINARY=%s\n' "$client_binary"
+            printf 'ALLOTO_C_E2E_ALLOTO_BINARY=%s\n' "$alloto_binary"
+            printf 'ALLOTO_C_E2E_PROFILE_TEMPLATE=%s\n' "$profile_template"
             printf 'ALLOTO_C_E2E_NODE_DIR=%s\n' "$node_dir"
-            printf 'ALLOTO_C_E2E_OBSERVED=%s\n' "$observed"
           } >>"$GITHUB_ENV"
 
           {
@@ -1724,13 +1800,205 @@ jobs:
             echo ""
             echo "Client: \`$CLIENT\`"
             echo "Official source: \`$tarball\` (latest npm registry release \`$version\`)."
-            echo "Observed \`--version\`: \`$observed\`."
-            echo "The official install hook ran only under the private synthetic root and a"
-            echo "constructed npm environment; npm user/global config and proxy environment"
-            echo "were not read, and the real runner HOME was not used for install or version"
-            echo "launch."
+            echo "Platform artifact: \`$platform_package@$version$platform_version_suffix\`."
+            echo "Installed with \`--ignore-scripts\`; no package hook ran. The genuine native"
+            echo "platform binary was resolved under the synthetic clients root. No client was"
+            echo "launched in this step; the confined \`--version\` probe runs in the C proof lane."
+            echo "npm user/global config and proxy environment were not read, and the real"
+            echo "runner HOME was not used for install."
           } >>"$GITHUB_STEP_SUMMARY"
-          echo "official client installed and versioned before any prompt"
+          echo "official native client resolved without hooks; version probe deferred to confinement"
+
+      # C: prove the shared profile controls with owned canaries before any
+      # client launch. The exact same template is used by the real client step;
+      # only the allowed loopback port is substituted. No real config path is
+      # opened: file/Mach decisions use sandbox_check against the live policy.
+      - name: Prove the client sandbox controls (manual C only)
+        id: c_sandbox
+        if: inputs.client_e2e
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          test "${GITHUB_ACTIONS:-}" = "true"
+          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
+          test "${RUNNER_OS:-}" = "macOS"
+          test "${RUNNER_ARCH:-}" = "ARM64"
+          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
+          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
+          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
+          test -f "$template"
+          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
+          case "$original_home" in
+            /*) ;;
+            *) echo "::error::original runner HOME is unavailable"; exit 1 ;;
+          esac
+          case "$original_home" in
+            *'"'* | *\\*)
+              echo "::error::the original HOME cannot be quoted into a Seatbelt profile"
+              exit 1
+              ;;
+          esac
+
+          c="$ALLOTO_CLI_SMOKE_ROOT/c-sandbox"
+          test ! -L "$c"
+          rm -rf "$c"
+          mkdir -m 700 "$c"
+          canary="$ALLOTO_CLI_SMOKE_ROOT/c-canary"
+          test ! -L "$canary"
+          rm -rf "$canary"
+          mkdir -m 700 "$canary"
+          printf 'owned canary\n' >"$canary/file"
+          chmod 600 "$canary/file"
+          : >"$c/steps.log"
+
+          cat >"$c/listener.py" <<'PY'
+          import json
+          import socket
+          import sys
+          import threading
+
+          ready = sys.argv[1]
+          listeners = []
+
+          def bind(family, host, port):
+              listener = socket.socket(family, socket.SOCK_STREAM)
+              listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+              listener.bind((host, port))
+              listener.listen(4)
+              listeners.append(listener)
+              return listener
+
+          def serve(listener):
+              while True:
+                  connection, _ = listener.accept()
+                  connection.close()
+
+          ipv4_allowed = bind(socket.AF_INET, "127.0.0.1", 0)
+          allowed = ipv4_allowed.getsockname()[1]
+          bind(socket.AF_INET6, "::1", allowed)
+          ipv4_second = bind(socket.AF_INET, "127.0.0.1", 0)
+          second = ipv4_second.getsockname()[1]
+          bind(socket.AF_INET6, "::1", second)
+          with open(ready, "w", encoding="utf-8") as target:
+              json.dump({"allowed": allowed, "second": second}, target)
+          for listener in listeners:
+              threading.Thread(target=serve, args=(listener,), daemon=True).start()
+          threading.Event().wait()
+          PY
+          cat >"$c/probe.py" <<'PY'
+          import ctypes
+          import json
+          import os
+          import socket
+          import sys
+
+          ready, canary, original_home = sys.argv[1:4]
+          library = ctypes.CDLL("/usr/lib/libsandbox.1.dylib", use_errno=True)
+          check = library.sandbox_check
+          check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+          check.restype = ctypes.c_int
+          no_report = ctypes.c_int.in_dll(library, "SANDBOX_CHECK_NO_REPORT").value
+
+          def policy(operation, value, filter_type):
+              result = check(
+                  os.getpid(),
+                  operation.encode(),
+                  filter_type | no_report,
+                  ctypes.c_char_p(value.encode()),
+              )
+              return {0: "allowed", 1: "denied"}.get(result, "unproven")
+
+          checks = [
+              ("file-read-data", canary, "denied"),
+              ("file-read-metadata", canary, "denied"),
+              ("file-write-data", canary, "denied"),
+          ]
+          for relative in (".claude", ".codex", "Library/Keychains"):
+              path = os.path.join(original_home, relative)
+              checks.extend(
+                  [
+                      ("file-read-data", path, "denied"),
+                      ("file-read-metadata", path, "denied"),
+                      ("file-write-create", os.path.join(path, "alloto-canary"), "denied"),
+                  ]
+              )
+          claude_json = os.path.join(original_home, ".claude.json")
+          checks.extend(
+              [
+                  ("file-read-data", claude_json, "denied"),
+                  ("file-read-metadata", claude_json, "denied"),
+                  ("file-write-create", claude_json, "denied"),
+              ]
+          )
+          for operation, path, expected in checks:
+              if policy(operation, path, 1) != expected:
+                  raise SystemExit(f"::error::sandbox {operation} control failed")
+          for name, expected in (
+              ("com.apple.securityd", "denied"),
+              ("com.apple.system.opendirectoryd.libinfo", "allowed"),
+          ):
+              if policy("mach-lookup", name, 2) != expected:
+                  raise SystemExit("::error::sandbox mach-lookup control failed")
+
+          with open(ready, encoding="utf-8") as source:
+              ports = json.load(source)
+          for host, port, family, expected in (
+              ("127.0.0.1", ports["allowed"], socket.AF_INET, "allowed"),
+              ("::1", ports["allowed"], socket.AF_INET6, "denied"),
+              ("127.0.0.1", ports["second"], socket.AF_INET, "denied"),
+              ("::1", ports["second"], socket.AF_INET6, "denied"),
+              ("192.0.2.1", 9, socket.AF_INET, "denied"),
+          ):
+              probe = None
+              try:
+                  probe = socket.socket(family, socket.SOCK_STREAM)
+                  probe.settimeout(2)
+                  probe.connect((host, port))
+                  observed = "allowed"
+              except OSError as exc:
+                  if exc.errno not in (1, 13):
+                      raise SystemExit("::error::sandbox network control was ambiguous")
+                  observed = "denied"
+              finally:
+                  if probe is not None:
+                      probe.close()
+              if observed != expected:
+                  raise SystemExit(f"::error::sandbox network control failed for {host}:{port}")
+          print("sandbox file, mach and network controls passed")
+          PY
+
+          python3 "$c/listener.py" "$c/ports.json" &
+          listener_pid=$!
+          cleanup() {
+            kill "$listener_pid" 2>/dev/null || true
+            wait "$listener_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 100); do
+            if [ -s "$c/ports.json" ]; then
+              break
+            fi
+            sleep 0.1
+          done
+          test -s "$c/ports.json"
+          allowed=$(/usr/bin/python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["allowed"])' "$c/ports.json")
+          profile="$c/probe.sb"
+          sed "s|__PORT__|$allowed|g" "$template" >"$profile"
+          chmod 600 "$profile"
+          /usr/bin/sandbox-exec -f "$profile" /usr/bin/true
+          /usr/bin/sandbox-exec -f "$profile" /usr/bin/python3 \
+            "$c/probe.py" "$c/ports.json" "$canary/file" "$original_home"
+          printf 'sandbox_controls\t0\n' >>"$c/steps.log"
+          {
+            echo "### C sandbox controls (owned canaries)"
+            echo ""
+            echo "File and Mach decisions were queried with \`sandbox_check\`; no real"
+            echo "config path was opened. Network probes used owned IPv4 and IPv6 listeners."
+            echo "The exact port is reachable over IPv4 only; the same port over IPv6 is"
+            echo "denied, a second port is denied over both families, and TEST-NET egress"
+            echo "is denied."
+          } >>"$GITHUB_STEP_SUMMARY"
 
       # C: one actual official client, one inert prompt, twice (first and
       # restarted). Alloto's compiled test endpoint writes the managed config;
@@ -1738,6 +2006,7 @@ jobs:
       # network destination except the exact loopback fixture port. The child
       # environment is a constructed allowlist, not the runner environment.
       - name: Run the one-client official proof (manual C only)
+        id: c_run
         if: inputs.client_e2e
         shell: bash
         env:
@@ -1756,11 +2025,12 @@ jobs:
           test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
           test -n "${ALLOTO_C_E2E_CLIENT:-}"
           test "${ALLOTO_C_E2E_CLIENT}" = "$CLIENT"
-          test -n "${ALLOTO_C_E2E_BIN:-}"
+          test -n "${ALLOTO_C_E2E_CLIENT_BINARY:-}"
+          test -n "${ALLOTO_C_E2E_ALLOTO_BINARY:-}"
           test -n "${ALLOTO_C_E2E_VERSION:-}"
           test -n "${ALLOTO_C_E2E_TARBALL:-}"
+          test -n "${ALLOTO_C_E2E_PROFILE_TEMPLATE:-}"
           test -n "${ALLOTO_C_E2E_NODE_DIR:-}"
-          test -n "${ALLOTO_C_E2E_OBSERVED:-}"
           test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
           test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
           test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
@@ -1770,8 +2040,16 @@ jobs:
             codex) other='claude-code' ;;
             *) echo "::error::unsupported C client selection"; exit 1 ;;
           esac
-          bin="$ALLOTO_C_E2E_BIN"
-          test -x "$bin"
+          alloto_binary="$ALLOTO_C_E2E_ALLOTO_BINARY"
+          client_binary="$ALLOTO_C_E2E_CLIENT_BINARY"
+          test "$alloto_binary" = "$GITHUB_WORKSPACE/target/debug/alloto-desktop"
+          test -x "$alloto_binary"
+          test -x "$client_binary"
+          case "$client_binary" in
+            "$ALLOTO_CLI_SMOKE_ROOT"/clients/*) ;;
+            *) echo "::error::the official client is outside the synthetic clients root"; exit 1 ;;
+          esac
+          test "$alloto_binary" != "$client_binary"
 
           home="$HOME"
           state_root="$ALLOTO_CLI_SMOKE_ROOT/app-state"
@@ -1906,7 +2184,7 @@ jobs:
           )
 
           set +e
-          "${setup_env[@]}" "$bin" configure --client "$client" --key-stdin \
+          "${setup_env[@]}" "$alloto_binary" configure --client "$client" --key-stdin \
             <"$c/key" >"$c/configure.json" 2>"$c/configure.err"
           configure_code=$?
           set -e
@@ -1978,46 +2256,29 @@ jobs:
           PY
           fi
 
+          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
+          test -f "$template"
+          test ! -L "$template"
+          test "$(grep -c '__PORT__' "$template")" -eq 1
           profile="$c/client.sb"
           test ! -L "$profile"
-          {
-            printf '(version 1)\n'
-            printf '(allow default)\n'
-            printf '(deny network*)\n'
-            printf '(allow network-outbound (remote ip "localhost:%s"))\n' "$port"
-            for protected in \
-              "$original_home/.claude" \
-              "$original_home/.codex" \
-              "$original_home/Library/Application Support/Claude" \
-              "$original_home/Library/Application Support/Claude-3p" \
-              "$original_home/Library/Keychains" \
-              "$original_home/.ssh" \
-              "$original_home/.aws" \
-              "$original_home/.config/gcloud" \
-              "$original_home/.config/gh" \
-              "$original_home/.git-credentials" \
-              "$original_home/.netrc" \
-              "$original_home/.npmrc" \
-              "$original_home/.docker"; do
-              printf '(deny file-read* (subpath "%s"))\n' "$protected"
-              printf '(deny file-write* (subpath "%s"))\n' "$protected"
-            done
-          } >"$profile"
+          sed "s|__PORT__|$port|g" "$template" >"$profile"
           chmod 600 "$profile"
           /usr/bin/sandbox-exec -f "$profile" /usr/bin/true
+          printf 'profile\t0\n' >>"$c/steps.log"
 
           run_client() {
             label=$1
-            /usr/bin/python3 - "$profile" "$client" "$bin" "$home" "$state_root" \
-              "$ALLOTO_CLI_SMOKE_ROOT/clients" "$ALLOTO_C_E2E_NODE_DIR" "$work" \
-              "$empty_mcp" "$c" "$label" <<'PY'
+            mode=$2
+            /usr/bin/python3 - "$profile" "$client" "$client_binary" "$home" "$state_root" \
+              "$ALLOTO_C_E2E_NODE_DIR" "$work" "$empty_mcp" "$c" "$label" "$mode" <<'PY'
           import os
           import signal
           import subprocess
           import sys
 
-          profile, kind, binary, home, state, clients, node_dir, work, empty_mcp, outdir, label = sys.argv[1:12]
-          prompt = "Reply with exactly this line and do not use tools: Alloto loopback fixture response."
+          profile, kind, binary, home, state, node_dir, work, empty_mcp, outdir, label, mode = sys.argv[1:12]
+          prompt = "Return the fixed local test acknowledgment and nothing else. Do not use tools."
           tmp = os.path.normpath(os.path.join(home, "..", "tmp"))
           env = {
               "HOME": home,
@@ -2031,7 +2292,7 @@ jobs:
               "XDG_STATE_HOME": state + "/state",
               "CLAUDE_CODE_TMPDIR": tmp,
               "CLAUDE_TMPDIR": tmp,
-              "PATH": clients + "/bin:" + node_dir + ":/usr/bin:/bin:/usr/sbin:/sbin",
+              "PATH": os.path.dirname(binary) + ":" + node_dir + ":/usr/bin:/bin:/usr/sbin:/sbin",
               "LANG": "en_US.UTF-8",
               "LC_ALL": "en_US.UTF-8",
               "TERM": "dumb",
@@ -2043,14 +2304,19 @@ jobs:
               "DISABLE_ERROR_REPORTING": "1",
               "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
           }
-          if kind == "claude-code":
+          if mode == "version":
+              command = [binary, "--version"]
+              timeout = 180
+          elif kind == "claude-code":
               command = [binary, "-p", "--output-format", "text", "--tools", "",
                          "--permission-mode", "dontAsk", "--strict-mcp-config",
                          "--mcp-config", empty_mcp, prompt]
+              timeout = 180
           else:
               command = [binary, "exec", "--json", "--skip-git-repo-check",
-                         "--strict-config", "--dangerously-bypass-approvals-and-sandbox",
+                         "--strict-config", "--sandbox", "read-only",
                          "-C", work, prompt]
+              timeout = 180
           out_path = os.path.join(outdir, label + ".out")
           err_path = os.path.join(outdir, label + ".err")
           with open(out_path, "wb") as out, open(err_path, "wb") as err:
@@ -2064,7 +2330,7 @@ jobs:
                   start_new_session=True,
               )
               try:
-                  code = proc.wait(timeout=180)
+                  code = proc.wait(timeout=timeout)
               except subprocess.TimeoutExpired:
                   os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                   proc.wait()
@@ -2077,13 +2343,22 @@ jobs:
           }
 
           set +e
-          run_client first
+          run_client version version
+          version_code=$?
+          set -e
+          printf 'version\t%s\n' "$version_code" >>"$c/steps.log"
+          test "$version_code" -eq 0
+          observed=$(grep -F -m1 "$ALLOTO_C_E2E_VERSION" "$c/version.out" || true)
+          test -n "$observed"
+
+          set +e
+          run_client first prompt
           first_code=$?
           set -e
           printf 'run_first\t%s\n' "$first_code" >>"$c/steps.log"
           test "$first_code" -eq 0
           set +e
-          run_client restarted
+          run_client restarted prompt
           restarted_code=$?
           set -e
           printf 'run_restarted\t%s\n' "$restarted_code" >>"$c/steps.log"
@@ -2094,9 +2369,27 @@ jobs:
           case "$first_pid:$restarted_pid" in
             *[!0-9:]* | :* | *:) echo "::error::a client pid is not numeric"; exit 1 ;;
           esac
-          test "$first_pid" != "$restarted_pid"
-          grep -Fq "Alloto loopback fixture response." "$c/first.out"
-          grep -Fq "Alloto loopback fixture response." "$c/restarted.out"
+          if [ "$first_pid" != "$restarted_pid" ]; then
+            pids_code=0
+          else
+            pids_code=1
+          fi
+          printf 'pids_distinct\t%s\n' "$pids_code" >>"$c/steps.log"
+          test "$pids_code" -eq 0
+          if grep -Fq "Alloto loopback fixture response." "$c/first.out"; then
+            first_marker=0
+          else
+            first_marker=1
+          fi
+          printf 'first_marker\t%s\n' "$first_marker" >>"$c/steps.log"
+          test "$first_marker" -eq 0
+          if grep -Fq "Alloto loopback fixture response." "$c/restarted.out"; then
+            restarted_marker=0
+          else
+            restarted_marker=1
+          fi
+          printf 'restarted_marker\t%s\n' "$restarted_marker" >>"$c/steps.log"
+          test "$restarted_marker" -eq 0
           if [ "$client" = "codex" ]; then
             if grep -Eq '"type": *"(command_execution|mcp_tool_call|file_change|web_search)"' \
               "$c/first.out" "$c/restarted.out"; then
@@ -2105,7 +2398,7 @@ jobs:
             fi
           fi
           set +e
-          "${setup_env[@]}" "$bin" undo --client "$client" \
+          "${setup_env[@]}" "$alloto_binary" undo --client "$client" \
             </dev/null >"$c/undo.json" 2>"$c/undo.err"
           undo_code=$?
           set -e
@@ -2135,9 +2428,9 @@ jobs:
           print("undo report ok")
           PY
           /usr/bin/python3 - "$c/key" "$c/first.out" "$c/first.err" \
-            "$c/restarted.out" "$c/restarted.err" "$c/configure.json" \
-            "$c/configure.err" "$c/undo.json" "$c/undo.err" \
-            "$ALLOTO_CLI_SMOKE_ROOT/c-version.err" <<'PY'
+            "$c/restarted.out" "$c/restarted.err" "$c/version.out" \
+            "$c/version.err" "$c/configure.json" "$c/configure.err" \
+            "$c/undo.json" "$c/undo.err" <<'PY'
           import pathlib
           import sys
 
@@ -2161,6 +2454,7 @@ jobs:
               exit 1
             }
           fi
+          printf 'bytes\t0\n' >>"$c/steps.log"
           /usr/bin/python3 - "$claude" "$codex" "$auth" "$claude_dir" "$codex_dir" "$state" <<'PY'
           import os
           import stat
@@ -2201,14 +2495,19 @@ jobs:
                           raise SystemExit("::error::a restored state file is accessible to group/other")
           print("restored config/auth bytes and owner-only modes")
           PY
+          printf 'modes\t0\n' >>"$c/steps.log"
           printf 'restore\t0\n' >>"$c/steps.log"
+          orig_claude=$(shasum -a 256 "$c/claude.original" | awk '{print $1}')
+          orig_codex=$(shasum -a 256 "$c/codex.original" | awk '{print $1}')
+          orig_auth=$(shasum -a 256 "$c/auth.original" | awk '{print $1}')
 
           {
             echo "### Official client end-to-end proof (C, manual dispatch)"
             echo ""
             echo "Client: \`$client\`"
             echo "Official source: \`$ALLOTO_C_E2E_TARBALL\` (latest npm registry release \`$ALLOTO_C_E2E_VERSION\`)."
-            echo "Observed \`--version\`: \`$ALLOTO_C_E2E_OBSERVED\`."
+            echo "Observed \`--version\`: \`$observed\` (run only inside the proven boundary;"
+            echo "the same template's file/Mach and exact-port network controls passed the owned canaries first)."
             echo "Runner markers: \`GITHUB_ACTIONS=true\`, \`RUNNER_ENVIRONMENT=github-hosted\`, \`RUNNER_OS=macOS\`, \`RUNNER_ARCH=ARM64\`."
             echo "The shared post step hashes the original \`.claude\`, \`.codex\`, and \`Library/Application Support/Claude*\` paths before and after."
             echo ""
@@ -2216,40 +2515,100 @@ jobs:
             echo "| --- | --- |"
             awk -F '\t' '{ printf "| `%s` | %s |\n", $1, $2 }' "$c/steps.log"
             echo ""
-            echo "Clients executed: 1/2. Not executed in this dispatch: \`$other\`."
-            echo "First pid: $first_pid; restarted pid: $restarted_pid (distinct processes)."
-            echo "Expected fixture model: \`alloto-loopback-fixture-model\`; protocol:"
+            echo "Commands: \`$client_binary --version\`; prompt run:"
             if [ "$client" = "claude-code" ]; then
-              echo "\`/v1/messages\` (Anthropic Messages)."
+              echo "\`claude -p --output-format text --tools \"\" --permission-mode dontAsk --strict-mcp-config --mcp-config <empty> <inert prompt>\`."
+              echo "First: exit \`$first_code\`, pid \`$first_pid\`; restarted: exit \`$restarted_code\`, pid \`$restarted_pid\`; distinct processes."
             else
-              echo "\`/v1/responses\` (OpenAI Responses)."
+              echo "\`codex exec --json --skip-git-repo-check --strict-config --sandbox read-only -C <work> <inert prompt>\`."
+              echo "First: exit \`$first_code\`, pid \`$first_pid\`; restarted: exit \`$restarted_code\`, pid \`$restarted_pid\`; distinct processes."
             fi
+            echo "Observed route/model: authenticated fixture response on \`$client\`'s protocol, model \`alloto-loopback-fixture-model\`, reply marker present in both runs."
+            echo "Clients executed: 1/2. Not executed in this dispatch: \`$other\`."
             if [ "${B_SELECTED:-false}" = "true" ]; then
               echo "The B CLI setup smoke also ran in this dispatch."
             else
               echo "The B CLI setup smoke was not run (\`cli_setup_smoke=false\`)."
             fi
             echo ""
+            echo "Undo byte comparison: claude sha256 \`$orig_claude\`; codex sha256 \`$orig_codex\`; auth sha256 \`$orig_auth\`; all restored files match these originals."
+            echo "Proven canary denials: owned file read/metadata/write, real \`.claude\`/\`.codex\`/\`.claude.json\`/Keychains, securityd Mach lookup, same-port IPv6, second-port IPv4/IPv6, and external TEST-NET; the exact allowed port works over IPv4."
             echo "Alloto's compiled test endpoint wrote the managed key/base/model; no CLI"
             echo "or environment key/base/model override was passed to the client. Claude's model"
             echo "was the pre-existing synthetic settings value that Alloto preserved; Codex's"
-            echo "model came from the loopback catalog through Alloto. The first and restarted"
-            echo "client processes have distinct pids and both received the fixture response."
+            echo "model came from the loopback catalog through Alloto."
             echo "The outer Seatbelt allowed only \`localhost:$port\`; no other network was"
             echo "reachable. The fixture accepted only the synthetic bearer, expected model,"
-            echo "and client protocol, and never logged the Authorization value. Undo restored"
-            echo "the original config/auth bytes and owner-only modes."
+            echo "and client protocol, and never logged the Authorization value."
             if [ "$client" = "claude-code" ]; then
               echo "Claude ran with all built-in tools disabled; the prompt was inert."
             else
-              echo "Codex's own inner sandbox was disabled only because this outer Seatbelt is"
-              echo "the actual boundary; the prompt was inert and the JSON event stream contains"
-              echo "no tool action."
+              echo "Codex ran with native read-only sandboxing and approvals never, without a bypass flag."
             fi
           } >>"$GITHUB_STEP_SUMMARY"
           echo "official client proof completed; undo restored original bytes and modes"
 
       - *hosted_post
+
+      - name: Report manual job outcomes
+        if: always() && (inputs.cli_setup_smoke || inputs.client_e2e)
+        shell: bash
+        env:
+          PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          B_OUTCOME: ${{ steps.b_smoke.outcome }}
+          C_INSTALL_OUTCOME: ${{ steps.c_install.outcome }}
+          C_SANDBOX_OUTCOME: ${{ steps.c_sandbox.outcome }}
+          C_RUN_OUTCOME: ${{ steps.c_run.outcome }}
+          CLIENT: ${{ inputs.client_e2e_client }}
+          B_SELECTED: ${{ inputs.cli_setup_smoke }}
+          C_SELECTED: ${{ inputs.client_e2e }}
+        run: |
+          set -euo pipefail
+          other='claude-code'
+          if [ "$CLIENT" = "claude-code" ]; then
+            other='codex'
+          fi
+          {
+            echo "### Manual job outcome ledger"
+            echo ""
+            echo "| Stage | Outcome |"
+            echo "| --- | --- |"
+            printf '| Prepare | %s |\n' "$PREPARE_OUTCOME"
+            printf '| Build | %s |\n' "$BUILD_OUTCOME"
+            printf '| B smoke | %s |\n' "$B_OUTCOME"
+            printf '| C install | %s |\n' "$C_INSTALL_OUTCOME"
+            printf '| C sandbox controls | %s |\n' "$C_SANDBOX_OUTCOME"
+            printf '| C proof | %s |\n' "$C_RUN_OUTCOME"
+            echo ""
+            if [ "$B_SELECTED" = "true" ]; then
+              echo "B requested: \`true\`; outcome above. B fail behavior is unchanged."
+            else
+              echo "B not executed: \`cli_setup_smoke=false\`."
+            fi
+            if [ "$C_SELECTED" = "true" ]; then
+              echo "C selected client: \`$CLIENT\`."
+              echo "C client not executed in this dispatch: \`$other\`."
+              found=false
+              for part in c-install c-sandbox c-proof; do
+                log="${ALLOTO_CLI_SMOKE_ROOT:-}/$part/steps.log"
+                if [ -n "${ALLOTO_CLI_SMOKE_ROOT:-}" ] && [ -f "$log" ]; then
+                  found=true
+                  echo ""
+                  echo "C command rows ($part) recorded before the step ended:"
+                  echo ""
+                  echo "| Command | Exit |"
+                  echo "| --- | --- |"
+                  awk -F '\t' '{ printf "| `%s` | %s |\n", $1, $2 }' "$log"
+                fi
+              done
+              if [ "$found" = "false" ]; then
+                echo "C command rows: none (the C proof did not reach its ledger; see step log)."
+              fi
+            else
+              echo "C not executed: \`client_e2e=false\`."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
 
   # The real fail-closed aggregate. It is not path-scoped itself: it always
   # inspects every upstream result. `always()` is essential; without it an
