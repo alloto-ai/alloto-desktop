@@ -2,18 +2,20 @@
 #
 # Dispatch this workflow from `main` only. One dispatch runs both latest
 # official clients as independent hosted macOS 15 Intel jobs: install the
-# published darwin-x64 package with `--ignore-scripts`, prove the reviewed
-# isolation controls, then drive the actual client through the compiled
-# test-endpoint setup CLI and the #74 loopback fixture inside a default-deny
-# Seatbelt. It runs no screenshot image matrix, never joins `ci-gate`, and has
-# no cross-client cancellation or dependency: `fail-fast: false` keeps the other
-# client running when one fails.
+# published darwin-x64 package with `--ignore-scripts`, then drive the actual
+# client through the compiled test-endpoint setup CLI and the #74 loopback
+# fixture. Isolation is the fresh ephemeral GitHub-hosted runner itself; this
+# workflow adds no outer OS sandbox or policy canary. It runs no screenshot
+# image matrix, never joins `ci-gate`, and has no cross-client cancellation or
+# dependency: `fail-fast: false` keeps the other client running when one fails.
 #
 # The workflow is dispatch-only, so it is default-off: nothing runs on push,
 # pull request or schedule. It reads `contents: read`, uses no secrets, and only
 # hosted runners. The real runner home is hashed before and after; every
 # install, client state, temp and CLI path lives under a private synthetic root
-# directly beneath `RUNNER_TEMP`.
+# directly beneath `RUNNER_TEMP`. The client keeps its ordinary official
+# read-only, no-tools and non-interactive approval settings. Absence of client
+# telemetry is not claimed merely because the fixture observed the requests.
 
 name: desktop-official-client-acceptance
 
@@ -267,7 +269,7 @@ jobs:
       # package. npm reads only empty private user/global config files created
       # in the synthetic root, no ambient proxy environment is forwarded, and
       # HOME and the cache are the synthetic root, never the runner home. The
-      # bounded `--version` probe runs later inside the proven client sandbox.
+      # bounded `--version` probe runs later in the client proof lane.
       - name: Select and install the latest official darwin-x64 client
         id: c_install
         shell: bash
@@ -479,49 +481,6 @@ jobs:
           /usr/bin/file -b "$client_binary" | grep -q 'Mach-O 64-bit executable x86_64'
           rm -rf "${clients:?}/bin"
 
-          profile_template="$ALLOTO_CLI_SMOKE_ROOT/c-profile.template"
-          test ! -L "$profile_template"
-          cat >"$profile_template" <<'SB'
-          (version 1)
-          (deny default)
-          ; libignition opens / itself to bootstrap dyld; this is not a subpath.
-          (allow file-read* (literal "/") (literal "/dev/null") (literal "/dev/urandom"))
-          (allow file-read* file-map-executable
-            (subpath "/System/Library") (subpath "/usr/lib")
-            (subpath "/System/Cryptexes/OS/System/Library/dyld")
-            (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-            (literal (param "EXEC")))
-          (allow file-read-metadata (literal "/System") (literal "/usr"))
-          (allow process-exec (literal (param "EXEC")))
-          (allow process-info* (target self))
-          ; libc getpagesize() reads the legacy HW_PAGESIZE MIB by number,
-          ; whose XNU name is hw.pagesize_compat rather than hw.pagesize.
-          (allow sysctl-read (sysctl-name "hw.ncpu" "hw.activecpu" "hw.logicalcpu"
-            "hw.logicalcpu_max" "hw.physicalcpu" "hw.physicalcpu_max" "hw.memsize"
-            "hw.pagesize" "hw.pagesize_compat" "hw.cachelinesize" "hw.machine"
-            "hw.cputype" "hw.cpusubtype" "kern.osrelease" "kern.osversion"
-            "kern.ostype" "kern.osproductversion"))
-          (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
-          (allow file-read* (subpath (param "STATE")) (literal (param "WORK"))
-            (literal (param "READONLY")))
-          (allow file-write* (subpath (string-append (param "STATE") "/home"))
-            (subpath (string-append (param "STATE") "/tmp"))
-            (subpath (string-append (param "STATE") "/xdg")))
-          (deny file-write*
-            (literal (string-append (param "STATE") "/home"))
-            (literal (string-append (param "STATE") "/tmp"))
-            (literal (string-append (param "STATE") "/xdg"))
-            (literal (string-append (param "STATE") "/home/.claude/settings.json"))
-            (literal (string-append (param "STATE") "/home/.codex/config.toml"))
-            (literal (string-append (param "STATE") "/home/.codex/auth.json")))
-          (deny file-write-unlink
-            (literal (string-append (param "STATE") "/home/.claude"))
-            (literal (string-append (param "STATE") "/home/.codex")))
-          (deny file-link)
-          (allow network-outbound
-            (require-all (remote tcp (param "ENDPOINT")) (socket-domain AF_INET)))
-          SB
-          chmod 600 "$profile_template"
           printf '%s\t0\n' "$phase" >>"$install_log"
 
           {
@@ -531,7 +490,6 @@ jobs:
             printf 'ALLOTO_C_E2E_TARBALL=%s\n' "$tarball"
             printf 'ALLOTO_C_E2E_CLIENT_BINARY=%s\n' "$client_binary"
             printf 'ALLOTO_C_E2E_ALLOTO_BINARY=%s\n' "$alloto_binary"
-            printf 'ALLOTO_C_E2E_PROFILE_TEMPLATE=%s\n' "$profile_template"
           } >>"$GITHUB_ENV"
 
           {
@@ -542,195 +500,19 @@ jobs:
             echo "Platform artifact: \`$platform_package@$version$platform_version_suffix\`."
             echo "Installed with \`--ignore-scripts\`; no package hook ran. The genuine"
             echo "darwin-x64 Mach-O platform binary was resolved under the synthetic clients"
-            echo "root. No client was launched in this step; the confined \`--version\` probe"
+            echo "root. No client was launched in this step; the \`--version\` probe"
             echo "runs in the client proof lane. npm read only empty private"
             echo "user/global config files in the synthetic root, no ambient"
             echo "proxy environment was forwarded, and the real runner HOME"
             echo "was not used for install."
           } >>"$GITHUB_STEP_SUMMARY"
-          echo "official darwin-x64 client resolved without hooks; version probe deferred to confinement"
-
-      # Exercise the shared profile against owned canaries before launching a client.
-      - name: Prove the client sandbox controls
-        id: c_sandbox
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          root="$ALLOTO_CLI_SMOKE_ROOT"
-          log="$root/c-sandbox.steps"
-          phase=sandbox_preflight
-          trap 'printf "%s\t%d\n" "$phase" "$?" >>"$log"' ERR
-          test "${GITHUB_ACTIONS:-}" = "true"
-          test "${RUNNER_ENVIRONMENT:-}" = "github-hosted"
-          test "${RUNNER_OS:-}" = "macOS"
-          test "${RUNNER_ARCH:-}" = "X64"
-          test -n "${ALLOTO_CLI_SMOKE_ROOT:-}"
-          test "$HOME" = "$ALLOTO_CLI_SMOKE_ROOT/home"
-          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
-          test -f "$template"
-          original_home="${HOSTED_WRITE_ORIGINAL_HOME:-}"
-          [[ "$original_home" = /* ]]
-          c="$root/c-sandbox"
-          state="$c/client-state"
-          mkdir -m 700 "$c" "$state" "$state/home" "$state/tmp" "$state/xdg" "$c/trusted"
-          mkdir -m 700 "$state/home/.codex"
-          printf 'owned canary\n' >"$state/tmp/allowed"
-          cp "$state/tmp/allowed" "$c/trusted/canary"
-          cp "$state/tmp/allowed" "$c/unlisted"
-          cp "$state/tmp/allowed" "$state/home/.codex/config.toml"
-
-          cat >"$c/listener.py" <<'PY'
-          import json
-          import socket
-          import sys
-
-          ready = sys.argv[1]
-          listeners = []
-
-          def bind(family, host, port):
-              listener = socket.socket(family, socket.SOCK_STREAM)
-              listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-              listener.bind((host, port))
-              listener.listen(4)
-              listeners.append(listener)
-              return listener
-
-          def serve(listener):
-              while True:
-                  connection, _ = listener.accept()
-                  connection.close()
-
-          ipv4_allowed = bind(socket.AF_INET, "127.0.0.1", 0)
-          allowed = ipv4_allowed.getsockname()[1]
-          bind(socket.AF_INET6, "::1", allowed)
-          ipv4_second = bind(socket.AF_INET, "127.0.0.1", 0)
-          second = ipv4_second.getsockname()[1]
-          bind(socket.AF_INET6, "::1", second)
-          udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-          udp.bind(("127.0.0.1", allowed))
-          with open(ready, "w", encoding="utf-8") as target:
-              json.dump({"allowed": allowed, "second": second}, target)
-          serve(ipv4_allowed)
-          PY
-
-          python3 "$c/listener.py" "$c/ports.json" &
-          listener_pid=$!
-          cleanup() {
-            kill "$listener_pid" 2>/dev/null || true
-            wait "$listener_pid" 2>/dev/null || true
-          }
-          trap cleanup EXIT
-          for _ in $(seq 1 100); do
-            if [ -s "$c/ports.json" ]; then
-              break
-            fi
-            sleep 0.1
-          done
-          test -s "$c/ports.json"
-          IFS=$'\t' read -r allowed second < <(/usr/bin/python3 -c \
-            'import json,sys; p=json.load(open(sys.argv[1])); print(p["allowed"], p["second"], sep="\t")' "$c/ports.json")
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=canary_compile
-          /usr/bin/clang -Wall -Wextra -Werror -x c - -o "$c/probe" <<'C'
-          #include <arpa/inet.h>
-          #include <assert.h>
-          #include <dlfcn.h>
-          #include <errno.h>
-          #include <fcntl.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/sysctl.h>
-          #include <unistd.h>
-
-          static void deny(int result) {
-              assert(result == -1 && (errno == EPERM || errno == EACCES));
-          }
-
-          static void network(int domain, int type, int port, int expected) {
-              struct sockaddr_in v4 = {.sin_family = AF_INET, .sin_port = htons(port)};
-              struct sockaddr_in6 v6 = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
-              assert(inet_pton(AF_INET, "127.0.0.1", &v4.sin_addr) == 1);
-              assert(inet_pton(AF_INET6, "::1", &v6.sin6_addr) == 1);
-              int fd = socket(domain, type, 0);
-              assert(fd >= 0);
-              int rc = domain == AF_INET ? connect(fd, (void *)&v4, sizeof v4)
-                                        : connect(fd, (void *)&v6, sizeof v6);
-              if (expected) assert(rc == 0); else deny(rc);
-              close(fd);
-          }
-
-          int main(int argc, char **argv) {
-              assert(argc == 9);
-              long page_size = sysconf(_SC_PAGESIZE);
-              assert(page_size > 0 && (page_size & (page_size - 1)) == 0);
-              int maxproc = 0;
-              size_t maxproc_size = sizeof maxproc;
-              errno = 0;
-              assert(sysctlbyname("kern.maxproc", &maxproc, &maxproc_size, NULL, 0) == -1);
-              assert(errno == EPERM || errno == EACCES);
-              void *lib = dlopen("/usr/lib/libsandbox.1.dylib", RTLD_NOW);
-              assert(lib);
-              int (*check)(pid_t, const char *, int, ...) = dlsym(lib, "sandbox_check");
-              const int *quiet = dlsym(lib, "SANDBOX_CHECK_NO_REPORT");
-              assert(check && quiet);
-              const char *ops[] = {"file-read-data", "file-read-metadata", "file-write-create"};
-              // Real runner state is queried only by policy, never opened.
-              for (int i = 0; i < 3; i++) {
-                  assert(check(getpid(), ops[i], *quiet | 1, argv[4]) == 1);
-                  assert(check(getpid(), ops[i], *quiet | 1, argv[5]) == 1);
-              }
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.securityd") == 1);
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.cfprefsd.agent") == 1);
-              assert(check(getpid(), "mach-lookup", *quiet | 2, "com.apple.system.opendirectoryd.libinfo") == 0);
-              deny(open(argv[3], O_RDONLY));
-              char byte = 0;
-              int fd = open(argv[1], O_RDWR);
-              assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'o');
-              assert(pwrite(fd, "Y", 1, 0) == 1 && pread(fd, &byte, 1, 0) == 1 && byte == 'Y');
-              close(fd);
-              fd = open(argv[2], O_RDONLY);
-              assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == 'o');
-              close(fd);
-              deny(truncate(argv[2], 0));
-              deny(unlink(argv[2]));
-              assert(check(getpid(), "file-link", *quiet | 1, argv[2]) == 1);
-              deny(truncate(argv[8], 0));
-              deny(unlink(argv[8]));
-              pid_t child = fork();
-              if (child == 0) _exit(1);
-              deny(child);
-              int port = atoi(argv[6]);
-              network(AF_INET, SOCK_STREAM, port, 1);
-              network(AF_INET, SOCK_STREAM, atoi(argv[7]), 0);
-              network(AF_INET6, SOCK_STREAM, port, 0);
-              network(AF_INET, SOCK_DGRAM, port, 0);
-          }
-          C
-          printf '%s\t0\n' "$phase" >>"$log"
-          phase=sandbox_controls
-          /usr/bin/env -i "HOME=$state/home" PATH=/usr/bin:/bin /usr/bin/sandbox-exec \
-            -D "EXEC=$c/probe" -D "STATE=$state" -D "WORK=$state" \
-            -D "READONLY=$c/trusted/canary" -D "ENDPOINT=localhost:$allowed" -f "$template" \
-            "$c/probe" "$state/tmp/allowed" "$c/trusted/canary" "$c/unlisted" \
-            "$original_home/alloto-unlisted-policy-canary" "$original_home/.claude/alloto-policy-canary" \
-            "$allowed" "$second" "$state/home/.codex/config.toml"
-          cmp -s "$c/trusted/canary" "$c/unlisted"
-          cmp -s "$state/home/.codex/config.toml" "$c/unlisted"
-          printf '%s\t0\n' "$phase" >>"$log"
-          {
-            echo "### C sandbox controls (owned canaries)"
-            echo ""
-            echo "Runner-state/Mach policies and owned read, write and destructive canaries passed."
-            echo "All network probes used owned listeners: only the selected IPv4 TCP port worked."
-          } >>"$GITHUB_STEP_SUMMARY"
+          echo "official darwin-x64 client resolved without hooks; version probe deferred to the proof lane"
 
       # One actual official client, one inert prompt, twice (first and
       # restarted). Alloto's compiled test endpoint writes the managed config;
-      # the client is then launched inside an outer Seatbelt that denies every
-      # network destination except the exact loopback fixture port. The child
-      # environment is a constructed allowlist, not the runner environment.
+      # the client then runs with its own read-only, no-tools and non-interactive
+      # approval settings on the ephemeral runner. The child environment is a
+      # constructed allowlist, not the runner environment.
       - name: Run the official client proof
         id: c_run
         shell: bash
@@ -759,7 +541,6 @@ jobs:
           test -n "${ALLOTO_C_E2E_ALLOTO_BINARY:-}"
           test -n "${ALLOTO_C_E2E_VERSION:-}"
           test -n "${ALLOTO_C_E2E_TARBALL:-}"
-          test -n "${ALLOTO_C_E2E_PROFILE_TEMPLATE:-}"
           test ! -L "$ALLOTO_CLI_SMOKE_ROOT"
           test "$(stat -f '%u' "$ALLOTO_CLI_SMOKE_ROOT")" = "$(id -u)"
           test "$(stat -f '%Lp' "$ALLOTO_CLI_SMOKE_ROOT")" = "700"
@@ -966,9 +747,7 @@ jobs:
           fi
           printf '%s\t0\n' "$phase" >>"$log"
 
-          template="$ALLOTO_C_E2E_PROFILE_TEMPLATE"
-          phase=profile
-          test -f "$template" && test ! -L "$template" || false
+          phase=client_state
           if [ "$client" = claude-code ]; then
             mkdir -m 700 "$client_state/home/.claude"
             cp -p "$claude" "$client_state/home/.claude/settings.json"
@@ -978,8 +757,8 @@ jobs:
           fi
           printf '%s\t0\n' "$phase" >>"$log"
           trap - ERR
-          /usr/bin/python3 - "$template" "$client" "$client_binary" "$client_state" \
-            "$work" "$empty_mcp" "$c" "$port" "$ALLOTO_C_E2E_VERSION" "$log" <<'PY'
+          /usr/bin/python3 - "$client" "$client_binary" "$client_state" \
+            "$work" "$empty_mcp" "$c" "$ALLOTO_C_E2E_VERSION" "$log" <<'PY'
           import json
           import os
           from pathlib import Path
@@ -988,16 +767,14 @@ jobs:
           import subprocess
           import sys
 
-          profile, kind, binary, state, work, empty_mcp, outdir, port, version, log = sys.argv[1:11]
+          kind, binary, state, work, empty_mcp, outdir, version, log = sys.argv[1:9]
           home, tmp, xdg = (state + "/" + name for name in ("home", "tmp", "xdg"))
           outdir = Path(outdir)
           config = json.loads((outdir / "loopback.json").read_text())
           key = config["api_key"].encode()
           expected_model = "alloto-loopback-fixture-model"
           path = "/v1/messages" if kind == "claude-code" else "/v1/responses"
-          prefix = ["/usr/bin/sandbox-exec", "-f", profile, "-D", f"EXEC={binary}",
-                    "-D", f"STATE={state}", "-D", f"WORK={work}", "-D", f"READONLY={empty_mcp}",
-                    "-D", f"ENDPOINT=localhost:{port}", binary]
+          prefix = [binary]
           env = {
               "HOME": home,
               "CFFIXED_USER_HOME": home,
@@ -1268,7 +1045,6 @@ jobs:
           PREPARE_OUTCOME: ${{ steps.prepare.outcome }}
           BUILD_OUTCOME: ${{ steps.build.outcome }}
           C_INSTALL_OUTCOME: ${{ steps.c_install.outcome }}
-          C_SANDBOX_OUTCOME: ${{ steps.c_sandbox.outcome }}
           C_RUN_OUTCOME: ${{ steps.c_run.outcome }}
           C_UNDO_OUTCOME: ${{ steps.c_undo.outcome }}
         run: |
@@ -1281,7 +1057,6 @@ jobs:
             printf '| Prepare | %s |\n' "$PREPARE_OUTCOME"
             printf '| Build | %s |\n' "$BUILD_OUTCOME"
             printf '| Client install | %s |\n' "$C_INSTALL_OUTCOME"
-            printf '| Sandbox controls | %s |\n' "$C_SANDBOX_OUTCOME"
             printf '| Client proof | %s |\n' "$C_RUN_OUTCOME"
             printf '| Undo | %s |\n' "$C_UNDO_OUTCOME"
             echo ""
@@ -1298,8 +1073,7 @@ jobs:
           for part, expected in (
               ("build", "compile_preflight compile compile_verify"),
               ("install", "install_preflight npm_view_version npm_view_tarball npm_install artifact_resolve install_verify"),
-              ("sandbox", "sandbox_preflight canary_compile sandbox_controls"),
-              ("proof", "proof_preflight reset fixture_ready configure configure_verify profile "
+              ("proof", "proof_preflight reset fixture_ready configure configure_verify client_state "
                         "run_version_launch run_version run_version_timeout version_verify "
                         "run_first_launch run_first run_first_timeout first_verify "
                         "run_restarted_launch run_restarted run_restarted_timeout restarted_verify"),
