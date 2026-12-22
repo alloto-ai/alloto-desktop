@@ -19,7 +19,8 @@
 //! An installed build compiled with the explicit `test-endpoint` feature can
 //! point the same Key Test at the existing `Endpoint::test_loopback` through
 //! `ALLOTO_TEST_ENDPOINT_PORT`. That branch accepts only a bare nonzero port on
-//! a GitHub-hosted macOS ARM64 runner, and before it reads install inventory it
+//! a GitHub-hosted macOS ARM64 runner for the window, or the hosted macOS X64
+//! image for the test-feature setup CLI, and before it reads install inventory it
 //! also requires the shared Core proof of the disposable
 //! `RUNNER_TEMP/alloto-installed-smoke-*` root. No ambient home or client
 //! directory override is accepted. Any other input fails closed to Disabled
@@ -819,14 +820,28 @@ enum TestEndpointLaunch {
     Closed,
 }
 
-/// All four hosted markers must match exactly to enable the loopback route.
+/// The three host markers every hosted acceptance launch must present exactly.
 /// These are environment values, not proof that a native store is isolated.
 #[cfg(any(test, feature = "test-endpoint"))]
-fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+fn hosted_markers_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
     value("GITHUB_ACTIONS").as_deref() == Some("true")
         && value("RUNNER_ENVIRONMENT").as_deref() == Some("github-hosted")
         && value("RUNNER_OS").as_deref() == Some("macOS")
-        && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+}
+
+/// The ordinary window accepts only the hosted macOS ARM64 image.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn hosted_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+    hosted_markers_from(&mut value) && value("RUNNER_ARCH").as_deref() == Some("ARM64")
+}
+
+/// The test-feature setup CLI also runs on the hosted macOS X64 image, which
+/// has no ordinary-window acceptance lane. The ordinary window above stays
+/// ARM64-only, and the architecture token must still be exact.
+#[cfg(any(test, feature = "test-endpoint"))]
+fn hosted_cli_acceptance_from(mut value: impl FnMut(&str) -> Option<String>) -> bool {
+    hosted_markers_from(&mut value)
+        && matches!(value("RUNNER_ARCH").as_deref(), Some("ARM64" | "X64"))
 }
 
 #[cfg(feature = "test-endpoint")]
@@ -834,16 +849,21 @@ fn hosted_acceptance() -> bool {
     hosted_acceptance_from(|name| std::env::var(name).ok())
 }
 
-/// The one compiled guard shared by the ordinary window and the setup CLI.
+#[cfg(feature = "test-endpoint")]
+fn hosted_cli_acceptance() -> bool {
+    hosted_cli_acceptance_from(|name| std::env::var(name).ok())
+}
+
+/// The one compiled guard used by the setup CLI.
 ///
-/// Only the four exact GitHub-hosted macOS ARM64 markers plus a bare nonzero
+/// Only the exact GitHub-hosted macOS ARM64 or X64 markers plus a bare nonzero
 /// `ALLOTO_TEST_ENDPOINT_PORT` return a loopback port. Every other launch is
 /// `None`, so a test build never falls back to production or an arbitrary URL.
 #[cfg(feature = "test-endpoint")]
 pub fn hosted_test_endpoint_port() -> Option<u16> {
     match test_endpoint_launch(
         std::env::var_os(TEST_ENDPOINT_PORT_ENV).as_deref(),
-        hosted_acceptance(),
+        hosted_cli_acceptance(),
     ) {
         TestEndpointLaunch::Hosted(port) => Some(port),
         TestEndpointLaunch::Closed => None,
@@ -1788,6 +1808,78 @@ mod tests {
                 "{wrong:?} must not be accepted"
             );
         }
+    }
+
+    #[test]
+    fn setup_cli_guard_accepts_hosted_macos_x64_and_arm64_exactly() {
+        // The setup CLI is the only lane that may run on the hosted macOS X64
+        // image. Every marker value is exact; no environment read can stand in
+        // for a marker, and the ordinary window keeps ARM64 only.
+        let complete = [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "macOS"),
+            ("RUNNER_ARCH", "X64"),
+        ];
+        let lookup = |values: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = values
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            move |name: &str| {
+                owned
+                    .iter()
+                    .find(|(candidate, _)| candidate == name)
+                    .map(|(_, value)| value.clone())
+            }
+        };
+        for arch in ["ARM64", "X64"] {
+            let mut values = complete.to_vec();
+            values[3].1 = arch;
+            assert!(
+                hosted_cli_acceptance_from(lookup(&values)),
+                "the setup CLI must accept hosted macOS {arch}"
+            );
+        }
+        for index in 0..complete.len() {
+            let mut missing = complete.to_vec();
+            missing.remove(index);
+            assert!(
+                !hosted_cli_acceptance_from(lookup(&missing)),
+                "a missing {} must not be accepted by the setup CLI",
+                complete[index].0
+            );
+        }
+        for wrong in [
+            ("GITHUB_ACTIONS", "false"),
+            ("RUNNER_ENVIRONMENT", "self-hosted"),
+            ("RUNNER_OS", "macos"),
+        ] {
+            let mut values = complete.to_vec();
+            for entry in &mut values {
+                if entry.0 == wrong.0 {
+                    entry.1 = wrong.1;
+                }
+            }
+            assert!(
+                !hosted_cli_acceptance_from(lookup(&values)),
+                "{wrong:?} must not be accepted by the setup CLI"
+            );
+        }
+        for arch in ["x64", "amd64", "X86_64", "arm64", "", "X64 ", "M1"] {
+            let mut values = complete.to_vec();
+            values[3].1 = arch;
+            assert!(
+                !hosted_cli_acceptance_from(lookup(&values)),
+                "the setup CLI must not accept RUNNER_ARCH={arch:?}"
+            );
+        }
+        let mut window = complete.to_vec();
+        window[3].1 = "X64";
+        assert!(
+            !hosted_acceptance_from(lookup(&window)),
+            "the ordinary window must stay ARM64-only"
+        );
     }
 
     #[test]

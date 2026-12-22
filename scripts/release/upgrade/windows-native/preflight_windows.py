@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 r"""Read-only native Windows host preflight witness for the I-slice trial.
 
-The full install-layout trial is blocked until the NSIS plugin/toolchain chain
-has a reviewed SHA-256 provenance. This companion lane is intentionally narrower
-and independent of that gate: it reads the native
-``SHGetKnownFolderPath(FOLDERID_LocalAppData)`` path, derives the expected
-default install root and private data root, and records whether a disposable
-host is still clean for the default and custom locations.
+The full install-layout trial now follows the superseded hosted-acceptance
+policy: it prefers the image or pinned Chocolatey NSIS and rebuilds
+cargo-packager's rendered pinned template with that witnessed compiler. This
+companion lane is intentionally narrower and independent of that packaging path:
+it reads the native ``SHGetKnownFolderPath(FOLDERID_LocalAppData)`` path, derives
+the expected default install root and private data root, and records whether a
+disposable host is still clean for the default and custom locations.
 
 It never reads package bytes, probes or installs a packager, runs an installer,
 launches the app, creates an install/data directory, or touches a credential.
@@ -58,25 +59,16 @@ class PreflightRefused(RuntimeError):
 
 def is_windows_host() -> bool:
     """The native known-folder lane is only valid on a Windows host."""
-    return os.name == "nt" and sys.platform == "win32"
+    return trial.is_windows_host()
 
 
 def hosted_runner_errors() -> list[str]:
-    """Return why this process is not the approved hosted lane, if anything."""
-    errors = []
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        errors.append(
-            "this read-only lane must run on a disposable GitHub Actions runner; "
-            "set GITHUB_ACTIONS=true only on that runner"
-        )
-    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-        errors.append(
-            "this read-only lane requires RUNNER_ENVIRONMENT=github-hosted; "
-            "self-hosted runners are not the approved disposable lane"
-        )
-    if not os.environ.get("RUNNER_TEMP"):
-        errors.append("RUNNER_TEMP is required for the observation output")
-    return errors
+    """Return why this process is not the approved hosted lane, if anything.
+
+    Shared with the write-capable installer trial; see
+    ``run_native_trial.hosted_runner_errors``.
+    """
+    return trial.hosted_runner_errors()
 
 
 def _path_record(backend: Any, path: str) -> dict[str, Any]:

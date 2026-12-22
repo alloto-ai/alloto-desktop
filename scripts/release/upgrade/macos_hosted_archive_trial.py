@@ -22,6 +22,14 @@ same path. That lane is labelled ``manual-overlay``/``independent`` with
 ``archive_staging: false`` and ``developer_id: false``; it consumes no Rust
 staging receipt and is never counted as signed-archive or Developer ID evidence.
 
+An opt-in sealed path (``--sealed-manifest``/``--sealed-sha256``/
+``--sealed-root`` plus ``--prebuilt-tools``) consumes only the same-job sealed
+manifest, its actual post-signing files, and reviewed prebuilt Rust/Swift
+helpers. It runs the selected lib test executable directly instead of cargo and
+runs the Swift helpers directly instead of a compiler/interpreter; the fail lane
+injects exit 23 from an external launcher and proves the signed bundle was not
+modified. It is a separate handoff, never a broad trust override.
+
 Nothing here adds signing trust, provenance, or a production key. A raw
 ``--staged-archive`` invocation of the native driver is host evidence only; it
 is never counted as signed evidence by this CLI. The Rust synthetic catalog
@@ -50,6 +58,11 @@ SCHEMA = 1
 KIND = "alloto-macos-hosted-archive-trial"
 INPUT_SCHEMA = "alloto-hosted-macos-archive-input/v1"
 INPUT_SOURCE = "reviewed-regular-build-pair"
+SEALED_SOURCE = "sealed-developer-id-output"
+SEALED_SCHEMA = "alloto-macos-signing-sealed/v1"
+SEALED_KIND = "alloto-macos-signing-sealed"
+SEALED_MANIFEST_NAME = "sealed-manifest.json"
+HOSTED_REF = "refs/heads/main"
 RECEIPT_KIND = "alloto-macos-signed-archive-staging/v1"
 RECEIPT_SOURCE = "signed-loopback-archive-facts"
 RECEIPT_SCHEMA = "alloto-macos-signed-trial/v1"
@@ -62,8 +75,13 @@ CARGO_TEST = (
 )
 CARGO_MANIFEST = "crates/alloto-updater/Cargo.toml"
 HOSTED_PATH = Path(__file__).resolve().with_name("macos_hosted_signed_trial.py")
+PREBUILT_TOOLS_PATH = (
+    Path(__file__).resolve().parents[2] / "upgrade-tests" / "macos-overlay"
+    / "prebuilt_tools.py"
+)
 REPO_ROOT = Path(__file__).resolve().parents[3]
 COPY_CHUNK = 1024 * 1024
+MAX_TOOL_BYTES = 256 * 1024 * 1024
 COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 RUN_ID = re.compile(r"[1-9]\d{0,19}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -88,7 +106,26 @@ def load_hosted(path: Path = HOSTED_PATH):
     return module
 
 
+def load_prebuilt_tools(path: Path = PREBUILT_TOOLS_PATH):
+    """Load the inert build-side tool contract read-only."""
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"the prebuilt-tools helper is missing or a symlink: {path}")
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise RuntimeError(f"could not read the prebuilt-tools helper {path}: {exc}") from exc
+    module = types.ModuleType("alloto_prebuilt_tools_contract")
+    module.__file__ = str(path)
+    try:
+        exec(compile(source, str(path), "exec"), module.__dict__)
+    except Exception as exc:
+        raise RuntimeError(f"could not load the prebuilt-tools helper {path}: {exc}") from exc
+    return module
+
+
 HOSTED = load_hosted()
+PREBUILT = load_prebuilt_tools()
 DriverError = HOSTED.DriverError
 fail = HOSTED.fail
 RETENTION_MODE = HOSTED.RETENTION_MODE
@@ -285,6 +322,204 @@ def load_input(path, environ) -> dict:
     }
 
 
+def _sealed_side(record, side: str, version: str, artifact: str) -> dict:
+    record = _mapping(record, f"sealed {side}")
+    required = {
+        "version", "commit", "dmg", "dmg_bytes", "dmg_sha256",
+        "archive", "archive_bytes", "archive_sha256",
+        "app_executable_sha256",
+    }
+    if set(record) != required:
+        fail(f"sealed {side} must name exactly {sorted(required)}")
+    if _version(record, "version", f"sealed {side}") != version:
+        fail(f"sealed {side}.version {version!r} disagrees with the sealed facts")
+    commit = _commit(record, "commit", f"sealed {side}")
+    dmg_name = _text(record, "dmg", f"sealed {side}")
+    archive_name = _text(record, "archive", f"sealed {side}")
+    if dmg_name != f"Alloto_{version}_{artifact}.dmg":
+        fail(f"sealed {side}.dmg is not the expected post-signing DMG name: {dmg_name!r}")
+    if archive_name != f"Alloto_{version}_{artifact}.app.tar.gz":
+        fail(
+            f"sealed {side}.archive is not the expected post-signing archive name: "
+            f"{archive_name!r}"
+        )
+    _size(record, "dmg_bytes", f"sealed {side}.dmg", HOSTED.SIGNED.MAX_STAGED_BYTES)
+    _size(
+        record, "archive_bytes", f"sealed {side}.archive",
+        HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES,
+    )
+    return {
+        "version": version,
+        "commit": commit,
+        "dmg": {
+            "file_name": dmg_name,
+            "sha256": _digest(record, "dmg_sha256", f"sealed {side}.dmg"),
+            "size": record["dmg_bytes"],
+            "executable_sha256": _digest(
+                record, "app_executable_sha256", f"sealed {side}"
+            ),
+        },
+        "archive": {
+            "file_name": archive_name,
+            "sha256": _digest(record, "archive_sha256", f"sealed {side}.archive"),
+            "size": record["archive_bytes"],
+            "executable_sha256": _digest(
+                record, "app_executable_sha256", f"sealed {side}"
+            ),
+        },
+    }
+
+
+def load_sealed_input(path, manifest_sha256: str, sealed_root,
+                      environ) -> dict:
+    """Bind one same-job sealed manifest and its actual post-signing files.
+
+    The manifest digest must come from the caller's file, not its body. The
+    sealed run, native architecture, main ref/SHA, both reviewed commits and
+    every post-signing artifact digest are re-checked here.
+    """
+    raw = Path(path)
+    if not raw.is_absolute():
+        fail(f"--sealed-manifest must be absolute: {raw}")
+    if raw.is_symlink() or not raw.is_file():
+        fail(f"--sealed-manifest is missing or a symlink: {raw}")
+    if raw.name != SEALED_MANIFEST_NAME:
+        fail(f"--sealed-manifest must be named {SEALED_MANIFEST_NAME!r}: {raw.name!r}")
+    root = Path(sealed_root)
+    if not root.is_absolute():
+        fail(f"--sealed-root must be absolute: {root}")
+    if root.is_symlink() or not root.is_dir():
+        fail(f"--sealed-root is missing or a symlink: {root}")
+    root = root.resolve()
+    if raw.resolve().parent != root:
+        fail("--sealed-manifest must sit in the exact --sealed-root output directory")
+    if SHA256.fullmatch(manifest_sha256) is None:
+        fail("--sealed-sha256 must be 64 lowercase hexadecimal characters")
+    payload = raw.read_bytes()
+    if len(payload) > 1 << 20:
+        fail("--sealed-manifest is too large")
+    if hashlib.sha256(payload).hexdigest() != manifest_sha256:
+        fail("--sealed-sha256 does not match the actual sealed manifest bytes")
+    try:
+        sealed = json.loads(payload.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        fail(f"--sealed-manifest is not readable JSON: {exc}")
+    sealed = _mapping(sealed, "sealed manifest")
+    if sealed.get("schema") != SEALED_SCHEMA:
+        fail(f"sealed manifest schema must be {SEALED_SCHEMA!r}")
+    if sealed.get("kind") != SEALED_KIND:
+        fail(f"sealed manifest kind must be {SEALED_KIND!r}")
+    if sealed.get("identity_masked") is not True:
+        fail("sealed manifest must record identity masking")
+    if sealed.get("apps_notarized_and_stapled") is not True:
+        fail("sealed manifest must record notarized and stapled apps")
+    _digest(sealed, "source_manifest_sha256", "sealed manifest")
+
+    run = _mapping(sealed.get("run"), "sealed run")
+    repository = _text(run, "repository", "sealed run")
+    if repository != HOSTED.REPOSITORY:
+        fail(f"sealed run.repository must be {HOSTED.REPOSITORY!r}")
+    arch = _text(run, "arch", "sealed run")
+    mapping = HOSTED.NATIVE_ARCHITECTURES.get(arch)
+    if mapping is None:
+        fail(f"sealed run.arch must be arm64 or x86_64, got {arch!r}")
+    run_id = _text(run, "id", "sealed run")
+    attempt = _text(run, "attempt", "sealed run")
+    if RUN_ID.fullmatch(run_id) is None or RUN_ID.fullmatch(attempt) is None:
+        fail("sealed run.id and run.attempt must be numeric")
+    host = HOSTED.hosted_marker_proof(environ)
+    if (run_id, attempt) != (host["run_id"], host["run_attempt"]):
+        fail("the sealed manifest is not from this exact hosted run/attempt")
+    if arch != host["native_arch"] or mapping["artifact"] != host["artifact_arch"]:
+        fail("the sealed manifest architecture disagrees with this native runner")
+
+    provenance = _mapping(sealed.get("provenance"), "sealed provenance")
+    if provenance.get("runner_arch") != host["runner_arch"]:
+        fail("sealed provenance.runner_arch disagrees with this hosted runner")
+    if provenance.get("native_arch") != arch:
+        fail("sealed provenance.native_arch disagrees with run.arch")
+    if provenance.get("github_ref") != HOSTED_REF:
+        fail(f"sealed provenance.github_ref must be {HOSTED_REF!r}")
+    sha = environ.get("GITHUB_SHA")
+    if not isinstance(sha, str) or COMMIT.fullmatch(sha) is None:
+        fail("GITHUB_SHA must be a full lowercase commit SHA")
+    if environ.get("GITHUB_REF") != HOSTED_REF:
+        fail(f"GITHUB_REF must be {HOSTED_REF!r}")
+    if provenance.get("github_sha") != sha:
+        fail("sealed provenance.github_sha is not this dispatched GITHUB_SHA")
+
+    old = _mapping(sealed.get("old"), "sealed old")
+    new = _mapping(sealed.get("new"), "sealed new")
+    old_version = _version(old, "version", "sealed old")
+    new_version = _version(new, "version", "sealed new")
+    if _version_key(old_version) >= _version_key(new_version):
+        fail(f"sealed old version {old_version} must be older than {new_version}")
+    if new.get("commit") != sha:
+        fail("sealed new.commit is not this dispatched GITHUB_SHA")
+    old_facts = _sealed_side(old, "old", old_version, mapping["artifact"])
+    new_facts = _sealed_side(new, "new", new_version, mapping["artifact"])
+    if old_facts["commit"] == new_facts["commit"]:
+        fail("sealed old and new commits must be distinct")
+    if old_facts["dmg"]["sha256"] == new_facts["dmg"]["sha256"]:
+        fail("sealed old and new DMG digests must be distinct")
+    if new_facts["dmg"]["sha256"] == new_facts["archive"]["sha256"]:
+        fail("sealed new DMG and archive digests must be distinct")
+    if (
+        old_facts["dmg"]["executable_sha256"]
+        == new_facts["dmg"]["executable_sha256"]
+    ):
+        fail("sealed old and new app executable digests must be distinct")
+    new_facts["dmg"]["artifact_arch"] = mapping["artifact"]
+
+    return {
+        "schema": INPUT_SCHEMA,
+        "source": SEALED_SOURCE,
+        "run": {
+            "repository": repository,
+            "workflow": environ.get("GITHUB_WORKFLOW") or None,
+            "id": run_id,
+            "attempt": attempt,
+            "arch": arch,
+        },
+        "old": old_facts,
+        "new": new_facts,
+        "sealed": {
+            "schema": SEALED_SCHEMA,
+            "kind": SEALED_KIND,
+            "manifest_sha256": manifest_sha256,
+            "source_manifest_sha256": sealed["source_manifest_sha256"],
+            "root": str(root),
+            "github_ref": HOSTED_REF,
+            "github_sha": sha,
+            "runner_arch": host["runner_arch"],
+            "native_arch": arch,
+            "artifact": mapping["artifact"],
+        },
+    }
+
+
+def load_prebuilt_tools_manifest(path, host: dict,
+                                 expected_commit: str | None = None) -> dict:
+    """Validate the explicit prebuilt-tool handoff; fail closed when absent.
+
+    The manifest is the build-side trust root: its recorded file names, commit,
+    sizes, digests, modes and native architecture are re-checked beside the
+    manifest. Downloaded contents never become a new trust source.
+    """
+    if path is None:
+        return None
+    try:
+        tools = PREBUILT.load_manifest(Path(path), expected_commit=expected_commit)
+    except PREBUILT.ToolError as exc:
+        fail(str(exc))
+    if tools["arch"] != host["native_arch"]:
+        fail(
+            f"prebuilt tools architecture {tools['arch']!r} does not match this "
+            f"native runner {host['native_arch']!r}"
+        )
+    return tools
+
+
 def require_source_file(path, expected_name: str, maximum: int, label: str) -> Path:
     raw = Path(path)
     if not raw.is_absolute():
@@ -298,6 +533,24 @@ def require_source_file(path, expected_name: str, maximum: int, label: str) -> P
         fail(f"{label} must be named {expected_name!r}, not {source.name!r}")
     if not 0 < source.stat().st_size <= maximum:
         fail(f"{label} size is out of bounds: {source.stat().st_size}")
+    return source
+
+
+def verified_sealed_source(root: Path, record: dict, maximum: int,
+                           label: str) -> Path:
+    """Re-hash one consumed sealed package before any lane can write."""
+    source = require_source_file(
+        Path(root) / record["file_name"], record["file_name"], maximum, label
+    )
+    size = source.stat().st_size
+    if size != record["size"]:
+        fail(f"{label} size {size} != sealed {record['size']}")
+    digest = hashlib.sha256()
+    with source.open("rb") as stream:
+        while chunk := stream.read(COPY_CHUNK):
+            digest.update(chunk)
+    if digest.hexdigest() != record["sha256"]:
+        fail(f"{label} sha256 does not match the sealed handoff")
     return source
 
 
@@ -372,13 +625,24 @@ def copy_verified(source: Path, destination: Path, *, sha256: str, size: int,
 
 
 def rust_staging_command(archive: Path, facts: dict, staging_parent: Path,
-                         environ) -> tuple[list[str], dict]:
-    """Return the exact zero-exit Rust staging invocation and environment."""
-    command = [
-        "cargo", "test", "--locked",
-        "--manifest-path", str(REPO_ROOT / CARGO_MANIFEST),
-        "--lib", "--", "--ignored", "--nocapture", "--exact", CARGO_TEST,
-    ]
+                         environ, executable: Path | None = None
+                         ) -> tuple[list[str], dict]:
+    """Return the exact zero-exit Rust staging invocation and environment.
+
+    The default is the historical transient `cargo test`. The opt-in prebuilt
+    path runs the already-built lib test executable directly with the identical
+    libtest arguments, so the sign job never starts cargo.
+    """
+    if executable is None:
+        command = [
+            "cargo", "test", "--locked",
+            "--manifest-path", str(REPO_ROOT / CARGO_MANIFEST),
+            "--lib", "--", "--ignored", "--nocapture", "--exact", CARGO_TEST,
+        ]
+    else:
+        command = [
+            str(executable), "--ignored", "--nocapture", "--exact", CARGO_TEST,
+        ]
     environment = dict(environ)
     environment.update({
         "ALLOTO_MACOS_SIGNED_ARCHIVE_FACTS_TRIAL": "1",
@@ -486,14 +750,43 @@ def _forward(text: str) -> None:
         sys.stderr.flush()
 
 
-def stage_with_rust(lane: Path, facts: dict, staging_parent: Path, environ) -> dict:
+def stage_tools(lane: Path, tools: dict | None) -> dict | None:
+    """Copy each reviewed prebuilt tool into the lane, re-verify, restore mode."""
+    if tools is None:
+        return None
+    directory = _private_dir(lane / "tools", f"{lane.name} prebuilt tools")
+    staged = {}
+    for name in PREBUILT.TOOL_NAMES:
+        record = _mapping(tools.get(name), f"prebuilt tools.{name}")
+        staged[name] = copy_verified(
+            Path(record["path"]), directory / record["file_name"],
+            sha256=record["sha256"], size=record["bytes"],
+            maximum=MAX_TOOL_BYTES, label=f"prebuilt {name}",
+        )
+        os.chmod(staged[name], record["mode"])
+        PREBUILT.require_native_executable(staged[name], tools["arch"], name)
+    return staged
+
+
+def native_tool_arguments(staged: dict | None) -> dict:
+    if not staged:
+        return {}
+    return {
+        "window_id": staged["window_id"],
+        "window_foreground": staged["window_foreground"],
+        "ocr_helper": staged["ocr_helper"],
+    }
+
+
+def stage_with_rust(lane: Path, facts: dict, staging_parent: Path, environ,
+                    rust_test: Path | None = None) -> dict:
     """Run the zero-exit Rust staging trial, then require its fresh receipt."""
     staging_parent = Path(staging_parent)
     if list(staging_parent.iterdir()):
         fail(f"the lane staging parent must start empty: {staging_parent}")
     archive = lane / facts["new"]["archive"]["file_name"]
     command, environment = rust_staging_command(
-        archive, facts, staging_parent, environ
+        archive, facts, staging_parent, environ, executable=rust_test
     )
     try:
         completed = subprocess.run(
@@ -514,7 +807,11 @@ def stage_with_rust(lane: Path, facts: dict, staging_parent: Path, environ) -> d
 
 def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
                      path: Path, sha256: str, size: int, version: str,
-                     executable_sha256: str | None = None) -> dict:
+                     executable_sha256: str | None = None,
+                     window_id: Path | None = None,
+                     window_foreground: Path | None = None,
+                     ocr_helper: Path | None = None,
+                     external_failure: bool = False) -> dict:
     """Run one existing hosted native-driver phase and parse its JSON."""
     flag = "--staged-dmg" if artifact_kind == "dmg" else "--staged-archive"
     command = [
@@ -529,6 +826,15 @@ def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
     ]
     if executable_sha256 is not None:
         command.extend(["--expected-executable-sha256", executable_sha256])
+    for name, value in (
+        ("--window-id", window_id),
+        ("--window-foreground", window_foreground),
+        ("--ocr-helper", ocr_helper),
+    ):
+        if value is not None:
+            command.extend([name, str(value)])
+    if external_failure:
+        command.append("--external-launcher-failure")
     try:
         completed = subprocess.run(
             command, capture_output=True, text=True, timeout=1800, check=False
@@ -552,7 +858,8 @@ def run_native_phase(*, phase: str, workspace: Path, artifact_kind: str,
 def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
                     path: Path, sha256: str, size: int, version: str,
                     executable: str | None, facts: dict,
-                    artifact_arch: str | None = None) -> dict:
+                    artifact_arch: str | None = None,
+                    sealed: bool = False) -> dict:
     expected_status = "restored" if phase == "fail" else "ready"
     checks = {
         "schema": HOSTED.SIGNED.SCHEMA,
@@ -586,6 +893,9 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
     if phase == "apply":
         if result.get("executable_sha256") != executable:
             fail("the installed executable digest differs from the input facts")
+    elif phase == "bootstrap":
+        if executable is not None and result.get("executable_sha256") != executable:
+            fail("the installed old executable digest differs from the sealed facts")
     elif phase == "fail":
         if result.get("attempted_version") != version:
             fail("the failed new version differs from the input facts")
@@ -597,6 +907,17 @@ def _require_native(result: dict, *, phase: str, workspace: Path, kind: str,
             or failure.get("window_after_failure") != "absent"
         ):
             fail("the native fail lane did not prove the exact exit-23 fault")
+        if sealed and (
+            failure.get("fault_injection") != "external-launcher-exit-23"
+            or failure.get("external_launcher_fault") is not True
+            or failure.get("product_crash") is not False
+            or failure.get("signed_artifact_modified") is not False
+            or failure.get("signed_artifact_intact") is not True
+        ):
+            fail(
+                "the sealed fail lane did not prove an external launcher fault "
+                "with the signed artifact intact"
+            )
         installation = _mapping(
             result.get("installation"), "the native fail installation"
         )
@@ -829,8 +1150,16 @@ def _compact_native(result: dict, phase: str) -> dict:
     if phase == "fail":
         record["attempted_version"] = result["attempted_version"]
         record["controlled_failure"] = {
-            "exit_code": result["controlled_failure"]["exit_code"],
-            "window_after_failure": result["controlled_failure"]["window_after_failure"],
+            key: result["controlled_failure"].get(key)
+            for key in (
+                "exit_code", "window_after_failure", "fault_injection",
+                "external_launcher_fault", "product_crash",
+                "signed_artifact_modified", "signed_artifact_intact",
+                "signed_bundle_content_sensitive",
+                "signed_bundle_tree_identity",
+                "signed_bundle_tree_sha256_before",
+                "signed_bundle_tree_sha256_after",
+            )
         }
         record["restored"] = result["restore"]["restored"]
     return record
@@ -857,12 +1186,14 @@ def _recover_bootstrap_seed(lane: Path, home: Path) -> None:
 
 
 def run_lane(name: str, phase: str, run_root: Path, facts: dict,
-             old_source: Path, archive_source: Path, environ) -> dict:
+             old_source: Path, archive_source: Path, environ,
+             tools: dict | None = None, sealed: bool = False) -> dict:
     """Stage, then install or fault/restore, in one fresh independent workspace."""
     lane = run_root / f"lane-{name}"
     HOSTED.hosted_scratch_proof(lane, environ)
     lane = _private_dir(lane, f"{name} lane workspace")
     print(f"hosted archive trial: {name} lane {lane}", file=sys.stderr, flush=True)
+    staged_tools = stage_tools(lane, tools)
 
     old = facts["old"]
     new = facts["new"]
@@ -877,23 +1208,31 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
         maximum=HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, label="new archive",
     )
     staging_parent = _private_dir(lane / "staging", f"{name} staging parent")
-    receipt = stage_with_rust(lane, facts, staging_parent, environ)
+    receipt = stage_with_rust(
+        lane, facts, staging_parent, environ,
+        rust_test=staged_tools["rust_test"] if staged_tools else None,
+    )
     print(
         f"hosted archive trial: {name} staged receipt {receipt['receipt']}",
         file=sys.stderr, flush=True,
     )
 
+    tools_for_native = native_tool_arguments(staged_tools)
+    old_executable = old["dmg"].get("executable_sha256") if sealed else None
     home = HOSTED.resolve_account_home()
     try:
         bootstrap = run_native_phase(
             phase="bootstrap", workspace=lane, artifact_kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
             version=old["version"],
+            executable_sha256=old_executable,
+            **tools_for_native,
         )
         _require_native(
             bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-            version=old["version"], executable=None, facts=facts,
+            version=old["version"], executable=old_executable, facts=facts,
+            sealed=sealed,
         )
         bootstrap_retention = _require_retention(
             bootstrap, phase="bootstrap", facts=facts, workspace=lane
@@ -903,12 +1242,15 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
             path=Path(receipt["archive"]), sha256=receipt["sha256"],
             size=receipt["size"], version=new["version"],
             executable_sha256=new["archive"]["executable_sha256"],
+            external_failure=sealed and phase == "fail",
+            **tools_for_native,
         )
         _require_native(
             staged, phase=phase, workspace=lane, kind="archive",
             path=Path(receipt["archive"]), sha256=receipt["sha256"],
             size=receipt["size"], version=new["version"],
             executable=new["archive"]["executable_sha256"], facts=facts,
+            sealed=sealed,
         )
         staged_retention = _require_retention(
             staged, phase=phase, facts=facts, workspace=lane
@@ -933,7 +1275,8 @@ def run_lane(name: str, phase: str, run_root: Path, facts: dict,
 
 
 def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
-                     new_dmg_source: Path, environ) -> dict:
+                     new_dmg_source: Path, environ,
+                     tools: dict | None = None, sealed: bool = False) -> dict:
     """Install the reviewed new DMG over the old bundle at the same path.
 
     This is its own independent lane. It never uses the Rust archive staging
@@ -944,6 +1287,7 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
     lane = run_root / "lane-manual-overlay"
     HOSTED.hosted_scratch_proof(lane, environ)
     lane = _private_dir(lane, "manual overlay lane workspace")
+    staged_tools = stage_tools(lane, tools)
     print(f"hosted archive trial: manual overlay lane {lane}",
           file=sys.stderr, flush=True)
 
@@ -960,17 +1304,22 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
         maximum=HOSTED.SIGNED.MAX_STAGED_BYTES, label="reviewed new DMG",
     )
 
+    tools_for_native = native_tool_arguments(staged_tools)
+    old_executable = old["dmg"].get("executable_sha256") if sealed else None
     home = HOSTED.resolve_account_home()
     try:
         bootstrap = run_native_phase(
             phase="bootstrap", workspace=lane, artifact_kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
             version=old["version"],
+            executable_sha256=old_executable,
+            **tools_for_native,
         )
         _require_native(
             bootstrap, phase="bootstrap", workspace=lane, kind="dmg",
             path=old_copy, sha256=old["dmg"]["sha256"], size=old["dmg"]["size"],
-            version=old["version"], executable=None, facts=facts,
+            version=old["version"], executable=old_executable, facts=facts,
+            sealed=sealed,
         )
         bootstrap_retention = _require_retention(
             bootstrap, phase="bootstrap", facts=facts, workspace=lane
@@ -980,12 +1329,14 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
             path=new_copy, sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
             version=new["version"],
             executable_sha256=new["dmg"]["executable_sha256"],
+            **tools_for_native,
         )
         _require_native(
             overlay, phase="apply", workspace=lane, kind="dmg",
             path=new_copy, sha256=new["dmg"]["sha256"], size=new["dmg"]["size"],
             version=new["version"], executable=new["dmg"]["executable_sha256"],
             facts=facts, artifact_arch=new["dmg"]["artifact_arch"],
+            sealed=sealed,
         )
         overlay_retention = _require_retention(
             overlay, phase="apply", facts=facts, workspace=lane
@@ -1009,6 +1360,7 @@ def run_overlay_lane(run_root: Path, facts: dict, old_source: Path,
         "archive_staging": False,
         "developer_id": False,
         "signed_evidence": False,
+        "sealed_caller_handoff": sealed,
         "same_path": same_path,
         "bootstrap": bootstrap_record,
         "apply": overlay_record,
@@ -1093,14 +1445,22 @@ def aggregate_overlay_retention(lanes: dict) -> dict:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--input", required=True,
+    parser.add_argument("--input",
                         help="archive-only facts from the trusted workflow")
-    parser.add_argument("--old-dmg", required=True,
+    parser.add_argument("--old-dmg",
                         help="reviewed old DMG for the bootstrap lane")
-    parser.add_argument("--archive", required=True,
+    parser.add_argument("--archive",
                         help="reviewed new .app.tar.gz update archive")
-    parser.add_argument("--new-dmg", required=True,
+    parser.add_argument("--new-dmg",
                         help="reviewed new DMG for the independent manual overlay lane")
+    parser.add_argument("--sealed-manifest",
+                        help="same-job sealed-manifest.json from seal.py")
+    parser.add_argument("--sealed-sha256",
+                        help="actual SHA-256 of --sealed-manifest after seal exited")
+    parser.add_argument("--sealed-root",
+                        help="directory holding the actual post-signing DMG/archive files")
+    parser.add_argument("--prebuilt-tools",
+                        help="reviewed prebuilt Rust/Swift helper handoff JSON")
     parser.add_argument("--scratch-parent", default=None,
                         help="RUNNER_TEMP descendant that holds fresh lanes")
     return parser.parse_args(argv)
@@ -1110,23 +1470,66 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     environ = os.environ
     try:
-        facts = load_input(args.input, environ)
         host = HOSTED.hosted_marker_proof(environ)
-        old = facts["old"]["dmg"]
-        new = facts["new"]["archive"]
-        new_dmg = facts["new"]["dmg"]
-        old_source = require_source_file(
-            args.old_dmg, old["file_name"],
-            HOSTED.SIGNED.MAX_STAGED_BYTES, "the old DMG",
+        sealed = any(
+            value is not None
+            for value in (args.sealed_manifest, args.sealed_sha256, args.sealed_root)
         )
-        archive_source = require_source_file(
-            args.archive, new["file_name"],
-            HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, "the new archive",
-        )
-        new_dmg_source = require_source_file(
-            args.new_dmg, new_dmg["file_name"],
-            HOSTED.SIGNED.MAX_STAGED_BYTES, "the reviewed new DMG",
-        )
+        if sealed:
+            if not all((args.sealed_manifest, args.sealed_sha256, args.sealed_root)):
+                fail(
+                    "the sealed path requires --sealed-manifest, --sealed-sha256 "
+                    "and --sealed-root together"
+                )
+            if any((args.input, args.old_dmg, args.archive, args.new_dmg)):
+                fail("the sealed path does not accept build-pair input or artifact paths")
+            if args.prebuilt_tools is None:
+                fail("the sealed path requires --prebuilt-tools; it never starts cargo or Swift")
+            facts = load_sealed_input(
+                args.sealed_manifest, args.sealed_sha256, args.sealed_root, environ
+            )
+            tools = load_prebuilt_tools_manifest(
+                args.prebuilt_tools, host, expected_commit=environ.get("GITHUB_SHA")
+            )
+            root = Path(facts["sealed"]["root"])
+            old_source = verified_sealed_source(
+                root, facts["old"]["dmg"], HOSTED.SIGNED.MAX_STAGED_BYTES,
+                "the sealed old DMG",
+            )
+            archive_source = verified_sealed_source(
+                root, facts["new"]["archive"],
+                HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES,
+                "the sealed new archive",
+            )
+            new_dmg_source = verified_sealed_source(
+                root, facts["new"]["dmg"], HOSTED.SIGNED.MAX_STAGED_BYTES,
+                "the sealed new DMG",
+            )
+        else:
+            if not all((args.input, args.old_dmg, args.archive, args.new_dmg)):
+                fail(
+                    "the build-pair path requires --input, --old-dmg, --archive "
+                    "and --new-dmg"
+                )
+            facts = load_input(args.input, environ)
+            tools = load_prebuilt_tools_manifest(
+                args.prebuilt_tools, host, expected_commit=environ.get("GITHUB_SHA")
+            )
+            old = facts["old"]["dmg"]
+            new = facts["new"]["archive"]
+            new_dmg = facts["new"]["dmg"]
+            old_source = require_source_file(
+                args.old_dmg, old["file_name"],
+                HOSTED.SIGNED.MAX_STAGED_BYTES, "the old DMG",
+            )
+            archive_source = require_source_file(
+                args.archive, new["file_name"],
+                HOSTED.SIGNED.ARCHIVE.MAX_ARCHIVE_BYTES, "the new archive",
+            )
+            new_dmg_source = require_source_file(
+                args.new_dmg, new_dmg["file_name"],
+                HOSTED.SIGNED.MAX_STAGED_BYTES, "the reviewed new DMG",
+            )
         scratch_parent = args.scratch_parent
         if scratch_parent is None:
             scratch_parent = environ.get("RUNNER_TEMP")
@@ -1136,25 +1539,46 @@ def main(argv: list[str] | None = None) -> int:
         lanes = {}
         for name, phase in LANES:
             lanes[name] = run_lane(
-                name, phase, run_root, facts, old_source, archive_source, environ
+                name, phase, run_root, facts, old_source, archive_source, environ,
+                tools=tools, sealed=sealed,
             )
         retention = aggregate_retention(lanes)
         lanes["manual_overlay"] = run_overlay_lane(
-            run_root, facts, old_source, new_dmg_source, environ
+            run_root, facts, old_source, new_dmg_source, environ,
+            tools=tools, sealed=sealed,
         )
         overlay_retention = aggregate_overlay_retention(lanes)
         result = {
             "schema": SCHEMA,
             "kind": KIND,
             "status": "ready",
-            "signed_evidence": True,
+            "evidence_mode": (
+                "sealed-developer-id-handoff" if sealed
+                else "transient-test-signing"
+            ),
+            "signed_evidence": not sealed,
+            "sealed_artifact_evidence": sealed,
+            "sealed": facts.get("sealed"),
+            "gatekeeper_verified_here": False,
+            "notarization_verified_here": False,
             "raw_archive_phases_counted_as_signed": False,
+            "prebuilt_tools": (
+                {
+                    "schema": tools["schema"],
+                    "arch": tools["arch"],
+                    "source_commit": tools["source_commit"],
+                    "manifest_sha256": tools["manifest_sha256"],
+                    **{name: tools[name] for name in PREBUILT.TOOL_NAMES},
+                }
+                if tools is not None else None
+            ),
             "manual_overlay_evidence": {
                 "lane": "manual-overlay",
                 "independent": True,
                 "archive_staging": False,
                 "developer_id": False,
                 "signed_evidence": False,
+                "sealed_caller_handoff": sealed,
             },
             "host": {
                 "run_id": host["run_id"],
