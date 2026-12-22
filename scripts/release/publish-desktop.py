@@ -14,14 +14,18 @@ and invokes:
 
 The publisher is intentionally conservative and standard-library only:
 
-* before writing, it checks the event tag/ref/SHA (when GitHub supplies them),
-  the tag's commit, the highest stable release known to GitHub and R2, and every
-  existing immutable reference to the staged bytes;
+* before writing, it requires a real tag-push context and an existing remote
+  tag peeled to the reviewed commit, then checks the highest stable release
+  known to GitHub and R2 and every existing immutable reference to the staged
+  bytes; the tag and newest-stable checks are refreshed before draft creation,
+  promotion, and each root manifest write;
 * R2 versioned objects are create-only, byte-identical skips are allowed, and
   anything that differs is refused rather than overwritten;
-* GitHub release assets are staged on a draft, verified against the exact
-  staged size/SHA-256, then published once; a published release is never
-  republished and existing assets are never replaced;
+* GitHub drafts are discovered through the authenticated release listing and
+  corroborated by exact release id (the by-tag endpoint is published-only);
+  release assets are staged on a draft, verified against the exact staged
+  size/SHA-256, then published once; a published release is never republished
+  and existing assets are never replaced;
 * all four public ``https://dl.alloto.ai`` URLs are fetched and hashed before
   ``desktop/downloads.json`` is written; that manifest is the #116 generator
   output, with a canonical UTC ``published_at`` from GitHub;
@@ -93,6 +97,7 @@ TAG_VERSION = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
 PUBLISHED_AT = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 LOWER_SHA256 = re.compile(r"^[0-9a-f]{64}$")
+SAFE_CREDENTIAL = re.compile(r"^[A-Za-z0-9._~+/=-]{1,512}$")
 
 MINIMUM_OS = {
     "macos": {"major": 12, "minor": 0, "patch": 0, "build": 0},
@@ -229,6 +234,13 @@ def exact_object(value: Any, keys: Iterable[str], code: str, label: str) -> Mapp
 
 def is_integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_credential(value: Any, code: str, label: str) -> str:
+    """Reject control characters before a credential can enter an HTTP header."""
+    if not isinstance(value, str) or not SAFE_CREDENTIAL.fullmatch(value):
+        refuse(code, f"{label} is malformed; refusing to place it in a header")
+    return value
 
 
 def decode_base64(value: Any, code: str, label: str, length: int | None = None) -> bytes:
@@ -539,8 +551,8 @@ class R2Client:
     def __init__(self, account: str, bucket: str, access_key: str, secret_key: str) -> None:
         self._host = f"{account}.r2.cloudflarestorage.com"
         self._bucket = bucket
-        self._access_key = access_key
-        self._secret_key = secret_key
+        self._access_key = validate_credential(access_key, "r2_config", "the R2 access key id")
+        self._secret_key = validate_credential(secret_key, "r2_config", "the R2 secret access key")
         self._timeout = 300
 
     def __repr__(self) -> str:  # never expose the account, bucket, or credentials
@@ -628,7 +640,9 @@ class R2Client:
                     refuse("r2_object_too_large", "an R2 manifest object exceeds the bounded read limit")
             else:
                 data = b""
-        except (OSError, http.client.HTTPException) as error:
+        except PublishError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise PublishError("r2_error", f"R2 connection failed: {error.__class__.__name__}") from None
         finally:
             connection.close()
@@ -689,7 +703,9 @@ class R2Client:
                 if total > expected_size:
                     refuse("r2_object_too_large", "an R2 artifact exceeds its recorded size")
                 hasher.update(chunk)
-        except (OSError, http.client.HTTPException) as error:
+        except PublishError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise PublishError("r2_error", f"R2 connection failed: {error.__class__.__name__}") from None
         finally:
             connection.close()
@@ -771,7 +787,7 @@ def github_json(data: bytes, label: str) -> Any:
 
 class GitHubClient:
     def __init__(self, token: str, repository: str = REPOSITORY) -> None:
-        self._token = token
+        self._token = validate_credential(token, "gh_token_invalid", "the GitHub token")
         self._repository = repository
 
     def __repr__(self) -> str:  # never expose the token
@@ -815,7 +831,9 @@ class GitHubClient:
             data = response.read()
             status = response.status
             response_headers = response.headers
-        except (OSError, http.client.HTTPException) as error:
+        except PublishError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise PublishError("github_error", f"GitHub connection failed: {error.__class__.__name__}") from None
         finally:
             connection.close()
@@ -849,11 +867,16 @@ class GitHubClient:
             if nested is None:
                 refuse("github_error", "the annotated tag object is missing")
             inner = github_json(nested[1], "tag object").get("object")
-            if isinstance(inner, Mapping) and isinstance(inner.get("sha"), str):
+            if (
+                isinstance(inner, Mapping)
+                and inner.get("type") == "commit"
+                and isinstance(inner.get("sha"), str)
+            ):
                 return inner["sha"]
         refuse("github_error", "the GitHub tag ref does not resolve to a commit")
 
-    def list_stable_releases(self) -> list[Mapping[str, Any]]:
+    def list_releases(self) -> list[Mapping[str, Any]]:
+        """List releases including drafts (requires the authenticated API)."""
         result: list[Mapping[str, Any]] = []
         for page in range(1, 6):
             response = self._request(
@@ -865,24 +888,47 @@ class GitHubClient:
             if not isinstance(items, list):
                 refuse("github_error", "the GitHub release list is not an array")
             for item in items:
-                if not isinstance(item, Mapping) or item.get("draft") or item.get("prerelease"):
-                    continue
-                tag = item.get("tag_name")
-                if isinstance(tag, str) and TAG_VERSION.fullmatch(tag):
+                if isinstance(item, Mapping):
                     result.append(item)
             if len(items) < 100:
                 break
         return result
 
-    def get_release(self, tag: str) -> Mapping[str, Any] | None:
-        result = self._request(
-            "GET", f"{self._api}/releases/tags/{quote(tag, safe='')}", ok=(200,)
-        )
+    def list_stable_releases(self) -> list[Mapping[str, Any]]:
+        result: list[Mapping[str, Any]] = []
+        for item in self.list_releases():
+            if item.get("draft") or item.get("prerelease"):
+                continue
+            tag = item.get("tag_name")
+            if isinstance(tag, str) and TAG_VERSION.fullmatch(tag):
+                result.append(item)
+        return result
+
+    def get_release_by_id(self, release_id: Any) -> Mapping[str, Any] | None:
+        if not is_integer(release_id) or release_id < 1:
+            refuse("gh_release_mismatch", "a GitHub release id is malformed")
+        result = self._request("GET", f"{self._api}/releases/{release_id}", ok=(200,))
         if result is None:
             return None
         document = github_json(result[1], "release")
         if not isinstance(document, Mapping):
             refuse("github_error", "the GitHub release response is not an object")
+        return document
+
+    def find_release_by_tag(self, tag: str) -> Mapping[str, Any] | None:
+        # GET /releases/tags/{tag} is published-only; drafts are discovered
+        # through the authenticated release listing and corroborated by id.
+        candidates = [item for item in self.list_releases() if item.get("tag_name") == tag]
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            refuse("gh_release_ambiguous", "GitHub returned more than one release for the tag")
+        release_id = candidates[0].get("id")
+        document = self.get_release_by_id(release_id)
+        if document is None:
+            refuse("gh_release_missing", "the listed GitHub release disappeared")
+        if document.get("id") != release_id or document.get("tag_name") != tag:
+            refuse("gh_release_mismatch", "the corroborated GitHub release does not match the listing")
         return document
 
     def create_draft_release(self, tag: str, commit: str) -> Mapping[str, Any]:
@@ -906,11 +952,19 @@ class GitHubClient:
         if result is None:
             refuse("github_error", "GitHub did not create the draft release")
         release = github_json(result[1], "draft release")
-        if not isinstance(release, Mapping) or release.get("draft") is not True:
-            refuse("github_error", "GitHub did not return a draft release")
+        if (
+            not isinstance(release, Mapping)
+            or release.get("draft") is not True
+            or release.get("tag_name") != tag
+            or not is_integer(release.get("id"))
+            or release["id"] < 1
+        ):
+            refuse("github_error", "GitHub did not return a valid draft release")
         return release
 
     def upload_asset(self, release_id: Any, name: str, source: Path) -> Mapping[str, Any]:
+        if not is_integer(release_id) or release_id < 1:
+            refuse("gh_release_mismatch", "a GitHub release id is malformed")
         try:
             size = source.stat().st_size
             handle = source.open("rb")
@@ -936,6 +990,8 @@ class GitHubClient:
         return asset
 
     def publish_release(self, release_id: Any) -> Mapping[str, Any]:
+        if not is_integer(release_id) or release_id < 1:
+            refuse("gh_release_mismatch", "a GitHub release id is malformed")
         body = b'{"draft":false}'
         result = self._request(
             "PATCH",
@@ -947,7 +1003,11 @@ class GitHubClient:
         if result is None:
             refuse("github_error", "GitHub did not publish the release")
         release = github_json(result[1], "published release")
-        if not isinstance(release, Mapping) or release.get("draft") is not False:
+        if (
+            not isinstance(release, Mapping)
+            or release.get("draft") is not False
+            or release.get("id") != release_id
+        ):
             refuse("gh_publish_failed", "GitHub did not publish the release")
         return release
 
@@ -997,7 +1057,9 @@ class GitHubClient:
                         refuse("gh_asset_conflict", "a GitHub asset exceeds its recorded size")
                     hasher.update(chunk)
                 return total, hasher.hexdigest()
-            except OSError as error:
+            except PublishError:
+                raise
+            except (OSError, ValueError, http.client.HTTPException) as error:
                 raise PublishError("github_error", f"GitHub connection failed: {error.__class__.__name__}") from None
             finally:
                 connection.close()
@@ -1132,7 +1194,9 @@ class PublicHTTP:
                 if total > expected_size:
                     refuse("public_verify_failed", "the public artifact exceeds its staged size")
                 hasher.update(chunk)
-        except (OSError, http.client.HTTPException) as error:
+        except PublishError:
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as error:
             raise PublishError(
                 "public_verify_failed", f"the public artifact could not be read: {error.__class__.__name__}"
             ) from None
@@ -1159,7 +1223,6 @@ class LatestState:
     releases: list[Any]
     body: bytes
     etag: str | None
-    authenticated: bool
 
 
 def read_downloads(r2: R2Client) -> DownloadsState | None:
@@ -1171,16 +1234,12 @@ def read_downloads(r2: R2Client) -> DownloadsState | None:
     return DownloadsState(version=version, body=stored.body, etag=stored.etag)
 
 
-def read_latest(r2: R2Client, signer: Signer | None) -> LatestState | None:
+def read_latest(r2: R2Client, signer: Signer) -> LatestState | None:
+    """Read latest.json only when a key is present to authenticate it."""
     stored = r2.get_bytes(LATEST_KEY, MAX_ENVELOPE_BYTES)
     if stored is None or stored.body is None:
         return None
-    if signer is not None:
-        payload = signer.verify_envelope(stored.body)
-        authenticated = True
-    else:
-        payload, _, _ = parse_envelope(stored.body)
-        authenticated = False
+    payload = signer.verify_envelope(stored.body)
     document = strict_json_loads(payload, "catalog_invalid", "the catalog payload")
     validate_payload(document)
     return LatestState(
@@ -1188,7 +1247,6 @@ def read_latest(r2: R2Client, signer: Signer | None) -> LatestState | None:
         releases=document["releases"],
         body=stored.body,
         etag=stored.etag,
-        authenticated=authenticated,
     )
 
 
@@ -1295,6 +1353,7 @@ class Config:
 @dataclass(frozen=True)
 class GitHubPlan:
     create: bool
+    release_id: int | None
     missing: tuple[Artifact, ...]
 
 
@@ -1428,43 +1487,95 @@ def ensure_immutable(r2: R2Client, artifact: Artifact, already_verified: bool) -
     return "written"
 
 
+def require_remote_tag(github: GitHubClient, tag: str, commit: str) -> str:
+    peeled = github.get_tag_commit(tag)
+    if peeled is None:
+        refuse("gh_tag_missing", "the remote release tag is missing; refusing to recreate it implicitly")
+    if peeled.lower() != commit:
+        refuse("gh_tag_conflict", "the remote release tag does not point at the reviewed commit")
+    return peeled
+
+
+def check_newest_stable(github: GitHubClient, version: str, when: str) -> None:
+    highest: tuple[int, int, int] | None = None
+    for item in github.list_stable_releases():
+        tag = item.get("tag_name")
+        if isinstance(tag, str) and TAG_VERSION.fullmatch(tag):
+            parts = version_parts(tag[1:], "version_mismatch", "a GitHub release")
+            if highest is None or parts > highest:
+                highest = parts
+    target = version_parts(version, "version_mismatch", "the release tag version")
+    if highest is not None and target < highest:
+        refuse("release_superseded", f"a newer stable GitHub release exists {when}")
+
+
+def recheck_authority(github: GitHubClient, tag: str, commit: str, version: str, when: str) -> None:
+    # Refresh the stable list first, then make the exact tag the final gate
+    # immediately before the write it protects.
+    check_newest_stable(github, version, when)
+    require_remote_tag(github, tag, commit)
+
+
+def require_published_release(github: GitHubClient, release_id: Any, tag: str) -> Mapping[str, Any]:
+    release = github.get_release_by_id(release_id)
+    if release is None or release.get("id") != release_id:
+        refuse("gh_release_missing", "the published GitHub release disappeared")
+    if release.get("tag_name") != tag:
+        refuse("gh_release_mismatch", "the GitHub release tag does not match")
+    if release.get("draft") is not False or release.get("prerelease") is not False:
+        refuse("gh_release_mismatch", "the GitHub release is not the published stable release")
+    return release
+
+
 def execute_github(
     github: GitHubClient,
     plan: GitHubPlan,
     tag: str,
     commit: str,
+    version: str,
     artifacts: Mapping[str, Artifact],
-) -> tuple[str, str]:
+) -> tuple[str, str, int]:
     if plan.create:
+        recheck_authority(github, tag, commit, version, "before draft creation")
         release = github.create_draft_release(tag, commit)
+        release_id = release.get("id")
     else:
-        release = github.get_release(tag)
-    if release is None:
+        recheck_authority(github, tag, commit, version, "before release asset upload")
+        release_id = plan.release_id
+        release = github.get_release_by_id(release_id)
+    if release is None or not is_integer(release_id) or release_id < 1:
         refuse("gh_release_missing", "the GitHub release disappeared during publication")
-    release_id = release.get("id")
-    if release_id is None:
-        refuse("gh_release_missing", "the GitHub release has no id")
+    if release.get("tag_name") != tag:
+        refuse("gh_release_mismatch", "the GitHub release tag does not match")
     for artifact in plan.missing:
         github.upload_asset(release_id, artifact.name, artifact.source)
 
-    release = github.get_release(tag)
-    if release is None:
+    release = github.get_release_by_id(release_id)
+    if release is None or release.get("id") != release_id:
         refuse("gh_release_missing", "the GitHub release disappeared during publication")
     missing = verify_release_assets(release, artifacts, github)
     if missing:
         refuse("gh_asset_conflict", "GitHub still has not verified every staged asset")
 
     if release.get("draft") is True:
-        github.publish_release(release_id)
-        release = github.get_release(tag)
-        if release is None or release.get("draft") is not False:
+        recheck_authority(github, tag, commit, version, "before release promotion")
+        current = github.get_release_by_id(release_id)
+        if current is None or current.get("id") != release_id or current.get("tag_name") != tag:
+            refuse("gh_release_missing", "the GitHub release disappeared before promotion")
+        if current.get("draft") is True:
+            github.publish_release(release_id)
+            current = github.get_release_by_id(release_id)
+        if current is None or current.get("draft") is not False or current.get("id") != release_id:
             refuse("gh_publish_failed", "the GitHub release is still a draft after publishing")
+        release = current
     if release.get("prerelease") is not False:
         refuse("gh_asset_conflict", "the GitHub release is not a stable release")
+    if release.get("tag_name") != tag:
+        refuse("gh_release_mismatch", "the GitHub release tag does not match")
     published_at = normalize_published_at(release.get("published_at"))
     if release.get("html_url") != notes_url(tag):
         refuse("gh_asset_conflict", "the GitHub release notes URL does not match the tag")
-    return published_at, notes_url(tag)
+    return published_at, notes_url(tag), release_id
 
 
 def put_root_manifest(
@@ -1532,21 +1643,23 @@ def publish(
         return _publish_locked(config, version, artifacts, github, r2, public_http, signer)
 
 
+def _required_env(env: Mapping[str, str], name: str, code: str) -> str:
+    value = env.get(name)
+    if not isinstance(value, str) or not value:
+        refuse(code, f"{name} is required for a tag-push release")
+    return value
+
+
 def check_event_environment(env: Mapping[str, str], tag: str, commit: str) -> None:
-    repository = env.get("GITHUB_REPOSITORY")
-    if repository is not None and repository != REPOSITORY:
+    if _required_env(env, "GITHUB_REPOSITORY", "repository_missing") != REPOSITORY:
         refuse("repository_mismatch", f"this publisher only publishes {REPOSITORY}")
-    event_name = env.get("GITHUB_EVENT_NAME")
-    if event_name is not None and event_name != "push":
+    if _required_env(env, "GITHUB_EVENT_NAME", "event_name_missing") != "push":
         refuse("event_name_mismatch", "the release must be triggered by a tag push")
-    ref = env.get("GITHUB_REF")
-    if ref is not None and ref != f"refs/tags/{tag}":
+    if _required_env(env, "GITHUB_REF", "event_ref_missing") != f"refs/tags/{tag}":
         refuse("event_ref_mismatch", "GITHUB_REF is not the exact release tag")
-    ref_name = env.get("GITHUB_REF_NAME")
-    if ref_name is not None and ref_name != tag:
+    if _required_env(env, "GITHUB_REF_NAME", "event_ref_name_missing") != tag:
         refuse("event_ref_name_mismatch", "GITHUB_REF_NAME is not the exact release tag")
-    sha = env.get("GITHUB_SHA")
-    if sha is not None and sha.lower() != commit:
+    if _required_env(env, "GITHUB_SHA", "event_sha_missing").lower() != commit:
         refuse("event_sha_mismatch", "GITHUB_SHA is not the reviewed commit")
 
 
@@ -1563,19 +1676,12 @@ def _publish_locked(
 
     # Read every published-stable and immutable reference before any write.
     github_releases = github.list_stable_releases()
-    tag_commit = github.get_tag_commit(config.tag)
-    if tag_commit is not None and tag_commit.lower() != config.commit:
-        refuse("gh_tag_conflict", "the release tag points at a different commit")
-
-    release = github.get_release(config.tag)
-    if release is not None:
-        if release.get("draft") is True:
-            if tag_commit is None and release.get("target_commitish") != config.commit:
-                refuse("gh_tag_conflict", "the draft release targets a different commit")
-        elif tag_commit is None:
-            refuse("gh_tag_conflict", "the published release has no tag at the reviewed commit")
+    require_remote_tag(github, config.tag, config.commit)
+    release = github.find_release_by_tag(config.tag)
     github_plan = _plan_github(release, config.tag, artifacts, github)
-    latest = read_latest(r2, signer)
+    # Without a signing key latest.json is not authenticated, so it is neither
+    # read nor trusted for the unsigned website path.
+    latest = None if signer is None else read_latest(r2, signer)
     downloads = read_downloads(r2)
 
     check_stage_against_latest(latest, version, artifacts)
@@ -1616,6 +1722,8 @@ def _publish_locked(
     if signer is not None:
         latest_body = plan_latest(latest, version, artifacts, signer)
 
+    recheck_authority(github, config.tag, config.commit, version, "before immutable upload")
+
     # Inspect and hash every existing immutable object before the first
     # versioned write, so a conflict anywhere refuses without a partial upload.
     already_verified = {
@@ -1636,7 +1744,9 @@ def _publish_locked(
         if size != artifact.size or digest != artifact.sha256:
             refuse("public_verify_failed", f"the public artifact {artifact.name} does not match the staged bytes")
 
-    published_at, _ = execute_github(github, github_plan, config.tag, config.commit, artifacts)
+    published_at, _, release_id = execute_github(
+        github, github_plan, config.tag, config.commit, version, artifacts
+    )
 
     # downloads.json: generated by #116, published only after all four public URLs verify.
     downloads_body = build_downloads(version, published_at, artifacts)
@@ -1646,6 +1756,8 @@ def _publish_locked(
     elif downloads is not None and downloads.version == version:
         refuse("downloads_conflict", "downloads.json already differs for this release")
     else:
+        recheck_authority(github, config.tag, config.commit, version, "before downloads.json")
+        require_published_release(github, release_id, config.tag)
         put_root_manifest(
             r2,
             DOWNLOADS_KEY,
@@ -1674,6 +1786,8 @@ def _publish_locked(
                 existing_generation = latest.generation
                 if desired_generation <= existing_generation:
                     refuse("latest_conflict", "the planned catalog generation did not advance")
+            recheck_authority(github, config.tag, config.commit, version, "before latest.json")
+            require_published_release(github, release_id, config.tag)
             put_root_manifest(
                 r2,
                 LATEST_KEY,
@@ -1704,17 +1818,20 @@ def _plan_github(
     github: GitHubClient,
 ) -> GitHubPlan:
     if release is None:
-        return GitHubPlan(create=True, missing=tuple(ordered_artifacts(artifacts)))
+        return GitHubPlan(create=True, release_id=None, missing=tuple(ordered_artifacts(artifacts)))
     if release.get("tag_name") != tag:
         refuse("gh_asset_conflict", "the GitHub release tag does not match")
     if release.get("prerelease") is not False:
         refuse("gh_asset_conflict", "the GitHub release is not a stable release")
+    release_id = release.get("id")
+    if not is_integer(release_id) or release_id < 1:
+        refuse("gh_release_mismatch", "the GitHub release id is malformed")
     missing = verify_release_assets(release, artifacts, github)
     if release.get("draft") is True:
-        return GitHubPlan(create=False, missing=tuple(missing))
+        return GitHubPlan(create=False, release_id=release_id, missing=tuple(missing))
     if release.get("published_at") is None:
         refuse("published_at_invalid", "the published GitHub release has no publication time")
-    return GitHubPlan(create=False, missing=tuple(missing))
+    return GitHubPlan(create=False, release_id=release_id, missing=tuple(missing))
 
 
 # ---------------------------------------------------------------------------

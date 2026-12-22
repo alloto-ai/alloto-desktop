@@ -62,6 +62,17 @@ def config(root: Path, version: str, commit: str = COMMIT):
     return MODULE.Config(stage=root, tag=f"v{version}", commit=commit)
 
 
+def release_env(version: str, commit: str = COMMIT) -> dict:
+    tag = f"v{version}"
+    return {
+        "GITHUB_REPOSITORY": MODULE.REPOSITORY,
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": f"refs/tags/{tag}",
+        "GITHUB_REF_NAME": tag,
+        "GITHUB_SHA": commit,
+    }
+
+
 class FakeSigner:
     """Deterministic stand-in for alloto-update-sign; never touches a real key."""
 
@@ -95,6 +106,7 @@ class FakeR2:
     def __init__(self, events: list | None = None) -> None:
         self.objects: dict[str, dict] = {}
         self.writes: list[str] = []
+        self.reads: list[str] = []
         self.events = events if events is not None else []
         self.fail_conditional: set[str] = set()
 
@@ -112,6 +124,7 @@ class FakeR2:
         )
 
     def get_bytes(self, key: str, limit: int):
+        self.reads.append(key)
         stored = self.objects.get(key)
         if stored is None:
             return None
@@ -208,6 +221,8 @@ class FakeR2:
 
 
 class FakeGitHub:
+    """Fake whose by-tag endpoint 404s drafts; listing + by-id are authoritative."""
+
     def __init__(self, events: list | None = None, published_at: str = "2026-12-28T03:00:00Z") -> None:
         self.releases: dict[str, dict] = {}
         self.tag_commits: dict[str, str] = {}
@@ -215,7 +230,11 @@ class FakeGitHub:
         self.published_at = published_at
         self.next_id = 1
         self.publish_calls = 0
+        self.create_calls = 0
         self.upload_calls: list[str] = []
+        self.by_tag_calls = 0
+        self.list_calls = 0
+        self.on_list_stable = None
 
     def _asset(self, name: str, body: bytes) -> dict:
         asset = {
@@ -248,20 +267,69 @@ class FakeGitHub:
         self.tag_commits[tag] = commit
         return release
 
+    def add_draft_release(self, tag: str, commit: str = COMMIT, bodies: dict[str, bytes] | None = None) -> dict:
+        release = {
+            "id": self.next_id,
+            "tag_name": tag,
+            "draft": True,
+            "prerelease": False,
+            "target_commitish": commit,
+            "published_at": None,
+            "html_url": MODULE.notes_url(tag),
+            "assets": [],
+        }
+        self.next_id += 1
+        for name, body in (bodies or {}).items():
+            release["assets"].append(self._asset(name, body))
+        self.releases[tag] = release
+        return release
+
     def get_tag_commit(self, tag: str):
         return self.tag_commits.get(tag)
 
+    def list_releases(self) -> list[dict]:
+        return list(self.releases.values())
+
     def list_stable_releases(self) -> list[dict]:
+        self.list_calls += 1
+        if self.on_list_stable is not None:
+            self.on_list_stable(self, self.list_calls)
         return [
             release
             for release in self.releases.values()
             if not release["draft"] and not release["prerelease"]
         ]
 
+    def get_release_by_id(self, release_id: int):
+        for release in self.releases.values():
+            if release["id"] == release_id:
+                return release
+        return None
+
+    def find_release_by_tag(self, tag: str):
+        candidates = [release for release in self.list_releases() if release.get("tag_name") == tag]
+        if not candidates:
+            return None
+        if len(candidates) != 1:
+            raise MODULE.PublishError("gh_release_ambiguous", "fake ambiguous release")
+        release_id = candidates[0].get("id")
+        document = self.get_release_by_id(release_id)
+        if document is None:
+            raise MODULE.PublishError("gh_release_missing", "fake listed release disappeared")
+        if document.get("id") != release_id or document.get("tag_name") != tag:
+            raise MODULE.PublishError("gh_release_mismatch", "fake corroboration mismatch")
+        return document
+
     def get_release(self, tag: str):
-        return self.releases.get(tag)
+        # The real GET /releases/tags/{tag} endpoint is published-only.
+        self.by_tag_calls += 1
+        release = self.releases.get(tag)
+        if release is None or release["draft"]:
+            return None
+        return release
 
     def create_draft_release(self, tag: str, commit: str) -> dict:
+        self.create_calls += 1
         release = {
             "id": self.next_id,
             "tag_name": tag,
@@ -289,10 +357,11 @@ class FakeGitHub:
 
     def publish_release(self, release_id: int) -> dict:
         release = next(item for item in self.releases.values() if item["id"] == release_id)
+        if release["tag_name"] not in self.tag_commits:
+            raise MODULE.GitHubError(422)
         self.publish_calls += 1
         release["draft"] = False
         release["published_at"] = self.published_at
-        self.tag_commits.setdefault(release["tag_name"], release["target_commitish"])
         self.events.append(("gh_publish", release["tag_name"]))
         return release
 
@@ -327,9 +396,11 @@ class Harness:
         self.version = version
         self.r2 = FakeR2(self.events)
         self.github = FakeGitHub(self.events)
+        self.github.tag_commits[f"v{version}"] = COMMIT
         self.public = FakePublic(self.r2, self.events)
         self.signer = FakeSigner() if key else None
-        self.env = env if env is not None else {}
+        self.custom_env = env
+        self.env = env if env is not None else release_env(version)
 
     def run(self):
         return MODULE.publish(
@@ -342,13 +413,15 @@ class Harness:
         )
 
     def run_with(self, *, version: str | None = None, root: Path | None = None, commit: str = COMMIT):
+        selected = version or self.version
+        env = self.custom_env if self.custom_env is not None else release_env(selected, commit)
         return MODULE.publish(
-            config(root or self.root, version or self.version, commit),
+            config(root or self.root, selected, commit),
             self.github,
             self.r2,
             self.public,
             self.signer,
-            self.env,
+            env,
         )
 
 
@@ -387,7 +460,7 @@ class AbsentKeyTests(unittest.TestCase):
                     hashlib.sha256(harness.r2.objects[key]["body"]).hexdigest(),
                 )
 
-            release = harness.github.get_release("v0.3.0")
+            release = harness.github.releases["v0.3.0"]
             self.assertFalse(release["draft"])
             self.assertEqual(harness.github.publish_calls, 1)
             expected_names = sorted(pattern.format(version="0.3.0") for pattern in NAMES.values())
@@ -400,6 +473,26 @@ class AbsentKeyTests(unittest.TestCase):
             self.assertEqual(len(public_positions), 4)
             self.assertLess(max(public_positions), downloads_at)
             self.assertLess(order.index(("gh_publish", "v0.3.0")), downloads_at)
+
+
+    def test_unsigned_path_never_reads_or_writes_latest_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=False)
+            hostile = b'{"hostile": "not an update envelope"'
+            harness.r2.objects[MODULE.LATEST_KEY] = {
+                "body": hostile,
+                "etag": '"latest-left-alone"',
+                "content_type": "application/json",
+                "cache_control": MODULE.CACHE_ROOT,
+                "sha256_meta": hashlib.sha256(hostile).hexdigest(),
+            }
+            summary = harness.run()
+
+            self.assertEqual(summary["latest"], "untouched")
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.reads)
+            self.assertEqual(harness.r2.objects[MODULE.LATEST_KEY]["body"], hostile)
+            self.assertIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
 
 
 class SignedTests(unittest.TestCase):
@@ -436,6 +529,7 @@ class SignedTests(unittest.TestCase):
             first_release = first_payload["releases"][0]
 
             second = make_stage(Path(tmp) / "two", "0.4.0")
+            harness.github.tag_commits["v0.4.0"] = COMMIT
             harness.run_with(version="0.4.0", root=second)
             payload = latest_payload(harness.r2)
 
@@ -475,6 +569,7 @@ class SignedTests(unittest.TestCase):
             latest_before = harness.r2.objects[MODULE.LATEST_KEY]["body"]
 
             second = make_stage(Path(tmp) / "two", "0.4.0")
+            harness.github.tag_commits["v0.4.0"] = COMMIT
             harness.signer = None
             summary = harness.run_with(version="0.4.0", root=second)
 
@@ -513,7 +608,7 @@ class ConflictTests(unittest.TestCase):
             harness = Harness(root, "0.3.0", key=False)
             harness.run()
             path = artifact_paths("0.3.0")["macos-aarch64"]
-            release = harness.github.get_release("v0.3.0")
+            release = harness.github.releases["v0.3.0"]
             release["assets"] = [asset for asset in release["assets"] if asset["name"] != NAMES["macos-aarch64"].format(version="0.3.0")]
             del harness.r2.objects[MODULE.DOWNLOADS_KEY]
             original = harness.r2.objects["desktop/" + path]["body"]
@@ -546,7 +641,7 @@ class ConflictTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, "public_verify_failed")
             self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
             self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
-            self.assertIsNone(harness.github.get_release("v0.3.0"))
+            self.assertNotIn("v0.3.0", harness.github.releases)
 
             harness.public.corrupt.clear()
             summary = harness.run()
@@ -616,6 +711,121 @@ class ConflictTests(unittest.TestCase):
             self.assertEqual(harness.r2.writes, writes_before)
 
 
+class FreshnessTests(unittest.TestCase):
+    def _add_newer_on_call(self, harness, call_number: int):
+        def hook(github, call):
+            if call == call_number and "v0.4.0" not in github.releases:
+                github.add_published_release("v0.4.0")
+
+        harness.github.on_list_stable = hook
+
+    def test_newer_stable_before_promotion_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=False)
+            self._add_newer_on_call(harness, 4)
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "release_superseded")
+            self.assertEqual(harness.github.publish_calls, 0)
+            self.assertTrue(harness.github.releases["v0.3.0"]["draft"])
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_newer_stable_before_downloads_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=True)
+            self._add_newer_on_call(harness, 5)
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "release_superseded")
+            self.assertEqual(harness.github.publish_calls, 1)
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_newer_stable_before_latest_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=True)
+            self._add_newer_on_call(harness, 6)
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "release_superseded")
+            self.assertIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_unpublished_release_before_downloads_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=True)
+
+            def hook(github, call):
+                if call == 5:
+                    github.releases["v0.3.0"]["draft"] = True
+
+            harness.github.on_list_stable = hook
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "gh_release_mismatch")
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_tag_deleted_before_promotion_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=False)
+
+            def hook(github, call):
+                if call == 4 and "v0.3.0" in github.tag_commits:
+                    del github.tag_commits["v0.3.0"]
+
+            harness.github.on_list_stable = hook
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "gh_tag_missing")
+            self.assertEqual(harness.github.publish_calls, 0)
+            self.assertTrue(harness.github.releases["v0.3.0"]["draft"])
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_tag_deleted_before_draft_creation_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=False)
+
+            def hook(github, call):
+                if call == 3 and "v0.3.0" in github.tag_commits:
+                    del github.tag_commits["v0.3.0"]
+
+            harness.github.on_list_stable = hook
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "gh_tag_missing")
+            self.assertEqual(harness.github.create_calls, 0)
+            self.assertEqual(harness.github.publish_calls, 0)
+            self.assertNotIn("v0.3.0", harness.github.releases)
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+    def test_tag_changed_before_downloads_root_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=False)
+
+            def hook(github, call):
+                if call == 5:
+                    github.tag_commits["v0.3.0"] = "b" * 40
+
+            harness.github.on_list_stable = hook
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "gh_tag_conflict")
+            self.assertEqual(harness.github.publish_calls, 1)
+            self.assertNotIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
+            self.assertNotIn(MODULE.LATEST_KEY, harness.r2.objects)
+
+
 class ResumeTests(unittest.TestCase):
     def test_partial_draft_release_resumes_missing_assets_and_publishes_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -626,15 +836,13 @@ class ResumeTests(unittest.TestCase):
                 NAMES[target].format(version="0.3.0"): f"staged-{target}-0.3.0".encode("utf-8")
                 for target in existing
             }
-            release = harness.github.add_published_release("v0.3.0", COMMIT, bodies)
-            release["draft"] = True
-            release["published_at"] = None
-            del harness.github.tag_commits["v0.3.0"]
+            harness.github.add_draft_release("v0.3.0", COMMIT, bodies)
 
             summary = harness.run()
 
+            self.assertEqual(harness.github.by_tag_calls, 0)
             self.assertEqual(harness.github.publish_calls, 1)
-            self.assertFalse(harness.github.get_release("v0.3.0")["draft"])
+            self.assertFalse(harness.github.releases["v0.3.0"]["draft"])
             expected_missing = sorted(
                 NAMES[target].format(version="0.3.0")
                 for target in MODULE.TARGETS
@@ -643,6 +851,29 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(sorted(harness.github.upload_calls), expected_missing)
             self.assertIn(MODULE.DOWNLOADS_KEY, harness.r2.objects)
             self.assertEqual(summary["latest"], "untouched")
+
+    def test_exact_resume_uses_listing_and_a_fresh_stage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = make_stage(Path(tmp) / "one", "0.3.0")
+            harness = Harness(first, "0.3.0", key=True)
+            harness.run()
+            latest_before = harness.r2.objects[MODULE.LATEST_KEY]["body"]
+            downloads_before = harness.r2.objects[MODULE.DOWNLOADS_KEY]["body"]
+            writes_before = list(harness.r2.writes)
+            publishes_before = harness.github.publish_calls
+            uploads_before = list(harness.github.upload_calls)
+
+            fresh = make_stage(Path(tmp) / "two", "0.3.0")
+            summary = harness.run_with(root=fresh)
+
+            self.assertEqual(harness.github.by_tag_calls, 0)
+            self.assertEqual(summary["latest"], "unchanged")
+            self.assertEqual(summary["downloads"], "unchanged")
+            self.assertEqual(harness.r2.objects[MODULE.LATEST_KEY]["body"], latest_before)
+            self.assertEqual(harness.r2.objects[MODULE.DOWNLOADS_KEY]["body"], downloads_before)
+            self.assertEqual(harness.r2.writes, writes_before)
+            self.assertEqual(harness.github.publish_calls, publishes_before)
+            self.assertEqual(harness.github.upload_calls, uploads_before)
 
     def test_missing_r2_object_is_recovered_from_verified_stage_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -662,6 +893,55 @@ class ResumeTests(unittest.TestCase):
             self.assertEqual(harness.r2.objects[key]["body"], original)
             self.assertEqual(harness.r2.objects[MODULE.DOWNLOADS_KEY]["body"], downloads_before)
             self.assertEqual(harness.github.publish_calls, publishes_before)
+
+
+class GitHubApiTests(unittest.TestCase):
+    def test_draft_is_discovered_from_listing_and_corroborated_by_id(self):
+        client = MODULE.GitHubClient(token="safe-token")
+        calls = []
+
+        def fake_request(method, url, **kwargs):
+            calls.append(url)
+            if "/releases?per_page=" in url:
+                return {}, json.dumps([{"id": 7, "tag_name": "v0.3.0", "draft": True}]).encode()
+            if url.endswith("/releases/7"):
+                return {}, json.dumps({"id": 7, "tag_name": "v0.3.0", "draft": True, "assets": []}).encode()
+            raise AssertionError(f"unexpected GitHub URL: {url}")
+
+        client._request = fake_request
+        release = client.find_release_by_tag("v0.3.0")
+        self.assertEqual(release["id"], 7)
+        self.assertTrue(release["draft"])
+        self.assertFalse(any("/releases/tags/" in url for url in calls))
+
+    def test_corroboration_rejects_a_listing_that_disagrees_with_the_release_id(self):
+        client = MODULE.GitHubClient(token="safe-token")
+
+        def fake_request(method, url, **kwargs):
+            if "/releases?per_page=" in url:
+                return {}, json.dumps([{"id": 7, "tag_name": "v0.3.0", "draft": True}]).encode()
+            if url.endswith("/releases/7"):
+                return {}, json.dumps({"id": 8, "tag_name": "v0.3.0", "draft": True}).encode()
+            raise AssertionError(f"unexpected GitHub URL: {url}")
+
+        client._request = fake_request
+        with self.assertRaises(MODULE.PublishError) as caught:
+            client.find_release_by_tag("v0.3.0")
+        self.assertEqual(caught.exception.code, "gh_release_mismatch")
+
+    def test_annotated_tag_is_peeled_to_the_commit(self):
+        client = MODULE.GitHubClient(token="safe-token")
+        tag_object = "c" * 40
+
+        def fake_request(method, url, **kwargs):
+            if url.endswith("/git/ref/tags/v0.3.0"):
+                return {}, json.dumps({"object": {"type": "tag", "sha": tag_object}}).encode()
+            if url.endswith(f"/git/tags/{tag_object}"):
+                return {}, json.dumps({"object": {"type": "commit", "sha": COMMIT}}).encode()
+            raise AssertionError(f"unexpected GitHub URL: {url}")
+
+        client._request = fake_request
+        self.assertEqual(client.get_tag_commit("v0.3.0"), COMMIT)
 
 
 class EnvironmentTests(unittest.TestCase):
@@ -700,11 +980,71 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn(token, str(caught.exception))
 
 
+    def test_hostile_newline_credentials_are_refused_without_leaking_markers(self):
+        marker = "DO-NOT-LEAK-THIS-MARKER"
+        token = marker + "\nX-Injected: yes"
+        with self.assertRaises(MODULE.PublishError) as caught:
+            MODULE.GitHubClient.from_env({"GITHUB_TOKEN": token})
+        self.assertEqual(caught.exception.code, "gh_token_invalid")
+        self.assertNotIn(marker, str(caught.exception))
+        with self.assertRaises(MODULE.PublishError) as caught:
+            MODULE.GitHubClient(token=token)
+        self.assertEqual(caught.exception.code, "gh_token_invalid")
+        self.assertNotIn(marker, str(caught.exception))
+
+        base = {
+            "R2_ACCESS_KEY_ID": "safeaccess",
+            "R2_SECRET_ACCESS_KEY": "safesecret",
+            "R2_ACCOUNT_ID": "testaccount123",
+            "R2_BUCKET": "alloto-desktop",
+        }
+        for name in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+            hostile = dict(base)
+            hostile[name] = marker + "\r\nX-Injected: yes"
+            with self.subTest(name=name):
+                with self.assertRaises(MODULE.PublishError) as caught:
+                    MODULE.R2Client.from_env(hostile)
+                self.assertEqual(caught.exception.code, "r2_config")
+                self.assertNotIn(marker, str(caught.exception))
+
+
+    def test_transport_value_errors_are_redacted(self):
+        marker = "DO-NOT-LEAK-TRANSPORT-MARKER"
+        original = MODULE.http.client.HTTPSConnection
+
+        class Hostile:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                raise ValueError(f"invalid header {marker}")
+
+            def close(self):
+                pass
+
+        MODULE.http.client.HTTPSConnection = Hostile
+        try:
+            github = MODULE.GitHubClient(token="safe-token")
+            with self.assertRaises(MODULE.PublishError) as caught:
+                github._request("GET", f"https://api.github.com/repos/{MODULE.REPOSITORY}/releases")
+            self.assertEqual(caught.exception.code, "github_error")
+            self.assertNotIn(marker, str(caught.exception))
+
+            r2 = MODULE.R2Client("testaccount123", "alloto-desktop", "safeaccess", "safesecret")
+            with self.assertRaises(MODULE.PublishError) as caught:
+                r2.get_bytes("desktop/latest.json", 1024)
+            self.assertEqual(caught.exception.code, "r2_error")
+            self.assertNotIn(marker, str(caught.exception))
+        finally:
+            MODULE.http.client.HTTPSConnection = original
+
+
 class PreflightTests(unittest.TestCase):
     def test_event_ref_and_sha_mismatches_are_refused_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_stage(Path(tmp), "0.3.0")
-            for env, code in (
+            valid = release_env("0.3.0")
+            for override, code in (
                 ({"GITHUB_REF": "refs/heads/main"}, "event_ref_mismatch"),
                 ({"GITHUB_REF_NAME": "v0.4.0"}, "event_ref_name_mismatch"),
                 ({"GITHUB_SHA": "b" * 40}, "event_sha_mismatch"),
@@ -712,12 +1052,33 @@ class PreflightTests(unittest.TestCase):
                 ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, "event_name_mismatch"),
             ):
                 with self.subTest(code=code):
+                    env = {**valid, **override}
                     harness = Harness(root, "0.3.0", key=True, env=env)
                     with self.assertRaises(MODULE.PublishError) as caught:
                         harness.run()
                     self.assertEqual(caught.exception.code, code)
                     self.assertEqual(harness.r2.writes, [])
                     self.assertEqual(harness.github.publish_calls, 0)
+
+    def test_missing_tag_push_context_is_refused_before_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            for name, code in (
+                ("GITHUB_REPOSITORY", "repository_missing"),
+                ("GITHUB_EVENT_NAME", "event_name_missing"),
+                ("GITHUB_REF", "event_ref_missing"),
+                ("GITHUB_REF_NAME", "event_ref_name_missing"),
+                ("GITHUB_SHA", "event_sha_missing"),
+            ):
+                with self.subTest(name=name):
+                    env = release_env("0.3.0")
+                    del env[name]
+                    harness = Harness(root, "0.3.0", key=True, env=env)
+                    with self.assertRaises(MODULE.PublishError) as caught:
+                        harness.run()
+                    self.assertEqual(caught.exception.code, code)
+                    self.assertEqual(harness.r2.writes, [])
+                    self.assertEqual(harness.github.create_calls, 0)
 
     def test_stage_layout_requires_exactly_four_safe_files(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -741,24 +1102,29 @@ class PreflightTests(unittest.TestCase):
                 MODULE.load_stage(Path(tmp), "0.3.0")
             self.assertEqual(caught.exception.code, "stage_layout")
 
-    def test_a_draft_release_for_another_commit_is_refused_before_write(self):
+    def test_missing_remote_tag_is_refused_before_any_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = make_stage(Path(tmp), "0.3.0")
             harness = Harness(root, "0.3.0", key=True)
-            harness.github.releases["v0.3.0"] = {
-                "id": 99,
-                "tag_name": "v0.3.0",
-                "draft": True,
-                "prerelease": False,
-                "target_commitish": "b" * 40,
-                "published_at": None,
-                "html_url": MODULE.notes_url("v0.3.0"),
-                "assets": [],
-            }
+            del harness.github.tag_commits["v0.3.0"]
+            with self.assertRaises(MODULE.PublishError) as caught:
+                harness.run()
+            self.assertEqual(caught.exception.code, "gh_tag_missing")
+            self.assertEqual(harness.r2.writes, [])
+            self.assertEqual(harness.github.create_calls, 0)
+            self.assertEqual(harness.github.publish_calls, 0)
+
+    def test_wrong_remote_tag_is_refused_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_stage(Path(tmp), "0.3.0")
+            harness = Harness(root, "0.3.0", key=True)
+            harness.github.tag_commits["v0.3.0"] = "b" * 40
+            harness.github.add_draft_release("v0.3.0", "b" * 40, {})
             with self.assertRaises(MODULE.PublishError) as caught:
                 harness.run()
             self.assertEqual(caught.exception.code, "gh_tag_conflict")
             self.assertEqual(harness.r2.writes, [])
+            self.assertEqual(harness.github.create_calls, 0)
             self.assertEqual(harness.github.publish_calls, 0)
 
     def test_notes_url_mismatch_is_refused(self):
