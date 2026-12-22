@@ -253,7 +253,9 @@ DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布�
   手动 main dispatch、`RUNNER_ARCH` 与 `arch` 输入一致、显式 `reviewed_sha` 是
   40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`actions/checkout` 固定
   `fetch-depth: 0` 取完整历史，随后两个 job 都用 `main_ancestry.py` 证明该
-  reviewed SHA 是 freshly fetched `origin/main` 的**祖先**，而不是与随后的
+  reviewed SHA 是 freshly fetched `origin/main`（精确 ref
+  `refs/remotes/origin/main`，不会解析到同名 tag 或本地 branch）的**祖先**，
+  而不是与随后的
   main tip 相等：main 在 dispatch 后前进不会改变已 review 的提交，也不会让
   workflow 读取更新的代码、unsigned 产物或 secret。非祖先、错误 SHA、缺失
   对象或 main ref、浅历史，以及任何 git 读取/抓取错误一律 fail-closed。

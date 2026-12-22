@@ -95,6 +95,19 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn('--reviewed-sha "$REVIEWED_SHA"', verify)
                 self.assertNotIn("origin/main^{commit}", verify)
 
+    def test_each_job_requires_a_successful_git_status_before_an_empty_one(self) -> None:
+        for name, block in self.job_blocks().items():
+            with self.subTest(job=name):
+                verify = block.split(
+                    "- name: Verify reviewed HEAD and prove it is an ancestor of main",
+                    1,
+                )[1]
+                verify = verify.split("\n      - name:", 1)[0]
+                self.assertIn('if ! status="$(git status --porcelain 2>&1)"; then', verify)
+                self.assertIn("could not read the reviewed working tree status", verify)
+                self.assertIn('[ -z "$status" ]', verify)
+                self.assertNotIn('test -z "$(git status --porcelain)"', verify)
+
     def test_build_job_is_secret_free_and_uploads_only_a_mode_preserving_tar(self) -> None:
         self.assertNotIn("secrets.", self.build)
         self.assertNotIn("environment:", self.build)

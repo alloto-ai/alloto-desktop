@@ -32,6 +32,10 @@ if str(HERE) not in sys.path:
 import signing_contract as contract  # noqa: E402
 
 MAIN_REF = "origin/main"
+# The exact remote-tracking ref. A short "origin/main" is ambiguous: git
+# prefers refs/tags/origin/main over the remote-tracking ref, so the trusted
+# main commit is always read from this full ref name, never a tag or branch.
+MAIN_REFNAME = "refs/remotes/origin/main"
 SCHEMA = 1
 KIND = "alloto-macos-signing-main-ancestry"
 
@@ -67,6 +71,25 @@ def _commit(repo: Path, ref: str, label: str) -> str:
     return value
 
 
+def _main_commit(repo: Path) -> str:
+    """Resolve the exact remote-tracking main ref, never a tag or short name."""
+    try:
+        value = _git(repo, "show-ref", "--verify", "--hash", MAIN_REFNAME)
+    except contract.GuardError:
+        fail(f"could not resolve {MAIN_REF} ({MAIN_REFNAME})")
+    if contract.COMMIT_RE.fullmatch(value) is None:
+        fail(f"{MAIN_REF} did not resolve to a full commit SHA")
+    # A ref that points at a tag object peels to a different commit; only a
+    # direct branch commit is accepted.
+    try:
+        commit = _git(repo, "rev-parse", "--verify", f"{value}^{{commit}}")
+    except contract.GuardError:
+        fail(f"{MAIN_REF} does not point at a commit")
+    if commit != value:
+        fail(f"{MAIN_REF} does not point directly at a commit")
+    return value
+
+
 def prove_ancestry(repo: Path, reviewed_sha: str) -> dict:
     """Return the proven ancestry record or raise ``GuardError``."""
     repo = Path(repo)
@@ -76,7 +99,7 @@ def prove_ancestry(repo: Path, reviewed_sha: str) -> dict:
         fail("--reviewed-sha must be a full lowercase 40- or 64-character commit SHA")
     if _git(repo, "rev-parse", "--is-shallow-repository") != "false":
         fail("the git history is shallow; fetch-depth: 0 is required to prove ancestry")
-    main_sha = _commit(repo, MAIN_REF, MAIN_REF)
+    main_sha = _main_commit(repo)
     # Resolving the reviewed object also proves it is present in the fetched
     # trusted history; a missing object or read/fetch error fails closed.
     reviewed = _commit(repo, reviewed_sha, "the reviewed SHA")

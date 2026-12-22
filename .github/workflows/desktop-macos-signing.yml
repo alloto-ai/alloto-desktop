@@ -34,13 +34,14 @@
 # verified its private scratch and keychain teardown.
 #
 # Both jobs bind the explicit reviewed SHA to the dispatch GITHUB_SHA, then
-# prove that same SHA is an ancestor of the freshly fetched origin/main with
-# full history (fetch-depth: 0). Main may advance after dispatch without
-# changing the reviewed commit: only that already-reviewed ancestor is built,
-# carried, and sealed, never newer main code, unsigned artifacts, or secret
-# material.
-# A non-ancestor, a wrong SHA, a missing object or main ref, shallow history,
-# or any git read/fetch error fails closed in each job.
+# prove that same SHA is an ancestor of the freshly fetched main, read only from
+# the exact remote-tracking ref refs/remotes/origin/main with full history
+# (fetch-depth: 0). Main may advance after dispatch without changing the
+# reviewed commit: only that already-reviewed ancestor is built, carried, and
+# sealed, never newer main code, unsigned artifacts, or secret material.
+# A non-ancestor, a wrong SHA, a missing object or main ref (never a tag
+# fallback), shallow history, or any git read/fetch error fails closed in each
+# job.
 
 name: desktop-macos-signing
 
@@ -140,7 +141,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
             { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
-          test -z "$(git status --porcelain)" ||
+          if ! status="$(git status --porcelain 2>&1)"; then
+            echo "FAIL: could not read the reviewed working tree status" >&2
+            exit 1
+          fi
+          [ -z "$status" ] ||
             { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
           # Main may advance after dispatch: prove the reviewed commit is an
           # ancestor of the freshly fetched origin/main, never equality to the
@@ -357,7 +362,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse --verify 'HEAD^{commit}')" = "$REVIEWED_SHA" ||
             { echo "FAIL: checked-out HEAD is not the reviewed SHA" >&2; exit 1; }
-          test -z "$(git status --porcelain)" ||
+          if ! status="$(git status --porcelain 2>&1)"; then
+            echo "FAIL: could not read the reviewed working tree status" >&2
+            exit 1
+          fi
+          [ -z "$status" ] ||
             { echo "FAIL: the reviewed checkout is dirty" >&2; exit 1; }
           # Main may advance after dispatch: prove the reviewed commit is an
           # ancestor of the freshly fetched origin/main, never equality to the

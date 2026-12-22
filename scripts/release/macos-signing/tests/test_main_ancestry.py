@@ -112,6 +112,36 @@ class MainAncestryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("could not resolve origin/main", result.stderr)
 
+    def test_exact_remote_tracking_ref_wins_over_ambiguous_short_names(self) -> None:
+        # A local branch and a tag named origin/main both point at an unmerged
+        # side commit. A short "origin/main" lookup prefers the tag, so the
+        # helper must read refs/remotes/origin/main only.
+        git(self.repo, "checkout", "-q", "-b", "side",
+            self.dispatch_sha, env=self.env)
+        side_sha = self.commit("unmerged side commit")
+        git(self.repo, "branch", "origin/main", side_sha, env=self.env)
+        git(self.repo, "tag", "origin/main", side_sha, env=self.env)
+        result = self.run_helper(self.dispatch_sha)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["main_sha"], self.advanced_sha)
+
+    def test_missing_main_ref_does_not_fall_back_to_a_tag(self) -> None:
+        git(self.repo, "update-ref", "-d", "refs/remotes/origin/main", env=self.env)
+        git(self.repo, "tag", "origin/main", self.advanced_sha, env=self.env)
+        result = self.run_helper(self.dispatch_sha)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("could not resolve origin/main", result.stderr)
+        self.assertIn("refs/remotes/origin/main", result.stderr)
+
+    def test_main_ref_must_point_directly_at_a_commit(self) -> None:
+        git(self.repo, "tag", "-a", "annotated", "-m", "annotated", self.advanced_sha,
+            env=self.env)
+        tag_object = git(self.repo, "rev-parse", "refs/tags/annotated", env=self.env)
+        git(self.repo, "update-ref", "refs/remotes/origin/main", tag_object, env=self.env)
+        result = self.run_helper(self.dispatch_sha)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("directly at a commit", result.stderr)
+
     def test_shallow_history_fails_closed(self) -> None:
         shallow = self.tmp / "shallow"
         result = subprocess.run(
