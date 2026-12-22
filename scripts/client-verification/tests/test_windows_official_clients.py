@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from pathlib import Path
+from unittest import mock
 
 VERIFY_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(VERIFY_DIR))
@@ -1048,6 +1052,95 @@ class AcceptanceOrchestrationTests(unittest.TestCase):
             ]
             self.assertEqual(len(late), 1)
             self.assertIsNotNone(late[0]["rejected"])
+
+    def test_final_verdict_requires_admitted_handlers_to_drain(self) -> None:
+        loopback = windows.loopback
+        run_cli = windows.run_product_cli
+        body_model = loopback._LoopbackHandler._body_model
+        server_close = loopback.LoopbackServer.server_close
+        late_body = json.dumps({
+            "model": loopback.TEST_MODEL,
+            "messages": [{"role": "user", "content": "Ordinary synthetic prompt."}],
+            "stream": True,
+        }).encode("utf-8")
+
+        for stall in (False, True):
+            with self.subTest(stall=stall), tempfile.TemporaryDirectory() as directory:
+                entered = threading.Event()
+                release = threading.Event()
+                listener_closed = threading.Event()
+                connection = None
+                fixture = None
+
+                def delay_response(handler, body):
+                    nonlocal fixture
+                    if body == late_body:
+                        # Hold an ordinary admitted request just before its ledger write.
+                        fixture = handler.server
+                        entered.set()
+                        release.wait(10)
+                    return body_model(handler, body)
+
+                def notify_close(server):
+                    server_close(server)
+                    listener_closed.set()
+
+                def request_during_undo(binary, argv, **kwargs):
+                    nonlocal connection
+                    result = run_cli(binary, argv, **kwargs)
+                    if argv[0] == "undo":
+                        port = int(kwargs["env"]["ALLOTO_TEST_ENDPOINT_PORT"])
+                        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                        connection.request("POST", loopback.MESSAGES_PATH, late_body, {
+                            "Authorization": f"Bearer {loopback.TEST_API_KEY}",
+                            "Content-Type": "application/json",
+                        })
+                        self.assertTrue(entered.wait(5))
+                    return result
+
+                root = Path(directory).resolve()
+                cli = self._write(root / "alloto-fake.exe", _FAKE_CLI)
+                binary = self._write(root / "client-fake.exe", _FAKE_CLIENT)
+                try:
+                    with (
+                        mock.patch.object(loopback._LoopbackHandler, "_body_model", delay_response),
+                        mock.patch.object(loopback.LoopbackServer, "server_close", notify_close),
+                        mock.patch.object(windows, "run_product_cli", request_during_undo),
+                        mock.patch.object(windows, "read_ledger", wraps=windows.read_ledger) as read_ledger,
+                        mock.patch.object(
+                            loopback, "HANDLER_DRAIN_TIMEOUT_SECONDS", 0.25 if stall else 5, create=True
+                        ),
+                        ThreadPoolExecutor(max_workers=1) as worker,
+                    ):
+                        verdict = worker.submit(
+                            windows.accept, client_id="claude-code", runner_temp=root,
+                            runner_env=self._env(root), alloto_binary=cli, client_binary=binary,
+                            version="2.1.355", arch="x64",
+                        )
+                        try:
+                            self.assertTrue(listener_closed.wait(5))
+                            if stall:
+                                with self.assertRaisesRegex(windows.AcceptanceError, "fixture_drain_timeout"):
+                                    verdict.result(timeout=5)
+                                read_ledger.assert_not_called()
+                                self.assertEqual(connection.sock.recv(1), b"")
+                            else:
+                                with self.assertRaises(FutureTimeoutError):
+                                    verdict.result(timeout=0.25)
+                                release.set()
+                                with self.assertRaisesRegex(windows.AcceptanceError, "prompt_request_unverified"):
+                                    verdict.result(timeout=5)
+                                self.assertEqual(connection.getresponse().status, 200)
+                            (proof,) = root.glob("alloto-installed-smoke-*/proof")
+                            self.assertFalse((proof / "summary.md").exists())
+                            self.assertIn("undo_verify\t0", (proof / "proof.steps").read_text())
+                        finally:
+                            release.set()
+                finally:
+                    if fixture is not None:
+                        fixture.stop()
+                    if connection is not None:
+                        connection.close()
 
     def test_failed_client_still_runs_undo_and_restores_exact_bytes(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
