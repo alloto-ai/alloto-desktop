@@ -606,7 +606,8 @@ def write_json(path: Path, value: dict) -> None:
 
 def native_artifact(root: Path, target: str, attempt: str, *, run_id: str = RUN_ID,
                     ref: str = REF, tamper: bool = False,
-                    producer: dict | None = None) -> Path:
+                    producer: dict | None = None,
+                    slice_producer: dict | None = None) -> Path:
     directory = root / f"desktop-native-{target}-r{run_id}-a{attempt}"
     directory.mkdir(parents=True, exist_ok=True)
     platform, wire_arch = target.split("-", 1)
@@ -621,6 +622,8 @@ def native_artifact(root: Path, target: str, attempt: str, *, run_id: str = RUN_
             meta = HELPER_MODULE.slice_metadata(
                 slice_root, manifest, archive, signing_arch=signing_arch,
             )
+        if slice_producer is not None:
+            meta["producer"] = slice_producer
         if tamper:
             archive.write_bytes(archive_bytes[:-1])
         else:
@@ -642,7 +645,8 @@ def native_artifact(root: Path, target: str, attempt: str, *, run_id: str = RUN_
 
 def build_native_artifacts(root: Path, attempts: tuple[str, ...] = (ATTEMPT,),
                            *, targets=None, tamper_target: str | None = None,
-                           producers: dict[str, dict] | None = None):
+                           producers: dict[str, dict] | None = None,
+                           slice_producers: dict[str, dict] | None = None):
     targets = tuple(targets or HELPER_MODULE.TARGETS)
     rows: list[dict] = []
     zips: dict[int, bytes] = {}
@@ -653,6 +657,7 @@ def build_native_artifacts(root: Path, attempts: tuple[str, ...] = (ATTEMPT,),
                 root / attempt, target, attempt,
                 tamper=(target == tamper_target),
                 producer=(producers or {}).get(target),
+                slice_producer=(slice_producers or {}).get(target),
             )
             data = make_zip_bytes(directory)
             row = artifact_row(directory.name, artifact_id, data)
@@ -1025,6 +1030,34 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(manifest["arch"], "arm64")
             self.assertEqual(manifest["run"]["arch"], "arm64")
             self.assertEqual(manifest["app"]["architectures"], "arm64")
+
+    def test_materialize_rejects_disagreeing_valid_producers(self):
+        native = {"hosted": True, "native": True, "arch": "arm64"}
+        cross = {"hosted": True, "native": False, "arch": "x86_64"}
+        for label, manifest_producer, slice_producer in (
+            ("slice native, manifest cross", cross, native),
+            ("slice cross, manifest native", native, cross),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as raw:
+                root = Path(raw)
+                rows, zips = build_native_artifacts(
+                    root / "src", (ATTEMPT,),
+                    producers={"macos-aarch64": manifest_producer},
+                    slice_producers={"macos-aarch64": slice_producer},
+                )
+                selection = root / "selection.json"
+                HELPER_MODULE.select(
+                    root / "downloaded", "desktop-native", version=VERSION, ref=REF,
+                    sha=SHA, run_id=RUN_ID, out=selection,
+                    api=ScriptedGitHub(rows, zips),
+                )
+                with self.assertRaisesRegex(
+                        HELPER_MODULE.InputError, "producers disagree"):
+                    HELPER_MODULE.materialize(
+                        selection, version=VERSION, ref=REF, sha=SHA,
+                        run_id=RUN_ID, origin_main=SHA,
+                        mac_out=root / "source", windows_out=root / "windows",
+                    )
 
     def test_materialize_build_stage_verify_and_rehearse(self):
         with tempfile.TemporaryDirectory() as raw:

@@ -1391,10 +1391,14 @@ def materialize(selection: Path, *, version: str, ref: str, sha: str, run_id: st
         ):
             fail(f"the {target} source manifest digest does not match its slice metadata")
         manifest = read_json(extracted / MANIFEST_NAME, "source-manifest.json")
-        validate_source_manifest(
+        manifest = validate_source_manifest(
             manifest, extracted / APP_NAME, version=version, ref=ref, sha=sha,
             signing_arch=signing_arch, origin_main=origin_main,
         )
+        # Both records were validated above; they must still name the exact same
+        # native or Intel-to-ARM producer before this slice reaches the sealer.
+        if meta.get("producer") != manifest.get("producer"):
+            fail(f"the {target} slice metadata and source manifest producers disagree")
         run = require_mapping(manifest.get("run"), "source run")
         if run.get("attempt") != candidate.get("attempt") or run.get("id") != run_id:
             fail(f"the {target} source manifest run does not match its artifact")

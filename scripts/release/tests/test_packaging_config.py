@@ -248,6 +248,54 @@ class PayloadEvidenceTests(unittest.TestCase):
         self.assertIn("bytes: 1234", text[observed:])
         self.assertIn("nothing was installed", text[observed:])
 
+    def test_markdown_reports_verified_host_and_never_claims_native_for_cross(self):
+        cfg = {"macos": {"minimumSystemVersion": "12.0"}}
+        cross = CHECKER_MODULE.payload_evidence_markdown(
+            "macos-arm64", "macos", cfg, Path("Alloto_0.1.0_aarch64.app.tar.gz"),
+            1234, "a" * 64, host_arch="x86_64",
+        )
+        self.assertIn("- target: macos-arm64 (aarch64 package)", cross)
+        self.assertIn("- build host: x86_64 (verified on this macOS runner)", cross)
+        self.assertIn("- native: false", cross)
+        self.assertNotIn("native aarch64", cross)
+        native = CHECKER_MODULE.payload_evidence_markdown(
+            "macos-x64", "macos", cfg, Path("Alloto_0.1.0_x64.app.tar.gz"),
+            1234, "a" * 64, host_arch="x86_64",
+        )
+        self.assertIn("- native: true", native)
+
+    def test_verified_host_arch_must_match_the_hosted_runner(self):
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                patch.object(CHECKER_MODULE.subprocess, "check_output",
+                             return_value="0\n"), \
+                patch.dict(CHECKER_MODULE.os.environ,
+                           {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "X64"}):
+            self.assertEqual(CHECKER_MODULE.verified_macos_host_arch(), "x86_64")
+        with patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                patch.object(CHECKER_MODULE.subprocess, "check_output",
+                             return_value="0\n"), \
+                patch.dict(CHECKER_MODULE.os.environ,
+                           {"GITHUB_ACTIONS": "true", "RUNNER_ARCH": "ARM64"}):
+            with self.assertRaisesRegex(ValueError, "does not match the verified"):
+                CHECKER_MODULE.verified_macos_host_arch()
+
+    def test_verify_payload_summary_reports_intel_cross_without_a_native_claim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp).resolve() / "target" / "packager"
+            out = stage / "macos-demo" / "out"
+            out.mkdir(parents=True)
+            (out / "Alloto_0.1.0_aarch64.app.tar.gz").write_bytes(b"payload")
+            summary = Path(tmp).resolve() / "summary.md"
+            with patch.object(CHECKER_MODULE, "STAGE_ROOT", stage), \
+                    patch.object(CHECKER_MODULE.sys, "platform", "darwin"), \
+                    patch.object(CHECKER_MODULE, "verified_macos_host_arch",
+                                 return_value="x86_64"):
+                CHECKER_MODULE.verify_payload("macos-arm64", summary)
+            text = summary.read_text(encoding="utf-8")
+            self.assertIn("- build host: x86_64 (verified on this macOS runner)", text)
+            self.assertIn("- native: false", text)
+            self.assertNotIn("native aarch64", text)
+
     def test_verify_payload_requires_exactly_one_fresh_attempt(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp).resolve() / "target" / "packager"

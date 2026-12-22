@@ -406,11 +406,11 @@ jobs:
           PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}
         run: |
           set -euo pipefail
-          args=()
           if [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
-            args+=(--target-arch "$PACKAGE_TARGET_ARCH")
+            bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"
+          else
+            bash scripts/release/package-macos.sh
           fi
-          bash scripts/release/package-macos.sh "${args[@]}"
 
       - name: Build the guarded Windows package
         if: runner.os == 'Windows'

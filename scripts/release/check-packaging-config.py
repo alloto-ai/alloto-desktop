@@ -83,6 +83,10 @@ MATRIX_TARGETS = {
 # host. The mapped target triple is used for both cargo and cargo-packager.
 EXPLICIT_MACOS_TARGETS = {"arm64": ("aarch64-apple-darwin", "aarch64")}
 
+# Map cargo-packager artifact suffixes to the host architecture vocabulary so
+# the evidence can report whether the observed target was built natively.
+TARGET_HOST_ARCH = {"aarch64": "arm64", "x64": "x86_64", "arm64": "arm64"}
+
 # Top-level fields of cargo_packager::config::Config in 0.11.8 (camelCase
 # serialization names; `$schema`, `name` and `enabled` are accepted too).
 TOP_LEVEL_KEYS = {
@@ -510,7 +514,31 @@ def find_packaging_attempt(label: str) -> Path:
     return candidates[0]
 
 
-def payload_evidence_markdown(target: str, label: str, cfg: dict[str, Any], path: Path, size: int, sha256: str) -> str:
+def verified_macos_host_arch() -> str:
+    """Return the real macOS host architecture, cross-checked with runner facts."""
+    if sys.platform != "darwin":
+        raise ValueError("the macOS host architecture requires macOS")
+    # hw.optional.arm64 tests the OS, not the architecture of a Rosetta process.
+    probe = subprocess.check_output(
+        ["/usr/sbin/sysctl", "-in", "hw.optional.arm64"], text=True
+    ).strip()
+    if probe not in ("", "0", "1"):
+        raise ValueError(f"unsupported macOS architecture probe result: {probe!r}")
+    arch = "arm64" if probe == "1" else "x86_64"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        runner_arch = os.environ.get("RUNNER_ARCH")
+        expected = {"ARM64": "arm64", "X64": "x86_64"}.get(runner_arch or "")
+        if expected != arch:
+            raise ValueError(
+                f"RUNNER_ARCH {runner_arch!r} does not match the verified host "
+                f"architecture {arch!r}"
+            )
+    return arch
+
+
+def payload_evidence_markdown(target: str, label: str, cfg: dict[str, Any], path: Path,
+                              size: int, sha256: str, *,
+                              host_arch: str | None = None) -> str:
     """Keep the configured contract and this run's observed bytes visibly separate."""
     arch = MATRIX_TARGETS[target][1]
     headroom = CONFIGURED_UPDATER_MAX_BYTES - size
@@ -537,7 +565,15 @@ def payload_evidence_markdown(target: str, label: str, cfg: dict[str, Any], path
         "",
         "#### Observed in this run (unsigned, unpublished)",
         "",
-        f"- target: {target} (native {arch})",
+        f"- target: {target} ({arch} package)",
+    ]
+    if host_arch is not None:
+        native = host_arch == TARGET_HOST_ARCH[arch]
+        lines += [
+            f"- build host: {host_arch} (verified on this macOS runner)",
+            f"- native: {'true' if native else 'false'}",
+        ]
+    lines += [
         f"- updater payload: `{path.name}`",
         f"- bytes: {size}",
         f"- MiB: {size / (1024 * 1024):.2f}",
@@ -554,12 +590,15 @@ def verify_payload(target: str, github_summary: Path | None) -> None:
     if target not in MATRIX_TARGETS:
         raise ValueError(f"unknown matrix target: {target!r}")
     label, arch = MATRIX_TARGETS[target]
+    host_arch = (verified_macos_host_arch()
+                 if label == "macos" and sys.platform == "darwin" else None)
     _, cfg = read_config(label, CONFIGS[label])
     attempt = find_packaging_attempt(label)
     path = attempt / "out" / updater_payload_name(label, cfg["version"], arch)
     size = verify_payload_size(path)
     sha256 = digest(path)
-    markdown = payload_evidence_markdown(target, label, cfg, path, size, sha256)
+    markdown = payload_evidence_markdown(target, label, cfg, path, size, sha256,
+                                         host_arch=host_arch)
     print(f"Observed updater payload: {path}")
     print(f"  bytes  {size} ({size / (1024 * 1024):.2f} MiB)")
     print(f"  limit  {CONFIGURED_UPDATER_MAX_BYTES} bytes ({CONFIGURED_UPDATER_MAX_BYTES // (1024 * 1024)} MiB), configured")
