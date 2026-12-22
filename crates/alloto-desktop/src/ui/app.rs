@@ -475,6 +475,12 @@ impl AllotoApp {
                         if this.session.apply_update_outcome(outcome) {
                             cx.notify();
                         }
+                        // The helper is armed and owns the per-install lock; the
+                        // only safe product next step is the app's normal quit,
+                        // which the helper observes as the exact parent exit.
+                        if this.session.update_restart_requested() {
+                            cx.quit();
+                        }
                     });
                 })
                 .detach();
@@ -713,6 +719,7 @@ impl AllotoApp {
         let content = self.screen_content(copy, theme, window, cx);
         let root_focus = self.root_focus(cx);
         let offline = self.session.state.status.network == NetworkState::Offline;
+        let launch_notice = self.session.update_launch_notice();
         let width = content_width(screen);
         let top = content_top(screen);
         let page_ms = if self.page_animation_enabled.get() {
@@ -774,6 +781,9 @@ impl AllotoApp {
                                     theme,
                                     self.session.network_guidance_text(),
                                 ))
+                            })
+                            .when(launch_notice.is_some(), |this| {
+                                this.child(warning_note(theme, launch_notice.unwrap_or_default()))
                             })
                             .child(page),
                     ),

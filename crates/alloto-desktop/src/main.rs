@@ -18,6 +18,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -262,7 +264,7 @@ fn open_probe_window(cx: &mut App, ready_file: Option<PathBuf>) {
     .detach_and_log_err(cx);
 }
 
-fn open_ordinary_window(cx: &mut App) {
+fn open_ordinary_window(cx: &mut App, ready: Option<UpdateReady>) {
     let bounds = Bounds::centered(None, size(px(1080.0), px(700.0)), cx);
     let window_options = WindowOptions {
         titlebar: Some(TitlebarOptions {
@@ -273,14 +275,288 @@ fn open_ordinary_window(cx: &mut App) {
         ..Default::default()
     };
 
-    cx.open_window(window_options, move |_window, cx| {
+    cx.open_window(window_options, move |window, cx| {
+        if let Some(ready) = ready {
+            arm_update_ready(window, ready);
+        }
         cx.new(|_| ordinary_app())
     })
     .detach_and_log_err(cx);
 }
 
+/// The private inherited first-window channel from the update helper. The
+/// helper only accepts a READY line naming its exact transaction and exact
+/// spawned child; anything else leaves the candidate uncommitted.
+#[cfg(target_os = "macos")]
+struct UpdateReady {
+    fd: RawFd,
+    txn: String,
+}
+
+#[cfg(target_os = "macos")]
+fn fd_is_socket(fd: RawFd) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat only writes into the owned stat buffer for the live fd.
+    let result = unsafe { libc::fstat(fd, &mut stat) };
+    result == 0 && (stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+}
+
+#[cfg(target_os = "macos")]
+fn update_ready_target() -> Option<UpdateReady> {
+    let fd = std::env::var("ALLOTO_UPDATE_READY_FD")
+        .ok()?
+        .parse::<i32>()
+        .ok()?;
+    if fd < 3 || !fd_is_socket(fd) {
+        return None;
+    }
+    let txn = std::env::var("ALLOTO_UPDATE_TXN").ok()?;
+    if txn.is_empty()
+        || txn.len() > 64
+        || !txn
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    {
+        return None;
+    }
+    #[cfg(feature = "update-test")]
+    if std::env::var("ALLOTO_UPDATE_TEST_CASE").as_deref() == Ok("no-ready") {
+        return None;
+    }
+    Some(UpdateReady { fd, txn })
+}
+
+/// Mark every inherited helper descriptor close-on-exec in the child app. The
+/// app keeps the descriptors until it uses or exits, but any subprocess it
+/// spawns (for example `plutil` or `codesign`) never inherits the private
+/// readiness socket or the per-install lock.
+#[cfg(target_os = "macos")]
+fn secure_update_descriptors() {
+    for name in ["ALLOTO_UPDATE_READY_FD", "ALLOTO_UPDATE_LOCK_FD"] {
+        let Some(fd) = std::env::var(name)
+            .ok()
+            .and_then(|value| value.parse::<RawFd>().ok())
+        else {
+            continue;
+        };
+        if fd < 3 {
+            continue;
+        }
+        // SAFETY: fcntl only reads and updates flags on the supplied live fd.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 {
+            // SAFETY: same live fd.
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+        }
+    }
+}
+
+/// True only after the ordinary GPUI window is actually visible and presented
+/// by AppKit. GPUI's cached visibility is backed by
+/// `NSWindow.occlusionState & NSWindowOcclusionStateVisible`; the native
+/// checks below repeat that evidence directly on the window's NSWindow and also
+/// require a positive window number, an unminimized non-transparent window,
+/// and positive drawable bounds. Anything unavailable fails closed.
+#[cfg(target_os = "macos")]
+fn ordinary_window_is_presented(window: &Window) -> bool {
+    use objc2::msg_send;
+    use objc2::runtime::{AnyObject, Bool};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    if !window.is_visible() {
+        return false;
+    }
+    if window.viewport_size().width.as_f32() <= 0.0 || window.viewport_size().height.as_f32() <= 0.0
+    {
+        return false;
+    }
+    let bounds = window.bounds();
+    if bounds.size.width.as_f32() <= 0.0 || bounds.size.height.as_f32() <= 0.0 {
+        return false;
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return false;
+    };
+    let ns_view = appkit.ns_view.as_ptr();
+    if ns_view.is_null() {
+        return false;
+    }
+    // SAFETY: this runs on the macOS main thread inside a GPUI frame callback.
+    // `AppKitWindowHandle` carries the live NSView pointer owned by the GPUI
+    // platform window, and `window` returns its NSWindow without transferring
+    // ownership.
+    unsafe {
+        let ns_view: &AnyObject = &*ns_view.cast::<AnyObject>();
+        let ns_window: *mut AnyObject = msg_send![ns_view, window];
+        if ns_window.is_null() {
+            return false;
+        }
+        let ns_window: &AnyObject = &*ns_window;
+        let visible: Bool = msg_send![ns_window, isVisible];
+        let miniaturized: Bool = msg_send![ns_window, isMiniaturized];
+        let occlusion: libc::c_ulong = msg_send![ns_window, occlusionState];
+        let number: libc::c_long = msg_send![ns_window, windowNumber];
+        let alpha: f64 = msg_send![ns_window, alphaValue];
+        visible.as_bool()
+            && !miniaturized.as_bool()
+            && number > 0
+            && alpha > 0.0
+            && (occlusion & 0x2) != 0
+    }
+}
+
+/// Keep the inherited readiness socket open until a frame callback that runs
+/// strictly after the first ordinary frame was drawn and presented. GPUI runs
+/// `on_next_frame` callbacks before drawing/presenting the current frame, so
+/// the first callback only schedules a second callback; the second one runs
+/// after the first frame's synchronous draw and present completed.
+#[cfg(target_os = "macos")]
+fn arm_update_ready(window: &Window, ready: UpdateReady) {
+    window.on_next_frame(move |window, _cx| {
+        window.on_next_frame(move |window, _cx| {
+            await_presented_ordinary_window(window, ready, 0);
+        });
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn await_presented_ordinary_window(window: &mut Window, ready: UpdateReady, attempt: u32) {
+    if ordinary_window_is_presented(window) {
+        signal_update_ready(ready);
+    } else if attempt < 1_800 {
+        window.on_next_frame(move |window, _cx| {
+            await_presented_ordinary_window(window, ready, attempt + 1);
+        });
+    } else {
+        fail_update_ready(ready);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn signal_update_ready(ready: UpdateReady) {
+    let line = format!("READY {} {}\n", ready.txn, std::process::id());
+    let mut bytes = line.as_bytes();
+    let mut ok = true;
+    while !bytes.is_empty() {
+        // SAFETY: the inherited descriptor and the remaining bytes are valid
+        // for the requested length; the helper owns the other end.
+        let written = unsafe { libc::write(ready.fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if written == 0 {
+            ok = false;
+            break;
+        }
+        bytes = &bytes[written as usize..];
+    }
+    // SAFETY: the readiness descriptor is owned by this process and used once.
+    unsafe { libc::close(ready.fd) };
+    eprintln!(
+        "{}",
+        if ok {
+            "ALLOTO_UPDATE_WINDOW_READY"
+        } else {
+            "ALLOTO_UPDATE_WINDOW_READY_FAILED"
+        }
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn fail_update_ready(ready: UpdateReady) {
+    // SAFETY: the readiness descriptor is owned by this process and used once.
+    unsafe { libc::close(ready.fd) };
+    eprintln!("ALLOTO_UPDATE_WINDOW_READY_FAILED");
+}
+
+#[cfg(not(target_os = "macos"))]
+struct UpdateReady;
+
+#[cfg(not(target_os = "macos"))]
+fn arm_update_ready(_: &Window, _: UpdateReady) {}
+
+#[cfg(not(target_os = "macos"))]
+fn signal_update_ready(_: UpdateReady) {}
+
 fn main() {
+    #[cfg(target_os = "macos")]
+    secure_update_descriptors();
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "inplace-update-test")]
+    {
+        // Every fixture proof entry and helper relaunch that names any of the
+        // three case variables must first prove the positive hosted Intel case
+        // root and exact installed executable. A launch with none of them (the
+        // observer's baseline) still uses the same in-memory synthetic session
+        // and attaches no backend, so no preference, credential, Keychain item,
+        // real inventory, or network route is reachable in this build either.
+        let case_variables_present = [
+            "ALLOTO_UPDATE_TEST_ROOT",
+            "ALLOTO_UPDATE_TEST_PORT",
+            "ALLOTO_UPDATE_TEST_CASE",
+        ]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some());
+        if case_variables_present && !alloto_desktop::updater::update_test_route_available() {
+            eprintln!("ALLOTO_UPDATE_TEST_REFUSED stage=guard reason=Guard");
+            std::process::exit(2);
+        }
+        if arguments
+            .first()
+            .and_then(|argument| argument.to_str())
+            .is_some_and(|command| matches!(command, "status" | "configure" | "undo"))
+        {
+            eprintln!("ALLOTO_UPDATE_TEST_REFUSED stage=guard reason=Command");
+            std::process::exit(2);
+        }
+    }
+    #[cfg(all(target_os = "macos", feature = "inplace-update-test"))]
+    {
+        // The installed-app proof trigger is the ordinary zero-argument launch
+        // with the three case variables present. The helper's new child carries
+        // the inherited ready descriptor, the restored old child carries
+        // ALLOTO_UPDATE_FAILED, and a baseline launch carries no case variable.
+        if std::env::var_os("ALLOTO_UPDATE_READY_FD").is_some()
+            && std::env::var("ALLOTO_UPDATE_TEST_CASE").as_deref() == Ok("no-ready")
+        {
+            // The no-ready fixture never paints a window and never emits a
+            // READY ack. It stays live in the installed new bundle until the
+            // helper's actual 30-second readiness timeout terminates it; it
+            // never exits early and never supplies readiness by a timer.
+            eprintln!("ALLOTO_UPDATE_TEST_NO_READY");
+            loop {
+                std::thread::park();
+            }
+        }
+        let case_trigger = arguments.is_empty()
+            && std::env::var_os("ALLOTO_UPDATE_TEST_CASE").is_some()
+            && std::env::var_os("ALLOTO_UPDATE_READY_FD").is_none()
+            && std::env::var_os("ALLOTO_UPDATE_FAILED").is_none();
+        if case_trigger && alloto_desktop::updater::run_update_trial_from_env() == 0 {
+            return;
+        }
+        // A rejected check/download/restart falls through to the ordinary
+        // in-memory window so the old installed app stays live and windowed.
+    }
+    if arguments.first().is_some_and(|argument| {
+        argument.as_os_str() == OsStr::new("update-trial")
+            || argument.as_os_str() == OsStr::new("--inplace-test")
+    }) {
+        #[cfg(feature = "inplace-update-test")]
+        std::process::exit(alloto_desktop::updater::run_update_trial_from_env());
+        #[cfg(not(feature = "inplace-update-test"))]
+        {
+            eprintln!("update-trial is compiled out of this build");
+            std::process::exit(2);
+        }
+    }
     if arguments
         .first()
         .is_some_and(|argument| argument.as_os_str() == OsStr::new("status"))
@@ -311,6 +587,14 @@ fn main() {
 
     let probe_mode = probe.is_some();
     let ready_file = probe.as_ref().and_then(|probe| probe.ready_file.clone());
+    #[cfg(target_os = "macos")]
+    let update_ready = if probe_mode {
+        None
+    } else {
+        update_ready_target()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let update_ready = None;
 
     if let Some(probe) = probe {
         arm_probe_shutdown(
@@ -336,7 +620,7 @@ fn main() {
             if probe_mode {
                 open_probe_window(cx, ready_file);
             } else {
-                open_ordinary_window(cx);
+                open_ordinary_window(cx, update_ready);
             }
             cx.activate(true);
         });

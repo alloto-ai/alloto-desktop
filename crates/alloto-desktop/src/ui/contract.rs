@@ -513,6 +513,22 @@ pub trait UpdateBackend: Send + Sync {
     fn automatic_checks_supported(&self) -> bool {
         false
     }
+
+    /// Whether a prior in-place activation left an uncertain durable record
+    /// that needs manual recovery. The ordinary UI paints this state and never
+    /// starts another swap.
+    fn recovery_pending(&self) -> bool {
+        false
+    }
+
+    /// Test-only observation seam: returns and clears the stage (`"check"` or
+    /// `"download"`) of an integrity rejection only when the most recent failed
+    /// operation was a typed signed-delivery verification failure. State,
+    /// network, missing-artifact, IO, or acceptance conflicts leave it empty.
+    /// Production UI callers ignore this value.
+    fn take_integrity_rejection(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Whether the report could consult the supported install evidence sources.
