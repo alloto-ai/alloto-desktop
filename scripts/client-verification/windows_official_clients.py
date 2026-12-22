@@ -206,11 +206,12 @@ def _windows_user_sid() -> str:
 
 
 def _private_windows_directory(path: Path) -> None:
-    """Set the protected owner-only DACL the hosted fixture requires.
+    """Bind the owner and protected owner-only DACL the hosted fixture requires.
 
-    This is fixture setup, not a new isolation layer: it only removes inherited
-    SYSTEM/Administrators grants on the disposable directories the product guard
-    will re-prove. It is a no-op on non-Windows hosts.
+    This is fixture setup, not a new isolation layer: it only binds the exact
+    current token user SID and owner-only inheritable DACL on the disposable
+    directories the product guard will re-prove. It is a no-op on non-Windows
+    hosts.
     """
 
     if os.name != "nt":
@@ -223,21 +224,31 @@ def _private_windows_directory(path: Path) -> None:
     )
     if not os.path.exists(icacls):
         icacls = shutil.which("icacls") or "icacls"
-    completed = subprocess.run(
-        [
-            icacls,
-            str(path),
-            "/inheritance:r",
-            "/grant:r",
-            f"*{sid}:(OI)(CI)F",
-        ],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if completed.returncode != 0:
-        raise AcceptanceError("windows_private_acl_failed")
+    for arguments, failure in (
+        (
+            [
+                icacls,
+                str(path),
+                "/inheritance:r",
+                "/grant:r",
+                f"*{sid}:(OI)(CI)F",
+            ],
+            "windows_private_acl_failed",
+        ),
+        (
+            [icacls, str(path), "/setowner", f"*{sid}"],
+            "windows_private_owner_failed",
+        ),
+    ):
+        completed = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if completed.returncode != 0:
+            raise AcceptanceError(failure)
 
 
 def smoke_suffix() -> str:
