@@ -319,8 +319,10 @@ class ContractTests(unittest.TestCase):
         values.update(overrides)
         argv: list[str] = []
         for name, value in values.items():
-            if value is not None:
-                argv.extend([name, value])
+            if value is True:
+                argv.append(name)
+            elif value is not None:
+                argv.extend([name, str(value)])
         return argv
 
     def test_base_driver_is_loaded_read_only_without_bytecode(self):
@@ -915,6 +917,173 @@ class MainTests(unittest.TestCase):
         self.assertEqual(result["kind"], MODULE.KIND)
         self.assertEqual(result["status"], "failed")
         self.assertIn("readiness", result["error"])
+
+
+class PrebuiltHostedHelperTests(unittest.TestCase):
+    def arguments(self, workspace: Path, staged: Path, **overrides) -> list[str]:
+        values = {
+            "--phase": "fail",
+            "--staged-archive": str(staged),
+            "--staged-sha256": hashlib.sha256(staged.read_bytes()).hexdigest(),
+            "--staged-size": str(staged.stat().st_size),
+            "--expected-executable-sha256": "c" * 64,
+            "--workspace": str(workspace),
+            "--expected-version": "0.1.72",
+        }
+        values.update(overrides)
+        argv: list[str] = []
+        for name, value in values.items():
+            if value is True:
+                argv.append(name)
+            elif value is not None:
+                argv.extend([name, str(value)])
+        return argv
+
+    def helper(self, workspace: Path, name: str) -> Path:
+        path = workspace / name
+        path.write_bytes(b"#!/bin/sh\nexit 0\n")
+        os.chmod(path, 0o700)
+        return path
+
+    def test_prebuilt_helpers_run_directly_and_never_use_the_swift_runtime(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        window = self.helper(workspace, "window-id")
+        foreground = self.helper(workspace, "window-foreground")
+        ocr = self.helper(workspace, "ocr-text")
+        args = MODULE.parse_hosted_args(self.arguments(
+            workspace, staged,
+            **{"--window-id": str(window),
+               "--window-foreground": str(foreground),
+               "--ocr-helper": str(ocr)},
+        ))
+        trial = MODULE.HostedTrial(args)
+        self.assertTrue(trial.prebuilt_native_helpers)
+        self.assertEqual(trial.swift_command(trial.window_helper), [str(window)])
+        self.assertEqual(trial.swift_command(trial.ocr_helper), [str(ocr)])
+
+    def test_the_historical_source_helpers_keep_the_interpreter_default(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        trial = MODULE.HostedTrial(
+            MODULE.parse_hosted_args(self.arguments(workspace, staged))
+        )
+        self.assertFalse(trial.prebuilt_native_helpers)
+        self.assertEqual(
+            trial.swift_command(trial.window_helper),
+            [str(MODULE.SIGNED.HELPERS.XCRUN), "swift", str(trial.window_helper)],
+        )
+
+    def test_prebuilt_helpers_must_be_supplied_together(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        with self.assertRaises(MODULE.DriverError):
+            MODULE.HostedTrial(MODULE.parse_hosted_args(self.arguments(
+                workspace, staged,
+                **{"--window-id": str(self.helper(workspace, "window-id"))},
+            )))
+
+    def test_the_external_launcher_exits_23_without_touching_the_signed_bundle(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        args = MODULE.parse_hosted_args(self.arguments(
+            workspace, staged,
+            **{"--external-launcher-failure": True},
+        ))
+        trial = MODULE.HostedTrial(args)
+        trial.ensure_dirs()
+        executable = trial.install_app / "Contents" / "MacOS" / "alloto-desktop"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"signed executable bytes")
+        original = executable.read_bytes()
+
+        class FakeProcess:
+            pid = 4242
+
+            def wait(self, timeout=None):
+                return 23
+
+            def poll(self):
+                return 23
+
+        fingerprint = {
+            "exists": True, "sha256": "a" * 64, "count": 5,
+            "root": {"device": 1, "inode": 2},
+        }
+        with mock.patch.object(MODULE.SIGNED.HELPERS, "tree_fingerprint",
+                               return_value=fingerprint) as fingerprint_call, \
+                mock.patch.object(trial, "inspect_app",
+                                  return_value={"executable_sha256": "c" * 64}), \
+                mock.patch.object(trial, "proven_absent_window",
+                                  return_value={"result": "absent", "exit_code": 3,
+                                                "lookup": "no on-screen layer-0 window owned by pid"}):
+            with mock.patch.object(MODULE.subprocess, "Popen",
+                                   return_value=FakeProcess()) as popen:
+                record = trial.controlled_failure("unit")
+        self.assertEqual(record["exit_code"], 23)
+        self.assertEqual(record["fault_injection"], "external-launcher-exit-23")
+        self.assertTrue(record["external_launcher_fault"])
+        self.assertFalse(record["product_crash"])
+        self.assertFalse(record["signed_artifact_modified"])
+        self.assertTrue(record["signed_artifact_intact"])
+        self.assertEqual(record["signed_bundle_tree_sha256_before"], "a" * 64)
+        self.assertEqual(record["signed_bundle_tree_sha256_after"], "a" * 64)
+        self.assertEqual(fingerprint_call.call_count, 2)
+        for call in fingerprint_call.call_args_list:
+            self.assertTrue(call.kwargs["content"])
+        self.assertEqual(executable.read_bytes(), original)
+        command = popen.call_args.args[0]
+        self.assertIn("external-launcher", " ".join(command))
+        self.assertNotIn(str(executable), command)
+
+    def test_a_changed_bundle_content_after_the_launcher_fault_is_refused(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        args = MODULE.parse_hosted_args(self.arguments(
+            workspace, staged,
+            **{"--external-launcher-failure": True},
+        ))
+        trial = MODULE.HostedTrial(args)
+        trial.ensure_dirs()
+        executable = trial.install_app / "Contents" / "MacOS" / "alloto-desktop"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"signed executable bytes")
+
+        class FakeProcess:
+            pid = 4242
+
+            def wait(self, timeout=None):
+                return 23
+
+        fingerprints = [
+            {"exists": True, "sha256": "a" * 64, "count": 5,
+             "root": {"device": 1, "inode": 2}},
+            {"exists": True, "sha256": "b" * 64, "count": 5,
+             "root": {"device": 1, "inode": 2}},
+        ]
+        with mock.patch.object(MODULE.SIGNED.HELPERS, "tree_fingerprint",
+                               side_effect=fingerprints), \
+                mock.patch.object(trial, "inspect_app",
+                                  return_value={"executable_sha256": "c" * 64}), \
+                mock.patch.object(trial, "proven_absent_window",
+                                  return_value={"result": "absent", "exit_code": 3,
+                                                "lookup": "absent"}):
+            with mock.patch.object(MODULE.subprocess, "Popen",
+                                   return_value=FakeProcess()):
+                with self.assertRaisesRegex(MODULE.DriverError, "changed"):
+                    trial.controlled_failure("unit")
+
+    def test_the_external_launcher_requires_the_signed_executable_digest(self):
+        workspace = make_workspace(self)
+        staged = stage_file(workspace, name="Alloto_0.1.72_aarch64.app.tar.gz")
+        args = MODULE.parse_hosted_args(self.arguments(
+            workspace, staged,
+            **{"--expected-executable-sha256": None,
+               "--external-launcher-failure": True},
+        ))
+        trial = MODULE.HostedTrial(args)
+        with self.assertRaises(MODULE.DriverError):
+            trial.controlled_failure("unit")
 
 
 if __name__ == "__main__":

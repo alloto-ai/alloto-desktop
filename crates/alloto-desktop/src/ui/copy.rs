@@ -432,10 +432,19 @@ impl Copy {
     /// keeps the older session-only note through [`Copy::key_storage_note`].
     pub fn key_entry_storage_note(self, availability: CredentialAvailability) -> &'static str {
         match availability {
-            CredentialAvailability::Persistent => self.text(
-                "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
-                "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
-            ),
+            CredentialAvailability::Persistent => {
+                if cfg!(target_os = "windows") {
+                    self.text(
+                        "Key 保存在 Windows 凭据管理器的 Alloto 专用条目中，属于当前 Windows 账户和本机。同一账户下的其他程序可能读取该条目，这不是应用级隔离。重启后仍需选择“载入已保存的 Key”。",
+                        "The key is saved in Windows Credential Manager under Alloto's fixed item, for the current Windows account on this computer. Other programs running as the same Windows user may read it; this is not app-level isolation. After a restart, choose Load saved key again.",
+                    )
+                } else {
+                    self.text(
+                        "Key 保存到系统钥匙串的 Alloto 专用条目；更新构建后可能需要重新授权或重新输入。",
+                        "The key is saved in the system keychain under Alloto's fixed item. After a build change you may need to authorize it again or re-enter the key.",
+                    )
+                }
+            }
             CredentialAvailability::SessionOnly => self.text(
                 "Key 只在本次运行中使用；重启后需要重新输入，不会写入文件或其他存储。",
                 "The key is used only for this run. After a restart you must re-enter it; it is never written to a file or another store.",
@@ -1246,6 +1255,21 @@ impl Copy {
 
     pub fn settings_remember_heading(self) -> &'static str {
         self.text("在此设备上记住 API Key", "Remember API key on this device")
+    }
+
+    /// Settings heading on native Windows. Credential Manager persists the key
+    /// for the current Windows account, but this build has no Windows
+    /// preference store, so there is no automatic remember choice to show.
+    pub fn settings_native_windows_heading(self) -> &'static str {
+        self.text("Windows API Key 存储", "Windows API key storage")
+    }
+
+    /// Explains how to load a key after restart without assuming one exists.
+    pub fn settings_native_windows_load_note(self) -> &'static str {
+        self.text(
+            "如果已保存 Key，重启后请在连接页选择“载入已保存的 Key”，从当前 Windows 账户的凭据管理器中手动载入。此版本不会自动载入。",
+            "If you saved a key, choose Load saved key on the connect screen after restarting to load it from Credential Manager for the current Windows account. This build does not load it automatically.",
+        )
     }
 
     pub fn settings_remember_note(self) -> &'static str {

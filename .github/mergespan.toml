@@ -1,0 +1,5 @@
+# `ci-full` is only produced on a queue candidate, where the macOS jobs run. Pull
+# requests skip those jobs, so listing `ci` here would let MergeSpan reuse a green
+# pull request and merge product code that never ran on macOS.
+required_checks = ["ci-full"]
+same_repo_only = true

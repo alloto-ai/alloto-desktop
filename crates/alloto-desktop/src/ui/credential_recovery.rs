@@ -48,9 +48,11 @@
 //!   a transient failure. [`RecoveryOutcome::LoadedOnExplicitRead`] therefore
 //!   reports only that the read the user asked for succeeded, and acceptance
 //!   evidence must not record it as "authorized".
-//! * On Windows persistent storage is disabled.
-//!   [`CredentialAvailability::SessionOnly`] never starts a read and never
-//!   offers a stored-key authorization action; the key stays for this run only.
+//! * [`CredentialAvailability::SessionOnly`] is the synthetic/test-endpoint
+//!   fallback. It never starts a read and never offers a stored-key
+//!   authorization action; the key stays for this run only. Windows now reports
+//!   [`CredentialAvailability::Persistent`] with the fixed current-user
+//!   Credential Manager target.
 //! * A platform with no credential path ([`CredentialAvailability::Unavailable`])
 //!   never starts a read or accepts input through this policy.
 //!

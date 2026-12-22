@@ -466,6 +466,22 @@ pub struct UiSession {
     core: Box<dyn CoreApi>,
 }
 
+/// Whether Settings must show the native-Windows manual-load note instead of a
+/// disabled remember-key switch.
+///
+/// A native Windows build persists the key in Credential Manager but has no
+/// preferences provider, so `remember_key_available` is false even though the
+/// key is saved. Showing the generic disabled switch there would wrongly imply
+/// the key is not retained. macOS and builds without a credential store keep
+/// the existing remember-key behavior.
+fn native_windows_manual_load(
+    windows: bool,
+    preferences_available: bool,
+    availability: Option<CredentialAvailability>,
+) -> bool {
+    windows && !preferences_available && availability == Some(CredentialAvailability::Persistent)
+}
+
 impl UiSession {
     pub fn new(core: Box<dyn CoreApi>, system_language: Language) -> Self {
         let status = core.status();
@@ -982,9 +998,9 @@ impl UiSession {
     ///
     /// This is allowed only when the loaded remember-key preference is on and
     /// the platform persists keys. A missing or unreadable preference record,
-    /// an explicit off, and Windows session-only all prevent the read. The
-    /// caller runs it on the background executor; a failure never retries by
-    /// itself.
+    /// an explicit off, and a build without a loaded preference store (such as
+    /// Windows today) all prevent the read. The caller runs it on the
+    /// background executor; a failure never retries by itself.
     pub fn begin_startup_key_load(&mut self) -> Option<CredentialJob> {
         if !self.remember_key_on() {
             return None;
@@ -2266,6 +2282,18 @@ impl UiSession {
         self.remember_key_available() && self.state.settings.remember_key
     }
 
+    /// True when this native Windows build saves the key for the current
+    /// Windows account but has no preference provider for an automatic
+    /// remember choice. Settings then shows a manual Load note, not a disabled
+    /// switch whose wording would contradict the saved key.
+    pub fn native_windows_manual_load(&self) -> bool {
+        native_windows_manual_load(
+            cfg!(target_os = "windows"),
+            self.preferences_available(),
+            self.key_entry_availability(),
+        )
+    }
+
     pub fn toggle_remember_key(&mut self) {
         if self.refuse_restart_write() {
             return;
@@ -2596,15 +2624,20 @@ impl UiSession {
                 } else {
                     copy.settings_key_missing().to_owned()
                 });
-                lines.push(copy.settings_remember_heading().to_owned());
-                lines.push(
-                    if self.remember_key_available() {
-                        copy.settings_remember_note()
-                    } else {
-                        copy.settings_remember_unavailable()
-                    }
-                    .to_owned(),
-                );
+                if self.native_windows_manual_load() {
+                    lines.push(copy.settings_native_windows_heading().to_owned());
+                    lines.push(copy.settings_native_windows_load_note().to_owned());
+                } else {
+                    lines.push(copy.settings_remember_heading().to_owned());
+                    lines.push(
+                        if self.remember_key_available() {
+                            copy.settings_remember_note()
+                        } else {
+                            copy.settings_remember_unavailable()
+                        }
+                        .to_owned(),
+                    );
+                }
                 lines.push(copy.settings_sync_heading().to_owned());
                 lines.push(if self.sync_toggle_available() {
                     copy.settings_sync_note().to_owned()
@@ -2719,4 +2752,40 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
         month_prime - 9
     } as u32;
     (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CredentialAvailability, native_windows_manual_load};
+
+    #[test]
+    fn native_windows_manual_load_only_replaces_the_disabled_switch_on_its_own_path() {
+        assert!(native_windows_manual_load(
+            true,
+            false,
+            Some(CredentialAvailability::Persistent)
+        ));
+        assert!(!native_windows_manual_load(
+            true,
+            true,
+            Some(CredentialAvailability::Persistent)
+        ));
+        assert!(!native_windows_manual_load(
+            true,
+            false,
+            Some(CredentialAvailability::SessionOnly)
+        ));
+        assert!(!native_windows_manual_load(
+            true,
+            false,
+            Some(CredentialAvailability::Unavailable)
+        ));
+        assert!(!native_windows_manual_load(true, false, None));
+        // macOS and builds without a native store keep the existing row.
+        assert!(!native_windows_manual_load(
+            false,
+            false,
+            Some(CredentialAvailability::Persistent)
+        ));
+    }
 }

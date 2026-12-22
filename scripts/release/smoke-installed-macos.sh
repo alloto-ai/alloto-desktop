@@ -27,9 +27,20 @@
 #
 # Usage:
 #   bash scripts/release/smoke-installed-macos.sh \
-#     --validator target/debug/check-probe-screenshot \
+#     --mode probe --validator target/debug/check-probe-screenshot \
 #     --screenshot "$RUNNER_TEMP/alloto-installed-smoke.png" \
 #     [--github-summary "$GITHUB_STEP_SUMMARY"]
+#   bash scripts/release/smoke-installed-macos.sh --mode ordinary --screenshot PATH
+#   bash scripts/release/smoke-installed-macos.sh --mode test-endpoint \
+#     --test-endpoint-port 0 --screenshot PATH
+#   bash scripts/release/smoke-installed-macos.sh --mode window-setup --screenshot PATH
+#
+# The `window-setup` mode additionally reuses the reviewed hosted OCR helper and
+# the Tart-proven `macos-input.swift` click helper, starts the private #74
+# loopback fixture, and proves the ordinary window's Test key / Configure
+# selected / Undo flow from the synthetic settings bytes, the private backups,
+# and the fixture's request record. Screenshots and OCR only locate controls
+# there; they never carry the result.
 #
 # The run root stays under RUNNER_TEMP for inspection; it contains the installed
 # app, the isolated HOME/XDG/TMPDIR roots, and the probe logs. The screenshot is
@@ -44,12 +55,22 @@ STRINGS=${STRINGS:-/usr/bin/strings}
 XCRUN=${XCRUN:-xcrun}
 WINDOW_LOOKUP=${WINDOW_LOOKUP:-}
 FOREGROUND_LOOKUP=${FOREGROUND_LOOKUP:-}
+WINDOW_BOUNDS_LOOKUP=${WINDOW_BOUNDS_LOOKUP:-}
+PBCOPY=${PBCOPY:-/usr/bin/pbcopy}
 PYTHON=${PYTHON:-python3}
 SANDBOX_EXEC=${SANDBOX_EXEC:-/usr/bin/sandbox-exec}
 TEST_ENDPOINT_MARKER=ALLOTO_TEST_ENDPOINT_PORT
 MOUNTED=0
 APP_PID=""
 MOUNT_POINT=""
+FIXTURE_PID=""
+# The reviewed hosted input and OCR helpers reused from the Settings lane. The
+# click helper is the Tart-proven `macos-input.swift` (`click <x> <y>`); it posts
+# at a global point and has no occlusion guard. Ownership, frontmost state, and
+# bounds are re-proven around every click instead.
+HOSTED_INPUT_HELPER=scripts/upgrade-tests/macos-overlay/macos-input.swift
+OCR_HELPER=scripts/upgrade-tests/macos-overlay/macos-ocr-text.swift
+WINDOW_BOUNDS_HELPER=scripts/upgrade-tests/macos-overlay/macos-window-bounds.swift
 
 usage() {
   cat <<'USAGE'
@@ -59,6 +80,8 @@ Usage: bash scripts/release/smoke-installed-macos.sh \
          --mode ordinary --screenshot PATH [--github-summary PATH]
        bash scripts/release/smoke-installed-macos.sh \
          --mode test-endpoint --test-endpoint-port PORT --screenshot PATH [--github-summary PATH]
+       bash scripts/release/smoke-installed-macos.sh \
+         --mode window-setup --screenshot PATH [--github-summary PATH]
 
 Mounts the single fresh macOS DMG attempt read-only, installs Alloto.app into a
 throwaway root, launches the installed executable (never the build-tree binary)
@@ -78,6 +101,18 @@ Modes:
             runner selects the literal loopback route; invalid ports such as 0
             stay Disabled. Neither route attaches durable preferences or a
             credential store. This smoke still uses the deny-all network profile.
+  window-setup
+            Launch an installed alloto-desktop/test-endpoint build with a
+            private #74 loopback fixture as the only reachable endpoint, then
+            drive the ordinary window with the Tart-proven `macos-input.swift`
+            click helper: Paste -> Test key -> Clients -> Select all ->
+            Configure selected -> Undo. Window ownership, frontmost state, and
+            bounds are re-proven around every click; there is no occlusion
+            guard. It proves the fixture received the Models request for the
+            synthetic key, that Claude Code was configured under a synthetic
+            HOME with a private file and private backups, and that Undo restored
+            the original bytes and mode. Screenshots and OCR only locate
+            controls; the result rests on those file facts.
 
 Only the DMG variant a mode launches is accepted (the regular
 Alloto_<version>_aarch64.dmg or Alloto_<version>_aarch64-test-endpoint.dmg), and
@@ -85,7 +120,9 @@ the installed executable that will launch must contain ALLOTO_TEST_ENDPOINT_PORT
 for test-endpoint and must not contain it for probe or ordinary.
 
 The test-only interaction/rendered-model/OCR trial remains pending. The strict
-IPv4-only loopback boundary has not been demonstrated and is not relaxed.
+IPv4-only loopback boundary has not been demonstrated and is not relaxed, except
+that window-setup allows outbound connects to the one literal loopback fixture
+port and denies every other outbound and inbound connect.
 USAGE
 }
 
@@ -209,7 +246,7 @@ find_dmg() {
 require_dmg_variant() {
   local mode=$1 dmg=$2 name expected
   name=$(basename "$dmg")
-  if [ "$mode" = "test-endpoint" ]; then
+  if [ "$mode" = "test-endpoint" ] || [ "$mode" = "window-setup" ]; then
     expected="test-endpoint"
     case "$name" in
       Alloto_*_aarch64-test-endpoint.dmg) return 0 ;;
@@ -292,6 +329,10 @@ EOF
 }
 
 cleanup() {
+  if [ -n "$FIXTURE_PID" ] && kill -0 "$FIXTURE_PID" 2>/dev/null; then
+    kill "$FIXTURE_PID" 2>/dev/null || true
+    wait "$FIXTURE_PID" 2>/dev/null || true
+  fi
   if [ -n "$APP_PID" ] && kill -0 "$APP_PID" 2>/dev/null; then
     kill "$APP_PID" 2>/dev/null || true
     wait "$APP_PID" 2>/dev/null || true
@@ -370,6 +411,211 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as v4, \
     if subprocess.check_output(command, timeout=10) != reachable:
         sys.exit('unsandboxed controls were not reachable after the denial check')
     print(' '.join(observed.decode('ascii').splitlines()))
+PY
+}
+
+# The window-setup launch may reach exactly one endpoint: outbound TCP to the
+# private #74 fixture's one literal loopback port. Inbound, every other port,
+# UDP, and every IPv6 outbound connect stay denied. The launch also denies
+# reading or writing the runner's real client and Alloto roots. SBPL cannot name
+# an IPv4 literal host, so the single-port allow is `localhost:PORT` and the
+# separate IPv6 deny narrows it to IPv4; the live controls prove the result.
+write_loopback_sandbox() {
+  local profile=$1 port=$2 real_home=$3
+  local -a deny_roots=()
+  local path canonical index
+  real_home=$(canonical_dir "$real_home") || return 1
+  for path in "$real_home/.claude" "$real_home/.codex" \
+    "$real_home/Library/Application Support/Alloto"; do
+    deny_roots+=("$path")
+  done
+  for path in "$real_home/Library/Application Support/Claude"*; do
+    [ -e "$path" ] || continue
+    deny_roots+=("$path")
+  done
+  for index in "${!deny_roots[@]}"; do
+    path=${deny_roots[$index]}
+    case "$path" in
+      *'"'* | *$'\n'*)
+        echo "FAIL: a confinement path cannot be written into the profile: $path" >&2
+        return 1
+        ;;
+    esac
+    if [ -e "$path" ]; then
+      canonical=$("$PYTHON" -I -B -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$path") ||
+        return 1
+      deny_roots[$index]=$canonical
+    fi
+  done
+  {
+    echo '(version 1)'
+    echo '(allow default)'
+    echo '(deny network-inbound)'
+    echo '(deny network-outbound)'
+    echo "(allow network-outbound (remote tcp \"localhost:$port\"))"
+    echo '(deny network-outbound (socket-domain AF_INET6))'
+    printf '(deny file-read*'
+    for path in "${deny_roots[@]}"; do printf ' (subpath "%s")' "$path"; done
+    printf ')\n'
+    printf '(deny file-write*'
+    for path in "${deny_roots[@]}"; do printf ' (subpath "%s")' "$path"; done
+    printf ')\n'
+  } >"$profile"
+}
+
+# Prove the bounded profile with live controls: the IPv4 fixture port and a
+# wrong localhost port are both reachable and a same-port IPv6 control and UDP
+# are both reachable outside, so a denial inside can never be mistaken for an
+# absent listener.
+prove_sandbox_allows_only_fixture_loopback() {
+  local root=$1 profile=$2 port=$3
+  "$PYTHON" -I -B - "$SANDBOX_EXEC" "$profile" "$port" 2>"$root/loopback-control.err.log" <<'PY'
+import re
+import socket
+import subprocess
+import sys
+
+probe = """
+import errno
+import socket
+import sys
+
+fixture = int(sys.argv[1])
+wrong = int(sys.argv[2])
+for label, family, kind, host, port in (
+    ('fixture4', socket.AF_INET, socket.SOCK_STREAM, '127.0.0.1', fixture),
+    ('sameport6', socket.AF_INET6, socket.SOCK_STREAM, '::1', fixture),
+    ('wrongport4', socket.AF_INET, socket.SOCK_STREAM, '127.0.0.1', wrong),
+):
+    with socket.socket(family, kind) as conn:
+        conn.settimeout(2)
+        try:
+            conn.connect((host, port))
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.EACCES):
+                raise
+            print(f'{label}={errno.errorcode[exc.errno]}')
+        else:
+            print(f'{label}=connected')
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as dgram:
+    try:
+        dgram.sendto(b'alloto-loopback-control', ('127.0.0.1', fixture))
+    except OSError as exc:
+        if exc.errno not in (errno.EPERM, errno.EACCES):
+            raise
+        print(f'udp4={errno.errorcode[exc.errno]}')
+    else:
+        print('udp4=sent')
+"""
+
+fixture_port = int(sys.argv[3])
+with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as wrong, \
+     socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as same6, \
+     socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    wrong.bind(('127.0.0.1', 0))
+    wrong.listen(2)
+    try:
+        udp.bind(('127.0.0.1', fixture_port))
+    except OSError as exc:
+        sys.exit(f'the UDP control could not share the fixture port: {exc}')
+    try:
+        same6.bind(('::1', fixture_port))
+    except OSError as exc:
+        sys.exit(f'the same-port IPv6 control could not bind: {exc}')
+    same6.listen(2)
+    wrong_port = int(wrong.getsockname()[1])
+    if wrong_port == fixture_port:
+        sys.exit('the wrong-port control reused the fixture port')
+    command = [sys.executable, '-I', '-B', '-c', probe, str(fixture_port), str(wrong_port)]
+    reachable = b'fixture4=connected\nsameport6=connected\nwrongport4=connected\nudp4=sent\n'
+    if subprocess.check_output(command, timeout=10) != reachable:
+        sys.exit('the unsandboxed loopback controls were not reachable before the check')
+    observed = subprocess.check_output(
+        [sys.argv[1], '-f', sys.argv[2], *command], timeout=10)
+    if not re.fullmatch(
+            rb'fixture4=connected\nsameport6=(EPERM|EACCES)\n'
+            rb'wrongport4=(EPERM|EACCES)\nudp4=(EPERM|EACCES)\n', observed):
+        sys.exit('the launch profile did not allow only outbound TCP to the IPv4 loopback fixture port')
+    if subprocess.check_output(command, timeout=10) != reachable:
+        sys.exit('the unsandboxed loopback controls were not reachable after the check')
+    print(' '.join(observed.decode('ascii').splitlines()))
+PY
+}
+
+# Prove the actual launch profile cannot read an existing real client/Alloto
+# root (a denial, never mistaken for an absent path), and prove the exact
+# deny-write rule form on a canary under the owned root. Real roots are never
+# written; the workflow's pre/post hash is the write evidence for them.
+prove_real_root_confinement() {
+  local root=$1 profile=$2 real_home=$3
+  "$PYTHON" -I -B - "$SANDBOX_EXEC" "$profile" "$real_home" "$root/confinement-canary" \
+    2>"$root/confinement.err.log" <<'PY'
+import errno
+import glob
+import os
+import subprocess
+import sys
+
+sandbox, profile, real_home, canary = sys.argv[1:5]
+roots = [
+    os.path.join(real_home, '.claude'),
+    os.path.join(real_home, '.codex'),
+    os.path.join(real_home, 'Library', 'Application Support', 'Alloto'),
+]
+roots += glob.glob(os.path.join(real_home, 'Library', 'Application Support', 'Claude*'))
+existing = [path for path in roots if os.path.exists(path)]
+read_probe = """
+import os
+import sys
+
+for path in sys.argv[1:]:
+    try:
+        os.stat(path)
+    except PermissionError:
+        print('denied')
+    except FileNotFoundError:
+        print('absent')
+    else:
+        print('allowed')
+"""
+if existing:
+    completed = subprocess.run(
+        [sandbox, '-f', profile, sys.executable, '-I', '-B', '-c', read_probe, *existing],
+        capture_output=True, text=True, timeout=10)
+    if completed.returncode != 0:
+        sys.exit(f'the real-root read confinement probe failed: {completed.stderr.strip()[-200:]}')
+    results = completed.stdout.split()
+    if len(results) != len(existing) or 'allowed' in results or 'absent' in results:
+        sys.exit('an existing real client/Alloto root is readable inside the launch profile')
+
+os.makedirs(os.path.dirname(canary), mode=0o700, exist_ok=True)
+canary_directory = os.path.realpath(canary + ".dir")
+os.makedirs(canary_directory, mode=0o700, exist_ok=True)
+os.chmod(canary_directory, 0o700)
+canary_file = os.path.join(canary_directory, "probe")
+canary_profile = canary + '.sb'
+with open(canary_profile, 'w', encoding='utf-8') as stream:
+    stream.write('(version 1)\n(allow default)\n')
+    stream.write(f'(deny file-write* (subpath "{canary_directory}"))\n')
+write_probe = """
+import os
+import sys
+
+os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+print('allowed')
+"""
+completed = subprocess.run(
+    [sandbox, '-f', canary_profile, sys.executable, '-I', '-B', '-c', write_probe, canary_file],
+    capture_output=True, text=True, timeout=10)
+if completed.returncode == 0 or 'allowed' in completed.stdout:
+    try:
+        os.unlink(canary_file)
+    except FileNotFoundError:
+        pass
+    sys.exit('the deny file-write* rule did not deny the owned canary')
+os.unlink(canary_profile)
+os.rmdir(canary_directory)
+print(f'real_roots={len(existing)} all_read_denied; write_rule=denied')
 PY
 }
 
@@ -567,6 +813,793 @@ run_ordinary_window() {
   echo "      no upload, publication, updater activation, synthetic input, or real user data was used"
 }
 
+lookup_window_bounds() {
+  local repo_root=$1 pid=$2
+  if [ -n "$WINDOW_BOUNDS_LOOKUP" ]; then
+    "$WINDOW_BOUNDS_LOOKUP" "$pid"
+  else
+    "$XCRUN" swift "$repo_root/$WINDOW_BOUNDS_HELPER" "$pid"
+  fi
+}
+
+# Prove the captured window's global bounds belong to the tracked PID/window.
+# The click helper posts at a bare global point, so this check and the
+# per-click foreground proof are what reject an already wrong or ambiguous
+# record before any capture.
+prove_window_bounds() {
+  local repo_root=$1 pid=$2 window_id=$3 line
+  line=$(lookup_window_bounds "$repo_root" "$pid") || return 1
+  "$PYTHON" -I -B -c '
+import json
+import math
+import sys
+
+try:
+    value = json.loads(sys.argv[1])
+    x = float(value["x"])
+    y = float(value["y"])
+    width = float(value["width"])
+    height = float(value["height"])
+    number = int(value["number"])
+    owner = int(value["pid"])
+except (ValueError, KeyError, TypeError) as error:
+    sys.exit(f"window bounds are not a complete JSON record: {error}")
+if not all(math.isfinite(item) for item in (x, y, width, height)) or width <= 0 or height <= 0:
+    sys.exit("window bounds are not finite and positive")
+if owner != int(sys.argv[2]) or number != int(sys.argv[3]):
+    sys.exit("window bounds do not belong to the tracked PID and window")
+print(x, y, width, height)
+' "$line" "$pid" "$window_id"
+}
+
+# Start the private #74 loopback fixture. It binds only 127.0.0.1 on an
+# ephemeral port, publishes its fixed synthetic key/model to a private file,
+# and writes input-free request evidence when asked to stop. The key is never
+# printed and never reaches the application's environment or argv.
+start_loopback_fixture() {
+  local repo_root=$1 root=$2
+  local config="$root/loopback-fixture.json" evidence="$root/loopback-evidence.json"
+  local stop="$root/loopback-stop"
+  : >"$evidence"
+  "$PYTHON" -I -B - "$repo_root" "$config" "$evidence" "$stop" <<'PY' &
+import json
+import os
+import signal
+import socketserver
+import sys
+import time
+
+repo, config_path, evidence_path, stop_path = sys.argv[1:5]
+sys.path.insert(0, os.path.join(repo, "scripts", "client-verification"))
+from loopback_server import LoopbackServer
+
+
+class FixtureServer(LoopbackServer):
+    """The #74 fixture without `HTTPServer`'s reverse-DNS lookup on bind.
+
+    `http.server.HTTPServer.server_bind` resolves the bound address with
+    `socket.getfqdn`. On the hosted runner that lookup blocked for about 35 s
+    (the only hosted check that binds this fixture took 35.6 s there against
+    0.3 s locally), longer than the readiness budget below: the fixture stayed
+    alive and silent, so the lane failed before any launch. The server name is
+    diagnostic only here and is never part of the evidence, so it is taken from
+    the bound address instead of the resolver.
+    """
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
+server = FixtureServer().start()
+finished = False
+
+
+def dump_evidence():
+    safe = [
+        {key: item.get(key) for key in
+         ("method", "path", "authenticated", "model", "status", "rejected")}
+        for item in list(server.evidence)
+    ]
+    temporary = evidence_path + ".tmp"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump({"loopback_only": True, "requests": safe}, stream)
+    os.replace(temporary, evidence_path)
+
+
+def finish(*_args):
+    global finished
+    if finished:
+        raise SystemExit(0)
+    finished = True
+    dump_evidence()
+    server.stop()
+    raise SystemExit(0)
+
+
+descriptor = os.open(config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+    json.dump(server.fixture_config(), stream)
+signal.signal(signal.SIGTERM, finish)
+signal.signal(signal.SIGINT, finish)
+while not os.path.exists(stop_path):
+    dump_evidence()
+    time.sleep(0.1)
+finish()
+PY
+  FIXTURE_PID=$!
+  local _
+  for _ in $(seq 1 100); do
+    [ -s "$config" ] && return 0
+    kill -0 "$FIXTURE_PID" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "FAIL: the loopback fixture did not publish its private configuration" >&2
+  return 1
+}
+
+stop_loopback_fixture() {
+  local root=$1 _
+  [ -n "$FIXTURE_PID" ] || return 0
+  : >"$root/loopback-stop"
+  for _ in $(seq 1 100); do
+    [ -s "$root/loopback-evidence.json" ] && break
+    sleep 0.1
+  done
+  wait "$FIXTURE_PID" 2>/dev/null || true
+  FIXTURE_PID=""
+}
+
+read_fixture_field() {
+  local config=$1 field=$2
+  "$PYTHON" -I -B -c '
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        value = json.load(stream)[sys.argv[2]]
+except (OSError, ValueError, KeyError, TypeError) as error:
+    sys.exit(f"loopback fixture field {sys.argv[2]} is unavailable: {error}")
+if not isinstance(value, (str, int)):
+    sys.exit(f"loopback fixture field {sys.argv[2]} is not a scalar")
+print(value)
+' "$config" "$field"
+}
+
+# Synthetic HOME only: one private Claude Code settings file with unrelated
+# keys, a private Alloto state root, and a stub `claude` command so discovery
+# has install evidence without touching the runner's real home.
+seed_claude_fixture() {
+  local home=$1 stub_bin=$2 originals=$3 settings="$1/.claude/settings.json"
+  mkdir -p "$home/.claude" "$stub_bin" || return 1
+  chmod 700 "$home" "$home/.claude" "$stub_bin" || return 1
+  printf '%s\n' '{"env":{"KEEP":"original"},"permissions":{"allow":["Read"]}}' >"$settings" || return 1
+  chmod 600 "$settings" || return 1
+  cp "$settings" "$originals" || return 1
+  chmod 600 "$originals" || return 1
+  printf '%s\n' '#!/bin/sh' 'exit 0' >"$stub_bin/claude" || return 1
+  chmod 755 "$stub_bin/claude" || return 1
+}
+
+# Drive the installed ordinary window through the Tart-proven `macos-input.swift`
+# click helper. Screenshots and Vision OCR only locate a control's centre; the
+# exact PID/window/bounds are re-proven as frontmost immediately before and
+# after each posted click (no occlusion guard), and the pass evidence is the
+# fixture's request record (which gates Test key) plus the settings-file bytes
+# and modes. The tool paths are explicit arguments, never inherited env.
+window_actions() {
+  local stage=$1 repo_root=$2 pid=$3 window_id=$4 bx=$5 by=$6 bw=$7 bh=$8
+  local settings=$9 originals=${10} root=${11} model=${12} origin=${13}
+  local evidence=${14} screencapture=${15} xcrun=${16} foreground=${17}
+  "$PYTHON" -I -B - "$stage" "$repo_root" "$pid" "$window_id" "$bx" "$by" "$bw" "$bh" \
+    "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
+    "$screencapture" "$xcrun" "$foreground" \
+    "$repo_root/scripts/release/macos-window-foreground.swift" \
+    "$repo_root/$HOSTED_INPUT_HELPER" "$repo_root/$OCR_HELPER" <<'PY'
+import hashlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+
+(stage, repo, pid, window_id, bx, by, bw, bh, settings_path, originals_path,
+ root, model, origin, evidence_path, SCREENCAPTURE, XCRUN,
+ FOREGROUND_LOOKUP, foreground_helper,
+ input_helper, ocr_helper) = sys.argv[1:21]
+WAIT_SECONDS = 90
+PASTE = ["Paste", "粘贴"]
+TEST_KEY = ["Test key", "测试 Key"]
+CLIENTS = ["Clients", "客户端"]
+SELECT_ALL = ["Select all", "全选"]
+CONFIGURE = ["Configure selected", "配置选中的客户端"]
+UNDO = ["Undo", "撤销"]
+
+
+def normalized(text):
+    return " ".join(str(text).split()).casefold()
+
+
+def run(command, timeout=120):
+    completed = subprocess.run(command, capture_output=True, timeout=timeout)
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", "replace").strip()[-300:]
+        raise SystemExit(f"{command[0]} failed (exit {completed.returncode}): {detail}")
+    return completed.stdout
+
+
+def png_size(path):
+    with open(path, "rb") as stream:
+        header = stream.read(24)
+    if len(header) != 24 or header[:8] != b"\x89PNG\r\n\x1a\n":
+        raise SystemExit("the window capture is not a PNG")
+    width, height = struct.unpack(">II", header[16:24])
+    if width <= 0 or height <= 0:
+        raise SystemExit("the window capture has no positive size")
+    return width, height
+
+
+sequence = 0
+clicks = []
+screens = []
+
+
+def capture(tag):
+    global sequence
+    sequence += 1
+    path = os.path.join(root, f"action-{stage}-{sequence:02d}-{tag}.png")
+    run([SCREENCAPTURE, "-x", "-o", f"-l{window_id}", path])
+    width, height = png_size(path)
+    scale_x = width / float(bw)
+    scale_y = height / float(bh)
+    if (scale_x < 1.0 or abs(scale_x - scale_y) > 0.01
+            or abs(scale_x - round(scale_x)) > 0.02):
+        raise SystemExit(
+            "the window capture is not the exact proven bounds without a shadow")
+    entries = json.loads(run([XCRUN, "swift", ocr_helper, path]))
+    if not isinstance(entries, list):
+        raise SystemExit("the OCR helper did not return a list")
+    with open(path, "rb") as stream:
+        digest = hashlib.sha256(stream.read()).hexdigest()
+    screens.append({"tag": tag, "sha256": digest, "width": width, "height": height,
+                    "entries": len(entries)})
+    return {"path": path, "width": width, "height": height, "entries": entries}
+
+
+def find(page, labels):
+    wanted = [normalized(label) for label in labels]
+    for entry in page["entries"]:
+        if normalized(entry.get("text", "")) in wanted:
+            return entry
+    return None
+
+
+def fixture_recorded_models():
+    try:
+        with open(evidence_path, encoding="utf-8") as stream:
+            document = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    if not isinstance(document, dict):
+        return False
+    requests = document.get("requests")
+    if document.get("loopback_only") is not True or not isinstance(requests, list):
+        return False
+    return any(
+        isinstance(request, dict) and request.get("authenticated") is True
+        and (request.get("method"), request.get("path"), request.get("status"),
+             request.get("model"), request.get("rejected", False)) == ("GET", "/v1/models", 200, model, None)
+        for request in requests
+    )
+
+
+def assert_frontmost_bounds(where):
+    command = [FOREGROUND_LOOKUP] if FOREGROUND_LOOKUP else [
+        XCRUN, "swift", foreground_helper]
+    fields = run(command + [pid]).decode("utf-8", "replace").split()
+    if len(fields) != 5 or fields[4] != "foreground=true":
+        raise SystemExit(f"the proven window is not frontmost {where}: {fields}")
+    try:
+        number, owner, width, height = (int(field) for field in fields[:4])
+    except ValueError:
+        raise SystemExit(f"the foreground lookup {where} is not numeric: {fields}")
+    if number != int(window_id) or owner != int(pid):
+        raise SystemExit(
+            f"the foreground window {where} is not the proven PID/window: {fields}")
+    if abs(width - float(bw)) > 0.5 or abs(height - float(bh)) > 0.5:
+        raise SystemExit(
+            f"the foreground window bounds changed {where}: {fields}")
+
+
+def click(page, entry, label):
+    scale_x = float(bw) / page["width"]
+    scale_y = float(bh) / page["height"]
+    point_x = float(bx) + (float(entry["x"]) + float(entry["width"]) / 2.0) * scale_x
+    point_y = float(by) + (float(entry["y"]) + float(entry["height"]) / 2.0) * scale_y
+    if not (float(bx) <= point_x <= float(bx) + float(bw)
+            and float(by) <= point_y <= float(by) + float(bh)):
+        raise SystemExit(f"the {label} point is outside the proven window bounds")
+    assert_frontmost_bounds(f"before the {label} click")
+    run([XCRUN, "swift", input_helper, "click",
+         f"{point_x:.3f}", f"{point_y:.3f}"])
+    assert_frontmost_bounds(f"after the {label} click")
+    clicks.append({"label": label, "point": [round(point_x, 1), round(point_y, 1)]})
+    return {"label": label, "point": [round(point_x, 1), round(point_y, 1)]}
+
+
+def observed(page):
+    return [entry.get("text", "") for entry in page["entries"]][:40]
+
+
+def wait_for(predicate, what):
+    deadline = time.time() + WAIT_SECONDS
+    last = None
+    while time.time() < deadline:
+        last = capture(f"wait-{len(screens)}")
+        if predicate(last):
+            return last
+        time.sleep(1.0)
+    raise SystemExit(f"{what} was not visible or did not settle; observed {observed(last)}")
+
+
+def read_bytes(path):
+    with open(path, "rb") as stream:
+        return stream.read()
+
+
+def settings_bytes():
+    try:
+        return read_bytes(settings_path)
+    except FileNotFoundError:
+        return None
+
+
+def write_evidence(ok, error=None):
+    payload = {"stage": stage, "ok": ok, "clicks": clicks,
+               "screens": [{key: value for key, value in screen.items() if key != "entries"}
+                           for screen in screens]}
+    if error:
+        payload["error"] = error
+    path = os.path.join(root, f"window-actions-{stage}.json")
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(payload, stream, sort_keys=True)
+
+
+original = read_bytes(originals_path)
+
+if stage == "configure":
+    page = capture("start")
+    paste = find(page, PASTE)
+    if paste is None:
+        raise SystemExit(f"the Paste control is not visible; observed {observed(page)}")
+    click(page, paste, "paste")
+    time.sleep(1.0)
+    page = capture("after-paste")
+    test = find(page, TEST_KEY)
+    if test is None:
+        raise SystemExit(f"the Test key control is not visible; observed {observed(page)}")
+    click(page, test, "test-key")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if fixture_recorded_models():
+            break
+        time.sleep(0.2)
+    else:
+        raise SystemExit(
+            "the private fixture did not record the authenticated Models request; "
+            "the Test key result is not claimed")
+    page = wait_for(lambda current: find(current, CLIENTS) is not None, "the Clients navigation")
+    click(page, find(page, CLIENTS), "clients")
+    page = wait_for(lambda current: find(current, SELECT_ALL) is not None
+                    and find(current, CONFIGURE) is not None,
+                    "the client selection controls")
+    page = wait_for(lambda current: find(current, ["Claude Code"]) is not None,
+                    "the installed Claude Code client row")
+    select_all = find(page, SELECT_ALL)
+    click(page, select_all, "select-all")
+    time.sleep(0.5)
+    page = capture("selection")
+    configure = find(page, CONFIGURE)
+    if configure is None:
+        raise SystemExit(f"Configure selected is not visible; observed {observed(page)}")
+    click(page, configure, "configure-selected")
+    deadline = time.time() + WAIT_SECONDS
+    while time.time() < deadline:
+        current = settings_bytes()
+        if current is not None and current != original:
+            break
+        time.sleep(1.0)
+    else:
+        raise SystemExit("Configure selected did not change the synthetic Claude Code settings")
+    if origin.encode("utf-8") not in current:
+        raise SystemExit("the configured settings do not contain the loopback origin")
+    page = capture("configured")
+    write_evidence(True)
+    print(f"ok    posted {len(clicks)} frontmost-proven clicks; the synthetic Claude Code settings changed")
+else:
+    page = capture("start")
+    undo = find(page, UNDO)
+    if undo is None:
+        raise SystemExit(f"the Undo control is not visible; observed {observed(page)}")
+    click(page, undo, "undo")
+    deadline = time.time() + WAIT_SECONDS
+    while time.time() < deadline:
+        current = settings_bytes()
+        if current == original:
+            break
+        time.sleep(1.0)
+    else:
+        raise SystemExit("Undo did not restore the original Claude Code settings bytes")
+    page = capture("restored")
+    write_evidence(True)
+    print(f"ok    posted {len(clicks)} frontmost-proven click(s); Undo restored the original settings bytes")
+PY
+}
+
+assert_configured_settings() {
+  local settings=$1 key=$2 origin=$3 home=$4 originals=$5
+  require_regular_file "$settings" "configured Claude Code settings" || return 1
+  printf '%s' "$key" | "$PYTHON" -I -B -c '
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+
+settings, origin, home, originals = sys.argv[1:5]
+key = sys.stdin.read()
+canonical_home = os.path.realpath(home)
+settings_real = os.path.realpath(settings)
+if not settings_real.startswith(canonical_home + os.sep + ".claude" + os.sep):
+    sys.exit("the configured settings path is outside the synthetic Claude Code root")
+info = os.lstat(settings)
+if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+    sys.exit("the configured settings are not one regular non-symlink file")
+if stat.S_IMODE(info.st_mode) != 0o600:
+    sys.exit(f"configured settings mode is {stat.S_IMODE(info.st_mode):o}, expected 600")
+with open(originals, "rb") as stream:
+    original = stream.read()
+with open(settings, "rb") as stream:
+    configured = stream.read()
+if configured == original:
+    sys.exit("Configure selected left the original settings bytes unchanged")
+try:
+    document = json.loads(configured)
+except ValueError as error:
+    sys.exit(f"configured settings are not readable JSON: {error}")
+env = document.get("env") or {}
+permissions = document.get("permissions") or {}
+if env.get("ANTHROPIC_BASE_URL") != origin:
+    sys.exit("configured env.ANTHROPIC_BASE_URL is not the exact loopback fixture origin")
+if env.get("ANTHROPIC_AUTH_TOKEN") != key:
+    sys.exit("configured env.ANTHROPIC_AUTH_TOKEN is not exactly the synthetic fixture key")
+if env.get("ALLOTO_MANAGED") != "1":
+    sys.exit("configured env.ALLOTO_MANAGED is not the exact managed marker")
+if env.get("KEEP") != "original":
+    sys.exit("configured settings did not preserve the unrelated env.KEEP value")
+if permissions.get("allow") != ["Read"]:
+    sys.exit("configured settings did not preserve the unrelated permission entry")
+state_real = os.path.realpath(os.path.join(home, "Library", "Application Support", "Alloto", "desktop"))
+backups = os.path.join(state_real, "backups")
+path = canonical_home
+for part, private in (
+        ("Library", False),
+        ("Application Support", False),
+        ("Alloto", True),
+        ("desktop", True),
+        ("backups", True)):
+    path = os.path.join(path, part)
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        sys.exit(f"backup path component is not a real directory: {part}")
+    if private and stat.S_IMODE(info.st_mode) != 0o700:
+        sys.exit(f"backup path component mode is not 700: {part}")
+if os.path.realpath(backups) != backups or not backups.startswith(state_real + os.sep):
+    sys.exit("the backup root is redirected outside the synthetic Alloto state root")
+# SetupStore hashes TargetContext::key() and seals both byte backups for this one write.
+target_digest = hashlib.sha256(b"claude-code@native").hexdigest()
+expected = {("files", "0.baseline"), ("rollback", "0.rollback")}
+found = set()
+mutations = set()
+for base, directories, names in os.walk(backups):
+    for name in directories:
+        child = os.path.join(base, name)
+        info = os.lstat(child)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            sys.exit(f"backup directory is not a real directory: {name}")
+        if stat.S_IMODE(info.st_mode) != 0o700:
+            sys.exit(f"backup directory is not private: {name}")
+        if not os.path.realpath(child).startswith(backups + os.sep):
+            sys.exit(f"backup directory is redirected outside the backup root: {name}")
+    for name in names:
+        child = os.path.join(base, name)
+        info = os.lstat(child)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            sys.exit(f"backup file is not one regular non-symlink file: {name}")
+        if stat.S_IMODE(info.st_mode) != 0o400 or info.st_uid != os.getuid() or info.st_nlink != 1:
+            sys.exit(f"backup file is not private and sealed (expected 400): {name}")
+        if not os.path.realpath(child).startswith(backups + os.sep):
+            sys.exit(f"backup file is redirected outside the backup root: {name}")
+        parts = os.path.relpath(child, backups).split(os.sep)
+        if (len(parts) != 4 or parts[0] != target_digest
+                or not re.fullmatch(r"[A-Za-z0-9-]{1,80}", parts[1]) or tuple(parts[2:]) not in expected):
+            sys.exit(f"unexpected Claude Code backup path: {name}")
+        with open(child, "rb") as stream:
+            if stream.read() != original:
+                sys.exit(f"backup does not hold the exact original settings bytes: {name}")
+        found.add(tuple(parts[2:]))
+        mutations.add(parts[1])
+if found != expected or len(mutations) != 1:
+    sys.exit("missing the sealed files/0.baseline and rollback/0.rollback pair for one mutation")
+' "$settings" "$origin" "$home" "$originals" || return 1
+  echo "configured settings: exact Claude auth/base/managed fields, mode=600, unrelated keys preserved; sealed files/0.baseline and rollback/0.rollback, mode=400, both hold exact original bytes"
+}
+
+assert_restored_settings() {
+  local settings=$1 originals=$2 orig_mode=$3 mode
+  require_regular_file "$settings" "restored Claude Code settings" || return 1
+  mode=$(stat -f '%Lp' "$settings")
+  [ "$mode" = "$orig_mode" ] ||
+    { echo "FAIL: restored settings mode is $mode, expected $orig_mode" >&2; return 1; }
+  "$PYTHON" -I -B -c '
+import sys
+
+with open(sys.argv[1], "rb") as stream:
+    restored = stream.read()
+with open(sys.argv[2], "rb") as stream:
+    original = stream.read()
+if restored != original:
+    sys.exit("Undo did not restore the exact original settings bytes")
+print(f"restored settings: exact original bytes ({len(restored)} bytes)")
+' "$settings" "$originals" || return 1
+}
+
+assert_fixture_requests() {
+  local evidence=$1 model=$2
+  require_regular_file "$evidence" "loopback fixture evidence" || return 1
+  "$PYTHON" -I -B -c '
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    document = json.load(stream)
+requests = document.get("requests")
+if document.get("loopback_only") is not True or not isinstance(requests, list) or not requests:
+    sys.exit("the loopback fixture received no request")
+for request in requests:
+    if (not isinstance(request, dict) or request.get("authenticated") is not True
+            or (request.get("method"), request.get("path"), request.get("status"),
+                request.get("model"), request.get("rejected", False)) != (
+                    "GET", "/v1/models", 200, sys.argv[2], None)):
+        sys.exit("the loopback fixture recorded an unexpected request shape")
+print(f"fixture: {len(requests)} authenticated GET /v1/models request(s) with model {sys.argv[2]}; no key recorded")
+' "$evidence" "$model" || return 1
+}
+
+# The valid-port lane runs only inside one owned, private direct child of
+# RUNNER_TEMP. It refuses a redirected root, a symlinked boundary, or an ACL on
+# the root and its synthetic HOME/TMPDIR/XDG roots, so discovery and the
+# configured files cannot escape that owned state.
+require_owned_private_layout() {
+  local root=$1 runner_temp=$2 canonical_root directory
+  [ "$(canonical_dir "$(dirname "$root")")" = "$runner_temp" ] ||
+    { echo "FAIL: the run root is not a direct child of RUNNER_TEMP" >&2; return 1; }
+  canonical_root=$(canonical_dir "$root") || return 1
+  for directory in "$root" "$root/home" "$root/home/.claude" "$root/tmp" \
+    "$root/app-state" "$root/app-state/config" "$root/app-state/cache" \
+    "$root/app-state/data" "$root/app-state/state" "$root/stub-bin"; do
+    [ ! -L "$directory" ] ||
+      { echo "FAIL: the owned layout must not contain a symlink: $directory" >&2; return 1; }
+    case "$(canonical_dir "$directory")" in
+      "$canonical_root" | "$canonical_root"/*) ;;
+      *) echo "FAIL: an owned path is redirected outside the run root: $directory" >&2; return 1 ;;
+    esac
+  done
+  local acl_listing="$root/layout-acl.txt"
+  /bin/ls -lde "$root" "$root/home" "$root/tmp" "$root/app-state" >"$acl_listing" 2>/dev/null || true
+  if grep -q '^ 0:' "$acl_listing"; then
+    echo "FAIL: the owned layout must not carry an ACL" >&2
+    return 1
+  fi
+}
+
+# The valid-port ordinary-window lane. It reuses the reviewed install, digest,
+# foreground, and disconnect controls, adds only the private loopback fixture
+# and a bounded port exception, and claims nothing from a screenshot alone.
+#
+# Product prerequisites handed to the B owner (not met by this script):
+#   * the test-endpoint window opens `setup_writes_enabled` and advertises
+#     `Capabilities::ORDINARY.configure/undo`, or Configure/Undo stay disabled;
+#   * its install status uses the normal HOME/discovery path (not the empty D0
+#     snapshot), so the controlled `claude` shim and `$HOME/.claude` marker in
+#     the synthetic root are seen as one installed Claude Code target;
+#   * the session keeps the detached preferences/credential providers from #91.
+# None of these is faked here; without them the lane fails pending.
+run_window_setup() {
+  local repo_root=$1 root=$2 installed_path=$3 installed_digest=$4
+  local packaged_digest=$5 mounted_digest=$6 dmg=$7 dmg_bytes=$8 dmg_digest=$9
+  local screenshot_path=${10} summary=${11} runner_temp=${12}
+  local home_root="$root/home" tmp_root="$root/tmp" stub_root="$root/stub-bin"
+  local state_root="$root/app-state" settings="$root/home/.claude/settings.json"
+  local originals="$root/original-settings.json" fixture_config="$root/loopback-fixture.json"
+  local evidence="$root/loopback-evidence.json"
+  local out_log="$root/app.out.log" err_log="$root/app.err.log"
+  local profile="$root/loopback-only.sb"
+  local port key model origin network_observed confinement_observed
+  local fg_before fg_after bounds orig_mode real_home
+  local -a launch_env
+
+  [ "${RUNNER_ARCH:-}" = "ARM64" ] ||
+    fail "the window-setup lane requires the exact hosted RUNNER_ARCH=ARM64 marker"
+  require_sandbox || fail "the OS egress proof is unavailable"
+  real_home=$(canonical_dir "$HOME") || fail "the runner's real home is unavailable"
+  seed_claude_fixture "$home_root" "$stub_root" "$originals" ||
+    fail "could not seed the private synthetic Claude Code fixture"
+  require_owned_private_layout "$root" "$runner_temp" ||
+    fail "the synthetic HOME/TMPDIR/XDG layout is not the one owned private direct child"
+  orig_mode=$(stat -f '%Lp' "$settings")
+  [ "$orig_mode" = "600" ] || fail "the seeded settings are not private"
+
+  start_loopback_fixture "$repo_root" "$root" ||
+    fail "the private loopback fixture did not start"
+  origin=$(read_fixture_field "$fixture_config" anthropic_base_url) ||
+    fail "the fixture origin is unavailable"
+  case "$origin" in
+    http://127.0.0.1:*) port=${origin##*:} ;;
+    *) fail "the fixture origin is not the literal loopback address: $origin" ;;
+  esac
+  case "$port" in
+    '' | *[!0-9]*) fail "the fixture port is not a bare decimal number" ;;
+  esac
+  [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "the fixture port is out of range"
+  key=$(read_fixture_field "$fixture_config" api_key) || fail "the fixture key is unavailable"
+  model=$(read_fixture_field "$fixture_config" model) || fail "the fixture model is unavailable"
+  [ -n "$key" ] && [ -n "$model" ] ||
+    fail "the fixture did not publish a complete configuration"
+
+  write_loopback_sandbox "$profile" "$port" "$real_home" ||
+    fail "could not write the bounded loopback and real-root confinement profile"
+  network_observed=$(prove_sandbox_allows_only_fixture_loopback "$root" "$profile" "$port") ||
+    fail "the bounded loopback sandbox control failed; see $root/loopback-control.err.log (not printed)"
+  echo "Observed bounded loopback controls: $network_observed (only IPv4 TCP to the fixture port was allowed inside)"
+  confinement_observed=$(prove_real_root_confinement "$root" "$profile" "$real_home") ||
+    fail "the real-root read/write confinement control failed; see $root/confinement.err.log (not printed)"
+  echo "Observed real-root confinement: $confinement_observed"
+
+  [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
+    fail "the installed executable digest changed before launch"
+  printf '%s' "$key" | "$PBCOPY" ||
+    fail "could not place the synthetic fixture key on the general pasteboard"
+  launch_env=(
+    "HOME=$home_root"
+    "CFFIXED_USER_HOME=$home_root"
+    "TMPDIR=$tmp_root/"
+    "XDG_CONFIG_HOME=$state_root/config"
+    "XDG_CACHE_HOME=$state_root/cache"
+    "XDG_DATA_HOME=$state_root/data"
+    "XDG_STATE_HOME=$state_root/state"
+    "PATH=$stub_root"
+    "LANG=en_US.UTF-8"
+    "GITHUB_ACTIONS=${GITHUB_ACTIONS:-}"
+    "RUNNER_ENVIRONMENT=${RUNNER_ENVIRONMENT:-}"
+    "RUNNER_OS=${RUNNER_OS:-}"
+    "RUNNER_ARCH=${RUNNER_ARCH:-}"
+    "RUNNER_TEMP=$runner_temp"
+    "ALLOTO_TEST_ENDPOINT_PORT=$port"
+  )
+  echo "Launching the installed test-endpoint copy with the synthetic HOME, the allowlisted environment, and the bounded loopback profile"
+  (
+    exec env -i "${launch_env[@]}" "$SANDBOX_EXEC" -f "$profile" "$installed_path"
+  ) >"$out_log" 2>"$err_log" &
+  APP_PID=$!
+
+  fg_before=$(wait_for_foreground_window "$repo_root" "$APP_PID" 60) ||
+    fail "could not prove the installed app's main window is frontmost; diagnostics remain in $out_log and $err_log (not printed)"
+  bounds=$(prove_window_bounds "$repo_root" "$APP_PID" "${fg_before%% *}") ||
+    fail "could not prove the installed window's global bounds"
+  echo "Proven foreground window: $fg_before (bounds $bounds)"
+
+  window_actions configure "$repo_root" "$APP_PID" "${fg_before%% *}" $bounds \
+    "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
+    "$SCREENCAPTURE" "$XCRUN" "$FOREGROUND_LOOKUP" ||
+    fail "the ordinary window Configure sequence did not complete; no configuration is claimed"
+  assert_configured_settings "$settings" "$key" "$origin" "$home_root" "$originals" ||
+    fail "the configured Claude Code settings did not meet the private/backup requirements"
+  window_actions undo "$repo_root" "$APP_PID" "${fg_before%% *}" $bounds \
+    "$settings" "$originals" "$root" "$model" "$origin" "$evidence" \
+    "$SCREENCAPTURE" "$XCRUN" "$FOREGROUND_LOOKUP" ||
+    fail "the ordinary window Undo sequence did not complete; no restoration is claimed"
+  assert_restored_settings "$settings" "$originals" "$orig_mode" ||
+    fail "Undo did not restore the original Claude Code settings bytes and mode"
+  fg_after=$(prove_foreground_window "$repo_root" "$APP_PID") ||
+    fail "could not re-prove the installed window after the window actions"
+  [ "$fg_after" = "$fg_before" ] ||
+    fail "the proven PID/window/frontmost record changed during the window actions"
+  [ "$(digest_file "$installed_path")" = "$installed_digest" ] ||
+    fail "the installed executable digest changed during the window actions"
+
+  kill -0 "$APP_PID" 2>/dev/null || fail "the installed app exited before the lane completed"
+  "$SCREENCAPTURE" -x -o "-l${fg_before%% *}" "$screenshot_path" ||
+    fail "screencapture failed for the proven foreground window"
+  require_png_dimensions "$screenshot_path" >/dev/null ||
+    fail "the retained final window capture is not a readable PNG"
+  local screenshot_digest
+  screenshot_digest=$(digest_file "$screenshot_path")
+  echo "Final window capture: $screenshot_path sha256 $screenshot_digest (visual record only)"
+
+  kill "$APP_PID" 2>/dev/null || true
+  wait "$APP_PID" 2>/dev/null || true
+  APP_PID=""
+  stop_loopback_fixture "$root"
+  assert_fixture_requests "$evidence" "$model" ||
+    fail "the loopback Models request was not proven; no Test claim is made"
+  local configured_digest restored_digest fixture_line
+  configured_digest=$("$PYTHON" -I -B -c '
+import hashlib
+import sys
+
+with open(sys.argv[1], "rb") as stream:
+    print(hashlib.sha256(stream.read()).hexdigest())
+' "$originals")
+  restored_digest=$(digest_file "$settings")
+  [ "$restored_digest" = "$configured_digest" ] ||
+    fail "the restored settings digest does not match the original bytes"
+  fixture_line=$("$PYTHON" -I -B -c '
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    print(len(json.load(stream)["requests"]))
+' "$evidence")
+
+  if [ -n "$summary" ]; then
+    {
+      echo "### Installed ordinary window setup flow: window-setup"
+      echo ""
+      echo "Variant: installed alloto-desktop/test-endpoint package, zero arguments, \`ALLOTO_TEST_ENDPOINT_PORT=$port\` from the private #74 fixture, synthetic HOME, no real Key."
+      echo "Configured launch profile: deny network-inbound and network-outbound; allow only outbound TCP to the one fixture port (\`remote tcp localhost:$port\`), then deny every IPv6 outbound; deny read/write of the runner's real \`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`, and \`Library/Application Support/Alloto\`."
+      echo "Observed with that profile: \`$network_observed\` (IPv4 TCP to the fixture port allowed; same-port IPv6, a wrong loopback port, and UDP denied; all four controls were reachable outside before and after, so denial is not confused with absence)."
+      echo "Observed real-root confinement: \`$confinement_observed\` (every existing real client/Alloto root read-denied; the exact deny-write rule denied an owned canary; the launched app still wrote its owned synthetic root)."
+      echo "Runner markers passed to the app exactly as the hosted runner set them: \`GITHUB_ACTIONS\`, \`RUNNER_ENVIRONMENT\`, \`RUNNER_OS=macOS\`, \`RUNNER_ARCH=ARM64\`; the app ran with \`env -i\` and the explicit allowlist, including the same canonical \`RUNNER_TEMP\` used to create the run root."
+      echo ""
+      echo "- package DMG: \`$(basename "$dmg")\`"
+      echo "- DMG bytes: $dmg_bytes"
+      echo "- DMG sha256: \`$dmg_digest\`"
+      echo "- packaged app executable sha256: \`$packaged_digest\`"
+      echo "- DMG-mounted executable sha256: \`$mounted_digest\`"
+      echo "- installed app executable: \`$installed_path\`"
+      echo "- installed executable sha256: \`$installed_digest\`; matched before launch"
+      echo "- synthetic layout: one owned private direct child of \`RUNNER_TEMP\` with \`HOME=CFFIXED_USER_HOME=<R>/home\`, \`TMPDIR=<R>/tmp/\`, and \`XDG_{CONFIG,CACHE,DATA,STATE}_HOME=<R>/app-state/*\`; no inherited environment, \`CLAUDE_CONFIG_DIR\`/\`CODEX_HOME\` override, symlinked boundary, or ACL; the controlled \`claude\` discovery shim is the only \`PATH\` entry"
+      echo "- foreground main window: \`$fg_before\`; bounds \`$bounds\`; every click was posted through the Tart-proven \`macos-input.swift\` at the global OCR centre, and this exact PID/window/bounds was re-proven frontmost immediately before and after each click (no occlusion guard; a covered window simply fails the file or fixture evidence); every capture used \`-o\` (no shadow) with the image scale checked against those bounds; the same window and executable digest were re-proven after the sequence"
+      echo "- interactions: Paste -> Test key -> Clients -> Select all -> Configure selected -> Undo; screenshots and OCR located controls only, and the authenticated fixture request had to be recorded before Test key was accepted"
+      echo "- loopback fixture: $fixture_line authenticated \`GET /v1/models\` request(s) with the fixed synthetic key and model \`$model\`; the key value was not recorded or printed"
+      echo "- Claude Code configuration (synthetic HOME): file mode 600; \`env.ANTHROPIC_BASE_URL\` exactly the loopback origin, \`env.ANTHROPIC_AUTH_TOKEN\` exactly the synthetic key (not printed), \`env.ALLOTO_MANAGED=1\`, and unrelated env/permission entries preserved"
+      echo "- Alloto backups: private, contained, non-symlink directories mode 700; the native Claude Code mutation's \`files/0.baseline\` and \`rollback/0.rollback\` are both sealed mode 400 and hold the exact original settings bytes"
+      echo "- Undo: the exact original Claude Code settings bytes and mode were restored ($restored_digest)"
+      echo "- final capture: \`$(basename "$screenshot_path")\` sha256 \`$screenshot_digest\` (visual record only; not evidence of the result)"
+      echo "- launch path: installed copy only; the build-tree app was never launched"
+      echo ""
+      echo "#### Explicitly not claimed"
+      echo ""
+      echo "- no real API key, real user configuration, production endpoint, or production traffic"
+      echo "- the workflow's own pre/post hash of the runner's real \`.claude\`, \`.codex\`, \`Library/Application Support/Claude*\`, and \`Library/Application Support/Alloto\` is separate evidence; this script itself only stat-probes those roots and never reads their contents"
+      echo "- no signing, notarization, Gatekeeper/quarantine trial, upload, installer upload, or publication"
+      echo "- no updater staging, promotion, activation, two-version upgrade, or rollback"
+      echo "- no native keychain, saved-key reopen, or durable preferences are claimed; both stores stay detached"
+      echo "- Windows installation/launch remains unproven"
+      echo ""
+    } >>"$summary"
+  fi
+
+  echo "ok    the installed ordinary window tested the synthetic key against the private loopback fixture, configured Claude Code privately, and restored the original bytes"
+  echo "      no real key, production traffic, upload, publication, signing, or updater action was used"
+}
+
 write_summary() {
   local summary=$1 target=$2 dmg=$3 dmg_bytes=$4 dmg_digest=$5 packaged_digest=$6
   local mounted_digest=$7 installed_path=$8 installed_digest=$9 root=${10}
@@ -646,8 +1679,8 @@ main() {
     esac
   done
   case "$mode" in
-    probe | ordinary | test-endpoint) ;;
-    *) echo "FAIL: --mode must be probe, ordinary, or test-endpoint: $mode" >&2; return 2 ;;
+    probe | ordinary | test-endpoint | window-setup) ;;
+    *) echo "FAIL: --mode must be probe, ordinary, test-endpoint, or window-setup: $mode" >&2; return 2 ;;
   esac
   if [ "$mode" = "probe" ]; then
     [ -n "$validator" ] || { echo "FAIL: --validator is required for --mode probe" >&2; return 2; }
@@ -691,7 +1724,11 @@ main() {
   fi
 
   local root attempt out app packaged_exe dmg
-  root=$(mktemp -d "${RUNNER_TEMP%/}/alloto-installed-smoke-XXXXXX")
+  local runner_temp=$RUNNER_TEMP
+  if [ "$mode" = "window-setup" ]; then
+    runner_temp=$(canonical_dir "$runner_temp") || fail "the hosted RUNNER_TEMP is unavailable"
+  fi
+  root=$(mktemp -d "${runner_temp%/}/alloto-installed-smoke-XXXXXX")
   attempt=$(find_attempt "$repo_root")
   out="$attempt/out"
   [ ! -L "$out" ] || fail "packaging output directory must not be a symlink: $out"
@@ -764,12 +1801,20 @@ main() {
     fail "installed executable did not pass the D0 macOS 12.0.0 minimum check"
 
   local marker_listing="$root/$TEST_ENDPOINT_MARKER.txt"
-  if [ "$mode" = "test-endpoint" ]; then
+  if [ "$mode" = "test-endpoint" ] || [ "$mode" = "window-setup" ]; then
     require_test_endpoint_marker "$installed_path" "$marker_listing" ||
       fail "the installed test-endpoint build lacks $TEST_ENDPOINT_MARKER"
   else
     require_no_test_endpoint_marker "$installed_path" "$marker_listing" ||
       fail "the installed regular build unexpectedly contains $TEST_ENDPOINT_MARKER"
+  fi
+
+  if [ "$mode" = "window-setup" ]; then
+    run_window_setup "$repo_root" "$root" "$installed_path" "$installed_digest" \
+      "$packaged_digest" "$mounted_digest" "$dmg" "$dmg_bytes" "$dmg_digest" \
+      "$screenshot_path" "$summary" "$runner_temp"
+    echo "Run root retained for inspection: $root"
+    return 0
   fi
 
   if [ "$mode" = "ordinary" ] || [ "$mode" = "test-endpoint" ]; then

@@ -44,6 +44,13 @@ missing screenshot or OCR result is reported as ``unproven``, never as a pass;
 an English window is a contradiction and fails. There is still no click, key
 input, Accessibility prompt, TCC change, or Settings automation of any kind.
 
+The future Developer ID sign job may opt in to reviewed prebuilt Swift helpers
+(``--window-id``, ``--window-foreground``, ``--ocr-helper``) so no Swift
+compiler/interpreter runs there, and to an external exit-23 launcher
+(``--external-launcher-failure``) so a signed bundle is never rewritten. Those
+flags require all three helpers and are otherwise absent, leaving the historical
+source-helper and in-bundle injection defaults unchanged.
+
 It does not run on a Tart guest, a local Mac, or a self-hosted runner, and it
 introduces no production key, environment, update source, install path, release,
 deploy, or product route. Stdout is one machine JSON document; human status and
@@ -64,6 +71,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 import traceback
 import types
 from pathlib import Path
@@ -188,6 +196,17 @@ def _absolute(environ, name: str) -> Path:
     path = Path(value)
     if not path.is_absolute():
         fail(f"the GitHub-hosted runner marker {name} must be absolute: {value!r}")
+    return path
+
+
+def _prebuilt_executable(value, label: str) -> Path:
+    """One reviewed prepared helper; the sign job never compiles Swift."""
+    path = Path(value)
+    if not path.is_absolute():
+        fail(f"{label} must be an absolute prebuilt executable: {path}")
+    path = SIGNED.HELPERS.regular_file(path, label)
+    if not os.access(path, os.X_OK):
+        fail(f"{label} must be owner-executable: {path}")
     return path
 
 
@@ -1201,6 +1220,35 @@ class HostedTrial(SIGNED.MacSignedTrial):
 
     def __init__(self, args) -> None:
         super().__init__(args)
+        prebuilt = {
+            "window_id": getattr(args, "window_id", None),
+            "window_foreground": getattr(args, "window_foreground", None),
+            "ocr_helper": getattr(args, "ocr_helper", None),
+        }
+        supplied = {name: value for name, value in prebuilt.items() if value is not None}
+        if supplied and len(supplied) != len(prebuilt):
+            fail(
+                "prebuilt native helpers must be supplied together: "
+                "--window-id, --window-foreground, --ocr-helper"
+            )
+        self.prebuilt_native_helpers = bool(supplied)
+        if self.prebuilt_native_helpers:
+            self.window_helper = _prebuilt_executable(
+                prebuilt["window_id"], "the prebuilt window-id helper"
+            )
+            self.foreground_helper = _prebuilt_executable(
+                prebuilt["window_foreground"], "the prebuilt window-foreground helper"
+            )
+            self.ocr_helper = _prebuilt_executable(
+                prebuilt["ocr_helper"], "the prebuilt Vision OCR helper"
+            )
+        else:
+            self.ocr_helper = SIGNED.HELPERS.regular_file(
+                OCR_HELPER, "the Vision OCR helper"
+            )
+        self.external_launcher_failure = bool(
+            getattr(args, "external_launcher_failure", False)
+        )
         self.retention_enabled = bool(getattr(args, "retention_seed", False))
         self.native_home: Path | None = None
         self.retention_seed: dict | None = None
@@ -1258,6 +1306,19 @@ class HostedTrial(SIGNED.MacSignedTrial):
         macho = guest.get("macho_arch")
         return [macho] if macho else ["arm64"]
 
+    def swift_command(self, helper: Path) -> list[str]:
+        """Run a reviewed prebuilt helper directly; keep the historical default."""
+        prebuilt = (
+            getattr(self, "window_helper", None),
+            getattr(self, "foreground_helper", None),
+            getattr(self, "ocr_helper", None),
+        )
+        if self.prebuilt_native_helpers and any(
+            helper == path for path in prebuilt if path is not None
+        ):
+            return [str(helper)]
+        return super().swift_command(helper)
+
     def retention_home(self) -> Path:
         if self.native_home is None:
             self.native_home = resolve_account_home()
@@ -1275,7 +1336,7 @@ class HostedTrial(SIGNED.MacSignedTrial):
             "device": account_volume.get("DeviceIdentifier"),
             "apfs_container": account_volume.get("APFSContainerReference"),
         }
-        SIGNED.HELPERS.regular_file(OCR_HELPER, "the Vision OCR helper")
+        SIGNED.HELPERS.regular_file(self.ocr_helper, "the Vision OCR helper")
         if self.phase == "bootstrap":
             self.retention_seed = seed_native_preferences(home)
             self.retention_lifecycle = "seeded"
@@ -1318,6 +1379,120 @@ class HostedTrial(SIGNED.MacSignedTrial):
             self.log("window screenshot unavailable", label=label, error=str(exc)[-300:])
             return {"ok": False, "returncode": None,
                     "error": f"screenshot unavailable: {exc}"}
+
+    def external_launcher_fault(self, label: str) -> dict:
+        """Inject exit 23 from outside the signed bundle and prove it untouched.
+
+        The sealed Developer ID app and its executable are never rewritten. A
+        run-owned launcher outside the bundle exits exactly 23, the harness
+        proves the launcher PID has no window, and the signed bundle identity is
+        compared byte-for-byte before and after. This is an external launcher
+        fault, not a product crash.
+        """
+        if self.artifact_kind != "archive":
+            fail(f"{label}: the external launcher fault requires the new archive lane")
+        if self.expected_executable_sha256 is None:
+            fail(f"{label}: the signed executable digest is required before the fault")
+        before = SIGNED.HELPERS.tree_fingerprint(
+            self.install_app, max_depth=16, content=True
+        )
+        authentic = self.inspect_app(
+            self.install_app,
+            self.expected_executable_sha256,
+            self.expected_version,
+            f"{label} signed artifact before external launcher",
+        )
+        fault_root = self.root / "external-launcher"
+        SIGNED._private_directory(fault_root, self.workspace)
+        launcher = fault_root / f"{label}.sh"
+        if launcher.exists() or launcher.is_symlink():
+            fail(f"{label}: the external launcher path already exists: {launcher}")
+        launcher.write_text("#!/bin/sh\nexit 23\n", encoding="utf-8")
+        os.chmod(launcher, 0o700)
+        launcher_sha = SIGNED.HELPERS.sha256_file(launcher)
+        out_log = self.root / "logs" / f"{label}-external-launcher.out.log"
+        err_log = self.root / "logs" / f"{label}-external-launcher.err.log"
+        env = self.retention_launch_env() if self.retention_enabled else self.launch_env()
+        self.log(
+            f"{label}: starting the external launcher; the signed bundle stays untouched",
+            launcher=str(launcher), exit=23,
+        )
+        started = time.monotonic()
+        with out_log.open("xb") as stdout, err_log.open("xb") as stderr:
+            process = subprocess.Popen(
+                [str(SIGNED.HELPERS.SANDBOX_EXEC), "-f", str(self.profile),
+                 str(launcher)],
+                cwd=str(self.root / "cwd"), env=env,
+                stdout=stdout, stderr=stderr, start_new_session=True,
+            )
+        self.children.add(process.pid)
+        self.processes[process.pid] = process
+        try:
+            exit_code = process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self.stop_process(process.pid)
+            fail(f"{label}: the external launcher did not exit within 20 seconds")
+        self.children.discard(process.pid)
+        self.processes.pop(process.pid, None)
+        elapsed = time.monotonic() - started
+        if exit_code != 23:
+            fail(f"{label}: the external launcher exited {exit_code}, expected exactly 23")
+        absent = self.proven_absent_window(process.pid, f"{label} external launcher")
+        after = SIGNED.HELPERS.tree_fingerprint(
+            self.install_app, max_depth=16, content=True
+        )
+        unchanged = (
+            before.get("exists") is True
+            and after.get("exists") is True
+            and isinstance(before.get("root"), dict)
+            and before.get("root") == after.get("root")
+            and before.get("sha256") == after.get("sha256")
+            and before.get("count") == after.get("count")
+        )
+        if not unchanged:
+            fail(f"{label}: the signed bundle changed during the external launcher fault")
+        confirmed = self.inspect_app(
+            self.install_app,
+            self.expected_executable_sha256,
+            self.expected_version,
+            f"{label} signed artifact after external launcher",
+        )
+        if confirmed["executable_sha256"] != authentic["executable_sha256"]:
+            fail(f"{label}: the signed executable changed during the external launcher fault")
+        record = {
+            "authentic_installed_executable_sha256": authentic["executable_sha256"],
+            "external_launcher_sha256": launcher_sha,
+            "fault_injection": "external-launcher-exit-23",
+            "external_launcher_fault": True,
+            "product_crash": False,
+            "signed_artifact_modified": False,
+            "signed_artifact_intact": True,
+            "signed_bundle_content_sensitive": True,
+            "signed_bundle_tree_identity": before.get("root"),
+            "signed_bundle_tree_sha256_before": before.get("sha256"),
+            "signed_bundle_tree_sha256_after": after.get("sha256"),
+            "exit_code": exit_code,
+            "elapsed_seconds": round(elapsed, 3),
+            "window_after_failure": "absent",
+            "window_lookup_after_failure": absent["lookup"],
+            "window_lookup_exit_code": absent["exit_code"],
+            "stdout_log": out_log.name,
+            "stderr_log": err_log.name,
+            "fault_scope": (
+                "external launcher only; the signed app bundle and executable "
+                "were not modified"
+            ),
+        }
+        self.log(
+            "observed the external launcher fault", exit_code=exit_code,
+            signed_artifact_intact=True, launcher_sha256=launcher_sha,
+        )
+        return record
+
+    def controlled_failure(self, label: str) -> dict:
+        if self.external_launcher_failure:
+            return self.external_launcher_fault(label)
+        return super().controlled_failure(label)
 
     def _record_retention_window(self, role: str, version: str, record: dict,
                                  screenshot, ocr: dict) -> None:
@@ -1373,7 +1548,7 @@ class HostedTrial(SIGNED.MacSignedTrial):
                 )
             os.chmod(upscaled, 0o600)
             completed = SIGNED.HELPERS.result(
-                [str(SIGNED.HELPERS.XCRUN), "swift", str(OCR_HELPER),
+                [*self.swift_command(self.ocr_helper),
                  str(upscaled), *OCR_LANGUAGES],
                 env=self.swift_env(), timeout=180,
             )
@@ -1560,14 +1735,39 @@ class HostedTrial(SIGNED.MacSignedTrial):
         super().cleanup()
 
 
+def _pop_option(argv: list[str], flag: str) -> str | None:
+    """Remove one hosted-only option/value pair before the base parser runs."""
+    if flag not in argv:
+        return None
+    index = argv.index(flag)
+    if index + 1 >= len(argv):
+        raise DriverError(f"{flag} requires a value")
+    value = argv[index + 1]
+    if not value or value.startswith("--"):
+        raise DriverError(f"{flag} requires a non-empty value")
+    del argv[index:index + 2]
+    return value
+
+
 def parse_hosted_args(argv: list[str] | None = None):
-    """Parse the base driver's arguments plus the opt-in retention witness."""
+    """Parse the base driver's arguments plus the opt-in hosted witnesses."""
     argv = list(sys.argv[1:] if argv is None else argv)
     retention = "--retention-seed" in argv
     if retention:
         argv.remove("--retention-seed")
+    external_launcher = "--external-launcher-failure" in argv
+    if external_launcher:
+        argv.remove("--external-launcher-failure")
+    prebuilt = {
+        "window_id": _pop_option(argv, "--window-id"),
+        "window_foreground": _pop_option(argv, "--window-foreground"),
+        "ocr_helper": _pop_option(argv, "--ocr-helper"),
+    }
     args = SIGNED.parse_args(argv)
     args.retention_seed = retention
+    args.external_launcher_failure = external_launcher
+    for name, value in prebuilt.items():
+        setattr(args, name, value)
     return args
 
 
