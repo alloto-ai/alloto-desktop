@@ -29,13 +29,14 @@ use ui::copy::{ButtonLabel, Copy, Language, LanguageSetting, detect_system_langu
 use ui::credential_recovery::RecoveryReadKind;
 use ui::credentials::{
     CredentialApi, CredentialAvailability, CredentialJob, CredentialOutcome, KEY_MASK,
-    KeyEntryStatus, SyntheticCredentials,
+    KeyEditError, KeyEntryStatus, SyntheticCredentials,
 };
 use ui::mock::{
     DEMO_TOKEN, FakeCore, FakeStats, Scenario, fake_catalog, fake_status, preview_session,
 };
 use ui::model::{
-    KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateJob, UpdateState,
+    KeyState, ManualCopyUnavailable, ManualField, Screen, UiSession, UpdateGate, UpdateJob,
+    UpdateState,
 };
 #[cfg(target_os = "macos")]
 use ui::preferences::FilePreferences;
@@ -3392,6 +3393,17 @@ fn apply_load(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
     })
 }
 
+fn apply_remove(session: &mut UiSession, api: &SyntheticCredentials) -> bool {
+    let job = session.begin_key_remove().expect("remove starts");
+    let CredentialJob::Remove { generation, .. } = job else {
+        panic!("expected a remove job");
+    };
+    session.apply_key_outcome(CredentialOutcome::Remove {
+        generation,
+        result: api.remove(),
+    })
+}
+
 fn accept_key_draft(session: &mut UiSession) -> bool {
     let job = session.begin_key_test().expect("Test starts");
     session.apply_key_test(job.execute())
@@ -3611,6 +3623,117 @@ fn key_entry_starts_without_store_access_and_never_snapshots_plaintext() {
         session.key_for_copy().is_none(),
         "a credential-store key must never be copyable from Steps"
     );
+}
+
+#[test]
+fn ordinary_settings_removes_the_saved_key_and_clears_the_active_copy() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    assert!(
+        !session.can_remove_saved_key(),
+        "there is no active key before an explicit load or save"
+    );
+    assert!(apply_load(&mut session, &api));
+    assert!(session.can_remove_saved_key());
+
+    session.set_screen(Screen::Settings);
+    assert!(apply_remove(&mut session, &api));
+
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Missing));
+    assert_eq!(session.masked_key(), None);
+    assert!(!api.stored_is_some(), "the fixed stored item was removed");
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_key_removed())
+    );
+    let lines = session.text_snapshot();
+    assert!(
+        !lines.iter().any(|line| line.contains("stored-secret-old")),
+        "removal never renders the secret"
+    );
+}
+
+#[test]
+fn pending_remove_blocks_editing_change_key_and_the_update_restart_gate() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    assert!(apply_load(&mut session, &api));
+    assert!(accept_key_draft(&mut session));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+
+    session.set_screen(Screen::Settings);
+    let job = session.begin_key_remove().expect("remove starts");
+    let CredentialJob::Remove { generation, .. } = job else {
+        panic!("expected a remove job");
+    };
+    assert!(session.key_entry_is_writing());
+    assert!(!session.key_entry_accepts_edits());
+    assert_eq!(
+        session.paste_key_text("replacement-secret"),
+        Err(KeyEditError::Busy),
+        "an edit must wait for the remove to finish"
+    );
+    assert!(session.begin_key_save().is_none());
+    assert!(session.begin_key_load().is_none());
+    assert!(
+        session.begin_key_test().is_none(),
+        "a Test must wait for the remove"
+    );
+
+    // The update restart gate treats the pending remove exactly like a save.
+    assert_eq!(session.update_gate(), Some(UpdateGate::KeyWrite));
+
+    // Change Key must not withdraw the key state while the remove is writing.
+    let screen = session.state.screen;
+    let key_state = session.state.key_state.clone();
+    session.change_key();
+    assert_eq!(
+        session.state.screen, screen,
+        "Change Key waits for the remove to finish"
+    );
+    assert_eq!(session.state.key_state, key_state);
+    assert!(session.key_entry_has_active());
+
+    // Applying the result still clears this run's active copy.
+    assert!(session.apply_key_outcome(CredentialOutcome::Remove {
+        generation,
+        result: api.remove(),
+    }));
+    assert!(!session.key_entry_has_active());
+    assert_eq!(session.key_entry_status(), Some(&KeyEntryStatus::Missing));
+}
+
+#[test]
+fn failed_remove_keeps_the_active_key_and_reports_the_failure() {
+    let api = Arc::new(SyntheticCredentials::persistent(Some("stored-secret-old")));
+    let mut session = key_entry_session(api.clone());
+    assert!(apply_load(&mut session, &api));
+    assert!(accept_key_draft(&mut session));
+    assert_eq!(session.state.key_state, KeyState::Valid);
+
+    api.fail_next(CredentialError::AccessDenied);
+    assert!(apply_remove(&mut session, &api));
+
+    assert!(
+        session.key_entry_has_active(),
+        "the previous active key stays in use"
+    );
+    assert!(api.stored_is_some(), "the stored item was not deleted");
+    assert_eq!(
+        session.key_entry_status(),
+        Some(&KeyEntryStatus::Failed(CredentialError::AccessDenied))
+    );
+    assert_eq!(
+        session.settings_notice(),
+        Some(session.copy().settings_key_remove_failed())
+    );
+    assert!(
+        session.key_entry_accepts_edits(),
+        "editing resumes once the failed write is released"
+    );
+    // The failed write releases the Change Key gate as well.
+    session.change_key();
+    assert_eq!(session.state.screen, Screen::Key);
 }
 
 #[test]
@@ -5632,7 +5755,7 @@ fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch
         );
         assert!(
             !session.remember_key_available(),
-            "native Windows still has no preference provider"
+            "this test builder deliberately did not bind a preference provider"
         );
         assert!(session.native_windows_manual_load());
         session.set_screen(Screen::Settings);
@@ -5665,6 +5788,44 @@ fn native_windows_settings_shows_manual_load_note_not_a_disabled_remember_switch
             "Settings must not read the store"
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn native_windows_settings_uses_the_durable_remember_choice_when_bound() {
+    let credentials = Arc::new(SyntheticCredentials::persistent(None));
+    let mut session = UiSession::new(Box::new(FakeCore::new(Scenario::Full)), Language::English)
+        .with_preferences(Arc::new(SyntheticPreferences::default()))
+        .with_key_entry(credentials.clone());
+    assert!(session.preferences_available());
+    assert!(!session.native_windows_manual_load());
+    assert!(
+        session.remember_key_available(),
+        "a bound Windows preference store offers the same remember choice as macOS"
+    );
+    session.set_screen(Screen::Settings);
+    let copy = session.copy();
+    let lines = session.text_snapshot();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_heading())
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == copy.settings_remember_note())
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line == copy.settings_native_windows_load_note()),
+        "the manual Load fallback must not replace a bound remember choice"
+    );
+    assert!(
+        credentials.calls().is_empty(),
+        "Settings must not read the credential store"
+    );
 }
 
 #[cfg(not(target_os = "windows"))]
