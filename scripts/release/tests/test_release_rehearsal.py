@@ -20,6 +20,23 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REHEARSAL = REPO_ROOT / "scripts" / "release" / "rehearse-release.py"
 TARGETS = ("macos-aarch64", "macos-x86_64", "windows-x86_64", "windows-aarch64")
+DOWNLOADS_FIXTURES = REPO_ROOT / "scripts" / "release" / "tests" / "fixtures" / "downloads-manifest"
+DOWNLOADS_PLAN = DOWNLOADS_FIXTURES / "plan.json"
+DOWNLOADS_FIXTURE = DOWNLOADS_FIXTURES / "downloads.json"
+DOWNLOADS_ARTIFACTS = DOWNLOADS_FIXTURES / "artifacts"
+DOWNLOADS_PATHS = {
+    "macos-aarch64": "v0.1.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg",
+    "macos-x86_64": "v0.1.0/macos/x86_64/Alloto-0.1.0-x86_64.dmg",
+    "windows-x86_64": "v0.1.0/windows/x86_64/Alloto-0.1.0-x86_64-setup.exe",
+    "windows-aarch64": "v0.1.0/windows/aarch64/Alloto-0.1.0-aarch64-setup.exe",
+}
+
+
+def downloads_files() -> dict[str, tuple[str, Path]]:
+    return {
+        target: (relative, DOWNLOADS_ARTIFACTS / relative)
+        for target, relative in DOWNLOADS_PATHS.items()
+    }
 
 
 def load_rehearsal():
@@ -317,6 +334,140 @@ class ArtifactOrderTests(unittest.TestCase):
         candidate = plan()
         candidate["events"] = []
         self.assertEqual(code_for(candidate), "events_empty")
+
+
+class DownloadsManifestTests(unittest.TestCase):
+    def test_fixture_plan_generates_the_checked_in_downloads_fixture(self):
+        manifest = REHEARSAL_MODULE.downloads_manifest(
+            "0.1.0", "2026-12-28T03:00:00Z", downloads_files()
+        )
+
+        self.assertEqual(
+            list(manifest),
+            ["schema", "version", "published_at", "notes_url", "downloads"],
+        )
+        self.assertEqual(manifest["schema"], "alloto-desktop-downloads/v1")
+        self.assertEqual(manifest["version"], "0.1.0")
+        self.assertEqual(manifest["published_at"], "2026-12-28T03:00:00Z")
+        self.assertEqual(
+            manifest["notes_url"],
+            "https://github.com/alloto-ai/alloto-desktop/releases/tag/v0.1.0",
+        )
+        rows = manifest["downloads"]
+        self.assertEqual(
+            [(row["os"], row["arch"]) for row in rows],
+            [("macos", "aarch64"), ("macos", "x86_64"), ("windows", "x86_64"), ("windows", "aarch64")],
+        )
+        for row, target in zip(rows, TARGETS):
+            self.assertEqual(list(row), ["os", "arch", "url", "size", "sha256"])
+            relative, source = downloads_files()[target]
+            self.assertEqual(
+                row["url"], f"https://dl.alloto.ai/desktop/{relative}"
+            )
+            self.assertEqual(row["size"], source.stat().st_size)
+            self.assertRegex(row["sha256"], r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            REHEARSAL_MODULE.downloads_bytes(manifest),
+            DOWNLOADS_FIXTURE.read_bytes(),
+        )
+
+    def test_offline_rehearsal_matches_the_checked_in_downloads_fixture(self):
+        before = DOWNLOADS_FIXTURE.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp) / "cwd"
+            work.mkdir()
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(REHEARSAL),
+                    "--plan",
+                    str(DOWNLOADS_PLAN),
+                    "--downloads-check",
+                    str(DOWNLOADS_FIXTURE),
+                ],
+                cwd=work,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("downloads.json matches", result.stdout)
+            self.assertIn("alloto-desktop-downloads/v1", result.stdout)
+            self.assertIn("0.1.0", result.stdout)
+            self.assertEqual(sorted(p.name for p in work.iterdir()), [])
+        self.assertEqual(DOWNLOADS_FIXTURE.read_bytes(), before)
+
+    def test_explicit_regeneration_writes_the_same_fixture_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "downloads.json"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(REHEARSAL),
+                    "--plan",
+                    str(DOWNLOADS_PLAN),
+                    "--downloads-out",
+                    str(output),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(output.read_bytes(), DOWNLOADS_FIXTURE.read_bytes())
+
+
+class DownloadsManifestRefusalTests(unittest.TestCase):
+    def code(self, *, version: str = "0.1.0", published_at: str = "2026-12-28T03:00:00Z", files=None) -> str:
+        with self.assertRaises(REHEARSAL_MODULE.RehearsalError) as caught:
+            REHEARSAL_MODULE.downloads_manifest(
+                version,
+                published_at,
+                downloads_files() if files is None else files,
+            )
+        return caught.exception.code
+
+    def test_version_must_be_a_stable_semver(self):
+        for version in ("0.1.0-rc.1", "v0.1.0", "01.0.0", "0.1", ""):
+            with self.subTest(version=version):
+                self.assertEqual(self.code(version=version), "downloads_version")
+
+    def test_published_at_must_be_a_real_utc_second(self):
+        for published_at in (
+            "2026-12-28T03:00:00+00:00",
+            "2026-12-28 03:00:00Z",
+            "2026-02-30T03:00:00Z",
+            "2026-12-28T03:00:00",
+        ):
+            with self.subTest(published_at=published_at):
+                self.assertEqual(self.code(published_at=published_at), "downloads_published_at")
+
+    def test_exactly_the_four_rows_are_required(self):
+        for target in TARGETS:
+            with self.subTest(missing=target):
+                files = downloads_files()
+                del files[target]
+                self.assertEqual(self.code(files=files), "downloads_targets")
+        files = downloads_files()
+        files["linux-x86_64"] = files["macos-aarch64"]
+        self.assertEqual(self.code(files=files), "downloads_targets")
+
+    def test_each_upload_path_must_be_under_the_release_version(self):
+        for relative in (
+            "v0.2.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg",
+            "macos/aarch64/Alloto-0.1.0-aarch64.dmg",
+            "/v0.1.0/macos/aarch64/Alloto-0.1.0-aarch64.dmg",
+        ):
+            with self.subTest(relative=relative):
+                files = downloads_files()
+                files["macos-aarch64"] = (relative, DOWNLOADS_ARTIFACTS / DOWNLOADS_PATHS["macos-aarch64"])
+                self.assertEqual(self.code(files=files), "downloads_path")
+
+    def test_each_missing_installer_file_is_refused(self):
+        for target in TARGETS:
+            with self.subTest(missing=target):
+                files = downloads_files()
+                relative, source = files[target]
+                files[target] = (relative, source.with_name("missing-" + source.name))
+                self.assertEqual(self.code(files=files), "downloads_file")
 
 
 class CommandLineTests(unittest.TestCase):
