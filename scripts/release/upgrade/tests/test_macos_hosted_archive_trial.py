@@ -1571,6 +1571,67 @@ class WindowEvidenceTests(unittest.TestCase):
         with self.assertRaises(MODULE.DriverError):
             self.export(existing)
 
+
+class RetentionOCRTests(unittest.TestCase):
+    """OCR text stays descriptive; digest and the PID-bound window still gate."""
+
+    def setUp(self) -> None:
+        self.base = make_directory(self)
+        self.workspace = (self.base / "lane").resolve()
+        self.workspace.mkdir()
+        self.facts = {
+            "old": {"version": "0.1.64"},
+            "new": {"version": "0.1.72"},
+        }
+
+    def produce(self, verdict: str = "contradicted") -> dict:
+        result = producer_native(
+            "apply", self.workspace / "input", "a" * 64, 1, "0.1.72",
+            self.workspace, kind="archive",
+        )
+        result["retention"]["window"]["ocr"] = {
+            "verdict": verdict,
+            "reason": ("English action text was visible"
+                       if verdict == "contradicted" else None),
+            "chinese": [],
+            "english": [MODULE.HOSTED.ENGLISH_TITLE],
+            "observed": [MODULE.HOSTED.ENGLISH_TITLE],
+        }
+        return result
+
+    def test_contradicted_or_english_ocr_is_descriptive_not_gating(self) -> None:
+        for verdict in ("contradicted", "proven"):
+            with self.subTest(verdict=verdict):
+                required = MODULE._require_retention(
+                    self.produce(verdict), phase="apply", facts=self.facts,
+                    workspace=self.workspace,
+                )
+                self.assertEqual(required["ocr"]["verdict"], verdict)
+                self.assertEqual(required["ocr"]["english"],
+                                 [MODULE.HOSTED.ENGLISH_TITLE])
+                self.assertEqual(required["pid"], 4242)
+                self.assertTrue(required["file_unchanged"])
+
+    def test_the_unchanged_digest_and_pid_owned_window_still_gate(self) -> None:
+        mutations = {
+            "changed file digest": lambda result: result["retention"]["file"].update(
+                sha256="f" * 64),
+            "window is not the proven pid": lambda result: result["retention"][
+                "window"].update(pid=1),
+            "screenshot digest malformed": lambda result: result["retention"][
+                "window"]["screenshot"].update(sha256="not-a-digest"),
+        }
+        for label, mutate in mutations.items():
+            with self.subTest(label=label):
+                result = self.produce("contradicted")
+                mutate(result)
+                with self.assertRaises(MODULE.DriverError):
+                    MODULE._require_retention(
+                        result, phase="apply", facts=self.facts,
+                        workspace=self.workspace,
+                    )
+
+
 class PrebuiltCommandTests(unittest.TestCase):
     def test_the_prebuilt_rust_staging_command_keeps_the_same_environment(self):
         executable = Path("/tmp/prebuilt-rust-test")

@@ -136,14 +136,16 @@ def retention_aggregate(roles=ARCHIVE_WINDOWS, status: str = "proven") -> dict:
 
 def archive_result(status: str = "ready", *, exit_code: int = 23,
                    external: bool = True, intact: bool = True,
-                   crash: bool = False, retention: str = "proven") -> dict:
+                   crash: bool = False, retention: str = "proven",
+                   evidence_mode: str = "sealed-developer-id-handoff",
+                   sealed: bool = True) -> dict:
     return {
         "schema": 1,
         "kind": "alloto-macos-hosted-archive-trial",
         "status": status,
-        "evidence_mode": "sealed-developer-id-handoff",
-        "signed_evidence": False,
-        "sealed_artifact_evidence": True,
+        "evidence_mode": evidence_mode,
+        "signed_evidence": not sealed,
+        "sealed_artifact_evidence": sealed,
         "gatekeeper_verified_here": False,
         "notarization_verified_here": False,
         "lanes": {
@@ -179,6 +181,13 @@ def archive_result(status: str = "ready", *, exit_code: int = 23,
             OVERLAY_WINDOWS, status=retention
         ),
     }
+
+
+def unsigned_archive_result(**kwargs) -> dict:
+    """The same real archive-trial result, from the transient unsigned lane."""
+    kwargs.setdefault("evidence_mode", "transient-test-signing")
+    kwargs.setdefault("sealed", False)
+    return archive_result(**kwargs)
 
 
 def outcomes(**overrides) -> dict:
@@ -243,6 +252,9 @@ class ReportTests(unittest.TestCase):
             "English contradiction": lambda doc: doc["retention"]["windows"][
                 "success_new_apply"
             ]["ocr"].update(english=["Settings"]),
+            "contradicted OCR record": lambda doc: doc["retention"]["windows"][
+                "success_new_apply"
+            ]["ocr"].update(verdict="contradicted", english=["Settings"]),
             "missing OCR record": lambda doc: doc["retention"]["windows"][
                 "success_new_apply"
             ].pop("ocr"),
@@ -417,6 +429,33 @@ class ReportTests(unittest.TestCase):
         self.assertIn("controlled exit code: not proven", text)
         self.assertIn("external launcher exit 23: not proven", text)
 
+    def test_the_signed_report_shares_the_failed_window_absence_check(self):
+        document = archive_result()
+        document["lanes"]["failure"]["fail"]["controlled_failure"][
+            "window_after_failure"
+        ] = "present"
+        text = self.render(archive=document)
+        self.assertIn("window after failure: not proven", text)
+        self.assertIn("Overall: not proven", text)
+
+    def test_the_signed_report_keeps_every_signed_only_check_conjunctive(self):
+        for label, mutate in {
+            "not a sealed handoff": lambda doc: doc.update(
+                sealed_artifact_evidence=False),
+            "no external launcher": lambda doc: doc["lanes"]["failure"]["fail"][
+                "controlled_failure"].update(external_launcher_fault=False),
+            "bundle changed": lambda doc: doc["lanes"]["failure"]["fail"][
+                "controlled_failure"].update(signed_artifact_intact=False),
+            "product crashed": lambda doc: doc["lanes"]["failure"]["fail"][
+                "controlled_failure"].update(product_crash=True),
+        }.items():
+            with self.subTest(label=label):
+                document = archive_result()
+                mutate(document)
+                text = self.render(archive=document)
+                self.assertIn("Overall: not proven", text)
+                self.assertNotIn("Overall: passed", text)
+
     def test_no_raw_json_paths_or_secret_material_is_printed(self):
         document = verify_result()
         document["gatekeeper"]["detail"] = "assessments_enabled"
@@ -429,25 +468,35 @@ class ReportTests(unittest.TestCase):
 
 class ArchiveRetentionVerdictTests(unittest.TestCase):
     def test_a_complete_unsigned_trial_passes_update_and_retention(self):
-        text, ok = REPORT_MODULE.archive_retention_verdict(archive_result())
+        text, ok = REPORT_MODULE.archive_retention_verdict(
+            unsigned_archive_result())
         self.assertTrue(ok)
+        self.assertIn("provenance: transient-test-signing (proven)", text)
         self.assertIn("update/retention verdict: passed", text)
         self.assertIn("retention: proven", text)
         self.assertIn("manual overlay retention: proven", text)
         self.assertIn("controlled exit code: 23 (proven)", text)
         self.assertIn("scope: unsigned build-pair update rehearsal only", text)
 
-    def test_unproven_ocr_is_recorded_but_does_not_fail_the_verdict(self):
-        document = archive_result()
-        document["retention"]["status"] = "unproven"
-        window = document["retention"]["windows"]["success_new_apply"]
-        window["status"] = "unproven"
-        window["ocr"] = {"verdict": "unproven", "reason": "vision unavailable",
-                         "chinese": [], "english": []}
-        text, ok = REPORT_MODULE.archive_retention_verdict(document)
-        self.assertTrue(ok)
-        self.assertIn("OCR=unproven", text)
-        self.assertIn("update/retention verdict: passed", text)
+    def test_unproven_or_contradicted_ocr_is_recorded_but_does_not_fail(self):
+        cases = {
+            "unproven": {"verdict": "unproven", "reason": "vision unavailable",
+                         "chinese": [], "english": []},
+            "contradicted": {"verdict": "contradicted",
+                             "reason": "English action text was visible",
+                             "chinese": [], "english": ["Settings"]},
+        }
+        for verdict, ocr in cases.items():
+            with self.subTest(verdict=verdict):
+                document = unsigned_archive_result()
+                document["retention"]["status"] = "unproven"
+                window = document["retention"]["windows"]["success_new_apply"]
+                window["status"] = "unproven"
+                window["ocr"] = ocr
+                text, ok = REPORT_MODULE.archive_retention_verdict(document)
+                self.assertTrue(ok)
+                self.assertIn(f"OCR={verdict}", text)
+                self.assertIn("update/retention verdict: passed", text)
 
     def test_missing_digest_window_or_lane_fails_the_verdict(self):
         mutations = {
@@ -472,10 +521,28 @@ class ArchiveRetentionVerdictTests(unittest.TestCase):
         }
         for label, mutate in mutations.items():
             with self.subTest(label=label):
-                document = archive_result()
+                document = unsigned_archive_result()
                 mutate(document)
                 text, ok = REPORT_MODULE.archive_retention_verdict(document)
                 self.assertFalse(ok)
+                self.assertIn("update/retention verdict: not proven", text)
+
+    def test_sealed_or_missing_provenance_is_refused(self):
+        sealed = unsigned_archive_result(sealed=True)
+        missing_mode = unsigned_archive_result()
+        missing_mode.pop("evidence_mode")
+        missing_sealed = unsigned_archive_result()
+        missing_sealed.pop("sealed_artifact_evidence")
+        for label, document in {
+            "sealed handoff": archive_result(),
+            "sealed flag on transient": sealed,
+            "missing evidence mode": missing_mode,
+            "missing sealed flag": missing_sealed,
+        }.items():
+            with self.subTest(label=label):
+                text, ok = REPORT_MODULE.archive_retention_verdict(document)
+                self.assertFalse(ok)
+                self.assertIn("provenance: not proven", text)
                 self.assertIn("update/retention verdict: not proven", text)
 
     def test_a_missing_result_document_is_not_proven(self):
@@ -486,14 +553,14 @@ class ArchiveRetentionVerdictTests(unittest.TestCase):
     def test_the_cli_archive_retention_mode_returns_the_verdict(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "result.json"
-            path.write_text(json.dumps(archive_result()), encoding="utf-8")
+            path.write_text(json.dumps(unsigned_archive_result()), encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(
                     REPORT_MODULE.main(["--archive-retention", str(path)]), 0)
             self.assertIn("update/retention verdict: passed", output.getvalue())
 
-            bad = archive_result()
+            bad = unsigned_archive_result()
             bad["lanes"]["failure"]["fail"]["controlled_failure"]["exit_code"] = 1
             path.write_text(json.dumps(bad), encoding="utf-8")
             output = io.StringIO()

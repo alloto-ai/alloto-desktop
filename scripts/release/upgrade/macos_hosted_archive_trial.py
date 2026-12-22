@@ -76,7 +76,8 @@ RECEIPT_SOURCE = "signed-loopback-archive-facts"
 RECEIPT_SCHEMA = "alloto-macos-signed-trial/v1"
 RECEIPT_FILE = "signed-archive-facts-trial.json"
 LANES = (("success", "apply"), ("failure", "fail"))
-OCR_VERDICTS = ("proven", "unproven")
+RETENTION_STATUSES = ("proven", "unproven")
+OCR_VERDICTS = ("proven", "unproven", "contradicted")
 CARGO_TEST = (
     "proxy_tests::signing_trial::"
     "signed_archive_facts_trial_stages_the_workflow_facts_for_the_installer"
@@ -1166,9 +1167,9 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
                 f"the native {phase} retention {key} must be {value!r}, "
                 f"got {retention.get(key)!r}"
             )
-    if retention.get("status") not in OCR_VERDICTS:
+    if retention.get("status") not in RETENTION_STATUSES:
         fail(
-            f"the native {phase} retention status must be one of {OCR_VERDICTS}, "
+            f"the native {phase} retention status must be one of {RETENTION_STATUSES}, "
             f"got {retention.get('status')!r}"
         )
     home = _text(retention, "account_home", f"the native {phase} retention")
@@ -1266,18 +1267,14 @@ def _require_retention(result: dict, *, phase: str, facts: dict,
     verdict = ocr.get("verdict")
     if verdict not in OCR_VERDICTS:
         fail(f"the native {phase} retention OCR verdict is {verdict!r}")
-    if verdict == "proven":
-        if not ocr.get("chinese") or ocr.get("english"):
-            fail(f"the native {phase} retention OCR is not a pure Chinese witness")
     screenshot = _mapping(window.get("screenshot"), f"the native {phase} retention screenshot")
-    if verdict == "proven":
-        if screenshot.get("ok") is not True:
-            fail(f"the native {phase} retention claims OCR without a screenshot")
+    if verdict == "proven" and screenshot.get("ok") is not True:
+        fail(f"the native {phase} retention claims OCR without a screenshot")
+    if screenshot.get("ok") is True:
+        _window_png_relative(screenshot.get("file"))
         _digest(screenshot, "sha256", f"the native {phase} retention screenshot")
         if not isinstance(screenshot.get("dimensions"), str):
             fail(f"the native {phase} retention screenshot has no dimensions")
-    if screenshot.get("ok") is True:
-        _window_png_relative(screenshot.get("file"))
         size = screenshot.get("bytes")
         if (
             isinstance(size, bool)
