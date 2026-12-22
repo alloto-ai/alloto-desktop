@@ -1,0 +1,12 @@
+# actionlint 1.7.12 (the version pinned by required ci.yml) does not yet know
+# GitHub Actions' valid `concurrency.queue: max` extension. GitHub Docs
+# "Control the concurrency of workflows and jobs" (`/actions/using-jobs/using-concurrency`)
+# defines `queue: max` as allowing up to 100 pending runs; it is invalid only
+# together with `cancel-in-progress: true`. desktop-release.yml uses
+# `cancel-in-progress: false` with `queue: max` so queued release tags wait.
+#
+# Scope this stale syntax warning to the one workflow and exact message only.
+paths:
+  .github/workflows/desktop-release.yml:
+    ignore:
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'

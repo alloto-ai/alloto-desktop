@@ -122,6 +122,15 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("rm -rf", cleanup)
         self.assertIn("always()", cleanup)
 
+    def test_actionlint_config_is_file_scoped_to_the_stale_queue_syntax_only(self):
+        config = (REPO_ROOT / ".github" / "actionlint.yaml").read_text(encoding="utf-8")
+        self.assertIn("actionlint 1.7.12", config)
+        self.assertIn("/actions/using-jobs/using-concurrency", config)
+        self.assertIn("  .github/workflows/desktop-release.yml:\n", config)
+        self.assertEqual(config.count("ignore:"), 1)
+        self.assertNotIn("**", config)
+        self.assertIn(r'unexpected key "queue" for "concurrency" section', config)
+
     def test_required_action_pins_match_repo_convention(self):
         # The repository masks the action owner names, so pin the exact SHAs.
         for pin in ("3d3c42e5aac5ba805825da76410c181273ba90b1",
