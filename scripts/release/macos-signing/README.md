@@ -11,6 +11,7 @@ environment、上传或发布。它复用现有受信打包路径，不修改
 scripts/release/macos-signing/signing_contract.py  源产物契约、摘要、相对 prebuilt manifest 与校验（纯离线）
 scripts/release/macos-signing/prepare-source.py    build 侧：受信构建 + 组装源产物 + 编译 ocr-text
 scripts/release/macos-signing/source_artifact.py   保留权限的 unsigned tar 打包/安全解包/同 run 绑定
+scripts/release/macos-signing/main_ancestry.py     两个 job 的 reviewed SHA/origin-main 祖先证明（只读本地 git）
 scripts/release/macos-signing/seal.py              seal 侧：动态 Developer ID、Keychain、签名/公证/装订
 scripts/release/macos-signing/verify.py            seal 后只读 Apple seal 校验（app + DMG）
 scripts/release/macos-signing/accept-key.py        seal 后同 job Keychain 探针验收
@@ -250,7 +251,15 @@ DMG/`.app.tar.gz`/probe。**这些只是本地 scratch，不上传、不发布�
 - **触发与 guard**：只有 `workflow_dispatch`；两个 job 都在
   `actions/checkout` 之前检查精确 workflow 名/main ref、同仓库、
   手动 main dispatch、`RUNNER_ARCH` 与 `arch` 输入一致、显式 `reviewed_sha` 是
-  40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`arch` 选择默认且第一项是
+  40/64 位小写十六进制且等于本次 `GITHUB_SHA`。`actions/checkout` 固定
+  `fetch-depth: 0` 取完整历史，随后两个 job 都用 `main_ancestry.py` 证明该
+  reviewed SHA 是 freshly fetched `origin/main`（精确 ref
+  `refs/remotes/origin/main`，不会解析到同名 tag 或本地 branch）的**祖先**，
+  而不是与随后的
+  main tip 相等：main 在 dispatch 后前进不会改变已 review 的提交，也不会让
+  workflow 读取更新的代码、unsigned 产物或 secret。非祖先、错误 SHA、缺失
+  对象或 main ref、浅历史，以及任何 git 读取/抓取错误一律 fail-closed。
+  `arch` 选择默认且第一项是
   `x86_64`（`macos-15-intel`），必须先跑完并被接受；只有在那之后才显式选
   `arm64` 在 `macos-15` 上运行同一套脚本。这个先后顺序由控制方执行，workflow
   本身只固定所选架构，不增加额外 job/permission/secret。
@@ -296,7 +305,10 @@ guard、待交付输入的 `PENDING` 退出码、pair 组装的通过/失败、m
 Apple 工具、plan 中 probe 只能是 `ai.alloto.desktop.keychain-test`、hosted 正标记
 与 Tart/self-hosted 拒绝、同 run/attempt/SHA 绑定、RUNNER_TEMP/workspace 边界、
 EXE 的 test-endpoint/Mach-O 架构/已有 Developer ID 签名拒绝、最小子环境、无原始
-工具输出、独立清理与“清理后写 manifest”，以及缺 secret 时在创建 scratch 前失败。
+工具输出、独立清理与“清理后写 manifest”，以及缺 secret 时在创建 scratch 前失败；
+workflow 契约还固定两个 job 的完整历史与 `main_ancestry.py` 调用，并用临时 Git
+仓库做真实祖先回归：main 在 dispatch 后前进仍通过，非祖先/错误 SHA/缺对象/
+缺 main ref/浅历史/非仓库/链接仓库/读错误全部 fail-closed。
 
 ## 五、已验证 / 未验证
 
