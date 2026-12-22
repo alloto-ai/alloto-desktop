@@ -683,6 +683,30 @@ class SingleVersionProducerTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertFalse(out.exists())
 
+    def test_rejects_out_at_or_inside_app_before_any_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = self.app(root, self.NATIVE)
+            alias = root / "alias"
+            alias.symlink_to(app, target_is_directory=True)
+            before = sorted(path.relative_to(app).as_posix() for path in app.rglob("*"))
+            native = mock.Mock(side_effect=AssertionError("native tool ran"))
+            for label, out in {
+                "app itself": app,
+                "contents": app / "Contents",
+                "nested": app / "Contents" / "MacOS" / "out",
+                "symlink alias": alias / "Contents" / "out",
+            }.items():
+                with self.subTest(label=label):
+                    existed = out.exists()
+                    code, _ = self.main(app, self.NATIVE, out, self.env(),
+                                        native=native)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out.exists(), existed)
+            after = sorted(path.relative_to(app).as_posix() for path in app.rglob("*"))
+            self.assertEqual(before, after)
+            native.assert_not_called()
+
     def test_records_the_event_sha_as_origin_main_not_a_pair_digest(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

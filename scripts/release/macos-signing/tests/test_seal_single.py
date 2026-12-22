@@ -317,7 +317,9 @@ class SinglePreflightTests(unittest.TestCase):
             source = SEAL_MODULE.contract.load_single_version(tag_source, "0.1.1")
             self.assertEqual(SEAL_MODULE.bind_single_version(env, source, "0.1.1"),
                              {"github_sha": support.NEW_COMMIT,
-                              "github_ref": "refs/tags/v0.1.1"})
+                              "github_ref": "refs/tags/v0.1.1",
+                              "github_run_id": "1234567890",
+                              "github_run_attempt": "1"})
 
             main_source = Path(tmp) / "main"
             support.make_single(main_source, ref="refs/heads/main")
@@ -325,7 +327,10 @@ class SinglePreflightTests(unittest.TestCase):
             main_env = support.hosted_env(runner_temp)
             self.assertEqual(
                 SEAL_MODULE.bind_single_version(main_env, source, "0.1.1"),
-                {"github_sha": support.NEW_COMMIT, "github_ref": "refs/heads/main"})
+                {"github_sha": support.NEW_COMMIT,
+                 "github_ref": "refs/heads/main",
+                 "github_run_id": "1234567890",
+                 "github_run_attempt": "1"})
 
             for label, bad_env, version in (
                 ("version", dict(main_env), "0.1.2"),
@@ -336,6 +341,51 @@ class SinglePreflightTests(unittest.TestCase):
                 with self.subTest(label=label), self.assertRaises(
                         SEAL_MODULE.contract.GuardError):
                     SEAL_MODULE.bind_single_version(bad_env, source, version)
+
+    def test_bind_requires_the_exact_run_and_allows_earlier_attempts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner_temp = Path(tmp) / "runner"
+            runner_temp.mkdir()
+            root = Path(tmp) / "source"
+            support.make_single(root, ref="refs/heads/main")
+            env = support.hosted_env(runner_temp)
+            source = SEAL_MODULE.contract.load_single_version(root, "0.1.1")
+            self.assertEqual(
+                SEAL_MODULE.bind_single_version(env, source, "0.1.1")["github_run_id"],
+                "1234567890")
+
+            earlier = dict(env, GITHUB_RUN_ATTEMPT="2")
+            self.assertEqual(
+                SEAL_MODULE.bind_single_version(earlier, source, "0.1.1")
+                ["github_run_attempt"], "2")
+
+            bad = {
+                "cross-run": dict(env, GITHUB_RUN_ID="9999999999"),
+                "missing run": {k: v for k, v in env.items() if k != "GITHUB_RUN_ID"},
+                "missing attempt": {k: v for k, v in env.items()
+                                    if k != "GITHUB_RUN_ATTEMPT"},
+                "non-numeric attempt": dict(env, GITHUB_RUN_ATTEMPT="one"),
+            }
+            for label, bad_env in bad.items():
+                with self.subTest(label=label), self.assertRaises(
+                        SEAL_MODULE.contract.GuardError):
+                    SEAL_MODULE.bind_single_version(bad_env, source, "0.1.1")
+
+            source["targets"]["x86_64"]["manifest"]["run"]["id"] = "9999999999"
+            try:
+                with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError,
+                                            "cross-run"):
+                    SEAL_MODULE.bind_single_version(env, source, "0.1.1")
+            finally:
+                source["targets"]["x86_64"]["manifest"]["run"]["id"] = "1234567890"
+
+            source["targets"]["arm64"]["manifest"]["run"]["attempt"] = "2"
+            try:
+                with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError,
+                                            "newer than"):
+                    SEAL_MODULE.bind_single_version(env, source, "0.1.1")
+            finally:
+                source["targets"]["arm64"]["manifest"]["run"]["attempt"] = "1"
 
 
 class SingleExecuteTests(unittest.TestCase):
@@ -437,8 +487,13 @@ class SingleExecuteTests(unittest.TestCase):
         self.search = ["/inert/login.keychain-db"]
         self.default_checks = 0
         self.signs = []
+        self.out_seen = []
+        self.staging_seen = []
+        staging = SEAL_MODULE._single_staging_path(self.out)
 
         def native(argv, *, env, **kwargs):
+            self.out_seen.append(self.out.exists())
+            self.staging_seen.append(staging.exists())
             self.assertEqual(env["HOME"], str(self.scratch.parent.parent))
             self.assertEqual(env["TMPDIR"], str(self.scratch))
             self.assertFalse(any(key.startswith("APPLE_") for key in env))
@@ -485,27 +540,100 @@ class SingleExecuteTests(unittest.TestCase):
         self.enterContext(mock.patch.object(SEAL_MODULE, "verify_single_source_executables",
                                             return_value=None))
 
-    def test_cleanup_failure_discards_both_success_manifests(self):
+    def test_cleanup_failure_discards_the_signed_staging_and_final_path(self):
         self.stub_sealing_tools(delete_exit=1)
+        staging = SEAL_MODULE._single_staging_path(self.out)
         with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "could not delete"):
             self.execute()
         self.assertEqual(len(self.signs), 4)  # two apps + two DMGs, no probes
         self.assertEqual(self.search, ["/inert/login.keychain-db"])
         self.assertEqual(self.default_checks, 2)
         self.assertFalse(self.scratch.exists())
-        for arch in SEAL_MODULE.contract.SINGLE_TARGETS:
-            self.assertEqual(list((self.out / arch).glob("sealed-manifest.json*")), [])
+        self.assertFalse(staging.exists())
+        self.assertFalse(self.out.exists())
+
+    def test_partial_notarization_removes_the_signed_staging(self):
+        self.stub_sealing_tools()
+        staging = SEAL_MODULE._single_staging_path(self.out)
+        real = SEAL_MODULE.notarize
+        calls = {"count": 0}
+
+        def fail_second(runner, artifact, key, key_id, issuer):
+            calls["count"] += 1
+            if calls["count"] == 2:
+                raise SEAL_MODULE.contract.GuardError("notarization was not accepted")
+            return real(runner, artifact, key, key_id, issuer)
+
+        with mock.patch.object(SEAL_MODULE, "notarize", side_effect=fail_second):
+            with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "notarization"):
+                self.execute()
+        self.assertEqual(calls["count"], 2)
+        self.assertFalse(staging.exists())
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.scratch.exists())
+        self.assertEqual(list(self.root.rglob("sealed-manifest.json")), [])
+        output = self.stdout.getvalue()
+        self.assertNotIn("::add-mask::", output)
+        for token in (SUBJECT, FULL_IDENTITY, "Invented, Inc", TEAM):
+            self.assertNotIn(token, output)
+
+    def test_second_manifest_failure_removes_the_signed_staging(self):
+        self.stub_sealing_tools()
+        staging = SEAL_MODULE._single_staging_path(self.out)
+        real = SEAL_MODULE._write_sealed_manifest
+
+        def fail_second(out_dir, document):
+            if Path(out_dir).name == "x86_64":
+                raise SEAL_MODULE.contract.GuardError("could not write the second manifest")
+            return real(out_dir, document)
+
+        with mock.patch.object(SEAL_MODULE, "_write_sealed_manifest",
+                               side_effect=fail_second):
+            with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "second manifest"):
+                self.execute()
+        self.assertFalse(staging.exists())
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.scratch.exists())
+        self.assertEqual(list(self.root.rglob("sealed-manifest.json")), [])
+
+    def test_publish_failure_removes_the_signed_staging(self):
+        self.stub_sealing_tools()
+        staging = SEAL_MODULE._single_staging_path(self.out)
+        real = SEAL_MODULE.os.replace
+
+        def fail_publish(source, destination):
+            if Path(destination) == self.out:
+                raise OSError("inert")
+            return real(source, destination)
+
+        with mock.patch.object(SEAL_MODULE.os, "replace", side_effect=fail_publish):
+            with self.assertRaisesRegex(SEAL_MODULE.contract.GuardError, "publish"):
+                self.execute()
+        self.assertFalse(staging.exists())
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.scratch.exists())
 
     def test_success_seals_both_targets_with_separate_provenance(self):
         self.stub_sealing_tools()
         documents = self.execute()
+        staging = SEAL_MODULE._single_staging_path(self.out)
         self.assertEqual(set(documents), set(SEAL_MODULE.contract.SINGLE_TARGETS))
         self.assertEqual(self.search, ["/inert/login.keychain-db"])
         self.assertFalse(self.scratch.exists())
+        self.assertFalse(staging.exists())
+        # Nothing reached the final --out before the atomic publish.
+        self.assertFalse(any(self.out_seen))
+        self.assertTrue(all(self.staging_seen))
+        self.assertEqual({entry.name for entry in self.out.iterdir()},
+                         set(SEAL_MODULE.contract.SINGLE_TARGETS))
 
+        # Identity is redacted purely in memory: no raw add-mask or values.
+        output = self.stdout.getvalue()
+        self.assertNotIn("::add-mask::", output)
         for token in (SUBJECT, r"O=Invented\, Inc/Division", "Invented, Inc/Division",
                       FULL_IDENTITY, "Invented, Inc", TEAM):
-            self.assertIn(f"::add-mask::{token}\n", self.signs[0])
+            self.assertNotIn(token, output)
+            self.assertNotIn(token, self.signs[0])
 
         for arch in SEAL_MODULE.contract.SINGLE_TARGETS:
             with self.subTest(arch=arch):
@@ -523,6 +651,9 @@ class SingleExecuteTests(unittest.TestCase):
                 self.assertEqual(document["source"]["producer"]["arch"], arch)
                 self.assertEqual(document["provenance"]["github_ref"],
                                  "refs/heads/main")
+                self.assertEqual(document["provenance"]["github_run_id"],
+                                 "1234567890")
+                self.assertEqual(document["provenance"]["github_run_attempt"], "1")
                 self.assertEqual(document["provenance"]["native_arch"],
                                  SEAL_MODULE.hosted_platform(self.env)["arch"])
                 self.assertEqual(
@@ -567,6 +698,49 @@ class SingleExecuteTests(unittest.TestCase):
         self.native.side_effect = mutate_after_preflight
         documents = self.execute()
         self.assertEqual(documents["arm64"]["source_manifest_sha256"], digest)
+
+    def run_cli(self) -> int:
+        return SEAL_MODULE.main([
+            "--single-version", "0.1.1", "--source", str(self.source),
+            "--out", str(self.out), "--scratch", str(self.scratch), "--execute",
+        ])
+
+    def test_cli_summary_never_emits_identity_or_add_mask(self):
+        self.stub_sealing_tools()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(SEAL_MODULE.os, "environ", self.env), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = self.run_cli()
+        self.assertEqual(code, 0, stderr.getvalue())
+        text = stdout.getvalue() + stderr.getvalue()
+        self.assertNotIn("::add-mask::", text)
+        for token in (SUBJECT, FULL_IDENTITY, "Invented, Inc", TEAM):
+            self.assertNotIn(token, text)
+        self.assertTrue((self.out / "arm64" / "sealed-manifest.json").is_file())
+
+    def test_cli_failure_message_is_scrubbed_in_memory(self):
+        self.stub_sealing_tools()
+
+        def boom(runner, identity, keychain, app):
+            raise SEAL_MODULE.contract.GuardError(
+                f"injected {identity.full} {identity.name} {identity.team} {SUBJECT}")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(SEAL_MODULE, "sign_app", side_effect=boom), \
+                mock.patch.object(SEAL_MODULE.os, "environ", self.env), \
+                contextlib.redirect_stdout(stdout), \
+                contextlib.redirect_stderr(stderr):
+            code = self.run_cli()
+        self.assertEqual(code, 2)
+        text = stdout.getvalue() + stderr.getvalue()
+        self.assertIn("<redacted>", text)
+        self.assertNotIn("::add-mask::", text)
+        for token in (SUBJECT, FULL_IDENTITY, "Invented, Inc", TEAM):
+            self.assertNotIn(token, text)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(SEAL_MODULE._single_staging_path(self.out).exists())
+        self.assertFalse(self.scratch.exists())
 
 
 class SingleCliTests(unittest.TestCase):
