@@ -155,10 +155,22 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
         build = native.split("Build the guarded macOS package", 1)[1]
         build = build.split("\n      - name:", 1)[0]
         self.assertIn("PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}", build)
-        self.assertIn('if [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then', build)
+        self.assertIn("PACKAGE_SOURCE_ONLY: ${{ matrix.package_source_only }}", build)
+        self.assertIn('if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then', build)
+        self.assertIn("bash scripts/release/package-macos.sh --source-only", build)
+        self.assertIn('elif [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then', build)
         self.assertIn('bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"', build)
         self.assertIn(
             "else\n            bash scripts/release/package-macos.sh\n          fi", build)
+        # Only the native x86_64 release/rehearsal row requests the app-only
+        # source package; the ARM companion still asks for its DMG.
+        self.assertEqual(native.count("package_source_only: true"), 1)
+        arm_row = native[native.index("target: macos-aarch64"):native.index("target: macos-x86_64")]
+        x64_row = native[native.index("target: macos-x86_64"):native.index("target: windows-x86_64")]
+        self.assertNotIn("package_source_only", arm_row)
+        self.assertIn("package_target_arch: arm64", arm_row)
+        self.assertIn("package_source_only: true", x64_row)
+        self.assertNotIn("package_target_arch", x64_row)
         # macOS still runs the shipped Bash 3.2, which cannot expand an empty
         # array under `set -u`; keep the argument handling explicit.
         self.assertNotIn("args=(", build)
@@ -181,9 +193,10 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
             )
             out = root / "argv.txt"
 
-            def run(target_arch: str) -> list[str]:
+            def run(target_arch: str, source_only: str = "") -> list[str]:
                 env = os.environ.copy()
                 env["PACKAGE_TARGET_ARCH"] = target_arch
+                env["PACKAGE_SOURCE_ONLY"] = source_only
                 env["ARGV_OUT"] = str(out)
                 completed = subprocess.run(
                     ["/bin/bash", "-c", body], cwd=root, env=env,
@@ -193,7 +206,11 @@ class DesktopReleaseWorkflowTests(unittest.TestCase):
                 return out.read_text(encoding="utf-8").splitlines() if out.exists() else []
 
             self.assertEqual(run(""), [])
+            self.assertEqual(run("", "true"), ["--source-only"])
             self.assertEqual(run("arm64"), ["--target-arch", "arm64"])
+            # The native x86_64 row never combines both flags, but the explicit
+            # branch order must still keep the app-only request unambiguous.
+            self.assertEqual(run("arm64", "true"), ["--source-only"])
 
     def test_manual_arm_smoke_is_nonblocking_and_never_formal(self):
         smoke = section(self.text, "macos-arm-smoke")

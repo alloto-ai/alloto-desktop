@@ -226,6 +226,7 @@ jobs:
             wire_arch: x86_64
             package_arch: ""
             signing_arch: x86_64
+            package_source_only: true
             runner_os: macOS
             runner_arch: X64
           - os: windows-2022
@@ -446,9 +447,12 @@ jobs:
         env:
           CARGO_HOME: ${{ runner.temp }}/cargo-home
           PACKAGE_TARGET_ARCH: ${{ matrix.package_target_arch }}
+          PACKAGE_SOURCE_ONLY: ${{ matrix.package_source_only }}
         run: |
           set -euo pipefail
-          if [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
+          if [ "${PACKAGE_SOURCE_ONLY:-}" = "true" ]; then
+            bash scripts/release/package-macos.sh --source-only
+          elif [ -n "${PACKAGE_TARGET_ARCH:-}" ]; then
             bash scripts/release/package-macos.sh --target-arch "$PACKAGE_TARGET_ARCH"
           else
             bash scripts/release/package-macos.sh
