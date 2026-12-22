@@ -1,9 +1,9 @@
 # Config-write tests — hosted runner standard (Round 5)
 
-The 25 ignored config-write cases run only in the `hosted-writes` job in
-`.github/workflows/ci.yml`, on a GitHub-hosted `macos-15` runner. A hosted
-runner is a disposable virtual machine; that is the isolation standard for
-these tests. Tart, throwaway accounts, cold or offline builds, pinned source
+The 25 ignored config-write cases run only as the last steps of the `macos-15`
+desktop job (`macos_suites` in `.github/workflows/desktop-probe.yml`), on a
+GitHub-hosted runner. A hosted runner is a disposable virtual machine; that is
+the isolation standard for these tests. Tart, throwaway accounts, cold or offline builds, pinned source
 archives, trusted pins, and post-cancellation cleanup are not required and are
 not used by this standard.
 
@@ -31,10 +31,9 @@ not used by this standard.
   Execute 20, File operations 3, Recovery record 2. A build failure, a missing
   case, an extra or duplicate case, or an `ignored` result fails the job
   instead of passing.
-- The job reaches the required `ci` gate through `ci-gate` on same-repo pull
-  requests, MergeSpan queue candidate pushes, scheduled runs and manual `main`
-  dispatches. Queue branch-creation pushes are skipped like every other job
-  in the workflow. Other existing events keep their current skip policy.
+- `ci-gate` requires the suite by name on every MergeSpan queue candidate that
+  changes product code, and on scheduled and manual runs. Pull requests do not
+  run macOS jobs, so a failure here first shows up on the candidate.
 - Do not run the write suite locally, including under Tart, and do not export
   the two markers to make it run. Production write gates stay closed in this
   change.
@@ -49,9 +48,9 @@ required hosted run. Add Windows later only as a complete matrix.
 
 A separate manual-only `cli-setup-smoke` job in `.github/workflows/ci.yml` has
 one opt-in `workflow_dispatch` boolean, `cli_setup_smoke` (default `false`).
-It is not in `ci-gate.needs`, and `hosted-writes` never depends on it. It
-reuses the A original-home snapshot and post-hash definition, but runs on its
-own hosted macOS 15 ARM64 runner. Before any override it hashes the original
+It is not in `ci-gate.needs`. It uses the same original-home snapshot and
+post-hash checks as the 25 cases, but runs on its own hosted macOS 15 ARM64
+runner. Before any override it hashes the original
 runner HOME, then creates one owned private direct child
 `R=$(mktemp -d "$RUNNER_TEMP/alloto-installed-smoke-XXXXXX")` under the
 canonical absolute `RUNNER_TEMP`, and launches with the installed-smoke layout:
@@ -134,7 +133,7 @@ Scripts and fixtures:
 For the current change, local verification is nonwriting only:
 
 ```sh
-actionlint .github/workflows/ci.yml
+actionlint .github/workflows/ci.yml .github/workflows/desktop-probe.yml
 cargo fmt --all -- --check
 ```
 
