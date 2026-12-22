@@ -1,64 +1,87 @@
-# Manual, hosted-only Windows native install-layout validation (I slice trial).
+# Manual, hosted-only Windows two-version overlay validation (item 6).
 #
-# This workflow is deliberately separate from the release packaging prototype,
-# the installed macOS smokes, the V cross-version harness, and ci.yml. It exists
-# to observe, on a fresh disposable windows-2022 runner:
+# This is the same manual Windows lane that previously proved the default and
+# custom per-user NSIS install layout. It now answers the next question on a
+# fresh disposable runner, independently for each target:
 #
-#   * the native FOLDERID_LocalAppData known folder (never an inherited
-#     LOCALAPPDATA environment variable used as the expected path),
-#   * the actual default per-user NSIS install root selected by the installer,
-#   * a custom per-user NSIS install root selected with a literal /D= argument,
-#   * a synthetic witness under
-#     <FOLDERID_LocalAppData>\AllotoData\desktop, checked before/after both
-#     installs and both normal overwrites,
-#   * the pinned cargo-packager 0.11.8 crate and NSIS template digests and the
-#     staged packaged binary digest, via the existing guarded
-#     scripts/release/package-windows.ps1 (unchanged).
+#   windows-2022  -> windows-x64
+#   windows-11-arm -> windows-arm64
+#
+#   * build two real, distinct reviewed versions in separate scratch: the pinned
+#     old commit (0.1.0) and the explicitly reviewed dispatch commit injected with
+#     0.1.1, each with the unchanged guarded scripts/release/package-windows.ps1
+#     (both Packager.toml files are version-stamped in the snapshot because that
+#     validator reads both) and then the selected image (else pinned Chocolatey
+#     nsis 3.10.0) makensis via external_nsis.py;
+#   * install the old NSIS package silently, record the registered version and
+#     path and the installed executable digest, and launch the installed
+#     alloto-desktop.exe with zero arguments as the ordinary visible window,
+#     not the probe; prove the exact pid's visible window and terminate it;
+#   * seed a clearly synthetic settings file at the planned native layout
+#     <FOLDERID_LocalAppData>\AllotoData\desktop\preferences in the disposable
+#     user, then apply the new NSIS package over the same path and prove the
+#     registered version/path and installed executable digest are the new ones;
+#   * launch the new ordinary visible window and stop it by exact pid;
+#   * report the exact installer, staged/installed executable, and synthetic
+#     settings digests at every step.
+#
+# Neither build has an ordinary Windows preferences provider. The trial reports
+# only synthetic file survival, never app-level Windows settings retention.
 #
 # Guarantees enforced here:
 #   * workflow_dispatch only; no tag, push, pull_request, schedule, or
-#     workflow_run trigger and no dispatch-supplied ref/SHA/URL,
-#   * standard free hosted windows-2022 only; no xlarge/paid image and no
-#     self-hosted runner,
+#     workflow_run trigger. The single required input is the full reviewed commit
+#     SHA, compared with GITHUB_SHA, this repository, trusted main or the one
+#     approved parallel branch, and the checked-out HEAD; no arbitrary ref or URL,
+#   * standard free hosted windows-2022 / windows-11-arm only; no xlarge/paid
+#     image and no self-hosted runner,
 #   * permissions: contents: read, no secrets, no environment, no write token,
 #   * no artifact upload, Release, R2/DNS/registry step, signing,
 #     notarization, publishing, or any network write beyond dependency/tool
 #     installation; evidence stays in the job summary,
-#   * the packaged app is never launched. The installer runs only silently
-#     (/S /NS); /R is never passed. No runtime Windows app, real profile,
-#     credential, production endpoint, or uninstaller run is exercised.
+#   * the install/launch/trial refuses outside the approved disposable hosted
+#     lane: GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted and a non-empty
+#     RUNNER_TEMP are required before any account state is read or any install
+#     runs. An ordinary Windows account is refused.
 #   * the harness refuses if any Alloto install/data registry key, native Start
 #     Menu Alloto destination, or symlink/junction/reparse install path already
 #     exists, and never sets LOCALAPPDATA to fake isolation. /NS does not
 #     suppress the template's GUI Start Menu shortcut write.
-#   * the observation file is confined to a fresh empty directory below the
-#     runner temp root and created exclusively, so a refusal cannot follow a
-#     symlink and overwrite a caller-supplied path.
-#   * the read-only native host preflight is a separate input-free workflow,
-#     desktop-windows-native-preflight. This package lane neither runs it nor
-#     sets up its host.
+#   * it refuses if any running alloto-desktop.exe image exists, or the process
+#     list cannot be read, before the old install and again before the overlay,
+#     and requires the exact old owned PID to be confirmed stopped first. The
+#     installer may terminate a matching image by name, so the harness never
+#     kills an arbitrary process.
+#   * no /R and no /D= is ever passed. The app is started only as the ordinary
+#     zero-argument process and terminated by exact PID. No real profile,
+#     credential, production endpoint, auto update, or uninstaller run is used.
 #
-# Draft status: upstream provenance was checked against the pinned
-# cargo-packager 0.11.8 source and public release metadata. The
-# NSIS-ApplicationID.zip asset (tauri-apps/binary-releases tag nsis-plugins-v0,
-# original connectiblutz/NSIS-ApplicationID release 1.1) publishes no digest at
-# all, and the other package inputs publish only SHA-1
-# (nsis_tauri_utils.dll 53A7CFAE...; nsis-3.09.zip 586855A7...). No reviewed
-# SHA-256 plugin/toolchain pin exists, and bytes fetched here are never treated
-# as trust. This package lane refuses at the readiness gate before installing
-# cargo-packager, building a package, writing an observation, or running an
-# installer. The read-only preflight lane is separate and does not cross this
-# gate; it is not install-layout evidence. The existing packaging entry point
-# and workflows are unaffected.
+# Hosted acceptance policy keeps the earlier NSIS adaptation: prefer the image
+# NSIS, else the pinned Chocolatey nsis 3.10.0 package; do not apply a custom
+# NSIS SHA-256 provenance gate. cargo-packager 0.11.8 has no external-NSIS
+# input, so the trial-only external_nsis.py re-invokes the selected makensis on
+# cargo-packager's rendered pinned template with !addplugindir and quarantines
+# cargo-packager's own build. The observed plugin digests are logged and published
+# in the per-architecture job summary; they are not a readiness or match
+# requirement. Compiler path/version, rendered template, crate archive, artifact
+# and installed executable checks remain.
+# Production packaging, Packager.toml, and every release/upload path are
+# untouched.
 #
-# Not claimed even on a green run: the app's runtime data root (#17), uninstall
-# cleanup or opt-in appdata deletion, cross-version upgrade/rollback, updater
-# integration, Windows 11 ARM64 native installation, or code signing.
+# Not claimed even on a green run: automatic update or updater handoff,
+# rollback, interrupted recovery, uninstaller cleanup or appdata deletion,
+# Windows app-level settings retention, cross-architecture/OS-minimum upgrade,
+# Windows 11 ARM64 beyond this native target, or code signing.
 
 name: desktop-windows-native-install-layout
 
 on:
   workflow_dispatch:
+    inputs:
+      reviewed_sha:
+        description: Full commit SHA that was reviewed for this overlay run (must equal github.sha)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -67,27 +90,82 @@ env:
   CARGO_TERM_COLOR: always
   # The trial package is unsigned and disposable; skip DWARF.
   CARGO_PROFILE_RELEASE_DEBUG: 0
+  # The selected external compiler; must match layout_contract.NSIS_IMAGE_MAKENSIS.
+  MAKENSIS: 'C:\Program Files (x86)\NSIS\makensis.exe'
 
 concurrency:
   group: desktop-windows-native-install-layout-${{ github.run_id }}
   cancel-in-progress: false
 
 jobs:
-  windows-native-layout:
-    name: native install layout (${{ matrix.target }} on ${{ matrix.os }})
+  windows-native-overlay:
+    name: native two-version overlay (${{ matrix.target }} on ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows-2022
             target: windows-x64
+          - os: windows-11-arm
+            target: windows-arm64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
+      - name: Guard repository, dispatch ref, and reviewed SHA before checkout
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository"
+          [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ] ||
+            fail "a manual workflow_dispatch is required"
+          case "${GITHUB_REF:-}" in
+            refs/heads/main | refs/heads/desktop-retention/round6-windows-overlay) ;;
+            *) fail "dispatch ref must be main or the approved overlay branch" ;;
+          esac
+          [ -n "${REVIEWED_SHA:-}" ] && [ "$REVIEWED_SHA" = "${GITHUB_SHA:-}" ] ||
+            fail "reviewed_sha must equal the dispatch GITHUB_SHA"
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Use the immutable event commit already matched to the reviewed SHA.
+          ref: ${{ github.sha }}
+          # The pinned old reviewed commit and origin/main must be present.
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Bind the reviewed dispatch
+        id: bind-dispatch
+        shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -B scripts/release/upgrade/windows-native/overlay_contract.py `
+            --bind-dispatch `
+            --reviewed-sha "$env:REVIEWED_SHA"
+          if ($LASTEXITCODE -ne 0) {
+            throw "the reviewed dispatch SHA, runner identity, or checked-out HEAD did not match"
+          }
+          $lines = @(
+            "",
+            "### Reviewed dispatch binding",
+            "",
+            "- reviewed commit: $env:REVIEWED_SHA",
+            "- repository: $env:GITHUB_REPOSITORY on $env:GITHUB_REF",
+            "- the checked-out HEAD must be that exact commit before any build or install",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Read pinned Rust toolchain
         id: rust-toolchain
@@ -125,13 +203,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           cache-targets: false
-          shared-key: alloto-desktop-windows-native-layout
+          shared-key: alloto-desktop-windows-native-overlay
           save-if: false
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
 
       - name: Run offline helper and contract tests
         shell: pwsh
@@ -151,14 +224,46 @@ jobs:
             throw "packaging config contract failed"
           }
 
-      - name: Check native trial readiness before packaging
+      - name: Prefer image NSIS, else pinned Chocolatey NSIS
         shell: pwsh
+        env:
+          CHOCO_NSIS_VERSION: '3.10.0'
         run: |
           $ErrorActionPreference = "Stop"
+          if (-not (Test-Path -LiteralPath $env:MAKENSIS)) {
+            $source = "pinned Chocolatey NSIS"
+            $sourceDetail = "choco install nsis --version=$env:CHOCO_NSIS_VERSION"
+            choco install nsis --version=$env:CHOCO_NSIS_VERSION -y --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "pinned Chocolatey NSIS fallback failed"
+            }
+          } else {
+            $source = "image NSIS"
+            $sourceDetail = $env:MAKENSIS
+          }
+          if (-not (Test-Path -LiteralPath $env:MAKENSIS)) {
+            throw "no selected makensis at $env:MAKENSIS; the trial-only rebuild would have no compiler"
+          }
+          $version = & $env:MAKENSIS /VERSION
+          if ($LASTEXITCODE -ne 0) {
+            throw "selected makensis /VERSION failed"
+          }
           python -B scripts/release/upgrade/windows-native/layout_contract.py --check-trial-readiness
           if ($LASTEXITCODE -ne 0) {
-            throw "Native NSIS trial is a draft and must not package or run"
+            throw "hosted NSIS acceptance policy report failed"
           }
+          $lines = @(
+            "",
+            "### Windows native NSIS provisioning (trial-only compiler)",
+            "",
+            "- preferred order: image NSIS, else pinned Chocolatey ``nsis`` $env:CHOCO_NSIS_VERSION",
+            "- selected source: $source ($sourceDetail)",
+            "- selected compiler: $env:MAKENSIS ($version)",
+            "- the trial-only rebuild compiles cargo-packager's rendered installer.nsi with this makensis and ``!addplugindir``; cargo-packager's own build is quarantined, not installed",
+            "- observed plugin digests are logged and published in this job summary for observation only; no reviewed upstream SHA-256 pin is required",
+            ""
+          )
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Install pinned cargo-packager
         shell: pwsh
@@ -169,58 +274,86 @@ jobs:
             throw "cargo install cargo-packager failed"
           }
 
-      - name: Build the guarded Windows package
+      - name: Build the two reviewed versions in separate scratch
+        id: build
         shell: pwsh
+        env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          OVERLAY_WORK: ${{ runner.temp }}\alloto-windows-overlay-build
+          OVERLAY_MANIFEST: ${{ runner.temp }}\alloto-windows-overlay\build\manifest.json
         run: |
           $ErrorActionPreference = "Stop"
-          pwsh -NoProfile -File scripts/release/package-windows.ps1
+          python -B scripts/release/upgrade/windows-native/build_overlay_pair.py `
+            --target "${{ matrix.target }}" `
+            --work "$env:OVERLAY_WORK" `
+            --output "$env:OVERLAY_MANIFEST" `
+            --reviewed-sha "$env:REVIEWED_SHA" `
+            --github-summary "$env:GITHUB_STEP_SUMMARY"
           if ($LASTEXITCODE -ne 0) {
-            throw "guarded Windows packaging failed"
+            throw "two-version build refused or failed"
           }
+          $manifest = Get-Content -LiteralPath $env:OVERLAY_MANIFEST -Raw | ConvertFrom-Json
+          $report = "### Windows two-version build: ${{ matrix.target }}`n`n" +
+            "- reviewed dispatch SHA: $env:REVIEWED_SHA`n" +
+            "- old $($manifest.old.version) @ $($manifest.old.ref): installer sha256 $($manifest.old.installer.sha256)`n" +
+            "- new $($manifest.new.version) @ $($manifest.new.ref): installer sha256 $($manifest.new.installer.sha256)`n" +
+            "- manifest: ``$env:OVERLAY_MANIFEST```n" +
+            "- nothing was installed or launched by this step`n"
+          $report | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: Run native default/custom install-layout trial
+      - name: Run the native install/launch/overlay trial
         id: trial
         shell: pwsh
         env:
-          OBSERVATION: ${{ runner.temp }}\alloto-windows-native\observation.json
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          OVERLAY_MANIFEST: ${{ runner.temp }}\alloto-windows-overlay\build\manifest.json
+          OBSERVATION: ${{ runner.temp }}\alloto-windows-overlay\observation\observation.json
         run: |
           $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/run_native_trial.py `
+          python -B scripts/release/upgrade/windows-native/run_overlay_trial.py `
             --target "${{ matrix.target }}" `
-            --observation "$env:OBSERVATION"
+            --manifest "$env:OVERLAY_MANIFEST" `
+            --observation "$env:OBSERVATION" `
+            --reviewed-sha "$env:REVIEWED_SHA"
           if ($LASTEXITCODE -ne 0) {
-            throw "native install-layout trial did not complete"
+            throw "native two-version overlay trial did not complete"
           }
 
-      - name: Evaluate observed layout, pins and synthetic witness
+      - name: Evaluate the observed overlay, digests and synthetic file
         id: verdict
-        if: always()
+        if: always() && steps.bind-dispatch.outcome == 'success'
         shell: pwsh
         env:
-          OBSERVATION: ${{ runner.temp }}\alloto-windows-native\observation.json
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          OBSERVATION: ${{ runner.temp }}\alloto-windows-overlay\observation\observation.json
         run: |
           $ErrorActionPreference = "Stop"
-          python -B scripts/release/upgrade/windows-native/layout_contract.py `
+          python -B scripts/release/upgrade/windows-native/overlay_contract.py `
+            --reviewed-sha "$env:REVIEWED_SHA" `
             --observation "$env:OBSERVATION" `
             --github-summary "$env:GITHUB_STEP_SUMMARY"
           if ($LASTEXITCODE -ne 0) {
-            throw "native layout verdict failed"
+            throw "native overlay verdict failed"
           }
 
       - name: Record capability limits and non-claims
         if: always()
         shell: pwsh
         env:
+          REVIEWED_SHA: ${{ inputs.reviewed_sha }}
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
           TRIAL_OUTCOME: ${{ steps.trial.outcome }}
           VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
         run: |
-          $lines = @("", "### Windows native install-layout trial capability record", "")
-          if ($env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
-            $lines += "Observed on this fresh hosted windows-2022 runner: both default and custom per-user NSIS install roots, the native FOLDERID_LocalAppData path, the pinned cargo-packager 0.11.8 facts, and a synthetic witness under AllotoData\desktop that survived both installs and both normal overwrites."
-            $lines += "Not claimed: app launch, runtime data-root adoption by the app or #17, uninstaller behavior, cross-version upgrade, updater integration, Windows 11 ARM64 native installation, signing, upload, or any real user data."
+          $lines = @("", "### Windows native two-version overlay capability record", "")
+          if ($env:BUILD_OUTCOME -eq "success" -and $env:TRIAL_OUTCOME -eq "success" -and $env:VERDICT_OUTCOME -eq "success") {
+            $lines += "Observed on this fresh hosted ${{ matrix.os }} runner for reviewed commit $env:REVIEWED_SHA: two distinct reviewed installer digests built in separate scratch with the pinned cargo-packager and the selected image/Chocolatey makensis rebuild; old install, exact registered version/path and installed executable digest; a real zero-argument ordinary visible window for the exact launched pid; a synthetic settings file at the planned native layout; the new same-path overlay with the new registered version/path and executable digest; the new ordinary visible window; and unchanged synthetic settings digests."
+            $lines += "Neither build has an ordinary Windows preferences provider. Only synthetic file survival is reported; app-level Windows settings retention is not claimed."
+            $lines += "Compiler selection is trial-only: the installer installed here was compiled by the witnessed external makensis with !addplugindir, never by cargo-packager's private downloaded compiler. Plugin digests are published for observation only, not a reviewed pin."
+            $lines += "Not claimed: automatic update, updater handoff, rollback, interrupted recovery, uninstaller cleanup, cross-architecture or OS-minimum upgrade, signing, upload, release, or any real user data."
           } else {
-            $lines += "No Windows native install-layout result is claimed: the trial or the independent verdict did not pass. Helper tests or packaging may also have passed without proving an installed layout. The separate read-only preflight workflow is not install-layout evidence."
+            $lines += "No Windows two-version overlay result is claimed: the build, trial, or independent verdict did not pass. Helpers or packaging may also have passed without proving an installed overlay."
           }
-          $lines += "This workflow is manual, runs only on a fresh hosted windows-2022 runner, uses no secrets, uploads nothing, and does not change the required merge gate."
+          $lines += "This workflow is manual, runs only on a fresh hosted Windows runner, uses no secrets, uploads nothing, and does not change the required merge gate."
           $lines += ""
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

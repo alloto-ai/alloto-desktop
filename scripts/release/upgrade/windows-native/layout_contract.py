@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -104,6 +105,50 @@ NSIS_TOOLCHAIN_PROVENANCE: dict[str, str | None] = {
 # Matching cache files after packaging do not prove those bytes went into the installer.
 NSIS_PLUGIN_PROVISIONING_REVIEWED = False
 
+# Hosted acceptance policy (supersedes the previous custom NSIS provenance gate).
+#
+# The earlier draft refused to package or install until every NSIS plugin and
+# toolchain input had a reviewed SHA-256. The hosted acceptance run explicitly
+# supersedes that gate: prefer the NSIS that ships on the runner image
+# (windows-2022 includes NSIS 3.10), otherwise a pinned Chocolatey ``nsis``
+# package, and do not add a custom provenance gate for the NSIS test.
+#
+# cargo-packager 0.11.8 has no supported input for an external NSIS toolchain:
+# it always installs its own copy under ``<LocalAppData>\\.cargo-packager\\NSIS``
+# and runs that ``makensis.exe`` with its own ApplicationID.dll and
+# nsis_tauri_utils.dll. Cargo-packager itself therefore keeps using its own
+# toolchain, but the hosted trial does not install that build: it re-invokes the
+# selected image/Chocolatey ``makensis`` on the ``installer.nsi`` that
+# cargo-packager rendered from the pinned template, using ``!addplugindir`` for
+# the separately downloaded plugin bytes, and installs only that rebuild. This
+# selection is trial-only; production packaging is unchanged. The residual
+# plugin trust gap below is recorded as a capability limit, never fabricated
+# into a pin.
+NSIS_IMAGE_MAKENSIS = r"C:\Program Files (x86)\NSIS\makensis.exe"
+PINNED_CHOCO_NSIS_PACKAGE = "nsis"
+PINNED_CHOCO_NSIS_VERSION = "3.10.0"
+CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED = False
+EXTERNAL_NSIS_MODE = "trial-only-external-compiler"
+NSIS_EXTERNAL_BUILD_SCHEMA = "alloto.windows-native-nsis-external-build.v1"
+PINNED_MAKENSIS_MAJOR = 3
+NSIS_PLUGIN_RELATIVE_DIR = "NSIS/Plugins/x86-unicode"
+PACKAGER_INTERMEDIATES_PARTS = ("out", ".cargo-packager")
+EXTERNAL_BUILD_EVIDENCE_NAME = "image-rebuild.json"
+RENDERED_TEMPLATE_NAME = "installer.nsi"
+CARGO_PACKAGER_BUILT_DIR = "cargo-packager-built"
+NSIS_EXTERNAL_NSIS_BLOCKER = (
+    "cargo-packager 0.11.8 has no supported option to select an external NSIS: "
+    "it always downloads and runs its own toolchain under "
+    "%LOCALAPPDATA%\\.cargo-packager\\NSIS. The hosted trial therefore re-invokes "
+    "the image or pinned Chocolatey makensis on the installer.nsi that "
+    "cargo-packager rendered from the pinned template, supplies its separately "
+    "downloaded plugin bytes with !addplugindir, quarantines cargo-packager's "
+    "own build, and installs only the external-compiler rebuild. ApplicationID.dll "
+    "publishes no upstream digest and nsis_tauri_utils.dll publishes only SHA-1, "
+    "so those plugin bytes stay a trial-only residual risk rather than a reviewed "
+    "pin. Production packaging still uses cargo-packager's toolchain."
+)
+
 DATA_ROOT_PARTS = ("AllotoData", "desktop")
 WITNESS_FILENAME = "synthetic-witness.json"
 STEP_ORDER = ("default_install", "default_overwrite", "custom_install", "custom_overwrite")
@@ -143,8 +188,11 @@ PENDING = (
     "read or written; the witness is synthetic test data.",
     "The NSIS plugin/toolchain chain has no reviewed SHA-256 upstream pin: the "
     "ApplicationID asset publishes no digest at all, while nsis_tauri_utils.dll and "
-    "nsis-3.09.zip publish only SHA-1. The trial's own preflight refuses, so this trial "
-    "is a draft and must not be run until verified provisioning exists.",
+    "nsis-3.09.zip publish only SHA-1. The hosted acceptance run supersedes that "
+    "provenance gate and rebuilds cargo-packager's rendered installer with the image or "
+    "pinned Chocolatey makensis, whose path and version are witnessed; cargo-packager's own "
+    "build is quarantined, and the plugin trust gap is recorded, not fabricated. This "
+    "external-compiler selection is trial-only and does not change production packaging.",
 )
 
 
@@ -183,10 +231,158 @@ def provenance_gaps() -> list[str]:
     return gaps
 
 
-def require_trial_ready() -> None:
-    gaps = provenance_gaps()
-    if gaps:
-        raise ContractError("; ".join(gaps))
+def trial_readiness() -> dict[str, Any]:
+    """Report the superseded hosted-acceptance policy without refusing.
+
+    The previous custom SHA-256 gate blocked this trial. The hosted acceptance
+    run supersedes it: prefer the image NSIS, else a pinned Chocolatey package.
+    Cargo-packager itself still has no external-NSIS input, so the trial rebuilds
+    its rendered script with the selected makensis instead of installing
+    cargo-packager's own build. ``provenance_gaps`` stays as diagnostics only.
+    """
+    return {
+        "preferred_order": ["image", "choco"],
+        "image_makensis": NSIS_IMAGE_MAKENSIS,
+        "choco_package": PINNED_CHOCO_NSIS_PACKAGE,
+        "choco_version": PINNED_CHOCO_NSIS_VERSION,
+        "cargo_packager_external_input": CARGO_PACKAGER_EXTERNAL_NSIS_SUPPORTED,
+        "trial_compiler_selection": EXTERNAL_NSIS_MODE,
+        "residual_blocker": NSIS_EXTERNAL_NSIS_BLOCKER,
+        "provenance_gaps": provenance_gaps(),
+    }
+
+
+def parse_makensis_version(output: Any) -> str:
+    """Return the ``v3.<minor>`` token from ``makensis /VERSION`` output.
+
+    Any other text, a non-3 major version, or a missing version fails closed.
+    """
+    if not isinstance(output, str):
+        raise ContractError("makensis /VERSION output is not text")
+    match = re.search(r"(?<![\w.])v(\d+)\.(\d+)(?:\.(\d+))?(?![\w.])", output)
+    if match is None:
+        raise ContractError(
+            f"makensis did not report a parseable version: {output.strip()!r}"
+        )
+    if int(match.group(1)) != PINNED_MAKENSIS_MAJOR:
+        raise ContractError(
+            f"makensis version {match.group(0)!r} is not major "
+            f"{PINNED_MAKENSIS_MAJOR}; refusing an unknown compiler"
+        )
+    return match.group(0)
+
+
+def external_build_errors(evidence: Any, installer_name: Any) -> list[str]:
+    """Validate the trial-only external-compiler rebuild evidence."""
+    errors: list[str] = []
+    if not isinstance(evidence, dict):
+        return ["external_build evidence is missing or is not an object"]
+    if evidence.get("schema") != NSIS_EXTERNAL_BUILD_SCHEMA:
+        errors.append(
+            f"external_build.schema must be {NSIS_EXTERNAL_BUILD_SCHEMA!r}, "
+            f"got {evidence.get('schema')!r}"
+        )
+    if evidence.get("mode") != EXTERNAL_NSIS_MODE:
+        errors.append(f"external_build.mode must be {EXTERNAL_NSIS_MODE!r}")
+    if installer_name is not None and evidence.get("installer_name") != installer_name:
+        errors.append(
+            f"external_build.installer_name {evidence.get('installer_name')!r} is not "
+            f"the packaged {installer_name!r}"
+        )
+
+    compiler = evidence.get("compiler")
+    if not isinstance(compiler, dict):
+        errors.append("external_build.compiler must be an object")
+        compiler = {}
+    try:
+        compiler_path = parse_windows_path(compiler.get("path"), "compiler.path")
+    except ContractError as exc:
+        errors.append(str(exc))
+    else:
+        pinned = parse_windows_path(NSIS_IMAGE_MAKENSIS, "pinned makensis")
+        if not same_path(compiler_path, pinned):
+            errors.append(
+                f"compiler.path {compiler_path} must be the image or pinned Chocolatey "
+                f"makensis {pinned}; no other compiler may build the trial installer"
+            )
+    try:
+        parse_makensis_version(compiler.get("version"))
+    except ContractError as exc:
+        errors.append(f"makensis version is not the witnessed v3 form: {exc}")
+    if compiler.get("probe_exit_code") != 0:
+        errors.append("the makensis version probe did not exit 0")
+    if compiler.get("fallback_to_cargo_packager_toolchain") is not False:
+        errors.append(
+            "the rebuild must not fall back to cargo-packager's downloaded compiler"
+        )
+
+    plugin_search = evidence.get("plugin_search")
+    if not isinstance(plugin_search, dict):
+        errors.append("external_build.plugin_search must be an object")
+        plugin_search = {}
+    if plugin_search.get("mechanism") != "!addplugindir":
+        errors.append(
+            "external_build.plugin_search.mechanism must be '!addplugindir'; the plugins "
+            "are separate inputs and must not be copied into the image"
+        )
+    try:
+        plugin_path = parse_windows_path(
+            plugin_search.get("directory"), "plugin_search.directory"
+        )
+    except ContractError as exc:
+        errors.append(str(exc))
+    else:
+        expected_tail = tuple(
+            part.casefold() for part in (".cargo-packager", *NSIS_PLUGIN_RELATIVE_DIR.split("/"))
+        )
+        if tuple(part.casefold() for part in plugin_path.parts[-len(expected_tail):]) != expected_tail:
+            errors.append(
+                f"plugin_search.directory {plugin_path} must be cargo-packager's "
+                ".cargo-packager\\NSIS\\Plugins\\x86-unicode cache directory"
+            )
+    # plugin_search.sha256 is observed evidence, not a review gate. The plugin
+    # bytes have no reviewed SHA-256 upstream pin, so a missing or differing
+    # digest is logged by the observation and never refuses the rebuild here.
+
+    rendered = evidence.get("rendered_template")
+    if not isinstance(rendered, dict):
+        errors.append("external_build.rendered_template must be an object")
+        rendered = {}
+    try:
+        rendered_path = parse_windows_path(rendered.get("path"), "rendered_template.path")
+    except ContractError as exc:
+        errors.append(str(exc))
+    else:
+        if rendered_path.name.casefold() != RENDERED_TEMPLATE_NAME:
+            errors.append(
+                f"rendered_template.path must point at {RENDERED_TEMPLATE_NAME!r}"
+            )
+    if not is_sha256(rendered.get("sha256")):
+        errors.append("rendered_template.sha256 is not a lowercase 64-hex digest")
+
+    for label in ("cargo_packager_built", "rebuilt"):
+        entry = evidence.get(label)
+        if not isinstance(entry, dict):
+            errors.append(f"external_build.{label} must be an object")
+            continue
+        if installer_name is not None and entry.get("name") != installer_name:
+            errors.append(
+                f"external_build.{label}.name {entry.get('name')!r} is not the packaged "
+                f"{installer_name!r}"
+            )
+        if not is_sha256(entry.get("sha256")):
+            errors.append(f"external_build.{label}.sha256 is not a lowercase 64-hex digest")
+        if not isinstance(entry.get("bytes"), int) or entry.get("bytes", 0) <= 0:
+            errors.append(f"external_build.{label}.bytes must be a positive integer")
+    built = evidence.get("cargo_packager_built")
+    rebuilt = evidence.get("rebuilt")
+    if isinstance(built, dict) and isinstance(rebuilt, dict):
+        if is_sha256(built.get("sha256")) and built.get("sha256") == rebuilt.get("sha256"):
+            errors.append(
+                "the rebuild digest equals cargo-packager's own build; the external compiler "
+                "is not proven to have produced the installed installer"
+            )
+    return errors
 
 
 def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
@@ -201,12 +397,11 @@ def packager_digest_errors(packager: dict[str, Any]) -> list[str]:
             "the NSIS installer template digest does not match the pinned "
             f"{PINNED_NSIS_TEMPLATE_SHA256}"
         )
-    plugins = packager.get("nsis_plugin_sha256")
-    for path, pin in NSIS_PLUGIN_PINS.items():
-        if not is_sha256(pin):
-            errors.append(f"no reviewed SHA-256 pin for NSIS plugin {path}")
-        elif not isinstance(plugins, dict) or plugins.get(path) != pin:
-            errors.append(f"NSIS plugin {path} is missing or its digest does not match the pinned {pin}")
+    # Plugin digests are observed and logged by the trial, but they are not a
+    # readiness or match gate: ApplicationID.dll publishes no upstream digest and
+    # nsis_tauri_utils.dll publishes only SHA-1. The hosted acceptance run
+    # supersedes the earlier provenance gate, so a missing or differing plugin
+    # digest is recorded by the observation, never turned into a refusal here.
     return errors
 
 
@@ -560,6 +755,47 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
     if not is_sha256(staged_binary_sha256):
         errors.append("installer.staged_binary_sha256 is not a lowercase 64-hex digest")
 
+    provisioning = _mapping(
+        obs.get("nsis_provisioning"), "observation.nsis_provisioning", errors
+    )
+    if provisioning.get("compiler_selection") != EXTERNAL_NSIS_MODE:
+        errors.append(
+            "observation.nsis_provisioning.compiler_selection must be "
+            f"{EXTERNAL_NSIS_MODE!r}; an observation built by cargo-packager's own "
+            "downloaded compiler is not this trial's result"
+        )
+    external_build = provisioning.get("external_build")
+    build_errors = external_build_errors(external_build, installer.get("name"))
+    errors.extend(f"external_build: {error}" for error in build_errors)
+    if isinstance(external_build, dict):
+        rebuilt = external_build.get("rebuilt")
+        built = external_build.get("cargo_packager_built")
+        if isinstance(rebuilt, dict) and rebuilt.get("sha256") != installer.get("sha256"):
+            errors.append(
+                "the installed installer is not the external-compiler rebuild recorded by "
+                "external_nsis.py"
+            )
+        if isinstance(built, dict) and built.get("sha256") == installer.get("sha256"):
+            errors.append(
+                "the installed installer is cargo-packager's own build; the trial installs "
+                "only the external-compiler rebuild"
+            )
+        plugin_search = external_build.get("plugin_search")
+        evidence_digests = (
+            plugin_search.get("sha256") if isinstance(plugin_search, dict) else None
+        )
+        observed_digests = packager.get("nsis_plugin_sha256")
+        if isinstance(evidence_digests, dict) and isinstance(observed_digests, dict):
+            if any(
+                evidence_digests.get(relative) != observed_digests.get(relative)
+                for relative in NSIS_PLUGIN_PINS
+            ):
+                notes.append(
+                    "the rebuild evidence and the observation recorded different "
+                    "trial-only plugin digests; both are logged as observed bytes and "
+                    "neither is a reviewed pin, so this is not a readiness failure"
+                )
+
     known_folder = _mapping(obs.get("known_folder"), "observation.known_folder", errors)
     if str(known_folder.get("folder_id", "")).upper() != FOLDERID_LOCAL_APPDATA:
         errors.append(
@@ -822,9 +1058,36 @@ def evaluate(observation: Any, config: dict[str, Any]) -> tuple[list[str], list[
         facts.insert(0, f"native FOLDERID_LocalAppData: {known}")
     if executables_matched:
         facts.append(f"installed executable matched staged packaged binary: {staged_binary_sha256}")
+    if not build_errors and isinstance(external_build, dict):
+        compiler = external_build.get("compiler") or {}
+        rendered = external_build.get("rendered_template") or {}
+        built = external_build.get("cargo_packager_built") or {}
+        facts.append(
+            f"installer compiled by {compiler.get('version')} at {compiler.get('path')} "
+            f"from the pinned rendered template {rendered.get('sha256')} with !addplugindir "
+            "for the separate plugin bytes"
+        )
+        facts.append(
+            f"cargo-packager's own build {built.get('sha256')} was quarantined and not installed"
+        )
     if not digest_errors:
         facts.append(
-            "cargo-packager 0.11.8 crate, NSIS template and plugin digests matched the committed pins"
+            "cargo-packager 0.11.8 crate and NSIS template digests matched the committed pins"
+        )
+    observed_plugins = packager.get("nsis_plugin_sha256")
+    if isinstance(observed_plugins, dict) and observed_plugins:
+        notes.append(
+            "NSIS plugin digests were observed and logged only; they have no committed "
+            "SHA-256 pin, so they are trial-only and not a trust claim. The hosted "
+            "acceptance run supersedes the earlier provenance gate and feeds those bytes "
+            "to the witnessed external makensis with !addplugindir instead of treating "
+            "them as a pin."
+        )
+    else:
+        notes.append(
+            "NSIS plugin digests were not observed; the trial no longer requires them as "
+            "a readiness gate. The witnessed external makensis still needs the plugin "
+            "bytes to compile, and any observed digest is logged only, never a pin."
         )
     return errors, facts, notes
 
@@ -865,7 +1128,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--observation", type=Path)
-    mode.add_argument("--check-trial-readiness", action="store_true", help="check the draft gate without running the trial")
+    mode.add_argument("--check-trial-readiness", action="store_true", help="print the hosted NSIS acceptance policy without running the trial")
     parser.add_argument("--github-summary", type=Path)
     args = parser.parse_args(argv)
     if args.github_summary is not None and args.observation is None:
@@ -876,11 +1139,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     if args.check_trial_readiness:
-        try:
-            require_trial_ready()
-        except ContractError as exc:
-            print(f"REFUSED  Windows native trial is a draft: {exc}", file=sys.stderr)
-            return 1
+        policy = trial_readiness()
+        print("ok    hosted NSIS acceptance policy (the previous provenance gate is superseded)")
+        print(f"      preferred NSIS order: {', '.join(policy['preferred_order'])}")
+        print(f"      image makensis: {policy['image_makensis']}")
+        print(f"      choco fallback: {policy['choco_package']} {policy['choco_version']}")
+        print(f"      trial compiler selection: {policy['trial_compiler_selection']}")
+        print(f"      blocker: {policy['residual_blocker']}")
         return 0
     try:
         config = load_config()

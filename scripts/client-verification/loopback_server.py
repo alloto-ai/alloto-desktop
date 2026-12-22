@@ -34,15 +34,20 @@ origin (``http://127.0.0.1:<port>``) and Codex's ``openai_base_url`` adds
 
 Run ``python3 scripts/client-verification/loopback_server.py`` to print one
 JSON line with the loopback URL, adapter base URLs, fixed key/model/output,
-and then serve until interrupted.
+and then serve until interrupted. ``--evidence-file`` also publishes a private
+redacted ledger and adds two fresh synthetic prompts to the startup line.
 """
 
 from __future__ import annotations
 
+import argparse
 import hmac
 import http.server
 import json
+import os
+import secrets
 import threading
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -447,6 +452,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
             model=TEST_MODEL,
             status=200,
             rejected=None,
+            phase=self.server.prompt_phase(path, body),
         )
         if path == MESSAGES_PATH:
             self._send_sse(messages_events())
@@ -581,6 +587,7 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
         model: str | None,
         status: int,
         rejected: str | None,
+        phase: str | None = None,
     ) -> None:
         self.server.record(
             {
@@ -590,7 +597,8 @@ class _LoopbackHandler(http.server.BaseHTTPRequestHandler):
                 "model": model,
                 "status": status,
                 "rejected": rejected,
-            }
+            },
+            phase,
         )
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -652,7 +660,17 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
         self.evidence: list[dict[str, Any]] = []
         self._evidence_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._evidence_file: Path | None = None
+        self._prompts: dict[str, str] = {}
         super().__init__((HOST, 0), _LoopbackHandler)
+
+    def publish_evidence_to(self, path: Path) -> None:
+        self._evidence_file = path
+        self._prompts = {
+            phase: f"Return the fixed local acknowledgment. Do not use tools. Local ID: {secrets.token_hex(16)}"
+            for phase in ("first", "restarted")
+        }
+        self._publish([])
 
     @property
     def port(self) -> int:
@@ -671,10 +689,47 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
             "model": TEST_MODEL,
             "output": TEST_OUTPUT_TEXT,
             "loopback_only": True,
+            **({"prompts": self._prompts} if self._prompts else {}),
         }
 
-    def record(self, evidence: dict[str, Any]) -> None:
+    def prompt_phase(self, path: str, body: bytes) -> str | None:
+        if not self._prompts:
+            return None
+        turns = json.loads(body).get("messages" if path == MESSAGES_PATH else "input")
+        if path == RESPONSES_PATH and isinstance(turns, str):
+            texts = [turns]
+        elif isinstance(turns, list):
+            texts = []
+            for turn in turns:
+                if not isinstance(turn, dict) or turn.get("role") != "user":
+                    continue
+                content = turn.get("content")
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    block_type = "text" if path == MESSAGES_PATH else "input_text"
+                    texts.extend(block.get("text") for block in content
+                                 if isinstance(block, dict) and block.get("type") == block_type)
+        else:
+            return None
+        matches = [phase for phase, prompt in self._prompts.items() if prompt in texts]
+        return matches[0] if len(matches) == 1 else None
+
+    def _publish(self, rows: list[dict[str, Any]]) -> None:
+        if self._evidence_file is not None:
+            pending = self._evidence_file.with_suffix(".pending")
+            fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as target:
+                json.dump(rows, target, separators=(",", ":"))
+                target.flush()
+                os.fsync(target.fileno())
+            pending.replace(self._evidence_file)
+
+    def record(self, evidence: dict[str, Any], phase: str | None = None) -> None:
         with self._evidence_lock:
+            if self._evidence_file is not None:
+                evidence = dict(evidence, request_id=len(self.evidence) + 1, phase=phase)
+                self._publish([*self.evidence, evidence])
             self.evidence.append(evidence)
 
     def start(self) -> "LoopbackServer":
@@ -697,7 +752,12 @@ class LoopbackServer(http.server.ThreadingHTTPServer):
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence-file", type=Path)
+    args = parser.parse_args()
     server = LoopbackServer()
+    if args.evidence_file is not None:
+        server.publish_evidence_to(args.evidence_file)
     print(json.dumps(server.fixture_config(), sort_keys=True), flush=True)
     try:
         server.serve_forever(poll_interval=0.1)
