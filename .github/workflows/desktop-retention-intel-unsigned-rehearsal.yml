@@ -1,0 +1,253 @@
+# Approval-free, read-only hosted Intel rehearsal for the retention fixes.
+#
+# This is a trial-branch-only push workflow. It is not a release workflow, it is
+# not part of ci.yml, and it never runs on main. It exists so the controller can
+# push this exact branch and obtain a real macos-15-intel run of the existing
+# update paths without any approval, environment, secret, tag, release,
+# deployment, or artifact upload.
+#
+# It builds the ordinary unsigned old/new pair with the tracked build_pair.py
+# (old 0a8c74b, new = this branch's merge base on the freshly checked-out
+# origin/main), derives the archive-trial facts with the tracked archive_input.py,
+# then runs the unmodified macos_hosted_archive_trial.py under /usr/bin/python3.
+# That is the same build-pair route the hosted acceptance workflow uses. Its only
+# signature is that route's existing in-process transient test signing for
+# staging; it never creates or consumes a Developer ID, Gatekeeper, notarization,
+# Keychain, sealed-manifest, key, or release input.
+#
+# The final step applies the same aggregate update/retention verdict from
+# acceptance_report.py to the actual result document. Settings retention passes
+# only when the seeded preferences file digest is unchanged and each phase's
+# real PID-bound window capture opened; OCR is recorded descriptively and never
+# gates. The seeded preferences file is the disposable hosted account's approved
+# path and is removed by the trial at the end of each lane; no local/real
+# profile, Keychain item, production update source, or client config is read.
+#
+# The only writes are the trial's own private RUNNER_TEMP lanes and that
+# disposable-account preferences file. No package, log, config, credential,
+# screenshot, or evidence archive is uploaded.
+
+name: desktop-retention-intel-unsigned-rehearsal
+
+on:
+  push:
+    branches:
+      - desktop-retention/intel-unsigned-signing-rehearsal
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+concurrency:
+  group: desktop-retention-intel-unsigned-rehearsal-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rehearsal:
+    name: unsigned Intel update and retention rehearsal (macos-15-intel)
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - name: Guard exact trial workflow, branch, repository, push event, architecture, and secret-free build
+        id: guard
+        shell: bash
+        env:
+          LC_ALL: C
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          [ "${GITHUB_WORKFLOW:-}" = "desktop-retention-intel-unsigned-rehearsal" ] ||
+            fail "unexpected workflow name: ${GITHUB_WORKFLOW:-unset}"
+          [ "${GITHUB_WORKFLOW_REF:-}" = "alloto-ai/alloto-desktop/.github/workflows/desktop-retention-intel-unsigned-rehearsal.yml@refs/heads/desktop-retention/intel-unsigned-signing-rehearsal" ] ||
+            fail "workflow ref is not the exact trial branch: ${GITHUB_WORKFLOW_REF:-unset}"
+          [ "${GITHUB_REPOSITORY:-}" = "alloto-ai/alloto-desktop" ] ||
+            fail "unexpected repository: ${GITHUB_REPOSITORY:-unset}"
+          [ "${GITHUB_EVENT_NAME:-}" = "push" ] ||
+            fail "this rehearsal is push-only: ${GITHUB_EVENT_NAME:-unset}"
+          [ "${GITHUB_REF:-}" = "refs/heads/desktop-retention/intel-unsigned-signing-rehearsal" ] ||
+            fail "this rehearsal only runs on the trial branch: ${GITHUB_REF:-unset}"
+          [ "${RUNNER_ENVIRONMENT:-}" = "github-hosted" ] ||
+            fail "this rehearsal requires a GitHub-hosted runner: ${RUNNER_ENVIRONMENT:-unset}"
+          [ "${RUNNER_ARCH:-}" = "X64" ] ||
+            fail "this rehearsal requires the Intel runner (RUNNER_ARCH=X64), got ${RUNNER_ARCH:-unset}"
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_KEY_P8 \
+                      APPLE_API_KEY_ID APPLE_API_ISSUER CARGO_PACKAGER_SIGN_PRIVATE_KEY \
+                      CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD; do
+            [ -z "${!name:-}" ] || fail "$name is set; this rehearsal must be secret-free"
+          done
+          [ -z "${ALLOTO_TEST_ENDPOINT:-}" ] ||
+            fail "ALLOTO_TEST_ENDPOINT is set; this rehearsal builds ordinary apps only"
+          echo "guard=passed workflow=$GITHUB_WORKFLOW ref=$GITHUB_WORKFLOW_REF arch=$RUNNER_ARCH"
+
+      - name: Checkout the pushed trial commit and full tracked history
+        id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Verify HEAD and pin the branch's reviewed main base
+        id: verify
+        shell: bash
+        env:
+          PUSHED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          fail() { echo "FAIL: $*" >&2; exit 1; }
+          test "$(git rev-parse --verify 'HEAD^{commit}')" = "$PUSHED_SHA" ||
+            fail "checked-out HEAD is not the pushed commit"
+          test -z "$(git status --porcelain)" || fail "the pushed worktree is dirty"
+          test "$(git rev-parse --is-shallow-repository)" = "false" ||
+            fail "the checkout is shallow; fetch-depth: 0 is required"
+          git show-ref --verify --quiet 'refs/remotes/origin/main' ||
+            fail "the checkout has no refs/remotes/origin/main"
+          base="$(git merge-base HEAD 'refs/remotes/origin/main')"
+          case "$base" in
+            '' | *[!0-9a-f]*) fail "the main base is not a lowercase commit SHA" ;;
+          esac
+          case "${#base}" in
+            40 | 64) ;;
+            *) fail "the main base must be 40 or 64 characters, got ${#base}" ;;
+          esac
+          git merge-base --is-ancestor "$base" 'refs/remotes/origin/main' ||
+            fail "the pinned base is not an ancestor of origin/main"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "verified HEAD=$PUSHED_SHA base=$base on origin/main"
+
+      - name: Read pinned Rust toolchain
+        id: rust
+        shell: bash
+        run: |
+          channel=$(sed -nE 's/^channel *= *"([^"]+)".*/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.rust.outputs.channel }}
+
+      - name: Pin the macOS deployment target
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=12.0" >> "$GITHUB_ENV"
+
+      - name: Setup Python for the tracked packaging builders
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Run the pinned 3.9 digest and retention regressions
+        id: regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B -m unittest discover -s scripts/release/upgrade/tests \
+            -p 'test_rehearse_replace.py' -v
+          /usr/bin/python3 -B -m unittest discover -s scripts/release/macos-signing/tests \
+            -p 'test_acceptance_report.py' -v
+          /usr/bin/python3 -B -m unittest discover -s scripts/upgrade-tests/tests \
+            -p 'test_intel_unsigned_rehearsal.py' -v
+
+      - name: Install the pinned cargo-packager
+        id: packager
+        shell: bash
+        env:
+          CARGO_HOME: ${{ runner.temp }}/cargo-home
+        run: |
+          set -euo pipefail
+          cargo install cargo-packager --version =0.11.8 --locked
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Build the disposable unsigned old DMG, new .app.tar.gz, and new DMG
+        id: pair
+        shell: bash
+        env:
+          BASE_COMMIT: ${{ steps.verify.outputs.base }}
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/alloto-retention-rehearsal-pair"
+          work="$RUNNER_TEMP/alloto-retention-rehearsal-work"
+          python3 scripts/upgrade-tests/macos-overlay/build_pair.py \
+            --output "$pair" \
+            --work "$work" \
+            --cargo-packager-bin "$(command -v cargo-packager)" \
+            --old-commit 0a8c74b \
+            --old-version 0.1.0 \
+            --new-commit "$BASE_COMMIT" \
+            --new-version 0.1.1 \
+            --retain-archive
+
+      - name: Derive the archive-trial input facts from the pair manifest
+        id: input
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/upgrade-tests/macos-overlay/archive_input.py \
+            --manifest "$RUNNER_TEMP/alloto-retention-rehearsal-pair/manifest.json" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --workflow "$GITHUB_WORKFLOW" \
+            --output "$RUNNER_TEMP/retention-archive-input.json"
+
+      - name: Run the real unsigned apply, exit-23 failure, and manual-overlay rehearsal
+        id: trial
+        shell: bash
+        run: |
+          set -euo pipefail
+          pair="$RUNNER_TEMP/alloto-retention-rehearsal-pair"
+          facts="$RUNNER_TEMP/retention-archive-input.json"
+          result="$RUNNER_TEMP/retention-archive-result.json"
+          old=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["old"]["dmg"]["file_name"])' "$facts")
+          new=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["archive"]["file_name"])' "$facts")
+          new_dmg=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["new"]["dmg"]["file_name"])' "$facts")
+          /usr/bin/python3 -B scripts/release/upgrade/macos_hosted_archive_trial.py \
+            --input "$facts" \
+            --old-dmg "$pair/$old" \
+            --archive "$pair/$new" \
+            --new-dmg "$pair/$new_dmg" \
+            | /usr/bin/tee "$result"
+
+      - name: Apply the same aggregate update and retention verdict
+        id: verdict
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 -B scripts/release/macos-signing/acceptance_report.py \
+            --archive-retention "$RUNNER_TEMP/retention-archive-result.json" \
+            | /usr/bin/tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Record the unsigned scope and non-claims
+        if: always()
+        shell: bash
+        env:
+          GUARD_OUTCOME: ${{ steps.guard.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          REGRESSIONS_OUTCOME: ${{ steps.regressions.outcome }}
+          PACKAGER_OUTCOME: ${{ steps.packager.outcome }}
+          PAIR_OUTCOME: ${{ steps.pair.outcome }}
+          INPUT_OUTCOME: ${{ steps.input.outcome }}
+          TRIAL_OUTCOME: ${{ steps.trial.outcome }}
+          VERDICT_OUTCOME: ${{ steps.verdict.outcome }}
+        run: |
+          {
+            echo ""
+            echo "### Unsigned Intel update/retention rehearsal scope"
+            echo ""
+            echo "- guard: ${GUARD_OUTCOME:-unknown}"
+            echo "- trial-branch HEAD and main base: ${VERIFY_OUTCOME:-unknown}"
+            echo "- /usr/bin/python3 digest and retention regressions: ${REGRESSIONS_OUTCOME:-unknown}"
+            echo "- pinned cargo-packager: ${PACKAGER_OUTCOME:-unknown}"
+            echo "- unsigned old/new pair: ${PAIR_OUTCOME:-unknown}"
+            echo "- archive-trial input facts: ${INPUT_OUTCOME:-unknown}"
+            echo "- real apply/exit-23/manual-overlay trial: ${TRIAL_OUTCOME:-unknown}"
+            echo "- aggregate update/retention verdict: ${VERDICT_OUTCOME:-unknown}"
+            echo "- not claimed: Developer ID signing, notarization, Gatekeeper, Keychain, sealed-manifest, release, deployment, upload, or a live updater."
+            echo "- packages are built unsigned; the existing staging path's in-process transient test signing is the only signature, and it is not Developer ID evidence."
+            echo "- the seeded preferences file lives on the disposable hosted account and is removed by the trial; no local/real profile is read."
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
