@@ -84,6 +84,28 @@ MACHO_MAGIC_64 = 0xFEEDFACF
 MH_EXECUTE = 2
 FAT_MAGICS = {0xCAFEBABE, 0xBEBAFECA, 0xCAFEBABF, 0xBFBAFECA}
 CPU_TYPES = {"arm64": 0x0100000C, "x86_64": 0x01000007}
+CPU_SUBTYPES = {"arm64": 0, "x86_64": 3}  # generic, not arm64e or x86_64h
+MACH_HEADER = struct.Struct("<8I")
+SEGMENT_64 = struct.Struct("<II16s4Q4I")
+SECTION_64 = struct.Struct("<16s16sQQ8I")
+MAX_LOAD_COMMAND_BYTES = 1 << 20
+
+# <mach-o/loader.h>: the command forms emitted for the Swift and Rust helpers.
+LC_SEGMENT_64 = 0x19
+LC_MAIN = 0x80000028
+LC_BUILD_VERSION = 0x32
+LC_VERSION_MIN_MACOSX = 0x24
+LC_LOAD_DYLINKER = 0xE
+LC_RPATH = 0x8000001C
+DYLIB_COMMANDS = {0xC, 0x80000018, 0x8000001F, 0x80000023}  # load/weak/reexport/upward
+FIXED_COMMAND_SIZES = {LC_VERSION_MIN_MACOSX: 16, 0x1B: 24, 0x2A: 16}  # min OS, UUID, source version
+# Each linkedit range is (offset, count), with the following element widths.
+LINKEDIT_LAYOUTS = {
+    **{cmd: (1,) for cmd in (0x1D, 0x26, 0x29, 0x2B, 0x80000033, 0x80000034)},  # linkedit_data_command
+    0x2: (16, 1),  # LC_SYMTAB: nlist_64 and string bytes
+    0x22: (1,) * 5, 0x80000022: (1,) * 5,  # LC_DYLD_INFO[_ONLY]
+    0xB: (8, 56, 4, 4, 8, 8),  # LC_DYSYMTAB offsets after its six symbol indices/counts
+}
 
 
 class ToolError(Exception):
@@ -214,29 +236,151 @@ def select_rust_test(payload: str) -> str:
     return str(path)
 
 
-def require_native_executable(path: Path, arch: str, label: str) -> Path:
-    """Refuse scripts, fat binaries, non-executables, and a wrong architecture."""
-    path = Path(path)
-    try:
-        with path.open("rb") as stream:
-            header = stream.read(32)
-    except OSError as exc:
-        fail(f"{label} could not be read as a native executable: {exc}")
-    if len(header) < 32:
+def _native_header(header: bytes, arch: str, label: str) -> tuple[int, int]:
+    if len(header) != MACH_HEADER.size:
         fail(f"{label} is not a thin native MH_EXECUTE Mach-O file")
-    magic = struct.unpack("<I", header[:4])[0]
+    magic, cpu, subtype, filetype, ncmds, sizeofcmds, flags, reserved = MACH_HEADER.unpack(header)
     if magic in FAT_MAGICS:
         fail(f"{label} is a fat/universal binary; only a thin native helper is accepted")
     if magic != MACHO_MAGIC_64:
         fail(f"{label} is not a thin 64-bit native MH_EXECUTE Mach-O file")
-    cputype, _cpusubtype, filetype = struct.unpack("<III", header[4:16])
     if filetype != MH_EXECUTE:
         fail(f"{label} Mach-O file type {filetype} is not MH_EXECUTE")
-    if cputype != CPU_TYPES[arch]:
-        fail(
-            f"{label} Mach-O CPU type 0x{cputype:08x} is not the recorded "
-            f"{arch!r} architecture"
-        )
+    if (cpu, subtype) != (CPU_TYPES[arch], CPU_SUBTYPES[arch]):
+        fail(f"{label} Mach-O CPU type/subtype does not match the recorded {arch!r} architecture")
+    if reserved or not flags & 0x4:  # MH_DYLDLINK
+        fail(f"{label} is not a dynamically linked Mach-O helper")
+    if not 0 < ncmds * 8 <= sizeofcmds <= MAX_LOAD_COMMAND_BYTES or sizeofcmds % 8:
+        fail(f"{label} has an invalid Mach-O load command table size")
+    return ncmds, sizeofcmds
+
+
+def _check_native_commands(table: bytes, ncmds: int, file_size: int, arch: str, label: str) -> None:
+    def invalid(reason: str) -> None:
+        fail(f"{label} has invalid Mach-O load commands: {reason}")
+
+    cursor = 0
+    header_end = MACH_HEADER.size + len(table)
+    page = 0x4000 if arch == "arm64" else 0x1000  # native linker segment alignment
+    seen = set()
+    segments = set()
+    file_ranges = []
+    vm_ranges = []
+    linkedit_ranges = []
+    linkedit = None
+    text_code = None
+    entry = None
+    for _ in range(ncmds):
+        if cursor + 8 > len(table):
+            invalid("truncated command header")
+        cmd, size = struct.unpack_from("<II", table, cursor)
+        if size < 8 or size % 8 or cursor + size > len(table):
+            invalid(f"invalid command size for 0x{cmd:x}")
+        data = table[cursor:cursor + size]
+        cursor += size
+        if cmd in seen and cmd not in (DYLIB_COMMANDS | {LC_SEGMENT_64, LC_RPATH}):
+            invalid(f"duplicate command 0x{cmd:x}")
+        seen.add(cmd)
+
+        if cmd == LC_SEGMENT_64:
+            if size < SEGMENT_64.size:
+                invalid("truncated segment")
+            (_, _, raw_name, vm, vmsize, offset, filesize, maxprot, prot,
+             nsects, flags) = SEGMENT_64.unpack_from(data)
+            name = raw_name.split(b"\0", 1)[0]
+            if (size != SEGMENT_64.size + nsects * SECTION_64.size or name in segments
+                    or filesize > vmsize or offset + filesize > file_size
+                    or vm % page or offset % page
+                    or vm + vmsize >= 1 << 64 or maxprot & ~7 or prot & ~maxprot
+                    or flags & 1):  # SG_HIGHVM is not used by these executables
+                invalid("malformed segment mapping")
+            segments.add(name)
+            if filesize:
+                file_ranges.append((offset, offset + filesize))
+            if vmsize:
+                vm_ranges.append((vm, vm + vmsize))
+            if name == b"__LINKEDIT" and filesize:
+                linkedit = (offset, offset + filesize)
+            if name == b"__TEXT" and (offset != 0 or filesize < header_end or prot & 5 != 5):
+                invalid("__TEXT does not map the header with read/execute permissions")
+            for pos in range(SEGMENT_64.size, size, SECTION_64.size):
+                (section, parent, addr, length, start, _align, _reloff, _nreloc,
+                 attrs, *_) = SECTION_64.unpack_from(data, pos)
+                if parent.split(b"\0", 1)[0] != name or not vm <= addr <= addr + length <= vm + vmsize:
+                    invalid("section is outside its segment's virtual mapping")
+                if not length or attrs & 0xFF in (1, 0xC, 0x12):  # zero-fill types
+                    continue
+                if (start < max(offset, header_end) or addr - vm != start - offset
+                        or start + length > offset + filesize):
+                    invalid("section is outside its segment's file mapping")
+                if name == b"__TEXT" and section == b"__text".ljust(16, b"\0"):
+                    if text_code is not None or not attrs & 0x80000400 or attrs & 0xFF:
+                        invalid("expected one regular instruction section __TEXT,__text")
+                    text_code = (start, start + length)
+        elif cmd == LC_MAIN:
+            if size != 24:
+                invalid("wrong size for LC_MAIN")
+            entry = struct.unpack_from("<Q", data, 8)[0]
+        elif cmd == LC_BUILD_VERSION:
+            if size < 24:
+                invalid("truncated LC_BUILD_VERSION")
+            target, _, _, tools = struct.unpack_from("<4I", data, 8)
+            if target != 1 or size != 24 + 8 * tools:  # PLATFORM_MACOS
+                invalid("expected a macOS LC_BUILD_VERSION")
+        elif cmd in (DYLIB_COMMANDS | {LC_LOAD_DYLINKER, LC_RPATH}):
+            fixed_size = 24 if cmd in DYLIB_COMMANDS else 12
+            if size <= fixed_size:
+                invalid("truncated dylib, dylinker, or rpath command")
+            start = struct.unpack_from("<I", data, 8)[0]
+            end = data.find(b"\0", start)
+            if start < fixed_size or end <= start:
+                invalid("invalid dylib, dylinker, or rpath name")
+            if cmd == LC_LOAD_DYLINKER and data[start:end] != b"/usr/lib/dyld":
+                invalid("expected the macOS dynamic linker")
+        elif cmd in LINKEDIT_LAYOUTS:
+            widths = LINKEDIT_LAYOUTS[cmd]
+            start = 32 if cmd == 0xB else 8  # LC_DYSYMTAB starts with six symbol fields
+            if size != start + 8 * len(widths):
+                invalid(f"wrong size for linkedit command 0x{cmd:x}")
+            for pos, width in enumerate(widths):
+                offset, count = struct.unpack_from("<II", data, start + 8 * pos)
+                if count:
+                    linkedit_ranges.append((offset, offset + count * width))
+        elif size != FIXED_COMMAND_SIZES.get(cmd):
+            invalid(f"unsupported or malformed command 0x{cmd:x}")
+
+    if cursor != len(table):
+        invalid("command count does not cover the table")
+    platform_commands = seen & {LC_BUILD_VERSION, LC_VERSION_MIN_MACOSX}
+    if len(platform_commands) != 1 or LC_LOAD_DYLINKER not in seen or not seen & DYLIB_COMMANDS:
+        invalid("missing or conflicting macOS platform or dynamic linking commands")
+    for ranges in (sorted(file_ranges), sorted(vm_ranges)):
+        if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
+            invalid("overlapping segment mappings")
+    if linkedit is None or any(not linkedit[0] <= start < end <= linkedit[1]
+                               for start, end in linkedit_ranges):
+        invalid("missing or out-of-bounds __LINKEDIT data")
+    # LC_MAIN is a __TEXT-relative file offset. Require actual instruction space,
+    # not the mapped header, Swift metadata, padding, or a zero-fill tail.
+    instruction = 4 if arch == "arm64" else 1
+    if (entry is None or text_code is None or entry % instruction
+            or not text_code[0] <= entry <= text_code[1] - instruction):
+        invalid("LC_MAIN does not point to file-backed executable __TEXT,__text")
+
+
+def require_native_executable(path: Path, arch: str, label: str) -> Path:
+    """Check the helpers' Mach-O linker layout, not launchability or code behavior."""
+    path = Path(path)
+    try:
+        with path.open("rb") as stream:
+            ncmds, sizeofcmds = _native_header(stream.read(MACH_HEADER.size), arch, label)
+            file_size = os.fstat(stream.fileno()).st_size
+            table = stream.read(sizeofcmds)
+    except OSError as exc:
+        fail(f"{label} could not be read as a native executable: {exc}")
+    if len(table) != sizeofcmds:
+        fail(f"{label} has a truncated Mach-O load command table")
+    _check_native_commands(table, ncmds, file_size, arch, label)
     return path
 
 

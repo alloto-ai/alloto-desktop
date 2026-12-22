@@ -17,7 +17,7 @@ import os
 import plistlib
 import shutil
 import stat
-import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -25,6 +25,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(REPO_ROOT / "scripts" / "upgrade-tests" / "tests"))
+from macho_fixture import macho_bytes  # noqa: E402
+
 MODULE_PATH = REPO_ROOT / "scripts" / "release" / "upgrade" / "macos_hosted_archive_trial.py"
 EXAMPLE = (
     REPO_ROOT / "scripts" / "release" / "upgrade"
@@ -223,17 +226,6 @@ def sealed_fixture(directory: Path, *, arch: str = "arm64",
     return root, path, hashlib.sha256(path.read_bytes()).hexdigest(), document
 
 
-def macho_bytes(arch: str = "arm64", *, filetype: int = 2,
-                fat: bool = False) -> bytes:
-    if fat:
-        return struct.pack(">II", 0xCAFEBABE, 1) + b"\0" * 28
-    cputype = {"arm64": 0x0100000C, "x86_64": 0x01000007}[arch]
-    header = struct.pack(
-        "<IIIIIIII", 0xFEEDFACF, cputype, 3, filetype, 0, 0, 0, 0
-    )
-    return header + b"\x90" * 32
-
-
 def tools_fixture(directory: Path, *, arch: str = "arm64",
                   source_commit: str = SEALED_NEW_COMMIT) -> Path:
     root = directory / "tools"
@@ -241,7 +233,7 @@ def tools_fixture(directory: Path, *, arch: str = "arm64",
     paths = {}
     for name, file_name in MODULE.PREBUILT.TOOL_FILE_NAMES.items():
         path = root / file_name
-        path.write_bytes(macho_bytes(arch) + name.encode())
+        path.write_bytes(macho_bytes(arch, tag=name.encode()))
         os.chmod(path, 0o755)
         paths[name] = path
     output = root / "prebuilt-tools.json"

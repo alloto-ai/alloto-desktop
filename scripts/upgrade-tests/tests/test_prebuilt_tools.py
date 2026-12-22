@@ -1,8 +1,7 @@
 """Offline tests for the build-side prebuilt-tool handoff.
 
 Nothing here starts cargo, xcrun, swiftc, or a product artifact. Commands are
-constructed only; manifest tests use temporary native-looking executable
-fixtures.
+constructed only; manifest tests use temporary Mach-O layout fixtures.
 """
 
 from __future__ import annotations
@@ -24,9 +23,9 @@ REPO_ROOT = HERE.parents[2]
 sys.path.insert(0, str(REPO_ROOT / "scripts" / "upgrade-tests" / "macos-overlay"))
 
 import prebuilt_tools  # noqa: E402
+from macho_fixture import ENTRY_OFFSET, macho_bytes  # noqa: E402
 
 BUILD_SHA = "2" * 40
-CPU_TYPES = {"arm64": 0x0100000C, "x86_64": 0x01000007}
 
 
 def make_directory(case: unittest.TestCase) -> Path:
@@ -35,24 +34,91 @@ def make_directory(case: unittest.TestCase) -> Path:
     return directory
 
 
-def macho_bytes(arch: str = "arm64", *, filetype: int = 2, fat: bool = False,
-                cputype: int | None = None) -> bytes:
-    if fat:
-        return struct.pack(">II", 0xCAFEBABE, 1) + b"\0" * 28
-    value = CPU_TYPES[arch] if cputype is None else cputype
-    header = struct.pack(
-        "<IIIIIIII", 0xFEEDFACF, value, 3, filetype, 0, 0, 0, 0
-    )
-    return header + b"\x90" * 32
-
-
 def executable(directory: Path, name: str, payload: bytes | None = None) -> Path:
     path = directory / name
-    path.write_bytes(
-        macho_bytes() + name.encode() if payload is None else payload
-    )
+    path.write_bytes(macho_bytes(tag=name.encode()) if payload is None else payload)
     os.chmod(path, 0o755)
     return path
+
+
+def replaced(payload, offset, fmt, value):
+    field = struct.pack(fmt, value)
+    return payload[:offset] + field + payload[offset + len(field):]
+
+
+class NativeExecutableTests(unittest.TestCase):
+    def test_swift_arm64_and_rust_intel_linker_layouts_are_accepted(self):
+        directory = make_directory(self)
+        for arch in ("arm64", "x86_64"):
+            with self.subTest(arch=arch):
+                path = executable(directory, arch, macho_bytes(arch))
+                self.assertEqual(prebuilt_tools.require_native_executable(path, arch, arch), path)
+
+    def test_malformed_load_commands_and_wrong_platform_are_refused(self):
+        valid = macho_bytes()
+        cases = {
+            "header only": replaced(replaced(valid[:32], 16, "<I", 0), 20, "<I", 0),
+            "truncated table": valid[:100],
+            "ncmds undercounts": replaced(valid, 16, "<I", 7),
+            "ncmds overcounts": replaced(valid, 16, "<I", 9),
+            "zero cmdsize": replaced(valid, 36, "<I", 0),
+            "misaligned cmdsize": replaced(valid, 36, "<I", 71),
+            "segment section count": replaced(valid, 104 + 64, "<I", 3),
+            "wrong cpu subtype": replaced(valid, 8, "<I", 2),
+            "wrong platform": macho_bytes(change=lambda c: c.update(
+                platform=replaced(c["platform"], 8, "<I", 2))),
+            "bad build tool count": macho_bytes(change=lambda c: c.update(
+                platform=replaced(c["platform"], 20, "<I", 2))),
+            "bad dylinker path offset": macho_bytes(change=lambda c: c.update(
+                dylinker=replaced(c["dylinker"], 8, "<I", 0))),
+            "missing dylinker": macho_bytes(change=lambda c: c.pop("dylinker")),
+            "truncated linkedit command": macho_bytes(change=lambda c: c.update(
+                function_starts=struct.pack("<II", 0x26, 8))),
+            "linkedit command points into header": macho_bytes(change=lambda c: c.update(
+                function_starts=replaced(c["function_starts"], 8, "<I", 0))),
+            "invalid required command": macho_bytes(change=lambda c: c.update(
+                extra=struct.pack("<II", 0x8000FFFF, 8))),
+        }
+        self.assert_refused(cases)
+
+    def test_main_must_be_unique_and_inside_file_backed_instructions(self):
+        cases = {
+            "no LC_MAIN": macho_bytes(change=lambda c: c.pop("main")),
+            "duplicate LC_MAIN": macho_bytes(change=lambda c: c.update(again=c["main"])),
+            "short LC_MAIN": macho_bytes(change=lambda c: c.update(
+                main=struct.pack("<IIQ", 0x80000028, 16, ENTRY_OFFSET))),
+            "header": self.with_entry(8),
+            "misaligned arm64 entry": self.with_entry(ENTRY_OFFSET + 1),
+            "Swift metadata": self.with_entry(ENTRY_OFFSET + 8),
+            "executable segment padding": self.with_entry(0x1000),
+            "non-executable LINKEDIT": self.with_entry(0x4000),
+            "past EOF": self.with_entry(0x8000),
+            "missing execute permission": macho_bytes(change=lambda c: c.update(
+                text=replaced(c["text"], 60, "<I", 1))),
+            "segment past EOF": macho_bytes(change=lambda c: c.update(
+                text=replaced(c["text"], 48, "<Q", 0x8000))),
+            "misaligned segment mapping": macho_bytes(change=lambda c: c.update(
+                linkedit=replaced(c["linkedit"], 24, "<Q", 0x100004001))),
+            "entry in zero-fill tail": macho_bytes(change=lambda c: c.update(
+                text=replaced(c["text"], 48, "<Q", ENTRY_OFFSET))),
+            "overlapping virtual segments": macho_bytes(change=lambda c: c.update(
+                linkedit=replaced(c["linkedit"], 24, "<Q", 0x100000000))),
+            "section not at mapped address": macho_bytes(change=lambda c: c.update(
+                text=replaced(c["text"], 72 + 32, "<Q", 0x100000000))),
+        }
+        self.assert_refused(cases)
+
+    @staticmethod
+    def with_entry(offset):
+        return macho_bytes(change=lambda c: c.update(main=replaced(c["main"], 8, "<Q", offset)))
+
+    def assert_refused(self, cases):
+        directory = make_directory(self)
+        for label, payload in cases.items():
+            with self.subTest(label=label):
+                path = executable(directory, "helper", payload)
+                with self.assertRaises(prebuilt_tools.ToolError):
+                    prebuilt_tools.require_native_executable(path, "arm64", "helper")
 
 
 class PlanTests(unittest.TestCase):
@@ -232,6 +298,22 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(prebuilt_tools.ToolError):
             prebuilt_tools.load_manifest(manifest)
         self.assertEqual(manifest.read_bytes(), original_manifest)
+
+    def test_manifest_creation_refuses_a_helper_without_an_entry(self):
+        self.tools["window_id"].write_bytes(macho_bytes(change=lambda c: c.pop("main")))
+        with self.assertRaises(prebuilt_tools.ToolError):
+            self.write()
+        self.assertFalse(self.output.exists())
+
+    def test_manifest_load_requires_an_entry_even_with_matching_bytes(self):
+        document = self.write()
+        replacement = macho_bytes(change=lambda c: c.pop("main"))
+        self.tools["window_id"].write_bytes(replacement)
+        document["window_id"].update(bytes=len(replacement),
+                                     sha256=hashlib.sha256(replacement).hexdigest())
+        self.output.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaises(prebuilt_tools.ToolError):
+            prebuilt_tools.load_manifest(self.output)
 
     def test_each_helper_must_be_a_thin_native_macho_executable(self) -> None:
         cases = {
